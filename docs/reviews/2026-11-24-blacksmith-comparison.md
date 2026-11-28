@@ -151,6 +151,36 @@ The setup-only run waited 48 minutes for a slot. A worker restart had left two r
 up to 50 minutes, and the cap of two reviews per project queued everything behind them (#1123 releases a
 restarted node's leases).
 
+### Setup healing, speed and the proof budget (2026-11-28, evening)
+
+- **Speed and roles.** Rebuilt from nothing on mirror #10 after #1126 (run the prepared binary, fsync off):
+  stage 3 in 4 s, admin and member only. After #1138 (find roles in the source, including relationship
+  roles): stage 3 in 2 s with admin, manager, member and super_admin; the setup-only session took 8 min.
+  The hand-written recipe took 7–8 s for three roles.
+- **Healing (#1128).** A setup short of per-role logins gets one setup-only run per version of it
+  (`setup_tried_at`). Twice on #9 a stage-2 setup was restored to stage 3 by the review's own proofs
+  before any setup run was needed.
+- **Trigger in production.** A README-only PR (mirror #11) on a stage-2 setup: its review finished and
+  the same run went straight into a setup-only run. That run recorded nothing, because the review
+  prompt told it to skip proof for a change the diff shows in full; #1138 drops that paragraph for
+  setup-only runs. Not re-run since: the daily limit holds until the next day.
+- **Proof budget 3 → 5 (#1128), wider claim sources (#1138).** No coverage gain on the mirror:
+
+| Run | Budget | Recordings | Claims |
+| :-- | :-- | :-- | :-- |
+| #9, 2026-11-27 | 3 | 3 | 3 match |
+| #10, 2026-11-28 02:25 | 3 | 1 | 2 match, 1 production risk |
+| #9 14:50 (setup rebuilt in the review) | 5 | 3 | 1 match, 1 unverified |
+| #9 15:11 | 5 | 3 | 2 match, 1 unverified |
+| #9 18:33, wider claims | 5 | 3 | 1 match, 1 blocked, 1 unverified |
+| #10 18:13, wider claims | 5 | 3 | 2 blocked |
+
+  Every review stopped at three recordings with two left, so the budget is not the limit. The blocked
+  claims are browser proofs: one Playwright script failed to load as a module, one page did not load
+  after setup, and agents replaced the saved setup mid-review (`changed`, then `no_setup` in the
+  worker's "Proof setup" log). Next lever: make the browser proof path reliable (a known-good
+  Playwright template run against the saved setup) rather than more budget.
+
 ### Talstack recipe, stale comments, old guests, claim states, merge prebuilds (2026-11-28)
 
 - **Talstack Prod recipe.** Its saved setup was a one-off harness for one PR's sidebar (stage 1), so
