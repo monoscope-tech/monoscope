@@ -306,9 +306,9 @@ spec = do
       -- shape that OOM-killed TimeFusion): it now shows its default window and counts need one.
       dataPoints <- renderT <$> call tr (TelemetryPage.metricsOverViewGetH mpid (Just "datapoints") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
       dataPoints `shouldContainAll` ["&amp;expand=cpu.usage", "tab=datapoints", "Last hour"]
-      points <- runTestBg frozenTime tr $ Telemetry.getDataPointsData (Telemetry.CatalogWithCounts True (addUTCTime (-1) frozenTime, addUTCTime 1 frozenTime)) mpid
+      points <- runTestBg frozenTime tr $ Telemetry.getDataPointsData (Telemetry.CatalogWithCounts (addUTCTime (-1) frozenTime, addUTCTime 1 frozenTime)) mpid
       find ((== "cpu.usage") . (.metricName)) points `shouldSatisfy` isJust
-      totals <- runTestBg frozenTime tr $ Telemetry.getUsageTotals True mpid (addUTCTime (-1) frozenTime) (addUTCTime 1 frozenTime)
+      totals <- runTestBg frozenTime tr $ Telemetry.getUsageTotals mpid (addUTCTime (-1) frozenTime) (addUTCTime 1 frozenTime)
       totals.metrics `shouldSatisfy` (>= 4)
       let export resourceMetrics = void $ OtlpServer.metricsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ defMessage & MSF.resourceMetrics .~ [resourceMetrics])
           resourceWith metric = defMessage & PMF.resource .~ mkResource key [] & PMF.scopeMetrics .~ [defMessage & PMF.metrics .~ [metric]]
@@ -648,7 +648,7 @@ spec = do
       countWhere [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND attributes___server___address = ? |] "nodup.example.com" `shouldReturn` 1
       -- A single-span trace reports its own duration (the end-time fold once ignored the first span).
       trId <- telemetryDbOne tr [sql| SELECT context___trace_id FROM otel_logs_and_spans WHERE project_id = ? AND name = 'db.query' |] (Only testPid)
-      details <- runTestBg frozenTime tr $ Telemetry.getTraceDetails tr.trATCtx.env.enableTimefusionReads testPid trId (Just frozenTime) frozenTime
+      details <- runTestBg frozenTime tr $ Telemetry.getTraceDetails testPid trId (Just frozenTime) frozenTime
       fmap (\(t, ss) -> (t.traceDurationNs > 0, length ss)) details `shouldBe` Just (True, 1)
 
     it "SDK request messages: acked, secrets redacted before storage, hashes and routes stamped at ingest, endpoints minted" \tr -> do
@@ -675,7 +675,7 @@ spec = do
       acks [("m1", encoded $ testRequestMsgs.reqMsg1 nowTxt), ("m2", encoded $ testRequestMsgs.reqMsg2 nowTxt)] `shouldReturn` ["m1", "m2"]
       drainExtractionWorker tr
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
-      endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats tr.trATCtx.env.enableTimefusionReads testPid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
+      endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats testPid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
       sort (V.toList $ (.urlPath) <$> endpoints) `shouldBe` ["/", "/api/v1/user/login"]
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
@@ -785,6 +785,7 @@ spec = do
               "CREATE FUNCTION test_tf_batch_retry() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('test.retry_tf', true) = 'on' THEN IF nextval('test_tf_batch_attempt') <= 2 THEN RAISE EXCEPTION 'TimeFusion is draining for deployment; retry on the replacement' USING ERRCODE = 'XX000'; END IF; END IF; RETURN NEW; END $$"
             , "CREATE TRIGGER test_tf_batch_retry BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_batch_retry()"
             ]
+      pgTelemetryTable tr
       withResource tr.trPool \c -> for_ (retryDDL :: [Query]) (execute_ c)
       (results, entries) <-
         withCapturedLogs tr (\logged -> withPgBackedTf logged " options='-c test.retry_tf=on'" \retrying -> forM [msgs, reverse msgs] \batch -> send retrying batch logsAttrs)
@@ -963,7 +964,7 @@ metricsQuery tr pid dataType source q = runQueryEffect tr $ Charts.queryMetrics 
 
 
 tf :: HI.DecodeResult a => TestResources -> HI.Sql -> IO a
-tf tr = runTestBg frozenTime tr . Hasql.withHasqlTimefusion True . Hasql.interp
+tf tr = runTestBg frozenTime tr . Hasql.withHasqlTimefusion . Hasql.interp
 
 
 -- | An array column's @::text@ as numbers, in both the Postgres (@{1,3,5}@) and real
@@ -1002,7 +1003,7 @@ corruptMsg ackId = (ackId, "this is not a valid protobuf payload")
 countDemoSpans :: TestResources -> Text -> IO Int
 countDemoSpans tr ackId =
   fromIntegral @Int64
-    <$> runTestBg frozenTime tr (Hasql.withHasqlTimefusion tr.trATCtx.config.enableTimefusionWrites (Hasql.interpScalar (rawSql $ "SELECT count(*)::int8 FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "' AND body::text LIKE '%valid record from " <> ackId <> "%'")))
+    <$> runTestBg frozenTime tr (Hasql.withHasqlTimefusion (Hasql.interpScalar (rawSql $ "SELECT count(*)::int8 FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "' AND body::text LIKE '%valid record from " <> ackId <> "%'")))
 
 
 -- | TF writes on, with the main and/or TimeFusion hasql pool pointed at a closed loopback
@@ -1013,14 +1014,25 @@ breakPools pgDown tfDown tr = do
       broken down pool = if down then mkHasqlPool 1 "postgresql://postgres:postgres@127.0.0.1:1/postgres" else pure pool
   pg <- broken pgDown ctx.hasqlPool
   tfPool <- broken tfDown ctx.hasqlTimefusionPool
-  pure tr{trATCtx = ctx{hasqlPool = pg, hasqlTimefusionPool = tfPool, env = ctx.env{enableTimefusionWrites = True}, config = ctx.config{enableTimefusionWrites = True}}}
+  pure tr{trATCtx = ctx{hasqlPool = pg, hasqlTimefusionPool = tfPool}}
+
+
+-- | Postgres holds no telemetry (migration 0313): the PG-backed TimeFusion below writes to a Postgres copy
+-- of TimeFusion's own @otel_logs_and_spans@, its Variant columns as jsonb.
+pgTelemetryTable :: TestResources -> IO ()
+pgTelemetryTable tr = do
+  cols <- telemetryDbQuery @_ @(Text, Text) tr "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'otel_logs_and_spans'" ()
+  let pgType c t
+        | c `elem` ["attributes", "body", "context", "errors", "events", "resource", "severity"] = "jsonb"
+        | otherwise = fromMaybe (bool (bool "text" "text[]" ("List(" `T.isPrefixOf` t)) "timestamptz" ("Timestamp" `T.isPrefixOf` t)) $ L.lookup t [("Boolean", "boolean"), ("Int32", "integer"), ("Int64", "bigint"), ("Float64", "double precision"), ("Date32", "date"), ("List(Float64)", "double precision[]"), ("List(Int64)", "bigint[]")]
+  dbExec tr (fromString $ toString $ "CREATE TABLE IF NOT EXISTS otel_logs_and_spans (" <> T.intercalate ", " ["\"" <> c <> "\" " <> pgType c t | (c, t) <- cols] <> ")") ()
 
 
 -- | A TimeFusion pool on the test DB whose connections carry @options@ (e.g. a GUC a test trigger keys on).
 withPgBackedTf :: TestResources -> ByteString -> (TestResources -> IO a) -> IO a
 withPgBackedTf tr options action = bracket (mkHasqlPool 1 $ tr.trConnStr <> options) OHasql.release \pool ->
   let ctx = tr.trATCtx
-   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, hasqlTimefusionUsesPgTypes = True, env = ctx.env{enableTimefusionWrites = True}, config = ctx.config{enableTimefusionWrites = True}}}
+   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, hasqlTimefusionUsesPgTypes = True}}
 
 
 silentTfDDL :: [Query]

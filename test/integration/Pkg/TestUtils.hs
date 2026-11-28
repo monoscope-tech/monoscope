@@ -19,7 +19,6 @@ module Pkg.TestUtils (
   withSetup,
   withTestResources,
   telemetryDbExec,
-  telemetrySource,
   clearTelemetry,
   flushTelemetry,
   telemetryDbQuery,
@@ -167,7 +166,7 @@ import Data.Default (def)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace
 import Data.Effectful.CodeReview qualified as CodeReview
-import Data.Effectful.Hasql (Hasql, SqlSource (..), TestClock, advanceTime, getTestTime, newTestClock, runHasqlPool, runHasqlPoolSynced, runMutableTime, setTestTime)
+import Data.Effectful.Hasql (Hasql, TestClock, advanceTime, getTestTime, newTestClock, runHasqlPool, runHasqlPoolSynced, runMutableTime, setTestTime)
 import Data.Effectful.LLM qualified as ELLM
 import Data.Effectful.Notify qualified
 import Data.Effectful.Sleep (runNoSleep)
@@ -924,17 +923,13 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   codeBlobCache <- newCache (Just $ TimeSpec (15 * 60) 0)
   repoListCache <- newCache (Just $ TimeSpec (10 * 60) 0)
   tp <- getGlobalTracerProvider
-  -- Parallel hasql pools sharing the same test DB. When TIMEFUSION_PG_TEST_URL
-  -- is set, point the labeled "timefusion" pool at that instance so the
-  -- dual-write path in bulkInsertOtelLogsAndSpansTF actually hits TimeFusion.
-  tfPgUrl <- lookupEnv "TIMEFUSION_PG_TEST_URL"
-  let tfCstr = maybe cstr (encodeUtf8 . toText) tfPgUrl
-      tfEnabled = isJust tfPgUrl
+  -- Telemetry lives in TimeFusion only, as in prod: the labeled "timefusion" pool and the
+  -- postgres-simple pool charts and user SQL read both point at a real one.
+  tfPgUrl <- maybe (fail "TIMEFUSION_PG_TEST_URL is unset: the suite reads a real TimeFusion (make timefusion-start)") (pure . encodeUtf8 . toText) =<< lookupEnv "TIMEFUSION_PG_TEST_URL"
   hasqlMain <- mkHasqlPool 2 cstr
   hasqlJobs <- mkHasqlPool 2 cstr
-  hasqlTf <- mkHasqlPool 2 tfCstr
-  -- What charts and user SQL read through postgres-simple: the same TimeFusion as 'hasqlTf'.
-  tfChartPool <- maybe (pure pool) (\url -> newPool $ setNumStripes (Just 1) $ defaultPoolConfig (connectPostgreSQL $ encodeUtf8 $ toText url) close 60 2) tfPgUrl
+  hasqlTf <- mkHasqlPool 2 tfPgUrl
+  tfChartPool <- newPool $ setNumStripes (Just 1) $ defaultPoolConfig (connectPostgreSQL tfPgUrl) close 60 2
   sessAndHeader <- testSessionHeader pool hasqlMain
 
   -- Load .env file for tests (to get OPENAI_API_KEY and other non-database configs)
@@ -959,16 +954,9 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           , True
           )
         Nothing -> (envConfig0, False)
-      -- Flip the flags here (not just in the override at AuthContext.config) so the
-      -- AuthContext.env slot also sees them; OtlpServer reads from .env.enableTimefusionWrites.
-      -- Telemetry lives in TimeFusion only, as in prod.
-      -- Reads are pinned for the same reason, and it is not only a routing choice: without a
-      -- real TimeFusion the labeled pool IS Postgres, so a developer .env with
-      -- ENABLE_TIMEFUSION_READS=True would have queries emit TimeFusion-only SQL (the
-      -- `variant_get` resource accessor) against Postgres, which errors outright.
       -- Bot and billing ingress verify signatures made with the test keys (signSlackBody, signDiscordPayload, BillingSpec).
       -- Tests never use a Kafka broker, whatever KAFKA_BROKERS the local .env sets.
-      envConfig = envConfig1{kafkaBrokers = [], enableTimefusionWrites = tfEnabled, enableTimefusionReads = tfEnabled, slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
+      envConfig = envConfig1{kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
   extractionWorker <- ExtractionWorker.initWorkerState envConfig.extractionWorkerShards envConfig.extractionQueueCapacity
   atomically $ writeTVar extractionWorker.acceptingBatches True
   traceSessionCache <- QueryCache.newTraceSessionCache
@@ -998,9 +986,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           hasqlMain
           hasqlJobs
           hasqlTf
-          -- With no real TF wired in, the "timefusion" pool is a plain Postgres, so it
-          -- needs the same ::uuid/::jsonb casts as the pg leg (isNothing tfPgUrl → True).
-          (isNothing tfPgUrl)
+          False
           projectCache
           logsPatternCache
           hostStatsCache
@@ -1034,8 +1020,6 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
               , enableEventsTableUpdates = True
               , enableDailyJobScheduling = False
               , processedAtCutoff = Unsafe.read "2020-01-01 00:00:00 UTC"
-              , enableTimefusionWrites = tfEnabled
-              , enableTimefusionReads = tfEnabled
               , -- Fallback values for external services (CI mode without .env)
                 -- .env values take priority if set, otherwise use test defaults
                 -- Must stay the SID in the committed golden file's name: the golden key is
@@ -1072,7 +1056,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
       , trTestClock = testClock
       }
     -- finally over mapM_ releases every pool even if an earlier release throws
-    `finally` (mapM_ OHasql.release ([hasqlMain, hasqlJobs, hasqlTf] :: [OHasql.TracedPool]) `finally` when (isJust tfPgUrl) (destroyAllResources tfChartPool))
+    `finally` (mapM_ OHasql.release ([hasqlMain, hasqlJobs, hasqlTf] :: [OHasql.TracedPool]) `finally` destroyAllResources tfChartPool)
 
 
 toServantResponse :: TestResources -> ATAuthCtx (RespHeaders a) -> IO (RespHeaders a, a)
@@ -1883,12 +1867,7 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 
 -- | Flush TimeFusion's write buffer: a scan without a project filter sees only flushed rows.
 flushTelemetry :: TestResources -> IO ()
-flushTelemetry tr = when tr.trATCtx.env.enableTimefusionReads $ telemetryDbExec tr "FLUSH" ()
-
-
--- | The source that holds telemetry.
-telemetrySource :: TestResources -> SqlSource
-telemetrySource tr = bool SqlPostgres SqlTimefusion tr.trATCtx.env.enableTimefusionReads
+flushTelemetry tr = telemetryDbExec tr "FLUSH" ()
 
 
 -- | Drop a project's telemetry. TimeFusion outlives each example's fresh Postgres, so a spec

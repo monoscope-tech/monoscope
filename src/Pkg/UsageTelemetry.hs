@@ -138,7 +138,7 @@ buildReport cfg = do
       , arch = toText Info.arch
       , counts = Counts (bucket projects) (bucket users) (bucket monitors) (bucket dashboards)
       , usage24h = Usage (bucket events) (bucket metrics)
-      , features = Features (not $ T.null cfg.openaiApiKey) (not $ T.null cfg.slackClientId) (not $ T.null cfg.githubAppId) cfg.enableTimefusionWrites
+      , features = Features (not $ T.null cfg.openaiApiKey) (not $ T.null cfg.slackClientId) (not $ T.null cfg.githubAppId) True
       }
 
 

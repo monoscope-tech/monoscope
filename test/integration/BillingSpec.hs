@@ -115,7 +115,7 @@ spec = around withTestResources do
     host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
     bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=tf_only'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
-      Right tfVerified <- call tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool, Config.env = ctx.env{Config.enableTimefusionReads = True}}} $ Onboarding.checkIntegrationGet tfOnly (Just "Javascript")
+      Right tfVerified <- call tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}} $ Onboarding.checkIntegrationGet tfOnly (Just "Javascript")
       goldenHtml "onboarding-integration-verified" tfVerified
     (integratedHeaders, integrated) <- checked Nothing
     (integrated, redirect integratedHeaders) `shouldBe` (Onboarding.ProceedToPricing pid, Header ("/p/" <> pid.toText <> "/onboarding?step=Pricing"))

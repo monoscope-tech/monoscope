@@ -803,7 +803,7 @@ runUsageAuditReport authCtx = do
            AND p.deleted_at IS NULL
       |]
   rows <- forM paid \(pid, title, plan, reported) -> do
-    ingested <- sum <$> traverse (\tbl -> Telemetry.countRowsSince tbl authCtx.env.enableTimefusionReads pid since) [[HI.sql|otel_logs_and_spans|], [HI.sql|otel_metrics|]]
+    ingested <- sum <$> traverse (\tbl -> Telemetry.countRowsSince tbl pid since) [[HI.sql|otel_logs_and_spans|], [HI.sql|otel_metrics|]]
     pure (pid, title, plan, reported, fromIntegral ingested)
   let mismatches =
         [ (pid, title, plan, reported, ingested, reported - ingested, pct)
@@ -891,7 +891,7 @@ reportProjectUsage authCtx pid =
             -- from the store": both look identical from the outside — one "Reporting usage"
             -- line and no "Usage to report" line — and they need opposite fixes.
             Log.logInfo "Counting usage" ("project_id", pid.toText, "window_start", show wStart :: Text, "window_end", show nowU :: Text)
-            (wStart,) <$> Telemetry.getUsageTotals authCtx.env.enableTimefusionReads pid wStart nowU
+            (wStart,) <$> Telemetry.getUsageTotals pid wStart nowU
       -- The demo project carries a paid plan to show paid features, but nobody is billed for it.
       case (Projects.isPaidPlan (Projects.parsePlan project.paymentPlan) && pid /= Projects.demoProjectId, nonEmptyT project.firstSubItemId) of
         -- Unbilled plans still record daily_usage: free-tier limits and the billing page read it.
@@ -1223,7 +1223,6 @@ continuityDrop dropPct minRows rows =
 tfTopProjectCounts :: Int64 -> HI.Sql -> UTCTime -> UTCTime -> ATBackgroundCtx [(Text, Int64)]
 tfTopProjectCounts topN extra s e =
   withHasqlTimefusion
-    True
     ( Hasql.interp
         [HI.sql|SELECT project_id::text, count(*)::int8 FROM otel_logs_and_spans
            WHERE timestamp >= #{s}::timestamptz AND timestamp < #{e}::timestamptz ^{extra}
@@ -1464,14 +1463,11 @@ runHourlyJob scheduledTime hour = do
   tryStep "ai-conversation-recovery" recoverFailedConversations
   tryStep "routine-template-upgrades" $ Issues.upgradeRoutineTemplates >>= \moved -> when (moved > 0) $ Log.logInfo "Upgraded routines to their templates' current versions" moved
   tryStep "metric-catalog-flush" $ Telemetry.flushMetricCatalog ctx.metricCatalogBuffer
-  tryStep "metric-catalog-reconcile" $ Telemetry.reconcileMetricCatalog ctx.env.enableTimefusionReads
+  tryStep "metric-catalog-reconcile" Telemetry.reconcileMetricCatalog
   tryStep "endpoint-shape-report" reportUnwrittenIdRules
   let oneHourAgo = addUTCTime (-3600) scheduledTime
-  -- Read from wherever telemetry is written: with Postgres writes off, the PG table is empty
-  -- and this used to schedule nothing (no hourly ReportUsage, so no free-tier meter).
   spanProjects <-
     withHasqlTimefusion
-      ctx.env.enableTimefusionReads
       ( Hasql.interp
           [HI.sql| SELECT DISTINCT project_id::text FROM otel_logs_and_spans
                     WHERE timestamp >= #{oneHourAgo}::timestamptz AND timestamp <= #{scheduledTime}::timestamptz |]
@@ -2460,17 +2456,17 @@ processProjectErrors pid errors now = do
 
 
 -- | Run an UPDATE on TimeFusion (best-effort, circuit-broken) and return its row count.
-tfExec :: (Hasql :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
+tfExec :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
 tfExec ctx sql' = do
   now <- Time.currentTime
   shouldAttempt <- liftIO $ ExtractionWorker.shouldAttemptCircuit ctx.tfCircuit now
-  if not (ctx.config.enableTimefusionWrites && shouldAttempt)
+  if not shouldAttempt
     then pure 0
     -- A deploy drain refuses every write until the replacement is ready (18–110s measured
     -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
     -- every caller's UPDATE is guarded, so a re-run is a no-op.
     else
-      tryAny (Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion True $ Hasql.interpExecute sql')
+      tryAny (Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql')
         >>= \case
           Right n -> liftIO (ExtractionWorker.recordCircuitSuccess ctx.tfCircuit) $> n
           Left e -> do
@@ -2490,13 +2486,13 @@ tfExec ctx sql' = do
 -- filter in WHERE. The window LAGS the write-hot edge (2–17 min old) so the sweep
 -- rarely touches rows the eager and drain tracks are actively writing.
 backfillSessionAttributes
-  :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
   => Config.AuthContext -> Eff es Int64
 backfillSessionAttributes ctx = do
   now <- Time.currentTime
   let windowEnd = addUTCTime (-120) now -- lag 2 min behind the write-hot edge
       windowStart = addUTCTime (-1020) now -- 17 min lookback
-  pids <- Hasql.withHasqlTimefusion ctx.env.enableTimefusionReads $ activeSessionProjects windowStart windowEnd
+  pids <- Hasql.withHasqlTimefusion $ activeSessionProjects windowStart windowEnd
   foldlM (\ !acc pid -> (acc +) <$> tfExec ctx (backfillSessionSql pid windowStart windowEnd)) 0 pids
 
 
@@ -3494,7 +3490,7 @@ newEndpointAlertsPerHour = 10
 runHostRetentionSweep :: Config.AuthContext -> Projects.ProjectId -> ATBackgroundCtx ()
 runHostRetentionSweep authCtx pid = do
   now <- Time.currentTime
-  traffic <- Endpoints.hostTrafficSince authCtx.env.enableTimefusionReads pid (addUTCTime (-(48 * 3600)) now)
+  traffic <- Endpoints.hostTrafficSince pid (addUTCTime (-(48 * 3600)) now)
   (unarchivedRaw, archivedCount) <- Endpoints.hostRetentionSweep pid traffic
   let unarchived = ordNub $ V.toList unarchivedRaw
   when (archivedCount > 0) $ Log.logInfo "Hosts auto-archived after 30 idle days" ("project_id", pid.toText, "count", archivedCount)
@@ -4848,7 +4844,7 @@ prometheusScrapeBatchLimit = 1000
 dispatchServiceMapRollups :: Config.AuthContext -> UTCTime -> ATBackgroundCtx ()
 dispatchServiceMapRollups authCtx scheduledTime = when authCtx.config.enableServiceMapRollup do
   let bucket = posixSecondsToUTCTime $ fromIntegral @Int (floor (utcTimeToPOSIXSeconds $ addUTCTime (-600) scheduledTime) `div` 300 * 300)
-  projects <- ServiceGraph.projectsWithSpansInRange authCtx.env.enableTimefusionReads bucket (addUTCTime 300 bucket)
+  projects <- ServiceGraph.projectsWithSpansInRange bucket (addUTCTime 300 bucket)
   Log.logInfo "Service-map rollup fan-out" $ AE.object ["bucket" AE..= bucket, "projects" AE..= length projects]
   failures <- enqueueEach authCtx [(pid.toText, ServiceMapRollup pid bucket) | pid <- projects]
   forM_ failures \(pid, err) ->
@@ -4863,8 +4859,8 @@ dispatchServiceMapRollups authCtx scheduledTime = when authCtx.config.enableServ
 rollUpServiceMap :: Config.AuthContext -> Projects.ProjectId -> UTCTime -> ATBackgroundCtx ()
 rollUpServiceMap authCtx pid bucket = withSpan_ "service_map.rollup" [("monoscope.project.id", OA.toAttribute pid.toText)] do
   result <- tryAny $ Hasql.retryTransientEff 120_000_000 "service-map.rollup" do
-    edges <- ServiceGraph.rollupServiceEdges authCtx.env.enableTimefusionReads pid bucket (addUTCTime 300 bucket)
-    endpointEdges <- ServiceGraph.rollupEndpointDependencyEdges authCtx.env.enableTimefusionReads pid bucket (addUTCTime 300 bucket)
+    edges <- ServiceGraph.rollupServiceEdges pid bucket (addUTCTime 300 bucket)
+    endpointEdges <- ServiceGraph.rollupEndpointDependencyEdges pid bucket (addUTCTime 300 bucket)
     ServiceGraph.upsertServiceDependencyEdges pid bucket edges
     ServiceGraph.upsertEndpointDependencyEdges pid bucket endpointEdges
     pure (length edges, length endpointEdges)
@@ -5074,7 +5070,7 @@ resolveOpenIssue pid teamIds hash ty now extra =
 
 -- | A read against TimeFusion when the project's reads are switched to it.
 tfRead :: Eff (Hasql ': ATBackgroundEffects) a -> ATBackgroundCtx a
-tfRead q = ask @Config.AuthContext >>= \c -> withHasqlTimefusion c.env.enableTimefusionReads q
+tfRead q = ask @Config.AuthContext >>= \c -> withHasqlTimefusion q
 
 
 scrapeMetrics :: PromCfg.PrometheusScrapeConfig -> ATBackgroundCtx ()
@@ -5262,7 +5258,7 @@ evaluateQueryMonitor monitor startWall = do
       lookbackMins = monitor.timeWindowMins
   freshSql <- either (throwIO . CE.ErrorCall . ("monitor KQL failed to compile: " <>) . toString) pure $ compileAlertSql monitor.projectId (monitorToInput monitor)
   start <- liftIO $ getTime Monotonic
-  results <- Hasql.withHasqlTimefusion True $ Hasql.interp (rawSql freshSql)
+  results <- Hasql.withHasqlTimefusion $ Hasql.interp (rawSql freshSql)
   end <- liftIO $ getTime Monotonic
 
   -- Missing measurements cannot establish recovery. A complete COUNT query

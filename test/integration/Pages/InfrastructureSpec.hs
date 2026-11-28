@@ -55,7 +55,6 @@ import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Servant (ServerError (..), getResponse)
 import Servant.API (ResponseHeader (..), lookupResponseHeader, parseUrlPiece)
 import System.Config (AuthContext (..))
-import System.Config qualified as Config
 import Text.Read (read)
 import Utils (formatUTC, formatUTCMicros, lookupIcon)
 
@@ -67,7 +66,7 @@ spec = do
       pid <- createTestProject tr "infrastructure"
       let page runtime namespace node image cluster = Containers.containersGetH pid runtime namespace node image cluster Nothing Nothing Nothing (Just "1")
           allContainers = page Nothing Nothing Nothing Nothing Nothing
-          inWindow from to = rowsByName <$> runTestBg frozenTime tr (containersInWindow tr.trATCtx.env.enableTimefusionReads pid (addUTCTime from frozenTime) (addUTCTime to frozenTime))
+          inWindow from to = rowsByName <$> runTestBg frozenTime tr (containersInWindow pid (addUTCTime from frozenTime) (addUTCTime to frozenTime))
           tableOf h = call tr h >>= \(Containers.ContainersPage (PageCtx _ b)) -> deferredBody b
           names h = map (.row.containerName) . V.toList . (.rows) <$> tableOf h
           hostPage = Infrastructure.hostMapGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1")
@@ -252,7 +251,7 @@ spec = do
         ingestSpanReq tr $ mkSpanRequest (T.justifyRight 32 '0' $ show i) (T.justifyRight 16 '0' $ show i) Nothing "kubernetes event" [] Nothing [] (mkResource key resource) (addUTCTime (-60) frozenTime)
       forM_ ([("clusters", clusterUid, Nothing, 2), ("pods", "same-pod", Just "scope-a", 1)] :: [(Text, Text, Maybe Text, Double)]) \(resource, name, namespace, expected) -> do
         detail <- shellHtml tr $ Infrastructure.kubernetesDetailGetH pid (Just resource) (Just name) (Just clusterUid) namespace Nothing Nothing (Just "3H")
-        logLinkCount tr pid (Just $ telemetrySource tr) detail `shouldReturn` Just expected
+        logLinkCount tr pid (Just Hasql.SqlTimefusion) detail `shouldReturn` Just expected
 
       -- The pivot reads a freshness slice at the END of the window (scanning a day's worth of
       -- datapoints cost the statement timeout), so a container gone for 3h does not linger, yet a
@@ -438,7 +437,7 @@ spec = do
 
     it "service map rollups: inferred dependencies, idempotent re-rolls, range, errors, environments, endpoint scope and the rendered page" \tr -> do
       let roll pid ts = runTestBg ts tr do
-            edges <- rollupServiceEdges tr.trATCtx.env.enableTimefusionReads pid (addUTCTime (-300) ts) (addUTCTime 300 ts)
+            edges <- rollupServiceEdges pid (addUTCTime (-300) ts) (addUTCTime 300 ts)
             upsertServiceDependencyEdges pid ts edges
             serviceGraphForRange pid Nothing (addUTCTime (-600) ts) (addUTCTime 600 ts)
           graphFor pid env = runTestBg frozenTime tr $ serviceGraphForRange pid env (addUTCTime (-600) frozenTime) (addUTCTime 600 frozenTime)
@@ -488,7 +487,7 @@ spec = do
       -- TimeFusion is shared by every example, so only these three projects are judged.
       flushTelemetry tr
       let ours = [main', errs, envs]
-      runTestBg frozenTime tr (traverse (uncurry (projectsWithSpansInRange tr.trATCtx.env.enableTimefusionReads)) [(addUTCTime (-300) frozenTime, addUTCTime 300 frozenTime), (addUTCTime (-3600) frozenTime, addUTCTime (-3300) frozenTime)])
+      runTestBg frozenTime tr (traverse (uncurry projectsWithSpansInRange) [(addUTCTime (-300) frozenTime, addUTCTime 300 frozenTime), (addUTCTime (-3600) frozenTime, addUTCTime (-3300) frozenTime)])
         >>= (`shouldBe` [L.sort ours, []])
         . map (L.sort . filter (`elem` ours))
 
@@ -513,10 +512,9 @@ spec = do
       let endpointHash = "endpoint-checkout"
           endpointHashes = [endpointHash, "endpoint-checkout-alias", "err:ignored"] :: [Text]
           relevant edges = L.sort [(e.endpointHash, e.targetKey, e.targetKind, e.reqCount, e.traceCount) | e <- edges, e.endpointHash `elem` endpointHashes]
-          tfReads = Config.enableTimefusionReads $ Config.env tr.trATCtx
-      runQueryEffect tr $ Hasql.withHasqlTimefusion tfReads $ Hasql.interpExecute_ [HI.sql| UPDATE otel_logs_and_spans SET hashes = #{endpointHashes} WHERE project_id = #{ep.toText} AND name = 'GET /checkout' |]
+      runQueryEffect tr $ Hasql.withHasqlTimefusion $ Hasql.interpExecute_ [HI.sql| UPDATE otel_logs_and_spans SET hashes = #{endpointHashes} WHERE project_id = #{ep.toText} AND name = 'GET /checkout' |]
       edges <- runTestBg frozenTime tr do
-        rolled <- rollupEndpointDependencyEdges tfReads ep (addUTCTime (-300) frozenTime) (addUTCTime 300 frozenTime)
+        rolled <- rollupEndpointDependencyEdges ep (addUTCTime (-300) frozenTime) (addUTCTime 300 frozenTime)
         upsertEndpointDependencyEdges ep frozenTime rolled
         pure rolled
       relevant edges `shouldBe` [(endpointHash, "checkout", NKService, 2, 2), ("endpoint-checkout-alias", "checkout", NKService, 2, 2)]
@@ -546,7 +544,7 @@ spec = do
         $ withSpanStatus PT.Status'STATUS_CODE_ERROR
         $ withSpanKind PT.Span'SPAN_KIND_CLIENT
         $ mkSpanRequest trId dbSid (Just coSid) "pg.query" [mkSpanEvent "exception" [] frozenTime] Nothing [mkAttr "db.system.name" "postgresql", mkAttr "db.namespace" "orders", mkAttr "db.statement" "\n    SELECT <unsafe>\n      FROM checkout\n    \n"] (svc "checkout") frozenTime
-      spans <- runTestBg frozenTime tr (Telemetry.getTraceDetailsForView tr.trATCtx.env.enableTimefusionReads pid trId (Just frozenTime) frozenTime Nothing) >>= maybe (fail "trace not found") (\(_, sps, _) -> pure sps)
+      spans <- runTestBg frozenTime tr (Telemetry.getTraceDetailsForView pid trId (Just frozenTime) frozenTime Nothing) >>= maybe (fail "trace not found") (\(_, sps, _) -> pure sps)
       sortOn (\(n, _, _) -> n) [(s.spanName, show @Text s.kind, s.status) | s <- V.toList spans]
         `shouldBe` [("GET /checkout", "Just SKServer", Just Telemetry.SSUnset), ("POST /checkout", "Just SKServer", Just Telemetry.SSUnset), ("POST checkout", "Just SKClient", Just Telemetry.SSUnset), ("pg.query", "Just SKClient", Just Telemetry.SSError)]
       html <- renderT <$> call tr (Trace.traceH pid trId (Just frozenTime) Nothing Nothing Nothing Nothing)

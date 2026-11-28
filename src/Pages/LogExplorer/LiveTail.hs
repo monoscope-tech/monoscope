@@ -47,7 +47,7 @@ import Relude
 import Servant qualified
 import Servant.API (Accept (..), MimeRender (..), addHeader)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, Mime, RespHeaders, addRespHeaders)
 import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), SseHeaders, urls)
 
@@ -168,7 +168,7 @@ liveTailRecordH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (Resp
 liveTailRecordH pid recordId timestamp = do
   _ <- Projects.sessionAndProject pid
   appCtx <- Reader.ask @AuthContext
-  Telemetry.otelRecordByProjectAndId appCtx.env.enableTimefusionReads pid (LT.storageTimestamp timestamp) recordId
+  Telemetry.otelRecordByProjectAndId pid (LT.storageTimestamp timestamp) recordId
     >>= maybe (refuse RecordNotReady) addRespHeaders
 
 

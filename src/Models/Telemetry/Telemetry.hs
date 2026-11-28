@@ -449,10 +449,10 @@ flushMetricCatalog (MetricCatalogBuffer ref) = upsertMetricMetadata . V.fromList
 -- | Rebuild recent catalog descriptors from durable raw points. This heals a
 -- process crash or a failed buffered flush without replaying telemetry. The points live in
 -- TimeFusion, the catalog in Postgres; projects deleted since keep points but get no row.
-reconcileMetricCatalog :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Eff es ()
-reconcileMetricCatalog useTf = do
+reconcileMetricCatalog :: (DB es, Labeled "timefusion" Hasql :> es) => Eff es ()
+reconcileMetricCatalog = do
   seen :: [CatalogSeen] <-
-    Hasql.withHasqlTimefusion useTf
+    Hasql.withHasqlTimefusion
       $ Hasql.interp
         [HI.sql|SELECT project_id::text, metric_name, metric_type, metric_unit, MAX(metric_description),
   COALESCE(resource___service___name, 'unknown'), COALESCE(scope_name, ''), MAX(scope_version),
@@ -687,9 +687,9 @@ mkTrace trId startOf endOf svcOf ne =
 
 -- | Fetch a trace's spans once and return both the aggregate 'Trace' and the
 -- spans, so callers rendering the waterfall don't re-query the same trace.
-getTraceDetails :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Eff es (Maybe (Trace, [OtelLogsAndSpans]))
-getTraceDetails useTf pid trId tme now = do
-  spans <- getSpanRecordsByTraceId useTf pid trId tme now Nothing
+getTraceDetails :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Eff es (Maybe (Trace, [OtelLogsAndSpans]))
+getTraceDetails pid trId tme now = do
+  spans <- getSpanRecordsByTraceId pid trId tme now Nothing
   pure $ viaNonEmpty (\ne -> (mkTrace trId (.start_time) (.end_time) spanServiceName ne, toList ne)) spans
 
 
@@ -702,9 +702,9 @@ getTraceDetails useTf pid trId tme now = do
 -- past this page, so the caller can offer the next one. The 'Trace' aggregate
 -- (span count, duration, services) describes the page, not the whole trace —
 -- it is what the header reports, and the header reports what is on screen.
-getTraceDetailsForView :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es (Maybe (Trace, V.Vector SpanRecord, Bool))
-getTraceDetailsForView useTf pid trId tme now limitM = do
-  (rows, hasMore) <- getTraceRowsWith selectTraceSpanRows (.spanId) (.parentSpanId) useTf pid trId tme now limitM
+getTraceDetailsForView :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es (Maybe (Trace, V.Vector SpanRecord, Bool))
+getTraceDetailsForView pid trId tme now limitM = do
+  (rows, hasMore) <- getTraceRowsWith selectTraceSpanRows (.spanId) (.parentSpanId) pid trId tme now limitM
   pure $ viaNonEmpty (\ne -> (mkTrace trId (.startTime) (.endTime) (resourceServiceName . unAesonTextMaybe . (.resource)) ne, V.mapMaybe (traceSpanRecord trId) (V.fromList (toList ne)), hasMore)) rows
 
 
@@ -717,9 +717,9 @@ getTraceDetailsForView useTf pid trId tme now limitM = do
 -- TimeFusion, and a caller that forgot to wrap this read looked the row up in a
 -- Postgres table that is empty in production (share links and the events API
 -- both 404'd on rows that exist).
-otelRecordByProjectAndId :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UUID.UUID -> Eff es (Maybe OtelLogsAndSpans)
-otelRecordByProjectAndId useTf pid createdAt rdId =
-  Hasql.withHasqlTimefusion useTf
+otelRecordByProjectAndId :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UUID.UUID -> Eff es (Maybe OtelLogsAndSpans)
+otelRecordByProjectAndId pid createdAt rdId =
+  Hasql.withHasqlTimefusion
     $ Hasql.interpOne
     $ [HI.sql|SELECT |]
     <> otelSpanColsSql
@@ -840,8 +840,8 @@ defaultTraceSpanPage = 300
 --
 -- Parameterized by SELECT builder and id accessors so the full-record and
 -- overlay-projection row types share one implementation.
-getTraceRowsWith :: (DB es, HI.DecodeRow a, Labeled "timefusion" Hasql :> es, Log :> es) => (Text -> UTCTime -> UTCTime -> HI.Sql -> HI.Sql) -> (a -> Maybe Text) -> (a -> Maybe Text) -> Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es ([a], Bool)
-getTraceRowsWith select spanIdOf parentIdOf useTf pid trId tme now limitM = Hasql.withHasqlTimefusion useTf do
+getTraceRowsWith :: (HI.DecodeRow a, Labeled "timefusion" Hasql :> es, Log :> es) => (Text -> UTCTime -> UTCTime -> HI.Sql -> HI.Sql) -> (a -> Maybe Text) -> (a -> Maybe Text) -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es ([a], Bool)
+getTraceRowsWith select spanIdOf parentIdOf pid trId tme now limitM = Hasql.withHasqlTimefusion do
   let baseT = fromMaybe now tme
       (start, end) = case tme of
         Nothing -> (addUTCTime (-(3 * 24 * 3600)) now, now)
@@ -1019,9 +1019,9 @@ adjacentHashEvent pid hashKey step from = case step of
 -- issue's creation for First, its last update for Recent). The anchor keeps it a narrow TF
 -- scan: a 7-day method + route search read ~6 GB per branch per issue page (#1046). Tie-broken
 -- by id for stable nav; one branch per url-path source so neither ORs across columns.
-getEndpointTraceId :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> Text -> Text -> Bool -> UTCTime -> Eff es (Maybe (Text, UTCTime))
-getEndpointTraceId useTf pid method urlPath isFirst anchor =
-  Hasql.withHasqlTimefusion useTf
+getEndpointTraceId :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> Text -> Text -> Bool -> UTCTime -> Eff es (Maybe (Text, UTCTime))
+getEndpointTraceId pid method urlPath isFirst anchor =
+  Hasql.withHasqlTimefusion
     $ Hasql.interpOne
     $ [HI.sql| SELECT context___trace_id, start_time FROM ( |]
     <> branch [HI.sql| attributes___url___path = #{urlPath} |]
@@ -1081,9 +1081,9 @@ resolveTraceOrphans pid trId fetch spanIdOf parentIdOf initial = do
 -- drawing the whole trace, so they should pass a limit generous enough to
 -- contain the span they are searching for — a render-sized page would silently
 -- anchor them on the first span instead.
-getSpanRecordsByTraceId :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es [OtelLogsAndSpans]
-getSpanRecordsByTraceId useTf pid trId tme now limitM =
-  fst <$> getTraceRowsWith selectOtelSpans (\r -> r.context >>= (.span_id)) (.parent_id) useTf pid trId tme now limitM
+getSpanRecordsByTraceId :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es [OtelLogsAndSpans]
+getSpanRecordsByTraceId pid trId tme now limitM =
+  fst <$> getTraceRowsWith selectOtelSpans (\r -> r.context >>= (.span_id)) (.parent_id) pid trId tme now limitM
 
 
 -- | How 'spanRecordInTrace' picks its span within the trace.
@@ -1130,7 +1130,7 @@ spanRecordInTrace pid trId (lo, hi) match =
 -- entire history. On the demo project (~2.4M metric rows per hour) that never returned: the
 -- page hung until TimeFusion cancelled it with @57014 statement timeout@. Unbounded
 -- aggregates are also what has OOM-killed TimeFusion before, so the type still refuses one.
-data DataPointLoad = CatalogOnly | CatalogWithCounts Bool (UTCTime, UTCTime)
+data DataPointLoad = CatalogOnly | CatalogWithCounts (UTCTime, UTCTime)
 
 
 getDataPointsData :: (DB es, Labeled "timefusion" Hasql :> es) => DataPointLoad -> Projects.ProjectId -> Eff es [MetricDataPoint]
@@ -1143,9 +1143,9 @@ getDataPointsData load pid = do
     GROUP BY metric_name |]
   case load of
     CatalogOnly -> pure catalog
-    CatalogWithCounts useTimefusion (from, to) -> do
+    CatalogWithCounts (from, to) -> do
       counts :: V.Vector (Text, Int) <-
-        Hasql.withHasqlTimefusion useTimefusion
+        Hasql.withHasqlTimefusion
           $ Hasql.interp [HI.sql| SELECT metric_name, COUNT(*)::bigint FROM otel_metrics WHERE project_id = #{pid.toText} AND timestamp BETWEEN #{from} AND #{to} GROUP BY metric_name |]
       let countByName = Map.fromList $ V.toList counts
       pure $ fmap (\m -> m{dataPointsCount = Just $ Map.findWithDefault 0 m.metricName countByName}) catalog
@@ -1217,10 +1217,10 @@ data ExemplarScope = ExemplarsOfTrace Text | ExemplarsOfMetric Text
 -- stores agree. And an exemplar's own timestamp is not its row's — a cumulative
 -- histogram re-exports a weeks-old exemplar for every bucket it has not hit since
 -- — so the window is applied again to the parsed points, not just to @timestamp@.
-metricExemplars :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> ExemplarScope -> (UTCTime, UTCTime) -> Int -> Eff es [MetricExemplar]
-metricExemplars useTimefusion pid scope (lo, hi) limit = do
+metricExemplars :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> ExemplarScope -> (UTCTime, UTCTime) -> Int -> Eff es [MetricExemplar]
+metricExemplars pid scope (lo, hi) limit = do
   rows :: V.Vector (Text, Maybe Text, Text, AE.Value) <-
-    Hasql.withHasqlTimefusion useTimefusion
+    Hasql.withHasqlTimefusion
       $ Hasql.interp
       $ [HI.sql| SELECT metric_name, resource___service___name, metric_unit, exemplars
                  FROM otel_metrics
@@ -1245,9 +1245,9 @@ metricExemplars useTimefusion pid scope (lo, hi) limit = do
 
 -- | Rows written to @tbl@ since @lastReported@. One function for both telemetry
 -- tables so the two report counters can't drift in window or routing.
-countRowsSince :: (DB es, Labeled "timefusion" Hasql :> es) => HI.Sql -> Bool -> Projects.ProjectId -> UTCTime -> Eff es Int
-countRowsSince tbl useTimefusion pid lastReported =
-  Hasql.withHasqlTimefusion useTimefusion $ Hasql.interpScalar [HI.sql| SELECT count(*)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{lastReported}|]
+countRowsSince :: Labeled "timefusion" Hasql :> es => HI.Sql -> Projects.ProjectId -> UTCTime -> Eff es Int
+countRowsSince tbl pid lastReported =
+  Hasql.withHasqlTimefusion $ Hasql.interpScalar [HI.sql| SELECT count(*)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{lastReported}|]
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
@@ -1284,8 +1284,8 @@ dayWindows start end
 -- | Billable totals for a project over @(wStart, wEnd]@ — one per metered
 -- dimension. Single helper so ReportUsage stays a 1-call site instead of
 -- juggling a query per meter.
-getUsageTotals :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es Projects.UsageTotals
-getUsageTotals useTimefusion pid wStart wEnd = do
+getUsageTotals :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es Projects.UsageTotals
+getUsageTotals pid wStart wEnd = do
   -- Both halves follow the read flag. The events query used to be hardcoded to
   -- Postgres while only metrics was routed, which was survivable until
   -- telemetry moved to TimeFusion and left `otel_logs_and_spans` empty here.
@@ -1298,7 +1298,7 @@ getUsageTotals useTimefusion pid wStart wEnd = do
   -- this window and again in the next one, which starts at `wEnd`.
   let tally tbl =
         bimapF getSum getSum $ flip foldMapM (dayWindows wStart wEnd) \(s, e) ->
-          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion useTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{s} AND timestamp <= #{e}|])
+          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{s} AND timestamp <= #{e}|])
   (eC, eB) <- tally [HI.sql|otel_logs_and_spans|]
   (mC, mB) <- tally [HI.sql|otel_metrics|]
   -- Replays are Postgres-only — projects.replay_sessions is the session index;

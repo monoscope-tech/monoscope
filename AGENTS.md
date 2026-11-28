@@ -13,9 +13,9 @@ This file provides guidance to coding agents working in this repository.
 
 Monoscope is an open-source observability platform (Haskell, GHC 9.12.2) that ingests logs, traces, and metrics via OpenTelemetry and stores them in S3-compatible storage via TimeFusion (custom time-series DB backed by PostgreSQL/TimescaleDB). Frontend is server-side rendered HTML (Lucid + HTMX) with TypeScript web components (Vite).
 
-### Storage migration: PG + TF dual-write is temporary
+### Storage: telemetry lives in TimeFusion only
 
-Telemetry is currently dual-written to both Postgres (`otel_logs_and_spans`) and TimeFusion. **The end-state is TimeFusion only** — Postgres is the legacy store and is being phased out as TF features reach parity. When designing changes that touch the dual-write path (e.g. `bulkInsertOtelLogsAndSpansTF`, ingestion durability, idempotency), bias decisions toward TF correctness and treat PG as best-effort. Don't invest in PG-side complexity (e.g. `ON CONFLICT` ceremony, PG-specific reconciliation jobs) that will be deleted with the migration.
+Logs, traces and metrics (`otel_logs_and_spans`, `otel_metrics`) are written to and read from TimeFusion only; Postgres holds app state (projects, users, monitors, issues, endpoints, the metric catalog) and no telemetry tables (migration 0313). Telemetry queries go through `withHasqlTimefusion` / the `timefusionPgPool`; there is no Postgres fallback, so don't add one. Tests read a real TimeFusion (`TIMEFUSION_PG_TEST_URL`, `make timefusion-start`); e2e seeds staging tables in its own database and copies them over with `mirrorToTf`.
 
 ## File Structure
 
@@ -462,8 +462,8 @@ Data enters via gRPC OTLP (port 4317), Google Pub/Sub, or Kafka → `ProcessMess
 
 ### Database
 
-- Primary: PostgreSQL + TimescaleDB (pg-entity + postgresql-simple)
-- Secondary: TimeFusion (S3-backed, PostgreSQL wire protocol)
+- App state: PostgreSQL + TimescaleDB (pg-entity + postgresql-simple)
+- Telemetry: TimeFusion (S3-backed, PostgreSQL wire protocol)
 - Migrations: `static/migrations/` (numbered, run on startup when `MIGRATE_AND_INITIALIZE_ON_START=True`)
 - **Migrations are append-only — never edit an applied migration.** The runner checksums each file; changing one that already ran causes a checksum mismatch that silently halts the runner mid-list, so every later migration never applies. To change schema, add a new numbered follow-up migration.
 - **Ordering is the filename, not the number — check the highest number on `master` before claiming one.** Two branches that both add `0125_*` merge cleanly and both apply, in `sort` order of the full filename (`0125_git_hosts.sql` before `0125_issue_ack_window.sql`). `0125` is already taken twice for this reason. It is only a naming hazard, not a live bug, and it is **not** fixable after the fact: renaming an applied file changes the checksum and halts the runner.

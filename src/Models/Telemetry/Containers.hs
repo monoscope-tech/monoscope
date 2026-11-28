@@ -57,7 +57,6 @@ import Models.Ids qualified as Projects
 import Models.Telemetry.ContainerTypes (ContainerRow (..), ContainerSnapshotKey, Runtime (..), Scope (..))
 import Relude
 import System.Clock (TimeSpec)
-import System.Types (DB)
 
 
 -- | Scope decides the runtime, except that a container may come from either kubeletstats or
@@ -284,22 +283,21 @@ normalizeRow r = withWorkload $ case r.imageTag of
 -- | Reuse the expensive wide metrics pivot across infrastructure views. Empty results stay
 -- uncached so a newly connected collector appears immediately on the next refresh.
 containersInWindowCached
-  :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es)
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es)
   => Cache ContainerSnapshotKey (V.Vector ContainerRow)
   -> ContainerSnapshotKey
   -> TimeSpec
   -- ^ How long this snapshot may be reused; see 'Pkg.Components.TimePicker.cacheTtl'. The
   -- pivot takes under a second over five minutes but a full minute over a day, so a single
   -- fixed expiry either serves stale hosts or expires before the page it filled has rendered.
-  -> Bool
   -> Projects.ProjectId
   -> UTCTime
   -> UTCTime
   -> Eff es (V.Vector ContainerRow)
-containersInWindowCached cache key ttl useTimefusion pid fromTime toTime =
+containersInWindowCached cache key ttl pid fromTime toTime =
   liftIO (Cache.lookup cache key)
     >>= maybe
-      (containersInWindow useTimefusion pid fromTime toTime >>= \rows -> rows <$ unless (V.null rows) (liftIO $ Cache.insert' cache (Just ttl) key rows))
+      (containersInWindow pid fromTime toTime >>= \rows -> rows <$ unless (V.null rows) (liftIO $ Cache.insert' cache (Just ttl) key rows))
       pure
 
 
@@ -342,16 +340,16 @@ freshnessWindow = 15 * 60
 -- @system.memory.usage@ one per state. Without them the row-number would keep a single
 -- arbitrary core and the pivot would read a core's idle time as the node's CPU usage.
 containersInWindow
-  :: (DB es, Labeled "timefusion" Hasql :> es)
-  => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
+  :: Labeled "timefusion" Hasql :> es
+  => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
 containersInWindow = containersWithLimit (Just containerListLimit)
 
 
 containersWithLimit
-  :: (DB es, Labeled "timefusion" Hasql :> es)
-  => Maybe Int -> Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
-containersWithLimit limitM useTimefusion pid fromTime' toTime =
-  Hasql.withHasqlTimefusion useTimefusion
+  :: Labeled "timefusion" Hasql :> es
+  => Maybe Int -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
+containersWithLimit limitM pid fromTime' toTime =
+  Hasql.withHasqlTimefusion
     $ V.fromList
     . dropShadowed
     . map normalizeRow

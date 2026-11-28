@@ -475,7 +475,7 @@ dataPointCountsGetH pid fromM toM sinceM = do
   -- required window so it can't reach the COUNT as an unbounded scan; collapsing to now..now
   -- returns no counts, which is the safe way to be wrong here.
   let (from, to, _) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
-  dataPoints <- Telemetry.getDataPointsData (Telemetry.CatalogWithCounts env.enableTimefusionReads (fromMaybe now from, fromMaybe now to)) pid
+  dataPoints <- Telemetry.getDataPointsData (Telemetry.CatalogWithCounts (fromMaybe now from, fromMaybe now to)) pid
   addRespHeaders $ DataPointCounts dataPoints
 
 
@@ -571,7 +571,7 @@ metricExemplarsGetH pid metricName fromM toM sinceM = do
   env <- (.env) <$> Reader.ask @AuthContext
   now <- Time.currentTime
   let (fromD, toD, _) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
-  exemplars <- Telemetry.metricExemplars env.enableTimefusionReads pid (Telemetry.ExemplarsOfMetric metricName) (fromMaybe (addUTCTime (-3600) now) fromD, fromMaybe now toD) exemplarPageSize
+  exemplars <- Telemetry.metricExemplars pid (Telemetry.ExemplarsOfMetric metricName) (fromMaybe (addUTCTime (-3600) now) fromD, fromMaybe now toD) exemplarPageSize
   addRespHeaders $ MetricExemplarsGet pid metricName exemplars
 
 
@@ -599,7 +599,7 @@ relatedMetricsGetH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (R
 relatedMetricsGetH pid rdId timestamp = withSpan_ "log-explorer.related-metrics" [] do
   void $ Projects.sessionAndProject pid
   env <- (.env) <$> Reader.ask @AuthContext
-  Telemetry.otelRecordByProjectAndId env.enableTimefusionReads pid timestamp rdId >>= \case
+  Telemetry.otelRecordByProjectAndId pid timestamp rdId >>= \case
     Nothing -> addRespHeaders RelatedRecordMissing
     Just record -> do
       let service = fromMaybe "" $ Telemetry.spanServiceName record
@@ -609,7 +609,7 @@ relatedMetricsGetH pid rdId timestamp = withSpan_ "log-explorer.related-metrics"
             | record.kind == Just "log" = ((record.timestamp, record.timestamp), 1800)
             | otherwise = ((record.start_time, LogItem.spanEndOrCap record), 120)
           (lo, hi) = bimap (addUTCTime (-pad)) (addUTCTime pad) subject
-      exemplars <- fold <$> forM (record.context >>= (.trace_id) >>= guarded (not . T.null)) \trId -> Telemetry.metricExemplars env.enableTimefusionReads pid (Telemetry.ExemplarsOfTrace trId) (lo, hi) exemplarPageSize
+      exemplars <- fold <$> forM (record.context >>= (.trace_id) >>= guarded (not . T.null)) \trId -> Telemetry.metricExemplars pid (Telemetry.ExemplarsOfTrace trId) (lo, hi) exemplarPageSize
       serviceMetrics <- if T.null service then pure [] else take 6 . sortOn (Down . (.lastSeen)) <$> Telemetry.getMetricChartListData pid (Just service) Nothing
       -- The charts get the same padded window the exemplar query used and shade the
       -- record's own extent (@subject@) inside it.
@@ -624,8 +624,7 @@ metricBreakdownGetH pid metricName label = metricFragmentH pid metricName Nothin
 traceH :: Projects.ProjectId -> Text -> Maybe UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> ATAuthCtx (RespHeaders TraceDetailsGet)
 traceH pid trId timestamp spanIdM nav embedM spansM = do
   env <- (.env) <$> Reader.ask @AuthContext
-  let useTf = env.enableTimefusionReads
-      embedded = isJust embedM
+  let embedded = isJust embedM
       loaded = fromMaybe Telemetry.defaultTraceSpanPage spansM
       -- Span lookup is not span rendering: nav has to FIND one span by id, so
       -- capping it at the render page would anchor the panel on the root
@@ -639,7 +638,7 @@ traceH pid trId timestamp spanIdM nav embedM spansM = do
     now <- Time.currentTime
     if isJust nav
       then do
-        spanRecords' <- V.fromList <$> Telemetry.getSpanRecordsByTraceId useTf pid trId timestamp now lookupLimit
+        spanRecords' <- V.fromList <$> Telemetry.getSpanRecordsByTraceId pid trId timestamp now lookupLimit
         let bySpanId i = V.find (\x -> (x.context >>= (.span_id)) == Just i) spanRecords'
         case (spanIdM >>= bySpanId) <|> spanRecords' V.!? 0 of
           Nothing -> addRespHeaders $ unavailable TraceEmpty
@@ -655,7 +654,7 @@ traceH pid trId timestamp spanIdM nav embedM spansM = do
         -- gateway's own timeout. Bound it so this returns a retryable state
         -- instead of a 504 — 'try' outside 'timeout', since timeout signals by
         -- throwing into this thread and an inner catch-all would swallow it.
-        res <- trySync $ timeout (env.traceViewTimeoutSecs * 1_000_000) $ Telemetry.getTraceDetailsForView useTf pid trId timestamp now (Just loaded)
+        res <- trySync $ timeout (env.traceViewTimeoutSecs * 1_000_000) $ Telemetry.getTraceDetailsForView pid trId timestamp now (Just loaded)
         let loggedUnavailable reason evt extra = unavailable reason <$ Log.logAttention evt (AE.object $ ["project_id" AE..= pid, "trace_id" AE..= trId] <> extra)
         addRespHeaders
           =<< case res of

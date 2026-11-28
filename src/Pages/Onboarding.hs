@@ -707,7 +707,7 @@ checkIntegrationGet pid languageM = act do
   -- LIMIT 1 planned every file the project ever wrote, ~78 GB per poll on prod (2026-11-25).
   seen <-
     Activation.reachedMilestone pid Activation.IngestVerified
-      ||^ (isJust @Text <$> Hasql.withHasqlTimefusion appCtx.env.enableTimefusionReads (Hasql.interpOne [HI.sql|SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-86400) now} LIMIT 1|]))
+      ||^ (isJust @Text <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql|SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-86400) now} LIMIT 1|]))
   if not seen
     then pure $ maybeToRight NoEventsYet $ AwaitingEvents pid <$> languageM
     else do

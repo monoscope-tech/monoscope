@@ -178,7 +178,7 @@ spec = around withTestResources do
     host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
     bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
-          tfOnly = tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool, Config.env = ctx.env{Config.enableTimefusionReads = True}}}
+          tfOnly = tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}}
       (posts, ()) <- runTestBgRecordingHTTP frozenTime tfOnly $ BackgroundJobs.processBackgroundJob tfOnly.trATCtx BackgroundJobs.UsageAuditReport
       T.concat [decodeUtf8 b | (_, b) <- posts] `shouldNotSatisfy` T.isInfixOf "audit-tf-only"
 
@@ -271,8 +271,7 @@ spec = around withTestResources do
       ()
     -- The drain is simulated in Postgres, so the TimeFusion pool is the Postgres pool.
     let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
-        ctx = pgAsTf{Config.config = tr.trATCtx.config{Config.enableTimefusionWrites = True}}
-    void $ runTestBg frozenTime tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec ctx [HI.sql|UPDATE tf_drain_target SET n = tf_drain_probe()|]
+    void $ runTestBg frozenTime tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_drain_target SET n = tf_drain_probe()|]
     dbOne @() @Int tr [sql|SELECT n FROM tf_drain_target|] () `shouldReturn` 1
 
 
