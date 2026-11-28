@@ -66,4 +66,4 @@ spec = do
       pem <- decodeUtf8 @Text <$> readFileBS "test/fixtures/github-app-test.pem"
       generateAppJWT "123" pem >>= \case
         Left err -> expectationFailure $ "raw PEM should be accepted: " <> toString err
-        Right _ -> pure ()
+        Right _ -> pass
