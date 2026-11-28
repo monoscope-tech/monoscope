@@ -332,14 +332,14 @@ endpointFiltersSql q =
 
 -- | A page of endpoint traffic plus the total after applying telemetry-backed filters.
 -- Endpoint identity comes from Postgres (@apis.*@); per-endpoint traffic stats come
--- from the telemetry store (TimeFusion when @useTf@), which holds no @apis.*@ tables —
+-- from TimeFusion, which holds no @apis.*@ tables —
 -- so the two are fetched separately and joined + sorted + paginated in Haskell.
 -- 'ShellOnly' skips the telemetry aggregate entirely: the page renders skeleton stat
 -- cells and defers the (seconds-long) stats fetch, mirroring 'dependenciesAndEventsCount'.
 -- Service scope cannot be counted from @apis.endpoints@: one endpoint can receive traffic
 -- from several services, so the same aggregate that builds the rows must also paginate them.
-endpointRequestStatsPageByProject :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Bool -> Projects.ProjectId -> EndpointQuery -> Eff es (V.Vector EndpointRequestStats, Int)
-endpointRequestStatsPageByProject statsMode useTf pid q = do
+endpointRequestStatsPageByProject :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Projects.ProjectId -> EndpointQuery -> Eff es (V.Vector EndpointRequestStats, Int)
+endpointRequestStatsPageByProject statsMode pid q = do
   now <- Time.currentTime
   let isOutgoing = q.direction == Outgoing
       (start, numBuckets, width) = periodWindow q.period now
@@ -360,7 +360,7 @@ endpointRequestStatsPageByProject statsMode useTf pid q = do
     if V.null endpointHashes || statsMode == ShellOnly
       then pure []
       else
-        Hasql.withHasqlTimefusion useTf
+        Hasql.withHasqlTimefusion
           $ Hasql.interp
             [HI.sql|
               WITH filtered AS (
@@ -444,8 +444,8 @@ data StatsMode = ShellOnly | WithStats
 -- | Spans are attributed to a host using the same coalesce that ProcessMessage
 -- applies at ingest to set @apis.endpoints.host@ (see 'src/ProcessMessage.hs:223'),
 -- so each row tallies only its own traffic.
-dependenciesAndEventsCount :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Bool -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
-dependenciesAndEventsCount statsMode useTf pid q = do
+dependenciesAndEventsCount :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
+dependenciesAndEventsCount statsMode pid q = do
   now <- Time.currentTime
   let windowStartSql = tsLit $ addUTCTime ((case q.since of Since24h -> -1; Since14d -> -14) * 86400) now
       (start, numBuckets, width) = periodWindow q.period now
@@ -459,7 +459,7 @@ dependenciesAndEventsCount statsMode useTf pid q = do
   tels :: [HostTelRow] <- case statsMode of
     ShellOnly -> pure []
     WithStats ->
-      Hasql.withHasqlTimefusion useTf
+      Hasql.withHasqlTimefusion
         $ Hasql.interp
           -- Host reads one flat column: every ingest path normalises the legacy semconv
           -- host attributes (net.host.name, http.host, net.peer.name) onto server.address.
@@ -541,11 +541,10 @@ setHostsArchived pid dirM op hosts =
 -- | Latest traffic per (host, outgoing) over the last 48 hours, attributed exactly as
 -- 'dependenciesAndEventsCount' attributes it (server.address, kind = client ⇒ outgoing).
 -- 48h rather than 24h so one missed daily sweep cannot lose a day of traffic.
-hostTrafficSince :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> Eff es [(Text, Bool, UTCTime)]
-hostTrafficSince useTf pid start =
+hostTrafficSince :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> Eff es [(Text, Bool, UTCTime)]
+hostTrafficSince pid start =
   map (\(h, o, ts) -> (h, o, zonedTimeToUTC ts))
     <$> Hasql.withHasqlTimefusion
-      useTf
       ( Hasql.interp
           [HI.sql|
             SELECT COALESCE(s.attributes___server___address, '') AS host,

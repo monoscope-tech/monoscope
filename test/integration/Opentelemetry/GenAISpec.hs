@@ -70,11 +70,9 @@ spec = around withTestResources do
       let (from, to) = around' now
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\c -> (c.key, c.llmCalls, c.toolCalls, c.title, c.signals)) (toList table.rows) `shouldBe` [("conv-1", 2, 1, Just "Why is checkout slow?", [LLM.Detected LLM.Truncated])]
-      -- "LLM calls" is the Explorer over the promoted gen_ai.operation.name column, on both read paths.
+      -- "LLM calls" is the Explorer over the promoted gen_ai.operation.name column.
       let llmCalls aiOnly = def{Log.query = Just $ "attributes.gen_ai.operation.name " <> bool "== null" "!= null" aiOnly, Log.from = from, Log.to = to}
-      -- The TimeFusion read path only runs where CI provides a real TimeFusion.
-      realTf <- isJust <$> lookupEnv "TIMEFUSION_PG_TEST_URL"
-      forM_ (tr : [viaTf tr | realTf]) \t -> forM_ ([(True, 5), (False, 0)] :: [(Bool, Int)]) \(aiOnly, n) -> call t (Log.logExplorerDataH pid (llmCalls aiOnly)) >>= (`shouldBe` n) . V.length . (.logsData)
+      forM_ ([(True, 5), (False, 0)] :: [(Bool, Int)]) \(aiOnly, n) -> call tr (Log.logExplorerDataH pid (llmCalls aiOnly)) >>= (`shouldBe` n) . V.length . (.logsData)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.TopicsBody topics))) <- call tr $ LLM.llmGetH pid (Just "topics") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\t -> (t.template, length t.conversations)) (toList topics.rows) `shouldBe` [("Why is checkout slow?", 1)]
       -- A plain-language signal: one judge call over the day's conversations, matches shown as pills and a facet.
@@ -141,10 +139,8 @@ spec = around withTestResources do
       chat (1 :: Int) 7200 >> chat 2 60
       -- A tool span in the same trace that does not repeat the conversation id is still its row.
       emit 3 30 "execute_tool search" [("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", "search")]
-      listed tr{trATCtx = tr.trATCtx{env = tr.trATCtx.env{enableTimefusionReads = False}}} `shouldReturn` [("conv-h", 2, 1, 1)]
       -- TimeFusion reads go through its llm_1h tier (whole hours) and raw edges.
-      realTf <- isJust <$> lookupEnv "TIMEFUSION_PG_TEST_URL"
-      when realTf $ listed (viaTf tr) `shouldReturn` [("conv-h", 2, 1, 1)]
+      listed tr `shouldReturn` [("conv-h", 2, 1, 1)]
 
     it "prices Pi's durable sessions from pi-otel: one conversation per routine run, input counted with its cache" \tr -> do
       pid <- createTestProject tr "Pi"
@@ -202,8 +198,3 @@ spec = around withTestResources do
 -- | An explicit window around the ingested spans, which carry real timestamps.
 around' :: UTCTime -> (Maybe Text, Maybe Text)
 around' t = (Just $ toText $ iso8601Show $ addUTCTime (-3600) t, Just $ toText $ iso8601Show $ addUTCTime 3600 t)
-
-
--- | The same resources reading through TimeFusion.
-viaTf :: TestResources -> TestResources
-viaTf tr = tr{trATCtx = tr.trATCtx{env = tr.trATCtx.env{enableTimefusionReads = True}}}

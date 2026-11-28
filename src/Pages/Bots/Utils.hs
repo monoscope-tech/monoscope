@@ -23,7 +23,7 @@ import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, runErrorNoCallStack, throwError)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
-import Effectful.Reader.Static (Reader, ask)
+import Effectful.Reader.Static (Reader)
 import Effectful.Time qualified as Time
 import Lucid hiding (for_)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
@@ -247,9 +247,8 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
 -- | Issue context shared by HTTP previews and durable agent execution.
 buildIssuePrompt :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Issues.Issue -> UTCTime -> Eff es Text
 buildIssuePrompt pid issue now = do
-  useTf <- (.env.enableTimefusionReads) <$> ask @AuthContext
   errorM <- bool (pure Nothing) (ErrorPatterns.getErrorPatternByHash pid issue.endpointHash) (issue.issueType == Issues.RuntimeException)
-  (traceDataM, spans) <- maybe (pure (Nothing, V.empty)) (fetchTrace useTf) errorM
+  (traceDataM, spans) <- maybe (pure (Nothing, V.empty)) fetchTrace errorM
   alertContextM <- case Issues.issuePayload issue of
     Just (Issues.QueryAlertP alertData) -> do
       let twoDaysAgo = addUTCTime (-172800) now
@@ -276,10 +275,10 @@ buildIssuePrompt pid issue now = do
       , buildAIContext issue errorM traceDataM spans alertContextM
       ]
   where
-    fetchTrace useTf err =
+    fetchTrace err =
       fromMaybe (Nothing, V.empty) <$> runMaybeT do
         tId <- hoistMaybe err.recentTraceId
-        (trData, spans) <- MaybeT $ Telemetry.getTraceDetails useTf pid tId (Just $ zonedTimeToUTC err.updatedAt) now
+        (trData, spans) <- MaybeT $ Telemetry.getTraceDetails pid tId (Just $ zonedTimeToUTC err.updatedAt) now
         pure (Just trData, V.fromList spans)
     buildAIContext iss errM trDataM spans alertContextM =
       unlines

@@ -997,7 +997,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         if null services
           then pure []
           else
-            Hasql.withHasqlTimefusion ctx.env.enableTimefusionReads
+            Hasql.withHasqlTimefusion
               $ Hasql.interp
               $ rawSql
               $ "SELECT resource___service___name, coalesce(resource___deployment___environment___name, ''), count(*)::bigint, count(*) FILTER (WHERE "

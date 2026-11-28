@@ -204,14 +204,12 @@ data EnvConfig = EnvConfig
   , s3SecretKey :: Text
   , s3Region :: Text
   , enableReplayService :: Bool
-  , enableTimefusionReads :: Bool
   , uptimeProbeRegion :: Text
   -- ^ The probe location this node checks uptime from (a 'Models.Apis.Uptime.regions' code).
   , enableServiceMapRollup :: Bool
   -- ^ Runs the 5-minute service-dependency rollup. Off by default: the rollup is the only
   -- place a span self-join runs against TimeFusion, which is the query shape that has
   -- OOM-killed it before, so it gets a staged rollout rather than shipping on.
-  , enableTimefusionWrites :: Bool
   , geoipDbPath :: Text
   -- ^ A MaxMind-format @.mmdb@ (DB-IP City Lite in prod, IPinfo, MaxMind GeoLite2) used to place every
   -- ingested span and log by its @client.address@ when the SDK sent no @geo.*@. Empty disables the lookup.
@@ -378,9 +376,6 @@ instance DefConfig EnvConfig where
       , enableKafkaDeadLetterService = True
       , enableOtlpGrpcService = True
       , geoipDbPath = ""
-      , -- Telemetry lives in TimeFusion; Postgres keeps app state.
-        enableTimefusionReads = True
-      , enableTimefusionWrites = True
       , extractionWorkerShards = 4
       , extractionQueueCapacity = 64
       , drainFlushBatchSize = 1000

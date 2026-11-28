@@ -29,7 +29,7 @@ import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), 
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Relude
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
 import Utils (drawerRowAttrs_, faSprite_, formatBytes, formatFixedCommas, kqlQuoted, showFFloat')
 import Web.Links
@@ -103,7 +103,7 @@ mkWindow fromParam toParam sinceParam = (\now -> TimePicker.mkTimeWindow now fro
 infraSnapshot :: Projects.ProjectId -> TimePicker.TimeWindow -> ATAuthCtx (V.Vector ContainerRow)
 infraSnapshot pid window = do
   appCtx <- Reader.ask @AuthContext
-  containersInWindowCached appCtx.infrastructureCache (pid, window.fromQuery, window.toQuery, window.sinceQuery) (TimePicker.cacheTtl window) appCtx.env.enableTimefusionReads pid window.fromTime window.toTime
+  containersInWindowCached appCtx.infrastructureCache (pid, window.fromQuery, window.toQuery, window.sinceQuery) (TimePicker.cacheTtl window) pid window.fromTime window.toTime
 
 
 infrastructureBW :: Projects.ProjectId -> Text -> TimePicker.TimeWindow -> BWConfig -> BWConfig

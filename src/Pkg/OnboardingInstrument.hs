@@ -373,7 +373,7 @@ ensureActiveApiKey encKey pid = do
 
 -- | Emit a real OTLP/HTTP trace span using the project's API key against Monoscope's own
 -- /v1/traces endpoint, then verify the span is readable in otel_logs_and_spans.
-sendAndVerifyTestSpan :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es) => AuthContext -> Projects.ProjectId -> Text -> Text -> Text -> UTCTime -> Eff es (Either Text UTCTime)
+sendAndVerifyTestSpan :: (IOE :> es, Labeled "timefusion" Hasql.Hasql :> es) => AuthContext -> Projects.ProjectId -> Text -> Text -> Text -> UTCTime -> Eff es (Either Text UTCTime)
 sendAndVerifyTestSpan ctx pid apiKey repoName stack now = do
   let traceUrl = hostPath ctx.config.hostUrl "/v1/traces"
       ns = fromIntegral (round (utcTimeToPOSIXSeconds now * 1_000_000_000) :: Integer) :: Word64
@@ -416,7 +416,7 @@ sendAndVerifyTestSpan ctx pid apiKey repoName stack now = do
             then pure $ Left $ "OTLP ingest returned HTTP " <> show code
             else do
               found :: Maybe Text <-
-                Hasql.withHasqlTimefusion ctx.env.enableTimefusionReads
+                Hasql.withHasqlTimefusion
                   $ Hasql.interpOne [HI.sql| SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} LIMIT 1 |]
               pure $ maybe (Left "Span accepted by ingest, waiting for storage visibility") (const $ Right now) found
 

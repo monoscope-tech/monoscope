@@ -18,7 +18,7 @@ import Hasql.Decoders qualified as HD
 import Hasql.DynamicStatements.Snippet (toPreparableStatement)
 import Models.Ids qualified as Projects
 import Pkg.Parser.Expr qualified as ParserExpr
-import System.Types (ATBaseCtx, useTfReads)
+import System.Types (ATBaseCtx)
 
 
 -- | Run a bounded @GROUP BY@ on TimeFusion's @otel_logs_and_spans@ for one
@@ -62,8 +62,7 @@ facetsFallback pid field fromT toT
             (,)
               <$> HD.column (HD.nonNullable HD.text)
               <*> HD.column (HD.nonNullable HD.int8)
-      useTf <- useTfReads
-      rows <- Hasql.withHasqlTimefusion useTf $ Hasql.statement () (toPreparableStatement snippet (HD.rowList rowDecoder))
+      rows <- Hasql.withHasqlTimefusion $ Hasql.statement () (toPreparableStatement snippet (HD.rowList rowDecoder))
       let values =
             AE.toJSON
               [AE.object ["value" AE..= v, "count" AE..= c] | (v, c) <- rows]

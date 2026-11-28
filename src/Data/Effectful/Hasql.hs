@@ -37,7 +37,6 @@ module Data.Effectful.Hasql (
   oneTx,
   executeTx,
   withHasqlTimefusion,
-  withLabeled,
 
   -- * Test clock
   TestClock,
@@ -364,10 +363,10 @@ isQueryRejection code msg =
     || (code == "XX000" && any (`T.isInfixOf` msg) ["Arrow error: Cast error", "Schema error", "Error during planning", "SQL error"])
 
 
--- | TimeFusion plans named prepared statements before seeing parameters, missing partition
--- pruning and cache admission. PostgreSQL still needs preparation for parameter inference.
-interpTimefusion :: (HI.DecodeResult a, Hasql :> es, Labeled "timefusion" Hasql :> es) => Bool -> HI.Sql -> Eff es a
-interpTimefusion useTf = withHasqlTimefusion useTf . statement () . HI.interp (not useTf)
+-- | Unprepared: TimeFusion plans named prepared statements before seeing parameters, missing
+-- partition pruning and cache admission.
+interpTimefusion :: (HI.DecodeResult a, Labeled "timefusion" Hasql :> es) => HI.Sql -> Eff es a
+interpTimefusion = withHasqlTimefusion . statement () . HI.interp False
 
 
 -- | Run a query expecting at most one row.
@@ -455,18 +454,8 @@ labeledTransaction
 labeledTransaction name iso mode tx = labeledSession name mempty (TxS.transaction iso mode (guardWriteTx mode tx))
 
 
--- | Generic helper: route an effect through a labelled variant when a flag is on.
-withLabeled
-  :: forall name e es a
-   . (Labeled name e :> es, e :> es)
-  => Bool -> Eff (e ': es) a -> Eff es a
-withLabeled cond q = if cond then labeled @name @e q else subsume q
-
-
-withHasqlTimefusion
-  :: (Hasql :> es, Labeled "timefusion" Hasql :> es)
-  => Bool -> Eff (Hasql ': es) a -> Eff es a
-withHasqlTimefusion = withLabeled @"timefusion" @Hasql
+withHasqlTimefusion :: Labeled "timefusion" Hasql :> es => Eff (Hasql ': es) a -> Eff es a
+withHasqlTimefusion = labeled @"timefusion" @Hasql
 
 
 -- | Exponential backoff schedule shared by the write ('retryHasqlWrite') and

@@ -74,7 +74,7 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
-import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done, useTfReads)
+import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
@@ -273,7 +273,7 @@ wholeHourWindow = 6 * 3600
 -- | The window's units, one per trace. A window of six hours or more starts on its hour: its oldest
 -- partial hour would otherwise be read raw on every refresh, and a week back that is a 10-60s scan
 -- of cold storage (2026-11-22's burst).
-windowUnits :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> TimePicker.TimeWindow -> Eff es [Unit]
+windowUnits :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> TimePicker.TimeWindow -> Eff es [Unit]
 windowUnits pid window = tierUnits pid start window.toTime
   where
     start = if diffUTCTime window.toTime window.fromTime >= wholeHourWindow then toHour floor window.fromTime else window.fromTime
@@ -284,10 +284,10 @@ windowUnits pid window = tierUnits pid start window.toTime
 -- declares it (timefusion @schemas/otel_logs_and_spans.yaml@, pinned there by
 -- @the_llm_list_routes_to_its_tier@), and only with literal bounds, so nothing here is a parameter.
 -- A trace-less record keys by its conversation, so two sessions' logs are not one unit.
-tierUnits :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Unit]
+tierUnits :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Unit]
 tierUnits pid from to =
   -- One unit per trace: a trace's spans that do not repeat its conversation id are its rows too.
-  M.elems . M.fromListWith (flip (<>)) . map ((\u -> (u.unit, u)) . unit) <$> Hasql.withHasqlTimefusion True (Hasql.interp (rawSql query))
+  M.elems . M.fromListWith (flip (<>)) . map ((\u -> (u.unit, u)) . unit) <$> Hasql.withHasqlTimefusion (Hasql.interp (rawSql query))
   where
     micros t = show @Text (floor (utcTimeToPOSIXSeconds t * 1e6) :: Int64)
     ops = T.intercalate ", " . map (\o -> "'" <> o <> "'")
@@ -372,10 +372,9 @@ data TierRow = TierRow Text (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) 
 
 
 -- | A conversation's spans with their attributes, oldest first, for the transcript and timeline.
-selectCalls :: (DB es, Labeled "timefusion" Hasql :> es, Reader AuthContext :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Int64 -> [Text] -> Eff es [Call]
+selectCalls :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Int64 -> [Text] -> Eff es [Call]
 selectCalls pid from to limit units = do
-  tf <- useTfReads
-  Hasql.withHasqlTimefusion tf
+  Hasql.withHasqlTimefusion
     $ Hasql.interp
       [HI.sql|
       SELECT id::text, COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false), COALESCE(name, '') AS span_name, resource___service___name,

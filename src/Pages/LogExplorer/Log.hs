@@ -551,10 +551,10 @@ facetChoice f (FacetValue val count) =
 -- to the first @traceCap@ distinct traces, and exclude the rows already in hand.
 -- Shared by 'buildLogResult' and 'apiLogExpandH' — the two pages that render a tree.
 childSpansFor
-  :: (DB es, Labeled "timefusion" Hasql :> es, Time.Time :> es)
-  => Bool -> Projects.ProjectId -> [Text] -> Int -> HM.HashMap Text Int -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector (V.Vector AE.Value) -> Eff es [V.Vector AE.Value]
-childSpansFor useTf pid addCols traceCap colIdxMap window rows =
-  LogQueries.selectChildSpansAndLogs useTf pid addCols traceIds seedSpanIds window alreadyLoadedIds
+  :: (Labeled "timefusion" Hasql :> es, Time.Time :> es)
+  => Projects.ProjectId -> [Text] -> Int -> HM.HashMap Text Int -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector (V.Vector AE.Value) -> Eff es [V.Vector AE.Value]
+childSpansFor pid addCols traceCap colIdxMap window rows =
+  LogQueries.selectChildSpansAndLogs pid addCols traceIds seedSpanIds window alreadyLoadedIds
   where
     colOf k v = lookupVecTextByKey v colIdxMap k
     alreadyLoadedIds = V.mapMaybe (colOf "id") rows
@@ -568,8 +568,8 @@ childSpansFor useTf pid addCols traceCap colIdxMap window rows =
 -- The time window is re-derived from the returned page's own first/last timestamps,
 -- so only @sinceM@ (the relative-range token) is needed here. Only an events result is
 -- spans to nest; an aggregate's rows come back as they are, naming the chart that draws them.
-buildLogResult :: (DB es, Labeled "timefusion" Hasql :> es, Time.Time :> es) => Bool -> Bool -> ResultShape -> Projects.ProjectId -> UTCTime -> Maybe Text -> [Text] -> [Text] -> (V.Vector (V.Vector AE.Value), [Text], Int) -> Eff es LogResult
-buildLogResult useTf withChildren' shape pid now sinceM addCols removeCols (requestVecs, colNames, resultCount') = do
+buildLogResult :: (Labeled "timefusion" Hasql :> es, Time.Time :> es) => Bool -> ResultShape -> Projects.ProjectId -> UTCTime -> Maybe Text -> [Text] -> [Text] -> (V.Vector (V.Vector AE.Value), [Text], Int) -> Eff es LogResult
+buildLogResult withChildren' shape pid now sinceM addCols removeCols (requestVecs, colNames, resultCount') = do
   let colIdxMap = listToIndexHashMap colNames
       colOf k v = lookupVecTextByKey v colIdxMap k
       reqLastCreatedAtM = colOf "timestamp" =<< (requestVecs V.!? (V.length requestVecs - 1))
@@ -579,7 +579,7 @@ buildLogResult useTf withChildren' shape pid now sinceM addCols removeCols (requ
   childSpansList <-
     if not withChildren || V.length requestVecs > 100
       then pure [] -- Skip expensive child span fetch for large result sets; traces load lazily on detail view
-      else childSpansFor useTf pid addCols 50 colIdxMap (fromDD, toDD) requestVecs
+      else childSpansFor pid addCols 50 colIdxMap (fromDD, toDD) requestVecs
   let synthRows = if withChildren then synthesizeOrphanHeaders colIdxMap requestVecs else V.empty
       requestVecsAug = synthRows <> requestVecs
       rawLogsData = V.map (V.map capRowValue) (requestVecsAug <> V.fromList childSpansList)
@@ -618,7 +618,7 @@ buildLogResult useTf withChildren' shape pid now sinceM addCols removeCols (requ
 -- | Standalone query function for the v1 API events endpoint. Returns a
 -- JSON-shaped 400 (@{"error": {code, message, field?, suggestion?, details?}}@)
 -- for parse/query errors instead of raw Hasql/SQL.
-queryEvents :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log.Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
+queryEvents :: (DB es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log.Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
 queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttributesM environmentM serviceM = do
   now <- Time.currentTime
   let queryInput = fromMaybe "" queryM
@@ -629,9 +629,8 @@ queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttr
       -- trace-tree rows include synth headers + descendants.
       hasKqlLimit = any (\case TakeCommand{} -> True; _ -> False) queryAST
       queryAST' = if hasKqlLimit then queryAST else queryAST <> [TakeCommand (min defaultQueryLimit (fromMaybe 100 limitM))]
-  enableTfReads <- useTfReads
   -- Default to exact-match (no trace expansion); UI passes True via apiLogH.
-  either (refuse . translateQueryError) (buildLogResult enableTfReads (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
+  either (refuse . translateQueryError) (buildLogResult (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
     =<< LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM
 
 
@@ -893,7 +892,7 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         Left err -> Log.logAttention "log-explorer.data query failed" (AE.object ["project_id" AE..= pid.toText, "source" AE..= fromMaybe "spans" q.source, "error" AE..= err]) $> (Just (sanitizeBackendError err), emptyTable)
         Right t -> pure (Nothing, t)
   -- UI always wants the trace-tree context; the API/CLI defaults off.
-  lr <- buildLogResult authCtx.env.enableTimefusionReads True (either (const Events) resultShape parsed) pid now q.since addCols removeCols tableData
+  lr <- buildLogResult True (either (const Events) resultShape parsed) pid now q.since addCols removeCols tableData
   -- One microsecond, not one millisecond: the page bound is inclusive, so a larger
   -- step skips every row in the gap. See LogQueries.cursorEpsilon.
   let lastFM = LogQueries.nudgeCursorBy (negate LogQueries.cursorEpsilon) =<< lr.cursor
@@ -1001,7 +1000,7 @@ logPatternsH pid queryM' sinceM fromM toM sourceM pTargetM skipM = do
   case parseQueryToAST (maybeToMonoid queryM') of
     Left err -> Log.logInfo "Log explorer patterns: rejected invalid KQL query" err >> addRespHeaders (PatternsView 0 V.empty False 0)
     Right queryAST -> do
-      (total, rows) <- LogQueries.fetchLogPatterns authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
+      (total, rows) <- LogQueries.fetchLogPatterns pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
       addRespHeaders $ PatternsView total (V.fromList rows) (fromMaybe 0 skipM == 0) baseHourEpoch
 
 
@@ -1017,7 +1016,7 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
       -- An unrecognised sort_by (stale shared link, hand-edited URL) falls back to the
       -- default rather than 400-ing; the parse exists so a new dropdown option can't
       -- silently land here.
-      (summ, total, rows) <- Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
+      (summ, total, rows) <- Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
       addRespHeaders $ SessionsView total (V.fromList rows) summ
 
 
@@ -1616,13 +1615,13 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
 
   queryAST <- either (refuse . KqlInvalid) pure (parseQueryToAST (maybeToMonoid queryM))
 
-  (rows, cols) <- LogQueries.fetchEventExamples authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
+  (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 
   let hasMore = V.length rows > limitN
       shown = V.take limitN rows
       colIdxMap = listToIndexHashMap cols
   childSpansList <- case expandKind of
-    LogQueries.ExpandSession _ -> childSpansFor authCtx.env.enableTimefusionReads pid [] 100 colIdxMap (fromD, toD) shown
+    LogQueries.ExpandSession _ -> childSpansFor pid [] 100 colIdxMap (fromD, toD) shown
     LogQueries.ExpandPattern _ -> pure []
   let rawLogsData = shown <> V.fromList childSpansList
       (logsData, traces) = buildTraceTree colIdxMap (V.length shown) rawLogsData

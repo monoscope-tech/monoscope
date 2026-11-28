@@ -22,7 +22,7 @@ import Pkg.DeriveUtils (bulkActionSlug)
 import Pkg.OpenApi qualified as OpenApi
 import Pkg.QueryCache qualified as QueryCache
 import Relude hiding (ask, asks)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Logging (logAttention, logWarn)
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, addTriggerEvent, successToast)
 import Utils (countNoun, faSprite_)
@@ -57,7 +57,7 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
       skip = fromMaybe 0 skipM
       hostQuery = Endpoints.HostQuery{direction = outgoingM, archived = showArchived, sort = sortV, skip, since = filterV, period, service = session.service}
   -- Bump the tag when HostEvents' JSON changes: the shared table outlives a deploy (v2: direction).
-  hostsAndEvents <- withStatsCache appCtx.hostStatsCache "hostStats:v2:" (pid, hostQuery) statsMode \mode -> Endpoints.dependenciesAndEventsCount mode appCtx.env.enableTimefusionReads pid hostQuery
+  hostsAndEvents <- withStatsCache appCtx.hostStatsCache "hostStats:v2:" (pid, hostQuery) statsMode \mode -> Endpoints.dependenciesAndEventsCount mode pid hostQuery
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
   currTime <- Time.currentTime
@@ -293,13 +293,12 @@ endpointListGetH pid pageM perPageM _layoutM filterTM hostM currentTabM sortM pe
       periodT = display period
       sortV = bool Endpoints.SortEvents Endpoints.SortName (currentSort `elem` ["-name", "+name"])
   appCtx <- ask @AuthContext
-  let useTf = appCtx.env.enableTimefusionReads
-      endpointQuery = Endpoints.EndpointQuery{direction, archived, host = hostParam, search = searchM, sort = sortV, page, perPage, period, service = session.service}
+  let endpointQuery = Endpoints.EndpointQuery{direction, archived, host = hostParam, search = searchM, sort = sortV, page, perPage, period, service = session.service}
       -- Same shell/deferred/memoise dance as apiCatalogH: the telemetry aggregate takes
       -- seconds, so the first paint renders skeletons and HTMX re-fetches with stats=true.
       -- Row-only responses (load-more, search) can't defer, so they always carry stats.
       statsMode = if statsM == Just "true" || isJust loadMoreM || isJust searchM then Endpoints.WithStats else Endpoints.ShellOnly
-  (endpointStats, totalCount) <- withStatsCache appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) statsMode \mode -> Endpoints.endpointRequestStatsPageByProject mode useTf pid endpointQuery
+  (endpointStats, totalCount) <- withStatsCache appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) statsMode \mode -> Endpoints.endpointRequestStatsPageByProject mode pid endpointQuery
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
   let endpointsUrl pageM' perPageM' = urls.endpointListGet pid pageM' perPageM' Nothing (Just currentFilterTab) (Just host) (Just currentTabT) (Just currentSort) (Just periodT) Nothing Nothing

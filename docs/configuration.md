@@ -30,7 +30,6 @@ Monoscope can be configured through:
 | `MIGRATE_AND_INITIALIZE_ON_START` | Run migrations on startup | True | No |
 | `MIGRATIONS_DIR` | Path to migration files | /app/static/migrations/ | No |
 | `TIMEFUSION_PG_URL` | [TimeFusion](https://github.com/monoscope-tech/timefusion) connection string; telemetry (logs, traces, metrics) is written to and read from it | - | Yes |
-| `ENABLE_TIMEFUSION_READS` / `ENABLE_TIMEFUSION_WRITES` | Read and write telemetry through TimeFusion | True | No |
 
 Example DATABASE_URL:
 ```

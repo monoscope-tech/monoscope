@@ -26,7 +26,7 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
+import Pages.BodyWrapper (PageCtx (..))
 import Pages.Endpoints qualified as ApiCatalog
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (AesonText (..))
@@ -35,7 +35,6 @@ import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.TestUtils
 import ProcessMessage qualified
 import Relude.Unsafe qualified as Unsafe
-import System.Config (AuthContext (..), EnvConfig (..))
 import Text.Printf (printf)
 import Utils (toXXHash)
 
@@ -141,7 +140,7 @@ spec = around withTestResources do
         | (path, times, _, _) <- paths
         , (i, ts) <- zip [1 :: Int ..] times
         ]
-    drainExtractionWorker tr{trATCtx = tr.trATCtx{env = tr.trATCtx.env{enableTimefusionReads = True}, config = tr.trATCtx.config{enableTimefusionWrites = True}}}
+    drainExtractionWorker tr
     void $ runAllBackgroundJobs frozenTime tr.trATCtx
     -- Evidence only counts from the issue's own hour, and the sweep only takes notified (or
     -- day-old) issues, so pin discovery's real issue rather than a synthetic one.
@@ -317,7 +316,7 @@ spec = around withTestResources do
             (rowId, pid.toText, at, at, at, e.urlPath, e.host, service :: Maybe Text, e.hash)
           where
             at = addUTCTime (fromIntegral (-60 * minsAgo :: Int)) frozenTime
-        page q = map (.urlPath) . V.toList . fst <$> runTestBg frozenTime tr (Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats tr.trATCtx.env.enableTimefusionReads pid q)
+        page q = map (.urlPath) . V.toList . fst <$> runTestBg frozenTime tr (Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid q)
         query srt hostM = Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = hostM, search = Nothing, sort = srt, page = 0, perPage = 10, period = Endpoints.Window7d, service = Nothing}
     insertEndpoints tr [endpoint pid "GET" "paginate.example" ("/p" <> show i) | i <- [1 .. 12 :: Int]]
     pages <- forM @[] ["0", "1", "2"] \p -> endpointsPage tr pid (Just (p, "5")) (Just "paginate.example")
@@ -330,9 +329,9 @@ spec = around withTestResources do
     insertEndpoints tr [alpha, beta]
     traffic alpha (Just "catalog-scope-alpha") 0
     traffic beta (Just "catalog-scope-beta") 0
-    (endpointRowsQ, endpointTotal) <- runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats tr.trATCtx.env.enableTimefusionReads pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortName, page = 0, perPage = 1, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
+    (endpointRowsQ, endpointTotal) <- runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortName, page = 0, perPage = 1, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     (map (.urlPath) (V.toList endpointRowsQ), endpointTotal) `shouldBe` (["/alpha"], 1)
-    hostRows <- runTestBg frozenTime tr $ Endpoints.dependenciesAndEventsCount Endpoints.WithStats tr.trATCtx.env.enableTimefusionReads pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
+    hostRows <- runTestBg frozenTime tr $ Endpoints.dependenciesAndEventsCount Endpoints.WithStats pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     map (.host) hostRows `shouldBe` ["scope-alpha.example"]
 
     -- "Alphabetical" was a silent no-op falling through to traffic order; /zebra has 9x the traffic.

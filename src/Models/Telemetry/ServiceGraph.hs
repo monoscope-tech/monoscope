@@ -659,10 +659,10 @@ endpointSliceRowsToEdges rows =
 -- Rows with an unparseable @project_id@ are dropped rather than failing the tick: the span
 -- store's column is text, and one malformed value must not cost every other project its
 -- bucket.
-projectsWithSpansInRange :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> UTCTime -> UTCTime -> Eff es [Projects.ProjectId]
-projectsWithSpansInRange useTf lo hi =
+projectsWithSpansInRange :: Labeled "timefusion" Hasql :> es => UTCTime -> UTCTime -> Eff es [Projects.ProjectId]
+projectsWithSpansInRange lo hi =
   fmap (mapMaybe (idFromText @"project"))
-    $ Hasql.withHasqlTimefusion useTf
+    $ Hasql.withHasqlTimefusion
     $ Hasql.interp
       [HI.sql|
       SELECT DISTINCT project_id
@@ -677,10 +677,10 @@ projectsWithSpansInRange useTf lo hi =
 --
 -- @ORDER BY COUNT(*)@ rather than the ordinal @ORDER BY 6@: DataFusion rejects an ordinal
 -- that points at an aggregate.
-rollupServiceEdges :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [RollupEdge]
-rollupServiceEdges useTf pid lo hi =
+rollupServiceEdges :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [RollupEdge]
+rollupServiceEdges pid lo hi =
   fmap sliceRowsToEdges
-    $ Hasql.withHasqlTimefusion useTf
+    $ Hasql.withHasqlTimefusion
     $ Hasql.interp
       [HI.sql|
       ^{rollupSpans mempty pid lo hi}
@@ -765,10 +765,10 @@ inferredTargetSql =
 -- scheduled raw-span join as the service map; endpoint pages read the compact Postgres
 -- result instead of repeating it for every tab visit.  Error hashes share the span's
 -- @hashes@ array, so they must be excluded before exploding endpoint identity.
-rollupEndpointDependencyEdges :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [EndpointRollupEdge]
-rollupEndpointDependencyEdges useTf pid lo hi =
+rollupEndpointDependencyEdges :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [EndpointRollupEdge]
+rollupEndpointDependencyEdges pid lo hi =
   fmap endpointSliceRowsToEdges
-    $ Hasql.withHasqlTimefusion useTf
+    $ Hasql.withHasqlTimefusion
     $ Hasql.interp
       [HI.sql|
       ^{rollupSpans hashesCol pid lo hi}

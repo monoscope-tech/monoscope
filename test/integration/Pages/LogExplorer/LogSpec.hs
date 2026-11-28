@@ -59,7 +59,7 @@ import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.QueryParam.Record (RecordParam)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Server qualified as Server
 import Text.Read (read)
 import Utils (toXXHash)
@@ -446,6 +446,15 @@ spec = do
     -- The query editor underlines exactly what this returns, so the positions are the contract.
     -- Saved queries use the raw ___ column names (92 in production); metrics queries are judged
     -- against the metrics table; summarize aliases are real names downstream.
+    it "eventTimestampComparison_comparesInstantsOnTimeFusion: events[*] timestamps filter against ago() (#1118)" \tr -> do
+      pid <- createTestProject tr "event-timestamps"
+      key <- createTestAPIKey tr pid "event-ts"
+      now <- getTestTime tr.trTestClock
+      ingestTraceWithException tr key "GET /event-ts" "TypeError" "boom" "at checkout" (addUTCTime (-120) now)
+      let rows q = V.length . (.logsData) <$> explorerRows tr pid def{Log.query = Just q, Log.since = Just "1H"}
+      rows "events[*].event_time > ago(1h)" `shouldReturn` 1
+      rows "events[*].event_time > ago(1m)" `shouldReturn` 0
+
     it "query validation locates unknown fields and syntax errors under the query's own source" \tr -> do
       let metricsQ = "metric_name == \"redis.commands\" | summarize avg(value) by bin_auto(timestamp)"
       results <- forM ([(Just "kind == \"log\"", Nothing), (Just "kind == \"a\" and attribut contains \"x\"", Nothing), (Just "attributes contains ddd", Nothing), (Just metricsQ, Just "metrics"), (Just metricsQ, Nothing), (Just "context___trace_id != null and resource___service___name == \"api\"", Nothing), (Just "context___trace_ix != null", Nothing), (Nothing, Nothing), (Just "level == \"ERROR\" | summarize count() by kind | where count_ > 1", Nothing)] :: [(Maybe Text, Maybe Text)]) \(q, src) ->
@@ -570,7 +579,7 @@ spec = do
       let patTags = ["pat:abcd1234"] :: [Text]
           spanName = "GET /api/pattern-expand" :: Text
       runQueryEffect tr
-        $ Hasql.withHasqlTimefusion tr.trATCtx.env.enableTimefusionReads
+        $ Hasql.withHasqlTimefusion
         $ Hasql.interpExecute_ [HI.sql| UPDATE otel_logs_and_spans SET hashes = #{patTags} WHERE project_id = #{pid.toText} AND name = #{spanName} |]
       let expand key =
             call tr (Log.apiLogExpandH pid (Just "pattern") (Just key) Nothing Nothing (stamp (-60)) Nothing (stamp 60)) <&> \case
@@ -691,28 +700,29 @@ spec = do
     -- empty range; and a failed partial-hit delta still advanced `cached_to`, leaving a permanent
     -- hole between the old and new watermark.
     -- No telemetry here: charts read Postgres, the store a spec can break by renaming its table.
-    it "chart cache failures: errors surface, the watermark holds, nothing is cached; empty successes are cached and advance" \(chartsOnPostgres -> tr) -> do
+    it "chart cache failures: errors surface, the watermark holds, nothing is cached; empty successes are cached and advance" \tr -> do
       let countQ = "summarize count(*) by bin_auto(timestamp)"
           times@(_, t1, t2) = (addUTCTime (-1800) baseTime, baseTime, addUTCTime 1800 baseTime)
-          unscoped = runQueryEffect tr $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just testPid) (Just countQ) Nothing Nothing (Just (timeAt (-1800))) (Just (timeAt 1800)) Nothing Nothing []
+          broken = withoutTelemetry tr
+          unscoped t = runQueryEffect t $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just testPid) (Just countQ) Nothing Nothing (Just (timeAt (-1800))) (Just (timeAt 1800)) Nothing Nothing []
       clearAllTestData tr
       ((\r -> (r.error, V.length r.dataset)) <$> queryMetrics tr "totally_made_up_column == \"x\" | summarize count(*) by bin_auto(timestamp)" (timeAt (-1800)) (timeAt 1800)) `shouldReturn` (Just "Unknown field \"totally_made_up_column\"", 0)
-      ((.error) <$> withoutTelemetryTable tr (queryMetrics tr countQ (timeAt (-1800)) (timeAt 1800))) `shouldReturn` Just "Table not found"
+      ((.error) <$> queryMetrics broken countQ (timeAt (-1800)) (timeAt 1800)) `shouldReturn` Just "Table not found"
       dbOne @_ @Int tr [sql|SELECT count(*)::int FROM query_cache WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
       key <- seedCache tr countQ times
-      ((.error) <$> withoutTelemetryTable tr unscoped) `shouldReturn` Just "Table not found"
+      ((.error) <$> unscoped broken) `shouldReturn` Just "Table not found"
       cachedToFor tr key `shouldReturn` Just t1
       -- A delta that succeeds with no rows is not a failure: the watermark advances.
-      _ <- unscoped
+      _ <- unscoped tr
       cachedToFor tr key `shouldReturn` Just t2
       -- Empty history is a result too, reused without telemetry; a stored error is never served.
       clearAllTestData tr
-      let hourly = queryMetrics tr "summarize count(*) by bin(timestamp, 1h)" (timeAt 0) (timeAt 3600)
+      let hourly t = queryMetrics t "summarize count(*) by bin(timestamp, 1h)" (timeAt 0) (timeAt 3600)
           outcome r = (r.error, r.dataset)
-      (outcome <$> hourly) `shouldReturn` (Nothing, V.empty)
-      (outcome <$> withoutTelemetryTable tr hourly) `shouldReturn` (Nothing, V.empty)
+      (outcome <$> hourly tr) `shouldReturn` (Nothing, V.empty)
+      (outcome <$> hourly broken) `shouldReturn` (Nothing, V.empty)
       dbExec tr [sql|UPDATE query_cache SET cached_data = jsonb_set(cached_data, '{error}', '"old failure"') WHERE project_id = ?|] (Only testPid)
-      (outcome <$> hourly) `shouldReturn` (Nothing, V.empty)
+      (outcome <$> hourly tr) `shouldReturn` (Nothing, V.empty)
 
     it "chart cache scope and streaming: compiler changes and service scope change keys, shared cache expires, streams survive closed connections and slow queries" \tr -> do
       -- Results cached under the old jsonpath predicate must not answer the new compiler's query.
@@ -972,8 +982,9 @@ clearAllTestData :: TestResources -> IO ()
 clearAllTestData tr = clearCache tr >> telemetryDbExec tr [sql|DELETE FROM otel_logs_and_spans WHERE project_id = ?|] (Only testPid)
 
 
-chartsOnPostgres :: TestResources -> TestResources
-chartsOnPostgres tr = tr{trATCtx = tr.trATCtx{timefusionPgPool = tr.trATCtx.pool}}
+-- | Chart reads go to Postgres, which holds no telemetry tables: every telemetry query fails.
+withoutTelemetry :: TestResources -> TestResources
+withoutTelemetry tr = tr{trATCtx = tr.trATCtx{timefusionPgPool = tr.trATCtx.pool}}
 
 
 -- | Datasets, headers and stats all agree.
@@ -1001,12 +1012,6 @@ cachedToFor tr key = fmap fromOnly . listToMaybe <$> dbQuery tr [sql|SELECT cach
 
 
 -- | The parser accepts the query while the database cannot run it; the table is restored even on failure.
-withoutTelemetryTable :: TestResources -> IO a -> IO a
-withoutTelemetryTable tr = E.bracket_ (rename "otel_logs_and_spans" "chart_test_unavailable") (rename "chart_test_unavailable" "otel_logs_and_spans")
-  where
-    rename a b = dbExec tr (fromString $ "ALTER TABLE " <> a <> " RENAME TO " <> b) ()
-
-
 -- Live tail fixtures.
 otherPid :: Projects.ProjectId
 otherPid = UUIDId (UUID.fromWords 0 0 0 99)

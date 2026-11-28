@@ -24,7 +24,7 @@ import Pkg.DeriveUtils (liveProjectSql, unAesonTextMaybe)
 import Relude
 import Servant (err404)
 import System.Config (AuthContext (..))
-import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addRespHeaders, useTfReads)
+import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addRespHeaders)
 import Utils (copyToClipboardAttr_)
 
 
@@ -43,8 +43,7 @@ data ShareView
 shareLinkPostH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> Maybe ShareEvents.ShareKind -> ATAuthCtx (RespHeaders ShareLinkPost)
 shareLinkPostH pid eventId createdAt reqTypeM = do
   (sess, _) <- Projects.sessionAndProject pid
-  useTf <- useTfReads
-  _ <- Telemetry.otelRecordByProjectAndId useTf pid createdAt eventId `whenNothingM` throwError err404
+  _ <- Telemetry.otelRecordByProjectAndId pid createdAt eventId `whenNothingM` throwError err404
   -- Random on purpose, not genUUID: the test interpreter restarts its static sequence per
   -- effect run, and ShareSpec creates a second link via apiShareLinkCreate — the same
   -- deterministic id twice is a share_events pkey collision.
@@ -118,14 +117,13 @@ shareLinkGetH sid = do
   where
     resolveBody :: UTCTime -> ShareRow -> ATBaseCtx ShareView
     resolveBody now row = do
-      useTf <- useTfReads
-      Telemetry.otelRecordByProjectAndId useTf row.pid row.eventCreatedAt row.eventId >>= \case
+      Telemetry.otelRecordByProjectAndId row.pid row.eventCreatedAt row.eventId >>= \case
         Nothing -> pure ShareMissing
         Just anchor -> do
           let isTrace = row.eventType /= ShareEvents.ShareLog
           breakdownM <- runMaybeT do
             tid <- hoistMaybe $ guard isTrace *> Telemetry.traceIdOf anchor
-            (traceItem, spans) <- MaybeT $ Telemetry.getTraceDetails useTf row.pid tid (Just row.eventCreatedAt) now
+            (traceItem, spans) <- MaybeT $ Telemetry.getTraceDetails row.pid tid (Just row.eventCreatedAt) now
             pure $ PTelemetry.tracePage row.pid traceItem (V.mapMaybe Telemetry.convertOtelLogsAndSpansToSpanRecord (V.fromList spans)) Nothing
           pure $ ShareLive row.hoursLeft breakdownM (LogItem.expandedItemView row.pid anchor Nothing Nothing) (guard isTrace *> sessionIdOf anchor <&> (sid,row.pid,))
 
@@ -143,8 +141,7 @@ shareReplaySessionGetH sid sessionId = do
   now <- Time.currentTime
   row <- resolveShare sid now `whenNothingM` throwError err404
   when (row.hoursLeft <= 0 || row.eventType == ShareEvents.ShareLog) $ throwError err404
-  useTf <- useTfReads
-  anchor <- Telemetry.otelRecordByProjectAndId useTf row.pid row.eventCreatedAt row.eventId `whenNothingM` throwError err404
+  anchor <- Telemetry.otelRecordByProjectAndId row.pid row.eventCreatedAt row.eventId `whenNothingM` throwError err404
   when (sessionIdOf anchor /= Just sessionId) $ throwError err404
   -- Unauthenticated surface: a share link must die with its project, so this
   -- asks for an ACTIVE one rather than any row bearing the id.

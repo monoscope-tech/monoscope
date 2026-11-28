@@ -153,7 +153,7 @@ import Relude hiding (ask, id)
 import Servant (Capture, Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam, QueryParam', ReqBody, ServerT, Strict, addHeader, (:-), (:>))
 import Servant.OpenApi (HasOpenApi (..), toOpenApi)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATBaseCtx, ApiPrincipal (..), useTfReads)
+import System.Types (ATBaseCtx, ApiPrincipal (..))
 import Utils (hostPath)
 import Web.ApiTypes hiding (count)
 import Web.FacetsFallback (facetsFallback)
@@ -906,7 +906,7 @@ data ShareLinkCreated = ShareLinkCreated
 apiShareLinkCreate :: Projects.ProjectId -> ShareLinkCreate -> ATBaseCtx ShareLinkCreated
 apiShareLinkCreate pid req = do
   authCtx <- ask @AuthContext
-  _ <- notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId authCtx.env.enableTimefusionReads pid req.eventCreatedAt req.eventId
+  _ <- notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId pid req.eventCreatedAt req.eventId
   shareId <- UUID.genUUID
   ShareEvents.createShareLink shareId pid req.eventId (fromMaybe ShareEvents.ShareRequest req.eventType) req.eventCreatedAt
   let url = hostPath authCtx.config.hostUrl $ "share/r/" <> UUID.toText shareId
@@ -1146,9 +1146,8 @@ enrichIssue pid issue = case Issues.issuePayload issue of
         case epM >>= \ep -> (,zonedTimeToUTC ep.updatedAt) <$> ep.recentTraceId of
           Nothing -> pure (withData rd')
           Just (trId, ts) -> do
-            useTf <- useTfReads
             now <- Time.currentTime
-            synth <- synthStackFromSpans trId <$> Telemetry.getSpanRecordsByTraceId useTf pid trId (Just ts) now Nothing
+            synth <- synthStackFromSpans trId <$> Telemetry.getSpanRecordsByTraceId pid trId (Just ts) now Nothing
             pure $ withData rd'{Issues.stackTrace = synth}
   _ -> pure issue
 
@@ -1491,5 +1490,4 @@ apiFacets pid sinceM fromM toM fieldM = do
 -- timestamp). Returns 404 when the event is not found.
 apiEventGet :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATBaseCtx AE.Value
 apiEventGet pid eid ts = do
-  useTf <- useTfReads
-  AE.toJSON <$> (notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId useTf pid ts eid)
+  AE.toJSON <$> (notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId pid ts eid)

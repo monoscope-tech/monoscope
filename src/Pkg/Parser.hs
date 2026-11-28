@@ -813,8 +813,8 @@ resultShape ast = case listToMaybe [(aggs, by) | SummarizeCommand aggs by <- ast
 -- still takes its deltas over its own points in the shared series source;
 -- the attribute goes through the metrics variant accessor. Nothing
 -- is coalesced to 0, so a bin missing the denominator series is NULL, not 0:
--- >>> let ratio = "metrics | summarize hits = rateif(value, attributes.tier == \"day\"), total = rate(value) by bin(timestamp, 1m) | extend pct = 100.0 * hits / total"
--- >>> let chartSelect c = either id (T.strip . T.takeWhile (/= '\n') . T.strip . maybeToMonoid . (.finalSummarizeQuery) . snd) (parseQueryToComponents c ratio)
+-- >>> let rateRatioQ = "metrics | summarize hits = rateif(value, attributes.tier == \"day\"), total = rate(value) by bin(timestamp, 1m) | extend pct = 100.0 * hits / total"
+-- >>> let chartSelect c = either id (T.strip . T.takeWhile (/= '\n') . T.strip . maybeToMonoid . (.finalSummarizeQuery) . snd) (parseQueryToComponents c rateRatioQ)
 -- >>> chartSelect cfg
 -- "SELECT extract(epoch from time_bucket('1 minutes', timestamp))::integer, 'value', (((100.0 * sum(CASE WHEN variant_to_json(attributes)->>'tier' = 'day' THEN __rate_value END)::float) / NULLIF(sum(__rate_value)::float, 0)))::float AS pct"
 --

@@ -658,18 +658,18 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     ingestMetric tr monitorKey [] [] "timefusion.mem_buffer.oldest_bucket_age_seconds" 42 now
     let (monitorQuery, decoder) = Widget.chartQuery (widgetOf Widget.WTTimeseries "Query Results"){Widget.query = Just "metrics | where metric_name == \"timefusion.mem_buffer.oldest_bucket_age_seconds\" | summarize max(value)"}
     monitorQuery `shouldBe` Just "metrics | where metric_name == \"timefusion.mem_buffer.oldest_bucket_age_seconds\" | summarize max(value) by bin_auto(timestamp)"
-    monitor <- runQueryEffect tr $ Charts.queryMetrics (Just $ telemetrySource tr) (Just decoder) (Just testPid) monitorQuery Nothing (Just "1H") Nothing Nothing Nothing Nothing []
+    monitor <- runQueryEffect tr $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just decoder) (Just testPid) monitorQuery Nothing (Just "1H") Nothing Nothing Nothing Nothing []
     (monitor.error, V.toList (monitor.dataset >>= V.catMaybes . V.drop 1)) `shouldBe` (Nothing, [42])
-    runQueryEffect tr (Charts.queryMetricsStream (Just $ telemetrySource tr) (Just decoder) (Just testPid) monitorQuery Nothing (Just "1H") Nothing Nothing Nothing Nothing []) >>= (`completesWith` monitor)
+    runQueryEffect tr (Charts.queryMetricsStream (Just Hasql.SqlTimefusion) (Just decoder) (Just testPid) monitorQuery Nothing (Just "1H") Nothing Nothing Nothing Nothing []) >>= (`completesWith` monitor)
 
     -- Source selection, variables and blank time params agree across both transports.
     let query = Just "where metric_name == \"{{var-metric}}\" | summarize max(value) by bin_auto(timestamp)"
         params = [("var-metric", Just "timefusion.mem_buffer.oldest_bucket_age_seconds")]
         from = Just $ toText $ iso8601Show $ addUTCTime (-3600) now
         to = Just $ toText $ iso8601Show now
-    prepared <- runQueryEffect tr $ Charts.queryMetrics (Just $ telemetrySource tr) (Just decoder) (Just testPid) query Nothing (Just "") from to (Just "metrics") Nothing params
+    prepared <- runQueryEffect tr $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just decoder) (Just testPid) query Nothing (Just "") from to (Just "metrics") Nothing params
     (prepared.error, V.toList (prepared.dataset >>= V.catMaybes . V.drop 1)) `shouldBe` (Nothing, [42])
-    runQueryEffect tr (Charts.queryMetricsStream (Just $ telemetrySource tr) (Just decoder) (Just testPid) query Nothing (Just "") from to (Just "metrics") Nothing params) >>= (`completesWith` prepared)
+    runQueryEffect tr (Charts.queryMetricsStream (Just Hasql.SqlTimefusion) (Just decoder) (Just testPid) query Nothing (Just "") from to (Just "metrics") Nothing params) >>= (`completesWith` prepared)
 
     -- A variable's `source: postgres` must reach /chart_data, or apis.endpoints is planned on TimeFusion.
     (.error) <$> call tr (addRespHeaders =<< Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just testPid) Nothing (Just "select hash::text, method || ' ' || url_path from apis.endpoints where project_id='{{project_id}}' limit 5") (Just "24H") Nothing Nothing Nothing Nothing []) `shouldReturn` Nothing
@@ -733,7 +733,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     ingestTrace tr theirs "GET /tenant-scope" frozenTime
     let own = "project_id='" <> testPid.toText <> "'"
         run source q = fmap (\rs -> ordNub [v | row <- V.toList rs, AE.String v <- V.toList row]) <$> runQueryEffect tr (LogQueries.executeSecuredQuery testPid (LogQueries.SecuredSql source q) 100)
-    let telemetry = telemetrySource tr
+    let telemetry = Hasql.SqlTimefusion
     do
       for_
         [ "SELECT project_id::text FROM otel_logs_and_spans WHERE " <> own <> " OR TRUE"
@@ -743,16 +743,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
         \q -> run telemetry q `shouldReturn` Right [testPid.toText]
       run telemetry ("WITH otel_logs_and_spans AS (SELECT * FROM otel_logs_and_spans) SELECT project_id::text FROM otel_logs_and_spans WHERE " <> own <> " OR TRUE") >>= (`shouldSatisfy` either (const True) (== [testPid.toText]))
 
-    -- Every statement a template ships must still scope, and on Postgres a tenant CTE read
-    -- twice must inline rather than materialize a full-project scan.
+    -- Every statement a template ships must still scope.
     templates <- DashboardModel.readDashboardsFromDisk "static/public/dashboards"
     let fill = fillQueryTemplate SqlTemplate (variablePresets def testPid.toText Nothing Nothing [] frozenTime <> Map.fromList [("query_ast_filters", "TRUE"), ("table_sort", "1")])
         statements = [(fromMaybe "" d.file, s) | d <- templates, s <- mapMaybe (.sql) (DashboardModel.allWidgets d) <> [c.statement | v <- fold d.variables, Just c <- [v.sql]] <> [c.statement | k <- fold d.constants, Just c <- [k.sql]]]
     statements `shouldSatisfy` (not . null)
     [(file, s, postgres) | (file, s) <- statements, postgres <- [True, False], isLeft (LogQueries.scopeUserSql postgres testPid (fill s))] `shouldBe` []
-    scoped <- either (fail . toString) pure $ LogQueries.scopeUserSql True testPid "SELECT count(*) FROM otel_logs_and_spans a WHERE timestamp > now() - interval '1 hour' AND EXISTS (SELECT 1 FROM otel_logs_and_spans b WHERE b.timestamp > now() - interval '1 hour')"
-    plan <- dbQuery tr (fromString $ toString $ "EXPLAIN " <> scoped) ()
-    [l | Only l <- plan, "CTE Scan" `T.isInfixOf` l] `shouldBe` ([] :: [Text])
 
     -- /chart_data ran whatever SQL the browser sent; a viewer may run only server-signed SQL.
     let clientSql = "SELECT 'x'::text FROM otel_logs_and_spans WHERE project_id='" <> testPid.toText <> "' LIMIT 1"
@@ -761,11 +757,10 @@ spec = around withTestResources $ describe "Dashboard widgets" do
         chart source ps = toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just source) (Just Charts.DTText) (Just testPid) Nothing (Just clientSql) (Just "24H") Nothing Nothing Nothing Nothing ps
         signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.env.apiKeyEncryptionSecretKey testPid [] (Just clientSql) Nothing)]
     original <- dbOne tr "SELECT permission FROM projects.project_members WHERE project_id = ? AND user_id = ?" (testPid, userId)
-    for_ [Hasql.SqlPostgres, Hasql.SqlTimefusion] \source -> do
-      (.error) <$> chart source [] `shouldReturn` Nothing
-      E.bracket_ (setPermission ProjectMembers.PView) (setPermission (original :: ProjectMembers.Permissions)) do
-        E.try @E.SomeException (chart source []) >>= (`shouldSatisfy` isLeft)
-        (.error) <$> chart source signed `shouldReturn` Nothing
+    (.error) <$> chart Hasql.SqlTimefusion [] `shouldReturn` Nothing
+    E.bracket_ (setPermission ProjectMembers.PView) (setPermission (original :: ProjectMembers.Permissions)) do
+      E.try @E.SomeException (chart Hasql.SqlTimefusion []) >>= (`shouldSatisfy` isLeft)
+      (.error) <$> chart Hasql.SqlTimefusion signed `shouldReturn` Nothing
 
     -- Dashboard variables reached widget SQL verbatim, so a quote ended the literal and the rest ran
     -- as SQL; and request params merged after the server presets could re-point `project_id`.
@@ -868,7 +863,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
 
   it "table widgets sort on the server and resource tables group on the telemetry store" \tr' -> do
     now <- getTestTime tr'.trTestClock
-    let backends = [telemetrySource tr']
+    let backends = [Hasql.SqlTimefusion]
         cell i value
           | i == (0 :: Int) = AE.String value
           | T.null value = AE.Null
@@ -911,7 +906,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
 
     -- Through the dashboard JSON API, with a client sort that cannot inject SQL.
     dashId <- newDashboard tr' "" "Container table API"
-    void $ toBaseServantResponse tr' $ Api.apiDashboardWidgetUpsert testPid dashId containers{Widget.id = Just "containers", Widget.dbSource = Just $ telemetrySource tr'}
+    void $ toBaseServantResponse tr' $ Api.apiDashboardWidgetUpsert testPid dashId containers{Widget.id = Just "containers", Widget.dbSource = Just Hasql.SqlTimefusion}
     tableKey <- createTestAPIKey tr' testPid "container-table"
     for_
       [ (name, metric, value, stamp)
@@ -1010,7 +1005,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- demo guest replayed the page's signed Apdex SQL with their own SQL as {{const-endpointFilter}}.
     let Dashboards.DashboardGet _ _ _ _ pageParams = tabDashboard full
     apdex <- maybe (fail "no signed const-endpointFilter SQL") pure $ find (\w -> isJust w.sqlSig && maybe False (T.isInfixOf "{{const-endpointFilter}}") w.sql) (renderedWidgets $ tabDashboard full)
-    let apdexAs consts = Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTFloat) (Just testPid) Nothing apdex.sql (Just "24H") Nothing Nothing Nothing Nothing (("sql_sig", apdex.sqlSig) : selected <> consts)
+    let apdexAs consts = Routes.chartsDataGetH (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just testPid) Nothing apdex.sql (Just "24H") Nothing Nothing Nothing Nothing (("sql_sig", apdex.sqlSig) : selected <> consts)
         pageConsts = filter (T.isPrefixOf "const-" . fst) pageParams
     setRole tr testPid ProjectMembers.PView
     (.error) <$> call tr (addRespHeaders =<< apdexAs pageConsts) `shouldReturn` Nothing

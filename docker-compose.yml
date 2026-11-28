@@ -105,8 +105,6 @@ services:
       - DATABASE_URL=host=timescaledb user=postgres password=postgres dbname=monoscope port=5432 sslmode=disable
       # Telemetry lives in TimeFusion; Postgres keeps projects, users, monitors and other app state.
       - TIMEFUSION_PG_URL=postgresql://postgres:postgres@timefusion:5432/postgres
-      - ENABLE_TIMEFUSION_READS=True
-      - ENABLE_TIMEFUSION_WRITES=True
       - PORT=8080
       - GRPC_PORT=4317
       - MIGRATIONS_DIR=/opt/monoscope/static/migrations/

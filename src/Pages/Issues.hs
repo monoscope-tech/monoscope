@@ -159,7 +159,7 @@ import Servant (Header, Headers, NoContent (..), ServerError (errBody), addHeade
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.IO.Error (userError)
 import System.Logging qualified as Log
-import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast, useTfReads)
+import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast)
 import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (parseQueryParamMaybe)
@@ -423,7 +423,6 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
   (sess, project, bw) <- mkPageCtx pid
   issueM <- fetchIssue
   now <- Time.currentTime
-  useTf <- useTfReads
   let baseBwconf = bw{pageTitle = "Issues", menuItem = Just "Issues"}
   case issueM of
     Nothing ->
@@ -503,7 +502,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
               Just (ApiChanges.SpanSchema _) -> pure Nothing
               -- Recent looks near now, then near creation: triage (ack, archive) bumps updated_at.
               _ -> do
-                let near = Telemetry.getEndpointTraceId useTf pid d.endpointMethod d.endpointPath isFirst
+                let near = Telemetry.getEndpointTraceId pid d.endpointMethod d.endpointPath isFirst
                     created = zonedTimeToUTC issue.createdAt
                 if isFirst then near created else near now >>= maybe (near created) (pure . Just)
             Just (Issues.QueryAlertP _) -> pure Nothing
@@ -548,7 +547,6 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
       tracedSession <- enriching "replay_session_id" $ flip foldMapM mTraceRef \(tId, tTs) ->
         listToMaybe @Text
           <$> Hasql.interpTimefusion
-            useTf
             [HI.sql| SELECT attributes___session___id FROM otel_logs_and_spans
                     WHERE project_id = #{pid.toText}
                       AND timestamp BETWEEN #{addUTCTime (-300) tTs} AND #{addUTCTime 300 tTs}
@@ -592,12 +590,11 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
 issueStepGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Telemetry.EventStep -> Maybe EventRef -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 issueStepGetH pid issueId dirM current = do
   _ <- Projects.sessionAndProject pid
-  useTf <- useTfReads
   issueM <- Issues.selectIssueById pid issueId
   from <- maybe Time.currentTime (pure . (.at)) current
   nextM <-
     join . join <$> forM (issueHashKey =<< issueM) \key ->
-      tryWithin (Just 5_000_000) "ISSUE_STEP" ["issue_id" AE..= issueId] $ Hasql.withHasqlTimefusion useTf $ Telemetry.adjacentHashEvent pid key (fromMaybe Telemetry.Older dirM) from
+      tryWithin (Just 5_000_000) "ISSUE_STEP" ["issue_id" AE..= issueId] $ Hasql.withHasqlTimefusion $ Telemetry.adjacentHashEvent pid key (fromMaybe Telemetry.Older dirM) from
   pure $ addHeader ((urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing (uncurry EventRef <$> nextM <|> current)) NoContent
 
 
@@ -647,7 +644,7 @@ issueSampleGetH pid issueId sinceM fromM toM = do
       result <-
         tryWithin (Just 5_000_000) "ISSUE_SAMPLE" ["issue_id" AE..= issueId]
           $ liftIO
-          $ withResource (if appCtx.env.enableTimefusionReads then appCtx.timefusionPgPool else appCtx.pool) \conn -> do
+          $ withResource appCtx.timefusionPgPool \conn -> do
             previous <- PG.query_ conn "SHOW statement_timeout" :: IO [PG.Only Text]
             case previous of
               [PG.Only previousTimeout] ->
@@ -2983,7 +2980,7 @@ issueActivityGetH projectId issueId traceIdM traceTsM = do
         (Just $ env.traceViewTimeoutSecs * 1_000_000)
         "ISSUE_JOURNEY_FETCH"
         ["issue_id" AE..= issueId, "trace_id" AE..= tId]
-        (Telemetry.getTraceDetailsForView env.enableTimefusionReads projectId tId (Just tTs) now Nothing)
+        (Telemetry.getTraceDetailsForView projectId tId (Just tTs) now Nothing)
   users <- Projects.usersByIds (V.fromList $ ordNub $ mapMaybe (.createdBy) activities)
   addRespHeaders IssueActivityFeed{projectId, issueId, now, activities, users = Map.fromList $ map (\u -> (u.id, u)) users, journey}
 

@@ -46,7 +46,7 @@ import Pages.GenAIMessages qualified as LLM
 import Pkg.DeriveUtils (unAesonTextMaybe)
 import Pkg.ErrorFingerprint qualified as EF
 import Relude
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Tracing (withSpan_)
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
 import Utils
@@ -95,9 +95,9 @@ expandAPIlogItemH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> Maybe Text ->
 expandAPIlogItemH pid rdId timestamp _ tabM subtabM partial = withSpan_ "log-explorer.detail" [] do
   _ <- Projects.sessionAndProject pid
   authCtx <- Effectful.Reader.Static.ask @AuthContext
-  let tf = Hasql.withHasqlTimefusion authCtx.env.enableTimefusionReads
+  let tf = Hasql.withHasqlTimefusion
       renderItem item aptSpan full = addRespHeaders $ if partial then DetailTabExpanded pid item aptSpan (fromMaybe "tab-raw" tabM) subtabM else full
-  Telemetry.otelRecordByProjectAndId authCtx.env.enableTimefusionReads pid timestamp rdId >>= \case
+  Telemetry.otelRecordByProjectAndId pid timestamp rdId >>= \case
     Nothing -> addRespHeaders $ ItemDetailedNotFound "Record not found"
     Just record
       | record.kind == Just "log" -> renderItem record Nothing (LogItemExpanded pid record tabM)

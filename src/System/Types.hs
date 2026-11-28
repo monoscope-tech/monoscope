@@ -26,7 +26,6 @@ module System.Types (
   effToHandler,
   atAuthToBase,
   atAuthToBaseTest,
-  useTfReads,
   ApiPrincipal (..),
   Done (..),
   Refused (..),
@@ -160,10 +159,6 @@ type ATAuthCtx =
 
 
 -- | Whether reads go to TimeFusion rather than the legacy Postgres store.
-useTfReads :: Effectful.Reader.Static.Reader AuthContext :> es => Eff es Bool
-useTfReads = (.env.enableTimefusionReads) <$> Effectful.Reader.Static.ask @AuthContext
-
-
 atAuthToBase :: Headers '[Header "Set-Cookie" SetCookie] Sessions.Session -> ATAuthCtx a -> ATBaseCtx a
 atAuthToBase sessionWithCookies page =
   page
