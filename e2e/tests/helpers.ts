@@ -43,7 +43,8 @@ const tfDefaults: Record<string, (row: Record<string, unknown>) => unknown> = {
 const tfRequired = { otel_logs_and_spans: ['date', 'summary'], otel_metrics: ['date', 'ingested_at', 'metric_unit', 'flags', 'dropped_attributes_count', 'message_size_bytes'] };
 
 // Postgres holds no telemetry (migration 0313), so specs seed staging tables in the e2e database shaped
-// like TimeFusion's — Variant columns as jsonb so seed SQL can build and filter JSON — and mirror them over.
+// like TimeFusion's — Variant columns as jsonb so seed SQL can build and filter JSON, ids minted as Postgres
+// did — and mirror them over.
 const tfJson = new Set(['severity', 'body', 'context', 'events', 'attributes', 'resource', 'errors', 'exemplars']);
 const pgType = (column: string, tfType: string) =>
   tfJson.has(column) ? 'jsonb'
@@ -51,7 +52,7 @@ const pgType = (column: string, tfType: string) =>
     ?? (tfType.startsWith('Timestamp') ? 'timestamptz' : tfType.startsWith('List(') ? 'text[]' : 'text');
 if (process.env.TIMEFUSION_PG_TEST_URL) for (const table of Object.keys(tfRequired)) {
   const columns = tfSql(`SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${table}'`).split('\n').filter(Boolean).map((l) => l.split('|'));
-  sql(`SELECT pg_advisory_lock(1124); CREATE TABLE IF NOT EXISTS ${table} (${columns.map(([c, t]) => `"${c}" ${pgType(c, t)}`).join(', ')}); SELECT pg_advisory_unlock(1124);`);
+  sql(`SELECT pg_advisory_lock(1124); CREATE TABLE IF NOT EXISTS ${table} (${columns.map(([c, t]) => `"${c}" ${pgType(c, t)}${c === 'id' ? ' DEFAULT gen_random_uuid()' : ''}`).join(', ')}); SELECT pg_advisory_unlock(1124);`);
 }
 
 const tfLiteral = (v: unknown): string =>
