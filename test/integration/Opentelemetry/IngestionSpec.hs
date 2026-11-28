@@ -482,8 +482,7 @@ spec = do
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
       Log.SessionsView total rows _ <- sessionsView tr spid Nothing Nothing
       let context = V.find ((== "reversed-end-session") . (.sessionId)) rows <&> (\r -> (r.landingUrl, r.userAgent))
-      unless ((total, context) == (1, Just (Just "/reversed", Just "Mozilla/5.0 Reversed")))
-        $ expectationFailure "sessions reversed end time lost context"
+      (total, context) `shouldBe` (1, Just (Just "/reversed", Just "Mozilla/5.0 Reversed"))
 
     it "trace sessions: identity spreads across batches via the cache, never overwrites, merges partial info, backfills rows the cache missed" \tr -> do
       key <- createTestAPIKey tr testPid "sess-prop"
