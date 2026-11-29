@@ -678,7 +678,7 @@ data RegressionError = ComparisonBudgetExhausted | RegressionUnavailable | TestF
 
 regressionErrorText :: RegressionError -> Text
 regressionErrorText = \case
-  ComparisonBudgetExhausted -> "Local check comparison budget is exhausted"
+  ComparisonBudgetExhausted -> "Local check comparison budget is exhausted (3 verdicts, 8 attempts per phase); submit with the evidence already recorded"
   RegressionUnavailable -> "Native regression could not produce retained evidence"
   TestFilesRejected failure -> testPatchErrorText failure
 
