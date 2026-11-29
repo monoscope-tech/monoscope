@@ -107,11 +107,16 @@ type VirtualListItem = EventLine | { type: 'fetchRecent' } | { type: 'loadMore' 
 // `index` is the row's position in virtualListItems, so a reader whose anchor row is cut
 // by the retention window can still be put back near where they were.
 type ScrollAnchor = { id: string; offset: number; index: number; scrollTop: number };
+class QueryFailure extends ShownFailure {}
+
 type FetchKind = 'full' | 'recent' | 'history';
 type FetchPhase = { kind: 'idle' } | { kind: 'pending'; url: string };
-type FetchSession = { generation: number } & Record<FetchKind, FetchPhase>;
-const newFetchSession = (generation: number): FetchSession => ({
+type FetchOutcome = { kind: 'initial' } | { kind: 'ready' } | { kind: 'failed'; message: string };
+type FetchSession = { generation: number; mode: LogList['mode']; outcome: FetchOutcome } & Record<FetchKind, FetchPhase>;
+const newFetchSession = (generation: number, mode: LogList['mode'], outcome: FetchOutcome = { kind: 'initial' }): FetchSession => ({
   generation,
+  mode,
+  outcome,
   full: { kind: 'idle' },
   recent: { kind: 'idle' },
   history: { kind: 'idle' },
@@ -190,6 +195,10 @@ export type LatencyDim = 'service' | 'kind';
 
 /** One page from the fetch seam: grouped rows plus the metadata that describes them. */
 type FetchPage = { tree: EventLine[]; meta: FetchMeta };
+
+type WorkerRequest = { url: string; resolve: (page: FetchPage) => void; reject: (error: Error) => void };
+type RunningWorker = { kind: 'running'; worker: Worker; pending: Map<number, WorkerRequest>; nextId: number };
+type WorkerLifecycle = { kind: 'stopped' } | { kind: 'fallback' } | RunningWorker;
 
 /** The /log_explorer/expand body: child rows of one pattern or session. */
 type ExpandResponse = {
@@ -304,12 +313,12 @@ export class LogList extends LitElement {
   @state() private totalPatterns: number = 0;
   @state() private totalSessions: number = 0;
   @state() private isLiveStreaming: boolean = false;
-  @state() private fetchSession = newFetchSession(0);
+  @state() private fetchSession = newFetchSession(0, this.mode);
   private get isLoading() { return this.fetchSession.full.kind === 'pending'; }
   private get isFetchingRecent() { return this.fetchSession.recent.kind === 'pending'; }
   private get isLoadingMore() { return this.fetchSession.history.kind === 'pending'; }
-  @state() private hasLoaded = false;
-  @state() private fetchError: string | null = null;
+  private get hasLoaded() { return this.fetchSession.outcome.kind !== 'initial'; }
+  private get fetchError() { return this.fetchSession.outcome.kind === 'failed' ? this.fetchSession.outcome.message : null; }
   @state() private fetchedNew: boolean = false;
   @state() private visibleItems: EventLine[] = [];
   @state() private virtualListItems: VirtualListItem[] = [];
@@ -452,9 +461,7 @@ export class LogList extends LitElement {
   private prefetchBaseline: { first: number; last: number } | null = null;
   private isScrolling = false;
   private scrollEndTimer: ReturnType<typeof setTimeout> | null = null;
-  private worker: Worker | null = null;
-  private workerReqId = 0;
-  private workerCallbacks = new Map<number, { url: string; resolve: (page: FetchPage) => void; reject: (error: Error) => void }>();
+  private workerState: WorkerLifecycle = { kind: 'stopped' };
   // Seam for tests: the fetch+group step. Defaults to the worker-backed path;
   // tests override it to feed canned {tree, meta} responses deterministically.
   transport: (url: string) => Promise<FetchPage> = (url) => this.workerFetch(url);
@@ -476,7 +483,9 @@ export class LogList extends LitElement {
         void this.fetchData(this.buildLoadMoreUrl(), false, false, true);
       }
     }, 300);
-    this.debouncedUpdateChartMarkArea = debounce(this.updateChartMarkArea.bind(this), 100);
+    this.debouncedUpdateChartMarkArea = debounce(() => {
+      if (this.isConnected) this.updateChartMarkArea();
+    }, 100);
     // Bind resize handler for immediate feedback
     this.boundHandleResize = this.handleResize.bind(this);
     this.expandTrace = this.expandTrace.bind(this);
@@ -485,43 +494,35 @@ export class LogList extends LitElement {
   // Worker + listeners are set up on connect (not in the constructor) so they are
   // symmetric with disconnectedCallback teardown and survive disconnect→reconnect.
   private initWorker() {
-    if (this.worker) return;
-    this.worker = new Worker(LogWorkerUrl, { type: 'module' });
-    this.worker.onmessage = (e) => this.handleWorkerMsg(e);
-    // No message means the worker script never loaded (a chunk gone after a deploy, a page tearing
-    // down): fetch on the main thread instead, including the requests already waiting on it.
-    this.worker.onerror = (e: ErrorEvent) => {
+    if (this.workerState.kind === 'running') return;
+    const session: RunningWorker = { kind: 'running', worker: new Worker(LogWorkerUrl, { type: 'module' }), pending: new Map(), nextId: 0 };
+    this.workerState = session;
+    session.worker.onmessage = (e) => {
+      if (this.workerState === session) this.handleWorkerMsg(session, e);
+    };
+    // A script that never loads falls back to main-thread requests.
+    session.worker.onerror = (e: ErrorEvent) => {
+      if (this.workerState !== session) return;
       if (e.message) return console.error('[Worker] Error:', e.message, e.filename, e.lineno);
       console.warn('[log-list] the log worker failed to load; fetching on the main thread');
-      this.worker?.terminate();
-      this.worker = null;
-      for (const [id, pending] of this.workerCallbacks) {
-        this.workerCallbacks.delete(id);
+      this.workerState = { kind: 'fallback' };
+      session.worker.terminate();
+      for (const [id, pending] of session.pending) {
+        session.pending.delete(id);
         this.workerFetch(pending.url).then(pending.resolve, pending.reject);
       }
     };
   }
 
-  private handleWorkerMsg(e: MessageEvent) {
+  private handleWorkerMsg(session: RunningWorker, e: MessageEvent) {
     const { type, tree, meta, error, queryError, expected, id } = e.data;
-    const cb = this.workerCallbacks.get(id);
+    const cb = session.pending.get(id);
     if (!cb) {
       console.warn('[Worker] No callback found for message id:', id);
       return;
     }
-    this.workerCallbacks.delete(id);
-    if (type !== 'success' && queryError) this.reportQueryError(error);
-    type === 'success' ? cb.resolve({ tree, meta }) : cb.reject(expected ? new ShownFailure(error) : new Error(error));
-  }
-
-  // A server-reported query error (bad field, unsupported query) belongs under
-  // the query box next to the client-side squiggles, not only in the row area.
-  // Same `showParseError` channel the server's HX-Trigger uses, so the page has
-  // one listener rather than a second global entry point. Returns the message so
-  // call sites can throw it in one expression.
-  private reportQueryError(msg: string): string {
-    document.body.dispatchEvent(new CustomEvent('showParseError', { detail: msg, bubbles: true, composed: true }));
-    return msg;
+    session.pending.delete(id);
+    type === 'success' ? cb.resolve({ tree, meta }) : cb.reject(queryError ? new QueryFailure(error) : expected ? new ShownFailure(error) : new Error(error));
   }
 
   private async workerFetch(url: string): Promise<FetchPage> {
@@ -538,25 +539,9 @@ export class LogList extends LitElement {
       } else {
         data = await fetchJson<LogDataResponse>(url);
       }
-      if (data.error) throw new ShownFailure(this.reportQueryError(data.error));
+      if (data.error) throw new QueryFailure(data.error);
       const colIdxMap = data.colIdxMap || {};
       const isSessions = this.mode === 'sessions';
-      // The sessions summary is computed in the same scan as the rows and shipped
-      // as pre-rendered HTML; inject it into the (skeleton) summary region. The
-      // header is script-free (bucket-filter handler lives in the page init), and
-      // tippy tooltips are globally delegated, so innerHTML injection is safe.
-      if (typeof data.summaryHtml === 'string') {
-        const region = document.getElementById('page-summary-region');
-        if (region) {
-          region.innerHTML = data.summaryHtml;
-          region.removeAttribute('aria-busy');
-          // Idempotent; rAF retry guards the load-time race where the formatter
-          // (defined in the page init script) isn't ready at first injection.
-          const applyFmt = () => window.formatSummaryChart?.(region);
-          applyFmt();
-          requestAnimationFrame(applyFmt);
-        }
-      }
       const tree = (data.logsData || []).map((row: any[]) => {
         const sessionId = isSessions ? (row[colIdxMap['trace_id']] as string) || '' : '';
         const eventCount = isSessions ? (row[colIdxMap['event_count']] as number) || 0 : 0;
@@ -597,6 +582,7 @@ export class LogList extends LitElement {
           count: data.count || 0,
           totalPatterns: data.totalPatterns ?? 0,
           totalSessions: data.totalSessions ?? 0,
+          summaryHtml: data.summaryHtml,
           traces: [],
           hasMore: data.hasMore ?? (data.logsData || []).length > 0,
           queryResultCount: data.queryResultCount ?? 0,
@@ -607,16 +593,21 @@ export class LogList extends LitElement {
     // The early preload (set by the server-rendered head script), or the main thread when the
     // worker could not load. A server error surfaces now rather than as a 2-minute "Worker timeout".
     const early = window.logDataPromise;
-    if (early || !this.worker) {
+    const session = this.workerState;
+    if (early || session.kind !== 'running') {
       window.logDataPromise = null;
       const data = early ? await early.catch(asShown) : await fetchJson<any>(url);
-      if (data.error) throw new ShownFailure(this.reportQueryError(data.error));
+      if (data.error) throw new QueryFailure(data.error);
       return toPage(data, this.expandedTraces, this.flipDirection);
     }
-    const id = ++this.workerReqId;
-    return new Promise((resolve, reject) => {
-      this.workerCallbacks.set(id, { url, resolve, reject });
-      this.worker!.postMessage({
+    const id = ++session.nextId;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise<FetchPage>((resolve, reject) => {
+      session.pending.set(id, { url, resolve, reject });
+      timer = setTimeout(() => {
+        if (session.pending.delete(id)) reject(new ShownFailure('Worker timeout'));
+      }, 120000);
+      session.worker.postMessage({
         type: 'fetch',
         url,
         colIdxMap: this.colIdxMap,
@@ -624,12 +615,9 @@ export class LogList extends LitElement {
         flipDirection: this.flipDirection,
         id,
       });
-      setTimeout(() => {
-        if (this.workerCallbacks.has(id)) {
-          this.workerCallbacks.delete(id);
-          reject(new ShownFailure('Worker timeout'));
-        }
-      }, 120000);
+    }).finally(() => {
+      clearTimeout(timer);
+      session.pending.delete(id);
     });
   }
 
@@ -1140,7 +1128,7 @@ export class LogList extends LitElement {
     this.initWorker();
     this.setupEventListeners();
     // Initialize empty state
-    this.hasLoaded = false;
+    this.fetchSession.outcome = { kind: 'initial' };
     this.logsColumns = [];
     this.colIdxMap = {};
     this.serviceColors = {};
@@ -1258,7 +1246,7 @@ export class LogList extends LitElement {
   // value so the initial undefined→mode set doesn't wipe server-seeded rows.
   willUpdate(changedProperties: PropertyValues) {
     if (changedProperties.has('mode') && changedProperties.get('mode') !== undefined) {
-      this.hasLoaded = false;
+      if (this.fetchSession.mode !== this.mode) this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
       this.spanListTree = [];
       this.seenIds.clear();
       this.virtualListItems = [];
@@ -1382,6 +1370,7 @@ export class LogList extends LitElement {
   }
 
   disconnectedCallback() {
+    this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
     if (this.blankWatchdog) {
       clearInterval(this.blankWatchdog);
       this.blankWatchdog = null;
@@ -1390,14 +1379,13 @@ export class LogList extends LitElement {
       clearTimeout(this.detailResizeHealTimer);
       this.detailResizeHealTimer = null;
     }
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
+    const session = this.workerState;
+    this.workerState = { kind: 'stopped' };
+    if (session.kind === 'running') {
+      session.worker.terminate();
+      for (const pending of session.pending.values()) pending.reject(new DOMException('Log list disconnected', 'AbortError'));
+      session.pending.clear();
     }
-    // Drop (don't reject) in-flight worker callbacks: the worker is gone, and a
-    // late reject would touch a torn-down component. The pending 120s timeouts
-    // see an empty map and no-op.
-    this.workerCallbacks.clear();
 
     // Clean up all observers and timers
     if (this._loadMoreObserver) {
@@ -1430,6 +1418,8 @@ export class LogList extends LitElement {
       this.initChartsTimer = null;
     }
     this.debouncedLoadMore.cancel();
+    this.debouncedRefetchLogs.cancel();
+    this.debouncedUpdateChartMarkArea.cancel();
 
     // Clean up event listeners
     window.removeEventListener('pointermove', this.boundHandleResize);
@@ -1554,7 +1544,10 @@ export class LogList extends LitElement {
       const endIdx = this.flipDirection ? virtualItems.length - 1 : Math.min(19, virtualItems.length - 1);
       this.lastVisibilityRange = { first: startIdx, last: endIdx };
       // Defer chart update to allow chart to be ready
-      setTimeout(() => this.debouncedUpdateChartMarkArea(), 500);
+      const session = this.fetchSession;
+      setTimeout(() => {
+        if (this.isConnected && this.fetchSession === session) this.debouncedUpdateChartMarkArea();
+      }, 500);
     }
   }
 
@@ -1835,8 +1828,11 @@ export class LogList extends LitElement {
     const loadMoreAnchor = isLoadMore ? this.captureScrollAnchor() : null;
     const kind: FetchKind = isRecentFetch ? 'recent' : isLoadMore ? 'history' : 'full';
     const isFullFetch = kind === 'full';
-    // A replacement owns fresh request lanes; old pages cannot block or settle them.
-    if (isFullFetch) this.fetchSession = newFetchSession(this.fetchGeneration + 1);
+    // A replacement owns fresh requests; old pages cannot block or settle them.
+    if (isFullFetch) {
+      const outcome: FetchOutcome = this.fetchSession.mode === this.mode ? this.fetchSession.outcome : { kind: 'initial' };
+      this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode, outcome);
+    }
     const session = this.fetchSession;
     const request: FetchPhase = { kind: 'pending', url };
     session[kind] = request;
@@ -1867,7 +1863,25 @@ export class LogList extends LitElement {
       // use latest-request-wins too: never let an obsolete empty response replace
       // rows for the URL the charts have already adopted.
       if (!ownsRequest()) return;
-      this.fetchError = null;
+      session.outcome = { kind: 'ready' };
+      // The sessions summary is computed in the same scan as the rows and shipped
+      // as pre-rendered HTML; inject it into the (skeleton) summary region. The
+      // header is script-free (bucket-filter handler lives in the page init), and
+      // tippy tooltips are globally delegated, so innerHTML injection is safe.
+      if (typeof meta.summaryHtml === 'string') {
+        const region = document.getElementById('page-summary-region');
+        if (region) {
+          region.innerHTML = meta.summaryHtml;
+          region.removeAttribute('aria-busy');
+          // Idempotent; rAF retry guards the load-time race where the formatter
+          // (defined in the page init script) isn't ready at first injection.
+          const applyFmt = () => {
+            if (this.fetchSession === session && region.isConnected) window.formatSummaryChart?.(region);
+          };
+          applyFmt();
+          requestAnimationFrame(applyFmt);
+        }
+      }
       // The server names the chart that draws a result this list can't (a `summarize`).
       // A chart the reader (or the AI) already picked while this fetch was in flight wins.
       if (meta.viz && this.mode === 'logs' && !(window as any).chartVizTypes?.includes((window as any).currentVisualizationType))
@@ -2023,20 +2037,23 @@ export class LogList extends LitElement {
       // A newer full fetch owns the UI now. Do not surface an error from the
       // obsolete request or replace the newer request's loading state.
       if (!ownsRequest()) return;
+      if (error instanceof QueryFailure) {
+        document.body.dispatchEvent(new CustomEvent('showParseError', { detail: error.message, bubbles: true, composed: true }));
+      }
       logFailure(error);
       // An Error with an empty message (a bare `new Error()`, some DOM exceptions) took the
       // first branch and produced a blank toast — a failure the reader is shown nothing about.
       const msg = (error instanceof Error && error.message) || 'Network error';
       // Replacement failures stay visible; failed pagination keeps its existing rows and toast.
       if (isFullFetch || this.spanListTree.length === 0) {
-        this.fetchError = msg;
+        session.outcome = { kind: 'failed', message: msg };
       } else {
         this.showErrorToast(msg);
       }
     } finally {
       if (ownsRequest()) {
         session[kind] = { kind: 'idle' };
-        if (isFullFetch) this.hasLoaded = true;
+        if (isFullFetch && session.outcome.kind === 'initial') session.outcome = { kind: 'ready' };
         this.showLoadingSpinner(false);
         if (isFullFetch && (resubscribeLive || this.liveStream !== null)) this.syncLiveSubscription();
         this.requestUpdate();
@@ -2681,9 +2698,11 @@ export class LogList extends LitElement {
     if (!this.lastVisibilityRange || !this.barChart) return;
 
     const { first, last } = this.lastVisibilityRange;
+    const session = this.fetchSession;
 
     // Use requestIdleCallback for non-critical chart updates
     const updateChart = () => {
+      if (!this.isConnected || this.fetchSession !== session) return;
       let fTarget = this.virtualListItems[first];
       let lTarget = this.virtualListItems[last];
 

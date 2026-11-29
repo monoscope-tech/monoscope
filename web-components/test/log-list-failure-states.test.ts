@@ -46,6 +46,30 @@ afterEach(() => {
 describe('a query the server rejects', () => {
   // It belongs under the query box, beside the editor's client-side squiggles — the same
   // channel the server's HX-Trigger uses — not only in the row area.
+  test('an obsolete preload cannot publish a query error', async () => {
+    const el = await mountList();
+    let resolve!: (data: unknown) => void;
+    window.logDataPromise = new Promise((done) => { resolve = done; });
+    const stale = el.fetchData('obsolete', true);
+    el.transport = serverTransport(logPage(['current']));
+    await el.fetchData('current', true);
+    resolve({ error: 'unknown field in obsolete query' });
+    await stale;
+    expect(events.parseErrors).toEqual([]);
+    expect(ids(el)).toEqual(['current']);
+  });
+
+  test('changing result mode clears the previous mode failure', async () => {
+    const el = await mountList();
+    el.transport = async () => { throw new Error('log query failed'); };
+    await el.fetchData('failed-logs', true);
+    expect((el as any).fetchError).toBe('log query failed');
+    el.mode = 'sessions';
+    await el.updateComplete;
+    expect((el as any).fetchError).toBeNull();
+    expect(el.textContent).not.toContain('log query failed');
+  });
+
   test('is routed to the query box', async () => {
     const el = await mountList();
     (window as any).logDataPromise = Promise.resolve({ error: 'unknown field: srvice.name' });
@@ -174,6 +198,21 @@ describe('a superseded request', () => {
   });
 });
 
+test('a delayed session response cannot replace the current query summary', async () => {
+  const region = document.createElement('div');
+  region.id = 'page-summary-region';
+  document.body.appendChild(region);
+  const el = await mountList({ mode: 'sessions' } as any);
+  let resolve!: (data: unknown) => void;
+  window.logDataPromise = new Promise((done) => { resolve = done; });
+  const stale = el.fetchData('obsolete', true);
+  window.logDataPromise = Promise.resolve({ logsData: [], summaryHtml: '<b>Current summary</b>' });
+  await el.fetchData('current', true);
+  resolve({ logsData: [], summaryHtml: '<b>Obsolete summary</b>' });
+  await stale;
+  expect(region.textContent).toBe('Current summary');
+});
+
 describe('an empty result', () => {
   test('offers clearing an active query', async () => {
     history.replaceState({}, '', '/?query=level%20%3D%3D%20%22ERROR%22');
@@ -267,9 +306,9 @@ describe('a log worker that fails to load', () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ logsData: [], cols: [], colIdxMap: {}, count: 0, hasMore: false })));
     (el as any).initWorker();
     const waiting = (el as any).workerFetch('/p/x/log_explorer/data');
-    (el as any).worker.onerror(new ErrorEvent('error'));
+    (el as any).workerState.worker.onerror(new ErrorEvent('error'));
     await expect(waiting).resolves.toMatchObject({ tree: [], meta: { hasMore: false } });
-    expect((el as any).worker).toBeNull();
+    expect((el as any).workerState.kind).toBe('fallback');
     expect(errors).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });

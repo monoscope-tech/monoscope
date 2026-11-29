@@ -222,7 +222,35 @@ the callback now checks the owning query session. It remains valid after its own
 The initial four focused suites pass with 166 examples; all 18 log-list suites passed with 452 examples before the extra measurement regression.
 The measurement regression and all 80 tests in its suite pass. TypeScript checking passes.
 The final query-request change adds two production lines; it introduces no shared lifecycle framework.
-The last-rendered outcome (`hasLoaded`/`fetchError`), disconnection of outstanding requests, and nested aggregate/session expansion remain open within this component.
+The following review covers displayed outcome and disconnection. Nested aggregate/session expansion remains open within this component.
+
+## Log-list retirement and publication
+
+Further failing regressions found that a pre-disconnect response populated a reconnected list,
+disconnect left worker promises unresolved, and an old worker error terminated the replacement worker.
+`WorkerLifecycle` now distinguishes stopped, running, and main-thread fallback.
+A running instance owns its worker, pending requests, and request counter. Old worker messages and errors check that instance.
+Disconnect invalidates the query session before rejecting its pending worker requests, so those cancellations cannot publish errors on the detached component.
+Each request clears its timeout on settlement. Tests now finish raw transport work instead of abandoning promises.
+
+Transport code also published query errors and session summary HTML before the request ownership check.
+One regression first published an obsolete preload error under the current query box; another replaced the current summary with an obsolete summary.
+The transport now returns summary metadata or throws a typed query failure. The current request alone publishes those results.
+A worker-response regression checks both rejection of stale errors and delivery of a current error.
+Deferred summary formatting checks the query session too.
+
+The separate loaded flag and optional error are replaced by the query's initial, ready, or failed outcome.
+A query session also records its result mode. A mode switch retires an old-mode session while preserving a replacement request that already started.
+The regressions first retained the old mode's error and inserted old log rows into the sessions view.
+They now pass, including the immediate-replacement ordering case.
+
+A further teardown regression first issued an extra refetch and ran queued chart work after disconnect. Teardown now cancels the debounced refetch and chart work, and delayed chart registration checks its query owner.
+A real chart-effect regression also reproduced painting after disconnect and after query replacement. The final idle callback now checks its owning query session.
+All 18 log-list suites pass with 465 examples; TypeScript checking passes.
+This round adds 19 production lines across the list and its metadata type, including worker ownership, publication, and deferred-work changes.
+Review rounds kept request settlement separate from the displayed outcome, removed the destructive transport-to-UI publication path,
+and reused native promises/finalizers. Browser workers and the virtualized list still require JavaScript; no new client-side tier or framework was added.
+Nested aggregate/session expansion and other deferred work remain candidates.
 
 ## Open candidates
 
@@ -230,7 +258,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Log-list completion and disconnect | Query-owned pending requests replace the loading flags. Last-rendered outcome and nested expansion still have separate flags. | Check reconnect, deferred work, failures during mode changes, and aggregate/session loading ownership. |
+| Log-list nested expansion | Top-level requests, worker retirement, and displayed outcomes now have explicit owners. Aggregate and session expansion still combine loading flags and mutable maps. | Check collapse/reopen, query replacement, and delayed expansion responses. |
 | Ingest subscription cache | `Pkg.LiveTail.SubCache` stores subscriptions and refresh timestamp in separate references. | Inspect all readers and refresh ownership before deciding whether one snapshot type is required. |
 | Query coalescing | `QueryFlights` uses map membership, a leader boolean, and a result variable. Publication and removal already occur in one STM transaction. | Check cancellation tests and decide whether a leader/follower sum improves the existing protocol. |
 | Server startup ownership | `runServer` acquires native asynchronous services before installing its shutdown coordinator. | Check partial acquisition and cancellation during startup without weakening bounded shutdown. |

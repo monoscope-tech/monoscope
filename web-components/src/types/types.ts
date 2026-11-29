@@ -111,7 +111,7 @@ export type LogDataResponse = {
 };
 
 /** What the log list's fetch seam returns alongside the grouped rows. */
-export type FetchMeta = Omit<LogDataResponse, 'error' | 'logsData' | 'summaryHtml' | 'cols' | 'colIdxMap' | 'nextUrl'> & {
+export type FetchMeta = Omit<LogDataResponse, 'error' | 'logsData' | 'cols' | 'colIdxMap' | 'nextUrl'> & {
   nextUrl: string;
   cols: string[];
   colIdxMap: ColIdxMap;
