@@ -821,31 +821,36 @@ with open(sys.argv[1], "w") as lock:
   # integration invocation inherit the first run's deterministic test IDs and
   # report duplicate rows as product failures.  Recreate only these services when
   # the integration suite is selected; named Cabal/node volumes remain untouched.
-  local needs_integration=false needs_postgres=false check
+  # e2e seeds telemetry through TimeFusion too, so it needs TF as much as the integration suite.
+  local needs_integration=false needs_tf=false check
   [ "$#" -eq 0 ] && needs_integration=true
   for check in "$@"; do
     [ "$check" = integration-tests ] && needs_integration=true
-    [ "$check" = e2e ] && needs_postgres=true
+    [ "$check" = e2e ] && needs_tf=true
   done
   if [ "$needs_integration" = true ]; then
-    needs_postgres=true
+    needs_tf=true
     note "resetting ephemeral integration services"
     compose rm -sf postgres minio timefusion >/dev/null 2>&1 || true
   fi
-  if [ "$needs_integration" = true ]; then
-    # Pick up a native arm64 TimeFusion image when available (even under a Rosetta x86_64 shell).
-    local host_arm64=false
+  if [ "$needs_tf" = true ]; then
+    # Pick up a native arm64 TimeFusion image when available (even under a Rosetta x86_64 shell),
+    # unless it is older than TimeFusion master: a stale build tested this suite against last week's TF.
+    local host_arm64=false built want
     [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && host_arm64=true
     if [ -z "${MONOSCOPE_CI_TF_IMAGE:-}" ] && [ "$host_arm64" = true ] \
        && docker image inspect "$TF_LOCAL_IMAGE" >/dev/null 2>&1; then
-      export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
-      note "using locally built $TF_LOCAL_IMAGE (native arm64)"
+      built=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TF_LOCAL_IMAGE" 2>/dev/null || true)
+      want=$(timeout 15 git ls-remote "$TF_REMOTE" refs/heads/master 2>/dev/null | cut -f1 || true)
+      if [ -n "$want" ] && [ "$built" != "$want" ]; then
+        note "WARNING: $TF_LOCAL_IMAGE is from ${built:-an unlabelled build}, TimeFusion master is ${want:0:9}; using the published image (emulated, slower). \`make tf-image\` rebuilds it"
+      else
+        export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
+        note "using locally built $TF_LOCAL_IMAGE (native arm64)"
+      fi
     fi
-    note "starting integration services…"
+    note "starting Postgres and TimeFusion…"
     compose up -d postgres timefusion || note "TimeFusion did not start — integration-tests will report missing capabilities"
-  elif [ "$needs_postgres" = true ]; then
-    note "starting Postgres…"
-    compose up -d --wait postgres
   fi
   if [ -n "$host_pid" ]; then
     wait "$host_pid" || host_rc=$?
@@ -914,6 +919,7 @@ BUILDER=${MONOSCOPE_BUILDER-monoscope-local-amd64}
 # A TimeFusion image built for this machine's own architecture. `make tf-image`
 # produces it; cmd_local picks it up on its own.
 TF_LOCAL_IMAGE=${MONOSCOPE_TF_LOCAL_IMAGE:-timefusion:local-arm64}
+TF_REMOTE=${MONOSCOPE_TF_REMOTE:-https://github.com/monoscope-tech/timefusion}
 
 image_exists() { docker manifest inspect "$IMAGE:$1" >/dev/null 2>&1; }
 
