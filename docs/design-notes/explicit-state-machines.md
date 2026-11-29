@@ -176,16 +176,64 @@ The existing typed status, Time effect, compare-and-swap persistence, and incide
 The log now records the typed intent instead of reconstructing a reason from those booleans.
 This change removes one net production line across the model, scheduler, and home page. The regression tests add 30 lines.
 
+## Extraction ownership and shutdown (verification in progress)
+
+The first failing regression observed an empty ingress queue while its callback was still blocked.
+The second recorded worker cancellation before the shutdown drain ran.
+Both failed through the real worker/coordinator entry points, then passed after the ownership changes.
+
+`WorkQueue` hides its queue and its idle/processing state. Dequeue and acquisition occur in one STM transaction;
+a bracket releases ownership after completion or exceptions. Ingress, drain flushes, and rehydration share this rule.
+The separate ingress-depth counter is removed. `allQueuesDrained` now checks queued and active work in one STM transaction.
+The law is: dequeuing does not make work drained; settling the last callback does.
+
+The shutdown coordinator separates services from extraction workers. It stops services, drains extraction with workers alive,
+then cancels workers in a finalizer. Signal handlers are scoped and restored. Existing cancellation deadlines and the
+production hard-exit watchdog remain. Intake has named startup, accepting, draining, flushing, persisting, and drained phases.
+Shutdown flushes backpressure on a full queue; regular timed flushes retain their existing bounded best-effort policy.
+Four focused regressions pass, including exceptions/cancellation and 72 flush tasks through a queue of capacity 32 with no drops.
+
+A further regression blocked schema persistence in PostgreSQL, cancelled that query, and then retried.
+Before the fix, retry persisted only one of two entries: taking the dirty set had erased the failed batch.
+`SchemaLearning.withDirty` now owns the pending-to-claimed-to-acknowledged transition with a bracket.
+Failure restores retained keys without replacing newer observations. The destructive `takeDirty` API is removed.
+The regression now persists both entries and confirms an empty subsequent flush.
+The catalog writes replace absolute sample counts, so retry does not increment them again.
+
+Review rounds removed duplicate queue accounting, reused STM and bracket rather than a lifecycle framework,
+and kept effect constraints on the schema claim. The callback lease is useful at three queue consumers;
+the schema lease stays specific to catalog persistence. No UI behavior or client tier changes in this slice.
+A final catalog flush now runs in the persisting phase before drain completion. Its regression first found zero catalog rows for the final observation; it now finds one and verifies the drained phase.
+The full background-job group passes with 16 examples; the full endpoint group passes with 11. Source lint and formatting checks pass, and the server watcher compiles and starts.
+The final review retains standard STM/bracket ownership and precise effect constraints. This slice adds 43 production lines across the worker, server, and schema persistence modules; test changes are counted separately.
+The startup window between acquiring raw asynchronous services and installing shutdown coordination remains an open candidate.
+Timeouts still bound shutdown: this change does not guarantee persistence after a drain deadline or database failure.
+
+## Log-list request ownership (verification in progress)
+
+Three independent loading flags now derive from pending/idle request states owned by a query session.
+Replacing a query creates fresh full, recent, and history request states.
+Completion checks both the session and the request identity before changing rows, errors, loading state, or the shared spinner.
+Two regressions first showed that an old query's pending page prevented the new query from fetching either history or recent rows.
+They now pass and verify that old completion cannot settle the replacement request.
+
+A second review found that deferred column measurement outlived its query. Its regression first measured old-query data after a replacement;
+the callback now checks the owning query session. It remains valid after its own request settles.
+The initial four focused suites pass with 166 examples; all 18 log-list suites passed with 452 examples before the extra measurement regression.
+The measurement regression and all 80 tests in its suite pass. TypeScript checking passes.
+The final query-request change adds two production lines; it introduces no shared lifecycle framework.
+The last-rendered outcome (`hasLoaded`/`fetchError`), disconnection of outstanding requests, and nested aggregate/session expansion remain open within this component.
+
 ## Open candidates
 
 These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Log-list requests | `log-list.ts` combines loading, loaded, recent-fetch, pagination, and error flags. | Trace reset, older/newer requests, and live-buffer reconciliation through the existing transport regression tests. |
+| Log-list completion and disconnect | Query-owned pending requests replace the loading flags. Last-rendered outcome and nested expansion still have separate flags. | Check reconnect, deferred work, failures during mode changes, and aggregate/session loading ownership. |
 | Ingest subscription cache | `Pkg.LiveTail.SubCache` stores subscriptions and refresh timestamp in separate references. | Inspect all readers and refresh ownership before deciding whether one snapshot type is required. |
 | Query coalescing | `QueryFlights` uses map membership, a leader boolean, and a result variable. Publication and removal already occur in one STM transaction. | Check cancellation tests and decide whether a leader/follower sum improves the existing protocol. |
-| Extraction shutdown | `runMonoscope` closes its structured-concurrency scope before the outer bracket calls `shutdownMonoscope`. The drain check counts queues but ignores dequeued tasks. | Reproduce cancellation-before-drain and in-flight work through a scoped worker lifecycle. Keep workers alive through draining, then close resources. |
+| Server startup ownership | `runServer` acquires native asynchronous services before installing its shutdown coordinator. | Check partial acquisition and cancellation during startup without weakening bounded shutdown. |
 | Sustained monitor thresholds | `thresholdSustainedForMins` is stored, patched, and described to users. No evaluator reference appeared in the domain search. | Trace the promised behavior and reproduce it before deciding how pending threshold states belong in the monitor model. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.

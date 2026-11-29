@@ -7,6 +7,7 @@ module BackgroundJobsSpec (spec) where
 import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
 import Control.Concurrent.MVar (isEmptyMVar)
+import Control.Concurrent.STM (check)
 import Control.Exception (ErrorCall (..), bracket_, throwIO)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
@@ -16,6 +17,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base64.URL qualified as B64URL
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
+import Data.HashMap.Strict qualified as HM
 import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
@@ -48,13 +50,91 @@ import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parse
 import Pkg.TestUtils
 import Servant qualified
 import System.Config qualified as Config
+import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
+import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (concurrently)
-import UnliftIO.Exception (bracket)
+import UnliftIO.Async (concurrently, withAsync)
+import UnliftIO.Exception (bracket, finally)
 
 
 spec :: Spec
 spec = around withTestResources do
+  it "extractionDrain_finishesBeforeTheServerCancelsWorkers" \_ -> do
+    events <- newIORef ([] :: [Text])
+    entered <- newEmptyMVar
+    blocked <- newEmptyMVar
+    let record event = atomicModifyIORef' events \xs -> (xs <> [event], ())
+    bracket
+      (forM [sigINT, sigTERM] \signal -> (signal,) <$> installHandler signal Ignore Nothing)
+      (traverse_ \(signal, previous) -> void $ installHandler signal previous Nothing)
+      \_ -> withAsync ((putMVar entered () >> takeMVar blocked) `finally` record "worker stopped") \worker -> do
+        takeMVar entered
+        withAsync (pure ()) \service -> do
+          Server.awaitShutdown (const pass) False Server.ShutdownPlan{services = [service], workers = [worker], drainWorkers = record "drain finished"}
+    readIORef events `shouldReturn` ["drain finished", "worker stopped"]
+
+  it "extractionDrain_waitsForADequeuedBatchToFinish" \tr -> do
+    worker <- ExtractionWorker.initWorkerState 1 8
+    cache <- runTestBgNoReset tr $ Projects.projectCacheById False testPid
+    let batch = ExtractionWorker.ExtractionBatch{projectId = testPid, projectCache = cache, spans = V.singleton (), spanIds = V.singleton "span", traceIds = V.singleton "trace", batchMinTs = frozenTime, batchMaxTs = frozenTime}
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    atomically $ writeTVar worker.lifecycle ExtractionWorker.Accepting
+    atomically (ExtractionWorker.submitBatch worker batch) `shouldReturn` True
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope $ ExtractionWorker.runShardWorker (const pass) (\_ _ -> putMVar entered () >> takeMVar release) shard
+          takeMVar entered
+          atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` False
+          putMVar release ()
+          eventually (atomically $ ExtractionWorker.allQueuesDrained worker) id `shouldReturn` True
+      )
+      `shouldReturn` Just ()
+
+  it "extractionDrain_releasesFailedAndCancelledClaims" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    failed <- newEmptyMVar
+    entered <- newEmptyMVar
+    blocked <- newEmptyMVar
+    atomically (ExtractionWorker.enqueueWork shard.rehydrationQ (throwIO $ ErrorCall "rehydration failed")) `shouldReturn` True
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope $ ExtractionWorker.runRehydrationWorker (const $ putMVar failed ()) shard
+          takeMVar failed
+          eventually (atomically $ ExtractionWorker.allQueuesDrained worker) id `shouldReturn` True
+          atomically (ExtractionWorker.enqueueWork shard.rehydrationQ (putMVar entered () >> takeMVar blocked)) `shouldReturn` True
+          takeMVar entered
+          atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` False
+      )
+      `shouldReturn` Just ()
+    atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` True
+
+  it "extractionDrain_flushesMoreBuffersThanTheQueueCanHold" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
+        task = ExtractionWorker.DrainFlushTask{projectId = testPid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
+    replicateM_ 32 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ task) `shouldReturn` True
+    ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
+    atomically $ writeTVar worker.lifecycle ExtractionWorker.Flushing
+    processed <- newTVarIO (0 :: Int)
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          flusher <- Ki.fork scope $ ExtractionWorker.forceFlushAllBuffers worker frozenTime
+          void $ Ki.fork scope $ forever $ ExtractionWorker.withNextWork shard.drainFlushQ \_ -> atomically $ modifyTVar' processed (+ 1)
+          atomically $ Ki.await flusher
+          atomically $ ExtractionWorker.allQueuesDrained worker >>= check
+      )
+      `shouldReturn` Just ()
+    readTVarIO processed `shouldReturn` 72
+    readIORef worker.droppedFlushTasks `shouldReturn` 0
+    HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
+
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs
   -- from before the restart stayed locked for the hour-long job timeout, stalling every review waiting on them.
   -- restartedWorker_releasesItsReviewLeases (2026-11-28): the reviews it was running kept their thread leases for

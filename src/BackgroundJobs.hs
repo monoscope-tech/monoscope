@@ -6,7 +6,6 @@ module BackgroundJobs (jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWor
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM.TBQueue (isFullTBQueue, readTBQueue, writeTBQueue)
 import Control.Exception qualified as CE
 import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _1, _3)
 import Control.Monad.Except (throwError)
@@ -2758,8 +2757,7 @@ runDrainFlusher
   -> TracerProvider
   -> ExtractionWorker.ShardState Telemetry.OtelLogsAndSpans
   -> NotInstrumented (IO ())
-runDrainFlusher logger ctx tp shard = forever $ do
-  task <- atomically $ readTBQueue shard.drainFlushQ
+runDrainFlusher logger ctx tp shard = forever $ ExtractionWorker.withNextWork shard.drainFlushQ \task -> do
   tryStepIO logger ctx "drain-flusher:rehydration" $ maybeSpawnRehydration logger ctx tp shard (task.projectId, task.serviceName)
   tryStepIO logger ctx "drain-flusher:task" $ inRootSpan tp "drain-flush" $ runBackground logger ctx tp $ flushDrainTask shard task
 
@@ -2789,7 +2787,7 @@ maybeSpawnRehydration logger ctx tp shard key = do
             tryStepIO logger ctx "drain-rehydrate failed" $ inRootSpan tp "drain-rehydrate" $ runBackground logger ctx tp $ rehydrateTree shard key now existing
             atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
       atomicModifyIORef'_ shard.pendingRehydrations (HashSet.insert key)
-      enqueued <- atomically $ isFullTBQueue shard.rehydrationQ >>= bool (writeTBQueue shard.rehydrationQ job $> True) (pure False)
+      enqueued <- atomically $ ExtractionWorker.enqueueWork shard.rehydrationQ job
       unless enqueued $ atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
 
 

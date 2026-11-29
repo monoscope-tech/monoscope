@@ -44,7 +44,7 @@ describe('LogList — LOWER', () => {
     const fetch = vi.spyOn(el, 'fetchData').mockResolvedValue(undefined);
 
     el.handleVisibilityChange({ first: 50, last: 80 });
-    (el as any).isLoadingMore = true;
+    (el as any).fetchSession.history = { kind: 'pending', url: 'history-page' };
     el.handleVisibilityChange({ first: 150, last: 190 });
 
     expect(fetch).not.toHaveBeenCalled();
@@ -1004,6 +1004,48 @@ describe('LogList — aggregate (patterns) child pagination', () => {
 });
 
 describe('LogList — concurrent refresh vs load-more', () => {
+  test('deferred column measurement belongs to the query that scheduled it', async () => {
+    const measures: (() => void)[] = [];
+    vi.stubGlobal('requestIdleCallback', (measure: () => void) => measures.push(measure));
+    try {
+      const el = await mountList();
+      el.transport = serverTransport(logPage(['a1']));
+      await el.fetchData('query-A');
+      el.transport = serverTransport(logPage(['b1']));
+      await el.fetchData('query-B', true);
+      const measure = vi.spyOn(el as any, 'updateColumnMaxWidthMap');
+      measures[0]();
+      expect(measure).not.toHaveBeenCalled();
+      measures[1]();
+      expect(measure).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([
+    ['history', false, true, 'isLoadingMore'],
+    ['recent', true, false, 'isFetchingRecent'],
+  ] as const)('a replacement query owns its %s request independently of the old query', async (_, recent, more, guard) => {
+    const el = await mountList();
+    const tx = deferredTransport();
+    el.transport = tx as any;
+    const obsolete = el.fetchData('query-A-page', false, recent, more);
+    const refresh = el.fetchData('query-B', true);
+    tx.settle(1, treeFromLogs(['b1']));
+    await refresh;
+
+    const current = el.fetchData('query-B-page', false, recent, more);
+    expect(tx.pending.map((p) => p.url)).toEqual(['query-A-page', 'query-B', 'query-B-page']);
+    tx.settle(0, treeFromLogs(['a2']));
+    await obsolete;
+    expect((el as any)[guard]).toBe(true);
+    tx.settle(2, treeFromLogs(['b2']));
+    await current;
+    expect((el as any)[guard]).toBe(false);
+    expect(ids(el)).not.toContain('a2');
+  });
+
   test('a newer full fetch supersedes an in-flight empty initial response', async () => {
     const el = await mountList();
     const tx = deferredTransport();

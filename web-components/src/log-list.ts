@@ -107,6 +107,16 @@ type VirtualListItem = EventLine | { type: 'fetchRecent' } | { type: 'loadMore' 
 // `index` is the row's position in virtualListItems, so a reader whose anchor row is cut
 // by the retention window can still be put back near where they were.
 type ScrollAnchor = { id: string; offset: number; index: number; scrollTop: number };
+type FetchKind = 'full' | 'recent' | 'history';
+type FetchPhase = { kind: 'idle' } | { kind: 'pending'; url: string };
+type FetchSession = { generation: number } & Record<FetchKind, FetchPhase>;
+const newFetchSession = (generation: number): FetchSession => ({
+  generation,
+  full: { kind: 'idle' },
+  recent: { kind: 'idle' },
+  history: { kind: 'idle' },
+});
+
 type RecentDelivery = 'manual' | 'auto-refresh';
 
 /**
@@ -294,10 +304,11 @@ export class LogList extends LitElement {
   @state() private totalPatterns: number = 0;
   @state() private totalSessions: number = 0;
   @state() private isLiveStreaming: boolean = false;
-  @state() private isLoading: boolean = false;
+  @state() private fetchSession = newFetchSession(0);
+  private get isLoading() { return this.fetchSession.full.kind === 'pending'; }
+  private get isFetchingRecent() { return this.fetchSession.recent.kind === 'pending'; }
+  private get isLoadingMore() { return this.fetchSession.history.kind === 'pending'; }
   @state() private hasLoaded = false;
-  @state() private isFetchingRecent: boolean = false;
-  @state() private isLoadingMore: boolean = false;
   @state() private fetchError: string | null = null;
   @state() private fetchedNew: boolean = false;
   @state() private visibleItems: EventLine[] = [];
@@ -368,7 +379,7 @@ export class LogList extends LitElement {
   private handleMouseUp: (() => void) | null = null;
   private containerRef = createRef<HTMLDivElement>();
   private nextFetchUrl = '';
-  private fetchGeneration = 0;
+  private get fetchGeneration() { return this.fetchSession.generation; }
   private isNewResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Debounced functions
@@ -1822,19 +1833,15 @@ export class LogList extends LitElement {
     if (isLoadMore && this.isLoadingMore) return;
 
     const loadMoreAnchor = isLoadMore ? this.captureScrollAnchor() : null;
-    if (isRecentFetch) this.isFetchingRecent = true;
-    else if (isLoadMore) this.isLoadingMore = true;
-    else this.isLoading = true;
-
-    // A refresh or initial load replaces the whole result set; load-more/recent
-    // append to it. Several decisions below hinge on that distinction.
-    const isFullFetch = !isLoadMore && !isRecentFetch;
-
-    // A full fetch bumps the generation; a load-more/recent captures it and bails
-    // on resolve if a refresh has since replaced the data — otherwise its rows
-    // (from the OLD query) get merged into the NEW query's results.
-    if (isFullFetch) this.fetchGeneration++;
-    const gen = this.fetchGeneration;
+    const kind: FetchKind = isRecentFetch ? 'recent' : isLoadMore ? 'history' : 'full';
+    const isFullFetch = kind === 'full';
+    // A replacement owns fresh request lanes; old pages cannot block or settle them.
+    if (isFullFetch) this.fetchSession = newFetchSession(this.fetchGeneration + 1);
+    const session = this.fetchSession;
+    const request: FetchPhase = { kind: 'pending', url };
+    session[kind] = request;
+    const ownsRequest = () => this.fetchSession === session && session[kind] === request;
+    this.requestUpdate();
 
     // The URL changes before its replacement fetch starts. Stop the old subscription now,
     // rather than letting old-query rows arrive during the request and briefly contaminate
@@ -1859,7 +1866,7 @@ export class LogList extends LitElement {
       // while the head-preloaded request is still running. Full fetches therefore
       // use latest-request-wins too: never let an obsolete empty response replace
       // rows for the URL the charts have already adopted.
-      if (gen !== this.fetchGeneration) return;
+      if (!ownsRequest()) return;
       this.fetchError = null;
       // The server names the chart that draws a result this list can't (a `summarize`).
       // A chart the reader (or the AI) already picked while this fetch was in flight wins.
@@ -2008,14 +2015,14 @@ export class LogList extends LitElement {
       // up to 2s later: a list removed in between (tab switch, HTMX swap) would otherwise
       // measure and lay out a detached element it no longer owns.
       const measure = () => {
-        if (this.isConnected) this.updateColumnMaxWidthMap(tree.map((t) => t.data).filter(Boolean));
+        if (this.isConnected && this.fetchSession === session) this.updateColumnMaxWidthMap(tree.map((t) => t.data).filter(Boolean));
       };
       if ('requestIdleCallback' in window) window.requestIdleCallback(measure, { timeout: 2000 });
       else setTimeout(measure, 100);
     } catch (error) {
       // A newer full fetch owns the UI now. Do not surface an error from the
       // obsolete request or replace the newer request's loading state.
-      if (gen !== this.fetchGeneration) return;
+      if (!ownsRequest()) return;
       logFailure(error);
       // An Error with an empty message (a bare `new Error()`, some DOM exceptions) took the
       // first branch and produced a blank toast — a failure the reader is shown nothing about.
@@ -2027,18 +2034,13 @@ export class LogList extends LitElement {
         this.showErrorToast(msg);
       }
     } finally {
-      // Reset only THIS fetch's guard — the three kinds run concurrently, so
-      // clearing all of them would let an in-flight load-more re-fire when an
-      // unrelated recent/refresh finishes first.
-      if (isRecentFetch) this.isFetchingRecent = false;
-      else if (isLoadMore) this.isLoadingMore = false;
-      else if (gen === this.fetchGeneration) {
-        this.isLoading = false;
-        this.hasLoaded = true;
+      if (ownsRequest()) {
+        session[kind] = { kind: 'idle' };
+        if (isFullFetch) this.hasLoaded = true;
+        this.showLoadingSpinner(false);
+        if (isFullFetch && (resubscribeLive || this.liveStream !== null)) this.syncLiveSubscription();
+        this.requestUpdate();
       }
-      if (!isFullFetch || gen === this.fetchGeneration) this.showLoadingSpinner(false);
-      if (isFullFetch && gen === this.fetchGeneration && (resubscribeLive || this.liveStream !== null)) this.syncLiveSubscription();
-      this.requestUpdate();
     }
   };
 
