@@ -6,7 +6,6 @@ module Opentelemetry.IngestionSpec (spec) where
 
 import BackgroundJobs qualified
 import Control.Concurrent.STM (check, stateTVar)
-import Control.Concurrent.STM.TBQueue (flushTBQueue)
 import Control.Exception (ErrorCall (..), evaluate)
 import Control.Lens ((%~), (.~))
 import Data.Aeson qualified as AE
