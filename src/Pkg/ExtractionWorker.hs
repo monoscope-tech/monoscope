@@ -197,7 +197,7 @@ runShardWorker
   -> (ExtractionBatch s -> ShardState s -> IO ())
   -- ^ eager-track processor — receives the batch and its owning shard
   -> ShardState s
-  -> IO ()
+  -> NotInstrumented (IO ())
 runShardWorker logWarn processor shard = forever do
   batch <- atomically do
     b <- readTBQueue shard.ingressQ
@@ -209,7 +209,7 @@ runShardWorker logWarn processor shard = forever do
 
 
 -- | Dedicated rehydration worker per shard: drains rehydrationQ sequentially.
-runRehydrationWorker :: (Text -> IO ()) -> ShardState s -> IO ()
+runRehydrationWorker :: (Text -> IO ()) -> ShardState s -> NotInstrumented (IO ())
 runRehydrationWorker logWarn shard = forever do
   job <- atomically $ readTBQueue shard.rehydrationQ
   tryAny job >>= \case

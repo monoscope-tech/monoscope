@@ -65,6 +65,7 @@ import Pkg.DeriveUtils (DB, UUIDId (..))
 import Pkg.SchemaLearning (CatalogEntry, SchemaKey, SchemaShardState, SummaryDoc (..), TopK)
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude
+import System.Tracing (NotInstrumented)
 import Utils (scrubNulValue, toXXHash)
 
 
@@ -806,7 +807,7 @@ runSchemaFlusher
   -> (IORef SchemaShardState -> IO FlushResult)
   -- ^ caller-supplied per-shard runner — typically wraps 'flushDirty' in an
   -- effect runner (Hasql + logging + tracing).
-  -> IO Void
+  -> NotInstrumented (IO Void)
 runSchemaFlusher intervalSecs refs flushOne = forever do
   threadDelay (intervalSecs * 1_000_000)
   forM_ refs \ref -> do

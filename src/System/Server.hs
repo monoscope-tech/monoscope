@@ -104,7 +104,7 @@ liveTailLog lg msg = runLogT "live-tail" lg LogInfo . LogBase.logAttention msg
 -- The catch is the point. These fibers sit beside ingestion, and one that dies on a transient
 -- database blip takes a feature down silently until the next deploy. Expressing "never exits"
 -- once means it cannot be forgotten in the next fiber someone adds.
-liveTailFiber :: LogBase.Logger -> Text -> Int -> IO () -> IO ()
+liveTailFiber :: LogBase.Logger -> Text -> Int -> IO () -> NotInstrumented (IO ())
 liveTailFiber lg what intervalMs act =
   forever $ do
     Safe.handleAny (\(e :: SomeException) -> liveTailLog lg ("live_tail: " <> what <> " failed") (AE.object ["error" AE..= show @Text e])) act
@@ -179,7 +179,7 @@ withLiveTailTransport env = case env.liveTail.transport of
 -- than clearing them: subscriptions carry their own expiry, so a stale cache degrades to
 -- "tails keep working until their lease would have lapsed anyway", while an emptied one would
 -- black out every live tail in the fleet on a single transient query error.
-liveTailCacheRefresher :: LogBase.Logger -> AuthContext -> TracerProvider -> IO ()
+liveTailCacheRefresher :: LogBase.Logger -> AuthContext -> TracerProvider -> NotInstrumented (IO ())
 liveTailCacheRefresher appLogger env tp =
   liveTailFiber appLogger "subscription cache refresh" (LiveTail.cacheRefreshSecs * 1000) do
     rows <- runBackground appLogger env tp (LiveTail.activeSubscriptions LiveTail.maxCached)
@@ -261,7 +261,7 @@ liveTailRelayPoller appLogger env tp = do
 -- Starts at the latest offset and never commits: there is nothing here worth resuming. A row
 -- a browser was not connected to receive is a row it has already missed, and replaying it on
 -- reconnect would show a "live" tail rows from minutes ago.
-liveTailConsumer :: LogBase.Logger -> AuthContext -> TracerProvider -> Text -> IO ()
+liveTailConsumer :: LogBase.Logger -> AuthContext -> TracerProvider -> Text -> NotInstrumented (IO ())
 liveTailConsumer appLogger env tp topic = do
   nonce <- T.take 8 . UUID.toText <$> UUID.nextRandom
   let props =
@@ -654,7 +654,7 @@ foreign import ccall unsafe "rts_isProfiled" rtsIsProfiled :: Int
 -- samples immediately via the handler's stopProfTimer; the parked check here
 -- just prevents new windows). Analyze off-host: hs-speedscope (CPU),
 -- eventlog2html (heap).
-cpuProfileCycler :: TVar Bool -> IO ()
+cpuProfileCycler :: TVar Bool -> NotInstrumented (IO ())
 cpuProfileCycler enabled = forever do
   atomically $ check =<< readTVar enabled
   startProfTimer
@@ -671,7 +671,7 @@ logException envTxt logger logLevel name msg =
 
 -- | Supervisor: restarts on crash with 1s delay. Rethrows async exceptions for
 -- shutdown, except `TimeoutThread` (per-HTTP-op timeout, not a shutdown signal).
-supervise :: (Text -> Text -> IO ()) -> Text -> IO () -> IO ()
+supervise :: (Text -> Text -> IO ()) -> Text -> IO () -> NotInstrumented (IO ())
 supervise logExc name action = forever $ do
   Safe.tryAsync action >>= \case
     Right () -> logExc name "exited cleanly, restarting"
