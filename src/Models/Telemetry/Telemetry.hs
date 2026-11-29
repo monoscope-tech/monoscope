@@ -472,6 +472,7 @@ SELECT v.* FROM (VALUES |]
       <> mconcat (intersperse [HI.sql|,|] [[HI.sql|(#{r.projectId}::uuid, #{r.name}, #{r.kind}, #{r.unit}, #{r.description}, #{r.service}, #{r.scope}, #{r.scopeVersion}, #{r.firstSeen}::timestamptz, #{r.lastSeen}::timestamptz, #{r.firstTs}::timestamptz, #{r.lastTs}::timestamptz)|] | r <- rows])
       <> [HI.sql|) v (project_id, metric_name, metric_type, metric_unit, metric_description, service_name, scope_name, scope_version, first_seen_at, last_seen_at, first_timestamp, last_timestamp)
 WHERE EXISTS (SELECT 1 FROM projects.projects p WHERE p.id = v.project_id)
+ORDER BY v.project_id, v.metric_name, v.metric_type, v.metric_unit, v.service_name, v.scope_name
 ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
   metric_description = EXCLUDED.metric_description,
   scope_version = EXCLUDED.scope_version,
@@ -3141,6 +3142,7 @@ insertOtelMetrics usePgTypes records
 -- | Catalog rows are one per metric descriptor, never one per data point.
 -- Callers batch this after raw persistence; it intentionally uses the ordinary
 -- Hasql interpreter because the catalog is TimescaleDB-only.
+-- Rows go in conflict-key order, as in 'reconcileMetricCatalog', so concurrent upserts lock alike (40P01).
 upsertMetricMetadata :: DB es => V.Vector MetricRecord -> Eff es ()
 upsertMetricMetadata records = unless (V.null records) do
   let rows = ordNub $ V.toList $ V.map catalogRow records
@@ -3149,9 +3151,9 @@ upsertMetricMetadata records = unless (V.null records) do
       project_id, metric_name, metric_type, metric_unit, metric_description,
       service_name, scope_name, scope_version, metric_labels,
       first_seen_at, last_seen_at, first_timestamp, last_timestamp
-    ) VALUES |]
+    ) SELECT * FROM (VALUES |]
     <> mconcat (intersperse [HI.sql|,|] (catalogSql <$> rows))
-    <> [HI.sql| ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
+    <> [HI.sql|) v ORDER BY 1, 2, 3, 4, 6, 7 ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
         metric_description = EXCLUDED.metric_description,
         scope_version = EXCLUDED.scope_version,
         metric_labels = ARRAY(SELECT DISTINCT unnest(otel_metrics_meta.metric_labels || EXCLUDED.metric_labels)),

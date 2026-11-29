@@ -498,8 +498,8 @@ isFrameworkTransportError exceptionType normalizedMessage =
 -- True
 -- >>> map (isExpectedControlFlow "") ["ServerError {errHTTPCode = 404,", "ServerError {errHTTPCode = 422,", "ServerError {errHTTPCode = 500,", "connection reset by peer"]
 -- [True,True,False,False]
--- >>> map (uncurry isExpectedControlFlow) [("SomeAsyncException", "AsyncCancelled"), ("SyncExceptionWrapper", "AsyncCancelled"), ("Error", "thread killed"), ("AsyncCancelled", "")]
--- [True,True,True,True]
+-- >>> map (uncurry isExpectedControlFlow) [("SomeAsyncException", "AsyncCancelled"), ("SyncExceptionWrapper", "AsyncCancelled"), ("Error", "thread killed"), ("AsyncCancelled", ""), ("", "<<internal ki exception: scope closing>>")]
+-- [True,True,True,True,True]
 --
 -- @System.Timeout.timeout@ firing is its owner's control flow, handled where the @Nothing@ is
 -- (a dashboard's render budget falling back to a client fetch, prod issue ce206f07):
@@ -519,7 +519,7 @@ isExpectedControlFlow :: Text -> Text -> Bool
 isExpectedControlFlow typ msg = any (\d -> ("ServerError {errHTTPCode = " <> d) `T.isInfixOf` msg) ["1", "2", "3", "4"] || any (`S.member` cancels) [norm typ, norm msg]
   where
     norm = T.toLower . T.strip
-    cancels = S.fromList ["asynccancelled" :: Text, "threadkilled", "thread killed", "thread killed by timeout manager", "<<timeout>>"]
+    cancels = S.fromList ["asynccancelled" :: Text, "threadkilled", "thread killed", "thread killed by timeout manager", "<<timeout>>", "<<internal ki exception: scope closing>>"]
 
 
 -- | A literal prefix and suffix around a part that varies, learned from a group the

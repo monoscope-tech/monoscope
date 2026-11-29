@@ -315,7 +315,7 @@ Deploying needs three values, read from the environment or `.env` (gitignored):
 | `CAPROVER_APP_TOKEN` | that app's deploy token (CapRover → app → Deployment) |
 | `CAPROVER_PASSWORD` | optional, admin password — only `make deploy-status` needs it |
 | `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token; `make deploy-status` needs it since the CapRover dashboard API is behind Access |
-| `PROD_DATABASE_URL` | optional (or the file `~/.config/monoscope/prod-database-url`); every image build then rehearses the migrations production has not applied on a schema-only copy of production (read-only), and refuses an image whose migration would fail there |
+| `PROD_DB_SSH` | optional ssh host of production's Postgres container (or the file `~/.config/monoscope/prod-db-ssh`), never a PgDog URL; every image build then rehearses the migrations production has not applied on a schema-only copy of production (read-only), and refuses an image whose migration would fail there |
 | `IMPACT_WORKER_HOST` | optional, ssh target of the KVM host; `make ship` then rebuilds the proof worker from the deployed image and restarts it (`make deploy-worker` alone) |
 
 The KVM host takes no SSH on its public address. `IMPACT_WORKER_HOST` (and `scripts/disk-guard/install.sh`,

@@ -2685,7 +2685,7 @@ processEagerBatch batch shard
 -- | Periodic schema-learning flush fiber. Iterates each shard once per
 -- @schemaFlushIntervalSecs@, persists the dirty subset of catalog entries,
 -- and re-derives the per-project summary doc.
-runSchemaFlusherFiber :: Logger -> Config.AuthContext -> TracerProvider -> IO Void
+runSchemaFlusherFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO Void)
 runSchemaFlusherFiber logger ctx tp
   | not ctx.config.enableSchemaLearning = forever (threadDelay maxBound)
   | otherwise = do
@@ -2717,7 +2717,7 @@ runSchemaFlusherFiber logger ctx tp
       SchemaCatalog.runSchemaFlusher ctx.config.schemaFlushIntervalSecs refs flushOne
 
 
-runWorkspaceMaintenanceTimer :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runWorkspaceMaintenanceTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspaceMaintenance \config -> forever do
   inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" do
     Workspace.maintainWorkspaces config >>= \case
@@ -2730,7 +2730,7 @@ runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspa
 
 
 -- | A node that can run reviews (it has agent slots) checks in every minute; one that cannot stays silent.
-runReviewWorkerHeartbeat :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runReviewWorkerHeartbeat :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runReviewWorkerHeartbeat logger ctx tp =
   Workspace.hostSlots >>= \slots -> when (slots.agents > 0) $ forever do
     inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
@@ -2740,7 +2740,7 @@ runReviewWorkerHeartbeat logger ctx tp =
 -- | 1-minute error-count decay tick. Propagates merged counts and decays
 -- occurrence counters without treating inactivity as recovery.
 -- Runs every minute per active project.
-runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runErrorDecayFiber logger ctx tp = forever $ do
   threadDelay 60_000_000
   inRootSpan tp "error-decay" $ runBackground logger ctx tp $ do
@@ -2761,7 +2761,7 @@ runDrainFlusher
   -> Config.AuthContext
   -> TracerProvider
   -> ExtractionWorker.ShardState Telemetry.OtelLogsAndSpans
-  -> IO ()
+  -> NotInstrumented (IO ())
 runDrainFlusher logger ctx tp shard = forever $ do
   task <- atomically $ readTBQueue shard.drainFlushQ
   tryStepIO logger ctx "drain-flusher:rehydration" $ maybeSpawnRehydration logger ctx tp shard (task.projectId, task.serviceName)
@@ -2947,7 +2947,7 @@ flushDrainTask shard task
 -- Counters for batches/spans processed, dropped batches and drain flushes are emitted at the
 -- points they happen (see "Pkg.Metrics"), not exported on this timer — a periodic re-export of
 -- a running total would double-count against instruments that are already cumulative.
-runDrainAgeFlushTimer :: Logger -> Config.AuthContext -> IO ()
+runDrainAgeFlushTimer :: Logger -> Config.AuthContext -> NotInstrumented (IO ())
 runDrainAgeFlushTimer logger ctx = forever $ do
   threadDelay 10_000_000 -- 10 s
   now <- getCurrentTime
@@ -2962,7 +2962,7 @@ runDrainAgeFlushTimer logger ctx = forever $ do
       $ LogLegacy.logTrace "drain-age-flush:evictTraceSessions" (show @Text n)
 
 
-runSessionBackfillTimer :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runSessionBackfillTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runSessionBackfillTimer logger ctx tp = forever $ do
   threadDelay 90_000_000 -- 90 s
   tryStepIO logger ctx "session-backfill" $ inRootSpan tp "session-backfill" $ runBackground logger ctx tp go
@@ -3209,7 +3209,7 @@ jobsWorkerInit :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
 jobsWorkerInit logger appCtx tp = jobsWorkerInitWithTools logger appCtx tp Nothing
 
 
-jobsWorkerInitWithTools :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> IO ()
+jobsWorkerInitWithTools :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> NotInstrumented (IO ())
 jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enableBackgroundJobs do
   runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo_ (UsageTelemetry.startupNotice appCtx.config)
   -- A first report a few minutes after start; 'UsageTelemetry.reportUsage' skips it if one went out today.
