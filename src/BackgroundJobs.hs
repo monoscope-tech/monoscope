@@ -2459,21 +2459,17 @@ processProjectErrors pid errors now = do
 -- | Run an UPDATE on TimeFusion (best-effort, circuit-broken) and return its row count.
 tfExec :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
 tfExec ctx sql' = do
-  now <- Time.currentTime
-  shouldAttempt <- liftIO $ ExtractionWorker.shouldAttemptCircuit ctx.tfCircuit now
-  if not shouldAttempt
-    then pure 0
-    -- A deploy drain refuses every write until the replacement is ready (18–110s measured
-    -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
-    -- every caller's UPDATE is guarded, so a re-run is a no-op.
-    else
-      tryAny (Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql')
-        >>= \case
-          Right n -> liftIO (ExtractionWorker.recordCircuitSuccess ctx.tfCircuit) $> n
-          Left e -> do
-            opened <- liftIO $ ExtractionWorker.recordCircuitFailure ctx.tfCircuit now
-            Log.logAttention (if opened then "TimeFusion circuit opened" else "TimeFusion write failed") (show @Text e)
-            pure 0
+  -- A deploy drain refuses every write until the replacement is ready (18–110s measured
+  -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
+  -- every caller's UPDATE is guarded, so a re-run is a no-op.
+  result <- ExtractionWorker.runCircuitBreaker ctx.tfCircuit $ Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql'
+  case result of
+    ExtractionWorker.CircuitSkipped -> pure 0
+    ExtractionWorker.CircuitSucceeded n -> pure n
+    ExtractionWorker.CircuitFailed err -> failed "TimeFusion write failed" err
+    ExtractionWorker.CircuitTripped err -> failed "TimeFusion circuit opened" err
+  where
+    failed message err = Log.logAttention message (show @Text err) $> 0
 
 
 -- | Cross-batch session/user backfill on TimeFusion.
@@ -5307,34 +5303,16 @@ evaluateWithResults monitor startWall title total durationNs = do
           , Telemetry.parent_id = Just monitor.id.toText
           }
 
-  -- Determine notification intent before UPDATE so we can set timestamps correctly
-  let isRecovery = status == Monitors.MSNormal && prevStatus /= Monitors.MSNormal
-      statusChanged = status /= prevStatus
-      hasRenotify = isJust monitor.renotifyIntervalMins
-      reminderIntervalSecs = maybe 0 (fromIntegral . (* 60)) monitor.renotifyIntervalMins :: NominalDiffTime
-      lastTriggered = monitor.alertLastTriggered <|> monitor.warningLastTriggered
-      pastReminderWindow = maybe True (\lt -> diffUTCTime startWall lt >= reminderIntervalSecs) lastTriggered
-      stoppedByCount = maybe False (monitor.notificationCount >=) monitor.stopAfterCount
-      -- If notificationCount is 0 while in a non-normal state, the initial
-      -- notification was suppressed (e.g. muted during the transition). Fire
-      -- it now that we're no longer blocked.
-      missedInitial = status /= Monitors.MSNormal && monitor.notificationCount == 0
-      shouldNotify
-        | isRecovery = True
-        | stoppedByCount = False
-        | statusChanged && status /= Monitors.MSNormal = True
-        | missedInitial = True
-        | not statusChanged && status /= Monitors.MSNormal && hasRenotify && pastReminderWindow = True
-        | otherwise = False
-      -- Update timestamps on transitions OR reminders (prevents spam after reminder window)
-      warningAt = if status == Monitors.MSWarning && (statusChanged || shouldNotify) then Just startWall else monitor.warningLastTriggered
-      alertAt = if status == Monitors.MSAlerting && (statusChanged || shouldNotify) then Just startWall else monitor.alertLastTriggered
-      (finalWarningAt, finalAlertAt) = if isRecovery then (Nothing, Nothing) else (warningAt, alertAt)
-
-  let isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+  let intent = Monitors.notificationIntent monitor status startWall
+      isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+      delivery = if intent /= Monitors.NoNotification && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident
+      stamp level previous = if status == level && (status /= prevStatus || intent /= Monitors.NoNotification) then Just startWall else previous
+      (finalWarningAt, finalAlertAt)
+        | intent == Monitors.Recovery = (Nothing, Nothing)
+        | otherwise = (stamp Monitors.MSWarning monitor.warningLastTriggered, stamp Monitors.MSAlerting monitor.alertLastTriggered)
       newNotifCount
-        | isRecovery = 0
-        | shouldNotify && not isMuted = monitor.notificationCount + 1
+        | intent == Monitors.Recovery = 0
+        | delivery == Incidents.PublishIncident = monitor.notificationCount + 1
         | otherwise = monitor.notificationCount
 
   let monId = monitor.id
@@ -5354,13 +5332,7 @@ evaluateWithResults monitor startWall title total durationNs = do
         when (changed == 1) $ Monitors.recordEvaluationTx monitor.projectId monId startWall total status
         pure $ changed == 1
 
-  let reason :: Text
-      reason
-        | isRecovery = "recovery"
-        | statusChanged = "status_changed"
-        | missedInitial = "missed_initial"
-        | otherwise = "reminder"
-  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, shouldNotify, isMuted, reason)
+  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, intent /= Monitors.NoNotification, isMuted, intent)
   committed <-
     if status /= Monitors.MSNormal || prevStatus /= Monitors.MSNormal
       then
@@ -5369,7 +5341,7 @@ evaluateWithResults monitor startWall title total durationNs = do
           total
           status
           startWall
-          (if shouldNotify && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident)
+          delivery
           commitStatus
       else Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
   when committed

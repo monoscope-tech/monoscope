@@ -665,6 +665,25 @@ spec = describe "Monitoring" do
       resumed <- fetchMonitor tr muted
       (resumed.currentStatus, resumed.notificationCount) `shouldBe` (Monitors.MSAlerting, 1)
 
+    it "alertToWarning_doesNotSendAnEarlyReminder" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 905
+          at seconds = addUTCTime seconds t0
+          evaluate seconds value = evalMonitorValueWithNotifs (at seconds) tr mid value
+      insertPipelineMonitor tr mid 100 (Just 80) Nothing
+      setMonitorRenotifyConfig tr mid (Just 30) Nothing 0
+      evaluate 0 150 >>= (`shouldSatisfy` not . null)
+      evaluate 1800 90 >>= (`shouldSatisfy` not . null)
+      length <$> evaluate 1860 90 `shouldReturn` 0
+      warning <- fetchMonitor tr mid
+      (warning.currentStatus, warning.notificationCount, warning.alertLastTriggered, warning.warningLastTriggered)
+        `shouldBe` (Monitors.MSWarning, 2, Just (at 0), Just (at 1800))
+      evaluate 3600 90 >>= (`shouldSatisfy` not . null)
+      (.notificationCount) <$> fetchMonitor tr mid `shouldReturn` 3
+      evaluate 3660 50 >>= (`shouldSatisfy` not . null)
+      recovered <- fetchMonitor tr mid
+      (recovered.currentStatus, recovered.notificationCount, recovered.alertLastTriggered, recovered.warningLastTriggered)
+        `shouldBe` (Monitors.MSNormal, 0, Nothing, Nothing)
+
     describe "incident delivery" do
       it "commits ingested error notification claims with two destination roots and retries an outbox failure" \tr -> do
         setupSlackData tr testPid "T1"

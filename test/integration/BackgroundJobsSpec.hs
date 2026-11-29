@@ -6,13 +6,15 @@ module BackgroundJobsSpec (spec) where
 
 import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
-import Control.Exception (bracket_)
+import Control.Concurrent.MVar (isEmptyMVar)
+import Control.Exception (ErrorCall (..), bracket_, throwIO)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64.URL qualified as B64URL
+import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
 import Data.List (lookup)
 import Data.Pool (withResource)
@@ -23,8 +25,10 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
 import Database.PostgreSQL.Simple.Notification qualified as PGN
+import Effectful (runEff)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Ki qualified
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
@@ -39,6 +43,7 @@ import Pages.Projects qualified as ProjectPages
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.EmailTemplates qualified as Email
+import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parseQueryToAST, parseQueryToComponents)
 import Pkg.TestUtils
 import Servant qualified
@@ -273,6 +278,76 @@ spec = around withTestResources do
     let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
     void $ runTestBg frozenTime tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_drain_target SET n = tf_drain_probe()|]
     dbOne @() @Int tr [sql|SELECT n FROM tf_drain_target|] () `shouldReturn` 1
+
+  it "tfExec_failedRecovery_restartsTheCircuitCooldown" \tr -> do
+    dbExec
+      tr
+      [sql|CREATE SEQUENCE tf_circuit_calls; CREATE TABLE tf_circuit_target (n int); INSERT INTO tf_circuit_target VALUES (0);
+           CREATE FUNCTION tf_circuit_probe() RETURNS int LANGUAGE plpgsql AS $$ BEGIN
+             IF nextval('tf_circuit_calls') <= 6 THEN
+               RAISE EXCEPTION 'write rejected' USING ERRCODE = '22012';
+             END IF;
+             RETURN 1;
+           END $$|]
+      ()
+    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
+        runAt seconds = void $ runTestBg (addUTCTime seconds frozenTime) tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_circuit_target SET n = tf_circuit_probe()|]
+        attempts = dbOne @() @Int tr [sql|SELECT last_value::int FROM tf_circuit_calls|] ()
+    replicateM_ 5 (runAt 0)
+    runAt 59
+    attempts `shouldReturn` 5
+    runAt 60
+    runAt 61
+    attempts `shouldReturn` 6
+    runAt 119
+    attempts `shouldReturn` 6
+    runAt 120
+    dbOne @() @Int tr [sql|SELECT n FROM tf_circuit_target|] () `shouldReturn` 1
+
+  it "tfExec_circuit_ignoresStaleSuccessAndReleasesACancelledRecoveryProbe" \_ -> do
+    cb <- ExtractionWorker.newCircuitBreaker
+    attempts <- newIORef (0 :: Int)
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    returned <- newEmptyMVar
+    let runAt seconds action = do
+          clock <- Hasql.newTestClock (addUTCTime seconds frozenTime)
+          void $ runEff $ Hasql.runMutableTime clock $ ExtractionWorker.runCircuitBreaker cb action
+        failAt seconds = runAt seconds $ liftIO $ throwIO $ ErrorCall "write failed"
+        attemptAt seconds = runAt seconds $ liftIO $ modifyIORef' attempts (+ 1)
+    Ki.scoped \scope -> do
+      old <- Ki.fork scope $ runAt 0 $ liftIO $ putMVar entered () >> takeMVar release
+      takeMVar entered
+      replicateM_ 5 (failAt 0)
+      putMVar release ()
+      atomically $ Ki.await old
+    attemptAt 59
+    readIORef attempts `shouldReturn` 0
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope do
+            runAt 60 $ liftIO $ putMVar entered () >> takeMVar release
+            putMVar returned ()
+          takeMVar entered
+          attemptAt 60
+          readIORef attempts `shouldReturn` 0
+      )
+      `shouldReturn` Just ()
+    isEmptyMVar returned `shouldReturn` True
+    attemptAt 119
+    readIORef attempts `shouldReturn` 0
+    attemptAt 120
+    readIORef attempts `shouldReturn` 1
+    replicateM_ 5 (failAt 180)
+    clock <- Hasql.newTestClock (addUTCTime 240 frozenTime)
+    void $ runEff $ Hasql.runMutableTime clock $ ExtractionWorker.runCircuitBreaker cb $ liftIO do
+      Hasql.advanceTime clock 180
+      throwIO $ ErrorCall "long recovery failed"
+    attemptAt 479
+    readIORef attempts `shouldReturn` 1
+    attemptAt 480
+    readIORef attempts `shouldReturn` 2
 
 
 -- Round-trips the real settings form so the toggle is written the way the UI writes it.

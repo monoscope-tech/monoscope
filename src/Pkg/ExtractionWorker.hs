@@ -8,12 +8,10 @@ module Pkg.ExtractionWorker (
   BufferedSpan (..),
   ServiceDrainTree (..),
   DrainFlushTask (..),
-  CircuitState (..),
   CircuitBreaker,
+  CircuitResult (..),
   newCircuitBreaker,
-  shouldAttemptCircuit,
-  recordCircuitSuccess,
-  recordCircuitFailure,
+  runCircuitBreaker,
   initWorkerState,
   runRehydrationWorker,
   submitBatch,
@@ -34,43 +32,79 @@ import Data.HashSet qualified as HashSet
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
+import Effectful (Eff, IOE, type (:>))
+import Effectful.Time qualified as Time
 import Models.Projects.Projects qualified as Projects
 import Pkg.Drain qualified as Drain
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude
 import System.Tracing (NotInstrumented)
-import UnliftIO (tryAny)
+import UnliftIO (mask, onException, tryAny)
 
 
 -- | Simple STM circuit breaker for best-effort writes (e.g. TimeFusion).
 -- Opens after 5 consecutive failures; stays open 60s then half-opens.
-data CircuitState = CircuitClosed !Int | CircuitOpen !UTCTime
+data CircuitState = CircuitClosed !Natural | CircuitOpen !UTCTime | CircuitHalfOpen
 
 
-type CircuitBreaker = TVar CircuitState
+-- The generation invalidates writes admitted before a trip or completed probe.
+newtype CircuitBreaker = CircuitBreaker (TVar (Natural, CircuitState))
+
+
+data CircuitResult a = CircuitSkipped | CircuitSucceeded a | CircuitFailed !SomeException | CircuitTripped !SomeException
+
+
+data CircuitCompletion = CircuitSuccess | CircuitFailure | CircuitCancelled
 
 
 newCircuitBreaker :: IO CircuitBreaker
-newCircuitBreaker = newTVarIO (CircuitClosed 0)
+newCircuitBreaker = CircuitBreaker <$> newTVarIO (0, CircuitClosed 0)
 
 
-shouldAttemptCircuit :: CircuitBreaker -> UTCTime -> NotInstrumented (IO Bool)
-shouldAttemptCircuit cb now =
-  atomically $ readTVar cb >>= \case
-    CircuitClosed _ -> pure True
-    CircuitOpen openedAt -> pure (diffUTCTime now openedAt >= 60)
-
-
-recordCircuitSuccess :: CircuitBreaker -> NotInstrumented (IO ())
-recordCircuitSuccess cb = atomically $ writeTVar cb (CircuitClosed 0)
-
-
--- | Record a failure; returns True if the circuit just opened (caller should log).
-recordCircuitFailure :: CircuitBreaker -> UTCTime -> IO Bool
-recordCircuitFailure cb now = atomically $ stateTVar cb \case
-  CircuitClosed n | n >= 4 -> (True, CircuitOpen now)
-  CircuitClosed n -> (False, CircuitClosed (n + 1))
-  st -> (False, st)
+-- | Admit one recovery probe after cooldown. Settle at completion time, including
+-- cancellation, and ignore completions from an obsolete generation.
+runCircuitBreaker :: (IOE :> es, Time.Time :> es) => CircuitBreaker -> Eff es a -> NotInstrumented (Eff es (CircuitResult a))
+runCircuitBreaker (CircuitBreaker cb) action = mask \restore -> do
+  now <- Time.currentTime
+  admitted <- liftIO $ atomically do
+    (generation, phase) <- readTVar cb
+    case phase of
+      CircuitClosed _ -> pure $ Just generation
+      CircuitOpen openedAt
+        | diffUTCTime now openedAt >= 60 -> writeTVar cb (generation, CircuitHalfOpen) $> Just generation
+        | otherwise -> pure Nothing
+      CircuitHalfOpen -> pure Nothing
+  case admitted of
+    Nothing -> pure CircuitSkipped
+    Just generation ->
+      ( do
+          result <- tryAny (restore action)
+          tripped <- complete generation (either (const CircuitFailure) (const CircuitSuccess) result)
+          pure $ case result of
+            Right value -> CircuitSucceeded value
+            Left err -> if tripped then CircuitTripped err else CircuitFailed err
+      )
+        `onException` void (complete generation CircuitCancelled)
+  where
+    complete ticket completion = do
+      now <- Time.currentTime
+      liftIO $ atomically $ stateTVar cb \current@(generation, phase) ->
+        let unchanged = (False, current)
+            opened = (True, (generation + 1, CircuitOpen now))
+         in if ticket /= generation
+              then unchanged
+              else case phase of
+                CircuitClosed failures -> case completion of
+                  CircuitSuccess -> (False, (generation, CircuitClosed 0))
+                  CircuitFailure
+                    | failures >= 4 -> opened
+                    | otherwise -> (False, (generation, CircuitClosed (failures + 1)))
+                  CircuitCancelled -> unchanged
+                CircuitOpen _ -> unchanged
+                CircuitHalfOpen -> case completion of
+                  CircuitSuccess -> (False, (generation + 1, CircuitClosed 0))
+                  CircuitFailure -> opened
+                  CircuitCancelled -> opened
 
 
 -- | Top-level worker handle owned by `AuthContext`. Parameterized on the span

@@ -4,6 +4,9 @@ module Models.Apis.Monitors (
   cronExpectedBy,
   isValidCronSlug,
   activeThreshold,
+  latestTrigger,
+  NotificationIntent (..),
+  notificationIntent,
   cronMonitorsByProject,
   cronMonitorById,
   updateCronMonitor,
@@ -48,7 +51,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.OpenApi (ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display (Display)
-import Data.Time.Clock (UTCTime, addUTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types (CamelToSnake, Entity, FieldModifiers, GenericEntity, PrimaryKey, Schema, TableName)
@@ -91,6 +94,30 @@ data MonitorStatus = MSNormal | MSWarning | MSAlerting
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "MS" MonitorStatus
+
+
+data NotificationIntent = NoNotification | Recovery | StatusChanged | MissedInitial | Reminder
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" NotificationIntent
+
+
+-- | The most recent trigger across severity levels, matching SQL GREATEST.
+latestTrigger :: QueryMonitor -> Maybe UTCTime
+latestTrigger m = max m.alertLastTriggered m.warningLastTriggered
+
+
+-- | Decide intent before applying delivery muting. Recovery bypasses the count
+-- limit; an initial notification suppressed by muting remains due after unmuting.
+notificationIntent :: QueryMonitor -> MonitorStatus -> UTCTime -> NotificationIntent
+notificationIntent m next now
+  | next == MSNormal = if m.currentStatus == MSNormal then NoNotification else Recovery
+  | maybe False (m.notificationCount >=) m.stopAfterCount = NoNotification
+  | next /= m.currentStatus = StatusChanged
+  | m.notificationCount == 0 = MissedInitial
+  | Just minutes <- m.renotifyIntervalMins
+  , maybe True (\at -> diffUTCTime now at >= fromIntegral (minutes * 60)) (latestTrigger m) =
+      Reminder
+  | otherwise = NoNotification
 
 
 -- | The first completed evaluation at a timestamp is immutable. Retries must
