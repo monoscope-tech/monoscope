@@ -123,7 +123,9 @@ services:
       MINIO_SECRET_KEY: minioadmin
       TIMEFUSION_PG_TEST_URL: postgresql://postgres:postgres@timefusion:5432/postgres
       DISCORD_CLIENT_ID: '1328384474395967631'
-      CI_SHARDS: ${CI_SHARDS:-12}
+      # GitHub's count. Shards share one TimeFusion and specs reuse fixed project ids, so at 12
+      # concurrent shards they read each other's rows: 4-6 specs failed per run, a different set each time.
+      CI_SHARDS: ${CI_SHARDS:-4}
       # The container has no push credentials (origin is ssh); it records results
       # here and the host publishes them after the run.
       CI_ATTEST_OUT: /build/.ci/attest.tsv

@@ -357,7 +357,7 @@ CI resolves that alias once, then verifies and uses the immutable digest.
 | `CI_KEEP_GOING=true` | don't stop the sweep at the first failure |
 | `CI_ALLOW_DEGRADED=true` | run checks whose capabilities are missing, unattested |
 | `CI_NO_ATTEST=true` | run, publish nothing |
-| `CI_SHARDS=n` | integration-test shard count (local defaults to 12; GitHub uses 4) |
+| `CI_SHARDS=n` | integration-test shard count (4, as on GitHub; more shards collide on the shared TimeFusion's fixed project ids) |
 | `CI_ATTEST_DISABLED=true` | ignore all attestations — set as a repo variable to force full CI runs |
 | `MONOSCOPE_CI_TF_IMAGE` / `MONOSCOPE_CI_TF_PLATFORM` | point at a locally built TimeFusion image (auto-detected after `make tf-image`) |
 | `TF_TARGET_CPU` | CPU baseline used by `make tf-image`; defaults to `neoverse-n1` on arm64 and `x86-64-v3` on amd64. Override only for a known compatible target. |

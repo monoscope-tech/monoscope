@@ -628,6 +628,7 @@ tf-image:
 	git -C $(TF_REPO) archive --format=tar $(TF_REF) \
 		| docker build --platform linux/$(shell echo $(HOST_ARCH) | sed 's/x86_64/amd64/') \
 			--build-arg TARGET_CPU=$(TF_TARGET_CPU) \
+			--label org.opencontainers.image.revision=$$(git -C $(TF_REPO) rev-parse $(TF_REF)) \
 			-t timefusion:local-$(HOST_ARCH) -
 
 builder-rm:
