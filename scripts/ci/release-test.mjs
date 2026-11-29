@@ -371,20 +371,25 @@ test('current master deploys by digest and explicit rollback preserves latest', 
   writeFileSync(join(root, 'bin/curl'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+// Production's /status, polled after the deploy: it serves whatever TEST_SERVED names.
+if (!args.includes('-o')) { process.stdout.write(JSON.stringify({ git_hash: process.env.TEST_SERVED })); process.exit(0); }
 fs.writeFileSync(process.env.CALLS + '-caprover', args[args.indexOf('-d') + 1]);
 fs.writeFileSync(args[args.indexOf('-o') + 1], '{"status":100}');
 process.stdout.write('200');
 `, { mode: 0o755 });
-  const deploy = command => {
+  const deploy = (command, served = sha) => {
     const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), command, sha], {
-      cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
+      cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test', TEST_SERVED: served, ROLLOUT_TIMEOUT: '2', ROLLOUT_POLL: '1' }, encoding: 'utf8',
     });
     assert.ifError(result.error);
+    if (served !== sha) return assert.match(result.stderr, /did not go live/);
     assert.equal(result.status, 0, result.stderr);
     const request = JSON.parse(readFileSync(`${env.CALLS}-caprover`, 'utf8'));
     assert.equal(JSON.parse(request.captainDefinitionContent).imageName, `${image}@${digest}`);
     assert.equal(request.gitHash, sha);
   };
+  // Accepted is not live: a release production never serves fails the deploy.
+  deploy('deploy', 'f'.repeat(40));
   deploy('deploy');
   assert.equal(registry()[`${image}:latest`], digest);
   git('commit', '--allow-empty', '-qm', 'new master');

@@ -922,6 +922,8 @@ cmd_image() { # [sha] — build and push the production image for a commit
   sha=${1:-HEAD}
   sha=$(git rev-parse "$sha^{commit}")
   builder_keeps_cache_mounts || note "WARNING: builder '$BUILDER' evicts the compile cache, so this is a cold ~40-minute build; run \`make builder-setup\`"
+  # Deploys wait for this image, so a migration that cannot apply to production stops here, before merge.
+  scripts/ci/migration-rehearsal.sh "$sha" || die "$sha has a migration that fails on production's schema"
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh build "$sha"
   publish_attestation image "$sha" docker linux-amd64
   # Every server image gets its worker image, so the host's worker-follow can follow a deploy that
@@ -1060,7 +1062,8 @@ cmd_deploy() { # [sha] [rollback] — rollback must be explicitly requested
   if [ "$code" = 200 ] && grep -Eq '"status":10(0|1)' /tmp/caprover-deploy.$$; then
     rm -f /tmp/caprover-deploy.$$
     publish_attestation deploy "$sha" caprover "$CAPROVER_APP"
-    note "deploy accepted. CapRover is pulling the image; \`make deploy-status\` to watch it."
+    note "deploy accepted. CapRover is pulling the image."
+    cmd_rollout "$digest"
   else
     note "CapRover refused the deploy (http $code): $(cat /tmp/caprover-deploy.$$)"
     rm -f /tmp/caprover-deploy.$$
@@ -1108,6 +1111,22 @@ cmd_image_who() { # <sha> — immutable image labels preserve the original PR bu
   case "$1" in sha256:*) ref="$IMAGE@$1" ;; esac
   docker buildx imagetools inspect "$ref" --format '{{json .Image}}' \
     | node -e 'const labels = JSON.parse(require("node:fs").readFileSync(0, "utf8")).config?.Labels ?? {}; for (const [name, key] of [["built by", "io.monoscope.builder"], ["built revision", "org.opencontainers.image.revision"], ["source tree", "io.monoscope.source-tree"], ["build inputs", "io.monoscope.build-inputs"]]) console.log(name + ":", labels[key] ?? "unknown");'
+}
+
+# CapRover's deploy returns once the update is queued. A release that fails at startup leaves Swarm
+# paused on the previous build with the deploy reported green (#1141: a migration crash-looped for 40
+# minutes unnoticed), so a deploy is done only when production serves the image's own revision.
+cmd_rollout() { # <image digest> [timeout seconds] — exit 0 once production serves that image
+  local want got timeout=${2:-${ROLLOUT_TIMEOUT:-900}} url=${PROD_STATUS_URL:-https://app.monoscope.tech/status}
+  want=$(cmd_image_who "$1" | sed -n 's/^built revision: //p')
+  [ -n "$want" ] && [ "$want" != unknown ] || die "no revision label on $1"
+  local deadline=$((SECONDS + timeout))
+  while :; do
+    got=$(curl -fsS --max-time 10 "$url" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("git_hash",""))' 2>/dev/null || true)
+    [ "$got" = "$want" ] && { note "production serves $want"; return 0; }
+    [ "$SECONDS" -lt "$deadline" ] || die "production still serves ${got:-nothing} after ${timeout}s, not $want: the release did not go live (Swarm pauses an update whose tasks exit; read the app's logs)"
+    sleep "${ROLLOUT_POLL:-15}"
+  done
 }
 
 # The proof worker is a plain container on the KVM host (Swarm cannot pass /dev/kvm), so CapRover never
@@ -1428,7 +1447,7 @@ with open(sys.argv[1], "w") as lock:
   # Every subcommand the Makefile and the workflows invoke must exist. A rename
   # here is otherwise found by a failing deploy, at the worst possible moment.
   local sub
-  for sub in ship deploy deploy-rollback deploy-status deployed image image-who builder; do
+  for sub in ship deploy deploy-rollback deploy-status deployed image image-who rollout builder; do
     assert "dispatch has $sub" yes "$(grep -qE "^  $sub\)|^  $sub\b" "$0" && echo yes)"
   done
 
@@ -1453,6 +1472,7 @@ case "$cmd" in
   clean)       cmd_clean ;;
   image)       cmd_image "$@" ;;
   image-who)   cmd_image_who "$@" ;;
+  rollout)     cmd_rollout "$@" ;;
   deploy)      cmd_deploy "$@" ;;
   deploy-rollback) cmd_deploy "${1:?rollback needs a SHA}" rollback ;;
   deploy-status) cmd_deploy_status ;;
