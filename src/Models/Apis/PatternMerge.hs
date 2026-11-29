@@ -57,10 +57,11 @@ import System.Types (DB)
 
 
 -- | The error and log pattern tables share every merge column. An instance supplies only
--- what differs: table, key type, row type, the text a row embeds as, and its recency column.
+-- what differs: table, key type, row type, the text a row embeds as, its recency column, and the
+-- order every writer of the table locks rows in (a second order deadlocks against it, 40P01).
 class (Entity (PatternRow k), HI.DecodeField k, HI.DecodeRow (PatternRow k), HI.EncodeField k, HI.EncodeValue k) => MergeKey k where
   type PatternRow k
-  patternTable, keyArray, embedText, recency :: HI.Sql
+  patternTable, keyArray, embedText, recency, lockOrder :: HI.Sql
 
 
 instance MergeKey ErrorPatternId where
@@ -69,6 +70,7 @@ instance MergeKey ErrorPatternId where
   keyArray = "uuid[]"
   embedText = "CASE WHEN error_type = '' THEN message ELSE error_type || ': ' || message END"
   recency = "updated_at"
+  lockOrder = "p.id"
 
 
 instance MergeKey LogPatternId where
@@ -77,6 +79,7 @@ instance MergeKey LogPatternId where
   keyArray = "bigint[]"
   embedText = "log_pattern"
   recency = "last_seen_at"
+  lockOrder = "p.project_id, p.source_field, p.pattern_hash" -- 'upsertLogPatternBatch' inserts in this order
 
 
 getUnembeddedPatterns :: forall k es. (DB es, MergeKey k) => Projects.ProjectId -> Eff es [(k, Text)]
@@ -91,9 +94,7 @@ updatePatternEmbeddings :: forall k es. (DB es, MergeKey k) => [(k, [Float])] ->
 updatePatternEmbeddings [] = pure 0
 updatePatternEmbeddings pairs =
   Hasql.interpExecute
-    -- Locks rows in id order first: the hourly baseline update takes the same rows in its own join
-    -- order, and the two deadlocked (40P01) on the 11:00 tick.
-    [HI.sql| WITH locked AS (SELECT p.id, u.emb FROM ^{patternTable @k} p JOIN ROWS FROM (unnest(#{ids}::^{keyArray @k}), unnest(#{embs}::text[])) AS u(id, emb) ON p.id = u.id ORDER BY p.id FOR NO KEY UPDATE OF p)
+    [HI.sql| WITH locked AS (SELECT p.id, u.emb FROM ^{patternTable @k} p JOIN ROWS FROM (unnest(#{ids}::^{keyArray @k}), unnest(#{embs}::text[])) AS u(id, emb) ON p.id = u.id ORDER BY ^{lockOrder @k} FOR NO KEY UPDATE OF p)
         UPDATE ^{patternTable @k} p SET embedding = locked.emb::float4[], embedding_at = NOW() FROM locked WHERE p.id = locked.id |]
   where
     (ids, embs) = second (map showPGFloatArray) $ unzip pairs
