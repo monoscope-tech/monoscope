@@ -75,23 +75,23 @@ makeEffect ''Tracing
 
 runTracing :: IOE :> es => TracerProvider -> Eff (Tracing ': es) a -> Eff es a
 runTracing tp = interpret $ \env -> \case
-  WithSpanKind kind name attrs f -> do
-    let tracer = monoscopeTracer tp
-        attrMap = HM.fromList attrs
-    -- Properly propagate context through the span lifecycle
-    localSeqUnliftIO env $ \unlift -> liftIO $ do
-      ctx <- Context.getContext
-      sp <- Trace.createSpan tracer ctx name (defaultSpanArguments{Trace.kind = kind, Trace.attributes = attrMap})
-      Context.adjustContext (Context.insertSpan sp)
-      -- Mark the span Error on exception (unless it is expected control flow, which became
-      -- ~870 runtime-exception issues), then always close it + restore context.
-      withException (unlift (f sp)) (\(e :: SomeException) -> let rendered = toText (displayException e) in unless (EF.isExpectedControlFlow "" rendered) $ Trace.setStatus sp (Error rendered))
-        `finally` do
-          Context.adjustContext (const ctx)
-          Trace.endSpan sp Nothing
+  WithSpanKind kind name attrs f -> localSeqUnliftIO env \unlift -> liftIO $ spanIO tp kind name attrs (unlift . f)
   AddEvent span event attrs -> liftIO $ Trace.addEvent span $ Trace.NewEvent event (HM.fromList attrs) Nothing
   AddAttribute span k v -> liftIO $ Trace.addAttribute span k v
   SetStatus span status -> liftIO $ Trace.setStatus span status
+
+
+-- | A child of the current span, Error on exception unless it is expected control flow (which
+-- became ~870 runtime-exception issues, and marks every tick a deploy cancels); always closed.
+spanIO :: TracerProvider -> SpanKind -> Text -> [(Text, Attribute)] -> (Span -> IO a) -> NotInstrumented (IO a)
+spanIO tp kind name attrs f = do
+  ctx <- Context.getContext
+  sp <- Trace.createSpan (monoscopeTracer tp) ctx name (defaultSpanArguments{Trace.kind = kind, Trace.attributes = HM.fromList attrs})
+  Context.adjustContext (Context.insertSpan sp)
+  withException (f sp) (\(e :: SomeException) -> let rendered = toText (displayException e) in unless (EF.isExpectedControlFlow "" rendered) $ Trace.setStatus sp (Error rendered))
+    `finally` do
+      Context.adjustContext (const ctx)
+      Trace.endSpan sp Nothing
 
 
 monoscopeTracer :: TracerProvider -> Trace.Tracer
@@ -131,7 +131,7 @@ inRootSpan :: TracerProvider -> Text -> IO a -> NotInstrumented (IO a)
 inRootSpan tp name act =
   bracket (Context.attachContext Context.empty) Context.detachContext
     $ const
-    $ Trace.inSpan (monoscopeTracer tp) name defaultSpanArguments act
+    $ spanIO tp Internal name [] (const act)
 
 
 -- | Fire-and-forget a task that must outlive the current request (e.g. Slack/Twilio

@@ -2,7 +2,7 @@ module System.TracingSpec (spec) where
 
 import BackgroundJobs qualified
 import BackgroundJobs.Types qualified as Jobs
-import Control.Exception (try)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), throwIO, try)
 import Data.Effectful.Wreq qualified as W
 import Data.List (lookup)
 import Data.Pool (withResource)
@@ -67,6 +67,13 @@ spec = around withTestResources do
       mgr <- Tracing.newTracedManager defaultManagerSettings
       void $ try @SomeException $ runEff $ W.runHTTPWreqVia mgr $ W.get ("http://localhost:" <> show port <> "/x")
     [(textAttr h "error.type", hotStatus h) | (Client, h) <- spans] `shouldBe` [(Just "400", Error "Bad Request from localhost")]
+
+  -- 2026-11-29: every deploy cancelled in-flight ticks, and each tick's root span became an error.
+  it "a root span cancelled by shutdown is not an error; a failing one still is" \_ -> do
+    (_, spans) <- withCapturedSpans \tp -> do
+      void $ try @SomeException $ Tracing.inRootSpan tp "tick.cancelled" (throwIO ThreadKilled)
+      void $ try @SomeException $ Tracing.inRootSpan tp "tick.failed" (throwIO $ ErrorCall "boom")
+    [(hotName h, hotStatus h) | (_, h) <- spans, "tick." `T.isPrefixOf` hotName h] `shouldMatchList` [("tick.cancelled", Unset), ("tick.failed", Error "boom")]
 
   -- 2026-11-22: per-call helpers were ~60% of prod's 620k self-spans/hour.
   it "AutoInstrument skips NotInstrumented helpers but still wraps the rest" \_ -> do
