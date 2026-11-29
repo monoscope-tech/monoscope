@@ -369,6 +369,14 @@ jobs:
           CAPROVER_APP: ${{ secrets.CAPTAINROVER_APP_NAME }}
           CAPROVER_APP_TOKEN: ${{ secrets.CAPTAINROVER_APP_TOKEN }}
 
+      # CapRover's answer means queued, not live: a release that fails at startup leaves the previous
+      # build serving. Green here means production serves this image.
+      - name: Production serves the release
+        if: steps.shipped.outputs.already != 'true'
+        run: scripts/ci/ci.sh rollout "$IMAGE_DIGEST"
+        env:
+          IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
+
   release-tests:
     name: Release regression tests
     runs-on: ubuntu-24.04
