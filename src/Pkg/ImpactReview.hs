@@ -405,16 +405,28 @@ validateAssessments draft = do
 --
 -- >>> let at l = ChangedLine "src/A.hs" l Head
 -- >>> let finding l keys = Finding (at l) "Retries double the load." "Check the retry rate." keys
--- >>> let check = either id (const "accepted") . validateFindings [at 10, at 12, ChangedLine "src/A.hs" 3 Base] [("q1", Telemetry)] . pure
+-- >>> let check = either id (const "accepted") . validateFindings [at 10, at 12, ChangedLine "src/A.hs" 3 Base, ChangedLine "src/B.hs" 5 Base] [("q1", Telemetry)] . pure
 -- >>> map check [finding 10 ["q1"], finding 11 ["q1"], finding 10 ["q1", "q9"], finding 10 []]
 -- ["accepted","Finding does not reference a changed line: src/A.hs:11 (head) is unchanged; changed head lines there: 10, 12","Finding cites unavailable evidence: q9","Finding cites unavailable evidence: none cited"]
+--
+-- The commonest rejection (16 a day) was a file with no change on the cited side; say which side or files do:
+--
+-- >>> map (\p -> check (Finding (ChangedLine p 5 Head) "m" "n" ["q1"])) ["src/B.hs", "src/C.hs"]
+-- ["Finding does not reference a changed line: src/B.hs:5 (head) is unchanged; that file changes only on the base side, lines: 5","Finding does not reference a changed line: src/C.hs:5 (head) is unchanged; head changes are in: src/A.hs"]
 validateFindings :: [ChangedLine] -> [(Text, EvidenceKind)] -> [Finding] -> Either Text ()
 validateFindings changed evidence findings = do
   unless (length findings <= 5) $ Left "Review returned more than five findings"
   for_ findings \finding -> do
     let at = finding.location
-        nearby = take 8 [show c.line | c <- changed, c.path == at.path, c.side == at.side, c.line > 0]
-    unless (at `elem` changed && at.line > 0) $ Left $ "Finding does not reference a changed line: " <> at.path <> ":" <> show at.line <> " (" <> T.toLower (show at.side) <> ") is unchanged; " <> bool ("changed " <> T.toLower (show at.side) <> " lines there: " <> T.intercalate ", " nearby) "that file has no changes on that side" (null nearby)
+        sideName = T.toLower . show
+        other = bool Base Head (at.side == Base)
+        linesOn side = take 8 [show c.line | c <- changed, c.path == at.path, c.side == side, c.line > 0]
+        hint = case (linesOn at.side, linesOn other, take 5 $ nubOrd [c.path | c <- changed, c.side == at.side, c.line > 0]) of
+          (nearby@(_ : _), _, _) -> "changed " <> sideName at.side <> " lines there: " <> T.intercalate ", " nearby
+          ([], otherLines@(_ : _), _) -> "that file changes only on the " <> sideName other <> " side, lines: " <> T.intercalate ", " otherLines
+          ([], [], []) -> "that file has no changes on that side"
+          ([], [], files) -> sideName at.side <> " changes are in: " <> T.intercalate ", " files
+    unless (at `elem` changed && at.line > 0) $ Left $ "Finding does not reference a changed line: " <> at.path <> ":" <> show at.line <> " (" <> sideName at.side <> ") is unchanged; " <> hint
     unless (not (T.null finding.mechanism || T.null finding.nextStep) && T.length finding.mechanism <= 1200 && T.length finding.nextStep <= 600) $ Left "Finding is empty or exceeds its text budget"
     let missing = filter (`notElem` map fst evidence) $ nubOrd finding.evidenceKeys
     unless (not (null finding.evidenceKeys) && length finding.evidenceKeys <= 3 && null missing) $ Left $ "Finding cites unavailable evidence: " <> bool (T.intercalate ", " missing) (bool "none cited" "more than three keys" $ length finding.evidenceKeys > 3) (null missing)
