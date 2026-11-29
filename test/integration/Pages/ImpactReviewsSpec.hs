@@ -1862,11 +1862,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Only a verdict spends one, so session 3 (one verdict, two blocked/invalidated) still has two.
     for_ @[] [1, 2 :: Int] \_ -> run 3 "bash regression.sh" testPatch >>= \(_, verdicts, _) -> statuses verdicts `shouldReturn` ["failed", "passed"]
     exhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60)) (directory </> "request.json")
-    leftToMaybe (first Workspace.regressionErrorText exhausted) `shouldBe` Just "Local check comparison budget is exhausted"
+    leftToMaybe (first Workspace.regressionErrorText exhausted) `shouldBe` Just "Local check comparison budget is exhausted (3 verdicts, 8 attempts per phase); submit with the evidence already recorded"
     -- 2026-11-28: three fix runs probed on base, then had no verdict left to re-verify the revision their review asked for.
     for_ @[] [1, 2, 3 :: Int] \_ -> runAs (take 1) 3 "bash regression.sh" testPatch >>= \(_, verdicts, _) -> statuses verdicts `shouldReturn` ["failed"]
     probesExhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60)) (directory </> "request.json")
-    leftToMaybe (first Workspace.regressionErrorText probesExhausted) `shouldBe` Just "Local check comparison budget is exhausted"
+    leftToMaybe (first Workspace.regressionErrorText probesExhausted) `shouldBe` Just "Local check comparison budget is exhausted (3 verdicts, 8 attempts per phase); submit with the evidence already recorded"
     void $ git ["rm", "--quiet", "regression.sh"]
     void $ git ["commit", "--quiet", "-m", "fix without retained test"]
     (_, injected, injectedReceipts) <- run 4 "bash regression.sh" testPatch
