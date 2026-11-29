@@ -1129,10 +1129,13 @@ data LSEvent
   deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "LS" LSEvent
 
 
+-- | Subscription objects carry the item, plan and order (an expiry may null the item and order);
+-- invoice objects carry only @subscription_id@.
 data Attributes = Attributes
-  { firstSubscriptionItem :: FirstSubItem
-  , productName :: Text
-  , orderId :: Int
+  { firstSubscriptionItem :: Maybe FirstSubItem
+  , subscriptionId :: Maybe Int
+  , productName :: Maybe Text
+  , orderId :: Maybe Int
   , userEmail :: Text
   }
   deriving stock (Generic, Show)
@@ -1206,21 +1209,35 @@ webhookPostH sigHeaderM rawBody = do
     Left err -> do
       Log.logAttention "LS webhook invalid JSON" (err, decodeUtf8 @Text (BS.take 256 rawBody))
       throwError err400{errBody = "invalid json"}
-  let orderId = dat.dataVal.attributes.orderId
-      subItem = dat.dataVal.attributes.firstSubscriptionItem
-      plan = dat.dataVal.attributes.productName
+  let attrs = dat.dataVal.attributes
+      orderIdM = attrs.orderId
+      subItemM = attrs.firstSubscriptionItem
+      -- A subscription object's own id is the subscription id.
+      subIdM = (.subscriptionId) <$> subItemM <|> attrs.subscriptionId <|> readMaybe (toString dat.dataVal.id)
+      -- Found by order when the event names one, else by subscription.
+      target =
+        ((\o -> (Projects.projectByOrderId (show o), Projects.downgradeToFree o)) <$> orderIdM)
+          <|> ((\s -> (Projects.projectBySubId (show s), Projects.downgradeToFreeBySubId (show s))) <$> subIdM)
+      ids = (show orderIdM :: Text, show subIdM :: Text)
+      targetProject = maybe (pure Nothing) fst target
       downgrade reason = do
-        Projects.projectByOrderId (show orderId) >>= \case
-          Just project -> do
-            rows <- Projects.downgradeToFree orderId
-            when (rows == 0) $ Log.logAttention "LS downgrade touched 0 rows" (show orderId :: Text, reason)
-            when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (show orderId :: Text, rows)
-            Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
-          Nothing ->
-            Log.logAttention "LS downgrade: no project for order_id" (show orderId :: Text, dat.meta.eventName, reason)
+        case target of
+          Just (lookupProject, apply) ->
+            lookupProject >>= \case
+              Just project -> do
+                rows <- apply
+                when (rows == 0) $ Log.logAttention "LS downgrade touched 0 rows" (ids, reason)
+                when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (ids, rows)
+                Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
+              Nothing -> Log.logAttention "LS downgrade: no project for the event's order or subscription" (ids, dat.meta.eventName, reason)
+          Nothing -> Log.logAttention "LS downgrade: event names no order or subscription" (dat.meta.eventName, reason)
         pure "downgraded"
+      -- Created and upgrade events need the subscription object's item, order and plan.
+      withSubscription apply = case (subItemM, orderIdM, attrs.productName) of
+        (Just subItem, Just orderId, Just plan) -> apply subItem orderId plan
+        _ -> "" <$ Log.logInfo "LS event without its subscription's item, order or plan; nothing to apply" (dat.meta.eventName, ids)
   case parseUrlPiece dat.meta.eventName of
-    Right LSSubscriptionCreated -> do
+    Right LSSubscriptionCreated -> withSubscription \subItem orderId plan -> do
       currentTime <- utcToZonedTime utc <$> Time.currentTime
       subId <- Projects.LemonSubId <$> UUIDEff.genUUID
       let projectId = fromMaybe "" (dat.meta.customData >>= (.projectId))
@@ -1248,13 +1265,13 @@ webhookPostH sigHeaderM rawBody = do
     -- Dunning retry: notify only, don't downgrade. Mirrors Stripe's invoice.payment_failed policy.
     -- subscription_expired/_cancelled will downgrade if retries ultimately fail.
     Right LSSubscriptionPaymentFailed -> do
-      whenJustM (Projects.projectByOrderId (show orderId)) \project ->
+      whenJustM targetProject \project ->
         Notify.runNotifyProduction $ notifyPlanChange envConfig project ET.paymentFailedEmail
-      Log.logAttention "LS subscription_payment_failed (no downgrade)" (show orderId :: Text, subItem.subscriptionId)
+      Log.logAttention "LS subscription_payment_failed (no downgrade)" ids
       pure "payment failed notified"
     Right LSSubscriptionPaused -> downgrade "was paused"
     Right LSSubscriptionPaymentRefunded -> downgrade "payment refunded"
-    Right (LSSubscriptionResumed; LSSubscriptionUnpaused; LSSubscriptionPaymentSuccess; LSSubscriptionPaymentRecovered; LSSubscriptionPlanChanged) -> do
+    Right (LSSubscriptionResumed; LSSubscriptionUnpaused; LSSubscriptionPaymentSuccess; LSSubscriptionPaymentRecovered; LSSubscriptionPlanChanged) -> withSubscription \subItem orderId plan -> do
       rows <- Projects.upgradeToPaid orderId subItem.subscriptionId subItem.id (Projects.PlanName plan)
       when (rows == 0) $ Log.logAttention "LS upgrade touched 0 rows" (show orderId :: Text, subItem.subscriptionId, plan)
       when (rows > 1) $ Log.logAttention "LS upgrade touched multiple rows" (show orderId :: Text, rows)
@@ -1263,7 +1280,7 @@ webhookPostH sigHeaderM rawBody = do
         Nothing -> Log.logAttention "LS upgrade: no project for sub_id" (show orderId :: Text, subItem.subscriptionId, plan)
       pure "upgraded"
     Right LSSubscriptionUpdated -> do
-      Log.logInfo "LS subscription_updated (no-op)" (show orderId :: Text, subItem.subscriptionId, plan)
+      Log.logInfo "LS subscription_updated (no-op)" (ids, attrs.productName)
       pure "updated"
     Left _ -> do
       Log.logInfo "LS webhook unhandled event" dat.meta.eventName

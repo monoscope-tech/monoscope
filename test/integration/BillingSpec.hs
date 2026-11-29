@@ -443,6 +443,18 @@ spec = around withTestResources do
     plan `shouldReturn` "Free"
     webhook "subscription_resumed"
     plan `shouldReturn` "Test Plan"
+    -- Payloads as Lemon Squeezy sends them (400s in prod, 2026-11-29): an invoice event has no
+    -- first_subscription_item, an expiry nulls it and order_id yet still downgrades, by subscription.
+    let lsRaw event typ dataId attrs = do
+          let body = toStrict $ AE.encode $ AE.object ["meta" AE..= AE.object ["event_name" AE..= (event :: Text)], "data" AE..= AE.object ["type" AE..= (typ :: Text), "id" AE..= (dataId :: Text), "attributes" AE..= AE.object (("user_email" AE..= ("test@example.com" :: Text)) : attrs)]]
+              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+          snd <$> runAsBaseRecordingHTTP tr (catchError @ServantS.ServerError (Settings.webhookPostH (Just sig) body $> 200) (\_ err -> pure err.errHTTPCode))
+    lsRaw "subscription_payment_success" "subscription-invoices" "9098357" ["subscription_id" AE..= (12345 :: Int)] `shouldReturn` (200 :: Int)
+    plan `shouldReturn` "Test Plan"
+    lsRaw "subscription_expired" "subscriptions" "12345" ["order_id" AE..= AE.Null, "first_subscription_item" AE..= AE.Null, "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
+    plan `shouldReturn` "Free"
+    webhook "subscription_resumed"
+    plan `shouldReturn` "Test Plan"
     banner `shouldReturn` []
     (deleteReqs, _) <- runAsBaseRecordingHTTP tr $ atAuthToBase tr.trSessAndHeader $ CreateProject.deleteProjectGetH pid
     map fst deleteReqs `shouldContain` ["https://api.lemonsqueezy.com/v1/subscriptions/12345"]
@@ -737,7 +749,7 @@ stripeSig secret at body = "t=" <> ts <> ",v1=" <> decodeUtf8 (B16.encode $ BA.c
 lsEvent :: Text -> Projects.ProjectId -> Settings.WebhookData
 lsEvent eventName pid =
   Settings.WebhookData
-    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Settings.FirstSubItem{id = 111, subscriptionId = 12345}, productName = "Test Plan", orderId = 67890, userEmail = "test@example.com"}}
+    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com"}}
     , meta = Settings.MetaData{customData = Just Settings.CustomData{projectId = Just pid.toText}, eventName}
     }
 
