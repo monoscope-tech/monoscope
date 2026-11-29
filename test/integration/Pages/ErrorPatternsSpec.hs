@@ -98,7 +98,10 @@ spec = around withTestResources $ describe "Error patterns" do
     [(p.errorData.handled, p.errorData.mechanism) | p <- pats, p.message == "Cannot read properties of null"] `shouldBe` [(Just True, Just ErrorPatterns.CMLogRecord)]
     dbQuery @_ @(Text, Int) tr [sql| SELECT e.error_type, sum(h.event_count)::int FROM apis.error_hourly_stats h JOIN apis.error_patterns e ON e.id = h.error_id WHERE h.project_id = ? AND e.error_type IN ('TypeError', 'ConnectionRefusedError', 'ConnectionError') AND e.message NOT LIKE '%null%' GROUP BY 1 ORDER BY 1 |] (Only testPid)
       `shouldReturn` [("ConnectionError", 2), ("ConnectionRefusedError", 1), ("TypeError", 2)]
-    bg tr (ErrorPatterns.getErrorPatternByHash testPid (EF.computeErrorFingerprint testPid.toText (Just "test-service") (Just "POST /api/data") EF.RNodejs "ConnectionError" "connect ECONNREFUSED 10.0.0.1:5432" dbStack)) >>= (`shouldSatisfy` isJust)
+    let connHash = EF.computeErrorFingerprint testPid.toText (Just "test-service") (Just "POST /api/data") EF.RNodejs "ConnectionError" "connect ECONNREFUSED 10.0.0.1:5432" dbStack
+    -- Patterns stored before two-tier fingerprinting have no is_framework in error_data; reading them 500'd the issue API.
+    dbExec tr [sql| UPDATE apis.error_patterns SET error_data = error_data - 'is_framework' WHERE project_id = ? AND hash = ? |] (testPid, connHash)
+    bg tr (ErrorPatterns.getErrorPatternByHash testPid connHash) >>= (`shouldSatisfy` isJust)
     io <- dbQuery @_ @(Text, Maybe ErrorPatterns.ErrorPatternId) tr [sql| SELECT hash, canonical_id FROM apis.error_patterns WHERE project_id = ? AND error_type = 'IOException' |] (Only testPid)
     (length io, length (filter (isNothing . snd) io)) `shouldBe` (4, 1)
     length . catMaybes <$> forM io (\(h, _) -> bg tr (Issues.selectIssueByHash testPid h Issues.AnyIssue)) `shouldReturn` 1
@@ -129,7 +132,7 @@ spec = around withTestResources $ describe "Error patterns" do
       Pages.Issues.IssueFound _ -> expectationFailure "another project read this issue"
 
     -- Repeat upserts must not rewrite toastable fields (157 GB of TOAST bloat in prod); a regression refreshes them.
-    let mutated = (def :: ErrorPatterns.ATError){ErrorPatterns.when = frozenTime, ErrorPatterns.errorType = typeErr.errorType, ErrorPatterns.message = "MUTATED", ErrorPatterns.stackTrace = typeErr.stacktrace, ErrorPatterns.hash = typeErr.hash, ErrorPatterns.parentHash = Just "mutated-parent", ErrorPatterns.isFramework = not typeErr.isFramework}
+    let mutated = (def :: ErrorPatterns.ATError){ErrorPatterns.when = frozenTime, ErrorPatterns.errorType = typeErr.errorType, ErrorPatterns.message = "MUTATED", ErrorPatterns.stackTrace = typeErr.stacktrace, ErrorPatterns.hash = typeErr.hash, ErrorPatterns.parentHash = Just "mutated-parent", ErrorPatterns.isFramework = Just (not typeErr.isFramework)}
         upsertAt err t = void $ bg tr $ ErrorPatterns.batchUpsertErrorPatterns testPid (V.singleton err) t
     upsertAt mutated frozenTime
     ((.message) &&& (.parentHash)) <$> byId tr typeErr.id `shouldReturn` (typeErr.message, typeErr.parentHash)

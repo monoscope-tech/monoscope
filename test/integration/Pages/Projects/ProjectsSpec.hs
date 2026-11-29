@@ -195,6 +195,8 @@ spec = around withTestResources do
     map (.email) <$> save [] [] >>= (`shouldNotContain` ["example@gmail.com"])
     roleOf "example@gmail.com" <$> save ["example@gmail.com"] [PView] `shouldReturn` Just PView
     roleOf "example@gmail.com" <$> save ["example@gmail.com"] [PEdit] `shouldReturn` Just PEdit
+    -- inviteMalformedEmail_isRefused: it hit users_email_format and 500'd the whole save.
+    (\es -> ("example@gmail.com" `elem` es, "not an@email" `elem` es)) . map (.email) <$> save ["example@gmail.com", "not an@email"] [PEdit, PView] `shouldReturn` (True, False)
     Pages.ManageMembersGet (PageCtx _ (_, listed, _, _, _)) <- call tr $ Pages.manageMembersGetH testPid
     map (.email) (V.toList listed) `shouldMatchList` ["test@monoscope.tech", "example@gmail.com"]
 

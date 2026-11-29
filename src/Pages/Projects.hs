@@ -65,12 +65,13 @@ import Control.Lens ((^.))
 import Data.Aeson qualified as AE
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
-import Data.Char (isAlphaNum, isDigit, isLower)
+import Data.Char (isAlphaNum, isAscii, isDigit, isLower)
 import Data.Default (Default (..))
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
 import Data.Effectful.Wreq
 import Data.Effectful.Wreq qualified as W
+import Data.List (partition)
 import Data.List.Unique (uniq)
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -745,7 +746,8 @@ manageMembersPostH pid onboardingM form = do
   appCtx <- ask @AuthContext
   let currUserId = sess.persistentSession.userId
   projMembers <- ProjectMembers.selectActiveProjectMembers pid
-  let usersAndPermissions = filter (not . T.null . fst) $ zip (form.emails <&> T.strip) form.permissions & uniq
+  let invitable e = validEmail e || any ((== e) . CI.original . (.email)) projMembers
+      (usersAndPermissions, invalid) = partition (invitable . fst) $ filter (not . T.null . fst) $ zip (form.emails <&> T.strip) form.permissions & uniq
   let uAndPOldAndChanged =
         usersAndPermissions
           & mapMaybe \(email, permission) ->
@@ -800,6 +802,7 @@ manageMembersPostH pid onboardingM form = do
             else "Updated Members List Successfully"
         )
         Nothing
+  unless (null invalid) $ addErrorToast ("Not invited, invalid email: " <> T.intercalate ", " (map fst invalid)) Nothing
   addRespHeaders $ ManageMembersPost (pid, projMembersLatest, project.paymentPlan, teamsCount, Just ProjectMembers.PAdmin)
 
 
@@ -885,9 +888,19 @@ validateTeamDetails name handle notifEmails = validateName name >> validateHandl
       | not $ T.all (\c -> isLower c || isDigit c || c == '-') h = Left HandleInvalidChars
       | not $ any (isLower . fst) (T.uncons h) = Left HandleNotLowercaseStart
       | otherwise = pass
-    validateEmail email = case T.splitOn "@" email of
-      [localPart, domain] | not (T.null localPart) && not (T.null domain) && T.elem '.' domain -> pass
-      _ -> Left $ InvalidTeamEmail email
+    validateEmail email = unless (validEmail email) $ Left $ InvalidTeamEmail email
+
+
+-- | The @users_email_format@ check, plus a dotted domain, so a bad invite is refused rather than 500ing the insert.
+--
+-- >>> map validEmail ["a.b+c@x.io", "a@sub-1.x.io", "a b@x.io", "a@x", "@x.io", "a@-x.io", "a@x..io", "é@x.io"]
+-- [True,True,False,False,False,False,False,False]
+validEmail :: Text -> Bool
+validEmail email = case T.splitOn "@" email of
+  [user, domain] | not (T.null user), T.all (\c -> isAscii c && (isAlphaNum c || T.elem c ".!#$%&'*+/=?^_`{|}~-")) user, labels@(_ : _ : _) <- T.splitOn "." domain -> all label labels
+  _ -> False
+  where
+    label l = not (T.null l) && T.length l <= 63 && T.all (\c -> isAscii c && (isAlphaNum c || c == '-')) l && T.head l /= '-' && T.last l /= '-'
 
 
 manageTeamPostH :: Projects.ProjectId -> TeamForm -> Maybe Text -> ATAuthCtx (ActionResult TeamRejection TeamSaved)
