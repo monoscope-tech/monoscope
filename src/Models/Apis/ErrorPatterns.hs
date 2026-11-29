@@ -201,7 +201,8 @@ data ATError = ATError
   , hash :: Text
   , parentHash :: Maybe Text
   , shapeHash :: Maybe Text
-  , isFramework :: Bool
+  , isFramework :: Maybe Bool
+  -- ^ absent in error_data stored before two-tier fingerprinting
   , technology :: Maybe LogQueries.SDKTypes
   , requestMethod :: Maybe Text
   , requestPath :: Maybe Text
@@ -553,7 +554,7 @@ batchUpsertErrorPatterns pid errors now =
           FROM (SELECT unnest(#{V.map (.errorType) errs}::text[]) AS error_type, unnest(#{V.map (.message) errs}::text[]) AS message,
                        unnest(#{V.map (.stackTrace) errs}::text[]) AS stacktrace, unnest(#{V.map (.hash) errs}::text[]) AS hash,
                        unnest(#{V.map (.parentHash) errs}::text[]) AS parent_hash, unnest(#{V.map (.shapeHash) errs}::text[]) AS shape_hash,
-                       unnest(#{V.map (.isFramework) errs}::bool[]) AS is_framework,
+                       unnest(#{V.map (fromMaybe False . (.isFramework)) errs}::bool[]) AS is_framework,
                        unnest(#{V.map (.environment) errs}::text[]) AS environment, unnest(#{V.map (.serviceName) errs}::text[]) AS service,
                        unnest(#{V.map (.runtime) errs}::text[]) AS runtime, unnest(#{V.map HI.AsJsonb errs}::jsonb[]) AS error_data,
                        unnest(#{V.map (.release) errs}::text[]) AS release, unnest(#{traceIds}::text[]) AS trace_id,

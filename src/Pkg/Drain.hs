@@ -447,10 +447,18 @@ stripMetadataBlobs t = foldl' stripOne t metaPrefixes
 --
 -- >>> V.toList $ generateSummaryDrainTokens "severity_text;badge-error⇒ERROR msg attributes;text-textWeak⇒{\"ctx\":\"auto settlement\",\"span_id\":\"abc\"}"
 -- ["severity_text;badge-error\8658ERROR","msg"]
+--
+-- A duration's unit is dropped, so one span at 900 µs and 1.2 ms stays one pattern:
+--
+-- >>> map (V.toList . generateSummaryDrainTokens) ["span_name;x⇒job duration;n⇒900.0 µs", "span_name;x⇒job duration;n⇒1.2 ms"]
+-- [["span_name;x\8658job","duration;n\8658<*>"],["span_name;x\8658job","duration;n\8658<*>"]]
 generateSummaryDrainTokens :: T.Text -> V.Vector T.Text
 generateSummaryDrainTokens content =
-  V.fromList $ map normalizeMarkupToken $ words $ stripMetadataBlobs content
+  V.fromList $ dropUnits $ map normalizeMarkupToken $ words $ stripMetadataBlobs content
   where
+    dropUnits (v : u : rest) | "\8658<*>" `T.isSuffixOf` v, u `elem` ["ns", "µs", "ms", "s", "min", "h", "d"] = v : dropUnits rest
+    dropUnits (t : rest) = t : dropUnits rest
+    dropUnits [] = []
     normalizeMarkupToken tok = case T.breakOn "\8658" tok of
       (prefix, rest)
         | Just val <- T.stripPrefix "\8658" rest -> prefix <> "\8658" <> normalizePlaceholders (replaceAllFormats val)

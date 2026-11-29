@@ -1344,16 +1344,17 @@ checkKafkaHealth cfg
           groups = [cfg.kafkaGroupId, cfg.kafkaGroupId <> "_dlq"]
           dlq = cfg.kafkaDeadLetterTopic
           sinceMs = Millis (floor (utcTimeToPOSIXSeconds now) * 1000 - 90 * 60 * 1000) -- 90 min ago
-          matching g = filter ((== g) . unConsumerGroupId . KM.giGroup)
+          matching g = filter ((== g) . unConsumerGroupId . KM.giGroup . fst)
           -- Alert only when a group is absent or in a terminal 0-member state
           -- (Empty/Dead). A group mid-rebalance briefly reports 0 members in a
           -- transient state — don't page for that.
-          isDead ms = null ms || all (\i -> null (KM.giMembers i) && KM.giState i `elem` ([KM.GroupEmpty, KM.GroupDead] :: [KM.GroupState])) ms
+          isDead ms = null ms || all (\(i, st) -> null (KM.giMembers i) && st `elem` (Just <$> [KM.GroupEmpty, KM.GroupDead])) ms
           mkGroups infos =
             ( ["🔴 consumer group " <> g <> " has no live members — ingestion/replay is DEAD" | g <- groups, isDead (matching g infos)]
-            , [g <> ": " <> show (sum (map (length . KM.giMembers) (matching g infos))) <> " members" | g <- groups, not (null (matching g infos))]
+            , [g <> ": " <> show (sum (map (length . KM.giMembers . fst) (matching g infos))) <> " members" | g <- groups, not (null (matching g infos))]
             )
-      gi <- liftIO $ KM.allConsumerGroupsInfo producer timeout
+      -- hw-kafka-client 'error's on states it predates (librdkafka's CompletingRebalance); read those as transient.
+      gi <- liftIO $ KM.allConsumerGroupsInfo producer timeout >>= traverse (traverse \i -> (i,) . rightToMaybe <$> try @_ @CE.ErrorCall (evaluateWHNF (KM.giState i)))
       let (groupAlerts, groupInfo) = either (\e -> (["⚠️ list consumer groups failed: " <> show e], [])) mkGroups gi
       (parkAlert, parkInfo) <- liftIO $ topicInflow producer timeout sinceMs (dlq <> "-parking") True
       (dlqAlert, dlqInfo) <- liftIO $ topicInflow producer timeout sinceMs dlq False
