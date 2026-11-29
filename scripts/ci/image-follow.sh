@@ -20,13 +20,22 @@ fi
 cd "$dir"
 
 pid='' target=''
+# A deploy waits 2.5h for its image, then fails. A build that outlives that (the Mac slept with the lid
+# closed through one, 2026-11-29) still ships: once the image exists, the head's failed Deploy reruns, but
+# only while that head is master's, since an older head redeployed over a newer one is a rollback.
+redeploy_if_stranded() {
+  [ "$(git ls-remote origin refs/heads/master | cut -f1)" = "$1" ] || return 0
+  local run
+  run=$(gh run list --workflow Deploy --commit "$1" --json databaseId,conclusion -q '.[]|select(.conclusion=="failure")|.databaseId' 2>/dev/null | head -1)
+  [ -z "$run" ] || { gh run rerun "$run" --failed && echo "image-follow: reran Deploy $run for $1, which gave up waiting for its image"; } || true
+}
 cancel() { [ -z "$pid" ] || kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=''; }
 trap 'cancel; exit 130' INT TERM
 
 while :; do
   head=$(git ls-remote origin refs/heads/master | cut -f1) || head='' # offline: try again next tick
   if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-    wait "$pid" && echo "image-follow: built $target" || echo "image-follow: build of $target failed; retrying on the next head"
+    if wait "$pid"; then echo "image-follow: built $target"; redeploy_if_stranded "$target"; else echo "image-follow: build of $target failed; retrying on the next head"; fi
     pid=''
   fi
   if [ -z "$pid" ] && [ -n "$head" ] && [ "$head" != "$target" ]; then
@@ -37,7 +46,8 @@ while :; do
     else
       git checkout -q --detach "$head" && git clean -qfdx
       echo "image-follow: building $head"
-      scripts/ci/ci.sh image "$head" &
+      # caffeinate keeps idle sleep from suspending a build; a closed lid on battery still sleeps the Mac.
+      caffeinate -i -s scripts/ci/ci.sh image "$head" &
       pid=$!
     fi
   fi
