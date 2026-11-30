@@ -129,7 +129,9 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_reque
         , attr "vcs.change.id" $ number (key "pull_request" . key "number") <|> number (key "issue" . key "number")
         ]
 gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
-  Nothing -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
+  Nothing
+    | not (Git.isPushEvent host req.event) -> pure $ statusResp "ignored"
+    | otherwise -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
   Just fullName -> do
     let (ownerName, repoName) = Git.splitFullName fullName
     syncs <- GitSync.getGitSyncsByRepo host ownerName repoName
