@@ -349,6 +349,38 @@ All 15 billing examples pass. Source lint and formatting checks pass.
 The final change adds three production lines and 23 test lines.
 Concurrent run admission and ownership during active retries remain separate candidates; this change establishes terminal immutability only.
 
+## Verified change: atomic onboarding admission
+
+A real database gate first reproduced two accepted instrumentation runs from simultaneous handler calls.
+Both inserts passed their `NOT EXISTS` checks before waiting on the project's foreign-key lock.
+The test now holds the project row, waits for both requests to block, then releases them and requires exactly one accepted run.
+Its activity poll clears PostgreSQL's statistics snapshot before checking blockers; no timing sleep determines the race.
+
+A second failing handler regression injected a job-insert failure and found one stranded queued run.
+`createRun` now stores the run and its continuation in one read-committed transaction, after acquiring the project row lock.
+It uses the existing `queueJobTx` operation. The page no longer owns a separate enqueue step.
+A failed enqueue rolls back admission and allows a subsequent retry; an accepted request always has its queued job.
+The redundant guarded insert and its optional-result fallback are removed.
+
+A third failing regression upgraded a project while its session still cached the free plan.
+Admission incorrectly refused the paid project after one PR.
+The locked row now supplies the current plan, and the handler no longer passes a cached paid/free flag.
+The regression pins both upgrade and downgrade behavior without refreshing the stale session between the plan change and admission.
+
+| Event | Stored result |
+| --- | --- |
+| Active run or current-plan quota refuses admission | No new run or job |
+| Admission accepted | Queued run and runnable job commit together |
+| Enqueue fails | Neither run nor job commits |
+| Concurrent starts for one project | Each checks the history after acquiring the project lock; at most one starts |
+| Terminal job redelivered or stale progress arrives | Saved terminal outcome and evidence remain unchanged |
+
+All four instrumentation lifecycle regressions pass, and all 18 billing examples pass.
+The source watcher compiles and starts; source lint and formatting checks pass.
+This admission change adds one production line and 55 test lines.
+The review kept the existing refusal sum, plan parser, database transaction layer, and job queue interpreter.
+Active-worker lease expiry and interruption during external publication remain separate review candidates.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -366,7 +398,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Onboarding admission | `createRun` checks counts and a guarded insert without serialization between simultaneous starts. | Reproduce double submission through concurrent handlers and a real database lock. |
+| Live Tail detail and AI requests | Detail records and AI search still use independent loading, selected-row, and error fields. | Check replacement, closing, and disconnect while requests are pending. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

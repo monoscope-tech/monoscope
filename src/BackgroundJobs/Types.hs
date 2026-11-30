@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), enqueueJob, enqueueJobAt, insertJob, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
+module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql

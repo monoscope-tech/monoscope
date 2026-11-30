@@ -59,7 +59,8 @@ import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
 import System.Types (Done (..), RespHeaders)
-import UnliftIO.Exception (bracket, throwIO)
+import UnliftIO.Async (concurrently, wait, withAsync)
+import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
@@ -205,6 +206,60 @@ spec = around withTestResources do
     step (Just Onboarding.Instrument) >>= \case
       Onboarding.InstrumentHubStep{apiKey = k} -> k `shouldNotBe` "<API_KEY>"
       other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
+
+  it "onboardingInstrument_concurrentStartsAdmitOneRun" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    release <- newEmptyMVar
+    let start = (.statusRefusal) <$> call tr (Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing})
+    refusals <- withResource tr.trPool \conn ->
+      withAsync (takeMVar release >> concurrently start start) \requests -> do
+        PGS.withTransaction conn do
+          -- Hold both submissions at the project boundary: before the fix they
+          -- both passed admission and waited on the insert's foreign-key check.
+          void (PGS.query conn [sql|SELECT id FROM projects.projects WHERE id = ? FOR UPDATE|] (Only pid) :: IO [Only Projects.ProjectId])
+          putMVar release ()
+          let blocked = do
+                void (PGS.query_ conn "SELECT pg_stat_clear_snapshot()" :: IO [Only ()])
+                PGS.query_ conn [sql|SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0|] :: IO [Only Int]
+          eventually blocked (== [Only 2]) `shouldReturn` [Only 2]
+        wait requests
+    length (filter isNothing [fst refusals, snd refusals]) `shouldBe` 1
+    length (filter (== Just OI.RunInProgress) [fst refusals, snd refusals]) `shouldBe` 1
+    dbOne tr [sql|SELECT COUNT(*) FROM projects.onboarding_instrument_runs WHERE project_id = ?|] (Only pid) `shouldReturn` (1 :: Int)
+
+  it "onboardingInstrument_enqueueFailureDoesNotStrandAQueuedRun" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let start = call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+    dbExec
+      tr
+      [sql|CREATE FUNCTION reject_instrument_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'OnboardingInstrument' THEN RAISE EXCEPTION 'injected enqueue failure'; END IF;
+      RETURN NEW; END $$;
+      CREATE TRIGGER reject_instrument_job BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_instrument_job();|]
+      ()
+    tryAny start >>= (`shouldSatisfy` isLeft)
+    dbOne tr [sql|SELECT COUNT(*) FROM projects.onboarding_instrument_runs WHERE project_id = ?|] (Only pid) `shouldReturn` (0 :: Int)
+    dbExec tr "DROP TRIGGER reject_instrument_job ON background_jobs" ()
+    (.statusRefusal) <$> start `shouldReturn` Nothing
+    dbOne tr [sql|SELECT COUNT(*) FROM background_jobs WHERE payload->>'tag' = 'OnboardingInstrument'|] () `shouldReturn` (1 :: Int)
+
+  it "onboardingInstrument_admissionUsesTheCurrentPlanAfterAPlanChange" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let plan name = dbExec tr [sql|UPDATE projects.projects SET payment_plan = ? WHERE id = ?|] (name :: Text, pid)
+        start session = call session $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+        complete result = for_ result.statusRun \run ->
+          runQueryEffect tr
+            $ OI.completeRun run.id [] "" [] (Just "https://github.com/acme/api/pull/1") (Just 1) (Just frozenTime)
+    plan "Free"
+    freeSession <- fresh tr
+    start freeSession >>= complete
+    plan "Startup"
+    upgraded <- start freeSession
+    upgraded.statusRefusal `shouldBe` Nothing
+    complete upgraded
+    paidSession <- fresh tr
+    plan "Free"
+    (.statusRefusal) <$> start paidSession `shouldReturn` Just OI.UnpaidPrUsed
 
   it "onboardingInstrument_terminalRunsSurviveJobRedeliveryAndStaleProgress" \tr0 -> do
     (tr, pid) <- onboarded tr0

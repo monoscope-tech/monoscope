@@ -20,6 +20,7 @@ module Models.Projects.OnboardingInstrument (
   failRun,
 ) where
 
+import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Time (UTCTime)
@@ -27,8 +28,9 @@ import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
-import Models.Ids qualified as Projects
+import Hasql.Transaction.Sessions qualified as TxS
 import Models.Projects.GitSync (RepositoryId)
+import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..))
 import Relude
 import System.Types (DB)
@@ -145,30 +147,30 @@ startRefusal paid (active, prs, today)
     unpaidDailyRuns = 3
 
 
--- | Starts a run unless 'startRefusal' says otherwise. A run idle for 30 minutes counts as
--- dead so a crashed worker can't block the project; the guarded insert closes double-submits.
-createRun :: DB es => Bool -> Projects.ProjectId -> Maybe RepositoryId -> Text -> Text -> Text -> Text -> Eff es (Either StartRefusal InstrumentRun)
-createRun paid pid repoId repoFullName branch targetKind rootPath = do
+-- | Admit and queue a run atomically. A run idle for 30 minutes counts as dead.
+-- Serialize on the project row, then count against a fresh read-committed snapshot.
+createRun :: DB es => Projects.ProjectId -> Maybe RepositoryId -> Text -> Text -> Text -> Text -> Eff es (Either StartRefusal InstrumentRun)
+createRun pid repoId repoFullName branch targetKind rootPath = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  HI.OneColumn plan <- Hasql.oneTx [HI.sql|SELECT payment_plan FROM projects.projects WHERE id = #{pid} FOR NO KEY UPDATE|]
   counts <-
-    HI.getOneRow
-      <$> Hasql.interp
-        [HI.sql| SELECT COALESCE(bool_or(status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
-                        COUNT(*) FILTER (WHERE pr_url IS NOT NULL),
-                        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')
-                 FROM projects.onboarding_instrument_runs WHERE project_id = #{pid} |]
-  case startRefusal paid counts of
+    Hasql.oneTx
+      [HI.sql| SELECT COALESCE(bool_or(status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
+                    COUNT(*) FILTER (WHERE pr_url IS NOT NULL),
+                    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')
+             FROM projects.onboarding_instrument_runs WHERE project_id = #{pid} |]
+  case startRefusal (Projects.isPaidPlan $ Projects.parsePlan plan) counts of
     Just refusal -> pure $ Left refusal
-    Nothing ->
-      maybeToRight RunInProgress
-        <$> Hasql.interp
+    Nothing -> do
+      run <-
+        Hasql.oneTx
           [HI.sql| INSERT INTO projects.onboarding_instrument_runs
-                     (project_id, repository_id, repo_full_name, branch, target_kind, root_path, status, phases)
-                   SELECT #{pid}, #{repoId}, #{repoFullName}, #{branch}, #{targetKind}, #{rootPath}, #{RunQueued}, #{HI.AsJsonb (initialPhases repoFullName)}
-                   WHERE NOT EXISTS (SELECT 1 FROM projects.onboarding_instrument_runs
-                                     WHERE project_id = #{pid} AND status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes')
-                   RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
-                             detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
-                             verified_event_at, error_summary, error_log, created_at, updated_at |]
+                   (project_id, repository_id, repo_full_name, branch, target_kind, root_path, status, phases)
+                 VALUES (#{pid}, #{repoId}, #{repoFullName}, #{branch}, #{targetKind}, #{rootPath}, #{RunQueued}, #{HI.AsJsonb (initialPhases repoFullName)})
+                 RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
+                           detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
+                           verified_event_at, error_summary, error_log, created_at, updated_at |]
+      Jobs.queueJobTx Jobs.WakeNow $ Jobs.OnboardingInstrument pid run.id
+      pure $ Right run
 
 
 getRun :: DB es => Projects.ProjectId -> RunId -> Eff es (Maybe InstrumentRun)
