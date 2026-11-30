@@ -381,6 +381,31 @@ This admission change adds one production line and 55 test lines.
 The review kept the existing refusal sum, plan parser, database transaction layer, and job queue interpreter.
 Active-worker lease expiry and interruption during external publication remain separate review candidates.
 
+## Verified change: Live Tail detail, AI, and clipboard ownership
+
+The detail drawer now has closed, streamed-preview, loading, stored-record-ready, and unavailable states.
+Loading owns its abort controller, including replacement of the controller for the second storage attempt.
+Closing the native dialog, changing query, replacing the row, or removing the component retires and aborts the load.
+The ready state owns its row and complete record together; an old load cannot publish into another drawer.
+The former request counter and independent row/record/loading/error fields are removed.
+The existing two-attempt storage policy and streamed fallback remain intact.
+
+AI search now distinguishes closed, editing (with error), requesting, and applying a generated query.
+The requesting state owns the fetch controller; the applying state owns the validated query while the editor renders.
+A query replacement or disconnect retires both phases. Old completions cannot overwrite the current query or restart a removed component.
+The existing disabled-close behavior during a request remains unchanged.
+
+Clipboard feedback has idle, writing, and copied phases. Writing captures the selected detail; copied owns its feedback timer.
+Detail transitions retire clipboard feedback. Repeated copies replace the feedback owner and clear its timer.
+The clipboard API itself cannot be cancelled; obsolete completion is ignored rather than credited to another record.
+
+Six request regressions failed before the change. Review then reproduced three clipboard failures before fixing them.
+Boundary tests cover both storage retry outcomes and retirement while waiting for the editor to render.
+The three focused Live Tail/stream suites pass (100 examples), and TypeScript checks pass.
+The Vite watcher was absent; it is now running in the repository's dedicated `tmux-web-components-watch` pane and builds the current bundle.
+The change adds 40 production lines and 144 test lines. No new client framework or interface copy was added.
+Facet metadata and reconnection remain separate ownership candidates.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -398,7 +423,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Live Tail detail and AI requests | Detail records and AI search still use independent loading, selected-row, and error fields. | Check replacement, closing, and disconnect while requests are pending. |
+| Live Tail component lifetime | Facet metadata has no request owner, and stream startup currently runs only in `firstUpdated`. | Check stale schema completion and reconnection of an existing element. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

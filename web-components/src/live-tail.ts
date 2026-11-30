@@ -41,6 +41,22 @@ type PreparedRow = ArrivedRow & {
   bodyFields: Array<[string, FieldValue]>;
 };
 
+type LoadingDetail = { kind: 'loading'; row: PreparedRow; controller: AbortController };
+type DetailState =
+  | { kind: 'closed' }
+  | LoadingDetail
+  | { kind: 'ready'; row: PreparedRow; record: Record<string, JsonValue> }
+  | { kind: 'preview' | 'unavailable'; row: PreparedRow };
+type CopyState =
+  | { kind: 'idle' }
+  | { kind: 'writing'; detail: Exclude<DetailState, { kind: 'closed' }> }
+  | { kind: 'copied'; timer: number };
+type AiSearchState =
+  | { kind: 'closed' }
+  | { kind: 'editing'; error: string }
+  | { kind: 'request'; controller: AbortController }
+  | { kind: 'applying'; query: string };
+
 const MAX_ROWS = 1000;
 const MAX_MOUNTED_ROWS = 100;
 // The server drains every 250ms; publishing faster re-renders the list once per 100-row frame.
@@ -234,16 +250,19 @@ export class LiveTail extends LitElement {
   @state() private selectedFields: string[] = DEFAULT_FIELDS.logs;
   @state() private fieldSearch = '';
   @state() private fieldsOpen = false;
-  @state() private selectedRow: PreparedRow | null = null;
-  @state() private fullRecord: Record<string, JsonValue> | null = null;
-  @state() private detailLoading = false;
-  @state() private detailError = '';
-  @state() private copied = false;
+  @state() private detailState: DetailState = { kind: 'closed' };
+  private get selectedRow() { return this.detailState.kind === 'closed' ? null : this.detailState.row; }
+  private get fullRecord() { return this.detailState.kind === 'ready' ? this.detailState.record : null; }
+  private get detailLoading() { return this.detailState.kind === 'loading'; }
+  private get detailError() { return this.detailState.kind === 'unavailable' ? 'The complete stored record is not available yet. Showing the streamed preview.' : ''; }
+  @state() private copyState: CopyState = { kind: 'idle' };
+  private get copied() { return this.copyState.kind === 'copied'; }
   @state() private stickToBottom = true;
-  @state() private aiSearchOpen = false;
+  @state() private aiSearch: AiSearchState = { kind: 'closed' };
   @state() private aiPrompt = '';
-  @state() private aiLoading = false;
-  @state() private aiError = '';
+  private get aiSearchOpen() { return this.aiSearch.kind === 'editing' || this.aiSearch.kind === 'request'; }
+  private get aiLoading() { return this.aiSearch.kind === 'request' || this.aiSearch.kind === 'applying'; }
+  private get aiError() { return this.aiSearch.kind === 'editing' ? this.aiSearch.error : ''; }
 
   private service = '';
   private environment = '';
@@ -258,7 +277,6 @@ export class LiveTail extends LitElement {
   private stream: LiveStream | null = null;
   private projectId = '';
   private leaseSecs = 45;
-  private detailRequestSeq = 0;
   private publishTimer: ReturnType<typeof setTimeout> | null = null;
   private renderRow: (row: ArrivedRow) => unknown = () => nothing;
 
@@ -282,6 +300,8 @@ export class LiveTail extends LitElement {
   }
 
   disconnectedCallback() {
+    this.closeDetails();
+    this.retireAiSearch();
     document.removeEventListener('visibilitychange', this.onVisibility);
     this.teardown();
     if (this.publishTimer !== null) clearTimeout(this.publishTimer);
@@ -310,7 +330,7 @@ export class LiveTail extends LitElement {
     this.dataset.paused = String(this.paused);
     const list = this.querySelector<HTMLElement>('[data-rows]');
     if (this.stickToBottom && list && !isVirtualized(list)) list.scrollTop = list.scrollHeight;
-    if (changed.has('selectedRow') && this.selectedRow) {
+    if (changed.has('detailState') && this.selectedRow) {
       const dialog = this.querySelector<HTMLDialogElement>('[data-details]');
       if (dialog && !dialog.open) {
         if (typeof dialog.showModal === 'function') dialog.showModal();
@@ -381,7 +401,8 @@ export class LiveTail extends LitElement {
       this.buffer = [];
       this.rows = [];
       this.droppedClient = 0;
-      this.selectedRow = null;
+      this.closeDetails();
+      this.retireAiSearch();
     }
     this.droppedServer = 0;
     const url = new URL(location.href);
@@ -452,45 +473,54 @@ export class LiveTail extends LitElement {
   }
 
   private openAiSearch = async () => {
-    this.aiError = '';
-    this.aiSearchOpen = true;
+    if (this.aiSearch.kind !== 'request') this.aiSearch = { kind: 'editing', error: '' };
+    const owner = this.aiSearch;
     await this.updateComplete;
-    this.querySelector<HTMLInputElement>('[aria-label="AI search prompt"]')?.focus();
+    if (this.aiSearch === owner && this.isConnected) this.querySelector<HTMLInputElement>('[aria-label="AI search prompt"]')?.focus();
   };
 
+  private retireAiSearch() {
+    const previous = this.aiSearch;
+    this.aiSearch = { kind: 'closed' };
+    if (previous.kind === 'request') previous.controller.abort();
+  }
+
   private closeAiSearch = () => {
-    if (this.aiLoading) return;
-    this.aiSearchOpen = false;
-    this.aiError = '';
+    if (!this.aiLoading) this.retireAiSearch();
   };
 
   private submitAiSearch = async () => {
     const input = this.aiPrompt.trim();
-    if (!input || this.aiLoading) return;
-    this.aiLoading = true;
-    this.aiError = '';
+    if (!input || this.aiSearch.kind !== 'editing') return;
+    const controller = new AbortController();
+    let owner: AiSearchState = { kind: 'request', controller };
+    this.aiSearch = owner;
     try {
       const response = await fetch(`/p/${this.projectId}/log_explorer/ai_search`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ input, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+        signal: controller.signal,
       });
       const result = (await response.json()) as { query?: string; error?: string };
+      if (this.aiSearch !== owner) return;
       const query = result.query?.trim();
       if (!response.ok || !query) throw new Error(result.error || 'AI search did not return a query.');
 
-      this.aiSearchOpen = false;
+      this.aiSearch = owner = { kind: 'applying', query };
       await this.updateComplete;
+      if (this.aiSearch !== owner) return;
       const editor = this.querySelector<HTMLElement & { handleAddQuery?: (query: string, replace: boolean) => void }>('query-editor');
-      if (editor?.handleAddQuery) editor.handleAddQuery(query, true);
+      if (editor?.handleAddQuery) editor.handleAddQuery(owner.query, true);
       else {
-        this.query = query;
+        this.query = owner.query;
         this.restart();
       }
+      if (this.aiSearch === owner) this.aiSearch = { kind: 'closed' };
     } catch (error) {
-      this.aiError = error instanceof Error ? error.message : 'AI search failed. Try again.';
+      if (this.aiSearch === owner) this.aiSearch = { kind: 'editing', error: error instanceof Error ? error.message : 'AI search failed. Try again.' };
     } finally {
-      this.aiLoading = false;
+      controller.abort();
     }
   };
 
@@ -507,25 +537,31 @@ export class LiveTail extends LitElement {
     this.restart(false);
   }
 
-  private openDetails(raw: ArrivedRow) {
-    const row = this.prepare(raw);
-    this.copied = false;
-    this.fullRecord = null;
-    this.detailError = '';
-    this.detailLoading = true;
-    this.selectedRow = row;
-    void this.loadFullRecord(row, ++this.detailRequestSeq);
+  private replaceDetail(next: DetailState) {
+    this.retireCopy();
+    const previous = this.detailState;
+    this.detailState = next;
+    if (previous.kind === 'loading') previous.controller.abort();
   }
 
-  private async loadFullRecord(row: PreparedRow, seq: number) {
+  private openDetails(raw: ArrivedRow) {
+    const row = this.prepare(raw);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.id)) {
-      this.detailLoading = false;
+      this.replaceDetail({ kind: 'preview', row });
       return;
     }
+    const loading: LoadingDetail = { kind: 'loading', row, controller: new AbortController() };
+    this.replaceDetail(loading);
+    void this.loadFullRecord(loading);
+  }
+
+  private async loadFullRecord(loading: LoadingDetail) {
+    const { row } = loading;
     for (const delay of [0, 400]) {
+      if (this.detailState !== loading) return;
       if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
-      if (seq !== this.detailRequestSeq) return;
-      const controller = new AbortController();
+      if (this.detailState !== loading) return;
+      const controller = delay ? (loading.controller = new AbortController()) : loading.controller;
       const timeout = window.setTimeout(() => controller.abort(), 4000);
       try {
         const response = await fetch(
@@ -534,10 +570,7 @@ export class LiveTail extends LitElement {
         );
         if (response.ok) {
           const record = (await response.json()) as Record<string, JsonValue>;
-          if (seq === this.detailRequestSeq) {
-            this.fullRecord = record;
-            this.detailLoading = false;
-          }
+          if (this.detailState === loading) this.replaceDetail({ kind: 'ready', row, record });
           return;
         }
         if (response.status !== 404) break;
@@ -545,23 +578,17 @@ export class LiveTail extends LitElement {
         if (delay === 400) break;
       } finally {
         window.clearTimeout(timeout);
+        controller.abort();
       }
     }
-    if (seq === this.detailRequestSeq) {
-      this.detailLoading = false;
-      this.detailError = 'The complete stored record is not available yet. Showing the streamed preview.';
-    }
+    if (this.detailState === loading) this.replaceDetail({ kind: 'unavailable', row });
   }
 
   private closeDetails() {
-    ++this.detailRequestSeq;
+    this.replaceDetail({ kind: 'closed' });
     const dialog = this.querySelector<HTMLDialogElement>('[data-details]');
     if (dialog?.open && typeof dialog.close === 'function') dialog.close();
     else dialog?.removeAttribute('open');
-    this.selectedRow = null;
-    this.fullRecord = null;
-    this.detailLoading = false;
-    this.detailError = '';
   }
 
   private trackScrollPosition = (event: Event) => {
@@ -582,14 +609,27 @@ export class LiveTail extends LitElement {
     if (list && !isVirtualized(list)) list.scrollTop = list.scrollHeight;
   }
 
+  private retireCopy() {
+    const previous = this.copyState;
+    this.copyState = { kind: 'idle' };
+    if (previous.kind === 'copied') window.clearTimeout(previous.timer);
+  }
+
   private async copyRecord() {
-    if (!this.selectedRow) return;
+    const detail = this.detailState;
+    if (detail.kind === 'closed') return;
+    this.retireCopy();
+    const writing: CopyState = { kind: 'writing', detail };
+    this.copyState = writing;
     try {
-      await navigator.clipboard.writeText(JSON.stringify(this.rawRecord(this.selectedRow), null, 2));
-      this.copied = true;
-      window.setTimeout(() => (this.copied = false), 1200);
+      await navigator.clipboard.writeText(JSON.stringify(this.rawRecord(writing.detail.row), null, 2));
+      if (this.copyState !== writing) return;
+      const feedback: CopyState = { kind: 'copied', timer: window.setTimeout(() => {
+        if (this.copyState === feedback) this.retireCopy();
+      }, 1200) };
+      this.copyState = feedback;
     } catch {
-      this.copied = false;
+      if (this.copyState === writing) this.retireCopy();
     }
   }
 
@@ -936,7 +976,7 @@ export class LiveTail extends LitElement {
       aria-labelledby="live-tail-detail-title"
       class="fixed inset-y-0 right-0 left-auto m-0 h-dvh w-[min(46rem,100vw)] max-h-none max-w-none overflow-hidden rounded-none border-0 border-l border-strokeWeak p-0 bg-bgBase text-textStrong shadow-lg backdrop:bg-black/35 backdrop:backdrop-blur-[1px] max-md:w-full"
       style="left:auto;right:0;height:100dvh;max-height:100dvh"
-      @close=${() => (this.selectedRow = null)}
+      @close=${(event: Event) => { if (!(event.currentTarget as HTMLDialogElement).open) this.closeDetails(); }}
       @click=${(event: MouseEvent) => {
         if (event.target === event.currentTarget) this.closeDetails();
       }}
