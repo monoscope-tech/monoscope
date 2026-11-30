@@ -481,6 +481,18 @@ A separate Chromium check used the real Milkdown bundle: source/rich-text switch
 Two review passes found no stale-owner publication or duplicate resource authority left in this slice.
 This adds 13 production lines and 91 test lines. It is a local ownership fix, not a new editor framework.
 
+## Query-builder connection setup
+
+Schema lookup is synchronous, but the query builder wrapped it in two asynchronous methods and queued reconnect setup through `updateComplete`.
+Retired setup calls then attached listeners to the current controller.
+The failing-before regressions observed three query reads for one event after rapid reconnect, and two when reconnect happened before the first render.
+
+The first-render callback and subsequent connections now share synchronous `mount` setup; `hasUpdated` chooses which lifecycle callback performs it.
+The redundant initialization wrapper and deferred schema/filter continuations are removed.
+The existing connection controller and timer cleanup remain the resource owners.
+All 21 query-builder examples pass, as do TypeScript checking and the Vite watcher build.
+Two review passes found no remaining asynchronous schema initialization caller to migrate. Production code drops by 15 lines; the regression suite adds 44 test lines.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
