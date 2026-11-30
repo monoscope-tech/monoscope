@@ -1550,19 +1550,21 @@ publishIssueFix pid fid = do
     let signed asset = hostPath cfg.hostUrl $ fixMediaPath pid fid asset $ Widget.signWidgetUrl ctx.env.apiKeyEncryptionSecretKey pid (Fixes.fixMediaSignedPath fid asset)
         linked = Publication.installationCredential installation $ Publication.MediaUrls (signed Artifacts.Before) (signed Artifacts.After)
         authorize _ = maybe (Left Publication.AccessRevoked) (const $ Right ()) <$> Fixes.publicationForUser pid fid owner
+        -- A fix PR opens as a draft, which automatic reviews skip, so it asks for its proof and impact review
+        -- before the issue links it once: a GitHub failure fails the publication, whose retry asks again.
         record (receipt :: Publication.Receipt) =
-          Right () <$ do
-            let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
-            unlessM (Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|]) do
-              Issues.logIssueActivity pid run.issueId Issues.IELinked (Just owner) (Just link)
-              -- A fix PR opens as a draft, which automatic reviews skip, so it asks for its proof and impact review once.
+          Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|] >>= \case
+            True -> pure $ Right ()
+            False -> do
               let number = fromIntegral receipt.number
-                  focus = "Monoscope opened this pull request to fix the issue " <> show issue.title <> ". Reproduce that behaviour on the merge base and prove it fixed on this branch."
+                  focus = "Monoscope opened this pull request to fix the issue \"" <> T.take 300 issue.title <> "\". Reproduce that behaviour on the merge base and prove it fixed on this branch."
+                  link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
               queued <- runExceptT do
                 conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing installation
                 pr <- ExceptT $ Git.getPullRequest conn (Git.RepoRef run.setup.owner run.setup.repo "") number
-                lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just $ T.take 500 focus)) $ Reviews.pullRequestEvent (T.toLower run.setup.owner) (T.toLower run.setup.repo) run.setup.installationId number pr
+                lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just focus)) $ Reviews.pullRequestEvent (T.toLower run.setup.owner) (T.toLower run.setup.repo) run.setup.installationId number pr
               unless (queued `elem` [Right Reviews.RunQueued, Right Reviews.JoinedRun]) $ Log.logAttention "Fix PR review was not queued" (pid, fid, receipt.url, show @Text queued)
+              whenRight (Left Publication.GitHubFailure) queued $ const $ Right () <$ Issues.logIssueActivity pid run.issueId Issues.IELinked (Just owner) (Just link)
         publishWith (token, credential) = runExceptT do
           conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing token
           access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn (Git.RepoRef run.setup.owner run.setup.repo mapping.ref)

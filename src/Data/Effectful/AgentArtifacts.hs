@@ -172,7 +172,7 @@ publicationDescription issue result explanation origin = do
       , "[Watch the walkthrough and open the verification evidence](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
       , ""
       ]
-    <> concat [[mediaImage asset (assetFile asset), ""] | asset <- prMedia]
+    <> foldMap (\asset -> [mediaImage asset (assetFile asset), ""]) prMedia
     <> [fixMarker result explanation]
 
 

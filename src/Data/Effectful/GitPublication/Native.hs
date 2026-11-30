@@ -207,7 +207,7 @@ publish store executable token linked artifacts explanation context authorize = 
               prMedia
           case progress of Finished _ -> permit Complete >> access; (Prepared; Draft{}; Uploading{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}; Uploading{}) -> guardRemote Complete
           urls <- observed final
-          ensure UploadUncertain $ Map.keys urls == prMedia
+          ensure UploadUncertain $ Map.keys urls == sort prMedia
           ensure PullRequestChanged $ final.state == Open || final.merged
           before <- maybe (throwE UploadUncertain) pure $ Map.lookup Before urls
           after <- maybe (throwE UploadUncertain) pure $ Map.lookup After urls

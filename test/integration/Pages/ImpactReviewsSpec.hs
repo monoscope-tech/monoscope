@@ -2712,8 +2712,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
           Publication.PublishFix _ credential _ accept -> localSeqUnliftIO env \unlift -> do
             modifyIORef' attempts (Publication.linkedMedia credential :)
             maybe (pure $ Left Publication.AccessRevoked) (\_ -> Left Publication.NotConfigured <$ unlift (accept opened)) (Publication.linkedMedia credential)
-        publishJob = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\url -> pure $ Just $ if "/pulls/7" `T.isSuffixOf` url then pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1 else AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ publisher $ Impact.publishIssueFix testPid result.runId
-    publishJob >> publishJob
+        publishJob readable = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\url -> pure $ Just $ if readable && "/pulls/7" `T.isSuffixOf` url then pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1 else AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ publisher $ Impact.publishIssueFix testPid result.runId
+    -- The issue links the PR only once its review is asked for, so a failed ask is retried rather than lost.
+    publishJob False
+    dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked'" (Only result.issueId) `shouldReturn` (0 :: Int)
+    publishJob True >> publishJob True
     -- Fix PRs open as drafts, which automatic reviews skip: the first publication asks for the proof review, once.
     let proving = dbOne tr "SELECT count(*)::int FROM projects.pr_review_runs WHERE state = 'queued' AND request->>'command' = 'prove' AND request->>'focus' LIKE '%Retain retry tokens%'" ()
     proving `shouldReturn` (1 :: Int)
@@ -2724,7 +2727,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.pullRequestEvent (T.toLower mapping.owner) (T.toLower mapping.repo) installation 7 pr
       proving `shouldReturn` expected
     tried <- readIORef attempts
-    map isJust tried `shouldBe` [True, False, True, False]
+    map isJust tried `shouldBe` [True, False, True, False, True, False]
     for_ (catMaybes tried) \urls -> (urls.before, urls.after) `shouldSatisfy` \(before, after) -> all (T.isInfixOf ("/issue-fixes/" <> result.runId.toText <> "/shared/")) [before, after] && "/shared/before?sig=" `T.isInfixOf` before && "/shared/after?sig=" `T.isInfixOf` after
     -- A deleted project's signed fix media is gone too.
     dbExec tr "UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ?" (Only testPid)
