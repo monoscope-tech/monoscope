@@ -250,7 +250,7 @@ All 18 log-list suites pass with 465 examples; TypeScript checking passes.
 This round adds 19 production lines across the list and its metadata type, including worker ownership, publication, and deferred-work changes.
 Review rounds kept request settlement separate from the displayed outcome, removed the destructive transport-to-UI publication path,
 and reused native promises/finalizers. Browser workers and the virtualized list still require JavaScript; no new client-side tier or framework was added.
-Nested aggregate/session expansion and other deferred work remain candidates.
+Nested aggregate/session expansion is covered below; other deferred work remains a candidate.
 
 ## Verified change: sustained monitor qualification
 
@@ -294,6 +294,28 @@ the expanded monitoring group now passes with 62 examples.
 The final change adds 65 production lines, including both migrations, and 111 test lines. The source lint and formatting checks pass; the server compiles and starts.
 The repository-configuration round-trip and concurrent-edit regression also passes, covering the direct SQL import path.
 
+## Verified change: nested expansion ownership
+
+Pattern and session expansion now have closed (absent), loading, and ready states.
+The loading entry itself owns its request. Collapse, reopening, query replacement, mode changes, and removal retire that authority.
+Old responses and errors cannot populate a replacement expansion, clear its spinner, or show an obsolete error toast.
+Pattern paging permits one outstanding request per expansion and retains the previous page on a current request's failure.
+Session collapse keeps loaded children cached, but retires pending descendant requests as well as the root request.
+
+Session insertion locates the current parent after loading rather than using an index captured before the request.
+Background refresh preserves expansion and children for retained roots and retires the rest.
+Foreground replacement retires expansion both when it starts and when it adopts results, covering rows opened during the wait.
+`retireExpansions` shares that boundary across query replacement, mode changes, and disconnection.
+The session phase replaces its separate loading map and session entries in the trace-expansion map; row flags remain rendering projections.
+
+Six pattern regressions and seven session regressions failed before the implementation.
+A further review reproduced three failures at replacement, background-removal, and descendant-collapse boundaries before fixing them;
+a retained-root background-refresh case pins the intentional preservation rule.
+All 19 log-list suites pass (482 examples), TypeScript checks pass, and the existing Vite watcher builds the bundle.
+The change adds five production lines, with the regression tests counted separately.
+The locality review keeps this behavior in the virtualized browser component; no server UI behavior or new client framework was introduced.
+The state representations remain local because paging and cached session children have different ownership and retention rules.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -308,7 +330,6 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Log-list nested expansion | Top-level requests, worker retirement, and displayed outcomes now have explicit owners. Aggregate and session expansion still combine loading flags and mutable maps. | Check collapse/reopen, query replacement, and delayed expansion responses. |
 | Server startup ownership | `runServer` acquires native asynchronous services before installing its shutdown coordinator. | Check partial acquisition and cancellation during startup without weakening bounded shutdown. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.

@@ -91,6 +91,12 @@ const _ensureBadgeClasses = html`
   <span class="bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"></span>
 `;
 
+type SessionExpansion = { kind: 'loading' } | { kind: 'ready' };
+
+type AggregateExpansion = {
+  rows: any[][]; cols: string[]; colIdxMap: ColIdxMap; hasMore: boolean; skip: number; eventLines?: EventLine[];
+} & ({ kind: 'loading' } | { kind: 'ready' });
+
 const noopRef: RefOrCallback = () => {};
 
 // The `--col-<name>-width` custom properties declared by the table and inherited by its rows.
@@ -244,9 +250,8 @@ export class LogList extends LitElement {
   @property({ type: String }) emptyMessage = '';
 
   @state() private expandedTraces: Record<string, boolean> = {};
-  // Session ids whose children are currently being fetched — drives the inline
-  // row spinner so an expanded-but-empty session reads as "loading", not broken.
-  @state() private loadingSessions: Record<string, boolean> = {};
+  // Absence means collapsed; an open session owns either a request or loaded children.
+  @state() private sessionExpansions: Record<string, SessionExpansion> = {};
   @state() private flipDirection: boolean = false;
   @state() private spanListTree: EventLine[] = [];
   // Ids currently in spanListTree, kept so paginated/live appends dedupe the
@@ -322,11 +327,8 @@ export class LogList extends LitElement {
   @state() private fetchedNew: boolean = false;
   @state() private visibleItems: EventLine[] = [];
   @state() private virtualListItems: VirtualListItem[] = [];
-  // Inline-expand state keyed by aggregate row key (session_id or pattern_hash).
-  @state() private expandedAggregates: Record<
-    string,
-    { rows: any[][]; cols: string[]; colIdxMap: ColIdxMap; hasMore: boolean; loading: boolean; skip: number; eventLines?: EventLine[] }
-  > = {};
+  // Inline pattern expansion; absence means collapsed.
+  @state() private expandedAggregates: Record<string, AggregateExpansion> = {};
   @state() private fixedColumnWidths: Record<string, number> = {};
   // Which dimension the latency bar attributes time to. Persisted like the other column
   // preferences, because "am I looking at services or at span kinds" is a reading mode a
@@ -1247,6 +1249,7 @@ export class LogList extends LitElement {
   willUpdate(changedProperties: PropertyValues) {
     if (changedProperties.has('mode') && changedProperties.get('mode') !== undefined) {
       if (this.fetchSession.mode !== this.mode) this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
+      this.retireExpansions();
       this.spanListTree = [];
       this.seenIds.clear();
       this.virtualListItems = [];
@@ -1370,6 +1373,7 @@ export class LogList extends LitElement {
   }
 
   disconnectedCallback() {
+    this.retireExpansions();
     this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
     if (this.blankWatchdog) {
       clearInterval(this.blankWatchdog);
@@ -1579,10 +1583,10 @@ export class LogList extends LitElement {
       this.requestUpdate();
       return;
     }
-    // First open — seed loading entry and fetch.
+    // First open — fetching synchronously claims this empty expansion.
     this.expandedAggregates = {
       ...this.expandedAggregates,
-      [key]: { rows: [], cols: [], colIdxMap: {}, hasMore: false, loading: true, skip: 0 },
+      [key]: { rows: [], cols: [], colIdxMap: {}, hasMore: false, kind: 'ready', skip: 0 },
     };
     rowData.expanded = true;
     this.updateVisibleItems();
@@ -1601,21 +1605,19 @@ export class LogList extends LitElement {
   }
 
   private async fetchAggregateChildren(key: string, skip: number) {
-    // Paging (skip > 0) reuses this path; toggleAggregateRow only seeds loading on
-    // first open, so without this the "Load more" button gave no feedback at all.
-    const pending = this.expandedAggregates[key];
-    if (pending && !pending.loading) {
-      this.expandedAggregates = { ...this.expandedAggregates, [key]: { ...pending, loading: true } };
-      this.requestUpdate();
-    }
+    const existing = this.expandedAggregates[key];
+    if (!existing || existing.kind === 'loading') return;
+    const pending: AggregateExpansion = { ...existing, kind: 'loading' };
+    this.expandedAggregates = { ...this.expandedAggregates, [key]: pending };
+    const ownsRequest = () => this.expandedAggregates[key] === pending;
+    this.requestUpdate();
     try {
       const data = await fetchJson<ExpandResponse>(this.buildExpandUrl(key, skip));
+      if (!ownsRequest()) return;
       if (data.error) throw new ShownFailure(data.error);
       const cols: string[] = data.cols || [];
       const childIdxMap: ColIdxMap = data.colIdxMap || {};
       if (!Object.keys(childIdxMap).length) cols.forEach((c, i) => (childIdxMap[c] = i));
-      const existing = this.expandedAggregates[key];
-      if (!existing) return;
       const newRows: any[][] = data.rows || [];
       const mergedRows = skip === 0 ? newRows : [...existing.rows, ...newRows];
       // Build trace tree from rows + server traces for full tree rendering
@@ -1636,19 +1638,17 @@ export class LogList extends LitElement {
           cols,
           colIdxMap: childIdxMap,
           hasMore: !!data.hasMore && nextSkip < 500,
-          loading: false,
+          kind: 'ready',
           skip: nextSkip,
           eventLines,
         },
       };
       this.requestUpdate();
     } catch (e) {
+      if (!ownsRequest()) return;
       logFailure('fetchAggregateChildren failed:', e);
-      const existing = this.expandedAggregates[key];
-      if (existing) {
-        this.expandedAggregates = { ...this.expandedAggregates, [key]: { ...existing, loading: false } };
-        this.requestUpdate();
-      }
+      this.expandedAggregates = { ...this.expandedAggregates, [key]: existing };
+      this.requestUpdate();
       this.showErrorToast((e as Error).message || 'Failed to load events');
     }
   }
@@ -1657,6 +1657,7 @@ export class LogList extends LitElement {
     const state = this.expandedAggregates[parentKey];
     if (!state) return nothing;
     const eventLines = state.eventLines || [];
+    const loading = state.kind === 'loading';
 
     // Use non-reactive overrides so logItemRow renders with child columns without triggering Lit re-renders
     this._renderOverrides = { colIdxMap: state.colIdxMap, logsColumns: state.cols, mode: 'logs' };
@@ -1665,7 +1666,7 @@ export class LogList extends LitElement {
 
     return html`<tr class="item-row flex w-full">
       <td class="w-full bg-fillWeaker/40 border-l-2 border-strokeBrand-weak py-1">
-        ${state.loading && eventLines.length === 0
+        ${loading && eventLines.length === 0
           ? html`<div class="text-xs text-textWeak px-2 py-1">Loading events…</div>`
           : eventLines.length === 0
             ? html`<div class="text-xs text-textWeak px-2 py-1">No events.</div>`
@@ -1677,12 +1678,12 @@ export class LogList extends LitElement {
                 e.stopPropagation();
                 this.fetchAggregateChildren(parentKey, state.skip);
               }}
-              ?disabled=${state.loading}
-              aria-busy=${state.loading}
+              ?disabled=${loading}
+              aria-busy=${loading}
             >
-              <span class=${clsx('text-textBrand underline', state.loading && 'invisible')}>Load more</span>
+              <span class=${clsx('text-textBrand underline', loading && 'invisible')}>Load more</span>
               <span
-                class=${clsx('absolute left-2 top-1.5 loading loading-dots loading-sm', !state.loading && 'invisible')}
+                class=${clsx('absolute left-2 top-1.5 loading loading-dots loading-sm', !loading && 'invisible')}
                 aria-label="Loading"
               ></span>
             </button>`
@@ -1726,57 +1727,58 @@ export class LogList extends LitElement {
     this.requestUpdate();
   };
 
+  private retireExpansions() {
+    for (const row of this.spanListTree) {
+      const sessionChild = row.parentIds?.some((id) => this.sessionExpansions[id]);
+      if (sessionChild || this.sessionExpansions[row.id] || this.mode === 'patterns') row.expanded = false;
+      if (sessionChild) row.show = false;
+    }
+    this.expandedAggregates = {};
+    this.sessionExpansions = {};
+    if (this.isConnected) this.updateVisibleItems();
+  }
+
   private async expandSessionTrace(sessionId: string) {
-    const parentIdx = this.spanListTree.findIndex((e) => e.id === sessionId);
-    if (parentIdx < 0) {
-      console.warn('expandSessionTrace: session not found in tree', sessionId);
-      return;
-    }
-    const parent = this.spanListTree[parentIdx];
-    const wasExpanded = this.expandedTraces[sessionId];
-    const nextExpanded: Record<string, boolean> = { ...this.expandedTraces, [sessionId]: !wasExpanded };
-    parent.expanded = !wasExpanded;
-
-    if (wasExpanded) {
-      // Collapse: hide children
-      for (const span of this.spanListTree) {
-        if (span.parentIds?.includes(sessionId)) {
-          span.show = false;
-          span.expanded = false;
-          nextExpanded[span.id] = false;
-        }
-      }
-      this.expandedTraces = nextExpanded;
-      this.updateVisibleItems();
-      this.requestUpdate();
-      return;
-    }
-    this.expandedTraces = nextExpanded;
-
-    // Check if children already loaded
-    const hasChildren = this.spanListTree.some((e) => e.parentIds?.includes(sessionId));
-    if (hasChildren) {
-      for (const span of this.spanListTree) {
-        if (span.parentIds?.includes(sessionId) && span.parentIds.length === 1) {
-          span.show = true;
-        }
+    const parent = this.spanListTree.find((e) => e.id === sessionId);
+    if (!parent) return;
+    const open = this.sessionExpansions[sessionId];
+    const children = this.spanListTree.filter((e) => e.parentIds?.includes(sessionId));
+    parent.expanded = !open;
+    if (open) {
+      const closed = new Set([sessionId, ...children.map((span) => span.id)]);
+      this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => !closed.has(id)));
+      for (const span of children) {
+        span.show = false;
+        span.expanded = false;
       }
       this.updateVisibleItems();
       this.requestUpdate();
       return;
     }
 
-    // Fetch children
-    this.loadingSessions = { ...this.loadingSessions, [sessionId]: true };
+    if (children.length) {
+      this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: { kind: 'ready' } };
+      for (const span of children) if (span.parentIds.length === 1) span.show = true;
+      this.updateVisibleItems();
+      this.requestUpdate();
+      return;
+    }
+
+    const pending: SessionExpansion = { kind: 'loading' };
+    this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: pending };
+    const ownsRequest = () => this.sessionExpansions[sessionId] === pending;
     this.requestUpdate();
     try {
       const data = await fetchJson<ExpandResponse>(this.buildExpandUrl(sessionId, 0));
+      if (!ownsRequest()) return;
+      // Live refreshes can replace/reposition the root while its children load.
+      const parentIdx = this.spanListTree.findIndex((e) => e.id === sessionId);
+      if (parentIdx < 0) return;
       if (data.error) throw new ShownFailure(data.error);
       const childIdxMap: ColIdxMap = data.colIdxMap || {};
       const rows = data.rows || [];
       const traces = data.traces || [];
       const eventLines = rows.length ? groupSpans(rows, childIdxMap, {}, false, traces) : [];
-      // Set parent relationship and depth relative to session parent
       for (const el of eventLines) {
         el.parentIds = [sessionId, ...el.parentIds];
         el.depth = el.depth + 1;
@@ -1784,26 +1786,22 @@ export class LogList extends LitElement {
         el.expanded = false;
         el.traceId = el.traceId || sessionId;
       }
-      // Insert children after parent and update children count to actual loaded count
       this.spanListTree.splice(parentIdx + 1, 0, ...eventLines);
       eventLines.forEach((el) => this.seenIds.add(el.id));
-      parent.children = eventLines.filter((el) => el.depth === 1).length;
+      this.spanListTree[parentIdx].children = eventLines.filter((el) => el.depth === 1).length;
+      this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: { kind: 'ready' } };
       this.updateVisibleItems();
       this.requestUpdate();
     } catch (e) {
+      if (!ownsRequest()) return;
       logFailure('Failed to load session children:', e);
-      // Roll back optimistic expansion so the next click retries the fetch
-      // instead of going down the (no-op) collapse branch.
-      parent.expanded = false;
-      const { [sessionId]: _dropped, ...rest } = this.expandedTraces;
-      this.expandedTraces = rest;
+      const currentParent = this.spanListTree.find((e) => e.id === sessionId);
+      if (currentParent) currentParent.expanded = false;
+      const { [sessionId]: _failed, ...rest } = this.sessionExpansions;
+      this.sessionExpansions = rest;
       this.updateVisibleItems();
       this.requestUpdate();
       this.showErrorToast((e as Error).message || 'Failed to load events');
-    } finally {
-      const { [sessionId]: _done, ...rest } = this.loadingSessions;
-      this.loadingSessions = rest;
-      this.requestUpdate();
     }
   }
 
@@ -1830,6 +1828,7 @@ export class LogList extends LitElement {
     const isFullFetch = kind === 'full';
     // A replacement owns fresh requests; old pages cannot block or settle them.
     if (isFullFetch) {
+      if (!background) this.retireExpansions();
       const outcome: FetchOutcome = this.fetchSession.mode === this.mode ? this.fetchSession.outcome : { kind: 'initial' };
       this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode, outcome);
     }
@@ -1891,12 +1890,18 @@ export class LogList extends LitElement {
       // this only in the non-empty branch left the old live buffer/pill available on an empty
       // result page, ready to inject rows that did not match the new query.
       if (isRefresh && !background) {
-        this.expandedAggregates = {};
         this.hasNewer = false;
         this.recentDataToBeAdded = [];
         this.resumeBufferedRecentAtEdge = false;
         this.liveDropped = 0;
         this.cachedServerTraces = [];
+      }
+
+      if (isFullFetch && !background) this.retireExpansions();
+      if (isRefresh && background && this.mode === 'sessions') {
+        const roots = new Set(tree.map((row) => row.id));
+        const retained = new Set(this.spanListTree.filter((row) => roots.has(row.id) || roots.has(row.parentIds[0])).map((row) => row.id));
+        this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => retained.has(id)));
       }
 
       // Handle results
@@ -1962,7 +1967,7 @@ export class LogList extends LitElement {
         const sessionRefresh = background && this.mode === 'sessions';
         const children = sessionRefresh ? Map.groupBy(this.spanListTree.filter((r) => r.parentIds[0]), (r) => r.parentIds[0]) : new Map<string, EventLine[]>();
         if (sessionRefresh) {
-          for (const row of tree) row.expanded = this.expandedTraces[row.id] ?? false;
+          for (const row of tree) row.expanded = !!this.sessionExpansions[row.id];
         }
         this.spanListTree = dedupeById(tree.flatMap((row) => [row, ...(children.get(row.id) ?? [])]));
         this.seenIds = new Set(this.spanListTree.map((r) => r.id));
@@ -2323,7 +2328,7 @@ export class LogList extends LitElement {
     const retainedTraces = new Set(kept.map((r) => r.traceId));
     this.cachedServerTraces = this.cachedServerTraces.filter((t) => retainedTraces.has(t.trace_id));
     this.expandedTraces = Object.fromEntries(Object.entries(this.expandedTraces).filter(([id]) => retainedIds.has(id) || retainedTraces.has(id)));
-    this.loadingSessions = Object.fromEntries(Object.entries(this.loadingSessions).filter(([id]) => retainedIds.has(id)));
+    this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => retainedIds.has(id)));
     if (isRecentFetch) this.hasMore = true;
     else this.hasNewer = true;
     // Cutting the far end under a reader parked at the insertion edge moves nothing on screen;
@@ -3454,15 +3459,15 @@ export class LogList extends LitElement {
                           this.expandTrace(traceId, id);
                         }}
                         aria-expanded=${expanded}
-                        aria-busy=${!!this.loadingSessions[id]}
-                        aria-label="${this.loadingSessions[id]
+                        aria-busy=${this.sessionExpansions[id]?.kind === 'loading'}
+                        aria-label="${this.sessionExpansions[id]?.kind === 'loading'
                           ? 'Loading'
                           : expanded
                             ? 'Collapse'
                             : 'Expand'} trace (${children} ${children === 1 ? 'span' : 'spans'})"
                         class=${`hover:border-strokeBrand-strong rounded-sm ml-1 cursor-pointer shrink-0 min-w-8 px-1 flex justify-center gap-[2px] text-xs items-center h-5 ${errClas}`}
                       >
-                        ${this.loadingSessions[id]
+                        ${this.sessionExpansions[id]?.kind === 'loading'
                           ? faSprite('spinner', 'regular', 'w-3 h-3 shrink-0 animate-spin')
                           : expanded
                             ? faSprite('minus', 'regular', 'w-3 h-1 shrink-0')
