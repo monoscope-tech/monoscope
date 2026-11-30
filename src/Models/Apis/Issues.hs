@@ -2936,7 +2936,7 @@ startEventRunWith enqueue routine admissionContext continuation convId input = d
           ) scopes ORDER BY apis.evidence_permission_rank(permission) DESC LIMIT 1),
           CASE WHEN #{restart} OR original.id IS NULL THEN #{command} ELSE original.command_origin END
         FROM admitted r CROSS JOIN identity LEFT JOIN original ON TRUE
-        WHERE (#{restart} OR original.id IS NULL OR (original.routine_id = r.id AND original.requested_by IS NOT NULL
+        WHERE (#{restart} OR original.id IS NULL OR (original.request_stopped_at IS NULL AND original.routine_id = r.id AND original.requested_by IS NOT NULL
             AND (#{member} IS NULL OR original.requested_by = #{member})
             AND original.conversation_id = #{convId} AND original.input IS NOT NULL AND original.instructions IS NOT NULL))
           AND NOT EXISTS (SELECT 1 FROM previous WHERE NOT #{restart} AND ((status = 'running' AND routine_id = #{routine.id}) OR status IN ('succeeded', 'no_findings', 'cancelled')))
@@ -3475,7 +3475,7 @@ data RoutineRetirement = UnownedInstallations | ReauthorizingRoutine Projects.Pr
 
 
 finishRunRowsTx :: RunFinalization -> Tx.Transaction ()
-finishRunRowsTx finalization =
+finishRunRowsTx finalization = do
   Hasql.executeTx
     $ finished
     <> [HI.sql|, ended_requests AS (|]
@@ -3502,12 +3502,22 @@ finishRunRowsTx finalization =
           WHERE earlier.project_id = run.project_id AND earlier.conversation_id = run.conversation_id AND earlier.id <> run.id
             AND kept.key = a.key AND md5(kept.content) = md5(a.content))
       ON CONFLICT (run_id, key) DO NOTHING|]
+  case finalization of
+    StopRuns scope ->
+      Hasql.executeTx
+        $ [HI.sql|UPDATE apis.ai_routine_runs root SET request_stopped_at = clock_timestamp()
+        WHERE root.request_stopped_at IS NULL AND EXISTS (
+          SELECT 1 FROM apis.ai_routine_runs run WHERE run.root_run_id = root.id
+            AND run.project_id = root.project_id AND run.conversation_id = root.conversation_id AND |]
+        <> runStopScopeSql scope
+        <> [HI.sql|)|]
+    (FinishRun{}; RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> pass
   where
     endedRequests =
       [HI.sql|SELECT project_id, conversation_id, root_run_id FROM finished WHERE request_ended|] <> case finalization of
-        StopRuns scope@SupersedeEvent{} ->
+        StopRuns scope ->
           [HI.sql| UNION SELECT run.project_id, run.conversation_id, run.root_run_id FROM apis.ai_routine_runs run WHERE |] <> runStopScopeSql scope
-        (FinishRun{}; StopRuns (StopRoutine{}; StopSlackSession{}); RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> mempty
+        (FinishRun{}; RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> mempty
     finished = case finalization of
       FinishRun context status findings actions reason ->
         let requestEnded = case status of
@@ -3631,9 +3641,7 @@ cancelRoutineRun :: DB es => Projects.ProjectId -> UUIDId "conversation" -> Eff 
 cancelRoutineRun pid convId = Hasql.transaction TxS.ReadCommitted TxS.Write do
   Hasql.executeTx
     [HI.sql|UPDATE apis.ai_routines SET cancelled_at = clock_timestamp()
-      WHERE project_id = #{pid} AND conversation_id = #{convId}
-        AND (running_since IS NOT NULL OR EXISTS
-          (SELECT 1 FROM apis.ai_routine_runs run WHERE run.routine_id = apis.ai_routines.id AND run.status = 'running'))|]
+      WHERE project_id = #{pid} AND conversation_id = #{convId}|]
   stopRunsTx $ StopRoutine pid convId
 
 

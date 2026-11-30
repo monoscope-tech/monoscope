@@ -1,3 +1,5 @@
+{-# LANGUAGE OrPatterns #-}
+
 module Pages.BotsSpec (spec) where
 
 import BackgroundJobs qualified as Jobs
@@ -139,7 +141,7 @@ data ReviewRunKind = InteractiveReview | ScheduledReview | EventReview
   deriving stock (Eq, Show)
 
 
-data ReviewProgress = WaitingDecision | DecisionApproved | ActionStarted
+data ReviewProgress = WaitingDecision | DecisionApproved | ActionStarted | AttemptFailed | AttemptTimedOut
   deriving stock (Eq, Show)
 
 
@@ -2624,7 +2626,7 @@ spec = around withTestResources do
 
     it "pausing or cancelling a routine closes its waiting request; resume starts fresh work" \tr -> do
       void $ installEnrichment tr reviewChanges
-      for_ (zip [1 ..] [(kind, pause, progress) | kind <- [ScheduledReview, EventReview], pause <- [False, True], progress <- [WaitingDecision, DecisionApproved, ActionStarted]]) \(n, (kind, pause, progress)) -> do
+      for_ (zip [1 ..] [(kind, pause, progress) | kind <- [ScheduledReview, EventReview], pause <- [False, True], progress <- [WaitingDecision, DecisionApproved, ActionStarted, AttemptFailed, AttemptTimedOut], kind == EventReview || progress `elem` [WaitingDecision, DecisionApproved, ActionStarted]]) \(n, (kind, pause, progress)) -> do
         (installation, context) <- case kind of
           ScheduledReview -> (conversation n,) <$> (scheduledInvocation tr (conversation n) reviewChanges >>= contextOf)
           _ -> do
@@ -2632,15 +2634,17 @@ spec = around withTestResources do
             runQueryEffect tr $ Issues.setRoutinePolicy (uid tr) testPid routine.conversationId reviewChanges
             (routine.conversationId,) <$> (newIssue tr ("stopped-review-" <> show n) "Original title" >>= enrichmentRun tr routine "Create a dashboard")
         (identifier, resume) <- waitingDashboard tr context "Stopped dashboard"
-        when (progress /= WaitingDecision) $ void $ call tr $ AIThreads.operationReviewPostH testPid identifier $ AIThreads.OperationReviewForm Investigations.ReviewApproved
+        when (progress `elem` [DecisionApproved, ActionStarted]) $ void $ call tr $ AIThreads.operationReviewPostH testPid identifier $ AIThreads.OperationReviewForm Investigations.ReviewApproved
         when (progress == ActionStarted) $ resume >>= (`shouldSatisfy` \case Investigations.ExecuteOperation{} -> True; _ -> False)
+        for_ (case progress of AttemptFailed -> Just $ Issues.FailedResult $ Issues.RunFailure "Interrupted before stop" Issues.RunOnly; AttemptTimedOut -> Just $ Issues.TimedOutResult $ Issues.RunFailure "Timed out before stop" Issues.RunOnly; (WaitingDecision; DecisionApproved; ActionStarted) -> Nothing) $ \completion -> void $ runTestBgNoReset tr $ Issues.completeRun context completion
         [before] <- operationsOf tr context.id
         let stop = void $ call tr $ (if pause then AIThreads.routinePausePostH else AIThreads.routineCancelPostH) testPid installation
-        when (kind == ScheduledReview && pause && progress == WaitingDecision) do
-          throwsMentioning "test_rejection" $ rejecting tr "apis.ai_agent_operations" "outcome->>'tag' <> 'OperationRefused'" stop
-          runQueryEffect tr (Issues.routineRunActive testPid context.id) `shouldReturn` True
+        when (kind == ScheduledReview && pause && progress == WaitingDecision)
+          $ for_ ([("apis.ai_agent_operations", "outcome->>'tag' <> 'OperationRefused'"), ("apis.ai_routine_runs", "request_stopped_at IS NULL")] :: [(Text, Text)]) \(table, condition) -> do
+            throwsMentioning "test_rejection" $ rejecting tr table condition stop
+            runQueryEffect tr (Issues.routineRunActive testPid context.id) `shouldReturn` True
         replicateM_ 2 stop
-        fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid context.id) `shouldReturn` Just Issues.RunCancelled
+        fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid context.id) `shouldReturn` Just (case progress of AttemptFailed -> Issues.RunFailed; AttemptTimedOut -> Issues.RunTimedOut; (WaitingDecision; DecisionApproved; ActionStarted) -> Issues.RunCancelled)
         [closed] <- operationsOf tr context.id
         (AE.toJSON closed.proposal, closed.review, outcomeLabel closed) `shouldBe` (AE.toJSON before.proposal, before.review, if progress == ActionStarted then "OperationUnknown" else "Refused ReviewRequestEnded")
         runTestBgNoReset tr (Investigations.decideOperationReview testPid (uid tr) identifier Investigations.ReviewApproved) >>= \response ->
@@ -2649,6 +2653,13 @@ spec = around withTestResources do
             (Investigations.ReviewAlreadyDecided receipt, Investigations.ReviewResolved _ original) -> receipt == original
             _ -> False
         void $ call tr $ AIThreads.routineResumePostH testPid installation False
+        when (kind == EventReview) $ case context.source of
+          Issues.TriggeredRun (Issues.IssueEnrichment issue) -> do
+            Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventIssueEnrichment
+            fmap (.id) <$> runTestBgNoReset tr (Issues.startEventRun routine (Issues.IssueEnrichmentRequest issue) Issues.ContinueRun context.conversationId "Create a dashboard") `shouldReturn` Just context.id
+            Just restarted <- runTestBgNoReset tr $ Issues.startEventRun routine (Issues.IssueEnrichmentRequest issue) Issues.RestartRun context.conversationId "Fresh request after explicit stop"
+            restarted.id `shouldNotBe` context.id
+          _ -> expectationFailure "Expected an enrichment request"
         runQueryEffect tr (Issues.routineRunActive testPid context.id) `shouldReturn` False
         runTestBgNoReset tr (chat (tooled $ durable tr context.conversationId $ AI.DurableRun context) "Create a dashboard") `shouldThrow` (isJust . fromException @AI.AgentStopped)
         dashboards tr "Stopped dashboard" `shouldReturn` 0
