@@ -13,6 +13,7 @@ module Pkg.Queue (
   getOrInitKafkaProducer,
   kafkaSaslExtraProps,
   runSharedProducer,
+  runKafkaProducerWith,
   closeSharedKafkaProducer,
   -- exposed for unit tests: the pure consumer logic
   chunksByBytes,
@@ -77,8 +78,8 @@ import System.Tracing (MessagingOp (Process), MessagingSystem (..), NotInstrumen
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, runBackground)
 import UnliftIO (throwIO)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (tryAny)
-import UnliftIO.MVar (modifyMVar)
+import UnliftIO.Exception (mask, onException, tryAny)
+import UnliftIO.MVar (modifyMVar, withMVar)
 import UnliftIO.STM (newTBQueueIO, readTBQueue, writeTBQueue)
 
 
@@ -157,29 +158,57 @@ closeSharedKafkaProducer = modifyMVar sharedKafkaProducer $ \case
     pure (Nothing, ())
 
 
--- | Interpret kafka-effectful's 'KE.KafkaProducer' effect against the
--- process-wide cached producer, rather than creating one per scope (the
--- librdkafka producer is heavyweight; web handlers publish per-request). All
--- producers — consumer DLQ path, PubSub, replay — go through this; tests swap in
--- a no-op interpreter. ProduceMessage throws 'K.KafkaError' via the Error effect
--- on enqueue failure, so the caller refuses to advance the offset/ack.
+-- | Interpret kafka-effectful against the process-wide cached producer.
+-- Produces throw enqueue errors; flushing waits for this scope's delivery
+-- reports and throws delivery errors before callers advance offsets or acks.
 runSharedKafkaProducer :: (Error K.KafkaError :> es, IOE :> es) => AuthContext -> Eff (KE.KafkaProducer ': es) a -> Eff es a
-runSharedKafkaProducer appCtx = interpret \_ -> \case
-  KEP.ProduceMessage rec -> whenJustM (liftIO (getOrInitKafkaProducer appCtx.config >>= \p -> OKafka.produceMessage p rec)) throwError
-  KEP.FlushProducer -> liftIO (getOrInitKafkaProducer appCtx.config >>= KP.flushProducer)
-  KEP.AskProducerHandle -> liftIO (getOrInitKafkaProducer appCtx.config)
-  -- The remaining kafka-effectful ops are spelled out rather than caught by a
-  -- wildcard so that a library bump adding a twelfth constructor is a compile
-  -- error here, not a panic in production on whichever request first uses it.
-  -- (cabal.project carried an audit note asking for exactly this.)
-  KEP.ProduceMessage' _ _ -> unsupported "ProduceMessage'"
-  KEP.ProduceMessageSync _ -> unsupported "ProduceMessageSync"
-  KEP.ProduceMessageBatch _ -> unsupported "ProduceMessageBatch"
-  KEP.InitTransactions _ -> unsupported "InitTransactions"
-  KEP.BeginTransaction -> unsupported "BeginTransaction"
-  KEP.CommitTransaction _ -> unsupported "CommitTransaction"
-  KEP.AbortTransaction _ -> unsupported "AbortTransaction"
-  KEP.SendOffsetsToTransaction{} -> unsupported "SendOffsetsToTransaction"
+runSharedKafkaProducer appCtx = runKafkaProducerWith (getOrInitKafkaProducer appCtx.config)
+
+
+-- | Borrow a producer lazily; the caller owns its lifetime. Flush waits for
+-- this scope's delivery reports and preserves failures across repeated flushes.
+runKafkaProducerWith :: (Error K.KafkaError :> es, IOE :> es) => IO KP.KafkaProducer -> Eff (KE.KafkaProducer ': es) a -> Eff es a
+runKafkaProducerWith getProducer action = do
+  receipts <- newTVarIO []
+  flushing <- newMVar ()
+  let flush = withMVar flushing \_ -> mask \restore -> do
+        pending <- atomically $ swapTVar receipts []
+        let retain = atomically $ modifyTVar' receipts (pending <>)
+        failure <-
+          restore
+            ( do
+                producer <- getProducer
+                KP.flushProducer producer
+                reports <- atomically $ traverse readTMVar pending
+                pure $ asum $ reports <&> \case
+                  KP.DeliverySuccess{} -> Nothing
+                  KP.DeliveryFailure _ err -> Just err
+                  KP.NoMessageError err -> Just err
+            )
+            `onException` retain
+        when (isJust failure) retain
+        pure failure
+  interpret
+    ( \_ -> \case
+        KEP.ProduceMessage rec -> do
+          receipt <- newEmptyTMVarIO
+          queued <- liftIO $ getProducer >>= \producer -> OKafka.produceMessage' producer rec (atomically . void . tryPutTMVar receipt)
+          case queued of
+            Left (KP.ImmediateError err) -> throwError err
+            Right () -> atomically $ modifyTVar' receipts (receipt :)
+        KEP.FlushProducer -> whenJustM (liftIO flush) throwError
+        KEP.AskProducerHandle -> liftIO getProducer
+        -- Keep unsupported operations explicit so dependency additions fail compilation.
+        KEP.ProduceMessage' _ _ -> unsupported "ProduceMessage'"
+        KEP.ProduceMessageSync _ -> unsupported "ProduceMessageSync"
+        KEP.ProduceMessageBatch _ -> unsupported "ProduceMessageBatch"
+        KEP.InitTransactions _ -> unsupported "InitTransactions"
+        KEP.BeginTransaction -> unsupported "BeginTransaction"
+        KEP.CommitTransaction _ -> unsupported "CommitTransaction"
+        KEP.AbortTransaction _ -> unsupported "AbortTransaction"
+        KEP.SendOffsetsToTransaction{} -> unsupported "SendOffsetsToTransaction"
+    )
+    action
   where
     unsupported :: Text -> a
     unsupported op = error $ "runSharedKafkaProducer: " <> op <> " is not interpreted by the shared producer"

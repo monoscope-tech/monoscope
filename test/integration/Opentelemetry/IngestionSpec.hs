@@ -30,12 +30,14 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (Query, execute_)
 import Effectful (Eff, IOE, (:>))
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Dispatch.Dynamic (interpose, interpret, passthrough)
-import Effectful.Error.Static (runErrorNoCallStack, throwError)
+import Effectful.Error.Static (catchError, runErrorNoCallStack, throwError)
 import Hasql.Errors qualified as HE
 import Hasql.Interpolate qualified as HI
 import Hasql.Pool qualified as HP
 import Kafka.Consumer qualified as K
+import Kafka.Effectful qualified as KE
 import Kafka.Effectful.Consumer.Effect (KafkaConsumer (..))
 import Kafka.Effectful.Producer.Effect (KafkaProducer (..))
 import Kafka.Producer qualified as KP
@@ -262,7 +264,7 @@ spec = do
               %~ (\resources -> resources <> map (PLF.resource .~ uncredentialed) resources)
           siblingTraces =
             createOtelSpanAtTime key "abc124" "def457" Nothing "GET /resource-only" frozenTime
-              & TSF.resourceSpans
+            & TSF.resourceSpans
               . traverse
               . PTF.resource
               .~ mkResource key [mkAttr "service.name" siblingService]
@@ -861,6 +863,57 @@ spec = do
       tfReplayBefore <- countDemoSpans tr "ack-tf-replay"
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
+
+    it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
+      reports <- newTVarIO ([] :: [KP.DeliveryReport])
+      let props =
+            KP.brokersList [K.BrokerAddress "127.0.0.1:1"]
+              <> KP.extraProp "delivery.timeout.ms" "300"
+              <> KP.extraProp "request.timeout.ms" "100"
+              <> KP.extraProp "linger.ms" "0"
+              <> KP.logLevel KP.KafkaLogEmerg
+              <> KP.setCallback (KP.deliveryCallback (\report -> atomically $ modifyTVar' reports (report :)))
+          acquire = either throwIO pure =<< KP.newProducer props
+          record = KP.ProducerRecord (K.TopicName "native-delivery-regression") KP.UnassignedPartition Nothing (Just "payload") (K.headersFromList [])
+      bracket acquire KP.closeProducer \producer -> do
+        outcome <- timeout 5_000_000
+          $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+          $ runErrorNoCallStack @K.KafkaError
+          $ Queue.runKafkaProducerWith (pure producer)
+          $ do
+            KE.produceMessage record
+            let failed = (False <$ KE.flushProducer) `catchError` (\_ (_ :: K.KafkaError) -> pure True)
+            outcomes <- concurrently failed failed
+            liftIO $ outcomes `shouldBe` (True, True)
+            KE.flushProducer
+        observed <- timeout 1_000_000 $ atomically do
+          received <- readTVar reports
+          check $ not (null received)
+          pure received
+        observed `shouldSatisfy` maybe False (any (\case KP.DeliveryFailure{} -> True; KP.NoMessageError{} -> True; _ -> False))
+        outcome `shouldSatisfy` maybe False isLeft
+        fresh <-
+          timeout 5_000_000
+            $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ Queue.runKafkaProducerWith (pure producer) KE.flushProducer
+        fresh `shouldBe` Just (Right ())
+
+    it "native Kafka delivery: broker success permits repeated flushes" \tr -> do
+      let props = KP.extraProp "test.mock.num.brokers" "1" <> KP.extraProp "message.max.bytes" "1000" <> KP.logLevel KP.KafkaLogEmerg
+          acquire = either throwIO pure =<< KP.newProducer props
+          record = KP.ProducerRecord (K.TopicName "native-delivery-success") KP.UnassignedPartition Nothing (Just "payload") (K.headersFromList [])
+      bracket acquire KP.closeProducer \producer -> do
+        outcome <-
+          timeout 5_000_000
+            $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ Queue.runKafkaProducerWith (pure producer)
+            $ do
+              rejected <- (False <$ KE.produceMessage record{KP.prValue = Just $ BS.replicate 2000 0}) `catchError` (\_ (_ :: K.KafkaError) -> pure True)
+              liftIO $ rejected `shouldBe` True
+              KE.produceMessage record >> KE.flushProducer >> KE.flushProducer
+        outcome `shouldBe` Just (Right ())
 
     it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored or dropped messages" \tr -> do
       broker <- newTVarIO emptyBroker
