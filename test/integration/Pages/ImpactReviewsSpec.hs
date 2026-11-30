@@ -103,7 +103,7 @@ import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream
 import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..))
 import UnliftIO.Async (cancel, concurrently, waitCatch, withAsync)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (bracket_, finally, throwIO, tryAny)
+import UnliftIO.Exception (bracket, bracket_, finally, throwIO, tryAny)
 import UnliftIO.MVar qualified as MVar
 import UnliftIO.Timeout qualified as Timeout
 import Web.HttpApiData (parseUrlPiece)
@@ -2879,34 +2879,34 @@ spec = around withTestResources $ describe "Production impact reviews" do
       deliver tr ignored `shouldReturn` AE.object ["status" AE..= ("ignored" :: Text)]
     dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest'" () `shouldReturn` (1 :: Int)
     [old] <- runQueryEffect tr $ Reviews.latestRuns testPid
-    runQueryEffect tr (Reviews.claimRun (slots 100) old) `shouldReturn` True
-    runQueryEffect tr (Reviews.currentRun old) `shouldReturn` True
+    Just oldLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) old
+    runQueryEffect tr (Reviews.currentRun oldLease) `shouldReturn` True
     dbOne tr "SELECT lease_until > now() + interval '9 minutes' FROM projects.pr_review_threads WHERE id = ?" (Only old.threadId) `shouldReturn` True
     dbOne tr "SELECT payload FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest'" () `shouldReturn` Aeson (AE.toJSON $ Jobs.ReviewPullRequest old.id)
     (_, ()) <- runTestBgRecordingHTTP frozenTime tr $ Impact.reviewPullRequest old.id
     dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ? AND status = 'queued'" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest old.id) `shouldReturn` (2 :: Int)
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
     void $ deliver tr firstEvent
-    runQueryEffect tr (Reviews.currentRun old) `shouldReturn` False
+    runQueryEffect tr (Reviews.currentRun oldLease) `shouldReturn` False
     runs <- runQueryEffect tr $ Reviews.latestRuns testPid
     map (.latestRevision) runs `shouldBe` [next, next]
     new <- maybe (fail "new revision missing") pure $ find ((== next) . (.revision)) runs
-    runQueryEffect tr (Reviews.claimRun (slots 100) new) `shouldReturn` False
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100) new)) `shouldReturn` False
     dbOne tr "SELECT payload FROM background_jobs_long WHERE run_at > now() AND payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest new.id) `shouldReturn` Aeson (AE.toJSON $ Jobs.ReviewPullRequest new.id)
-    runQueryEffect tr $ Reviews.releaseRun old
-    runQueryEffect tr (Reviews.claimRun (slots 100) new) `shouldReturn` True
-    runQueryEffect tr (Reviews.currentRun new) `shouldReturn` True
+    runQueryEffect tr $ Reviews.releaseRun oldLease
+    Just newLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) new
+    runQueryEffect tr (Reviews.currentRun newLease) `shouldReturn` True
     dbExec tr "UPDATE projects.pr_review_threads SET lease_until = now() - interval '1 second' WHERE id = ?" (Only new.threadId)
-    runQueryEffect tr (Reviews.currentRun new) `shouldReturn` False
-    runQueryEffect tr (Reviews.claimRun (slots 100) new) `shouldReturn` True
+    runQueryEffect tr (Reviews.currentRun newLease) `shouldReturn` False
+    Just renewed <- runQueryEffect tr $ Reviews.claimRun (slots 100) new
     void $ deliver tr $ payload "converted_to_draft" next "2025-01-01T00:01:30Z"
-    runQueryEffect tr (Reviews.currentRun new) `shouldReturn` False
+    runQueryEffect tr (Reviews.currentRun renewed) `shouldReturn` False
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
-    runQueryEffect tr (Reviews.currentRun new) `shouldReturn` False
+    runQueryEffect tr (Reviews.currentRun renewed) `shouldReturn` False
     void $ deliver tr $ payload "reopened" next "2025-01-01T00:03:00Z"
     reopened <- maybe (fail "run missing") pure =<< runQueryEffect tr (Reviews.getRun new.id)
     reopened.state `shouldBe` Reviews.Queued
-    runQueryEffect tr $ Reviews.releaseRun new
+    runQueryEffect tr $ Reviews.releaseRun renewed
     let status secret signature = fmap snd $ runAsBaseRecordingHTTP tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppWebhookSecret = secret}}} $ catchError @ServerError (GitSyncPage.gitWebhookPostH Git.GitHub Nothing (Git.WebhookReq (Just "pull_request") signature Nothing Nothing Nothing (toStrict $ AE.encode $ payload "synchronize" (T.replicate 40 "c") "2025-01-01T00:04:00Z")) $> 200) (\_ err -> pure err.errHTTPCode)
         forged = Just $ "sha256=" <> T.replicate 64 "0"
     traverse (uncurry status) [("" :: Text, Nothing), ("", forged), ("impact-secret", forged)] `shouldReturn` [503, 503, 401]
@@ -2923,14 +2923,46 @@ spec = around withTestResources $ describe "Production impact reviews" do
     otherRun.revision `shouldBe` T.replicate 40 "c"
     -- Switching to asks only keeps a running review; unlinking the repository revokes it,
     -- and the released run stays rerunnable.
-    runQueryEffect tr (Reviews.claimRun (slots 100) otherRun) `shouldReturn` True
+    Just otherLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) otherRun
     runQueryEffect tr $ Reviews.updateSettings otherPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked True)
-    runQueryEffect tr (Reviews.currentRun otherRun) `shouldReturn` True
+    runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` True
     dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ?" (Only otherPid)
-    runQueryEffect tr (Reviews.currentRun otherRun) `shouldReturn` False
-    runQueryEffect tr $ Reviews.releaseRun otherRun
+    runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` False
+    runQueryEffect tr $ Reviews.releaseRun otherLease
     released <- maybe (fail "run missing") pure =<< runQueryEffect tr (Reviews.getRun otherRun.id)
     released.state `shouldBe` Reviews.Incomplete
+
+  it "review lease: expired worker cleanup cannot release a replacement claim of the same review" \tr -> do
+    setup tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    Just expired <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
+    dbExec tr "UPDATE projects.pr_review_threads SET lease_until = now() - interval '1 second' WHERE id = ?" (Only review.threadId)
+    runQueryEffect tr (Reviews.currentRun expired) `shouldReturn` False
+    runQueryEffect tr (Reviews.ownsRun expired) `shouldReturn` True
+    runQueryEffect tr $ Reviews.recordFailure expired "owned cleanup"
+    dbOne tr "SELECT error FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` Just ("owned cleanup" :: Text)
+    Just replacement <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
+    runQueryEffect tr (Reviews.ownsRun expired) `shouldReturn` False
+    runQueryEffect tr $ Reviews.saveResult replacement (AE.String "replacement")
+    runQueryEffect tr (Reviews.recordProgress replacement $ Agent.Planned ("replacement" :| [])) `shouldReturn` Just [Reviews.ClaimProgress "replacement" Reviews.Pending]
+    runQueryEffect tr $ Reviews.setProgressComment replacement 123
+    runQueryEffect tr $ Reviews.saveResult expired (AE.String "obsolete")
+    runQueryEffect tr $ Reviews.recordFailure expired "obsolete failure"
+    runQueryEffect tr $ Reviews.finishRun expired (Just (999, "obsolete"))
+    runQueryEffect tr $ Reviews.setProgressComment expired 999
+    runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
+    runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
+    let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) (Agent.ProofScript "obsolete" "true" Nothing) (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr $ Reviews.releaseRun expired
+    runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
+    dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
+      `shouldReturn` [(Reviews.Reviewing, Aeson $ AE.String "replacement", Nothing :: Maybe Text, 123 :: Int64, Aeson ([Reviews.ClaimProgress "replacement" Reviews.Pending] :: [Reviews.ClaimProgress]))]
+    runQueryEffect tr $ Reviews.finishRun replacement (Just (123, "replacement"))
+    runQueryEffect tr (Reviews.ownsRun replacement) `shouldReturn` True
+    runQueryEffect tr $ Reviews.releaseRun replacement
+    dbOne tr "SELECT state FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` Reviews.Completed
 
   -- Merged PRs kept "Proving this PR · 0 of 4 recorded … still running" forever (monoscope #975–#1014).
   it "supersededReview_finalizesItsProgressCommentInsteadOfFailing" \tr -> do
@@ -2945,7 +2977,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         progressEdits = map (decodeUtf8 . snd) . filter (T.isSuffixOf "/issues/comments/99" . fst)
     -- A push lands while the agent proves the old head: the review is replaced, not failed and retried.
     (pushed, outcome) <- runReview revision old $ repositoryReview \_ _ _ _ -> do
-      runQueryEffect tr $ Reviews.setProgressComment old 99
+      dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = 99 WHERE id = ?" (Only old.id)
       void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
       pure $ Left "Review authorization is no longer available"
     outcome `shouldSatisfy` isRight
@@ -2953,7 +2985,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fmap (.state) <$> runQueryEffect tr (Reviews.getRun old.id) `shouldReturn` Just Reviews.Superseded
     -- Once the newer run owns the comment, a late retry of the old one leaves it alone.
     Just new <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
-    runQueryEffect tr $ Reviews.setProgressComment new 99
+    dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = 99 WHERE id = ?" (Only new.id)
     fst <$> runReview next old Test.id >>= (`shouldBe` []) . progressEdits
     -- A merge before the proofs finish stops the comment too.
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
@@ -2990,17 +3022,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
     appConfig <- githubApp tr
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [old] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    Just oldLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) old
     let next = T.replicate 40 "b"
         media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         script = Agent.ProofScript "Shows the retry count" "node proof.mjs" (Just "monoscope-app")
-        record command headExit = runQueryEffect tr (Reviews.saveProofs old (UUIDId UUID.nil) script{Agent.command} (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
+        record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) script{Agent.command} (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
-    runQueryEffect tr (Reviews.claimRun (slots 100) old) `shouldReturn` True
     record "node proof.mjs" 0
     record "node broken-proof.mjs" 1
     let claim = AE.object ["title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt shows Retried once." :: Text), "proofKeys" AE..= (["proof-1"] :: [Text])]
     dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value])], old.id)
-    runQueryEffect tr $ Reviews.releaseRun old
+    runQueryEffect tr $ Reviews.releaseRun oldLease
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
     Just new <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
     -- More dashboard queries than the evidence cap: the agent is told, and the PR comment is not.
@@ -3168,7 +3200,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     builds `shouldReturn` (1 :: Int)
     [early, middle, late] <- sortOn (\(run :: Reviews.ReviewRun) -> run.number) <$> runQueryEffect tr (Reviews.latestRuns testPid)
     -- Proofs run in the base's prepared workspace, so no review of that base starts while its build is pending.
-    runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} early) `shouldReturn` False
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} early)) `shouldReturn` False
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareReviewWorkspace'" ()
     -- reviewBase_builtWhenAPullRequestMerges: a merge queues one build of its merge commit for a repository reviewed
     -- this week, and a review against that commit waits for it as for its own base's build.
@@ -3182,7 +3214,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ mergedAs $ Just $ T.replicate 40 "c"
     replicateM_ 2 $ runQueryEffect tr $ Reviews.receiveEvent Nothing merged
     dbQuery tr "SELECT payload->'contents'->>3 FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace'" () `shouldReturn` [Only (T.replicate 40 "b")]
-    runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} early) `shouldReturn` False
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} early)) `shouldReturn` False
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace'" ()
     -- A repository with no review this week builds nothing on a merge.
     reviewsAged 8
@@ -3190,15 +3222,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     baseBuilds `shouldReturn` (0 :: Int)
     reviewsAged (-8)
     -- Two reviews per project run at once; the third waits in the queue rather than for a VM.
-    traverse (\run -> runQueryEffect tr $ Reviews.claimRun (slots 100) run) [early, middle, late] `shouldReturn` [True, True, False]
+    [earlyClaim, middleClaim, lateClaim] <- traverse (\run -> runQueryEffect tr $ Reviews.claimRun (slots 100) run) [early, middle, late]
+    map isJust [earlyClaim, middleClaim, lateClaim] `shouldBe` [True, True, False]
+    earlyLease <- maybe (fail "Early review lease missing") pure earlyClaim
+    middleLease <- maybe (fail "Middle review lease missing") pure middleClaim
     deferred late.id `shouldReturn` (1 :: Int)
-    runQueryEffect tr $ Reviews.releaseRun early
+    runQueryEffect tr $ Reviews.releaseRun earlyLease
     -- A node admits up to its agent slots across projects; another node's reviews leave its own free.
-    runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late) `shouldReturn` False
-    runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late) `shouldReturn` True
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late)) `shouldReturn` False
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late)) `shouldReturn` True
     -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores at most five proofs.
     let attempt = UUIDId UUID.nil
-        saveProof = runQueryEffect tr $ Reviews.saveProofs middle attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof = runQueryEffect tr $ Reviews.saveProofs middleLease attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     -- The first replays no saved recipe; later ones replay the one it saved.
     traverse (const saveProof) [1 .. 6 :: Int] `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [Left "Proof budget exhausted; cite the proofs already recorded"] :: [Either Text (Text, Reviews.SetupReuse)])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
@@ -3207,15 +3242,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let other = UUIDId (UUID.fromWords 0 0 0 1)
         script = Agent.ProofScript "Checks a page" "node proof.mjs" . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
-    void $ runQueryEffect tr $ Reviews.saveProofs middle other (script "true") (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "true") (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
-    void $ runQueryEffect tr $ Reviews.saveProofs middle other (script "app") (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "app") (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "app"
     -- setupProgress_keepsTheFurthestThenFastest: a setup that starts the app beats one that only ran, even when
     -- the proof's command failed; between two that start it, the faster on the base (the prepared build) wins;
     -- a failed run of the saved setup keeps its error for repair until that setup works again.
     let reached stage took side = (sideProof side 1){Proof.setup = Just Agent.SetupReach{stage, seconds = took, roles = [], failure = Nothing}}
-        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middle (UUIDId $ UUID.fromWords 0 0 1 n) (script candidate) (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
+        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middleLease (UUIDId $ UUID.fromWords 0 0 1 n) (script candidate) (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
         progress = fmap (\r -> (r.setup, r.stage, r.setupSeconds, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)
     saveReached 1 "slow app" Agent.AppAnswers 90 300
     progress `shouldReturn` Just ("slow app", 2, Just 90, Nothing)
@@ -3223,21 +3258,21 @@ spec = around withTestResources $ describe "Production impact reviews" do
     saveReached 3 "a much longer but slower app setup" Agent.AppAnswers 60 60
     saveReached 4 "true" Agent.SetupRan 1 1
     progress `shouldReturn` Just ("fast app", 2, Just 40, Nothing)
-    runQueryEffect tr $ Reviews.recordSetupFailure middle "fast app" "port already in use"
-    runQueryEffect tr $ Reviews.recordSetupFailure middle "another setup" "unrelated failure"
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "fast app" "port already in use"
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "another setup" "unrelated failure"
     progress `shouldReturn` Just ("fast app", 2, Just 40, Just "port already in use")
     saveReached 5 "fast app" Agent.AppAnswers 45 45
     progress `shouldReturn` Just ("fast app", 2, Just 40, Nothing)
     -- setupBootstrap_startsFromTheFailedAttempt: before any setup has worked, a failed one is the next review's
     -- starting point, a newer failure replaces it, and the first working setup supersedes it.
     dbExec tr "DELETE FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
-    runQueryEffect tr $ Reviews.recordSetupFailure middle "first try" "missing DATABASE_URL"
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "first try" "missing DATABASE_URL"
     progress `shouldReturn` Just ("first try", 0, Nothing, Just "missing DATABASE_URL")
-    runQueryEffect tr $ Reviews.recordSetupFailure middle "second try" "migrations failed"
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "second try" "migrations failed"
     progress `shouldReturn` Just ("second try", 0, Nothing, Just "migrations failed")
     saveReached 6 "third try" Agent.SetupRan 30 30
     progress `shouldReturn` Just ("third try", 1, Just 30, Nothing)
-    runQueryEffect tr $ Reviews.recordSetupFailure middle "fourth try" "port in use"
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "fourth try" "port in use"
     progress `shouldReturn` Just ("third try", 1, Just 30, Nothing)
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.
@@ -3253,7 +3288,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     command `shouldReturn` (Nothing :: Maybe Text)
     recipeAt 1 >> queue
     setupJobs `shouldReturn` before + 1
-    runQueryEffect tr (Reviews.markSetupTried middle) >> queue
+    runQueryEffect tr $ Reviews.releaseRun middleLease
+    Just setupLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) middle
+    runQueryEffect tr $ Reviews.markSetupTried setupLease >> Reviews.finishRun setupLease Nothing >> Reviews.releaseRun setupLease
+    queue
     setupJobs `shouldReturn` before + 1
     recipeAt 1 >> queue
     setupJobs `shouldReturn` before + 2
@@ -3655,7 +3693,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
       runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy testPid routine.conversationId $ Issues.ReviewSelected $ Catalog.ReviewSelection (one Catalog.ExternalPosts) Catalog.ReviewEditors
       let result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-      runQueryEffect tr $ Reviews.saveResult review result
+      dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.toJSON result, review.id)
       dbExec tr "DELETE FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest review.id)
       cfg <- githubApp tr
       let worker at = runTestBgRecordingHTTP at tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") revision 1) $ BackgroundJobs.processBackgroundJob tr.trATCtx $ Jobs.ReviewPullRequest review.id
@@ -3674,10 +3712,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
         Just vote -> void $ testServant tr $ AIThreads.operationReviewPostH testPid operation.id $ AIThreads.OperationReviewForm vote
         Nothing -> pass
       Just leased <- runQueryEffect tr $ Reviews.getRun review.id
-      bracket_
-        (runQueryEffect tr (Reviews.claimRun (slots 100) leased) >>= (`shouldBe` True))
-        (runQueryEffect tr $ Reviews.releaseRun leased)
-        do
+      bracket
+        (runQueryEffect tr (Reviews.claimRun (slots 100) leased) >>= maybe (fail "Review lease missing") pure)
+        (\lease -> runQueryEffect tr $ Reviews.releaseRun lease)
+        \_ -> do
           dbExec tr "DELETE FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest review.id)
           (busy, ()) <- worker resumedAt
           publications busy `shouldBe` 0
@@ -3945,8 +3983,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
       retry
       tryAny (within (if unexpected then withHTTPResponses (\_ _ -> throwIO $ userError "private-exception-detail") else Reader.local (\ctx -> ctx{config = cfg{githubAppPrivateKey = ""}})) $ Impact.reviewPullRequest run.id) >>= (`shouldSatisfy` isLeft)
       failedRun <- incomplete
-      runQueryEffect tr (Reviews.claimRun (slots 100) failedRun) `shouldReturn` True
-      runQueryEffect tr $ Reviews.releaseRun failedRun
+      Just failedLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) failedRun
+      runQueryEffect tr $ Reviews.releaseRun failedLease
     (failedRequests, failedAgent) <- attempt $ repositoryReview \_ _ _ _ -> pure $ Left "private-agent-failure"
     failedAgent `shouldSatisfy` isLeft
     failedRequests `shouldNotSatisfy` posts "/issues/"
@@ -4457,8 +4495,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let lateCall = Agent.ModelCall{id = uid 902, attemptId = lateAttempt, provider = receipt.provider, model = receipt.model}
     runQueryEffect tr (Usage.recordCall testPid (Usage.Fix fid) lateCall) `shouldReturn` True
     runQueryEffect tr (Usage.recordUsage testPid (Usage.Fix fid) receipt{Agent.id = uid 900, Agent.attemptId = lateAttempt, Agent.callId = Just lateCall.id, Agent.costNanousd = Nothing, Agent.succeeded = False}) `shouldReturn` True
-    runQueryEffect tr (Reviews.claimRun (slots 100) review) `shouldReturn` True
-    reviewAttempt <- maybe (fail "Review attempt missing") pure =<< runQueryEffect tr (Reviews.startAttempt review "fixture" "gpt-5.6-luna#high")
+    Just reviewLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
+    reviewAttempt <- maybe (fail "Review attempt missing") pure =<< runQueryEffect tr (Reviews.startAttempt reviewLease "fixture" "gpt-5.6-luna#high")
     let reviewCall = Agent.ModelCall{id = uid 903, attemptId = reviewAttempt, provider = receipt.provider, model = receipt.model}
     runQueryEffect tr (Usage.recordCall testPid (Usage.Review review.id) reviewCall) `shouldReturn` True
     runQueryEffect tr (Reviews.recordUsage review receipt{Agent.id = uid 901, Agent.attemptId = reviewAttempt, Agent.callId = Just reviewCall.id}) `shouldReturn` True

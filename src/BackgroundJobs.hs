@@ -3258,7 +3258,7 @@ jobRunnerName = (\system pid -> toText (nodeName system) <> ":" <> show pid) <$>
 releaseStaleLocks :: Pool SimplePG.Connection -> Text -> IO Int64
 releaseStaleLocks pool node =
   jobRunnerName >>= \name -> withResource pool \conn -> do
-    void $ SimplePG.execute conn [sql|UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_until = NULL WHERE lease_node = ? AND lease_until > now()|] (SimplePG.Only node)
+    void $ SimplePG.execute conn [sql|UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL WHERE lease_node = ? AND lease_until > now()|] (SimplePG.Only node)
     SimplePG.execute conn [sql|UPDATE background_jobs_long SET status = 'queued', locked_at = NULL, locked_by = NULL, run_at = now() WHERE status = 'locked' AND locked_by = ?|] (SimplePG.Only name)
 
 

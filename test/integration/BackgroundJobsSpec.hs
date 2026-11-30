@@ -215,10 +215,10 @@ spec = around withTestResources do
     dbExec tr "DELETE FROM background_jobs_long" ()
     for_ [name, "another-host:1"] \owner -> dbExec tr "INSERT INTO background_jobs_long (run_at, status, payload, locked_at, locked_by) VALUES (now(), 'locked', '{}', now(), ?)" (Only owner)
     for_ (zip [1 :: Int ..] ["this-node", "another-node" :: Text]) \(number, node) ->
-      dbExec tr "INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at, lease_owner, lease_node, lease_until) VALUES (?, 'stale', 'lease', ?, 'r', now(), gen_random_uuid(), ?, now() + interval '50 minutes')" (testPid, number, node)
+      dbExec tr "INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at, lease_owner, lease_token, lease_node, lease_until) VALUES (?, 'stale', 'lease', ?, 'r', now(), gen_random_uuid(), gen_random_uuid(), ?, now() + interval '50 minutes')" (testPid, number, node)
     BackgroundJobs.releaseStaleLocks tr.trATCtx.jobsPool "this-node" `shouldReturn` 1
     dbQuery tr "SELECT locked_by, status FROM background_jobs_long ORDER BY id" () `shouldReturn` [(Nothing, "queued" :: Text), (Just "another-host:1", "locked")]
-    dbQuery tr "SELECT lease_node FROM projects.pr_review_threads WHERE owner = 'stale' AND lease_until > now()" () `shouldReturn` [Only ("another-node" :: Text)]
+    dbQuery tr "SELECT lease_node, lease_owner IS NOT NULL, lease_token IS NOT NULL, lease_until IS NOT NULL FROM projects.pr_review_threads WHERE owner = 'stale' ORDER BY number" () `shouldReturn` [("this-node" :: Text, False, False, False), ("another-node", True, True, True)]
   it "error alerts: orphan sweep, settings toggle, acknowledgement window, aged subscription, one fingerprint, endpoint gate" \tr -> do
     seedSlackChannel tr
     saveAlertToggle tr (\form v -> form{ProjectPages.errorAlerts = v}) True
