@@ -1278,9 +1278,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
       for_ ([(1, "exec monoscope-unavailable-regression-command", []), (3, "yes regression-output", [readPath "/workspace/src/helper.txt"])] :: [(Word32, Text, [[AE.Value] -> IO SdkReply])]) \(n, limitScript, afterSubmit) -> do
         (result, checks, allocations, submissions, memories, results) <- run n $ reviewPlan ("retry" <$ guard (n /= 1) :: Maybe Text) limitScript afterSubmit
         if n == 1 then either (fail . toString) (\value -> either fail pure (AE.eitherDecodeStrict $ encodeUtf8 value) >>= (`shouldBe` accepted)) result else isLeft result `shouldBe` True
-        map (.status) checks `shouldBe` [Agent.Passed, Agent.Failed, Agent.Invalidated, Agent.Invalidated] <> if n == 1 then [Agent.Blocked, Agent.Blocked] else [Agent.OutputLimit, Agent.OutputLimit]
+        -- Unusable checks spend attempts, so the later valid comparison still runs.
+        map (.status) checks `shouldBe` [Agent.Passed, Agent.Failed, Agent.Invalidated, Agent.Invalidated] <> (if n == 1 then [Agent.Blocked, Agent.Blocked] else [Agent.OutputLimit, Agent.OutputLimit]) <> [Agent.Passed, Agent.Passed]
         map (.exitCode) (take 2 checks) `shouldBe` [Just 0, Just 1]
-        when (n == 1) $ map (.exitCode) (drop 4 checks) `shouldBe` [Just 127, Just 127]
+        when (n == 1) $ map (.exitCode) (take 2 $ drop 4 checks) `shouldBe` [Just 127, Just 127]
         when (n /= 1) $ map (.logBytes) checks `shouldSatisfy` all (<= Workspace.checkLogLimit)
         submissions `shouldBe` [draft 2 ["telemetry-1"], accepted]
         memories `shouldBe` [if n == 1 then AE.object ["tag" AE..= ("List" :: Text)] else AE.object ["tag" AE..= ("Search" :: Text), "contents" AE..= ("retry" :: Text)], AE.object ["tag" AE..= ("Read" :: Text), "contents" AE..= page], AE.object ["tag" AE..= ("Write" :: Text), "contents" AE..= AE.object ["pageId" AE..= page, "version" AE..= (0 :: Int), "document" AE..= document]]]
@@ -1299,18 +1300,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
         toolReply "tool-12" results >>= (`shouldNotSatisfy` T.isInfixOf "Successfully wrote")
         doesFileExist (repository </> "tests/review-probe.sh") `shouldReturn` False
         readFileBS (repository </> "AGENTS.md") `shouldReturn` "Repository review rule: never remove retry metadata.\n"
-        toolReply "tool-21" results >>= (`shouldSatisfy` T.isInfixOf "budget")
+        toolReply "tool-21" results >>= (`shouldSatisfy` T.isInfixOf "passed")
         toolReply "tool-22" results >>= (`shouldSatisfy` T.isInfixOf "evidenceKeys")
         toolReply "tool-23" results >>= (`shouldSatisfy` T.isInfixOf "changed line")
         let archive = store.usageDir </> toString (uid n :: UUIDId "pr_review").toText </> "checks"
         reports <- listDirectory archive >>= traverse (\name -> (name,) <$> readJSON (archive </> name </> "report.json"))
-        length reports `shouldBe` 3
+        length reports `shouldBe` 4
         for_ reports \(name, report) -> do
           parse (field "status") report `shouldReturn` ("completed" :: Text)
           parse (field "projectId") report `shouldReturn` testPid
           parse (field "runId") report `shouldReturn` (uid n :: UUIDId "pr_review")
           rows <- parse (field "results") report :: IO [AE.Value]
-          when (any (\row -> AET.parseEither (field "status") row == Right ("passed" :: Text)) rows) do
+          when (any (\row -> AET.parseEither (field "status") row == Right ("failed" :: Text)) rows) do
             jsonText rows `shouldSatisfy` T.isInfixOf "retry token was lost"
             readFileBS (archive </> name </> "script.sh") `shouldReturn` encodeUtf8 regression
             for_ rows \row -> do
