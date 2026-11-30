@@ -103,7 +103,7 @@ import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream
 import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..))
 import UnliftIO.Async (cancel, concurrently, waitCatch, withAsync)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (bracket, bracket_, finally, throwIO, tryAny)
+import UnliftIO.Exception (IOException, bracket, bracket_, finally, throwIO, tryAny)
 import UnliftIO.MVar qualified as MVar
 import UnliftIO.Timeout qualified as Timeout
 import Web.HttpApiData (parseUrlPiece)
@@ -459,7 +459,7 @@ withAllocationBridge mode action = withTemp "allocation-regression" \directory -
          const result = tag === 'Resolve' ? { assetDir: '/fixture', buildId: '00000000-0000-4000-8000-000000000001' }
            : tag === 'GetIdentity' ? mode === 'malformed' ? 'malformed-id' : '00000000-0000-4000-8000-000000000002'
            : tag === 'Execute' ? { exitCode: 0, stdout: mode === 'rpc' ? contents.argv[0] : '1000\\n' } : [];
-         console.log(JSON.stringify(tag === 'Close' && ['reject', 'pending'].includes(mode) ? { Left: 'cleanup refused' } : { Right: result }));
+         console.log(JSON.stringify(tag === 'Execute' && contents.argv[0] === 'rejected' ? { Left: 'native execution refused' } : tag === 'Close' && ['reject', 'pending'].includes(mode) ? { Left: 'cleanup refused' } : { Right: result }));
          if (tag === 'Close' && mode === 'drain') { await new Promise(resolve => setTimeout(resolve, 250)); appendFileSync(events, 'Drained\\n'); }
          if (tag === 'Close') break;
        }
@@ -553,6 +553,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
             writeFileBS (directory </> "operations.log.reply") ""
             response <- rpc $ command "second"
             response.stdout `shouldBe` "second"
+            rpc (command "rejected") `shouldThrow` (\(failure :: IOException) -> "native execution refused" `T.isInfixOf` toText (displayException failure))
+            (.stdout) <$> rpc (command "third") `shouldReturn` "third"
             unless interrupted $ waitCatch running >>= either throwIO (\previous -> previous.stdout `shouldBe` "first")
       )
       `shouldReturn` Just ()
@@ -1149,7 +1151,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       map (isRight . (.validation)) harness.submissions `shouldBe` [False, True, True]
       traverse (parse (field "candidate" >=> field "tag") . AE.toJSON) harness.submissions `shouldReturn` replicate 3 ("Structured" :: Text)
       map (.status) harness.checks `shouldBe` [Agent.Blocked, Agent.Blocked, Agent.Passed, Agent.Blocked, Agent.Passed, Agent.Failed]
-      map (AE.toJSON . (.workspace)) harness.checks `shouldBe` replicate 6 (AE.toJSON fingerprint)
+      map (.side) harness.checks `shouldBe` concat (replicate 3 [Agent.Base, Agent.Head])
+      map (AE.toJSON . (.workspace)) (filter ((== Agent.Base) . (.side)) harness.checks) `shouldBe` replicate 3 (AE.toJSON fingerprint)
+      map (.workspace) (filter ((== Agent.Head) . (.side)) harness.checks) `shouldSatisfy` all isJust
       map (.attemptId) harness.checks `shouldBe` replicate 6 harness.attemptId
       length harness.usage `shouldBe` 8
       length <$> requests `shouldReturn` callsBefore + length harness.usage

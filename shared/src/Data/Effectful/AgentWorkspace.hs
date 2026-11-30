@@ -1894,7 +1894,7 @@ withSandboxRelease pool bridge released action = withSlot pool do
             bytes <-
               (LBS.hPut (getStdin process) (AE.encode command <> "\n") >> hFlush (getStdin process) >> restoreCall receive)
                 `Exception.onException` pending
-            (validate bytes >> either (const invalid) (either (const invalid) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
+            (validate bytes >> either (const invalid) (either (fail . toString) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
       result <- Exception.try @SomeException $ restore $ action rpc
       closed <- Exception.try @SomeException $ restore $ Timeout.timeout (2 * 1000000) do
         rpc $ Close ()
