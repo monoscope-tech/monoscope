@@ -233,7 +233,8 @@ attestations; its image step resolves and aliases the locally built registry art
 
 `make ci-signoff CHECKS="release-tests"` runs the release regression suite on the
 host using Node’s built-in test runner, with no npm dependencies, and records its
-result. Docker is required for the small cold-cache regression build. The Cabal
+result. The host needs `make`, `lsof` and `ps` for the checkout server ownership tests.
+Docker is required for the small cold-cache regression build. The Cabal
 cache mounts are seeded from the dependency image, so a fresh builder retains its
 prebuilt packages instead of hiding them beneath an empty cache.
 `make ci-selftest` also runs it. The suite checks

@@ -9,6 +9,7 @@ This branch makes ownership and transitions explicit with domain outcomes or sco
 | Assistant browser calls | A checkpoint revision identifies the operation. Answers remain available for retry until acknowledged; an interrupted action remains uncertain. Execution ownership is per tab. |
 | Lazy SSE bodies | Returning a body acquires no connection. Consumption brackets acquisition and teardown, including exceptional exits. |
 | Work queues | Dequeue and acquisition are atomic. Empty queues do not prove drainage while callbacks still own work. |
+| Development server cleanup | [Restart cleanup](../../Makefile) captures this checkout's original listeners before signalling. Clients, other checkouts, and replacement listeners do not inherit its cleanup ownership. |
 | Shutdown | Partial startup retains acquired children. Drain, flush and persist while workers remain alive, then cancel them. Deadlines bound shutdown; they do not guarantee persistence. |
 | Circuit breaker | Admission spans completion. Recovery admits one probe; completions from an obsolete generation cannot alter the current circuit. |
 | Review claims | Work carries its acquisition token. Completed and superseded reviews use a separate finalization claim. A replaced worker cannot release its successor or overwrite its progress. An expired owner can still record failure and clean up; delayed usage remains attributable to its original attempt. |

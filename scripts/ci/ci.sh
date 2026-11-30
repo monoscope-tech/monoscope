@@ -172,6 +172,9 @@ detect_caps() {
   local caps=''
   command -v cabal >/dev/null 2>&1 && caps="$caps ghc"
   command -v node >/dev/null 2>&1 && caps="$caps node"
+  command -v make >/dev/null 2>&1 && caps="$caps make"
+  command -v lsof >/dev/null 2>&1 && caps="$caps lsof"
+  command -v ps >/dev/null 2>&1 && caps="$caps ps"
   command -v bun >/dev/null 2>&1 && caps="$caps bun"
   command -v python3 >/dev/null 2>&1 && caps="$caps python3"
   command -v psql >/dev/null 2>&1 && command -v createdb >/dev/null 2>&1 && command -v dropdb >/dev/null 2>&1 && caps="$caps pg-cli"
@@ -375,6 +378,8 @@ prepare_frontend() {
   export CI_FRONTEND_PREPARED=true
 }
 
+release_tests() { node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs scripts/kill-live-reload-test.mjs; }
+
 run_body() { # <check>
   # Prune stale Proto.* generated files left in shared dist-newstyle from before the monoscope-proto
   # split. Every cabal-using check needs it, not just build: an attested build is skipped, and
@@ -447,7 +452,7 @@ for root, _, files in os.walk("dist-newstyle"):
 '
       weeder --config weeder.toml --hie-directory dist-newstyle
       ;;
-    release-tests) node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs ;;
+    release-tests) release_tests ;;
     hlint)   hlint -j src/ shared/src cli ;;
     repo-lint) actionlint -shellcheck= -pyflakes= && make -s hpack-check && bash -n scripts/disk-guard/*.sh && { ! command -v shellcheck >/dev/null || shellcheck scripts/disk-guard/*.sh; } ;;
     ui-tests) prepare_web_deps; (cd web-components && npm test) ;;
@@ -1279,7 +1284,7 @@ assert() { # <desc> <expected> <actual>
 
 cmd_selftest() {
   SELFTEST_RC=0
-  node --test scripts/ci/release-test.mjs || SELFTEST_RC=1
+  release_tests || SELFTEST_RC=1
   local body_rc=0 BG_DIR shard_case
   CI_UNIT_BIN=false "$0" body unit-tests >/dev/null 2>&1 || body_rc=$?
   assert "body stops at first failure" 1 "$body_rc"
