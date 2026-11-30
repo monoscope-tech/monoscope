@@ -710,8 +710,10 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
                 [("messaging.client.id", OA.toAttribute clientId)]
                 (fn payloads attrs)
           acks <- routeBatchOutcome dlqBase "kafka-service" topic payloads attrs result
+          let acknowledged = S.fromList acks
           atomically do
-            if null acks
+            -- A partial acknowledgement holds the whole chunk for replay.
+            if any ((`S.notMember` acknowledged) . fst) payloads
               then modifyTVar' reseekVar (Map.insertWith min w.tpKey (minimum1 w.offsets))
               else modifyTVar' trackerVar (Map.adjust (completeOffsets (toList w.offsets)) w.tpKey)
             modifyTVar' inflightVar (subtract w.bytes)
@@ -784,7 +786,9 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
     fix (\loop paused -> pollOnce paused >>= loop) False
   where
     attrsFor :: Text -> K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HM.HashMap Text Text
-    attrsFor topic r = let h = consumerRecordHeadersToHashMap r in HM.insert "ce-type" (ceTypeFor dlqBase topic h) h
+    attrsFor topic r =
+      let h = HM.insertWith (\_ old -> old) "original-topic" topic (consumerRecordHeadersToHashMap r)
+       in HM.insert "ce-type" (ceTypeFor dlqBase topic h) h
 
     consumerRecordHeadersToHashMap :: K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HashMap Text Text
     consumerRecordHeadersToHashMap record = HM.fromList $ map (bimap decodeUtf8 decodeUtf8) (K.headersToList record.crHeaders)
@@ -873,7 +877,7 @@ subChunksFor
   -> Map PartKey (NonEmpty (K.ConsumerRecord (Maybe ByteString) (Maybe ByteString)))
   -> [WorkItem]
 subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
-  [ WorkItem tpKey hdr ((\r -> (r.crTopic.unTopicName, fromMaybe "" r.crValue)) <$> chunk) (K.unOffset . (.crOffset) <$> chunk) (sum (consumerRecordBytes <$> chunk))
+  [ WorkItem tpKey hdr (message <$> chunk) (K.unOffset . (.crOffset) <$> chunk) (sum (consumerRecordBytes <$> chunk))
   | (tpKey, recs) <- Map.toList byTP
   , let sorted = sortOn (.crOffset) (toList recs)
   , grp <- case role of
@@ -885,6 +889,12 @@ subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
         KafkaPrimary -> head recs
         KafkaDlqReplay -> head chunk
   ]
+  where
+    -- The pipeline returns per-message acknowledgements, not topic names.
+    message record =
+      let K.PartitionId partition = record.crPartition
+          ackId = T.intercalate ":" [record.crTopic.unTopicName, show partition, show (K.unOffset record.crOffset)]
+       in (ackId, fromMaybe "" record.crValue)
 
 
 -- | Publish failed messages to dead letter queue. Returns the first Left if

@@ -873,15 +873,17 @@ spec = do
         fmap length <$> poll bVar countLimit `shouldReturn` Right expected
         (Map.lookup ("otlp_logs", 0) . (.cursor) <$> readTVarIO bVar) `shouldReturn` Just expected
 
-    it "kafka commits: contiguous watermark, DLQ flushed before commit, no-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
+    it "kafka commits: contiguous watermark, DLQ flushed before commit, incomplete-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
       let committedTo n bVar = readTVar bVar >>= \b -> check (Map.lookup ("otlp_logs", 0) b.committed == Just n)
           ackAll tuples _ = pure (Right (map fst tuples, []))
           seeded = newTVarIO $ appendRecords "otlp_logs" (K.headersFromList []) (offsets [0 .. 4]) emptyBroker
       bVar <- seeded
-      receivedVar <- newTVarIO ([] :: [ByteString])
-      (b, spans) <- withCapturedSpans \tp -> drive tr{trTracerProvider = tp} bVar ["otlp_logs"] Queue.KafkaPrimary (\tuples attrs -> atomically (modifyTVar' receivedVar (<> map snd tuples)) >> ackAll tuples attrs) (committedTo 5 bVar)
+      receivedVar <- newTVarIO ([] :: [(Text, ByteString)])
+      (b, spans) <- withCapturedSpans \tp -> drive tr{trTracerProvider = tp} bVar ["otlp_logs"] Queue.KafkaPrimary (\tuples attrs -> atomically (modifyTVar' receivedVar (<> tuples)) >> ackAll tuples attrs) (committedTo 5 bVar)
       [(k, textAttr h "messaging.system", textAttr h "messaging.destination.name") | (k, h) <- spans, hotName h == "kafka.process_batch"] `shouldSatisfy` \bs -> not (null bs) && all (== (Consumer, Just "kafka", Just "otlp_logs")) bs
-      sort <$> readTVarIO receivedVar `shouldReturn` sort (map (encodeUtf8 . show) [0 .. 4 :: Int64])
+      received <- readTVarIO receivedVar
+      sort (map snd received) `shouldBe` sort (map (encodeUtf8 . show) [0 .. 4 :: Int64])
+      length (ordNub $ map fst received) `shouldBe` length received
       Map.lookup ("otlp_logs", 0) b.committed `shouldBe` Just 5
       -- Every record poisoned: the DLQ records become durable (leave `pending`) only when the
       -- committer flushes, right before it commits. Without the gate they stay buffered.
@@ -889,7 +891,8 @@ spec = do
       dlq <- drive tr dlqVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, "forced poison") | (t, raw) <- tuples]))) (committedTo 5 dlqVar)
       let deadLetters = Map.findWithDefault [] "otlp_deadletter" dlq.logs
       (length deadLetters, null dlq.pending, Map.lookup ("otlp_logs", 0) dlq.committed) `shouldBe` (5, True, Just 5)
-      (snd <$> find ((== "monoscope-attempt-count") . fst) (foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters))) `shouldBe` Just "1"
+      let firstHeaders = foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters)
+      map (\name -> snd <$> find ((== name) . fst) firstHeaders) ["monoscope-attempt-count", "original-topic"] `shouldBe` [Just "1", Just "otlp_logs"]
       -- deadIdentityDroppedAtParking: on the attempt that would park, a dead identity is dropped
       -- (nothing published) while other poison in the same batch still parks; all of it commits.
       parkVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList [("monoscope-attempt-count", "3")]) (offsets [0 .. 4]) emptyBroker
@@ -898,12 +901,13 @@ spec = do
       (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [1, 3], Just 5)
       -- 2026-06-25 commit-starvation wedge: a no-ack chunk pinned the commit base while the poll
       -- cursor moved on, and librdkafka never redelivers in-session (a 7.6M-lag stall). The loop
-      -- seeks back to the un-acked base; ≥2 calls proves the retry fired rather than a first-call ack.
-      reseekVar <- seeded
-      attemptVar <- newTVarIO (0 :: Int)
-      healed <- drive tr reseekVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> atomically (stateTVar attemptVar \k -> (k, k + 1)) <&> \n -> Right (if n == 0 then ([], []) else (map fst tuples, []))) (committedTo 5 reseekVar)
-      Map.lookup ("otlp_logs", 0) healed.committed `shouldBe` Just 5
-      readTVarIO attemptVar >>= (`shouldSatisfy` (>= 2))
+      -- seeks back to an un-acked base, including partial acks; ≥2 calls proves a retry happened.
+      for_ [const [], take 1, concat . replicate 5 . take 1, const ["unrelated" :: Text]] \firstAcks -> do
+        reseekVar <- seeded
+        attemptVar <- newTVarIO (0 :: Int)
+        healed <- drive tr reseekVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> atomically (stateTVar attemptVar \k -> (k, k + 1)) <&> \n -> Right (if n == 0 then (firstAcks $ map fst tuples, []) else (map fst tuples, []))) (committedTo 5 reseekVar)
+        Map.lookup ("otlp_logs", 0) healed.committed `shouldBe` Just 5
+        readTVarIO attemptVar >>= (`shouldSatisfy` (>= 2))
       -- Four normal 8MB chunks run concurrently within the shared byte budget.
       let tr4 = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.kafkaGroupConcurrency = 4}}}
       fourVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList []) (replicate 8 $ BS.replicate (8 * 1024 * 1024) 0) emptyBroker
