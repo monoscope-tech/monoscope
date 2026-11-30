@@ -644,7 +644,7 @@ spec = describe "Monitoring" do
       history saved `shouldBe` history evaluated
       saved.alertConfig.title `shouldBe` "Saved after evaluation"
 
-    it "monitorTeamRemoval_retiresReadingsWithTheOldDestinations" \tr -> do
+    it "monitorTeamRemoval_duplicateRemovalPreservesQualificationAndRetiresOldDestinations" \tr -> do
       let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 974
       Just team <- runQueryEffect tr $ ProjectMembers.createTeam testPid Nothing ProjectMembers.TeamDetails{name = "Ops", description = "", handle = "retired-monitor-team", members = [], notifyEmails = ["ops@example.com"], slackChannels = [], discordChannels = [], phoneNumbers = [], pagerdutyServices = [], disabledChannels = []}
       insertPipelineMonitor tr mid 100 Nothing Nothing
@@ -657,6 +657,14 @@ spec = describe "Monitoring" do
       current <- fetchMonitor tr mid
       V.elem team current.teams `shouldBe` False
       current.currentStatus `shouldBe` Monitors.MSNormal
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert current{Monitors.thresholdSustainedForMins = 2}
+      evalMonitorValueAt t0 tr mid 150
+      pending <- fetchMonitor tr mid
+      void $ call tr $ Alerts.alertTeamDeleteH testPid mid team
+      unchanged <- fetchMonitor tr mid
+      (unchanged.sustainedState, unchanged.evaluationGeneration) `shouldBe` (pending.sustainedState, pending.evaluationGeneration)
+      evalMonitorValueAt (addUTCTime 120 t0) tr mid 150
+      (.currentStatus) <$> fetchMonitor tr mid `shouldReturn` Monitors.MSAlerting
 
     it "monitorRecreation_doesNotReuseADeletedRowsEvaluationGeneration" \tr -> do
       let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 976

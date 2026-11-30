@@ -364,7 +364,7 @@ monitorRemoveTeam pid monitorId teamId =
     [HI.sql|
     UPDATE monitors.query_monitors
     SET teams = array_remove(teams, #{teamId}::uuid), ^{resetEvaluationSql}
-    WHERE project_id = #{pid} AND id = #{monitorId}
+    WHERE project_id = #{pid} AND id = #{monitorId} AND #{teamId}::uuid = ANY(teams)
     |]
 
 

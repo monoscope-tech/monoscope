@@ -538,6 +538,14 @@ A worker is gated inside an uninterruptible region; `cancelAllConcurrently` retu
 The regression uses `finally` to release the gate even on failure, so verification cannot strand the test process.
 No cancellation-helper rewrite is justified by this result; the boundary example is retained. All 19 BackgroundJobs examples pass.
 
+## Duplicate monitor team removal
+
+The final reset-invariant review found that removing a team which was already absent still retired the current generation and cleared sustained qualification.
+The existing real-handler regression was extended: after an actual removal rejects an old destination snapshot, a duplicate removal must preserve a new pending breach and let it qualify at its original deadline.
+It failed before the fix with a new generation and `InRange` state instead of the saved pending state.
+The SQL update now requires that the team is still assigned; the handler keeps its existing success response for a no-op.
+The extended regression and all 62 monitor examples pass; formatting and source lint pass. Two follow-up review passes found no further material change in this boundary. This adds one SQL predicate and eight test lines; no transition wrapper or new state type was needed.
+
 ## Environment finding during verification
 
 The existing source-watcher `.env` targeted production PostgreSQL and TimeFusion, with startup migrations enabled.
@@ -556,7 +564,7 @@ Image verification was stopped while this finding was contained and documented; 
 
 The repeated-rule review (`hs-edsl`) retains one owner for notification intent, sustained threshold qualification, evaluation reset SQL, onboarding terminal statuses, and job insertion SQL.
 The last size review removed the new single-caller `insertJobTx` wrapper and its export; `queuePlanChange` uses the existing shared insert SQL inside its transaction. All 24 billing examples pass after that deletion.
-A second review of the result found no further material extraction or adapter to remove.
+A second review of the result found no further material extraction or adapter to remove. The later reset-invariant review also fixed duplicate team removal, as recorded above.
 
 The constraint review found no added warning suppression, weakened collection contract, compatibility `HasField`, or new string error protocol in the production changes.
 Circuit-breaker time stays in the existing clock effect; low-level queue and thread ownership remain at their IO/STM boundaries.
