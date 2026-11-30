@@ -30,7 +30,8 @@ module Pkg.ExtractionWorker (
   allQueuesDrained,
 ) where
 
-import Control.Concurrent.STM (check, orElse, stateTVar)
+import Control.Concurrent.STM (orElse, stateTVar)
+import Control.Concurrent.STM qualified as STM
 import Control.Concurrent.STM.TBQueue (TBQueue, isEmptyTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HashSet
@@ -112,8 +113,8 @@ runCircuitBreaker (CircuitBreaker cb) action = mask \restore -> do
                   CircuitCancelled -> opened
 
 
--- | Intake opens after startup, closes for draining, then buffers flush before drain completion.
-data WorkerPhase = Starting | Accepting | Draining | Flushing | Persisting | Drained
+-- | Intake opens after startup and closes before draining.
+data WorkerPhase = Starting | Accepting | Draining
   deriving stock (Eq, Show)
 
 
@@ -127,16 +128,12 @@ data WorkerState s = WorkerState
   }
 
 
-data WorkStatus = Idle | Processing
-  deriving stock (Eq)
-
-
 -- | Dequeuing acquires the single writer until its callback finishes.
-data WorkQueue a = WorkQueue !(TBQueue a) !(TVar WorkStatus)
+data WorkQueue a = WorkQueue !(TBQueue a) !(STM.TMVar ())
 
 
 newWorkQueue :: Natural -> IO (WorkQueue a)
-newWorkQueue capacity = WorkQueue <$> newTBQueueIO capacity <*> newTVarIO Idle
+newWorkQueue capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO ()
 
 
 enqueueWork :: WorkQueue a -> a -> STM Bool
@@ -148,14 +145,14 @@ writeWork (WorkQueue queue _) = writeTBQueue queue
 
 
 withNextWork :: WorkQueue a -> (a -> IO b) -> NotInstrumented (IO b)
-withNextWork (WorkQueue queue activity) =
+withNextWork (WorkQueue queue available) =
   bracket
-    (atomically $ readTVar activity >>= check . (== Idle) >> readTBQueue queue <* writeTVar activity Processing)
-    (const $ atomically $ writeTVar activity Idle)
+    (atomically $ STM.takeTMVar available >> readTBQueue queue)
+    (const $ atomically $ STM.putTMVar available ())
 
 
 workQueueDrained :: WorkQueue a -> STM Bool
-workQueueDrained (WorkQueue queue activity) = (&&) <$> isEmptyTBQueue queue <*> ((== Idle) <$> readTVar activity)
+workQueueDrained (WorkQueue queue available) = (&&) <$> isEmptyTBQueue queue <*> (not <$> STM.isEmptyTMVar available)
 
 
 data ShardState s = ShardState
@@ -315,22 +312,20 @@ appendBufferedSpans shard pid flushBatchSize now droppedCounter incoming = do
 
 
 -- | Evict every buffer matching `p` across all shards into their drainFlushQ.
-flushBuffersWhere :: WorkerState s -> (ServiceBuffer -> Bool) -> UTCTime -> IO ()
-flushBuffersWhere st p now = do
-  phase <- readTVarIO st.lifecycle
+flushBuffersWhere :: WorkerState s -> (WorkQueue DrainFlushTask -> DrainFlushTask -> STM Bool) -> (ServiceBuffer -> Bool) -> UTCTime -> IO ()
+flushBuffersWhere st admit p now =
   V.forM_ st.shards \shard -> do
     evicted <- atomicModifyIORef' shard.drainBuffers \bufs ->
       let hit = HM.filter p bufs in (HM.difference bufs hit, hit)
     for_ (HM.toList evicted) \((pid, svcName), sb) -> do
-      let send task = if phase == Flushing then True <$ writeWork shard.drainFlushQ task else enqueueWork shard.drainFlushQ task
-      ok <- enqueueFlush send pid svcName sb now
+      ok <- enqueueFlush (admit shard.drainFlushQ) pid svcName sb now
       unless ok $ atomicModifyIORef' st.droppedFlushTasks \n -> (n + 1, ())
 
 
 -- | Evict buffers older than `maxAgeSecs` into drainFlushQ.
 collectAgedFlushes :: WorkerState s -> Int -> UTCTime -> IO ()
 collectAgedFlushes st maxAgeSecs now =
-  flushBuffersWhere st (\sb -> diffUTCTime now sb.oldestAt >= fromIntegral @Int @NominalDiffTime maxAgeSecs) now
+  flushBuffersWhere st enqueueWork (\sb -> diffUTCTime now sb.oldestAt >= fromIntegral @Int @NominalDiffTime maxAgeSecs) now
 
 
 -- | Force-flush largest buffers until total spans are under `maxSpans`.
@@ -379,10 +374,10 @@ evictStaleTrees st maxTrees now = do
 -- | Force-flush every drain buffer across all shards into their drainFlushQ.
 -- Used during graceful shutdown so buffered spans get pattern-tagged before exit.
 forceFlushAllBuffers :: WorkerState s -> UTCTime -> IO ()
-forceFlushAllBuffers st = flushBuffersWhere st (const True)
+forceFlushAllBuffers st = flushBuffersWhere st (\queue task -> True <$ writeWork queue task) (const True)
 
 
--- | Enqueue a buffer with the phase's backpressure policy.
+-- | Enqueue a buffer with the caller's backpressure policy.
 enqueueFlush :: (DrainFlushTask -> STM Bool) -> Projects.ProjectId -> Text -> ServiceBuffer -> UTCTime -> NotInstrumented (IO Bool)
 enqueueFlush send pid svcName sb now = atomically $ send DrainFlushTask{projectId = pid, serviceName = svcName, spans = reverse sb.pendingSpans, flushedAt = now}
 

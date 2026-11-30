@@ -197,7 +197,8 @@ spec = around withTestResources do
     shard <- maybe (fail "missing extraction shard") pure (env.extractionWorker.shards V.!? 0)
     SchemaLearning.observeSpans shard.schemaState SchemaLearning.defaultPolicy testPid (V.singleton obs)
     Server.drainExtraction tr.trLogger env tr.trTracerProvider
-    readTVarIO env.extractionWorker.lifecycle `shouldReturn` ExtractionWorker.Drained
+    readTVarIO env.extractionWorker.lifecycle `shouldReturn` ExtractionWorker.Draining
+    atomically (ExtractionWorker.allQueuesDrained env.extractionWorker) `shouldReturn` True
     dbOne @_ @Int tr "SELECT count(*)::int FROM apis.schema_catalog WHERE project_id = ? AND key_hash = ?" (testPid, obs.keyHash) `shouldReturn` 1
 
   it "schema learning announces an endpoint, its shape, fields and formats once, then only diffs" \tr -> do

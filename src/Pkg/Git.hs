@@ -896,10 +896,7 @@ publishConfiguration conn repo branch ownership expectedRevision number files
     post path body = ExceptT $ (>>= first toText . AE.eitherDecode . (^. W.responseBody)) <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo path) body)
 
 
-data InstrumentationBranch = InstrumentationBranchAbsent | InstrumentationBranchPresent Text
-
-
-data InstrumentationPublication = InstrumentationPending InstrumentationBranch | InstrumentationPublished Int Text
+data InstrumentationPublication = InstrumentationPending (Maybe Text) | InstrumentationPublished Int Text
 
 
 -- | Recover an owned PR before publishing. A retry after GitHub accepted the PR must
@@ -914,10 +911,10 @@ publishPullRequest conn repo branch commitMsg prTitle prBody files
       publication <- case filter owned pulls of
         [] -> do
           refs <- ExceptT $ githubJson @[AE.Value] conn repo ("/git/matching-refs/heads/" <> enc branch)
-          branchState <- hoistEither $ case find (\value -> value ^? key "ref" . _String == Just ("refs/heads/" <> branch)) refs of
-            Nothing -> Right InstrumentationBranchAbsent
-            Just value -> InstrumentationBranchPresent <$> maybeToRight "GitHub did not return the instrumentation branch revision." (value ^? key "object" . key "sha" . _String)
-          pure $ InstrumentationPending branchState
+          branchRevision <- hoistEither $ case find (\value -> value ^? key "ref" . _String == Just ("refs/heads/" <> branch)) refs of
+            Nothing -> Right Nothing
+            Just value -> Just <$> maybeToRight "GitHub did not return the instrumentation branch revision." (value ^? key "object" . key "sha" . _String)
+          pure $ InstrumentationPending branchRevision
         [pull] -> hoistEither do
           number <- maybeToRight "GitHub did not return the published pull request number." $ fromInteger <$> (pull ^? key "number" . _Integer)
           prUrl <- maybeToRight "GitHub did not return the published pull request URL." $ pull ^? key "html_url" . _String
@@ -925,9 +922,9 @@ publishPullRequest conn repo branch commitMsg prTitle prBody files
         _ -> hoistEither $ Left "Multiple instrumentation pull requests claim this run."
       case publication of
         InstrumentationPublished number prUrl -> pure (number, prUrl)
-        InstrumentationPending branchState -> do
-          case branchState of
-            InstrumentationBranchAbsent -> do
+        InstrumentationPending branchRevision -> do
+          case branchRevision of
+            Nothing -> do
               target <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref)
               targetSha <- hoistEither $ pickSha target
               targetTree <- hoistEither $ maybeToRight "GitHub did not return the target tree." $ target ^? key "commit" . key "tree" . key "sha" . _String
@@ -941,7 +938,7 @@ publishPullRequest conn repo branch commitMsg prTitle prBody files
               commit <- post "/git/commits" $ AE.object ["message" AE..= (commitMsg <> "\n\n" <> marker), "tree" AE..= treeSha, "parents" AE..= ([targetSha] :: [Text])]
               commitSha <- hoistEither $ pickSha commit
               void $ post "/git/refs" $ AE.object ["ref" AE..= ("refs/heads/" <> branch), "sha" AE..= commitSha]
-            InstrumentationBranchPresent revision -> do
+            Just revision -> do
               commit <- ExceptT $ githubJson @AE.Value conn repo ("/git/commits/" <> enc revision)
               unless (maybe False (elem marker . lines) $ commit ^? key "message" . _String)
                 $ hoistEither

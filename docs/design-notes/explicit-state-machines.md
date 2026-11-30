@@ -39,7 +39,7 @@ Source: [live-stream](../../web-components/src/live-stream.ts), [log-list](../..
 | --- | --- | --- |
 | Work queue | Idle or processing, plus queued items | Dequeue and acquisition share one STM transaction; callback settlement releases the claim. |
 | Durable job claim | Selected identity, then locked job | A row-locking CTE fixes one identity before the status update, including resource-aware polling. |
-| Extraction worker | Startup, accepting, draining, flushing, persisting, drained | Empty queues alone do not prove drainage; queued and active work are checked atomically. |
+| Extraction worker | Starting, accepting, draining | Queued and active work are checked atomically. Shutdown then flushes and persists in order; only its explicit flush waits for queue space. |
 | Dirty schema batch | Pending, claimed, acknowledged | A bracket restores failed claims without replacing newer observations. |
 | Shutdown plan | Pending service actions or acquired `Async` handles | Masked acquisition registers every child, including partial startup; children retain the caller's masking state. |
 

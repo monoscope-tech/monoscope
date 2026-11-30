@@ -187,9 +187,11 @@ spec = around withTestResources do
     lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=Pricing")
     -- Starting durable auto-instrumentation creates a persisted run visible via status endpoint
     started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Just "main", targetKind = Just "backend", rootPath = Nothing}
-    started.statusRun `shouldSatisfy` isJust
-    fetched <- call tr $ Onboarding.onboardingInstrumentStatusGetH pid Nothing
-    fetched.statusRun `shouldSatisfy` isJust
+    run <- maybe (fail "expected instrumentation run") pure started.statusRun
+    for_ [Nothing, Just run.id] \selection -> do
+      fetched <- call tr $ Onboarding.onboardingInstrumentStatusGetH pid selection
+      (.id) <$> fetched.statusRun `shouldBe` Just run.id
+    runQueryEffect tr (OI.getRun testPid run.id) >>= (`shouldSatisfy` isNothing)
     -- One run at a time on every plan; unpaid projects get one PR and 3 attempts a day
     let start = (.statusRefusal) <$> call tr (Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing})
         failRuns = dbExec tr [sql|UPDATE projects.onboarding_instrument_runs SET status = 'failed' WHERE project_id = ?|] (Only pid)

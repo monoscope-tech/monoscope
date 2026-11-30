@@ -181,14 +181,17 @@ spec = around withTestResources do
       `shouldReturn` Just ()
     atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` True
 
-  it "extractionDrain_flushesMoreBuffersThanTheQueueCanHold" \_ -> do
+  it "extractionDrain_keepsPeriodicFlushesNonblockingAndForcesTheFinalBuffers" \_ -> do
     worker <- ExtractionWorker.initWorkerState @() 1 8
     shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
     let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
         task = ExtractionWorker.DrainFlushTask{projectId = testPid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
     replicateM_ 32 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ task) `shouldReturn` True
-    ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
-    atomically $ writeTVar worker.lifecycle ExtractionWorker.Flushing
+    let refill = ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
+    refill
+    atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining
+    Timeout.timeout 5_000_000 (ExtractionWorker.collectAgedFlushes worker 0 frozenTime) `shouldReturn` Just ()
+    refill
     processed <- newTVarIO (0 :: Int)
     Timeout.timeout
       5_000_000
@@ -200,7 +203,7 @@ spec = around withTestResources do
       )
       `shouldReturn` Just ()
     readTVarIO processed `shouldReturn` 72
-    readIORef worker.droppedFlushTasks `shouldReturn` 0
+    readIORef worker.droppedFlushTasks `shouldReturn` 40
     HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
 
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs

@@ -197,25 +197,25 @@ createRun pid repoId repoFullName branch targetKind rootPath = Hasql.transaction
 
 
 getRun :: DB es => Projects.ProjectId -> RunId -> Eff es (Maybe InstrumentRun)
-getRun pid rid =
-  Hasql.interp
-    [HI.sql| SELECT id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
-                    detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
-                    verified_event_at, error_summary, error_log, created_at, updated_at
-             FROM projects.onboarding_instrument_runs
-             WHERE project_id = #{pid} AND id = #{rid} |]
+getRun pid rid = selectRun pid $ Just rid
 
 
 latestRunForProject :: DB es => Projects.ProjectId -> Eff es (Maybe InstrumentRun)
-latestRunForProject pid =
+latestRunForProject pid = selectRun pid Nothing
+
+
+selectRun :: DB es => Projects.ProjectId -> Maybe RunId -> Eff es (Maybe InstrumentRun)
+selectRun pid rid =
   Hasql.interp
     [HI.sql| SELECT id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
                     detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
                     verified_event_at, error_summary, error_log, created_at, updated_at
              FROM projects.onboarding_instrument_runs
-             WHERE project_id = #{pid}
+             WHERE project_id = #{pid} ^{selection}
              ORDER BY created_at DESC
              LIMIT 1 |]
+  where
+    selection = foldMap (\identifier -> [HI.sql|AND id = #{identifier}|]) rid
 
 
 updateRunProgress :: DB es => RunId -> RunStatus -> Text -> [PhaseItem] -> Text -> [SuggestedUrl] -> Eff es ()

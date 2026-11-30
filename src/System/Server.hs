@@ -648,27 +648,24 @@ drainExtraction logger env tp = do
   let logEnd = logException (show env.config.environment) logger env.config.logLevel "shutdown"
       worker = env.extractionWorker
       wait = atomically $ ExtractionWorker.allQueuesDrained worker >>= check
-      phase next budget action = do
-        atomically $ writeTVar worker.lifecycle next
-        timeout budget action >>= \case
-          Nothing -> logEnd ("extraction drain timed out in " <> show next) $> False
-          Just () -> pure True
-  drained <- phase ExtractionWorker.Draining 5_000_000 wait
-  when drained $ do
-    flushed <- phase ExtractionWorker.Flushing 2_500_000 do
+      within label budget action = MaybeT do
+        result <- timeout budget action
+        when (isNothing result) $ logEnd ("extraction drain timed out in " <> label)
+        pure result
+  atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining
+  void $ runMaybeT do
+    within "Draining" 5_000_000 wait
+    within "Flushing" 2_500_000 do
       now <- getCurrentTime
       ExtractionWorker.forceFlushAllBuffers worker now
       wait
-    when flushed $ do
-      persisted <-
-        phase ExtractionWorker.Persisting 2_500_000
-          $ when env.config.enableSchemaLearning
-          $ runBackground logger env tp
-          $ for_ worker.shards
-          $ void
-          . SchemaCatalog.flushDirty
-          . (.schemaState)
-      when persisted $ atomically $ writeTVar worker.lifecycle ExtractionWorker.Drained
+    within "Persisting" 2_500_000
+      $ when env.config.enableSchemaLearning
+      $ runBackground logger env tp
+      $ for_ worker.shards
+      $ void
+      . SchemaCatalog.flushDirty
+      . (.schemaState)
 
 
 shutdownMonoscope :: AuthContext -> Eff '[IOE] ()
