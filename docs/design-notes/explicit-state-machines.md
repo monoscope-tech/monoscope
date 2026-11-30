@@ -515,6 +515,11 @@ A private leader boolean chooses between the two scoped actions; it is not store
 The Slack interpreter preserves those alternatives. This inspection does not justify replacing those protocols with another state machine.
 These inspections do not justify a new cache eDSL or lifecycle framework. Cancellation-specific verification of query coalescing remains an optional follow-up.
 
+The shutdown cancellation-budget review did not reproduce a hang in the pinned `async-2.2.5` implementation.
+A worker is gated inside an uninterruptible region; `cancelAllConcurrently` returns inside its budget before the test releases that worker.
+The regression uses `finally` to release the gate even on failure, so verification cannot strand the test process.
+No cancellation-helper rewrite is justified by this result; the boundary example is retained. All 19 BackgroundJobs examples pass.
+
 ## Open candidates
 
 These are source findings, not completed fixes or an exhaustive inventory.

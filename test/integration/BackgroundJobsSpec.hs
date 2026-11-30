@@ -8,7 +8,7 @@ import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
 import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Concurrent.STM (check)
-import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO)
+import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO, uninterruptibleMask_)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.QQ (aesonQQ)
@@ -53,7 +53,7 @@ import System.Config qualified as Config
 import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
 import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (cancel, concurrently, withAsync)
+import UnliftIO.Async (cancel, concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, finally, tryAny)
 
 
@@ -113,6 +113,15 @@ spec = around withTestResources do
           takeMVar stopped
       )
       `shouldReturn` Just ()
+
+  it "serverShutdown_deadlineDoesNotWaitForUninterruptibleWorkers" \_ -> do
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    outcome <- withAsync (uninterruptibleMask_ $ putMVar entered () >> takeMVar release) \worker -> do
+      takeMVar entered
+      withAsync (Server.cancelAllConcurrently 10_000 [worker]) \shutdown ->
+        Timeout.timeout 1_000_000 (wait shutdown) `finally` putMVar release ()
+    outcome `shouldBe` Just ()
 
   it "extractionDrain_waitsForADequeuedBatchToFinish" \tr -> do
     worker <- ExtractionWorker.initWorkerState 1 8
