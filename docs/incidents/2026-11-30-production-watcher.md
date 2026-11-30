@@ -5,7 +5,9 @@ Watcher reloads applied `0314_sustained_monitor_state.sql` and `0315_monitor_gen
 The existing backfill timer also wrote telemetry while connected. This bypassed the repository's review-first workflow.
 
 The watcher and its orphaned processes were stopped. Its replacement uses isolated local PostgreSQL and TimeFusion,
-with external consumers and notifications disabled. An independent replay consumer was also stopped during containment.
+with external consumers and notifications disabled. A later connection check found self-telemetry still exporting remotely;
+the watcher was stopped again and its SDK exporters disabled with loopback endpoint overrides. Delivery scope is unverified.
+An independent replay consumer was also stopped during containment.
 The original environment file still needs explicit local overrides before a watcher restarts.
 Overrides must be applied inside the watcher's tmux pane; exporting them in another shell does not change that pane.
 
