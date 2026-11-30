@@ -37,6 +37,7 @@ Source: [live-stream](../../web-components/src/live-stream.ts), [log-list](../..
 | Protocol | States or ownership | Rule |
 | --- | --- | --- |
 | Work queue | Idle or processing, plus queued items | Dequeue and acquisition share one STM transaction; callback settlement releases the claim. |
+| Durable job claim | Selected identity, then locked job | A row-locking CTE fixes one identity before the status update, including resource-aware polling. |
 | Extraction worker | Startup, accepting, draining, flushing, persisting, drained | Empty queues alone do not prove drainage; queued and active work are checked atomically. |
 | Dirty schema batch | Pending, claimed, acknowledged | A bracket restores failed claims without replacing newer observations. |
 | Shutdown plan | Pending service actions or acquired `Async` handles | Masked acquisition registers every child, including partial startup; children retain the caller's masking state. |
@@ -61,7 +62,8 @@ The TimeFusion circuit breaker owns admission through completion in `runCircuitB
 | Any | Completion from an obsolete generation | Unchanged |
 
 Source: [extraction worker](../../src/Pkg/ExtractionWorker.hs), [shutdown](../../src/System/Server.hs),
-[schema learning](../../src/Pkg/SchemaLearning.hs), [catalog persistence](../../src/Models/Apis/SchemaCatalog.hs).
+[schema learning](../../src/Pkg/SchemaLearning.hs), [catalog persistence](../../src/Models/Apis/SchemaCatalog.hs),
+[durable job claims](https://github.com/tonyalaribe/odd-jobs/blob/abbe2b866c107c847733fd21edce7426f226cc2c/src/OddJobs/Job/Query.hs).
 
 ## Durable transitions
 
@@ -100,4 +102,4 @@ marker, repository, head and target branch. A separate publication job owns the 
 so retries publish the original files. The shared `RunStage` classifier assigns preparation, publication, or no owner to each persisted status.
 Progress, worker failure handling, and SQL status filters use that definition; failures also compare the captured phase.
 Remaining candidates include deliveries across queue-lock expiry and recovery when a final-failure callback is lost.
-A queue poll returned multiple IDs in the handoff fixture; that dependency path still needs an isolated regression.
+The queue poll regression reproduces the former multiple-claim failure and checks one acquisition per poll.

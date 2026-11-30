@@ -37,6 +37,7 @@ import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Containers qualified as Containers
 import Network.HTTP.Types.URI (parseQueryText, urlDecode)
+import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (pgEventName)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pages.BodyWrapper (PageCtx (..))
@@ -59,6 +60,23 @@ import UnliftIO.Exception (bracket, finally, tryAny)
 
 spec :: Spec
 spec = around withTestResources do
+  it "queuePoll_claimsOneRunnableJobPerAttempt" \tr -> do
+    dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() + interval '1 day'|] ()
+    threads <- newIORef mempty
+    let configured = BackgroundJobs.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+        attempts = dbOne @_ @Int tr [sql|SELECT COALESCE(sum(attempts), 0) FROM background_jobs|] ()
+    for_ [0, 30] \deadline -> do
+      BackgroundJobs.enqueueJobs tr.trATCtx [BackgroundJobs.DailyJob, BackgroundJobs.QueryMonitorsCheck, BackgroundJobs.DailyJob]
+      dbExec tr [sql|UPDATE background_jobs SET status = 'retry', attempts = 9, run_at = clock_timestamp() - interval '1 second' WHERE id = (SELECT min(id) FROM background_jobs WHERE status = 'queued' AND run_at <= clock_timestamp())|] ()
+      let worker = configured{OddJobs.cfgDefaultJobTimeout = deadline, OddJobs.cfgJobRunner = const pass, OddJobs.cfgImmediateJobDeletion = const $ pure False, OddJobs.cfgLogger = \_ _ -> pass}
+      replicateM_ 3 do
+        before <- attempts
+        started <- runReaderT (OddJobs.pollRunJob "single-claim-regression" Nothing) $ OddJobs.RunnerEnv worker threads
+        attempt <- maybe (fail "expected a runnable job") pure started
+        outcome <- tryAny $ wait attempt
+        when (deadline /= 0) $ outcome `shouldSatisfy` isRight
+        attempts `shouldReturn` before + 1
+
   it "extractionDrain_finishesBeforeTheServerCancelsWorkers" \_ -> do
     events <- newIORef ([] :: [Text])
     entered <- newEmptyMVar
