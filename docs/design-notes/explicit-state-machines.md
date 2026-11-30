@@ -333,12 +333,31 @@ The startup regression passes, and a cancellation boundary test confirms childre
 All 18 BackgroundJobs examples pass; source lint and formatting checks pass.
 The change adds nine production lines and 41 test lines. Final sign-off remains outstanding.
 
+## Verified change: onboarding terminal outcomes
+
+A redelivered instrumentation job changed a completed run into a failure when it could no longer resolve the repository connection.
+The failing handler regression observed `RunFailed` where the status endpoint had already reported `RunCompleted`.
+The worker now treats completed and failed runs as terminal before starting work.
+The same regression then exposed stale progress and opposite completion writes overwriting saved terminal output.
+All three lifecycle writers now refuse to update terminal runs.
+
+`terminalStatuses` is the one native value interpreted by `isTerminal` and the SQL admission/update predicates.
+Review replaced a separate SQL helper and enum enumeration with this smaller value.
+No new lifecycle framework or wire format was needed; the model already has an explicit run-status sum.
+The regression preserves rendered evidence for both terminal outcomes through job redelivery and late writes.
+All 15 billing examples pass. Source lint and formatting checks pass.
+The final change adds three production lines and 23 test lines.
+Concurrent run admission and ownership during active retries remain separate candidates; this change establishes terminal immutability only.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
 There is no observed two-reference read invariant to repair. The write-only timestamp is pre-existing unused diagnostic metadata and is left in place.
 `Pkg.QueryCache.coalesceQuery` already masks ownership acquisition and publishes the result/removes the registry entry in one STM transaction.
 A private leader boolean chooses between the two scoped actions; it is not stored independently of a mutable result state.
+`Models.Apis.Investigations` already represents review decisions, operation outcomes, and progress delivery as sums.
+`commitStream` compares the full previous stream state before publication; pending stream requests carry their session and frame.
+The Slack interpreter preserves those alternatives. This inspection does not justify replacing those protocols with another state machine.
 These inspections do not justify a new cache eDSL or lifecycle framework. Cancellation-specific verification of query coalescing remains an optional follow-up.
 
 ## Open candidates
@@ -347,7 +366,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Onboarding instrumentation | Run status and phase progress are written separately; durable jobs can revisit already-terminal runs. | Check redelivery and terminal-state immutability through the job handler. |
+| Onboarding admission | `createRun` checks counts and a guarded insert without serialization between simultaneous starts. | Reproduce double submission through concurrent handlers and a real database lock. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

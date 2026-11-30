@@ -206,6 +206,29 @@ spec = around withTestResources do
       Onboarding.InstrumentHubStep{apiKey = k} -> k `shouldNotBe` "<API_KEY>"
       other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
 
+  it "onboardingInstrument_terminalRunsSurviveJobRedeliveryAndStaleProgress" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Startup' WHERE id = ?|] (Only pid)
+    for_ [OI.RunCompleted, OI.RunFailed] \terminal -> do
+      started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+      run <- maybe (fail "expected instrumentation run") pure started.statusRun
+      let phases = map (\p -> p{OI.state = if terminal == OI.RunCompleted then OI.PhaseDone else if p.key == "clone" then OI.PhaseFailed else OI.PhasePending}) $ OI.initialPhases "acme/api"
+          finish status =
+            runQueryEffect tr
+              $ if status == OI.RunCompleted
+                then OI.completeRun run.id phases "saved diff" [] (Just "https://github.com/acme/api/pull/1") (Just 1) (Just frozenTime)
+                else OI.failRun run.id phases "saved failure" "saved details"
+          statusPage = call tr $ Onboarding.onboardingInstrumentStatusGetH pid (Just run.id)
+      finish terminal
+      before <- renderT <$> statusPage
+      runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx (BJ.OnboardingInstrument pid run.id)
+      after <- statusPage
+      ((.status) <$> after.statusRun) `shouldBe` Just terminal
+      renderT after `shouldBe` before
+      runQueryEffect tr $ OI.updateRunProgress run.id OI.RunCloning "stale stack" phases "stale diff" []
+      finish $ if terminal == OI.RunCompleted then OI.RunFailed else OI.RunCompleted
+      renderT <$> statusPage `shouldReturn` before
+
   it "project settings: defaults, alert toggles, members, storage, super-admin notice and an unbilled deletion" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let settings = do

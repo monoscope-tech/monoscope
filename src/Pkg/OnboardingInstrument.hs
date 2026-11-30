@@ -137,6 +137,7 @@ runOnboardingInstrument pid rid = do
   runM <- OI.getRun pid rid
   case runM of
     Nothing -> Log.logInfo "OnboardingInstrument run not found" (pid, rid)
+    Just run | OI.isTerminal run.status -> Log.logInfo "OnboardingInstrument run already finished" (pid, rid)
     Just run -> do
       ctx <- ask @AuthContext
       let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey

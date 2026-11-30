@@ -23,6 +23,7 @@ module Models.Projects.OnboardingInstrument (
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Time (UTCTime)
+import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
@@ -51,10 +52,11 @@ data RunStatus
 
 
 isTerminal :: RunStatus -> Bool
-isTerminal = \case
-  RunCompleted -> True
-  RunFailed -> True
-  _ -> False
+isTerminal = (`elem` terminalStatuses)
+
+
+terminalStatuses :: V.Vector RunStatus
+terminalStatuses = V.fromList [RunCompleted, RunFailed]
 
 
 data PhaseState = PhasePending | PhaseRunning | PhaseDone | PhaseFailed
@@ -150,7 +152,7 @@ createRun paid pid repoId repoFullName branch targetKind rootPath = do
   counts <-
     HI.getOneRow
       <$> Hasql.interp
-        [HI.sql| SELECT COALESCE(bool_or(status NOT IN (#{RunCompleted}, #{RunFailed}) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
+        [HI.sql| SELECT COALESCE(bool_or(status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
                         COUNT(*) FILTER (WHERE pr_url IS NOT NULL),
                         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')
                  FROM projects.onboarding_instrument_runs WHERE project_id = #{pid} |]
@@ -163,7 +165,7 @@ createRun paid pid repoId repoFullName branch targetKind rootPath = do
                      (project_id, repository_id, repo_full_name, branch, target_kind, root_path, status, phases)
                    SELECT #{pid}, #{repoId}, #{repoFullName}, #{branch}, #{targetKind}, #{rootPath}, #{RunQueued}, #{HI.AsJsonb (initialPhases repoFullName)}
                    WHERE NOT EXISTS (SELECT 1 FROM projects.onboarding_instrument_runs
-                                     WHERE project_id = #{pid} AND status NOT IN (#{RunCompleted}, #{RunFailed}) AND updated_at > NOW() - INTERVAL '30 minutes')
+                                     WHERE project_id = #{pid} AND status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes')
                    RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
                              detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
                              verified_event_at, error_summary, error_log, created_at, updated_at |]
@@ -201,7 +203,7 @@ updateRunProgress rid status detectedStack phases diffPreview suggestedUrls =
                  diff_preview = #{diffPreview},
                  suggested_urls = #{HI.AsJsonb suggestedUrls},
                  updated_at = NOW()
-             WHERE id = #{rid} |]
+             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
 
 
 completeRun :: DB es => RunId -> [PhaseItem] -> Text -> [SuggestedUrl] -> Maybe Text -> Maybe Int32 -> Maybe UTCTime -> Eff es ()
@@ -216,7 +218,7 @@ completeRun rid phases diffPreview suggestedUrls prUrl prNumber verifiedAt =
                  pr_number = #{prNumber},
                  verified_event_at = #{verifiedAt},
                  updated_at = NOW()
-             WHERE id = #{rid} |]
+             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
 
 
 failRun :: DB es => RunId -> [PhaseItem] -> Text -> Text -> Eff es ()
@@ -228,4 +230,4 @@ failRun rid phases summary logText =
                  error_summary = #{summary},
                  error_log = #{logText},
                  updated_at = NOW()
-             WHERE id = #{rid} |]
+             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
