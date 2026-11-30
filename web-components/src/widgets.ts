@@ -362,8 +362,9 @@ export const hideNoDataOverlay = (chartId: string) => {
 
 // Loader + spotlight border move together, and both writes are deferred to a frame so a
 // fetch never forces layout in the middle of a scroll.
-const setChartLoading = (chartId: string, on: boolean) =>
+const setChartLoading = (chartId: string, on: boolean, isStale: () => boolean) =>
   requestAnimationFrame(() => {
+    if (isStale()) return;
     $(`${chartId}_loader`)?.classList.toggle('hidden', !on);
     $(`${chartId}_bordered`)?.classList.toggle('spotlight-border', on);
   });
@@ -905,7 +906,8 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   const abort = () => request.abort();
   lifetimeSignal.addEventListener('abort', abort, { once: true });
 
-  const isStale = beginChartFetch(chartId);
+  const superseded = beginChartFetch(chartId);
+  const isStale = () => lifetimeSignal.aborted || signal.aborted || superseded();
   let receivedPartial = false;
   const subtitle = $(`${chartId}Subtitle`);
   const retry = () => updateChartData(chart, opt, true, widgetData, lifetimeSignal);
@@ -933,7 +935,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     if (subtitle) subtitle.textContent = 'Loading…';
     $(chartId)?.removeAttribute('data-chart-partial');
     $(chartId)?.setAttribute('aria-busy', 'true');
-    setChartLoading(chartId, true);
+    setChartLoading(chartId, true, isStale);
   }
 
   // The first partial draws at once; later ones only when the final answer is slow. Each is
@@ -941,7 +943,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   let partialTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const drawPartial = (data: ChartDataResponse) => {
-      if (signal.aborted || isStale()) return;
+      if (isStale()) return;
       if (subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
       if (chartRows(data).length) chart.hideLoading();
       hideNoDataOverlay(chartId);
@@ -953,7 +955,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
       element?.setAttribute('data-chart-partial', 'true');
     };
     const partial = (data: ChartDataResponse) => {
-      if (signal.aborted || isStale() || !showLoader) return;
+      if (isStale() || !showLoader) return;
       const first = !receivedPartial;
       receivedPartial = !!chartRows(data).length;
       clearTimeout(partialTimer);
@@ -966,7 +968,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     clearTimeout(partialTimer);
     const { from, to, rows_per_min, stats, error } = data;
     const dataset = chartRows(data);
-    if (signal.aborted || isStale()) return; // a newer fetch already won; don't overwrite its state
+    if (isStale()) return; // a newer fetch already won; don't overwrite its state
     if (error) {
       // Server-reported SQL failure: the error banner, not the "no data" overlay,
       // so the user can distinguish a broken widget from an empty range.
@@ -1004,15 +1006,15 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     window.dispatchEvent(new CustomEvent('chart-updated', { detail: { chartId, total: sumTimeseriesValues(dataset) } }));
   } catch (e) {
     clearTimeout(partialTimer);
-    if (signal.aborted || isStale()) return;
+    if (isStale()) return;
     logFailure('Failed to fetch new data:', e);
     if (e instanceof ChartSessionError) reportFailure(e.message, async () => window.location.reload());
     else reportFailure(e instanceof ChartQueryError ? e.message : "Couldn't load this chart. Retry to fetch it again.");
   } finally {
     lifetimeSignal.removeEventListener('abort', abort);
     if (chartRequests.get(chart) === request) chartRequests.delete(chart);
-    if (!signal.aborted && !isStale()) {
-      setChartLoading(chartId, false);
+    if (!isStale()) {
+      setChartLoading(chartId, false, isStale);
       $(chartId)?.setAttribute('aria-busy', 'false');
     }
   }
