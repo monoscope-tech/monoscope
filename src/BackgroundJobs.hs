@@ -98,6 +98,7 @@ import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
+import Models.Projects.OnboardingInstrument qualified as InstrumentRuns
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
@@ -3282,10 +3283,12 @@ jobsWorkerConfig logger appCtx tp projectTools =
         $ whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier)
         $ \context ->
           void $ Issues.completeRun context completion
-      AE.Success (PublishOnboardingInstrument pid rid _) ->
-        let message = "The setup agent stopped after exhausting its worker retries. Saved results remain available."
-         in runBackground logger appCtx tp $ OnboardingInstrument.failOnboardingPublication pid rid message message
+      AE.Success (OnboardingInstrument pid rid) -> finishOnboarding InstrumentRuns.Preparing pid rid
+      AE.Success (PublishOnboardingInstrument pid rid _) -> finishOnboarding InstrumentRuns.Publishing pid rid
       _ -> pass
+    finishOnboarding stage pid rid =
+      let message = "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+       in runBackground logger appCtx tp $ OnboardingInstrument.failOnboardingStage stage pid rid message message
     -- Drop the poll chatter. odd-jobs emits 'LogPoll' on every poll of the job
     -- table, and a LevelWarn @LogText "NOT polling the job queue due to
     -- concurrency control"@ on every poll while at max concurrency — so the

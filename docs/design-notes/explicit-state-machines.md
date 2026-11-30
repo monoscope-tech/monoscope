@@ -72,7 +72,7 @@ Source: [extraction worker](../../src/Pkg/ExtractionWorker.hs), [shutdown](../..
 | Monitor reset | Shared reset SQL | Definition changes, activation, and resolve reset qualification consistently; duplicate removal of an absent team does not. |
 | Notification intent | One typed decision | Threshold interpretation, recovery, reminder timing, and destination intent have one owner. |
 | Onboarding admission | Project lock and transactional run/job insertion | Current plan and active run are checked under the lock; an unqueued run cannot commit. |
-| Onboarding outcome | Preparation, queued publication, guarded terminal outcomes | The verified patch and publish job commit together; preparation redelivery cannot replace them. Completion preserves the saved preview and verification time; exhausted publication attempts fail only that stage. |
+| Onboarding outcome | Preparation, queued publication, guarded terminal outcomes | The verified patch and publish job commit together; preparation redelivery cannot replace them. Completion preserves the saved preview and verification time; exhausted worker attempts fail only their owning stage. |
 | Billing change | Opaque plan transition with transactional notice intent | Repeated provider events do not enqueue another transition; historical notices retain their original plan change. |
 
 Monitor threshold comparison already has one definition; query defaults and scope already use `compileAlertSql`.
@@ -97,5 +97,7 @@ The instrumentation publisher distinguishes absent branch, existing branch, and 
 It recovers an owned PR before writing; an existing branch must carry the run marker and match
 the planned files at its captured revision before PR creation. Ownership includes the full run UUID,
 marker, repository, head and target branch. A separate publication job owns the verified patch,
-so retries publish the original files. Preparation failure is guarded by its expected phase.
-Concurrent active deliveries before handoff remain a candidate; this does not establish exactly-once execution.
+so retries publish the original files. The shared `RunStage` classifier assigns preparation, publication, or no owner to each persisted status.
+Progress, worker failure handling, and SQL status filters use that definition; failures also compare the captured phase.
+Remaining candidates include deliveries across queue-lock expiry and recovery when a final-failure callback is lost.
+A queue poll returned multiple IDs in the handoff fixture; that dependency path still needs an isolated regression.

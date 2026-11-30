@@ -9,7 +9,7 @@
 module Pkg.OnboardingInstrument (
   runOnboardingInstrument,
   publishOnboardingInstrument,
-  failOnboardingPublication,
+  failOnboardingStage,
   detectStackFromPaths,
   serviceRoots,
   listServiceRoots,
@@ -124,7 +124,7 @@ runOnboardingInstrument pid rid = do
   runM <- OI.getRun pid rid
   case runM of
     Nothing -> Log.logInfo "OnboardingInstrument run not found" (pid, rid)
-    Just run | OI.isTerminal run.status || run.status == OI.RunOpeningPr -> Log.logInfo "OnboardingInstrument preparation no longer active" (pid, rid)
+    Just run | OI.runStage run.status /= Just OI.Preparing -> Log.logInfo "OnboardingInstrument preparation no longer active" (pid, rid)
     Just run -> do
       ctx <- ask @AuthContext
       let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
@@ -191,11 +191,11 @@ runOnboardingInstrument pid rid = do
 publishOnboardingInstrument :: Projects.ProjectId -> OI.RunId -> PatchPlan -> ATBackgroundCtx ()
 publishOnboardingInstrument pid rid plan =
   OI.getRun pid rid >>= \case
-    Just run | run.status == OI.RunOpeningPr -> do
+    Just run | OI.runStage run.status == Just OI.Publishing -> do
       ctx <- ask @AuthContext
       connRes <- resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid run.repositoryId run.repoFullName run.branch
       let phases = getAeson run.phases
-          failPublication = failOnboardingPublication pid rid "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally."
+          failPublication = failOnboardingStage OI.Publishing pid rid "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally."
       case connRes of
         Left err -> failPublication err
         Right (conn, repoRef) -> do
@@ -209,10 +209,13 @@ publishOnboardingInstrument pid rid plan =
     _ -> Log.logInfo "OnboardingInstrument run is not awaiting publication" (pid, rid)
 
 
--- | All publication failures preserve the verified patch and settle only its stage.
-failOnboardingPublication :: DB es => Projects.ProjectId -> OI.RunId -> Text -> Text -> Eff es ()
-failOnboardingPublication pid rid summary details = whenJustM (OI.getRun pid rid) \run ->
-  OI.failRun rid OI.RunOpeningPr (setPhase "pr" OI.PhaseFailed (Just details) $ getAeson run.phases) summary details
+-- | A retired stage cannot fail its successor or overwrite a terminal outcome.
+failOnboardingStage :: DB es => OI.RunStage -> Projects.ProjectId -> OI.RunId -> Text -> Text -> Eff es ()
+failOnboardingStage stage pid rid summary details = whenJustM (OI.getRun pid rid) \run ->
+  when (OI.runStage run.status == Just stage)
+    $ OI.failRun rid run.status (map failRunning $ getAeson run.phases) summary details
+  where
+    failRunning phase = if phase.state == OI.PhaseRunning then phase{OI.state = OI.PhaseFailed, OI.detail = Just details} else phase
 
 
 resolveGitConn :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HTTP :> es) => ByteString -> Projects.ProjectId -> Maybe GitSync.RepositoryId -> Text -> Text -> Eff es (Either Text (Git.GitConn, Git.RepoRef))

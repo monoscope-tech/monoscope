@@ -1,9 +1,13 @@
+{-# LANGUAGE OrPatterns #-}
+
 -- | Durable state for autonomous onboarding instrumentation runs.
 -- Each run tracks the Setup agent lifecycle from repository inspection through
 -- ephemeral-key live ingestion verification and secret-free PR creation.
 module Models.Projects.OnboardingInstrument (
   RunId,
   RunStatus (..),
+  RunStage (..),
+  runStage,
   PatchFile (..),
   PatchPlan (..),
   isTerminal,
@@ -57,12 +61,27 @@ data RunStatus
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "Run" RunStatus
 
 
+data RunStage = Preparing | Publishing
+  deriving stock (Eq, Show)
+
+
+-- | The stage that may still change a run; terminal outcomes have no owner.
+--
+-- >>> map runStage [RunQueued, RunVerifying, RunOpeningPr, RunCompleted, RunFailed]
+-- [Just Preparing,Just Preparing,Just Publishing,Nothing,Nothing]
+runStage :: RunStatus -> Maybe RunStage
+runStage = \case
+  (RunQueued; RunCloning; RunDetecting; RunPatching; RunTesting; RunVerifying) -> Just Preparing
+  RunOpeningPr -> Just Publishing
+  (RunCompleted; RunFailed) -> Nothing
+
+
 isTerminal :: RunStatus -> Bool
-isTerminal = (`elem` terminalStatuses)
+isTerminal = isNothing . runStage
 
 
 terminalStatuses :: V.Vector RunStatus
-terminalStatuses = V.fromList [RunCompleted, RunFailed]
+terminalStatuses = V.filter isTerminal $ V.fromList [minBound .. maxBound]
 
 
 data PhaseState = PhasePending | PhaseRunning | PhaseDone | PhaseFailed
@@ -213,7 +232,7 @@ updateRunProgress rid status detectedStack phases diffPreview suggestedUrls =
 
 
 preparationStoppedStatuses :: V.Vector RunStatus
-preparationStoppedStatuses = V.cons RunOpeningPr terminalStatuses
+preparationStoppedStatuses = V.filter ((/= Just Preparing) . runStage) $ V.fromList [minBound .. maxBound]
 
 
 -- | The first verified patch and its publication job commit together. Preparation
