@@ -3832,18 +3832,32 @@ spec = around withTestResources do
       tryAny (runTestBg frozenTime tr $ AI.requireAgentAccess (AI.MemberAccess AI.ProjectMember readerMember) testPid) >>= (`shouldSatisfy` isLeft)
       runQueryEffect tr (Issues.routineRunActive testPid readerRun.id) `shouldReturn` False
 
-    it "event requests: duplicate workers share one attempt; recovery keeps the original actor, input and instructions across owner changes" \tr -> do
+    it "event requests: duplicate workers share one attempt; recovery retains the request and explicit restart replaces it" \tr -> do
       void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm "slack-investigation")
       routine <- runQueryEffect tr (Issues.getEventRoutine testPid Issues.EventSlackMessage) >>= maybe (fail "Expected a Slack routine") pure
+      runQueryEffect tr $ Issues.setRoutinePolicy (uid tr) testPid routine.conversationId reviewChanges
       let start = runTestBg frozenTime tr $ Issues.startEventRun routine (Issues.SlackCommandRequest routine.conversationId (uid tr)) Issues.ContinueRun routine.conversationId "One concurrent request"
           rootOf run = runQueryEffect tr $ Hasql.interpScalar @(UUIDId "ai_routine_run") [HI.sql|SELECT root_run_id FROM apis.ai_routine_runs WHERE id = #{run}|]
       (Just initial, Just duplicate) <- concurrently start start
       duplicate.id `shouldBe` initial.id
+      initialContext <- runQueryEffect tr $ AI.requireRunContext testPid $ Issues.EventClaim (Issues.SlackCommand routine.conversationId) initial.id initial.startedAt
+      void $ waitingDashboard tr initialContext "Review before restart"
       runQueryEffect tr $ completeTestRun testPid (Issues.EventClaim (Issues.SlackCommand routine.conversationId) initial.id initial.startedAt) $ Issues.FailedResult $ Issues.RunFailure "Interrupted worker" Issues.RunOnly
       (Just recovered, Just replay) <- concurrently start start
       (replay.id, recovered.id /= initial.id) `shouldBe` (recovered.id, True)
       rootOf recovered.id `shouldReturn` initial.id
       map (.attempt) <$> runQueryEffect tr (Issues.listConversationRuns testPid routine.conversationId 10) `shouldReturn` [2, 1]
+      oldContext <- runQueryEffect tr $ AI.requireRunContext testPid $ Issues.EventClaim (Issues.SlackCommand routine.conversationId) recovered.id recovered.startedAt
+      let restart = runTestBg frozenTime tr $ Issues.startEventRun routine (Issues.SlackCommandRequest routine.conversationId (uid tr)) Issues.RestartRun routine.conversationId "Explicit restart while running"
+      throwsMentioning "test_rejection" $ rejecting tr "apis.ai_agent_operations" "outcome->>'tag' <> 'OperationRefused'" $ void restart
+      fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid recovered.id) `shouldReturn` Just Issues.RunRunning
+      Just freshRequest <- restart
+      freshRequest.id `shouldNotBe` recovered.id
+      rootOf freshRequest.id `shouldReturn` freshRequest.id
+      fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid recovered.id) `shouldReturn` Just Issues.RunCancelled
+      map outcomeLabel <$> operationsOf tr initial.id `shouldReturn` ["Refused ReviewRequestEnded"]
+      void $ runTestBg frozenTime tr $ Issues.completeRun oldContext (Issues.CancelledResult Nothing)
+      fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid freshRequest.id) `shouldReturn` Just Issues.RunRunning
       for_ (zip [1 :: Int ..] [("issue-enrichment" :: Text, Issues.EventIssueEnrichment, Issues.IssueEnrichment $ UUIDId UUID.nil, Issues.IssueEnrichmentRequest $ UUIDId UUID.nil), ("production-impact-review", Issues.EventPullRequest, Issues.PullRequestReview $ UUIDId UUID.nil, Issues.PullRequestReviewRequest $ UUIDId UUID.nil)]) \(n, (key', kind, source, request)) -> do
         void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm key')
         installed <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing installed routine") pure

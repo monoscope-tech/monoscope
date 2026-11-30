@@ -2843,7 +2843,7 @@ startEventRunWith enqueue routine admissionContext continuation convId input = d
         IssueEnrichmentRequest issue -> (IssueEnrichment issue, Nothing)
         IncidentEventRequest eventId rootId -> (IncidentEvent eventId rootId, Nothing)
       restart = continuation == RestartRun
-      resume = continuation /= StartRun
+      resume = continuation == ContinueRun
       kind = case event of SlackMessage{} -> EventSlackMessage; SlackCommand{} -> EventSlackMessage; PullRequestReview{} -> EventPullRequest; IssueEnrichment{} -> EventIssueEnrichment; IncidentEvent{} -> EventIncident
       command = case admissionContext of IncomingCommand _ origin -> Just origin; ExistingEvent _ -> Nothing
       admission = case event of
@@ -2939,7 +2939,7 @@ startEventRunWith enqueue routine admissionContext continuation convId input = d
         WHERE (#{restart} OR original.id IS NULL OR (original.routine_id = r.id AND original.requested_by IS NOT NULL
             AND (#{member} IS NULL OR original.requested_by = #{member})
             AND original.conversation_id = #{convId} AND original.input IS NOT NULL AND original.instructions IS NOT NULL))
-          AND NOT EXISTS (SELECT 1 FROM previous WHERE (status = 'running' AND routine_id = #{routine.id}) OR (NOT #{restart} AND status IN ('succeeded', 'no_findings', 'cancelled')))
+          AND NOT EXISTS (SELECT 1 FROM previous WHERE NOT #{restart} AND ((status = 'running' AND routine_id = #{routine.id}) OR status IN ('succeeded', 'no_findings', 'cancelled')))
         ON CONFLICT DO NOTHING
         RETURNING id, started_at, status, requested_by, instructions,
           attempt - COALESCE((SELECT o.attempt FROM original o WHERE o.id = ai_routine_runs.root_run_id), attempt) + 1 AS chain_attempt
@@ -2950,6 +2950,7 @@ startEventRunWith enqueue routine admissionContext continuation convId input = d
             AND conversation_id = #{convId} AND routine_id = #{routine.id} LIMIT 1|]
             )
         for_ execution \run -> do
+          when restart $ stopRunsTx $ SupersedeEvent routine.projectId canonical run.id
           for_ command \origin ->
             Hasql.executeTx
               [HI.sql|INSERT INTO apis.ai_conversations (project_id, conversation_id, conversation_type, context)
@@ -3515,12 +3516,14 @@ finishRunRowsTx finalization =
           RETURNING id, project_id, conversation_id, root_run_id, #{requestEnded} AS request_ended
         )|]
       StopRuns scope ->
-        [HI.sql|WITH finished AS (
+        let reason :: Text
+            reason = case scope of SupersedeEvent{} -> "Run replaced by an explicit restart."; (StopRoutine{}; StopSlackSession{}) -> "Run cancelled by a project member."
+         in [HI.sql|WITH finished AS (
           UPDATE apis.ai_routine_runs run SET status = #{RunCancelled}, finished_at = clock_timestamp(),
-            error = 'Run cancelled by a project member.'
+            error = #{reason}
           WHERE run.status = #{RunRunning} AND |]
-          <> runStopScopeSql scope
-          <> [HI.sql| RETURNING run.id, run.project_id, run.conversation_id, run.root_run_id, TRUE AS request_ended
+              <> runStopScopeSql scope
+              <> [HI.sql| RETURNING run.id, run.project_id, run.conversation_id, run.root_run_id, TRUE AS request_ended
         )|]
       RetireAbandonedRuns -> retire mempty
       RetireFixRun project identifier -> retire [HI.sql| AND run.project_id = #{project} AND run.source = #{FixRun identifier}|]
@@ -3581,7 +3584,7 @@ retireFixRunTx :: Projects.ProjectId -> UUIDId "issue_fix" -> Tx.Transaction ()
 retireFixRunTx project identifier = finishRunRowsTx $ RetireFixRun project identifier
 
 
-data RunStop = StopRoutine Projects.ProjectId (UUIDId "conversation") | StopSlackSession Text Text
+data RunStop = StopRoutine Projects.ProjectId (UUIDId "conversation") | StopSlackSession Text Text | SupersedeEvent Projects.ProjectId RoutineEventSource (UUIDId "ai_routine_run")
 
 
 stopRunsTx :: RunStop -> Tx.Transaction ()
@@ -3590,6 +3593,8 @@ stopRunsTx = finishRunRowsTx . StopRuns
 
 runStopScopeSql :: RunStop -> HI.Sql
 runStopScopeSql = \case
+  SupersedeEvent project event successor ->
+    [HI.sql|run.project_id = #{project} AND run.source = #{TriggeredRun event} AND run.id <> #{successor}|]
   StopRoutine project conversation ->
     [HI.sql|run.project_id = #{project} AND EXISTS (SELECT 1 FROM apis.ai_routines routine
       WHERE routine.id = run.routine_id AND routine.project_id = #{project} AND routine.conversation_id = #{conversation})|]
