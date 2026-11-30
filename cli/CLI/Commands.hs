@@ -470,13 +470,13 @@ runChunkedSearch cfg validatedOpts kindM mode slices = do
                 -- but O(rowSize) per row) and surface the violation in debug output.
                 let idIdxM = Map.lookup "id" d.idxMap
                     keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
-                    fresh = filter (\r -> keyOf r `S.notMember` st.seen) d.rawRows
+                    fresh = [(key, r) | r <- d.rawRows, let key = keyOf r, key `S.notMember` st.seen]
                     sliceMore = d.hasMore == AE.Bool True
                     next =
                       st
                         { template = st.template <|> Just val
-                        , rows = st.rows <> fresh
-                        , seen = st.seen <> S.fromList (map keyOf fresh)
+                        , rows = st.rows <> map snd fresh
+                        , seen = st.seen <> S.fromList (map fst fresh)
                         , continuation = if sliceMore then SearchMore (d.cursor <$ guard (d.cursor /= AE.Null)) else SearchComplete
                         }
                 when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
