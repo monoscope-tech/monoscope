@@ -538,6 +538,26 @@ A worker is gated inside an uninterruptible region; `cancelAllConcurrently` retu
 The regression uses `finally` to release the gate even on failure, so verification cannot strand the test process.
 No cancellation-helper rewrite is justified by this result; the boundary example is retained. All 19 BackgroundJobs examples pass.
 
+## Final review rounds
+
+The repeated-rule review (`hs-edsl`) retains one owner for notification intent, sustained threshold qualification, evaluation reset SQL, onboarding terminal statuses, and job insertion SQL.
+The last size review removed the new single-caller `insertJobTx` wrapper and its export; `queuePlanChange` uses the existing shared insert SQL inside its transaction. All 24 billing examples pass after that deletion.
+A second review of the result found no further material extraction or adapter to remove.
+
+The constraint review found no added warning suppression, weakened collection contract, compatibility `HasField`, or new string error protocol in the production changes.
+Circuit-breaker time stays in the existing clock effect; low-level queue and thread ownership remain at their IO/STM boundaries.
+The client-locality review retains JavaScript for browser-owned editors, workers, streams, clipboard feedback, and chart clocks; it introduces no parallel client interpretation of server admission or monitor rules.
+The final simplicity pass was manual: no `simplify` skill is installed in the available skill directories.
+
+Workspace verification and native Git publication already have closed progress/suspension/publication alternatives. The queue's backpressure and offset progression already have named pure transitions.
+Those inspections do not justify replacing the existing models with another state-machine framework.
+Active onboarding retry/publication ownership still needs a reproducing path before a larger protocol change; terminal protection and atomic admission do not prove remote publication exactly once.
+
+All 74 frontend suites pass (1,205 examples) from `web-components/`. The first repository-root invocation was discarded for three file-path failures caused by its working directory.
+The real Milkdown Chromium check passes, and the CLI's six before/after loopback cases agree.
+The raw development CLI's Homebrew zlib path fails the release linkage policy as expected; the existing packaging script remaps it to system zlib, signs/verifies it, passes linkage checking, and launches version 0.6.31 successfully.
+All changed Haskell files pass formatting and all changed production Haskell modules pass lint. Full integration/CI verification is still pending.
+
 ## Open candidates
 
 These are source findings, not completed fixes or an exhaustive inventory.

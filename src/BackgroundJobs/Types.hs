@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, insertJobTx, queuePlanChange, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
+module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, queuePlanChange, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
@@ -187,10 +187,6 @@ insertJob :: DB es => BgJobs -> Eff es ()
 insertJob = Hasql.interpExecute_ . insertJobSql
 
 
-insertJobTx :: BgJobs -> Tx.Transaction ()
-insertJobTx = Hasql.executeTx . insertJobSql
-
-
 insertJobSql :: BgJobs -> HI.Sql
 insertJobSql job = [HI.sql| INSERT INTO ^{jobTableSql job} (run_at, status, payload) VALUES (now(), 'queued', #{HI.AsJsonb job}) |]
 
@@ -200,7 +196,7 @@ insertJobSql job = [HI.sql| INSERT INTO ^{jobTableSql job} (run_at, status, payl
 queuePlanChange :: DB es => Billing.PlanTransition -> Eff es Int
 queuePlanChange transition = Hasql.transaction TxS.ReadCommitted TxS.Write do
   changed <- Billing.runPlanTransition transition
-  for_ changed \(project, change) -> insertJobTx (BillingPlanChanged project.id change)
+  for_ changed \(project, change) -> Hasql.executeTx $ insertJobSql $ BillingPlanChanged project.id change
   pure $ length changed
 
 
