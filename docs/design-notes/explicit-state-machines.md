@@ -11,6 +11,7 @@ The production-watcher incident is recorded separately in [the incident note](..
 | --- | --- | --- |
 | `LiveStream` | Stopped, registering, opening, live, reconnecting | A transport failure releases its source and lease before scheduling another registration. |
 | Schema manager | Idle or a worker session | The session owns its worker, requests, and schema loads; an old failure cannot terminate a replacement. |
+| Service map | A render owns layout, listeners, theme subscription and resize observer | Retirement rejects late layouts and stale handles; each layout captures the graph it may publish. |
 | Replay load | Idle, loading, failed, ready | A load owns transport, manifest progress, and playback resources; a recording ID does not identify a load. |
 | Replay playback | Playing, paused, ended | An ended stream retains resume intent; changing speed cannot resume paused playback. |
 | Log-list query | Initial, ready, failed; idle or pending requests | Replacing a query retires its requests and displayed outcome together. |
@@ -33,6 +34,8 @@ Source: [live-stream](../../web-components/src/live-stream.ts), [log-list](../..
 [replay](../../web-components/src/session-replay.ts), [Live Tail](../../web-components/src/live-tail.ts),
 [schema manager](../../web-components/src/query-editor/schema-manager.ts), [wiki editor](../../web-components/src/wiki-editor.ts),
 [YAML editor](../../web-components/src/yaml-editor.ts), [query builder](../../web-components/src/query-editor/query-builder.ts), [refresh clock](../../web-components/src/main.ts).
+
+The [service map](../../web-components/src/service-map.ts) registers its abort owner before awaiting layout and keeps fit within the same guarded operation.
 
 [Browser calls](../../web-components/src/ai-browser-call.ts) retain delivery independently of DOM replacement.
 Control references belong to one snapshot; the [checkpoint handler](../../src/Models/Apis/Investigations.hs) accepts only its captured revision.
