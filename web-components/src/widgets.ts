@@ -1,8 +1,10 @@
 'use strict';
+import { chartDisposers, chartDataPrefetch, type ChartPrefetch, type ChartDataResponse, type ChartRow, type ChartCell } from './chart-lifecycle';
+export { registerChartDisposer } from './chart-lifecycle';
 import { asShown, logFailure, ShownFailure } from './fetch-failures';
 import { getSeriesColor, invalidateLogLevelColors, isDarkTheme, otherBucketLabel, toHexColor } from './colorMapping';
 import { shouldReloadForStaleChunk } from './stale-chunk-reload';
-import { formatNumber, formatBytes, convertToNanoseconds, formatDuration, durationAxisFormatter, DURATION_UNITS, statScalar, formatStatValue, type StatAggregates } from './stat-value';
+import { formatNumber, formatBytes, convertToNanoseconds, formatDuration, durationAxisFormatter, DURATION_UNITS, statScalar, formatStatValue } from './stat-value';
 import { echartsUrls } from './assets';
 import { copyParams, getDashboardConstants } from './time-range-utils';
 import { legendLayout } from './chart-legend';
@@ -386,22 +388,6 @@ const applyChartTheme = (opt: Record<string, any>) => {
   return styles;
 };
 
-/** One cell of a chart dataset row: the bin timestamp, then one value per series. */
-type ChartCell = string | number | null;
-type ChartRow = ChartCell[];
-
-/** The /chart_data response body. */
-type ChartDataResponse = {
-  from?: number;
-  to?: number;
-  headers?: string[];
-  dataset?: ChartRow[];
-  data_text?: string[][];
-  rows_per_min?: number;
-  stats?: (Partial<StatAggregates> & { max_group_sum?: number }) | null;
-  error?: string;
-};
-
 // A grouped `summarize` arrives as text rows (a label, then its values) with no time column.
 const chartRows = (data: ChartDataResponse): ChartRow[] =>
   data.dataset?.length ? data.dataset : (data.data_text ?? []).map(([label, ...values]) => [label, ...values.map(Number)]);
@@ -782,8 +768,6 @@ const canFetchData = (widgetData: WidGetData) => !!widgetData.pid && widgetData.
 // construction and an IntersectionObserver — on the log explorer that put it ~2.8s into
 // the page. Nothing about the request depends on any of that, so it starts as soon as this
 // module evaluates and the chart picks up the in-flight promise when it's ready.
-type ChartPrefetch = { url: string; response: Promise<ChartDataResponse | null>; controller: AbortController; latest?: ChartDataResponse; partial?: (data: ChartDataResponse) => void };
-const chartDataPrefetch = new Map<string, ChartPrefetch>();
 const streamUrl = (url: string) => url.replace('/chart_data?', '/chart_data/stream?');
 class ChartSessionError extends ShownFailure {}
 // /chart_data intermittently answers 401 while the page's session is fine (server-side
@@ -1183,60 +1167,9 @@ const attachExemplars = async (chart: any, url: string, signal: AbortSignal) => 
   );
 };
 
-const chartDisposers = new Map<string, () => void>();
 const chartUpdaters = new Map<string, (widgetData: WidGetData) => void>();
 const chartLayoutUpdaters = new Map<string, () => void>();
-const DISPOSABLE_CHARTS = '[data-chart-widget], [data-service-map]';
-
-const disposeChart = (chartId: string) => {
-  chartDataPrefetch.get(chartId)?.controller.abort();
-  chartDataPrefetch.delete(chartId);
-  const dispose = chartDisposers.get(chartId);
-  if (!dispose) return;
-  chartDisposers.delete(chartId);
-  dispose();
-};
-
-// Registers (and takes over) teardown for a chart container id. Any previously
-// registered disposer for the id runs first, so re-rendering is idempotent.
-export const registerChartDisposer = (chartId: string, dispose: () => void) => {
-  chartDisposers.get(chartId)?.();
-  chartDisposers.set(chartId, dispose);
-};
-
-const disposeChartsIn = (root: Element) => {
-  const charts = root.matches(DISPOSABLE_CHARTS) ? [root] : [...root.querySelectorAll(DISPOSABLE_CHARTS)];
-  charts.forEach((chart) => disposeChart((chart as HTMLElement).id));
-};
-
-// Use the actual swap tasks, including OOB targets. The compatibility shim sets
-// detail.target to the source link, which need not contain the outgoing charts.
-document.addEventListener('htmx:before:swap', (event) => {
-  const e = event as CustomEvent<{
-    tasks?: Array<{ target?: unknown; swapSpec?: { style?: string } }>;
-    target?: unknown;
-    ctx?: { target?: unknown };
-  }>;
-  const tasks = e.detail?.tasks ?? [{ target: e.detail?.ctx?.target ?? e.detail?.target ?? e.target }];
-  for (const task of tasks) {
-    if (['none', 'beforebegin', 'afterbegin', 'beforeend', 'afterend'].includes(task.swapSpec?.style ?? '')) continue;
-    const target = typeof task.target === 'string' ? document.querySelector(task.target) : task.target;
-    if (!(target instanceof Element)) continue;
-    // A morph keeps the chart element (hx-morph-skip in the server markup); chartWidget then updates it in place.
-    if (!/morph/i.test(task.swapSpec?.style ?? '')) disposeChartsIn(target);
-  }
-});
-
-// Morph navigation can replace the target without exposing it in before:swap, and a morph
-// keeps live charts whose element then leaves with the fragment. Sweep only registrations
-// whose container is now gone; same-id replacements are taken over by chartWidget. Both
-// events: an outerMorph settles without ever firing after:swap.
-for (const event of ['htmx:after:swap', 'htmx:after:settle']) document.addEventListener(event, () => {
-  [...new Set([...chartDisposers.keys(), ...chartDataPrefetch.keys()])].forEach((chartId) => {
-    if (!document.getElementById(chartId)?.matches(DISPOSABLE_CHARTS)) disposeChart(chartId);
-  });
-  scheduleChartWidgets();
-});
+for (const event of ['htmx:after:swap', 'htmx:after:settle']) document.addEventListener(event, () => scheduleChartWidgets());
 
 // Global resize queue to batch chart resize operations
 const resizeQueue = new Set<string>();
