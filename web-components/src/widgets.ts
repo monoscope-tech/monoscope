@@ -1551,7 +1551,7 @@ const applyThresholds = (chart: any, thresholds: Record<string, number>, unit = 
   });
 };
 
-const chartConfigurations = new WeakMap<HTMLElement, string>();
+const chartConfigurations = new WeakMap<HTMLElement, { signature: string; element: HTMLElement | null }>();
 function initializeChartWidgets() {
   const retireDisconnected = (el: HTMLElement | null) => {
     if (!el || el.isConnected) return false;
@@ -1563,6 +1563,7 @@ function initializeChartWidgets() {
     if (retireDisconnected(initQueue[i].el)) initQueue.splice(i, 1);
   }
 
+  const queued = new Set(initQueue.map(item => item.el));
   const pageParams = new URLSearchParams(location.search);
   // Opening, resizing or closing log details leaves the widgets' data unchanged.
   for (const key of ['target_event', 'details_width', 'showTrace']) pageParams.delete(key);
@@ -1571,15 +1572,19 @@ function initializeChartWidgets() {
   // otherwise re-measured every one of them on each of the dozens of events a swap fires.
   [...document.querySelectorAll<HTMLElement>('[data-chart-config]')].flatMap(host => {
     const signature = host.dataset.chartConfig! + params + JSON.stringify(getDashboardConstants(host));
-    return chartConfigurations.get(host) === signature ? [] : [{ host, signature }];
+    const cached = chartConfigurations.get(host);
+    const el = cached?.element;
+    const owned = el?.isConnected && host.contains(el) && (pendingInits.has(el) || queued.has(el) || chartDisposers.has(el.id));
+    return cached?.signature === signature && owned ? [] : [{ host, signature }];
   }).sort((a, b) => b.host.clientHeight - a.host.clientHeight).forEach(({ host, signature }) => {
-    chartConfigurations.set(host, signature);
     const config = JSON.parse(host.dataset.chartConfig!);
+    const configuration = { signature, element: $(config.chartId) };
+    chartConfigurations.set(host, configuration);
     const opt = reviveFunctions(JSON.parse(config.echartOpt));
     const widgetData = { ...config, opt };
     if (!opt.dataset.source) prefetchChartData(widgetData);
     queueChartInit(() => {
-      if (!host.isConnected || chartConfigurations.get(host) !== signature) return;
+      if (!host.isConnected || chartConfigurations.get(host) !== configuration) return;
       opt.tooltip.appendTo = host.closest('.dashboard-grid-wrapper') || 'body';
       bindFunctionsToObjects(opt, opt);
       chartWidget(widgetData);

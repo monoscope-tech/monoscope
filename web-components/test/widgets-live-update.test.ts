@@ -112,6 +112,31 @@ test('an in-place update with a changed query aborts the pending fetch; an uncha
   expect(new URL(String(vi.mocked(fetch).mock.calls[1][0]), location.origin).searchParams.get('query')).toMatch(/^b\b/);
 });
 
+test.each(['host', 'chart', 'replacement'])('unchanged chart metadata reacquires a rendered owner after %s removal', async mode => {
+  fakeECharts();
+  document.body.innerHTML = panel([[0, 12]]);
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await vi.waitFor(() => expect(instances).toHaveLength(1));
+  const chart = document.getElementById('lcp')!;
+  if (mode === 'replacement') {
+    chart.replaceWith(chart.cloneNode(false));
+  } else {
+    const removed = mode === 'host' ? document.getElementById('panel')! : chart;
+    const parent = removed.parentNode!;
+    removed.remove();
+    document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+    expect(instances[0].dispose).toHaveBeenCalledOnce();
+    parent.appendChild(removed);
+  }
+  document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+  await vi.waitFor(() => expect(instances).toHaveLength(2));
+  expect(instances[0].dispose).toHaveBeenCalledOnce();
+  expect(document.querySelector('#lcp canvas')).not.toBeNull();
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await new Promise(resolve => requestAnimationFrame(() => resolve()));
+  expect(instances).toHaveLength(2);
+});
+
 test('a loader fetch keeps the rendered stat value until the response replaces it', async () => {
   fakeECharts();
   document.body.innerHTML = '<div id="pv" data-chart-widget></div><span id="pvValue">8.7K views</span>';
