@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, MediaViewer (..), mediaFor, fixMediaSignedPath, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, fixedIssue, MediaViewer (..), mediaFor, fixMediaSignedPath, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
@@ -12,7 +12,7 @@ import Data.Effectful.CodeReview.Types (Candidate (..), Failure (..), Revision, 
 import Data.Effectful.CodeReview.Types qualified as Agent
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
-import Data.Time (addUTCTime, nominalDay)
+import Data.Time (addUTCTime, nominalDay, zonedTimeToUTC)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, (:>))
@@ -447,6 +447,11 @@ publicationForUser pid fid user = do
 
 -- | Who reads retained fix media: an eligible member, or GitHub through a link 'fixMediaSignedPath' signed.
 data MediaViewer = Member Projects.UserId | SignedLink
+
+
+-- | The issue a fix's pull request names, with the impact the issue page shows.
+fixedIssue :: DB es => ProjectId -> IssueId -> Eff es (Maybe Artifacts.FixedIssue)
+fixedIssue pid iid = fmap (\issue -> Artifacts.FixedIssue issue.title (show issue.severity) issue.service issue.affectedRequests (zonedTimeToUTC issue.createdAt)) <$> Issues.selectIssueById pid iid
 
 
 mediaFor :: DB es => ProjectId -> FixId -> MediaViewer -> Eff es (Maybe (Agent.FixResult, Agent.Explanation))

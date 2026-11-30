@@ -37,18 +37,18 @@ instance AE.ToJSON Request where
   toJSON (Request artifacts explanation target visibility description _) = AE.object ["artifacts" AE..= artifacts, "explanation" AE..= explanation, "targetBranch" AE..= target, "visibility" AE..= visibility, "description" AE..= description]
 
 
-requestFor :: CompletedFix -> Text -> Visibility -> Text -> Either Failure Request
-requestFor completed target visibility origin = do
+requestFor :: Artifacts.FixedIssue -> CompletedFix -> Text -> Visibility -> Text -> Either Failure Request
+requestFor issue completed target visibility origin = do
   let (artifacts, explanation) = completedFixContents completed
   unless (not (T.null $ T.strip target) && T.length target <= 200) $ Left InvalidRequest
   repo <- maybeToRight InvalidRequest $ T.stripPrefix "https://github.com/" artifacts.repository >>= T.stripSuffix ".git"
-  description <- first (const InvalidRequest) $ Artifacts.publicationDescription artifacts.result explanation origin
+  description <- first (const InvalidRequest) $ Artifacts.publicationDescription issue artifacts.result explanation origin
   case T.splitOn "/" repo of
     [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure $ Request artifacts explanation target visibility description repo
     _ -> Left InvalidRequest
 
 
--- | How a publication carries its video and diagram. A person's token uploads them as GitHub
+-- | How a publication carries its before and after stills. A person's token uploads them as GitHub
 -- attachments; an App installation token cannot, so its pull request links Monoscope-signed copies.
 data UploadCredential = AttachedMedia Text | LinkedMedia Text MediaUrls
 
@@ -139,9 +139,7 @@ runGitPublicationReal store githubCli = interpret \env -> \case
         $ Left PullRequestChanged
       forward <- if remote.merged then pure True else ExceptT $ first (const GitHubFailure) <$> Git.descends conn repo (revisionText artifacts.result.base) remote.base.sha
       unless (remote.head.sha == revisionText artifacts.result.head && forward) $ hoistEither $ Left SourceChanged
-      blocks <- forM ([("video", "explanation.mp4", receipt.assets.video), ("diagram", "cause.png", "![Reproduction, inferred cause, and verified fix](" <> receipt.assets.diagram <> ")")] :: [(Text, Text, Text)]) \(kind, file, line) -> do
-        digest <- hoistEither $ maybeToRight InvalidReceipt $ Map.lookup file explanation.files
-        pure $ "<!-- monoscope-fix-media:" <> kind <> ":" <> digest <> " -->\n" <> line
+      let blocks = [Artifacts.mediaMarker explanation asset <> "\n" <> Artifacts.mediaImage asset url | (asset, url) <- zip Artifacts.prMedia [receipt.assets.before, receipt.assets.after]]
       unless (Native.ownsBody (context.description <> "\n\n" <> T.intercalate "\n\n" blocks) (fromMaybe "" remote.body)) $ hoistEither $ Left InvalidReceipt
 
 
@@ -159,7 +157,7 @@ runGitPublicationTest respond = interpret \env -> \case
 contextFor :: Request -> Stage -> Authorization
 contextFor (Request artifacts explanation target visibility description repo) stage =
   let result = artifacts.result
-      cleaned = unlines $ filter (`notElem` (["![](explanation.mp4)", "![Reproduction, inferred cause, and verified fix](cause.png)"] :: [Text])) $ lines $ T.replace "\r\n" "\n" $ T.strip description
+      cleaned = unlines $ filter (`notElem` [Artifacts.mediaImage asset (Artifacts.assetFile asset) | asset <- Artifacts.prMedia]) $ lines $ T.replace "\r\n" "\n" $ T.strip description
    in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) ("monoscope/fix/" <> result.projectId.toText <> "/" <> result.runId.toText <> "/" <> result.candidateId.toText) target repo visibility (T.strip $ until (not . T.isInfixOf "\n\n\n") (T.replace "\n\n\n" "\n\n") cleaned) stage
 
 
@@ -176,9 +174,9 @@ validReceipt request linked receipt =
         == context.mediaSha256
         && T.toLower receipt.url
         == T.toLower ("https://github.com/" <> context.repo <> "/pull/" <> show receipt.number)
-        && receipt.assets.video
-        /= receipt.assets.diagram
-        && maybe (all assetUrl [receipt.assets.video, receipt.assets.diagram]) (== receipt.assets) linked
+        && receipt.assets.before
+        /= receipt.assets.after
+        && maybe (all assetUrl [receipt.assets.before, receipt.assets.after]) (== receipt.assets) linked
   where
     assetUrl value = case parseURI $ toString value of
       Just uri

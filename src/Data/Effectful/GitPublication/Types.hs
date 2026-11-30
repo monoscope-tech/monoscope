@@ -7,7 +7,7 @@ import Pkg.Git (PullState (..), Visibility (..))
 import Relude
 
 
-data Stage = Prepare | Discover | Branch | Create | AttachVideo | AttachDiagram | Complete
+data Stage = Prepare | Discover | Branch | Create | AttachBefore | AttachAfter | Complete
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Stage
 
@@ -34,7 +34,7 @@ data Authorization = Authorization
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data MediaUrls = MediaUrls {video :: Text, diagram :: Text}
+data MediaUrls = MediaUrls {before :: Text, after :: Text}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
