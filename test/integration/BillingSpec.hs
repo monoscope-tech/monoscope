@@ -342,6 +342,14 @@ spec = around withTestResources do
       map (T.isInfixOf ">Connected<") (status connected <> status savedPage <> status removed) `shouldBe` [True, True, False]
       isNothing . (.s3Bucket) <$> projectOf tr pid `shouldReturn` True
 
+  it "configurationOverride_handlersReadTheConfiguredSigningKey" \tr -> do
+    now <- getTestTime tr.trTestClock
+    let key = "fixture-reconfigured-signing"
+        body = stripeEvent "unused.configuration-regression" (AE.object [])
+        cfg = tr.trATCtx.config{Config.stripeWebhookSecret = key}
+        configured = tr{trATCtx = tr.trATCtx{Config.config = cfg}}
+    stripeDeliver configured (\_ _ -> pure Nothing) (Just $ stripeSig key now body) body `shouldReturn` ([], 200)
+
   it "billingPlanChange_duplicateEventsQueueOneNoticeButDistinctTransitionsStayDistinct" \tr0 ->
     for_ [StripeFixture, LemonFixture] \provider -> do
       (tr, pid, deliver) <- billingTransitionFixture tr0 provider
@@ -450,7 +458,7 @@ spec = around withTestResources do
     -- An unsigned, malformed, wrong-secret, stale or tampered event changes nothing and calls no one.
     now <- getTestTime tr.trTestClock
     let unpaidEvent = stripeEvent "customer.subscription.updated" (sub "unpaid" "si_new")
-        secret = tr.trATCtx.env.stripeWebhookSecret
+        secret = tr.trATCtx.config.stripeWebhookSecret
     for_ @[] [Nothing, Just "garbage", Just (stripeSig "whsec_wrong" now unpaidEvent), Just (stripeSig secret (addUTCTime (-301) now) unpaidEvent), Just (stripeSig secret now "{}")] \h ->
       stripeDeliver tr noFixture h unpaidEvent `shouldReturn` ([], 400)
     (,) <$> plan <*> ((.subId) <$> project) `shouldReturn` ("GraduatedPricing", Just "sub_new")
@@ -531,7 +539,7 @@ spec = around withTestResources do
     (tr, pid) <- onboarded tr0
     let webhook event = do
           let body = toStrict $ AE.encode $ lsEvent event pid
-              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
           (reqs, _) <- runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just sig) body
           -- No billing-provider call; the plan-change email now goes through the HTTP effect too.
           filter (not . T.isInfixOf "postmarkapp.com" . fst) reqs `shouldBe` []
@@ -550,19 +558,19 @@ spec = around withTestResources do
     -- The subscription_created safety net must not move a subscription already billing one project onto another.
     other <- createTestProject tr "ls-billed-elsewhere"
     let otherBody = toStrict $ AE.encode $ lsEvent "subscription_created" other
-    void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) otherBody :: HMAC.HMAC SHA256)) otherBody
+    void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) otherBody :: HMAC.HMAC SHA256)) otherBody
     (.firstSubItemId) <$> projectOf tr other `shouldReturn` Nothing
     -- A Lemon Squeezy project keeps the locally-derived cycle, with no Stripe call made for it.
     (billingReqs, d) <- billing
     (billingReqs, d.cycleEnd, (.total) <$> d.currentInvoice) `shouldBe` ([], Nothing, Nothing)
     -- Enforced, an unsigned, malformed or wrong-secret event is refused and changes nothing.
-    let enforced = tr{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.lsWebhookSigEnforce = True}}}
+    let enforced = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.lsWebhookSigEnforce = True}}}
         cancel = toStrict $ AE.encode $ lsEvent "subscription_cancelled" pid
         lsSig key = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString key) cancel :: HMAC.HMAC SHA256)
         deliver h = first (filter (not . T.isInfixOf "postmarkapp.com" . fst)) <$> runAsBaseRecordingHTTP enforced (catchError @ServantS.ServerError (Settings.webhookPostH h cancel $> 200) (\_ err -> pure err.errHTTPCode))
     for_ @[] [Nothing, Just "not-hex", Just (lsSig "wrong-secret")] \h -> deliver h `shouldReturn` ([], 400 :: Int)
     plan `shouldReturn` "Test Plan"
-    deliver (Just $ lsSig tr.trATCtx.env.lemonSqueezyWebhookSecret) `shouldReturn` ([], 200)
+    deliver (Just $ lsSig tr.trATCtx.config.lemonSqueezyWebhookSecret) `shouldReturn` ([], 200)
     plan `shouldReturn` "Free"
     (_, cancelled) <- billing
     notice <- banner
@@ -575,7 +583,7 @@ spec = around withTestResources do
     -- first_subscription_item, an expiry nulls it and order_id yet still downgrades, by subscription.
     let lsRaw event typ dataId attrs = do
           let body = toStrict $ AE.encode $ AE.object ["meta" AE..= AE.object ["event_name" AE..= (event :: Text)], "data" AE..= AE.object ["type" AE..= (typ :: Text), "id" AE..= (dataId :: Text), "attributes" AE..= AE.object (("user_email" AE..= ("test@example.com" :: Text)) : attrs)]]
-              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
           snd <$> runAsBaseRecordingHTTP tr (catchError @ServantS.ServerError (Settings.webhookPostH (Just sig) body $> 200) (\_ err -> pure err.errHTTPCode))
     lsRaw "subscription_payment_success" "subscription-invoices" "9098357" ["subscription_id" AE..= (12345 :: Int)] `shouldReturn` (200 :: Int)
     plan `shouldReturn` "Test Plan"
@@ -592,7 +600,7 @@ spec = around withTestResources do
   it "billing webhooks refuse every event when their signing secret is unset" \tr0 -> do
     pid <- createTestProject tr0 "webhook-empty-secret"
     now <- getTestTime tr0.trTestClock
-    let tr = tr0{trATCtx = tr0.trATCtx{Config.env = tr0.trATCtx.env{Config.stripeWebhookSecret = "", Config.lemonSqueezyWebhookSecret = ""}}}
+    let tr = tr0{trATCtx = tr0.trATCtx{Config.config = tr0.trATCtx.config{Config.stripeWebhookSecret = "", Config.lemonSqueezyWebhookSecret = ""}}}
         checkout = stripeEvent "checkout.session.completed" $ AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_forged" :: Text), "customer" AE..= ("cus_forged" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["settles_invoices" AE..= ("in_victim" :: Text)]]
         created = toStrict $ AE.encode $ lsEvent "subscription_created" pid
         lsForged = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac ("" :: ByteString) created :: HMAC.HMAC SHA256)
@@ -824,7 +832,7 @@ noticeOf pid tr noticeId = elementsWith ["id=\"" <> noticeId <> "\""] <$> settin
 
 
 realS3Form :: TestResources -> Projects.ProjectS3Bucket
-realS3Form tr = let env = tr.trATCtx.env in Projects.ProjectS3Bucket{accessKey = env.s3AccessKey, secretKey = env.s3SecretKey, region = env.s3Region, bucket = env.s3Bucket, endpointUrl = env.s3Endpoint}
+realS3Form tr = let env = tr.trATCtx.config in Projects.ProjectS3Bucket{accessKey = env.s3AccessKey, secretKey = env.s3SecretKey, region = env.s3Region, bucket = env.s3Bucket, endpointUrl = env.s3Endpoint}
 
 
 firstMonitor :: Monitors.AlertUpsertForm
@@ -872,7 +880,7 @@ billingTransitionFixture tr0 provider = do
     LemonFixture -> Projects.updateProjectPricing pid (Projects.PlanName "Startup") (Projects.SubId "12345") (Projects.SubItemId "111") (Projects.OrderId "67890")
   let app = tr.trATCtx
       cfg = app.config{Config.smtpHost = "", Config.postmarkToken = "fixture-token", Config.stripeWebhookSecret = "fixture-stripe-signing", Config.lemonSqueezyWebhookSecret = "fixture-lemon-signing", Config.lsWebhookSigEnforce = True}
-      sealed = tr{trATCtx = app{Config.env = cfg, Config.config = cfg}}
+      sealed = tr{trATCtx = app{Config.config = cfg}}
       deliver upgraded = do
         now <- getTestTime tr.trTestClock
         (requests, response) <-
@@ -915,7 +923,7 @@ stripeWebhook :: TestResources -> (Options -> String -> IO (Maybe LByteString)) 
 stripeWebhook tr responses eventType obj = do
   now <- getTestTime tr.trTestClock
   let body = stripeEvent eventType obj
-  stripeDeliver tr responses (Just $ stripeSig tr.trATCtx.env.stripeWebhookSecret now body) body
+  stripeDeliver tr responses (Just $ stripeSig tr.trATCtx.config.stripeWebhookSecret now body) body
 
 
 -- | POST @body@ with the Stripe-Signature header @sigHeader@, answering Stripe calls from

@@ -987,7 +987,7 @@ evaluateSignals pid = do
                 , "For each conversation below, decide whether the signal applies. Answer with JSON only: an array of {\"key\": string, \"match\": boolean, \"reason\": one short sentence}."
                 ]
               <> ["<conversation key=\"" <> c.key <> "\">\n" <> M.findWithDefault "" c.key texts <> "\n</conversation>" | c <- todo]
-      reply <- ELLM.callLLM ctx.env.openaiSmallModel prompt ctx.env.openaiApiKey
+      reply <- ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey
       case first JudgeCallFailed reply >>= first JudgeUnparseable . parseVerdicts of
         Left err -> Log.logAttention "LLM signal evaluation failed" (AE.object ["signal" AE..= sig.id, "error" AE..= show @Text err])
         Right verdicts -> do

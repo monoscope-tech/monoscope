@@ -455,6 +455,18 @@ This is durable notification intent, not an external delivery receipt. Existing 
 Checkout/replacement and payment-failure notifications still follow their existing paths; they are not claimed as migrated by this slice.
 The Stripe best-practices skill's billing guidance was read for this review. No provider API or SDK version was changed.
 
+## One configuration authority
+
+`AuthContext` stored independent `env` and `config` values. Production constructed them from the same input, but record overrides could change one while handlers read the other.
+The signing-key regression changes `config.stripeWebhookSecret`, signs a request with that key, and exercises the real Stripe handler with recorded HTTP.
+It failed before consolidation with HTTP 400 instead of 200.
+
+`config` is now the only stored `EnvConfig`; readers and overrides use it directly. There is no compatibility field or synchronization rule.
+The test fixture also keeps one configuration value, including its existing test-specific overrides.
+This removes two production lines and one fixture-construction line; the handler regression adds eight test lines.
+The source watcher compiles and starts the server. The signing-key regression, all 24 billing examples, and all 8 Slack examples pass; source lint and formatting pass.
+Two review rounds found no remaining duplicated configuration authority, compatibility adapter, or behavior moved into client code. The final full suite remains required because the shared test fixture changed.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -472,7 +484,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Configuration authority | `AuthContext` stores both `env` and `config` as independent `EnvConfig` values; callers and test overrides choose different copies. | Reproduce a configured signing-key override that its handler does not observe, then consolidate the source. |
+| CLI chunked search | `ChunkMerge` stores `stopped`, `more`, and `cur` independently while an IORef carries a sequential fold. | Check cursor and stopping boundaries through the CLI entry point before choosing a smaller representation. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

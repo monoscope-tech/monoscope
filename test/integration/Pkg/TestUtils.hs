@@ -974,7 +974,6 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   geoDb <- GeoIP2.openGeoDB "test/fixtures/GeoIP2-City-Test.mmdb"
   let atAuthCtx =
         AuthContext
-          envConfig
           httpManager
           scrapeManager
           probeManager

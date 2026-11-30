@@ -567,7 +567,7 @@ queryRowsToText = map (map valueToText . V.toList) . V.toList
 -- Process a single dashboard variable recursively.
 processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
 processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
       paramsMap = Map.fromList allParams
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
@@ -757,7 +757,7 @@ prefillFor hxRequest = if isJust hxRequest then WidgetsFetchThemselves else Pref
 -- signed one with their own @const-*@) and only a @project_id@ substring check stood in the way.
 authorizeClientSql :: Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx ()
 authorizeClientSql pid params sql rollup sig = when (isJust $ nonEmptyT sql <|> nonEmptyT rollup) do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
 
 
@@ -773,7 +773,7 @@ authorizeClientWidget pid params w = do
 
 processWidget :: Prefill -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
 processWidget prefill pid now timeRange allParams widgetBase = do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (sinceStr, fromDStr, toDStr) = timeRange
       (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
       -- A logs widget bakes its query into <log-list>'s fetch URL, and
@@ -2701,7 +2701,7 @@ processDashWidgets prefill pid dashId now timeParams paramsWithConstants widgets
   appCtx <- ask @AuthContext
   pooledForConcurrently widgets (processWidget prefill pid now timeParams paramsWithConstants . (#_dashboardId ?~ dashId.toText))
     >>= populateWidgetAlertStatuses
-    >>= mapM (Widget.stampPngUrl appCtx.env.apiKeyEncryptionSecretKey appCtx.config.hostUrl pid sinceStr fromDStr toDStr)
+    >>= mapM (Widget.stampPngUrl appCtx.config.apiKeyEncryptionSecretKey appCtx.config.hostUrl pid sinceStr fromDStr toDStr)
   where
     (sinceStr, fromDStr, toDStr) = timeParams
     populateWidgetAlertStatuses renderedWidgets

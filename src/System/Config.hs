@@ -472,8 +472,7 @@ type CodeBlobKey = (DeriveUtils.UUIDId "github_credential", Text, Maybe Text, Te
 
 
 data AuthContext = AuthContext
-  { env :: EnvConfig
-  , httpManager :: HC.Manager
+  { httpManager :: HC.Manager
   -- ^ Traced, pooled TLS for every outbound call that names no other manager: S3 and the HTTP effect.
   , scrapeManager :: HC.Manager
   -- ^ Prometheus scrapes: pooled, 10s timeout.
@@ -706,7 +705,6 @@ configToEnv config = do
       , hasqlJobsPool
       , hasqlTimefusionPool
       , hasqlTimefusionUsesPgTypes = False -- prod TF is a real TimeFusion: bare text→Variant
-      , env = config
       , httpManager
       , scrapeManager
       , probeManager

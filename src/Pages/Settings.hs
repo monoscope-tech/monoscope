@@ -1005,10 +1005,10 @@ notificationsTestPostH pid TestForm{..} = do
   Log.logTrace "Sending test notification" (channel, pid, issueType)
 
   let projectUrl = urls.homeGet pid
-      issuesUrl = hostPath appCtx.env.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []
+      issuesUrl = hostPath appCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []
       testTemplate
         | Just mk <- lookup issueType [("runtime_exception", ET.runtimeErrorsEmail), ("escalating_errors", ET.escalatingErrorsEmail), ("regressed_errors", ET.regressedErrorsEmail), ("error_spike", ET.errorSpikesEmail)] =
-            mk project.title (hostPath appCtx.env.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
+            mk project.title (hostPath appCtx.config.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
         | otherwise = ET.anomalyEndpointEmail "Test User" project.title issuesUrl [ET.EndpointAlertRow "GET /api/v1/test" (Just "api.example.com") (Just "api-service") (Just "production")]
       sendTestEmail email = let (subj, html) = testTemplate; subj' = "[Test] " <> subj in sendRenderedEmail email subj' (ET.renderEmail subj' html)
 
@@ -1190,7 +1190,7 @@ requireWebhookSecret provider secret = when (T.null secret) do
 
 webhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 webhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
   requireWebhookSecret "lemon_squeezy" envConfig.lemonSqueezyWebhookSecret
   let secret = encodeUtf8 envConfig.lemonSqueezyWebhookSecret
       sigValid = maybe False (\h -> verifyLemonSqueezySignature h rawBody secret) sigHeaderM
@@ -1737,7 +1737,7 @@ jsonField k = parseMaybe (AE.withObject "" (AE..: k))
 
 stripeWebhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 stripeWebhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
   requireWebhookSecret "stripe" envConfig.stripeWebhookSecret
   now <- Time.currentTime
   case sigHeaderM of

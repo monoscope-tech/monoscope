@@ -488,7 +488,7 @@ redrawReview conn ref run = runErrorNoCallStack @Text do
   includeEvidence <- any (\s -> s.owner == run.owner && s.repo == run.repo && s.includeEvidence) <$> Reviews.repositorySettings run.projectId
   -- Runs finished before their address was kept link to the repository's review settings instead.
   let runUrl = fromMaybe (hostPath ctx.config.hostUrl (urls.codeMappingsSettings run.projectId Nothing)) run.reviewUrl
-  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.env.apiKeyEncryptionSecretKey run)} result)
+  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.config.apiKeyEncryptionSecretKey run)} result)
 
 
 -- | The signed "Did the proof get it right?" link for one answer.
@@ -931,7 +931,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               current <- require =<< Git.getPullRequest conn ref run.number
               unless (sameRevision pr current) $ throwError $ ReviewFailure "PR changed before publication"
               void $ require . first AI.toolDenialMessage =<< AI.authorizeRunOperation context Catalog.ExternalPublication
-              secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+              secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
               let runUrl = hostPath cfg.hostUrl (urls.aiRoutineRunGet run.projectId context.rootId Nothing)
                   body = reviewMarker run <> "\n" <> renderReview cfg.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink cfg.hostUrl secret run)} result
                   comment = Catalog.ReviewComment run.id body
@@ -1134,7 +1134,7 @@ serviceSelector item = T.intercalate " and " $ ["resource.service.name == " <> d
 evidencePng :: (Log.Log :> es, Reader AuthContext :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Evidence -> Eff es (Maybe Text)
 evidencePng pid from until item = do
   ctx <- ask @AuthContext
-  join <$> forM (evidenceWidget from until item) \widget -> Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just $ toText $ iso8601Show from) (Just $ toText $ iso8601Show until)
+  join <$> forM (evidenceWidget from until item) \widget -> Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just $ toText $ iso8601Show from) (Just $ toText $ iso8601Show until)
 
 
 proofLink :: AuthContext -> Reviews.ReviewRun -> Reviews.ProofSide -> ProofLink
@@ -1154,7 +1154,7 @@ proofLink ctx run proof =
   where
     url asset =
       let file = Reviews.ProofFile proof.key proof.side asset
-       in hostPath ctx.config.hostUrl $ proofMediaPath run.projectId run.id file $ Widget.signWidgetUrl ctx.env.apiKeyEncryptionSecretKey run.projectId (Reviews.proofSignedPath run.id file)
+       in hostPath ctx.config.hostUrl $ proofMediaPath run.projectId run.id file $ Widget.signWidgetUrl ctx.config.apiKeyEncryptionSecretKey run.projectId (Reviews.proofSignedPath run.id file)
 
 
 -- | Where a review is read. GitHub shows production detail only when the repository opts in, and
@@ -1551,7 +1551,7 @@ publishIssueFix pid fid = do
           Just (GitSync.PersonalToken token) -> Just (token, Publication.uploadCredential $ GitSync.PersonalToken token)
           (Nothing; Just GitSync.AppInstallation{}) -> Nothing
     installation <- ExceptT $ first TokenUnavailable <$> GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
-    let signed asset = hostPath cfg.hostUrl $ fixMediaPath pid fid asset $ Widget.signWidgetUrl ctx.env.apiKeyEncryptionSecretKey pid (Fixes.fixMediaSignedPath fid asset)
+    let signed asset = hostPath cfg.hostUrl $ fixMediaPath pid fid asset $ Widget.signWidgetUrl ctx.config.apiKeyEncryptionSecretKey pid (Fixes.fixMediaSignedPath fid asset)
         linked = Publication.installationCredential installation $ Publication.MediaUrls (signed Artifacts.Video) (signed Artifacts.Cause)
         authorize _ = maybe (Left Publication.AccessRevoked) (const $ Right ()) <$> Fixes.publicationForUser pid fid owner
         record (receipt :: Publication.Receipt) =

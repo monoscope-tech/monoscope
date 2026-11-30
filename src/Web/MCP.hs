@@ -183,7 +183,7 @@ allTools spec nlSearch =
                   $issueJson
                   </issue>
                   |]
-          ELLM.callLLM authCtx.env.openaiModel prompt authCtx.env.openaiApiKey >>= \case
+          ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey >>= \case
             Left err -> pure $ toolError ("LLM call failed: " <> err)
             Right analysis -> pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 

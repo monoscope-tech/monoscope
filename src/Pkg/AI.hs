@@ -1519,7 +1519,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
         Log.logTrace "AI requesting tool" (AE.object ["iteration" AE..= step.iteration, "tool" AE..= LLM.toolFunctionName (LLM.toolCallFunction tool)])
         record $ Investigations.ToolStarted step.iteration tool
         let callFunction = LLM.toolCallFunction tool
-        capture <- ELLM.capturesContent . (.env.otelInstrumentationGenaiCaptureContent) <$> Reader.ask @Config.AuthContext
+        capture <- ELLM.capturesContent . (.config.otelInstrumentationGenaiCaptureContent) <$> Reader.ask @Config.AuthContext
         outcome <- withSpanKind Internal ("execute_tool " <> LLM.toolFunctionName callFunction) ([("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", OA.toAttribute $ LLM.toolFunctionName callFunction), ("gen_ai.tool.call.id", OA.toAttribute $ LLM.toolCallId tool)] <> [("gen_ai.tool.call.arguments", OA.toAttribute $ encodeText $ LLM.toolFunctionArguments callFunction) | capture]) \sp -> do
           outcome <- executeToolAt turn config{timeRange = step.timeRange} tool
           outcome <$ case outcome of

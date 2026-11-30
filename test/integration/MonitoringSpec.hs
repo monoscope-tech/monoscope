@@ -1633,7 +1633,7 @@ spec = describe "Monitoring" do
 
     it "proactiveIncident_reconcilesAnAmbiguousReportWithoutRepeatingTheModelOrReply" \tr -> do
       update <- setupWithIssue tr
-      let resources = tr{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.slackAppId = "A_TEST"}}}
+      let resources = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.slackAppId = "A_TEST"}}}
           run :: ATBackgroundCtx a -> IO a
           run = runTestBgNoReset resources
       setupLinkedSlackData tr testPid "T1"
@@ -1973,7 +1973,7 @@ timestamp = maybe (fail "invalid fixture timestamp") pure . I.slackTimestamp
 
 
 slackAppResources :: TestResources -> TestResources
-slackAppResources tr = tr{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.slackAppId = "A_TEST"}}}
+slackAppResources tr = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.slackAppId = "A_TEST"}}}
 
 
 historyPage :: [AE.Value] -> Maybe Text -> AE.Value

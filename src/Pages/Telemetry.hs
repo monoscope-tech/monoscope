@@ -468,7 +468,7 @@ metricsOverViewGetH pid tabM fromM toM sinceM sourceM prefixM cursorM expandM la
 
 dataPointCountsGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DataPointCounts)
 dataPointCountsGetH pid fromM toM sinceM = do
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   void $ Projects.sessionAndProject pid
   now <- Time.currentTime
   -- An absolute range can still arrive with one end missing. 'CatalogWithCounts' takes a
@@ -568,7 +568,7 @@ linkList_ headerM rows = do
 metricExemplarsGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricExemplarsGet)
 metricExemplarsGetH pid metricName fromM toM sinceM = do
   void $ Projects.sessionAndProject pid
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   now <- Time.currentTime
   let (fromD, toD, _) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
   exemplars <- Telemetry.metricExemplars pid (Telemetry.ExemplarsOfMetric metricName) (fromMaybe (addUTCTime (-3600) now) fromD, fromMaybe now toD) exemplarPageSize
@@ -598,7 +598,7 @@ exemplarValueText x = show @Text x.point.value <> (if x.metricUnit == "" then ""
 relatedMetricsGetH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (RespHeaders RelatedMetrics)
 relatedMetricsGetH pid rdId timestamp = withSpan_ "log-explorer.related-metrics" [] do
   void $ Projects.sessionAndProject pid
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   Telemetry.otelRecordByProjectAndId pid timestamp rdId >>= \case
     Nothing -> addRespHeaders RelatedRecordMissing
     Just record -> do
@@ -623,7 +623,7 @@ metricBreakdownGetH pid metricName label = metricFragmentH pid metricName Nothin
 -- Trace handler
 traceH :: Projects.ProjectId -> Text -> Maybe UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> ATAuthCtx (RespHeaders TraceDetailsGet)
 traceH pid trId timestamp spanIdM nav embedM spansM = do
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   let embedded = isJust embedM
       loaded = fromMaybe Telemetry.defaultTraceSpanPage spansM
       -- Span lookup is not span rendering: nav has to FIND one span by id, so

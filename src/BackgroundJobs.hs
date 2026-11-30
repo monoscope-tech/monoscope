@@ -220,11 +220,11 @@ enqueueAIRoutine ctx routineId at = enqueueAt ctx at [Jobs.AIRoutineRun routineI
 
 -- | URL for a project's main view.
 projectUrl :: Config.AuthContext -> Projects.ProjectId -> Text
-projectUrl ctx pid = hostPath ctx.env.hostUrl $ urls.homeGet pid
+projectUrl ctx pid = hostPath ctx.config.hostUrl $ urls.homeGet pid
 
 
 issuePageUrl :: Config.AuthContext -> Projects.ProjectId -> Issues.IssueId -> Text
-issuePageUrl ctx pid iid = hostPath ctx.env.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+issuePageUrl ctx pid iid = hostPath ctx.config.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
 
 
 widgetMonitorUrl :: Text -> Monitors.QueryMonitor -> Maybe Text
@@ -262,7 +262,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         -- Invitees usually have no Auth0 identity yet: send them to /login with
         -- signup + email hints so they land on the sign-up tab, pre-filled.
         let enc = decodeUtf8 . urlEncode True . encodeUtf8
-            inviteUrl = authCtx.env.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc (urls.homeGet projectId)
+            inviteUrl = authCtx.config.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc (urls.homeGet projectId)
         recipients <- Projects.projectEmailRecipients projectId [reciever]
         forM_ recipients \to -> renderAndSend to (ET.projectInviteEmail user.firstName projectTitle' inviteUrl)
     SlackConnectSync pid create -> void $ Integrations.syncProjectSlackConnect authCtx.config pid create Nothing
@@ -295,7 +295,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           let (issueTitle, issuePath) = case issueM of
                 Just issue -> (issue.title, (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing)
                 Nothing -> (err.errorType <> ": " <> err.message, (urls.issues pid).detailHashGet err.hash Nothing Nothing Nothing Nothing Nothing)
-              issueUrl = hostPath authCtx.env.hostUrl issuePath
+              issueUrl = hostPath authCtx.config.hostUrl issuePath
           recipients <- Projects.projectEmailRecipients pid [userEmail]
           forM_ recipients \to -> renderAndSend to (ET.issueAssignedEmail userName project.title issueTitle issueUrl err.errorType err.message)
         -- The error exists but belongs to a different project than the job names. That is
@@ -454,7 +454,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
                     )
                     `withException` \(_ :: SomeException) -> void (Issues.completeRun context $ Issues.FailedResult $ Issues.RunFailure "Incident investigation worker stopped before recording its result." Issues.RunOnly)
                 now <- Time.currentTime
-                Incidents.queueIncidentReport now authCtx.env.hostUrl pid eventId rootId execution.id
+                Incidents.queueIncidentReport now authCtx.config.hostUrl pid eventId rootId execution.id
       when (isNothing acquired) $ throwIO $ CE.ErrorCall "Another investigation is using this incident thread."
 
     analyzeRepository :: Projects.ProjectId -> GitSync.RepositoryId -> ATBackgroundCtx ()
@@ -598,10 +598,10 @@ deliverReport authCtx routine templateKey (from, to) digest = do
       tz = fromMaybe TZ.utcTZ $ TZ.tzByName $ encodeUtf8 routine.timezone
       day fmt = toText . formatTime defaultTimeLocale fmt . TZ.utcToLocalTimeTZ tz
       period = (if diffUTCTime to from <= nominalDay then day "%a %-d %b %Y" to else day "%-d %b" from <> " – " <> day "%-d %b %Y" to) <> " · " <> routine.timezone
-  items <- AI.reportItems authCtx.env.apiKeyEncryptionSecretKey authCtx.env.hostUrl pid digest
+  items <- AI.reportItems authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid digest
   let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
       body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
-      reportUrl = hostPath authCtx.env.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
+      reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
   -- Home highlights are a side channel: failing to write them must not hold back the report itself.
   whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
     Log.logAttention "Report highlights not saved" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId, "error" AE..= displayException e])
@@ -869,7 +869,7 @@ sendTrialEndingReminder authCtx pid scheduledDaysLeft =
                   let actualDaysLeft =
                         maybe scheduledDaysLeft (\epoch -> max 0 $ ceiling $ (fromIntegral epoch - utcTimeToPOSIXSeconds now :: POSIXTime) / 86400) trialEnd
                   users <- Projects.usersByProjectId pid
-                  let mail = ET.trialEndingEmail project.title actualDaysLeft (hostPath authCtx.env.hostUrl $ urls.manageBillingGet pid)
+                  let mail = ET.trialEndingEmail project.title actualDaysLeft (hostPath authCtx.config.hostUrl $ urls.manageBillingGet pid)
                   forM_ users \u -> whenLeftM_ (tryAny $ renderAndSend (CI.original u.email) mail) \e ->
                     Log.logAttention "TrialEndingReminder: email send failed" (pid.toText, CI.original u.email, displayException e)
                 _ -> Log.logInfo "TrialEndingReminder: sub not trialing, skipping" (pid.toText, scheduledDaysLeft, subId, status)
@@ -1590,7 +1590,7 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
       let attrs = Map.fromList [("seen", AE.toJSON seen), ("kept", AE.toJSON kept), ("limit", AE.toJSON limit), ("payment_plan", AE.String project.paymentPlan)]
       insertSystemLog ctx.hasqlTimefusionUsesPgTypes $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
       users <- Projects.usersByProjectId pid
-      let mail = ET.freeTierUsageEmail project.title (hostPath ctx.env.hostUrl $ urls.manageBillingGet pid) seen kept limit n
+      let mail = ET.freeTierUsageEmail project.title (hostPath ctx.config.hostUrl $ urls.manageBillingGet pid) seen kept limit n
       forM_ users \user -> renderAndSend (CI.original user.email) mail
 
 
@@ -1777,7 +1777,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
 
 trendChartUrl :: Log :> es => Config.AuthContext -> Projects.ProjectId -> Widget.Widget -> Text -> Text -> Eff es (Maybe Text)
 trendChartUrl ctx pid widget fromTxt toTxt =
-  Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
+  Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
 
 
 -- | A Slack image is fetched after its message is sent, so the PNG endpoint
@@ -2026,7 +2026,7 @@ runNotificationDigest _scheduledTime = do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
               summary = unlines ["• [" <> reason <> "] " <> title | (_, reason, title) <- take 10 rows]
               subj = "[" <> project.title <> "] " <> show (length rows) <> " batched notifications"
-              url = hostPath ctx.env.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
+              url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
           Log.logInfo "notification_digest_flushing"
             $ AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "url" AE..= url]
           -- Email-only delivery today; Slack/Discord templates TBD.
@@ -3140,8 +3140,8 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
     Just p -> do
       targetTeams <- ProjectMembers.teamsOrEveryone monitor.projectId monitor.teams
       installation <- Integrations.getProjectSlackData monitor.projectId
-      let widgetUrlM = widgetMonitorUrl appCtx.env.hostUrl monitor
-          monitorUrl = fromMaybe (hostPath appCtx.env.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
+      let widgetUrlM = widgetMonitorUrl appCtx.config.hostUrl monitor
+          monitorUrl = fromMaybe (hostPath appCtx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
           chartMins = clamp (15, 240) (4 * monitor.checkIntervalMins)
           chartFrom = addUTCTime (negate $ fromIntegral (chartMins * 60)) observedAt
           destinations = slackDestinations installation targetTeams
@@ -3511,7 +3511,7 @@ runHostRetentionSweep authCtx pid = do
     projectM <- Projects.projectById pid
     whenJust projectM \project -> unless authCtx.config.pauseNotifications do
       users <- Projects.usersByProjectId pid
-      let catalogUrl = hostPath authCtx.env.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      let catalogUrl = hostPath authCtx.config.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       forM_ users \u -> renderAndSend (CI.original u.email) (ET.hostsUnarchivedEmail u.firstName project.title catalogUrl unarchived)
 
 
@@ -3577,7 +3577,7 @@ sendNewEndpointAlerts pid alertHash candidates = do
           teamM <- ProjectMembers.getEveryoneTeam pid
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.env.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
+            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
 
 
 -- | Announce the new endpoints template discovery has just confirmed are
@@ -5210,7 +5210,7 @@ recordMonitorDataGap monitor at reason = do
   ctx <- ask @Config.AuthContext
   let initial = def @Monitors.SustainedState
       source = Incidents.MonitorIncident monitor.id
-      monitorUrl = fromMaybe (hostPath ctx.env.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.env.hostUrl monitor
+      monitorUrl = fromMaybe (hostPath ctx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.config.hostUrl monitor
       suppressed = ctx.config.pauseNotifications || maybe False (> at) monitor.mutedUntil || maybe False (monitor.notificationCount >=) monitor.stopAfterCount
   committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
     HI.RowsAffected changed <-
@@ -5543,7 +5543,7 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
     let issue = (fresh :: Issues.Issue){Issues.id = persisted}
     whenJust projectM \project -> do
       chartUrl <- patternVolumeChartUrl authCtx pid (Map.findWithDefault [] (lpRate.sourceField, lpRate.patternHash) volumes) sr.mean scheduledTime
-      let issueUrl = hostPath authCtx.env.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+      let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
           changePct = if sr.mean > 0 then (sr.currentRate - sr.mean) / sr.mean * 100 else 0
           rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
           alert = LogPatternRateChangeAlert rateChange
@@ -5590,7 +5590,7 @@ processNewLogPatterns pid authCtx = do
           Issues.insertIssue issue
           Log.logInfo "Created issue for new log pattern" (pid, lp.id, issue.id)
           whenJust projectM \project -> do
-            let issueUrl = hostPath authCtx.env.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+            let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
                 (subj, html) = ET.logPatternEmail project.title alert
             void $ notifyIssue mempty issue project newPatternCooldownHours "log_pattern" (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl subj html

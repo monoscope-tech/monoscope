@@ -3051,7 +3051,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     for_ [T.replace "sig=" "sig=0" link.preview, T.replace testPid.toText otherPid.toText link.preview, T.replace "proof-1-head.gif" "proof-1-base.gif" link.preview] \forged ->
       (H.statusCode . (.simpleStatus) <$> fetch forged) `shouldReturn` 403
     -- proofRating_recordsTheAuthorsVerdict: the comment's signed Yes and No links rate the review; a forged one is refused.
-    let rateUrl r = proofRatingPath testPid run.id r $ Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid (Reviews.ratingSignedPath run.id r)
+    let rateUrl r = proofRatingPath testPid run.id r $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid (Reviews.ratingSignedPath run.id r)
     (H.statusCode . (.simpleStatus) <$> fetch (T.replace "sig=" "sig=0" $ rateUrl Reviews.Down)) `shouldReturn` 403
     (H.statusCode . (.simpleStatus) <$> fetch (T.replace "/up?" "/down?" $ rateUrl Reviews.Up)) `shouldReturn` 403
     -- Opening the link only asks: mail scanners and unfurlers open every link, so the button POSTs.
@@ -3862,7 +3862,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       when (item.key == "query-1") do
         pngs <- forM [2, 3 :: Int] \count -> do
           let encoded = jsonText widget{Widget.dataset = Just (def :: Widget.WidgetDataset){Widget.source = AE.toJSON ([[AE.String "events"], [AE.toJSON count]] :: [[AE.Value]])}}
-              signature = Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey reviewPid encoded
+              signature = Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey reviewPid encoded
           bytes <- getResponse <$> toBaseServantResponse tr (Routes.widgetPngGetH reviewPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just signature) [])
           LBS.take 8 bytes `shouldBe` "\137PNG\r\n\26\n"
           pure bytes
@@ -3877,7 +3877,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     expectedChart <-
       runQueryEffect tr
         $ Widget.widgetPngUrl
-          tr.trATCtx.env.apiKeyEncryptionSecretKey
+          tr.trATCtx.config.apiKeyEncryptionSecretKey
           cfg.hostUrl
           reviewPid
           (def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "Observed service events", Widget.query = Just "resource.service.name == \"test-service\" and timestamp >= \"2024-12-25T00:00:00Z\" AND timestamp <= \"2025-01-01T00:00:00Z\" | summarize events = count() by bin_auto(timestamp)", Widget.timeFrom = Just "2024-12-25T00:00:00.000000Z", Widget.timeTo = Just "2025-01-01T00:00:00.000000Z", Widget.pngProfile = Just Widget.PngSlack})

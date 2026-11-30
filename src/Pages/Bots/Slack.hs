@@ -73,7 +73,7 @@ import Servant.API (Header)
 import Servant.API qualified as Servant
 import Servant.API.ResponseHeaders (Headers, addHeader)
 import Servant.Server (ServerError (errBody), err400, err401, err403, err409, err503)
-import System.Config (AuthContext (config, env, pool), EnvConfig (..))
+import System.Config (AuthContext (config, pool), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB, ProjectToolCtx, RespHeaders, addRespHeaders)
 import UnliftIO (timeout, withRunInIO)
@@ -172,7 +172,7 @@ startInstallGetH pid onboarding = do
   stateId <- UUIDId <$> UUID.genUUID
   allowed <- Integrations.createSlackInstall stateId sess.user.id pid onboarding
   unless allowed $ throwError err403
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let params =
         [ ("client_id", envCfg.slackClientId)
         , ("scope", "assistant:write,chat:write,commands,incoming-webhook,files:write,app_mentions:read,channels:read,groups:read,im:read,mpim:read,channels:history,groups:history,im:history,mpim:history,chat:write.public")
@@ -190,7 +190,7 @@ startEvidenceGetH pid slackUser = do
   verifier <- Integrations.newSlackPKCE
   allowed <- Integrations.createSlackEvidenceConsent stateId sess.user.id pid slackUser verifier
   unless allowed $ refuse EvidenceNeedsLinkedAccount
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let params =
         [ ("client_id", envCfg.slackClientId)
         , ("scope", T.intercalate "," Integrations.slackEvidenceScopes)
@@ -269,7 +269,7 @@ linkProjectGetH slack_code stateM = do
     linkWorkspace installer install code = do
       let pid = install.projectId
           bwconf = (def :: BWConfig){pageTitle = "Slack app installed"}
-      envCfg <- asks env
+      envCfg <- asks @AuthContext (.config)
       pool <- asks pool
       token <- exchangeCodeForToken envCfg.slackClientId envCfg.slackClientSecret envCfg.slackRedirectUri code
       project <- Projects.projectById pid
@@ -341,7 +341,7 @@ slackInteractionsHWithTools projectTools interaction = do
           traceResp $ textResp "modal opened"
         _
           | T.strip interaction.text == "search connect" ->
-              traceResp $ ephemeralResp $ "<" <> hostPath authCtx.env.hostUrl (urls.slackEvidenceGet principal.projectId interaction.user_id) <> "|Connect your own Slack search access>. Use `" <> interaction.command <> " search disconnect` to remove it. This connection belongs to your account."
+              traceResp $ ephemeralResp $ "<" <> hostPath authCtx.config.hostUrl (urls.slackEvidenceGet principal.projectId interaction.user_id) <> "|Connect your own Slack search access>. Use `" <> interaction.command <> " search disconnect` to remove it. This connection belongs to your account."
         _ | T.strip interaction.text == "search disconnect" -> do
           Integrations.revokeSlackEvidence principal.projectId principal.userId
           traceResp $ ephemeralResp "Your Slack search access is disconnected. The project's Slack app remains connected."
@@ -362,18 +362,18 @@ slackInteractionsHWithTools projectTools interaction = do
           traceResp
             $ ephemeralResp
             $ if enabled
-              then "Incident investigations are enabled for this channel. New installations start in Observe. Review the policy and run history: " <> hostPath authCtx.env.hostUrl (urls.aiThreadGet principal.projectId conversation Nothing)
+              then "Incident investigations are enabled for this channel. New installations start in Observe. Review the policy and run history: " <> hostPath authCtx.config.hostUrl (urls.aiThreadGet principal.projectId conversation Nothing)
               else "Incident investigations are paused for this channel."
         _ ->
           Issues.getEventRoutine principal.projectId Issues.EventSlackMessage >>= \case
-            Nothing -> traceResp $ ephemeralResp $ "Ask a project editor to activate or resume Slack investigation in AI routines: " <> hostPath authCtx.env.hostUrl (urls.aiRoutinesGet principal.projectId)
+            Nothing -> traceResp $ ephemeralResp $ "Ask a project editor to activate or resume Slack investigation in AI routines: " <> hostPath authCtx.config.hostUrl (urls.aiRoutinesGet principal.projectId)
             Just routine -> do
               AI.requireAgentAccess access principal.projectId
               let convId = Issues.slackCommandConversationId principal.projectId interaction.team_id interaction.channel_id interaction.trigger_id
               origin <- either (refuse . CommandOriginInvalid) pure $ Issues.commandOrigin interaction.team_id interaction.channel_id interaction.user_id
               execution <- BgJobs.startCommand routine origin convId principal.userId interaction.text >>= maybe (refuse CommandNotAdmitted) pure
               let status = if execution.status == Issues.RunRunning then botEmoji EmojiSearch <> " Analyzing your query..." else "This request has ended. Its result and history are retained."
-              traceResp $ textResp $ status <> "\n<" <> hostPath authCtx.env.hostUrl (urls.aiRoutineRunGet principal.projectId execution.id Nothing) <> "|View run and review actions>"
+              traceResp $ textResp $ status <> "\n<" <> hostPath authCtx.config.hostUrl (urls.aiRoutineRunGet principal.projectId execution.id Nothing) <> "|View run and review actions>"
   where
     ephemeralResp :: Text -> AE.Value
     ephemeralResp msg = AE.object ["response_type" AE..= ("ephemeral" :: Text), "text" AE..= msg]
@@ -489,7 +489,7 @@ slackActionsH action = do
   case wire ^? key "type" . _String of
     Just "message_action" -> do
       shortcut <- either (const $ throwError err400) pure $ AE.parseEither (AE.parseJSON @SlackMessageShortcut) wire
-      envCfg <- asks env
+      envCfg <- asks @AuthContext (.config)
       let message = shortcutMessage shortcut
           event =
             SlackEvent
@@ -525,7 +525,7 @@ slackActionsH action = do
 
     dashboardActionsH :: SlackAction -> ATBaseCtx AE.Value
     dashboardActionsH slackAction = do
-      envCfg <- asks env
+      envCfg <- asks @AuthContext (.config)
       context <- either (const $ refuse DashboardContextLost) pure $ AE.eitherDecode @SlackDashboardContext $ encodeUtf8 slackAction.view.private_metadata
       team <- maybe (throwError err403) pure slackAction.team
       unless (context.userId == slackAction.user.id && not (T.null context.channelId)) $ throwError err403
@@ -908,7 +908,7 @@ classifySlackEvent workspaceId wire = do
 -- timestamps are bounded to five minutes; the digest comparison is constant-time.
 requireSlackSignature :: ByteString -> Maybe Text -> Maybe Text -> ATBaseCtx ()
 requireSlackSignature body timestamp signature = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   when (T.null envCfg.slackSigningSecret) $ throwError err503
   now <- Time.currentTime
   unless (verify envCfg.slackSigningSecret now) $ throwError err401
@@ -1010,7 +1010,7 @@ processSlackEventWithTools projectTools receiptId =
           let process = Slack.withRateLimits team_id do
                 stillPending <- Hasql.interpOne @(HI.OneColumn Bool) [HI.sql|SELECT TRUE FROM apis.slack_events WHERE id = #{receiptId} AND processed_at IS NULL|]
                 when (isJust stillPending) do
-                  envCfg <- asks env
+                  envCfg <- asks @AuthContext (.config)
                   Investigations.captureReplyPublication envCfg.slackAppId receiptId
                   observedProgress <- Investigations.captureProgress envCfg.slackAppId receiptId
                   for_ observedProgress $ \(target, timestamp) ->
@@ -1327,12 +1327,12 @@ runCommandWithTools projectTools context = do
     Investigations.loadReplyBatch target
       >>= maybe
         ( do
-            (outcome, replies) <- renderSlackReplies projectTools context authCtx.env access $ pure $ Just context.conversationId
+            (outcome, replies) <- renderSlackReplies projectTools context authCtx.config access $ pure $ Just context.conversationId
             either (throwIO . ErrorCall . toString) pure outcome
             Investigations.saveReplyBatch target replies
         )
         pure
-  deliverReplies authCtx.env.slackAppId context access slackData target destination requireAccess batch
+  deliverReplies authCtx.config.slackAppId context access slackData target destination requireAccess batch
   requireAccess
   checkpoint <- Investigations.loadCheckpointFor target
   answer <- case checkpoint of
@@ -1446,7 +1446,7 @@ slackRetryTime seconds =
 
 refreshSlackProgress :: UUIDId "slack_progress" -> ATBackgroundCtx ()
 refreshSlackProgress publicationId = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let retryAfter seconds = slackRetryTime seconds >>= scheduleProgressRefresh publicationId
   outcome <-
     tryAny
@@ -1494,7 +1494,7 @@ reconcileProgressHistory :: Investigations.ProgressTarget -> UUIDId "slack_progr
 reconcileProgressHistory target publicationId = do
   let access = AI.SlackAccess target.teamId target.slackUserId target.userId
   AI.requireAgentAccess access target.projectId
-  appId <- (.slackAppId) <$> asks env
+  appId <- (.slackAppId) <$> asks @AuthContext (.config)
   unless (T.null appId)
     $ Investigations.loadProgressSearch publicationId
     >>= traverse_ \search -> do
@@ -1574,7 +1574,7 @@ readPublicationHistory slackData method publicationId params cursor matching = d
 -- | Reconcile accepted/ambiguous deliveries without blindly repeating a send.
 reconcileIncidentDeliveries :: ATBackgroundCtx ()
 reconcileIncidentDeliveries = do
-  appId <- (.slackAppId) <$> asks env
+  appId <- (.slackAppId) <$> asks @AuthContext (.config)
   unless (T.null appId) do
     now <- Time.currentTime
     searches <- Incidents.claimIncidentSearches now

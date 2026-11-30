@@ -330,7 +330,7 @@ apiV1App run actor principal req reply = maybe (app req reply) (reply . response
 mcpToolRegistry :: Map Text (MCP.Tool MCP.Dispatch)
 mcpToolRegistry = MCP.allTools apiV1OpenApiSpec $ \pid tz input -> do
   authCtx <- Reader.ask @AuthContext
-  AI.runNlSearch pid authCtx.env tz input
+  AI.runNlSearch pid authCtx.config tz input
 
 
 mcpProjectTools :: AI.ProjectTools
@@ -897,7 +897,7 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
 withVerifiedProject :: Projects.ProjectId -> Text -> Maybe Text -> ATBaseCtx ()
 withVerifiedProject pid payload sigM = do
   ctx <- ask @AuthContext
-  whenLeft_ (BotUtils.verifyWidgetSignature ctx.env.apiKeyEncryptionSecretKey pid payload sigM) \err -> Error.throwError err403{errBody = err}
+  whenLeft_ (BotUtils.verifyWidgetSignature ctx.config.apiKeyEncryptionSecretKey pid payload sigM) \err -> Error.throwError err403{errBody = err}
   whenNothingM_ (Projects.activeProjectById pid) $ Error.throwError err404
 
 
@@ -991,7 +991,7 @@ widgetPngGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr widthM heightM s
   -- The renderer evaluates option strings; it gets PATH, never the server's secrets.
   path <- lookupEnv "PATH"
   pngBytes <-
-    liftIO (timeout 30000000 $ readProcess $ setEnv [("PATH", p) | Just p <- [path]] $ setStdin (byteStringInput input) $ proc (maybe "./chart-cli" toString ctx.env.chartCliPath) []) >>= \case
+    liftIO (timeout 30000000 $ readProcess $ setEnv [("PATH", p) | Just p <- [path]] $ setStdin (byteStringInput input) $ proc (maybe "./chart-cli" toString ctx.config.chartCliPath) []) >>= \case
       Nothing -> Log.logAttention "widgetPngGetH: chart render timed out" (AE.object ["widgetId" AE..= widget.id, "width" AE..= width, "height" AE..= height]) *> Error.throwError err504{errBody = "Chart rendering timed out"}
       Just (ExitSuccess, bytes, _) -> pure bytes
       Just (ExitFailure code, _, errOut) -> Log.logAttention "widgetPngGetH: chart render failed" (AE.object ["exitCode" AE..= code, "stderr" AE..= decodeUtf8 @Text (toStrict errOut), "widgetId" AE..= widget.id]) *> Error.throwError err500{errBody = "Chart rendering failed"}
@@ -1016,7 +1016,7 @@ emailTemplates =
     ( "routine-report"
     , do
         ctx <- ask @AuthContext
-        let chart wType unit query = Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl (UUIDId UUID.nil) def{Widget.wType = wType, Widget.query = Just query, Widget.unit = unit, Widget.pngProfile = Just Widget.PngEmail} (Just "7D") Nothing Nothing
+        let chart wType unit query = Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl (UUIDId UUID.nil) def{Widget.wType = wType, Widget.query = Just query, Widget.unit = unit, Widget.pngProfile = Just Widget.PngEmail} (Just "7D") Nothing Nothing
         ET.sampleRoutineReport <$> chart Widget.WTTimeseries Nothing "level == \"ERROR\" | summarize count(*) by bin_auto(timestamp)" <*> chart Widget.WTTimeseriesLine (Just "ns") "kind == \"server\" | summarize percentile(duration, 95) by bin_auto(timestamp)"
     )
   ,
@@ -1025,8 +1025,8 @@ emailTemplates =
         ctx <- ask @AuthContext
         chartUrl <-
           Widget.widgetPngUrl
-            ctx.env.apiKeyEncryptionSecretKey
-            ctx.env.hostUrl
+            ctx.config.apiKeyEncryptionSecretKey
+            ctx.config.hostUrl
             (UUIDId UUID.nil)
             def{Widget.wType = Widget.WTTimeseries, Widget.query = Just "project_id == \"00000000-0000-0000-0000-000000000000\" and level == \"ERROR\" | summarize count(*) by bin_auto(timestamp)", Widget.theme = Just "roma"}
             (Just "24H")
@@ -1069,7 +1069,7 @@ reportPreviewH tools pid templateM = do
     Right answer -> case AI.reportRunAnswer pid (start, end) answer of
       Nothing -> pure $ pre_ [style_ "white-space:pre-wrap"] $ toHtml answer.response
       Just (digest, _) -> do
-        items <- AI.reportItems ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl pid digest
+        items <- AI.reportItems ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid digest
         let (subject, html) = ET.routineReportEmail "Preview" (template.title <> " to now") digest.headline (urls.aiRoutinesGet pid) items
         pure $ ET.emailWrapper subject html >> details_ (summary_ "Raw answer" >> pre_ [style_ "white-space:pre-wrap"] (toHtml answer.response))
 

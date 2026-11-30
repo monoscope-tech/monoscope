@@ -65,7 +65,7 @@ aiSearchH pid requestBody = do
   let parsed = AET.parseMaybe (AE.withObject "request" \o -> liftA2 (,) (o AE..: "input") (o AE..:? "timezone")) requestBody
   (inputText, timezoneM) <- parsed `whenNothing` refuse MalformedSearch
   prompt <- either (refuse . SearchPrompt) pure $ normalizeQuery inputText
-  either (refuse . SearchFailed) addRespHeaders =<< AI.runNlSearch pid authCtx.env timezoneM prompt
+  either (refuse . SearchFailed) addRespHeaders =<< AI.runNlSearch pid authCtx.config timezoneM prompt
   where
     refuse :: AISearchError -> ATAuthCtx a
     refuse e = addErrorToast toast detail >> throwError status{Servant.errBody = body}
