@@ -3,12 +3,16 @@
 
 const w = window as any;
 
-const debounce = <T extends (...args: any[]) => void>(fn: T, wait: number) => {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  return (...args: Parameters<T>) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(...args), wait);
-  };
+const dashboardGrids = new Map<HTMLElement, () => void>();
+const retireRemovedGrids = () => {
+  for (const el of dashboardGrids.keys()) {
+    if (el.isConnected) continue;
+    for (const gridEl of [el, ...el.querySelectorAll<HTMLElement>('.grid-stack')].reverse()) {
+      const dispose = dashboardGrids.get(gridEl);
+      dashboardGrids.delete(gridEl);
+      dispose?.();
+    }
+  }
 };
 
 function compactGrid(grid: any, el: Element | null): void {
@@ -57,11 +61,11 @@ function hookDashboardDocumentOnce(): void {
     const target = e.target as HTMLInputElement | null;
     if (!target?.classList?.contains('wgt-collapse')) return;
     const parentWidget = target.closest<HTMLElement>('.grid-stack-item');
-    const grid = w.gridStackInstance;
+    const grid = (parentWidget?.closest('.grid-stack') as any)?.gridstack;
     if (!parentWidget || !grid) return;
     requestAnimationFrame(() => {
+      if (!parentWidget.isConnected || grid.el?.gridstack !== grid) return;
       const isCollapsed = target.checked;
-      const mainGridEl = document.querySelector('.grid-stack:not(.nested-grid)');
       parentWidget.dataset.collapseAction = 'true';
       if (isCollapsed) {
         grid.update(parentWidget, { h: 1 });
@@ -71,7 +75,7 @@ function hookDashboardDocumentOnce(): void {
         const maxRow = Math.max(1, ...items.map(item => (item.gridstackNode?.y || 0) + (item.gridstackNode?.h || 1)));
         grid.update(parentWidget, { h: 1 + maxRow });
       }
-      compactGrid(grid, mainGridEl);
+      compactGrid(grid, grid.el);
     });
   });
 }
@@ -133,131 +137,101 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
     };
 
     function initializeGrids(): void {
-      document.querySelectorAll<HTMLElement & { _userInteracted?: boolean }>('.grid-stack:not(.nested-grid)').forEach(gridEl => {
+      retireRemovedGrids();
+      document.querySelectorAll<HTMLElement & { _userInteracted?: boolean }>('.grid-stack').forEach(gridEl => {
         if (gridEl.classList.contains('grid-stack-initialized')) return;
+        const nested = gridEl.classList.contains('nested-grid');
+        const parentWidget = nested ? gridEl.closest<HTMLElement & { gridstackNode?: any }>('.grid-stack-item') : null;
+        const collapseInput = parentWidget?.querySelector<HTMLInputElement>('.wgt-collapse');
+        if (parentWidget) parentWidget.dataset.originalH = parentWidget.getAttribute('gs-h') || '0';
         try {
           const grid = GridStack.init(
             {
               column: 12,
+              acceptWidgets: nested,
               cellHeight: '5rem',
               margin: '1rem 0.5rem',
-              handleClass: 'grid-stack-handle',
+              handleClass: nested ? 'nested-grid-stack-handle' : 'grid-stack-handle',
               styleInHead: true,
               float: false,
               animate: false,
               columnOpts: {
+                columnMax: 12,
                 breakpointForWindow: false,
-                breakpoints: gridEl.dataset.minWidth ? [{ w: Number(gridEl.dataset.minWidth), c: 1 }] : [{ w: 800, c: 6 }, { w: 400, c: 1 }],
+                breakpoints: gridEl.dataset.minWidth ? [{ w: Number(gridEl.dataset.minWidth), c: 1 }] : [{ w: nested ? 600 : 800, c: 6 }, { w: 400, c: 1 }],
                 layout: 'list',
               },
             },
             gridEl,
           );
+          const controller = new AbortController();
+          const signal = controller.signal;
+          const current = () => !signal.aborted && gridEl.isConnected;
           let lastCol = grid.getColumn();
           if (lastCol === 6) grid.compact();
           const readOnly = !!gridEl.closest('[data-read-only]');
           if (lastCol !== 12 || readOnly) grid.setStatic(true);
-          new ResizeObserver(() => {
+
+          function autoFitGroupToChildren(): void {
+            const node = parentWidget?.gridstackNode;
+            const parentGrid = (parentWidget?.closest('.grid-stack') as any)?.gridstack;
+            if (!current() || !node || !parentWidget || !parentGrid || collapseInput?.checked) return;
+            const items: any[] = grid.getGridItems();
+            const maxRow = Math.max(1, ...items.map(item => (item.gridstackNode?.y || 0) + (item.gridstackNode?.h || 1)));
+            const requiredHeight = 1 + maxRow;
+            const yamlHeight = parseInt(parentWidget.dataset.originalH || '', 10) || requiredHeight;
+            const targetHeight = node.w === 12 ? requiredHeight : Math.max(yamlHeight, requiredHeight);
+            if (node.h !== targetHeight) parentGrid.update(parentWidget, { h: targetHeight });
+          }
+
+          grid.on('resizecontent', () => {
+            if (!current()) return;
             const col = grid.getColumn();
             if (col !== lastCol) {
               lastCol = col;
               if (col === 6) grid.compact();
               grid.setStatic(col !== 12 || readOnly);
+              if (nested) autoFitGroupToChildren();
             }
-          }).observe(gridEl);
-
+          });
           grid.on('dragstart resizestart', () => { gridEl._userInteracted = true; });
-          grid.on(
-            'removed change',
-            debounce(() => {
-              if (grid.getColumn() !== 12 || gridEl.offsetParent === null) return;
-              const collapsingWidget = gridEl.querySelector<HTMLElement>('[data-collapse-action]');
+          let save: ReturnType<typeof setTimeout> | undefined;
+          grid.on('added removed change', (event: Event) => {
+            if (event.type === 'removed') retireRemovedGrids();
+            if (!current()) return;
+            if (nested) autoFitGroupToChildren();
+            if (event.type === 'removed') gridEl._userInteracted = true;
+            if (event.type === 'added') return;
+            clearTimeout(save);
+            save = setTimeout(() => {
+              if (!current() || grid.getColumn() !== 12 || gridEl.offsetParent === null) return;
+              const collapsingWidget = nested ? gridEl.closest<HTMLElement>('[data-collapse-action]') : gridEl.querySelector<HTMLElement>('[data-collapse-action]');
               if (collapsingWidget) {
                 delete collapsingWidget.dataset.collapseAction;
                 return;
               }
-              if (!gridEl._userInteracted) return;
-              w.htmx?.trigger(document.body, 'widget-order-changed');
-            }, 500),
-          );
-          grid.on('removed', () => { gridEl._userInteracted = true; });
+              if (gridEl._userInteracted) w.htmx?.trigger(document.body, 'widget-order-changed');
+            }, 500);
+          });
           gridEl.classList.add('grid-stack-initialized');
-          requestAnimationFrame(() => requestAnimationFrame(() => grid.setAnimation(true)));
-          w.gridStackInstance = grid;
+          let frame = requestAnimationFrame(() => {
+            if (!current()) return;
+            if (nested) autoFitGroupToChildren();
+            frame = requestAnimationFrame(() => { if (current()) grid.setAnimation(true); });
+          });
+          dashboardGrids.set(gridEl, () => {
+            controller.abort();
+            clearTimeout(save);
+            cancelAnimationFrame(frame);
+            grid.destroy(false);
+            gridEl.classList.remove('grid-stack-initialized');
+            delete gridEl._userInteracted;
+            if (w.gridStackInstance === grid) delete w.gridStackInstance;
+          });
+          if (!nested) w.gridStackInstance = grid;
         } finally {
-          w.interpolateVarTemplates();
+          if (!nested) w.interpolateVarTemplates();
         }
-      });
-
-      document.querySelectorAll<HTMLElement & { _userInteracted?: boolean }>('.nested-grid').forEach(nestedEl => {
-        if (nestedEl.classList.contains('grid-stack-initialized')) return;
-        const parentWidget = nestedEl.closest<HTMLElement & { gridstackNode?: any }>('.grid-stack-item');
-        const collapseInput = parentWidget?.querySelector<HTMLInputElement>('.wgt-collapse');
-        if (parentWidget) parentWidget.dataset.originalH = parentWidget.getAttribute('gs-h') || '0';
-
-        const nestedInstance = GridStack.init(
-          {
-            column: 12,
-            acceptWidgets: true,
-            cellHeight: '5rem',
-            margin: '1rem 0.5rem',
-            handleClass: 'nested-grid-stack-handle',
-            styleInHead: true,
-            animate: false,
-            columnOpts: {
-              breakpointForWindow: false,
-              breakpoints: nestedEl.dataset.minWidth ? [{ w: Number(nestedEl.dataset.minWidth), c: 1 }] : [{ w: 600, c: 6 }, { w: 400, c: 1 }],
-              layout: 'list',
-            },
-          },
-          nestedEl,
-        );
-        let lastNestedCol = nestedInstance.getColumn();
-        if (lastNestedCol === 6) nestedInstance.compact();
-        const nestedReadOnly = !!nestedEl.closest('[data-read-only]');
-        if (lastNestedCol !== 12 || nestedReadOnly) nestedInstance.setStatic(true);
-
-        function autoFitGroupToChildren(): void {
-          const items: any[] = nestedInstance.getGridItems();
-          const node = parentWidget?.gridstackNode;
-          if (!node || !parentWidget || collapseInput?.checked) return;
-          const isFullWidth = node.w === 12;
-          const maxRow = Math.max(1, ...items.map(item => (item.gridstackNode?.y || 0) + (item.gridstackNode?.h || 1)));
-          const requiredHeight = 1 + maxRow;
-          const yamlHeight = parseInt(parentWidget.dataset.originalH || '', 10) || requiredHeight;
-          const targetHeight = isFullWidth ? requiredHeight : Math.max(yamlHeight, requiredHeight);
-          if (node.h !== targetHeight && w.gridStackInstance) {
-            w.gridStackInstance.update(parentWidget, { h: targetHeight });
-          }
-        }
-
-        nestedInstance.on('change added removed', autoFitGroupToChildren);
-        requestAnimationFrame(autoFitGroupToChildren);
-        new ResizeObserver(() => {
-          const col = nestedInstance.getColumn();
-          if (col !== lastNestedCol) {
-            lastNestedCol = col;
-            if (col === 6) nestedInstance.compact();
-            nestedInstance.setStatic(col !== 12 || nestedReadOnly);
-            autoFitGroupToChildren();
-          }
-        }).observe(nestedEl);
-        nestedInstance.on('dragstart resizestart removed', () => { nestedEl._userInteracted = true; });
-        nestedInstance.on(
-          'removed change',
-          debounce(() => {
-            if (nestedInstance.getColumn() !== 12 || nestedEl.offsetParent === null) return;
-            const collapsingWidget = nestedEl.closest<HTMLElement>('[data-collapse-action]');
-            if (collapsingWidget) {
-              delete collapsingWidget.dataset.collapseAction;
-              return;
-            }
-            if (!nestedEl._userInteracted) return;
-            w.htmx?.trigger(document.body, 'widget-order-changed');
-          }, 500),
-        );
-        nestedEl.classList.add('grid-stack-initialized');
-        requestAnimationFrame(() => requestAnimationFrame(() => nestedInstance.setAnimation(true)));
       });
     }
 
@@ -291,6 +265,7 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
       w.__dashboardSwapHooked = true;
       ['htmx:after:swap', 'htmx:after:settle'].forEach(name => {
         document.addEventListener(name, (event: Event) => {
+          retireRemovedGrids();
           const el = event.target;
           if (!(el instanceof Element) || !(el.matches('.grid-stack') || el.querySelector('.grid-stack'))) return;
           w.initializeGrids();
