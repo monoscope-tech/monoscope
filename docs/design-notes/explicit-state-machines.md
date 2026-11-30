@@ -18,6 +18,7 @@ The production-watcher incident is recorded separately in [the incident note](..
 | Nested expansion | Pending request or displayed expansion | Collapse, removal, and query replacement retire that expansion's work. |
 | Live Tail | Mounted lifetime with owned facets, detail, AI, and clipboard work | Disconnect/reconnect cannot reuse pending work from the previous mount. |
 | Wiki editor | Loading or ready mount | The mount owns the editor and controller; obsolete startup cleanup cannot clear a replacement. |
+| YAML editor | Disconnected, waiting for render, scheduled, ready | Each connection owns its frame, editor, observer and latest import; reconnect preserves edits. |
 | Query builder | Synchronous connection setup, asynchronous schema refresh | Each connection installs one listener, including reconnect before first render. |
 | Dashboard refresh | Paused or running clock | A running clock owns its interval and progress timer; retired callbacks cannot tick it. |
 
@@ -30,7 +31,7 @@ Transport returns data or a typed failure; the current UI owner decides whether 
 Source: [live-stream](../../web-components/src/live-stream.ts), [log-list](../../web-components/src/log-list.ts),
 [replay](../../web-components/src/session-replay.ts), [Live Tail](../../web-components/src/live-tail.ts),
 [schema manager](../../web-components/src/query-editor/schema-manager.ts), [wiki editor](../../web-components/src/wiki-editor.ts),
-[query builder](../../web-components/src/query-editor/query-builder.ts), [refresh clock](../../web-components/src/main.ts).
+[YAML editor](../../web-components/src/yaml-editor.ts), [query builder](../../web-components/src/query-editor/query-builder.ts), [refresh clock](../../web-components/src/main.ts).
 
 ## Server work and shutdown
 
