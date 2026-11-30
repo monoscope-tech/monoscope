@@ -3282,6 +3282,9 @@ jobsWorkerConfig logger appCtx tp projectTools =
         $ whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier)
         $ \context ->
           void $ Issues.completeRun context completion
+      AE.Success (PublishOnboardingInstrument pid rid _) ->
+        let message = "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+         in runBackground logger appCtx tp $ OnboardingInstrument.failOnboardingPublication pid rid message message
       _ -> pass
     -- Drop the poll chatter. odd-jobs emits 'LogPoll' on every poll of the job
     -- table, and a LevelWarn @LogText "NOT polling the job queue due to

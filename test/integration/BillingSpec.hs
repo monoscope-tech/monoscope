@@ -9,6 +9,7 @@ module BillingSpec (spec) where
 
 import BackgroundJobs qualified as BJ
 import BackgroundJobs.Types qualified as Jobs
+import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
 import Data.ByteArray qualified as BA
@@ -29,7 +30,7 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
-import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Database.PostgreSQL.Simple.Newtypes (Aeson (..), getAeson)
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
@@ -40,6 +41,7 @@ import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defau
 import Network.HTTP.Client.Internal (Response (..))
 import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.URI (parseSimpleQuery)
+import OddJobs.Job qualified as OddJobs
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (PageCtx (..))
@@ -293,6 +295,38 @@ spec = around withTestResources do
     (fmap (.status) . (.statusRun)) <$> statusPage `shouldReturn` Just OI.RunOpeningPr
     renderT <$> statusPage `shouldReturn` before
     map (\(Only (Aeson job)) -> AE.toJSON job) <$> publicationJobs `shouldReturn` [AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id patch]
+
+  it "onboardingPublication_exhaustedWorkerAttemptsSettleTheRunWithoutLosingItsPatch" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Startup' WHERE id = ?|] (Only pid)
+    for_ [(timeout, completed) | timeout <- [False, True], completed <- [False, True]] \(timedOut, alreadyCompleted) -> do
+      run <- runQueryEffect tr (OI.createRun pid Nothing "acme/api" "main" "backend" "") >>= either (fail . show) pure
+      let plan = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+          phase = OI.PhaseItem "pr" "Opening Pull Request" OI.PhaseRunning Nothing
+          payload = Aeson $ AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id plan
+          instrumentationStatus = fmap (fmap (.status)) $ runQueryEffect tr $ OI.getRun pid run.id
+          jobState = dbOne @_ @Text tr [sql|SELECT status::text FROM background_jobs WHERE payload = ?|] (Only payload)
+      runQueryEffect tr do
+        OI.updateRunProgress run.id OI.RunVerifying "saved stack" [] "saved patch" []
+        OI.queuePublication run.id plan [phase] "saved patch" [] frozenTime
+      threads <- newIORef mempty
+      let configured = BJ.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+          worker = configured{OddJobs.cfgDefaultJobTimeout = if timedOut then 0 else 30, OddJobs.cfgJobRunner = \_ -> if timedOut then threadDelay 1_000_000 else throwIO $ userError "injected publication failure", OddJobs.cfgLogger = \_ _ -> pass}
+          step = do
+            Just attempt <- runReaderT (OddJobs.pollRunJob "onboarding-exhaustion-regression" Nothing) $ OddJobs.RunnerEnv worker threads
+            void $ tryAny $ wait attempt
+      dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() + interval '1 day' WHERE status = 'queued'|] ()
+      dbExec tr [sql|UPDATE background_jobs SET attempts = ?, run_at = clock_timestamp() - interval '1 second' WHERE payload = ?|] (worker.cfgDefaultMaxAttempts - 2, payload)
+      step
+      (,) <$> jobState <*> instrumentationStatus `shouldReturn` ("retry", Just OI.RunOpeningPr)
+      when alreadyCompleted $ runQueryEffect tr $ OI.completeRun run.id [phase{OI.state = OI.PhaseDone}] "https://github.com/acme/api/pull/17" 17
+      dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() - interval '1 second' WHERE payload = ?|] (Only payload)
+      step
+      (,) <$> jobState <*> instrumentationStatus `shouldReturn` ("failed", Just $ if alreadyCompleted then OI.RunCompleted else OI.RunFailed)
+      final <- runQueryEffect tr (OI.getRun pid run.id) >>= maybe (fail "expected retained run") pure
+      map (.state) (getAeson final.phases) `shouldBe` [if alreadyCompleted then OI.PhaseDone else OI.PhaseFailed]
+      final.errorSummary `shouldBe` if alreadyCompleted then Nothing else Just "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+      dbOne tr [sql|SELECT diff_preview FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` ("saved patch" :: Text)
 
   it "onboardingInstrument_terminalRunsSurviveJobRedeliveryAndStaleProgress" \tr0 -> do
     (tr, pid) <- onboarded tr0

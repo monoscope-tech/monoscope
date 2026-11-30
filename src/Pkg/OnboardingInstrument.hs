@@ -9,6 +9,7 @@
 module Pkg.OnboardingInstrument (
   runOnboardingInstrument,
   publishOnboardingInstrument,
+  failOnboardingPublication,
   detectStackFromPaths,
   serviceRoots,
   listServiceRoots,
@@ -194,7 +195,7 @@ publishOnboardingInstrument pid rid plan =
       ctx <- ask @AuthContext
       connRes <- resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid run.repositoryId run.repoFullName run.branch
       let phases = getAeson run.phases
-          failPublication err = OI.failRun rid OI.RunOpeningPr (setPhase "pr" OI.PhaseFailed (Just err) phases) "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally." err
+          failPublication = failOnboardingPublication pid rid "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally."
       case connRes of
         Left err -> failPublication err
         Right (conn, repoRef) -> do
@@ -206,6 +207,12 @@ publishOnboardingInstrument pid rid plan =
             Left err -> failPublication err
             Right (prNum, prUrl) -> OI.completeRun rid (setPhase "pr" OI.PhaseDone (Just $ "PR #" <> show prNum) phases) prUrl (fromIntegral prNum)
     _ -> Log.logInfo "OnboardingInstrument run is not awaiting publication" (pid, rid)
+
+
+-- | All publication failures preserve the verified patch and settle only its stage.
+failOnboardingPublication :: DB es => Projects.ProjectId -> OI.RunId -> Text -> Text -> Eff es ()
+failOnboardingPublication pid rid summary details = whenJustM (OI.getRun pid rid) \run ->
+  OI.failRun rid OI.RunOpeningPr (setPhase "pr" OI.PhaseFailed (Just details) $ getAeson run.phases) summary details
 
 
 resolveGitConn :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HTTP :> es) => ByteString -> Projects.ProjectId -> Maybe GitSync.RepositoryId -> Text -> Text -> Eff es (Either Text (Git.GitConn, Git.RepoRef))

@@ -72,7 +72,7 @@ Source: [extraction worker](../../src/Pkg/ExtractionWorker.hs), [shutdown](../..
 | Monitor reset | Shared reset SQL | Definition changes, activation, and resolve reset qualification consistently; duplicate removal of an absent team does not. |
 | Notification intent | One typed decision | Threshold interpretation, recovery, reminder timing, and destination intent have one owner. |
 | Onboarding admission | Project lock and transactional run/job insertion | Current plan and active run are checked under the lock; an unqueued run cannot commit. |
-| Onboarding outcome | Preparation, queued publication, guarded terminal outcomes | The verified patch and publish job commit together; preparation redelivery cannot replace them. Completion preserves the saved preview and verification time. |
+| Onboarding outcome | Preparation, queued publication, guarded terminal outcomes | The verified patch and publish job commit together; preparation redelivery cannot replace them. Completion preserves the saved preview and verification time; exhausted publication attempts fail only that stage. |
 | Billing change | Opaque plan transition with transactional notice intent | Repeated provider events do not enqueue another transition; historical notices retain their original plan change. |
 
 Monitor threshold comparison already has one definition; query defaults and scope already use `compileAlertSql`.
