@@ -1861,6 +1861,9 @@ withSlot pool action = do
     PreparePool -> held "prepare" slots.builds buildSeconds
 
 
+data BridgePhase = Ready | ReplyPending
+
+
 -- | Cleanup is observed before restoring the action's exception, including cancellation.
 -- The bridge and the VMs it starts run at the lowest CPU priority and low best-effort I/O priority
 -- (idle I/O could starve a guest outright), so ingestion and web requests preempt a guest's compile.
@@ -1874,22 +1877,26 @@ withSandboxRelease pool bridge released action = withSlot pool do
     (bracketOnError (startProcess $ setCreateGroup True $ setEnv environment $ setStdin createPipe $ setStdout createPipe $ setStderr nullStream $ proc program arguments) stopProcess \process -> (process,) <$> (getPid process >>= maybe invalid pure))
     (\(process, owner) -> stopProcess process `Exception.finally` (Signal.signalProcessGroup Signal.sigKILL owner `catchIOError` \failure -> unless (isDoesNotExistError failure) $ throwIO failure))
     \(process, _) -> Exception.mask \restore -> do
-      pending <- newIORef False
-      let receive = Exception.mask \restoreRead -> do
-            bytes <- restoreRead $ B8.hGetLine $ getStdout process
-            writeIORef pending False
-            ensure $ BS.length bytes <= 1048576
-            pure bytes
+      -- Taking the phase owns the command/reply exchange, including any abandoned reply.
+      phase <- newMVar Ready
+      let receive = B8.hGetLine $ getStdout process
+          validate bytes = ensure $ BS.length bytes <= 1048576
           rpc :: forall value. AE.FromJSON value => Command value -> IO value
           rpc command = Exception.mask \restoreCall -> do
-            writeIORef pending True
-            LBS.hPut (getStdin process) (AE.encode command <> "\n")
-            hFlush $ getStdin process
-            bytes <- restoreCall receive
-            either (const invalid) (either (const invalid) pure) $ AE.eitherDecodeStrict @(Either Text value) bytes
+            previous <- takeMVar phase
+            let ready = putMVar phase Ready
+                pending = putMVar phase ReplyPending
+            case previous of
+              Ready -> pass
+              ReplyPending -> do
+                abandoned <- restoreCall receive `Exception.onException` pending
+                validate abandoned `Exception.onException` ready
+            bytes <-
+              (LBS.hPut (getStdin process) (AE.encode command <> "\n") >> hFlush (getStdin process) >> restoreCall receive)
+                `Exception.onException` pending
+            (validate bytes >> either (const invalid) (either (const invalid) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
       result <- Exception.try @SomeException $ restore $ action rpc
       closed <- Exception.try @SomeException $ restore $ Timeout.timeout (2 * 1000000) do
-        whenM (readIORef pending) $ void receive
         rpc $ Close ()
         hClose $ getStdin process
         void $ waitExitCode process

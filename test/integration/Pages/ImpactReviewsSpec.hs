@@ -443,7 +443,7 @@ withAllocationBridge mode action = withTemp "allocation-regression" \directory -
       json = toStrict . AE.encode
   writeFileBS bridge
     $ "#!/usr/bin/env node\n"
-    <> "import { appendFileSync } from 'node:fs';\nimport { createInterface } from 'node:readline';\n"
+    <> "import { appendFileSync, existsSync } from 'node:fs';\nimport { createInterface } from 'node:readline';\n"
     <> "const mode = "
     <> json mode
     <> "; const events = "
@@ -451,13 +451,14 @@ withAllocationBridge mode action = withTemp "allocation-regression" \directory -
     <> ";\n"
     <> """
        for await (const line of createInterface({ input: process.stdin })) {
-         const { tag } = JSON.parse(line);
+         const { tag, contents } = JSON.parse(line);
          appendFileSync(events, tag + '\\n');
          if (tag === 'Close' && mode === 'timeout') { await new Promise(() => {}); }
          if (tag === 'CopyFile' && mode === 'pending') await new Promise((resolve) => setTimeout(resolve, 250));
+         if (tag === 'Execute' && mode === 'rpc' && contents.argv[0] === 'first') while (!existsSync(events + '.reply')) await new Promise(resolve => setTimeout(resolve, 10));
          const result = tag === 'Resolve' ? { assetDir: '/fixture', buildId: '00000000-0000-4000-8000-000000000001' }
            : tag === 'GetIdentity' ? mode === 'malformed' ? 'malformed-id' : '00000000-0000-4000-8000-000000000002'
-           : tag === 'Execute' ? { exitCode: 0, stdout: '1000\\n' } : [];
+           : tag === 'Execute' ? { exitCode: 0, stdout: mode === 'rpc' ? contents.argv[0] : '1000\\n' } : [];
          console.log(JSON.stringify(tag === 'Close' && ['reject', 'pending'].includes(mode) ? { Left: 'cleanup refused' } : { Right: result }));
          if (tag === 'Close' && mode === 'drain') { await new Promise(resolve => setTimeout(resolve, 250)); appendFileSync(events, 'Drained\\n'); }
          if (tag === 'Close') break;
@@ -536,6 +537,26 @@ spec = around withTestResources $ describe "Production impact reviews" do
       closed <- operations directory
       closed `shouldContain` ["Close"]
       when (mode == "drain") $ closed `shouldContain` ["Drained"]
+
+  for_ [True, False] \interrupted -> it ("bridge replies: " <> if interrupted then "a caught cancellation cannot transfer its reply to the next command" else "concurrent commands retain their own replies") \_ -> withAllocationBridge "rpc" \host directory -> do
+    (report, reports) <- recorder @Workspace.AllocationOutcome
+    let command label = Workspace.Execute $ Workspace.GuestCommand (label :| []) Nothing True
+        executing = readFileBS (directory </> "operations.log") >>= \bytes -> unless ("Execute" `BS.isInfixOf` bytes) (threadDelay 10000 >> executing)
+    Timeout.timeout
+      5000000
+      ( Workspace.withSandboxRelease Workspace.NoVm host.bridge report \rpc ->
+          withAsync (rpc $ command "first") \running -> do
+            executing
+            when interrupted do
+              cancel running
+              (isLeft <$> waitCatch running) `shouldReturn` True
+            writeFileBS (directory </> "operations.log.reply") ""
+            response <- rpc $ command "second"
+            response.stdout `shouldBe` "second"
+            unless interrupted $ waitCatch running >>= either throwIO (\previous -> previous.stdout `shouldBe` "first")
+      )
+      `shouldReturn` Just ()
+    reports `shouldReturn` [Workspace.Released]
 
   it "hostGit_ignoresInheritedCredentialsAndCommands" \_ -> withSystemTempDirectory "isolated-host-git" \directory -> do
     path <- filter ((== "PATH") . fst) <$> getEnvironment
