@@ -36,13 +36,12 @@ import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
 
 import Control.Exception (ErrorCall (..))
-import Control.Monad.Extra (whileM)
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
 import Effectful (Eff, IOE, raise, type (:>))
 import Effectful.Concurrent (Concurrent)
 import Effectful.Concurrent qualified as Concurrent
-import Effectful.Concurrent.Async (concurrently, race_)
+import Effectful.Concurrent.Async (race_)
 import Effectful.Error.Static (Error, runErrorNoCallStack, throwError)
 import Effectful.Reader.Static (ask, asks)
 import Effectful.Time qualified as Time
@@ -64,7 +63,7 @@ import Pages.Bots.SlackProgress qualified as Progress
 import Pages.Bots.Utils (BotEmoji (..), BotResponse (..), BotType (..), Channel, authHeader, botEmoji, botReplyPayload, contentTypeHeader, installedResponse, runBotQueryWithTools, slackResponse, withBotThread)
 import Pkg.AI qualified as AI
 import Pkg.Components.Widget (Widget (..), widgetPngUrl)
-import Pkg.DeriveUtils (UUIDId (..), idFromText, pgSpan)
+import Pkg.DeriveUtils (UUIDId (..), idFromText, pgSpan, withPgHeartbeat)
 import Pkg.Mail (arr, mrkdwn, slackContext, slackHeader, slackImage, slackSection)
 import Pkg.Slack qualified as Slack
 import PyF
@@ -76,7 +75,7 @@ import Servant.Server (ServerError (errBody), err400, err401, err403, err409, er
 import System.Config (AuthContext (config, pool), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB, ProjectToolCtx, RespHeaders, addRespHeaders)
-import UnliftIO (timeout, withRunInIO)
+import UnliftIO (withRunInIO)
 import UnliftIO.Exception (Handler (..), bracket, catch, catches, finally, throwIO, tryAny)
 import Utils (encodeText, freshWebhookTimestamp, hmacSha256, hostPath)
 import Web.FormUrlEncoded (FromForm, urlDecodeAsForm)
@@ -1360,17 +1359,7 @@ withEventLock lockKey action = do
   withRunInIO \run -> withResource connectionPool \conn -> PGS.withTransaction conn do
     acquired <- let q = "SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))" in pgSpan conn q (PGS.query conn q (PGS.Only lockKey))
     unless (acquired == [PGS.Only True]) $ throwIO SlackWorkerBusy
-    stopped <- newEmptyMVar
-    (_, outcome) <-
-      run
-        $ concurrently
-          ( liftIO $ whileM do
-              running <- isNothing <$> timeout 500_000 (readMVar stopped)
-              when running $ void (PGS.query_ conn "SELECT 1" :: IO [PGS.Only Int])
-              pure running
-          )
-          (tryAny action `finally` putMVar stopped ())
-    either throwIO pure outcome
+    run $ withPgHeartbeat 500_000 conn action
 
 
 -- | A final refresh failure must be queued before its original receipt completes.

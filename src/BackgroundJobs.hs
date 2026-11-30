@@ -9,7 +9,6 @@ import Control.Concurrent (threadDelay)
 import Control.Exception qualified as CE
 import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _1, _3)
 import Control.Monad.Except (throwError)
-import Control.Monad.Extra (whileM)
 import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AL
@@ -53,7 +52,7 @@ import Database.PostgreSQL.Simple.Types (QualifiedIdentifier (..))
 import Deriving.Aeson qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Concurrent qualified as EC
-import Effectful.Concurrent.Async (concurrently, concurrently_, forConcurrently, forConcurrently_, race)
+import Effectful.Concurrent.Async (concurrently_, forConcurrently, forConcurrently_, race)
 import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
@@ -122,7 +121,7 @@ import Pkg.AI qualified as AI
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe, withPgHeartbeat)
 import Pkg.Drain qualified as Drain
 import Pkg.EmailTemplates qualified as ET
 import Pkg.ErrorFingerprint qualified as EF
@@ -154,7 +153,7 @@ import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInst
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
-import UnliftIO.Exception (bracket, catch, finally, throwIO, try, tryAny, withException)
+import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
 import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, toXXHash, truncateHour, usageSettleTime, usageWindowStart)
 import Web.Links
 
@@ -3795,18 +3794,7 @@ withXactLease authCtx lockName action = withRunInIO \run ->
       [SimplePG.Only acquired] <- let q = [sql|SELECT pg_try_advisory_xact_lock(hashtext(?))|] in pgSpan conn q (SimplePG.query conn q (SimplePG.Only lockName))
       if not acquired
         then pure Nothing
-        else do
-          stopped <- newEmptyMVar
-          (_, outcome) <-
-            run
-              $ concurrently
-                ( liftIO $ whileM do
-                    running <- isNothing <$> UIO.timeout 5_000_000 (readMVar stopped)
-                    when running $ void (SimplePG.query_ conn "SELECT 1" :: IO [SimplePG.Only Int])
-                    pure running
-                )
-                (tryAny action `finally` putMVar stopped ())
-          either throwIO (pure . Just) outcome
+        else Just <$> run (withPgHeartbeat 5_000_000 conn action)
 
 
 endpointAutoAckLockName :: Text
