@@ -3858,6 +3858,15 @@ spec = around withTestResources do
       map outcomeLabel <$> operationsOf tr initial.id `shouldReturn` ["Refused ReviewRequestEnded"]
       void $ runTestBg frozenTime tr $ Issues.completeRun oldContext (Issues.CancelledResult Nothing)
       fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid freshRequest.id) `shouldReturn` Just Issues.RunRunning
+      for_ [(Issues.RunFailed, Issues.FailedResult $ Issues.RunFailure "Interrupted before restart" Issues.RunOnly), (Issues.RunTimedOut, Issues.TimedOutResult $ Issues.RunFailure "Timed out before restart" Issues.RunOnly)] \(status, completion) -> do
+        Just previous <- start
+        context <- runQueryEffect tr $ AI.requireRunContext testPid $ Issues.EventClaim (Issues.SlackCommand routine.conversationId) previous.id previous.startedAt
+        void $ waitingDashboard tr context "Retained after attempt ended"
+        void $ runTestBg frozenTime tr $ Issues.completeRun context completion
+        Just replacement <- restart
+        rootOf replacement.id `shouldReturn` replacement.id
+        fmap (.status) <$> runQueryEffect tr (Issues.getRoutineRun testPid previous.id) `shouldReturn` Just status
+        map outcomeLabel <$> operationsOf tr previous.id `shouldReturn` ["Refused ReviewRequestEnded"]
       for_ (zip [1 :: Int ..] [("issue-enrichment" :: Text, Issues.EventIssueEnrichment, Issues.IssueEnrichment $ UUIDId UUID.nil, Issues.IssueEnrichmentRequest $ UUIDId UUID.nil), ("production-impact-review", Issues.EventPullRequest, Issues.PullRequestReview $ UUIDId UUID.nil, Issues.PullRequestReviewRequest $ UUIDId UUID.nil)]) \(n, (key', kind, source, request)) -> do
         void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm key')
         installed <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing installed routine") pure

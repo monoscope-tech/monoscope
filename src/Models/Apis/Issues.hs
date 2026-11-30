@@ -3478,19 +3478,20 @@ finishRunRowsTx :: RunFinalization -> Tx.Transaction ()
 finishRunRowsTx finalization =
   Hasql.executeTx
     $ finished
-    <> [HI.sql|, uncertain AS (
+    <> [HI.sql|, ended_requests AS (|]
+    <> endedRequests
+    <> [HI.sql|), uncertain AS (
       UPDATE apis.ai_agent_operations operation
       SET outcome = #{Aeson Investigations.OperationUnknown}, updated_at = clock_timestamp()
       FROM finished run WHERE operation.run_id = run.id AND operation.outcome = #{Aeson Investigations.OperationRunning}
     ), refused AS (
       UPDATE apis.ai_agent_operations operation
       SET outcome = #{Aeson $ Investigations.OperationRefused Investigations.ReviewRequestEnded}, updated_at = clock_timestamp()
-      FROM finished run, apis.ai_routine_runs origin
+      FROM ended_requests run, apis.ai_routine_runs origin
       WHERE origin.id = operation.run_id AND origin.project_id = run.project_id
         AND origin.root_run_id = run.root_run_id AND origin.conversation_id = run.conversation_id
         AND operation.project_id = run.project_id
         AND operation.outcome = #{Aeson Investigations.OperationUnstarted}
-        AND run.request_ended
     ) INSERT INTO apis.ai_routine_run_artifacts (run_id, key, title, content)
       SELECT run.id, a.key, a.title, a.content FROM finished run
       JOIN apis.ai_artifacts a ON a.project_id = run.project_id AND a.conversation_id = run.conversation_id
@@ -3502,6 +3503,11 @@ finishRunRowsTx finalization =
             AND kept.key = a.key AND md5(kept.content) = md5(a.content))
       ON CONFLICT (run_id, key) DO NOTHING|]
   where
+    endedRequests =
+      [HI.sql|SELECT project_id, conversation_id, root_run_id FROM finished WHERE request_ended|] <> case finalization of
+        StopRuns scope@SupersedeEvent{} ->
+          [HI.sql| UNION SELECT run.project_id, run.conversation_id, run.root_run_id FROM apis.ai_routine_runs run WHERE |] <> runStopScopeSql scope
+        (FinishRun{}; StopRuns (StopRoutine{}; StopSlackSession{}); RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> mempty
     finished = case finalization of
       FinishRun context status findings actions reason ->
         let requestEnded = case status of
