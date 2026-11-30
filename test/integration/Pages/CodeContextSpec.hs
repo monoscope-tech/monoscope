@@ -291,7 +291,7 @@ spec = do
           pullFor :: Text -> Text -> Text -> Text -> AE.Value
           pullFor body repository headBranch target = AE.object ["number" AE..= (17 :: Int), "html_url" AE..= ("https://github.com/acme/api/pull/17" :: Text), "body" AE..= body, "head" AE..= AE.object ["ref" AE..= headBranch, "repo" AE..= AE.object ["full_name" AE..= repository]], "base" AE..= AE.object ["ref" AE..= target]]
           pull = pullFor marker "acme/api" branch "main"
-          publish replies = onHost Git.GitHub Nothing [(["/pulls?"], AE.encode (replies :: [AE.Value]))] \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+          publish replies = onHost Git.GitHub Nothing [(["/pulls?"], AE.encode (replies :: [AE.Value])), (["/git/matching-refs/"], "[]")] \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
       (result, requests) <- publish [pull]
       map fst requests `shouldBe` ["GET"]
       map snd requests `shouldSatisfy` all (T.isInfixOf "/pulls?")
@@ -299,12 +299,12 @@ spec = do
       for_ [pullFor "unowned" "acme/api" branch "main", pullFor marker "fork/api" branch "main", pullFor marker "acme/api" "another-branch" "main", pullFor marker "acme/api" branch "release"] \unowned -> do
         (rejected, readRequests) <- publish [unowned]
         rejected `shouldBe` Left "GitHub did not return an object revision."
-        map fst readRequests `shouldBe` ["GET", "GET"]
+        map fst readRequests `shouldBe` ["GET", "GET", "GET"]
       fst <$> publish [pull, pull] `shouldReturn` Left "Multiple instrumentation pull requests claim this run."
       seen <- newIORef []
       conn <- either (fail . show) pure $ Git.mkGitConn Git.GitHub Nothing "tok"
       let reply endpoint
-            | "/pulls?" `T.isInfixOf` endpoint = "[]"
+            | "/pulls?" `T.isInfixOf` endpoint || "/git/matching-refs/" `T.isInfixOf` endpoint = "[]"
             | "/commits/main" `T.isSuffixOf` endpoint = "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"
             | "/pulls" `T.isSuffixOf` endpoint = "{\"number\":17,\"html_url\":\"https://github.com/acme/api/pull/17\"}"
             | otherwise = "{\"sha\":\"revision\"}"
@@ -312,6 +312,23 @@ spec = do
       writes <- filter (not . LBS.null . snd) <$> readIORef seen
       length writes `shouldBe` 4
       [KM.lookup "body" fields | (endpoint, payload) <- writes, "/pulls" `T.isSuffixOf` endpoint, Just (AE.Object fields) <- [AE.decode payload]] `shouldBe` [Just $ AE.String $ "body\n\n" <> marker]
+      [KM.lookup "message" fields | (endpoint, payload) <- writes, "/git/commits" `T.isSuffixOf` endpoint, Just (AE.Object fields) <- [AE.decode payload]] `shouldBe` [Just $ AE.String $ "instrument\n\n" <> marker]
+
+    it "instrumentationPublication_retryResumesAnOwnedBranchWithoutReplacingItsCommit" do
+      let branch = "monoscope/auto-instrument-run"
+          marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+          routes = [(["/pulls?"], "[]"), (["/git/matching-refs/"], AE.encode ([AE.object ["ref" AE..= ("refs/heads/" <> branch), "object" AE..= AE.object ["sha" AE..= ("published-sha" :: Text)]]] :: [AE.Value])), (["/git/commits/published-sha"], AE.encode $ AE.object ["message" AE..= ("instrument\n\n" <> marker)]), (["/contents/otel.yaml"], blobOf "instrumentation"), (["/pulls$"], "{\"number\":17,\"html_url\":\"https://github.com/acme/api/pull/17\"}")]
+      (result, requests) <- onHost Git.GitHub Nothing routes \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+      map snd (take 2 requests) `shouldSatisfy` any (T.isInfixOf "/git/matching-refs/")
+      result `shouldBe` Right (17, "https://github.com/acme/api/pull/17")
+      [endpoint | (method, endpoint) <- requests, method /= "GET"] `shouldBe` ["https://api.github.com/repos/acme/api/pulls"]
+      map snd requests `shouldSatisfy` any (T.isInfixOf "?ref=published-sha")
+      for_
+        ([("/git/commits/published-sha", "{\"message\":\"someone else\"}", "The instrumentation branch belongs to another workflow."), ("/contents/otel.yaml", blobOf "different instrumentation", "The instrumentation branch contains a different patch.")] :: [(Text, LBS.ByteString, Text)])
+        \(endpoint, response, expected) -> do
+          (rejected, readRequests) <- onHost Git.GitHub Nothing (([endpoint], response) : routes) \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+          rejected `shouldBe` Left expected
+          map fst readRequests `shouldSatisfy` all (== "GET")
 
     it "reads files and pinned trees, and writes, in each host's own dialect" do
       for_
