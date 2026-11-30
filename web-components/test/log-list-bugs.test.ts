@@ -1060,7 +1060,7 @@ describe('LogList — concurrent refresh vs load-more', () => {
     expect((el as any).isLoading).toBe(false);
   });
 
-  test('deferred column measurement belongs to the query that scheduled it', async () => {
+  test('deferred column measurement cannot outlive its query or list', async () => {
     const measures: (() => void)[] = [];
     vi.stubGlobal('requestIdleCallback', (measure: () => void) => measures.push(measure));
     try {
@@ -1072,9 +1072,22 @@ describe('LogList — concurrent refresh vs load-more', () => {
       const measure = vi.spyOn(el as any, 'updateColumnMaxWidthMap');
       measures[0]();
       expect(measure).not.toHaveBeenCalled();
+      vi.useFakeTimers();
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => frames.push(frame));
       measures[1]();
       expect(measure).toHaveBeenCalledOnce();
+      const widths = { ...(el as any).columnMaxWidthMap };
+      el.remove();
+      const update = vi.spyOn(el, 'requestUpdate');
+      frames.splice(0).forEach(frame => frame(0));
+      expect((el as any).columnMaxWidthMap).toEqual(widths);
+      await vi.advanceTimersByTimeAsync(100);
+      frames.splice(0).forEach(frame => frame(0));
+      expect(update).not.toHaveBeenCalled();
     } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
   });

@@ -385,8 +385,6 @@ export class LogList extends LitElement {
   private initChartsTimer: ReturnType<typeof setTimeout> | null = null;
   private _loadMoreObserver: IntersectionObserver | null = null;
   private _visibilityObserver: IntersectionObserver | null = null;
-  private updateBatchTimer: NodeJS.Timeout | null = null;
-  private pendingUpdates: Set<string> = new Set();
   private handleMouseUp: (() => void) | null = null;
   private containerRef = createRef<HTMLDivElement>();
   private nextFetchUrl = '';
@@ -448,7 +446,6 @@ export class LogList extends LitElement {
     this.liveStream = null;
     this.liveStreamKey = null;
   };
-  private isCalculatingWidths: boolean = false;
   private lastVisibilityRange: { first: number; last: number } | null = null;
   /**
    * Previous visible range, used only to tell a scroll toward history from a merge.
@@ -1400,10 +1397,6 @@ export class LogList extends LitElement {
       this._visibilityObserver.disconnect();
       this._visibilityObserver = null;
     }
-    if (this.updateBatchTimer) {
-      clearTimeout(this.updateBatchTimer);
-      this.updateBatchTimer = null;
-    }
     if (this.liveStream) {
       this.liveStream.stop();
       this.liveStream = null;
@@ -1462,21 +1455,6 @@ export class LogList extends LitElement {
     this.columnMaxWidthMap[this.resizeTarget] = Math.max(MIN_COLUMN_WIDTH, start + diff);
     this.requestUpdate();
     this.mouseState = { x: event.clientX };
-  }
-
-  private batchRequestUpdate(source: string) {
-    this.pendingUpdates.add(source);
-    if (this.updateBatchTimer) {
-      clearTimeout(this.updateBatchTimer);
-    }
-    // Use requestAnimationFrame for better performance
-    this.updateBatchTimer = setTimeout(() => {
-      this.updateBatchTimer = null;
-      requestAnimationFrame(() => {
-        this.pendingUpdates.clear();
-        this.requestUpdate();
-      });
-    }, 16); // ~60fps
   }
 
   buildSpanListTree(logs: any[][]) {
@@ -2103,41 +2081,29 @@ export class LogList extends LitElement {
     this.requestUpdate();
   }
   updateColumnMaxWidthMap = (recVecs: any[][]) => {
-    if (this.isCalculatingWidths) return;
-    this.isCalculatingWidths = true;
-
-    // Use fixed widths primarily, only calculate for custom columns
-    requestAnimationFrame(() => {
-      try {
-        // Use fixed widths for standard columns
-        Object.entries(this.fixedColumnWidths).forEach(([key, width]) => {
-          if (!this.columnMaxWidthMap[key]) {
-            this.columnMaxWidthMap[key] = width;
-          }
-        });
-
-        // Only calculate widths for non-standard columns
-        const customColumns = Object.keys(this.colIdxMap).filter((key) => !this.fixedColumnWidths[key] && key !== 'id');
-
-        if (customColumns.length > 0) {
-          // Process only first 10 rows for custom columns
-          const sampleRows = recVecs.slice(0, 10);
-          customColumns.forEach((key) => {
-            const value = this.colIdxMap[key];
-            let maxWidth = MIN_COLUMN_WIDTH * CHAR_WIDTHS.default;
-
-            sampleRows.forEach((vec) => {
-              maxWidth = Math.max(maxWidth, calculateColumnWidth(String(vec[value] || ''), key));
-            });
-
-            this.columnMaxWidthMap[key] = Math.min(maxWidth, 400); // Cap at 400px
-          });
-        }
-        this.batchRequestUpdate('columnWidths');
-      } finally {
-        this.isCalculatingWidths = false;
+    // The caller already defers measurement and checks query ownership. Lit batches the render.
+    Object.entries(this.fixedColumnWidths).forEach(([key, width]) => {
+      if (!this.columnMaxWidthMap[key]) {
+        this.columnMaxWidthMap[key] = width;
       }
     });
+
+    const customColumns = Object.keys(this.colIdxMap).filter((key) => !this.fixedColumnWidths[key] && key !== 'id');
+    if (customColumns.length > 0) {
+      // Process only first 10 rows for custom columns
+      const sampleRows = recVecs.slice(0, 10);
+      customColumns.forEach((key) => {
+        const value = this.colIdxMap[key];
+        let maxWidth = MIN_COLUMN_WIDTH * CHAR_WIDTHS.default;
+
+        sampleRows.forEach((vec) => {
+          maxWidth = Math.max(maxWidth, calculateColumnWidth(String(vec[value] || ''), key));
+        });
+
+        this.columnMaxWidthMap[key] = Math.min(maxWidth, 400); // Cap at 400px
+      });
+    }
+    this.requestUpdate();
   };
   toggleLogRow = (_event: Event, targetInfo: [string, string, string], pid: string) => {
     // Use refs when available, fallback to querySelector
@@ -2616,7 +2582,7 @@ export class LogList extends LitElement {
     this.recentDataToBeAdded = [];
     this.resumeBufferedRecentAtEdge = false;
     this.updateVisibleItems();
-    this.batchRequestUpdate('recentConcatenation');
+    this.requestUpdate();
   }
 
   /**
