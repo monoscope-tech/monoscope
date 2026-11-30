@@ -21,6 +21,7 @@ module Models.Projects.ImpactReviews (
   claimRun,
   Lease,
   leasedRun,
+  reviewClaim,
   routineMissingError,
   retryRoutineBlockedRuns,
   announceReviewWorker,
@@ -97,6 +98,7 @@ import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
+import Models.Apis.Issues qualified as Issues
 import Models.Ids (ProjectId)
 import Models.Projects.AgentUsage (ProjectUsage (..), UsageCost (..), UsageTotals (..), customerUsage)
 import Models.Projects.AgentUsage qualified as Usage
@@ -435,6 +437,11 @@ leasedRun :: Lease -> ReviewRun
 leasedRun (Lease run _) = run
 
 
+-- | Bind the worker's captured acquisition, rather than whichever claim exists at lookup time.
+reviewClaim :: Lease -> Issues.EventRun -> Issues.RunClaim
+reviewClaim (Lease run owner) execution = Issues.ReviewClaim run.id execution.id execution.startedAt owner
+
+
 -- Keep the ownership check and its writes under the same lock as a replacement claim.
 withLease :: DB es => Lease -> Tx.Transaction a -> Eff es (Maybe a)
 withLease (Lease run owner) action = Hasql.transaction TxS.ReadCommitted TxS.Write do
@@ -446,14 +453,9 @@ withLease (Lease run owner) action = Hasql.transaction TxS.ReadCommitted TxS.Wri
 
 
 withCurrentRun :: DB es => Lease -> Tx.Transaction a -> Eff es (Maybe a)
-withCurrentRun lease@(Lease run _) action =
+withCurrentRun lease@(Lease run owner) action =
   join <$> withLease lease do
-    current <-
-      Hasql.oneTx @Bool
-        [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.pr_review_threads t JOIN projects.pr_review_runs r ON r.thread_id = t.id
-      WHERE r.id = #{run.id} AND t.lease_until > now() AND t.latest_revision = r.revision AND r.state = #{Reviewing}
-        AND EXISTS (SELECT 1 FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
-          WHERE m.project_id = t.project_id AND lower(m.owner) = t.owner AND lower(m.repo) = t.repo AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL))|]
+    current <- Hasql.oneTx @Bool $ [HI.sql|SELECT EXISTS (|] <> Issues.currentReviewSql run.id owner <> [HI.sql|)|]
     if current then Just <$> action else pure Nothing
 
 

@@ -3847,7 +3847,22 @@ spec = around withTestResources do
       for_ (zip [1 :: Int ..] [("issue-enrichment" :: Text, Issues.EventIssueEnrichment, Issues.IssueEnrichment $ UUIDId UUID.nil, Issues.IssueEnrichmentRequest $ UUIDId UUID.nil), ("production-impact-review", Issues.EventPullRequest, Issues.PullRequestReview $ UUIDId UUID.nil, Issues.PullRequestReviewRequest $ UUIDId UUID.nil)]) \(n, (key', kind, source, request)) -> do
         void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm key')
         installed <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing installed routine") pure
+        -- The review has finished; its routine execution still needs finalization.
+        when (kind == Issues.EventPullRequest)
+          $ dbExec
+            tr
+            [sql|
+          WITH thread AS (INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at)
+            VALUES (?, 'fixture', 'event-finalization', 1, repeat('a', 40), now()) RETURNING id)
+          INSERT INTO projects.pr_review_runs (id, thread_id, revision, state, finished_at)
+            SELECT ?, id, repeat('a', 40), 'completed', now() FROM thread
+        |]
+            (testPid, UUIDId UUID.nil :: UUIDId "pr_review")
         let conv = installed.conversationId
+            claim :: Issues.EventRun -> Issues.RunClaim
+            claim run = case source of
+              Issues.PullRequestReview review -> Issues.FinalReviewClaim review run.id run.startedAt
+              _ -> Issues.EventClaim source run.id run.startedAt
             startNative current continuation input = runTestBg frozenTime tr (Issues.startEventRun current request continuation conv input) >>= maybe (fail "Expected native recovery after owner change") pure
             evidenceOf run = runQueryEffect tr $ Issues.getRoutineRunEvidence testPid run
         original <- startNative installed Issues.StartRun "Original event input"
@@ -3859,13 +3874,13 @@ spec = around withTestResources do
         current.requestedBy `shouldBe` replacement
         resumed <- startNative current Issues.ContinueRun "Changed worker input"
         (resumed.id, resumed.requestedBy, resumed.instructions) `shouldBe` (original.id, installed.requestedBy, installed.instructions)
-        runQueryEffect tr $ completeTestRun testPid (Issues.EventClaim source resumed.id resumed.startedAt) $ Issues.FailedResult $ Issues.RunFailure "Interrupted worker" Issues.RunOnly
+        runQueryEffect tr $ completeTestRun testPid (claim resumed) $ Issues.FailedResult $ Issues.RunFailure "Interrupted worker" Issues.RunOnly
         retried <- startNative current Issues.ContinueRun "Another worker input"
         (retried.id /= original.id, retried.requestedBy) `shouldBe` (True, installed.requestedBy)
         evidenceOf retried.id >>= (`shouldBe` (Just "Original event input", Just installed.instructions)) . \e -> (e >>= (.input), e >>= (.instructions))
         rootOf retried.id `shouldReturn` original.id
         dbExec tr [sql|DELETE FROM projects.project_members WHERE project_id = ? AND user_id = ?|] (testPid, installed.requestedBy)
-        context <- runQueryEffect tr $ AI.requireRunContext testPid $ Issues.EventClaim source retried.id retried.startedAt
+        context <- runQueryEffect tr $ AI.requireRunContext testPid $ claim retried
         runQueryEffect tr (Issues.runContextPolicy context) `shouldReturn` Nothing
         runQueryEffect tr $ void $ Issues.completeRun context $ Issues.CancelledResult Nothing
         restarted <- startNative installed Issues.RestartRun "Explicitly restarted event"

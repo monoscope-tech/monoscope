@@ -608,7 +608,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                 Issues.renameConversation run.projectId convId (run.owner <> "/" <> run.repo <> " #" <> show run.number)
                 whenJustM (Issues.startEventRun routine (Issues.PullRequestReviewRequest run.id) continuation convId input) \execution ->
                   when (execution.status == Issues.RunRunning) do
-                    context <- AI.requireRunContext run.projectId $ Issues.EventClaim (Issues.PullRequestReview run.id) execution.id execution.startedAt
+                    context <- AI.requireRunContext run.projectId $ Reviews.reviewClaim lease execution
                     outcome <- tryAny $ Timeout.timeout (reviewSeconds * 1000000) $ runErrorNoCallStack $ execute lease execution context
                     let retryMessage = "Review failed; retry to collect current evidence"
                         finish = void . Issues.completeRun context
@@ -655,7 +655,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
     retire :: Reviews.ReviewRun -> ATBackgroundCtx ()
     retire run = do
       whenJustM (Issues.getEventRun run.projectId $ Issues.PullRequestReview run.id) \execution -> when (execution.status == Issues.RunRunning) do
-        context <- AI.requireRunContext run.projectId $ Issues.EventClaim (Issues.PullRequestReview run.id) execution.id execution.startedAt
+        context <- AI.requireRunContext run.projectId $ Issues.FinalReviewClaim run.id execution.id execution.startedAt
         void $ Issues.completeRun context $ Issues.CancelledResult $ Just "A newer commit or the pull request closing replaced this review."
       whenJustM (Reviews.getRun run.id) \latest ->
         stopProgress run
@@ -670,7 +670,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
 
     completeReview :: Reviews.ReviewRun -> UUIDId "ai_routine_run" -> UTCTime -> ATBackgroundCtx ()
     completeReview completed runId startedAt = do
-      context <- AI.requireRunContext completed.projectId $ Issues.EventClaim (Issues.PullRequestReview completed.id) runId startedAt
+      context <- AI.requireRunContext completed.projectId $ Issues.FinalReviewClaim completed.id runId startedAt
       authority <- Issues.runContextAuthority context
       completion <- case traverse (\value -> case AE.fromJSON value of AE.Success parsed -> Right parsed; AE.Error err -> Left err) completed.result of
         Left _ -> pure $ Issues.FailedResult $ Issues.RunFailure "Stored review result could not be read" Issues.RunOnly

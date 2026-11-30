@@ -11,7 +11,7 @@ This branch makes ownership and transitions explicit with domain outcomes or sco
 | Work queues | Dequeue and acquisition are atomic. Empty queues do not prove drainage while callbacks still own work. |
 | Shutdown | Partial startup retains acquired children. Drain, flush and persist while workers remain alive, then cancel them. Deadlines bound shutdown; they do not guarantee persistence. |
 | Circuit breaker | Admission spans completion. Recovery admits one probe; completions from an obsolete generation cannot alter the current circuit. |
-| Review claims | Each acquisition has its own token. A replaced worker cannot release its successor or overwrite its progress. An expired owner can still record failure and clean up; delayed usage remains attributable to its original attempt. |
+| Review claims | Work carries its acquisition token. Completed and superseded reviews use a separate finalization claim. A replaced worker cannot release its successor or overwrite its progress. An expired owner can still record failure and clean up; delayed usage remains attributable to its original attempt. |
 | Schema persistence | A failed dirty claim is restored without overwriting newer observations. |
 | Monitor evaluation | Continuous breaches qualify independently by severity. Definition/reset changes invalidate old evaluations; unchanged applies preserve qualification and runtime history. |
 | Onboarding | Admission and its job commit together. Publication owns the verified patch; redelivery cannot replace it or overwrite a retired stage's outcome. |
@@ -21,7 +21,7 @@ Browser implementations: [streams](../../web-components/src/live-stream.ts), [lo
 
 [Browser-call delivery](../../web-components/src/ai-browser-call.ts) survives DOM replacement; the [checkpoint handler](../../src/Models/Apis/Investigations.hs) checks the captured revision. [SSE acquisition](../../src/Pages/LogExplorer/LiveTail.hs) belongs inside the response body's consumer.
 
-Server implementations: [queue and circuit ownership](../../src/Pkg/ExtractionWorker.hs), [startup and shutdown](../../src/System/Server.hs), [dirty claims](../../src/Pkg/SchemaLearning.hs), [review claims](../../src/Models/Projects/ImpactReviews.hs), [catalog persistence](../../src/Models/Apis/SchemaCatalog.hs), [monitors](../../src/Models/Apis/Monitors.hs), [monitor compilation](../../src/Models/Apis/MonitorDefinitions.hs), [onboarding](../../src/Models/Projects/OnboardingInstrument.hs), and [billing](../../src/Models/Projects/Projects.hs).
+Server implementations: [queue and circuit ownership](../../src/Pkg/ExtractionWorker.hs), [startup and shutdown](../../src/System/Server.hs), [dirty claims](../../src/Pkg/SchemaLearning.hs), [review claims](../../src/Models/Projects/ImpactReviews.hs), [routine contexts](../../src/Models/Apis/Issues.hs), [catalog persistence](../../src/Models/Apis/SchemaCatalog.hs), [monitors](../../src/Models/Apis/Monitors.hs), [monitor compilation](../../src/Models/Apis/MonitorDefinitions.hs), [onboarding](../../src/Models/Projects/OnboardingInstrument.hs), and [billing](../../src/Models/Projects/Projects.hs).
 
 The [durable job claim](https://github.com/tonyalaribe/odd-jobs/blob/abbe2b866c107c847733fd21edce7426f226cc2c/src/OddJobs/Job/Query.hs) fixes one row identity before its status update, including resource-aware polling. [CLI chunked search](../../cli/CLI/Commands.hs) uses sequential control flow and an explicit completion/continuation outcome, preserving wire cursors.
 

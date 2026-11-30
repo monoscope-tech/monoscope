@@ -2964,6 +2964,41 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.releaseRun replacement
     dbOne tr "SELECT state FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` Reviews.Completed
 
+  it "review completion: a replaced worker cannot cancel the replacement's resumed routine execution" \tr -> do
+    setup tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
+    let conversation = UUIDId review.threadId.unUUIDId
+        request = Issues.PullRequestReviewRequest review.id
+    void $ runQueryEffect tr $ Issues.getOrCreateConversation testPid conversation Issues.CTPullRequest (AE.object [])
+    Just originalLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
+    Just original <- runTestBg frozenTime tr $ Issues.startEventRun routine request Issues.RestartRun conversation "Review"
+    Just context <- runQueryEffect tr $ Issues.runContextFor testPid $ Reviews.reviewClaim originalLease original
+    runQueryEffect tr (Reviews.ownsRun originalLease) `shouldReturn` True
+    runQueryEffect tr (Issues.runContextFor testPid $ Issues.EventClaim (Issues.PullRequestReview review.id) original.id original.startedAt) `shouldReturn` Nothing
+    runQueryEffect tr (Issues.runContextFor testPid $ Issues.BackgroundClaim routine.requestedBy conversation original.id original.startedAt) `shouldReturn` Nothing
+    dbExec tr "UPDATE projects.pr_review_threads SET lease_until = now() - interval '1 second' WHERE id = ?" (Only review.threadId)
+    runQueryEffect tr (Issues.runContextPolicy context) `shouldReturn` Nothing
+    Just replacementLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
+    Just resumed <- runTestBg frozenTime tr $ Issues.startEventRun routine request Issues.ContinueRun conversation "Review"
+    resumed.id `shouldBe` original.id
+    Just replacementContext <- runQueryEffect tr $ Issues.runContextFor testPid $ Reviews.reviewClaim replacementLease resumed
+    runQueryEffect tr (Issues.runContextFor testPid $ Reviews.reviewClaim originalLease original) `shouldReturn` Nothing
+    runQueryEffect tr (Issues.runContextPolicy context) `shouldReturn` Nothing
+    runQueryEffect tr $ Issues.saveRunResult replacementContext "Current" "replacement"
+    runQueryEffect tr $ Issues.saveRunResult context "Obsolete" "obsolete"
+    map (.content) <$> runQueryEffect tr (Issues.listRunArtifacts testPid resumed.id) `shouldReturn` [Just "replacement"]
+    void $ runTestBg frozenTime tr $ Issues.completeRun context (Issues.CancelledResult Nothing)
+    Just current <- runQueryEffect tr $ Issues.getEventRun testPid $ Issues.PullRequestReview review.id
+    current.status `shouldBe` Issues.RunRunning
+    dbExec tr "UPDATE projects.pr_review_threads SET lease_until = now() - interval '1 second' WHERE id = ?" (Only review.threadId)
+    runQueryEffect tr (Issues.runContextPolicy replacementContext) `shouldReturn` Nothing
+    void $ runTestBg frozenTime tr $ Issues.completeRun replacementContext (Issues.CancelledResult Nothing)
+    Just finished <- runQueryEffect tr $ Issues.getEventRun testPid $ Issues.PullRequestReview review.id
+    finished.status `shouldBe` Issues.RunCancelled
+    runQueryEffect tr $ Reviews.releaseRun replacementLease
+
   -- Merged PRs kept "Proving this PR · 0 of 4 recorded … still running" forever (monoscope #975–#1014).
   it "supersededReview_finalizesItsProgressCommentInsteadOfFailing" \tr -> do
     setup tr
@@ -3546,8 +3581,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
         void $ worker $ addUTCTime 60 resumedAt
         Just completed <- runQueryEffect tr $ Issues.getEventRun testPid $ Issues.PullRequestReview review.id
         completed.status `shouldBe` Issues.RunSucceeded
-        Just initialContext <- runQueryEffect tr $ Issues.runContextFor testPid $ Issues.EventClaim (Issues.PullRequestReview review.id) waiting.id waiting.startedAt
-        Just finalContext <- runQueryEffect tr $ Issues.runContextFor testPid $ Issues.EventClaim (Issues.PullRequestReview review.id) completed.id completed.startedAt
+        Just initialContext <- runQueryEffect tr $ Issues.runContextFor testPid $ Issues.FinalReviewClaim review.id waiting.id waiting.startedAt
+        Just finalContext <- runQueryEffect tr $ Issues.runContextFor testPid $ Issues.FinalReviewClaim review.id completed.id completed.startedAt
         finalContext.rootId `shouldBe` initialContext.rootId
         case recovery of
           (ProviderWake; WorkerWake; RuntimeWake) -> completed.id `shouldNotBe` waiting.id
@@ -4198,7 +4233,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     nativeWrites <- newIORef (0 :: Int)
     void $ review $ repositoryReview \request _ _ _ -> do
       Just nativeExecution <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview run.id
-      runContext <- runTestBg frozenTime tr $ AI.requireRunContext reviewPid $ Issues.EventClaim (Issues.PullRequestReview run.id) nativeExecution.id nativeExecution.startedAt
+      owner <- dbOne tr "SELECT lease_token FROM projects.pr_review_threads WHERE id = ?" (Only run.threadId)
+      runContext <- runTestBg frozenTime tr $ AI.requireRunContext reviewPid $ Issues.ReviewClaim run.id nativeExecution.id nativeExecution.startedAt owner
       title <- either (fail . toString) pure $ Memory.mkMemoryText "Recovered native write"
       body <- either (fail . toString) pure $ Memory.mkMemoryText "The same proposal must not write twice."
       let page = case request.attemptId of UUIDId value -> UUIDId value

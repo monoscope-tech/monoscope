@@ -171,6 +171,7 @@ module Models.Apis.Issues (
   permitsActions,
   reviewApprover,
   RunClaim (..),
+  currentReviewSql,
   RunContext,
   runContextFor,
   runContextPolicy,
@@ -1870,18 +1871,20 @@ reviewApprover policy capability = case policy of
 
 data RunClaim
   = FixClaim (UUIDId "issue_fix") (UUIDId "ai_routine_run") (UUIDId "fix_lease")
+  | ReviewClaim (UUIDId "pr_review") (UUIDId "ai_routine_run") UTCTime (UUIDId "review_lease")
+  | FinalReviewClaim (UUIDId "pr_review") (UUIDId "ai_routine_run") UTCTime
   | ConversationClaim (UUIDId "ai_routine_run")
   | InteractiveClaim Projects.UserId (UUIDId "conversation") (UUIDId "ai_routine_run")
   | BackgroundClaim Projects.UserId (UUIDId "conversation") (UUIDId "ai_routine_run") UTCTime
   | EventClaim RoutineEventSource (UUIDId "ai_routine_run") UTCTime
 
 
-data RunContext = RunContext RunContextRow | FixContext RunContextRow (UUIDId "fix_lease")
+data RunContext = RunContext RunContextRow | FixContext RunContextRow (UUIDId "fix_lease") | ReviewContext RunContextRow (UUIDId "pr_review") (UUIDId "review_lease") | FinalReviewContext RunContextRow (UUIDId "pr_review")
   deriving stock (Eq, Show)
 
 
 instance Fields.HasField' field RunContextRow value => HasField field RunContext value where
-  getField context = view (Fields.field' @field) $ case context of RunContext row -> row; FixContext row _ -> row
+  getField context = view (Fields.field' @field) $ case context of RunContext row -> row; FixContext row _ -> row; ReviewContext row _ _ -> row; FinalReviewContext row _ -> row
 
 
 data RunContextRow = RunContextRow
@@ -1904,24 +1907,53 @@ data RunContextRow = RunContextRow
 
 
 runContextFor :: DB es => Projects.ProjectId -> RunClaim -> Eff es (Maybe RunContext)
-runContextFor pid claim =
+runContextFor pid claim = do
   let (run, scope) = case claim of
         FixClaim fixId identifier owner ->
           ( identifier
           , [HI.sql| AND source = #{FixRun fixId} AND EXISTS (
           SELECT 1 FROM projects.issue_fix_jobs job WHERE job.run_id = #{fixId} AND job.agent_run_id = ai_routine_runs.id AND job.lease_owner = #{owner})|]
           )
+        ReviewClaim review identifier at owner ->
+          ( identifier
+          , [HI.sql| AND source = #{TriggeredRun $ PullRequestReview review} AND started_at = #{at} AND EXISTS (|] <> ownedReviewSql review owner <> [HI.sql|)|]
+          )
+        FinalReviewClaim review identifier at ->
+          (identifier, [HI.sql| AND source = #{TriggeredRun $ PullRequestReview review} AND started_at = #{at} AND |] <> terminalReviewSql review)
         ConversationClaim identifier -> (identifier, [HI.sql| AND (source->>'tag' = 'ConversationRun' OR (source->>'tag' = 'TriggeredRun' AND source #>> '{contents,tag}' = 'SlackCommand')) AND status = 'running'|])
         InteractiveClaim user conversation identifier -> (identifier, [HI.sql| AND source->>'tag' = 'InteractiveRun' AND requested_by = #{user} AND conversation_id = #{conversation}|])
         BackgroundClaim user conversation identifier at -> (identifier, [HI.sql| AND source->>'tag' <> 'InteractiveRun' AND started_at = #{at} AND requested_by = #{user} AND conversation_id = #{conversation}|])
         EventClaim event identifier at -> (identifier, [HI.sql| AND source = #{TriggeredRun event} AND started_at = #{at}|])
-      wrap = case claim of FixClaim _ _ owner -> (`FixContext` owner); (ConversationClaim{}; InteractiveClaim{}; BackgroundClaim{}; EventClaim{}) -> RunContext
-   in fmap wrap
-        <$> Hasql.interpOne
-          ( [HI.sql|SELECT id, root_run_id, project_id, conversation_id, requested_by, started_at, source, policy, permission_ceiling, input, instructions, command_origin, page_context
+      wrap = case claim of FixClaim _ _ owner -> (`FixContext` owner); ReviewClaim review _ _ owner -> (\row -> ReviewContext row review owner); FinalReviewClaim review _ _ -> (`FinalReviewContext` review); (ConversationClaim{}; InteractiveClaim{}; BackgroundClaim{}; EventClaim{}) -> RunContext
+  context <-
+    fmap wrap
+      <$> Hasql.interpOne
+        ( [HI.sql|SELECT id, root_run_id, project_id, conversation_id, requested_by, started_at, source, policy, permission_ceiling, input, instructions, command_origin, page_context
       FROM apis.ai_routine_runs WHERE id = #{run} AND project_id = #{pid} AND requested_by IS NOT NULL|]
-              <> scope
-          )
+            <> scope
+        )
+  case context of
+    Just (RunContext row) | TriggeredRun PullRequestReview{} <- row.source -> pure Nothing
+    _ -> pure context
+
+
+ownedReviewSql :: UUIDId "pr_review" -> UUIDId "review_lease" -> HI.Sql
+ownedReviewSql review owner =
+  [HI.sql|SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE r.id = #{review} AND t.lease_owner = r.id AND t.lease_token = #{owner}|]
+
+
+-- | Work authority is narrower than ownership: an expired owner still owns cleanup.
+currentReviewSql :: UUIDId "pr_review" -> UUIDId "review_lease" -> HI.Sql
+currentReviewSql review owner =
+  ownedReviewSql review owner
+    <> [HI.sql| AND t.lease_until > now() AND t.latest_revision = r.revision AND r.state = 'reviewing'
+      AND EXISTS (SELECT 1 FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
+        WHERE m.project_id = t.project_id AND lower(m.owner) = t.owner AND lower(m.repo) = t.repo AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL)|]
+
+
+terminalReviewSql :: UUIDId "pr_review" -> HI.Sql
+terminalReviewSql review = [HI.sql|EXISTS (SELECT 1 FROM projects.pr_review_runs WHERE id = #{review} AND state IN ('completed', 'superseded') FOR UPDATE)|]
 
 
 data RunAccess = Allowed ExecutionPolicy | Unavailable | Stopped
@@ -1996,18 +2028,24 @@ runContextScopeSql context =
     AND run.permission_ceiling = #{context.permissionCeiling} AND run.command_origin IS NOT DISTINCT FROM #{context.origin}|]
     <> case context of
       FixContext _ owner -> [HI.sql| AND EXISTS (SELECT 1 FROM projects.issue_fix_jobs job WHERE job.agent_run_id = run.id AND job.lease_owner = #{owner})|]
-      RunContext row -> case row.source of FixRun{} -> [HI.sql| AND FALSE|]; (ScheduledRun; TriggeredRun{}; InteractiveRun{}; ConversationRun{}) -> mempty
+      ReviewContext _ review owner -> [HI.sql| AND EXISTS (|] <> ownedReviewSql review owner <> [HI.sql| FOR UPDATE OF t)|]
+      FinalReviewContext _ review -> [HI.sql| AND |] <> terminalReviewSql review
+      RunContext row -> case row.source of
+        (FixRun{}; TriggeredRun PullRequestReview{}) -> [HI.sql| AND FALSE|]
+        (ScheduledRun; TriggeredRun{}; InteractiveRun{}; ConversationRun{}) -> mempty
 
 
 runContextAccessSql :: RunContext -> HI.Sql
 runContextAccessSql context = case context.source of
   InteractiveRun{} -> conversationAccess SessionConversation
   (ConversationRun{}; FixRun{}) -> conversationAccess MemberConversation
-  (ScheduledRun; TriggeredRun{}) -> routineRunAccessSql context.projectId context.id (runContextScopeSql context)
+  (ScheduledRun; TriggeredRun{}) -> routineRunAccessWithStatus RunRunning nativeAccess context.projectId context.id (runContextScopeSql context)
   where
-    nativeAccess = case context.source of
-      FixRun{} -> nativeFixAccessSql [HI.sql| AND job.lease_until > now() AND job.result IS NULL|]
-      (ScheduledRun; TriggeredRun{}; InteractiveRun{}; ConversationRun{}) -> [HI.sql|TRUE|]
+    nativeAccess = case context of
+      ReviewContext _ review owner -> [HI.sql|EXISTS (|] <> currentReviewSql review owner <> [HI.sql|)|]
+      (RunContext{}; FixContext{}; FinalReviewContext{}) -> case context.source of
+        FixRun{} -> nativeFixAccessSql [HI.sql| AND job.lease_until > now() AND job.result IS NULL|]
+        (ScheduledRun; TriggeredRun{}; InteractiveRun{}; ConversationRun{}) -> [HI.sql|TRUE|]
     conversationAccess grant =
       [HI.sql|SELECT CASE WHEN conversation.conversation_id IS NULL THEN #{Stopped}
           WHEN NOT (^{nativeAccess}) THEN #{Unavailable}
@@ -3221,18 +3259,18 @@ incidentEventBindingSql eventId rootId conversation =
 
 
 routineRunAccessSql :: Projects.ProjectId -> UUIDId "ai_routine_run" -> HI.Sql -> HI.Sql
-routineRunAccessSql = routineRunAccessWithStatus RunRunning
+routineRunAccessSql = routineRunAccessWithStatus RunRunning [HI.sql|TRUE|]
 
 
 incidentReportAllowed :: DB es => Projects.ProjectId -> UUIDId "ai_routine_run" -> Eff es Bool
 incidentReportAllowed pid runId =
   isJust
     <$> readRunAuthority
-      (routineRunAccessWithStatus RunSucceeded pid runId [HI.sql| AND run.source #>> '{contents,tag}' = 'IncidentEvent'|])
+      (routineRunAccessWithStatus RunSucceeded [HI.sql|TRUE|] pid runId [HI.sql| AND run.source #>> '{contents,tag}' = 'IncidentEvent'|])
 
 
-routineRunAccessWithStatus :: RoutineRunStatus -> Projects.ProjectId -> UUIDId "ai_routine_run" -> HI.Sql -> HI.Sql
-routineRunAccessWithStatus status pid runId scope =
+routineRunAccessWithStatus :: RoutineRunStatus -> HI.Sql -> Projects.ProjectId -> UUIDId "ai_routine_run" -> HI.Sql -> HI.Sql
+routineRunAccessWithStatus status native pid runId scope =
   [HI.sql|WITH eligible_members AS (|]
     <> ProjectMembers.memberPermissionsSql [HI.sql|member.project_id = #{pid}|]
     <> [HI.sql|)|]
@@ -3242,6 +3280,7 @@ routineRunAccessWithStatus status pid runId scope =
       WHEN run.source #>> '{contents,tag}' = 'IncidentEvent' AND NOT (|]
     <> incidentEventBindingSql [HI.sql|run.source #>> '{contents,contents,0}'|] [HI.sql|run.source #>> '{contents,contents,1}'|] [HI.sql|run.conversation_id|]
     <> [HI.sql|) THEN #{Stopped}
+      WHEN NOT (^{native}) THEN #{Unavailable}
       WHEN owner.user_id IS NULL OR owner.permission NOT IN ('admin', 'edit') OR actor.user_id IS NULL
         OR apis.evidence_permission_rank(authority.permission) < apis.evidence_permission_rank(COALESCE(run.evidence_permission, #{ProjectMembers.PAdmin})) THEN #{Unavailable}
       WHEN run.authority_version = r.authority_version THEN jsonb_build_object('tag', 'Allowed', 'contents', apis.meet_agent_policy(run.policy_limit, r.policy))
