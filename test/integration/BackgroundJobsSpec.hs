@@ -8,7 +8,7 @@ import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
 import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Concurrent.STM (check)
-import Control.Exception (ErrorCall (..), bracket_, throwIO)
+import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.QQ (aesonQQ)
@@ -53,8 +53,8 @@ import System.Config qualified as Config
 import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
 import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (concurrently, withAsync)
-import UnliftIO.Exception (bracket, finally)
+import UnliftIO.Async (cancel, concurrently, withAsync)
+import UnliftIO.Exception (bracket, finally, tryAny)
 
 
 spec :: Spec
@@ -67,11 +67,52 @@ spec = around withTestResources do
     bracket
       (forM [sigINT, sigTERM] \signal -> (signal,) <$> installHandler signal Ignore Nothing)
       (traverse_ \(signal, previous) -> void $ installHandler signal previous Nothing)
-      \_ -> withAsync ((putMVar entered () >> takeMVar blocked) `finally` record "worker stopped") \worker -> do
-        takeMVar entered
-        withAsync (pure ()) \service -> do
-          Server.awaitShutdown (const pass) False Server.ShutdownPlan{services = [service], workers = [worker], drainWorkers = record "drain finished"}
+      \_ ->
+        Server.awaitShutdown
+          (const pass)
+          False
+          Server.ShutdownPlan
+            { services = [takeMVar entered]
+            , workers = [(putMVar entered () >> takeMVar blocked) `finally` record "worker stopped"]
+            , drainWorkers = record "drain finished"
+            }
     readIORef events `shouldReturn` ["drain finished", "worker stopped"]
+
+  it "serverStartup_failureRetiresAlreadyStartedWorkers" \_ -> do
+    release <- newEmptyMVar
+    escaped <- newEmptyMVar
+    outcome <-
+      tryAny
+        $ Server.awaitShutdown
+          (const pass)
+          False
+          Server.ShutdownPlan
+            { workers = [takeMVar release >> putMVar escaped ()]
+            , services = error "startup configuration failed"
+            , drainWorkers = pass
+            }
+    outcome `shouldSatisfy` isLeft
+    putMVar release ()
+    Timeout.timeout 100_000 (takeMVar escaped) `shouldReturn` Nothing
+
+  it "serverStartup_cancellationReapsUnmaskedChildren" \_ -> do
+    entered <- newEmptyMVar
+    stopped <- newEmptyMVar
+    blocked <- newEmptyMVar
+    let plan =
+          Server.ShutdownPlan
+            { workers = [(getMaskingState >>= putMVar entered >> takeMVar blocked) `finally` putMVar stopped ()]
+            , services = []
+            , drainWorkers = pass
+            }
+    Timeout.timeout
+      5_000_000
+      ( withAsync (Server.awaitShutdown (const pass) False plan) \server -> do
+          takeMVar entered `shouldReturn` Unmasked
+          cancel server
+          takeMVar stopped
+      )
+      `shouldReturn` Just ()
 
   it "extractionDrain_waitsForADequeuedBatchToFinish" \tr -> do
     worker <- ExtractionWorker.initWorkerState 1 8

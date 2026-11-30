@@ -415,7 +415,7 @@ runServer appLogger env tp = do
   -- owns propagateMergedCounts/updateOccurrenceCounts on a 1-minute tick.
   let runEager batch shard = void $ inRootSpan tp "eager-batch" $ runBackground appLogger env tp $ BackgroundJobs.processEagerBatch batch shard
   let shardsIndexed = zip [0 :: Int ..] (V.toList env.extractionWorker.shards)
-  let fiber name = async . supervise logExc name
+  let fiber = supervise logExc
   -- Per-instance buffer drainers: the extraction / schema-learning pipeline
   -- flushes the spans THIS instance ingested, so it must run anywhere ingestion
   -- runs — including CONSUMER_ONLY replicas (schema learning powers stats/facets).
@@ -470,57 +470,54 @@ runServer appLogger env tp = do
           logExc "profiling" $ if nowOn then "enabled via SIGUSR2" else "disabled via SIGUSR2"
       )
       Nothing
-  workers <- liftIO $ sequenceA extractionFibers
-  asyncs <-
-    liftIO
-      $ sequenceA
-      $ catMaybes
-      $ [ -- intentionally unsupervised: Warp crash triggers waitAnyCancel → process exit.
-          -- The exception is logged here because `awaitShutdown` discards fiber results,
-          -- so an unlogged Warp death is a silent crash-loop (2026-08-04 incident: healthy
-          -- replicas dropped their listener every ~10-50min with nothing in the logs).
-          guard (not consumerOnly) $> async ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> logExc "warp" ("runSettings threw: " <> show e))
-        , guard env.config.enablePubsubService $> async (supervise logExc "pubsub" $ Queue.pubsubService appLogger env tp env.config.requestPubsubTopics processMessages)
-        , guard (not consumerOnly && env.config.enableBackgroundJobs) $> async (supervise logExc "background-jobs" bgJobWorker)
-        , guard (not consumerOnly && env.config.enableOtlpGrpcService) $> async (supervise logExc "otlp-grpc" $ OtlpServer.runServer appLogger env tp)
-        , -- TWO identical ingest consumers per node, on purpose (commit 4ee5350a, "Extra
-          -- kafka processor fiber per node"): they join the same consumer group, so the
-          -- broker splits the partitions between them and the node gets a second
-          -- independent poll/decode/insert pipeline. Not a copy-paste — deleting either
-          -- line halves this node's ingest throughput.
-          guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> async (supervise logExc "kafka" $ Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
-        , guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> async (supervise logExc "kafka" $ Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
-        , -- Small batch: DLQ replay is a retry carousel, not steady-state ingest;
-          -- a poison-heavy batch should not stall a large offset window.
-          guard (env.config.enableKafkaService && env.config.enableKafkaDeadLetterService && not (T.null env.config.kafkaDeadLetterTopic)) $> async (supervise logExc "kafka-dlq" $ Queue.kafkaService appLogger env tp Queue.KafkaDlqReplay "dlq" env.config.kafkaDeadLetterTopic (map fst (Queue.retryTiers env.config.kafkaDeadLetterTopic)) 1000 OtlpServer.processList)
-        , guard env.config.enableReplayService $> async (supervise logExc "kafka-replay" $ Queue.kafkaService appLogger env tp Queue.KafkaPrimary "replay" env.config.rrwebDeadLetterTopic env.config.rrwebTopics effectiveReplayBatch processReplayEvents)
-        , guard (rtsIsProfiled /= 0) $> async (supervise logExc "cpu-profiler" $ cpuProfileCycler profilingOn)
-        , -- Matching happens wherever telemetry lands, and every process is a place telemetry
-          -- can land — OTLP/HTTP needs no ingest flag at all. Unconditional beats guessing.
-          Just $ async (supervise logExc "live-tail-cache" $ liveTailCacheRefresher appLogger env tp)
-        , -- Relay writer follows ingest, reader follows HTTP; both are no-ops on the Kafka
-          -- transport, which carries the rows itself. Neither is gated on a role: the writer
-          -- flushes an empty buffer for free, and the reader skips its query outright while
-          -- this pod's hub has no connections ('hubIsEmpty').
-          guard liveTailRelay $> async (supervise logExc "live-tail-relay-write" $ liveTailRelayFlusher appLogger env tp)
-        , guard liveTailRelay $> async (supervise logExc "live-tail-relay-read" $ liveTailRelayPoller appLogger env tp)
-        , -- Delivery happens wherever the browser lands, so the consumer follows HTTP. Kafka
-          -- transport only: with the local hub, publish and deliver are already the same
-          -- process and a consumer would deliver a second copy of every row.
-          [ async (supervise logExc "live-tail-consumer" $ liveTailConsumer appLogger env tp t)
-          | not consumerOnly
-          , Just t <- [liveTailKafkaTopic]
-          ]
-            & listToMaybe
-        , guard (isJust env.config.impactReviewWorkspaceMaintenance) $> fiber "workspace-maintenance" (BackgroundJobs.runWorkspaceMaintenanceTimer appLogger env tp)
-        , guard (isJust env.config.impactReviewAgent && not consumerOnly) $> fiber "review-worker-heartbeat" (BackgroundJobs.runReviewWorkerHeartbeat appLogger env tp)
-        ]
-      <> fmap Just schemaFibers
-      <> (if consumerOnly then [] else fmap Just jobFibers)
+  let services =
+        catMaybes
+          $ [ -- intentionally unsupervised: Warp crash triggers waitAnyCancel → process exit.
+              -- The exception is logged here because `awaitShutdown` discards fiber results,
+              -- so an unlogged Warp death is a silent crash-loop (2026-08-04 incident: healthy
+              -- replicas dropped their listener every ~10-50min with nothing in the logs).
+              guard (not consumerOnly) $> ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> logExc "warp" ("runSettings threw: " <> show e))
+            , guard env.config.enablePubsubService $> fiber "pubsub" (Queue.pubsubService appLogger env tp env.config.requestPubsubTopics processMessages)
+            , guard (not consumerOnly && env.config.enableBackgroundJobs) $> fiber "background-jobs" bgJobWorker
+            , guard (not consumerOnly && env.config.enableOtlpGrpcService) $> fiber "otlp-grpc" (OtlpServer.runServer appLogger env tp)
+            , -- TWO identical ingest consumers per node, on purpose (commit 4ee5350a, "Extra
+              -- kafka processor fiber per node"): they join the same consumer group, so the
+              -- broker splits the partitions between them and the node gets a second
+              -- independent poll/decode/insert pipeline. Not a copy-paste — deleting either
+              -- line halves this node's ingest throughput.
+              guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
+            , guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
+            , -- Small batch: DLQ replay is a retry carousel, not steady-state ingest;
+              -- a poison-heavy batch should not stall a large offset window.
+              guard (env.config.enableKafkaService && env.config.enableKafkaDeadLetterService && not (T.null env.config.kafkaDeadLetterTopic)) $> fiber "kafka-dlq" (Queue.kafkaService appLogger env tp Queue.KafkaDlqReplay "dlq" env.config.kafkaDeadLetterTopic (map fst (Queue.retryTiers env.config.kafkaDeadLetterTopic)) 1000 OtlpServer.processList)
+            , guard env.config.enableReplayService $> fiber "kafka-replay" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "replay" env.config.rrwebDeadLetterTopic env.config.rrwebTopics effectiveReplayBatch processReplayEvents)
+            , guard (rtsIsProfiled /= 0) $> fiber "cpu-profiler" (cpuProfileCycler profilingOn)
+            , -- Matching happens wherever telemetry lands, and every process is a place telemetry
+              -- can land — OTLP/HTTP needs no ingest flag at all. Unconditional beats guessing.
+              Just $ fiber "live-tail-cache" (liveTailCacheRefresher appLogger env tp)
+            , -- Relay writer follows ingest, reader follows HTTP; both are no-ops on the Kafka
+              -- transport, which carries the rows itself. Neither is gated on a role: the writer
+              -- flushes an empty buffer for free, and the reader skips its query outright while
+              -- this pod's hub has no connections ('hubIsEmpty').
+              guard liveTailRelay $> fiber "live-tail-relay-write" (liveTailRelayFlusher appLogger env tp)
+            , guard liveTailRelay $> fiber "live-tail-relay-read" (liveTailRelayPoller appLogger env tp)
+            , -- Delivery happens wherever the browser lands, so the consumer follows HTTP. Kafka
+              -- transport only: with the local hub, publish and deliver are already the same
+              -- process and a consumer would deliver a second copy of every row.
+              [ fiber "live-tail-consumer" (liveTailConsumer appLogger env tp t)
+              | not consumerOnly
+              , Just t <- [liveTailKafkaTopic]
+              ]
+                & listToMaybe
+            , guard (isJust env.config.impactReviewWorkspaceMaintenance) $> fiber "workspace-maintenance" (BackgroundJobs.runWorkspaceMaintenanceTimer appLogger env tp)
+            , guard (isJust env.config.impactReviewAgent && not consumerOnly) $> fiber "review-worker-heartbeat" (BackgroundJobs.runReviewWorkerHeartbeat appLogger env tp)
+            ]
+          <> fmap Just schemaFibers
+          <> (if consumerOnly then [] else fmap Just jobFibers)
   -- The hard-exit watchdog calls exitImmediately (_exit), which under ghcid
   -- (`make live-reload`) would kill the whole `cabal repl` process on every
   -- reload's interrupt-driven teardown. Only arm it in deployed envs.
-  liftIO $ awaitShutdown (logExc "shutdown") (env.config.environment /= Dev) ShutdownPlan{services = asyncs, workers, drainWorkers = drainExtraction appLogger env tp}
+  liftIO $ awaitShutdown (logExc "shutdown") (env.config.environment /= Dev) ShutdownPlan{services, workers = extractionFibers, drainWorkers = drainExtraction appLogger env tp}
 
 
 -- | Wall-clock budget for tearing every service fiber down once shutdown
@@ -541,9 +538,10 @@ hardExitDeadlineUs = 40_000_000
 
 
 -- | Services stop before extraction drains; workers stop after it.
-data ShutdownPlan a = ShutdownPlan
-  { services :: [Async a]
-  , workers :: [Async a]
+type ShutdownPlan :: (Type -> Type) -> Type -> Type
+data ShutdownPlan f a = ShutdownPlan
+  { services :: [f a]
+  , workers :: [f a]
   , drainWorkers :: IO ()
   }
 
@@ -566,8 +564,9 @@ data ShutdownPlan a = ShutdownPlan
 -- listener — as an orphaned thread with its socket still bound. The next
 -- reload's `otlp-grpc` fiber then failed to bind port 4317 ("Address already
 -- in use") and, being wrapped in 'supervise', retried that failure forever.
-awaitShutdown :: (Text -> IO ()) -> Bool -> ShutdownPlan a -> IO ()
+awaitShutdown :: (Text -> IO ()) -> Bool -> ShutdownPlan IO a -> IO ()
 awaitShutdown logEnd hardExit plan = do
+  owned <- newIORef ShutdownPlan{services = [], workers = [], drainWorkers = plan.drainWorkers}
   stop <- newEmptyMVar
   -- Arm the hard-exit watchdog the instant shutdown starts (a fiber died or a
   -- signal arrived). It outlives the fiber reap and 'shutdownMonoscope' cleanup
@@ -576,9 +575,10 @@ awaitShutdown logEnd hardExit plan = do
   -- Skipped under ghcid/dev ('hardExit' False): 'exitImmediately' is _exit and
   -- would kill the shared 'cabal repl' process on every reload's teardown.
   let teardown = do
+        running <- readIORef owned
         when hardExit $ void $ forkIO $ threadDelay hardExitDeadlineUs >> exitImmediately (ExitFailure 1)
-        (cancelAllConcurrently shutdownDeadlineUs plan.services >> plan.drainWorkers)
-          `Safe.finally` cancelAllConcurrently shutdownDeadlineUs plan.workers
+        (cancelAllConcurrently shutdownDeadlineUs running.services >> running.drainWorkers)
+          `Safe.finally` cancelAllConcurrently shutdownDeadlineUs running.workers
   -- Say WHY we are shutting down: signal vs a service fiber ending (and how it
   -- ended). Fiber results are otherwise discarded, which made crashes invisible.
   -- tryAsync (not try): an ASYNC exception landing on this thread — e.g. a ki
@@ -589,12 +589,21 @@ awaitShutdown logEnd hardExit plan = do
   Safe.bracket
     (forM ([sigINT, sigTERM] :: [Signal]) \s -> (s,) <$> installHandler s (Catch (void $ tryPutMVar stop ())) Nothing)
     (traverse_ \(s, previous) -> void $ installHandler s previous Nothing)
-    \_ ->
-      ( Safe.tryAsync (race (takeMVar stop) (waitAnyCatch $ plan.services <> plan.workers)) >>= \case
-          Left (e :: SomeException) -> logEnd ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
-          Right (Left ()) -> logEnd "SIGINT/SIGTERM received; shutting down"
-          Right (Right (_, Right _)) -> logEnd "a service fiber exited cleanly; shutting down"
-          Right (Right (_, Left e)) -> logEnd ("a service fiber died: " <> show e <> "; shutting down")
+    \_ -> Safe.mask \restore ->
+      ( do
+          -- Fork and registration share the mask; children run in the caller's
+          -- original masking state. Teardown owns even a partially started plan.
+          let launch actions retain = for_ actions \action -> do
+                child <- async (restore action)
+                modifyIORef' owned (retain child)
+          launch plan.workers (\child running -> running{workers = child : running.workers})
+          launch plan.services (\child running -> running{services = child : running.services})
+          running <- readIORef owned
+          Safe.tryAsync (restore $ race (takeMVar stop) (waitAnyCatch $ running.services <> running.workers)) >>= \case
+            Left (e :: SomeException) -> logEnd ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
+            Right (Left ()) -> logEnd "SIGINT/SIGTERM received; shutting down"
+            Right (Right (_, Right _)) -> logEnd "a service fiber exited cleanly; shutting down"
+            Right (Right (_, Left e)) -> logEnd ("a service fiber died: " <> show e <> "; shutting down")
       )
         `Safe.finally` teardown
 

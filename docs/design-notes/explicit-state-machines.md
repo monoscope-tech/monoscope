@@ -316,6 +316,23 @@ The change adds five production lines, with the regression tests counted separat
 The locality review keeps this behavior in the virtualized browser component; no server UI behavior or new client framework was introduced.
 The state representations remain local because paging and cached session children have different ownership and retention rules.
 
+## Verified change: server startup ownership
+
+`ShutdownPlan IO a` describes pending services and workers. The coordinator turns it into an owned `ShutdownPlan Async a`.
+Previously `runServer` forked both groups before entering its shutdown scope.
+A startup exception after worker creation therefore left those workers alive.
+A regression first observed a worker performing work after startup had failed.
+
+The coordinator now installs its signal handlers before starting children. Each fork and registration share an asynchronous-exception mask.
+Child actions restore the caller's masking state. The same teardown reads the acquired handles on partial startup failure and normal shutdown.
+It stops services, drains with workers alive, and then stops workers, retaining concurrent cancellation budgets and the production hard-exit watchdog.
+No unbounded nested `withAsync` cleanup was introduced.
+The plan record is shared between the pending and running interpretations; two local `launch` calls use the same ownership rule.
+
+The startup regression passes, and a cancellation boundary test confirms children are unmasked and reaped when the coordinator is cancelled.
+All 18 BackgroundJobs examples pass; source lint and formatting checks pass.
+The change adds nine production lines and 41 test lines. Final sign-off remains outstanding.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -330,7 +347,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Server startup ownership | `runServer` acquires native asynchronous services before installing its shutdown coordinator. | Check partial acquisition and cancellation during startup without weakening bounded shutdown. |
+| Onboarding instrumentation | Run status and phase progress are written separately; durable jobs can revisit already-terminal runs. | Check redelivery and terminal-state immutability through the job handler. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.
