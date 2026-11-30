@@ -2707,19 +2707,28 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "ada" Nothing (Just "ghp_fixture")
     app <- githubApp tr
     attempts <- newIORef []
-    let opened = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" result.head "source" "media" (Publication.MediaUrls "video" "diagram") True Publication.Open
+    let opened = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" result.head "source" "media" (Publication.MediaUrls "before" "after") True Publication.Open
         publisher = interpret \env -> \case
           Publication.PublishFix _ credential _ accept -> localSeqUnliftIO env \unlift -> do
             modifyIORef' attempts (Publication.linkedMedia credential :)
             maybe (pure $ Left Publication.AccessRevoked) (\_ -> Left Publication.NotConfigured <$ unlift (accept opened)) (Publication.linkedMedia credential)
-        publishJob = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\_ -> pure $ Just $ AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ publisher $ Impact.publishIssueFix testPid result.runId
+        publishJob = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\url -> pure $ Just $ if "/pulls/7" `T.isSuffixOf` url then pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1 else AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ publisher $ Impact.publishIssueFix testPid result.runId
     publishJob >> publishJob
+    -- Fix PRs open as drafts, which automatic reviews skip: the first publication asks for the proof review, once.
+    let proving = dbOne tr "SELECT count(*)::int FROM projects.pr_review_runs WHERE state = 'queued' AND request->>'command' = 'prove' AND request->>'focus' LIKE '%Retain retry tokens%'" ()
+    proving `shouldReturn` (1 :: Int)
+    -- GitHub's own delivery for the draft, arriving after the ask, does not cancel it; closing the PR does.
+    installation <- dbOne tr "SELECT installation_id FROM projects.git_credentials WHERE id = ?" (Only mapping.credentialId)
+    for_ ([("open", True, 1), ("closed", False, 0)] :: [(Text, Bool, Int)]) \(prState, draft, expected) -> do
+      pr <- parse AE.parseJSON $ withKey "state" (AE.String prState) $ withKey "draft" (AE.Bool draft) $ pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1
+      void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.pullRequestEvent (T.toLower mapping.owner) (T.toLower mapping.repo) installation 7 pr
+      proving `shouldReturn` expected
     tried <- readIORef attempts
     map isJust tried `shouldBe` [True, False, True, False]
-    for_ (catMaybes tried) \urls -> (urls.video, urls.diagram) `shouldSatisfy` \(video, diagram) -> all (T.isInfixOf ("/issue-fixes/" <> result.runId.toText <> "/shared/")) [video, diagram] && "/shared/video?sig=" `T.isInfixOf` video && "/shared/cause?sig=" `T.isInfixOf` diagram
+    for_ (catMaybes tried) \urls -> (urls.before, urls.after) `shouldSatisfy` \(before, after) -> all (T.isInfixOf ("/issue-fixes/" <> result.runId.toText <> "/shared/")) [before, after] && "/shared/before?sig=" `T.isInfixOf` before && "/shared/after?sig=" `T.isInfixOf` after
     -- A deleted project's signed fix media is gone too.
     dbExec tr "UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ?" (Only testPid)
-    for_ (take 1 $ catMaybes tried) \urls -> (H.statusCode . (.simpleStatus) <$> WT.runSession (WT.request $ WT.setPath Wai.defaultRequest $ encodeUtf8 $ snd $ T.breakOn "/p/" urls.video) (routesApp tr)) `shouldReturn` 404
+    for_ (take 1 $ catMaybes tried) \urls -> (H.statusCode . (.simpleStatus) <$> WT.runSession (WT.request $ WT.setPath Wai.defaultRequest $ encodeUtf8 $ snd $ T.breakOn "/p/" urls.before) (routesApp tr)) `shouldReturn` 404
     dbExec tr "UPDATE projects.projects SET deleted_at = NULL, active = true WHERE id = ?" (Only testPid)
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' AND metadata->>'url' = ?" (result.issueId, opened.url) `shouldReturn` (1 :: Int)
     -- 2026-11-27: two verified fixes failed to publish (SourceChanged, an App-token format bug) and nothing retried them once fixed.
@@ -2730,7 +2739,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     retries `shouldReturn` (0 :: Int)
     failPublish Publication.SourceChanged
     retries `shouldReturn` (1 :: Int)
-    publication <- either (fail . show) pure $ Publication.requestFor completed "main" Publication.Private "https://monoscope.example"
+    dbExec tr "UPDATE apis.issues SET created_at = '2026-11-24T13:01:39Z', severity = 'critical', affected_requests = 12 WHERE id = ?" (Only result.issueId)
+    issue <- maybe (fail "Fixed issue missing") pure =<< runQueryEffect tr (Fixes.fixedIssue testPid result.issueId)
+    publication <- either (fail . show) pure $ Publication.requestFor issue completed "main" Publication.Private "https://monoscope.example"
     credential <- either (fail . show) pure $ Publication.uploadCredential $ GitSync.PersonalToken "ghp_fixture"
     stages <- newIORef []
     accepted <- newIORef []
@@ -2763,13 +2774,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
         writes = readState >>= parse (field "writes")
         setMode mode = readState >>= writeFileLBS stateFile . AE.encode . withKey "mode" (AE.String mode)
         failure = fmap leftToMaybe . runPublisher authorize
-        allWrites = ["create", "explanation.mp4", "cause.png"] :: [Text]
+        allWrites = ["create", "before.png", "after.png"] :: [Text]
     copyFile "test/fixtures/native-publication-gh.mjs" github
     Posix.setFileMode github 0o700
     writeFileLBS stateFile $ AE.encode initial
     published <- runPublisher authorize validate
     fmap (\proof -> (Publication.publicationReceipt proof).head) published `shouldBe` Right result.head
-    reverse <$> readIORef stages `shouldReturn` [Publication.Prepare, Publication.Discover, Publication.Branch, Publication.Create, Publication.AttachVideo, Publication.AttachDiagram, Publication.Complete]
+    -- The body a reviewer reads, with this run's commit hashes and digests stood in for.
+    readState >>= parse (field "pr" >=> field "body") >>= goldenText "issue-fix/pull-request-body.md" . unlines . filter (not . T.isPrefixOf "<!--") . lines . T.replace (T.take 7 $ Fixes.revisionText base) "BASE123" . T.replace (T.take 7 $ Fixes.revisionText result.head) "HEAD456"
+    reverse <$> readIORef stages `shouldReturn` [Publication.Prepare, Publication.Discover, Publication.Branch, Publication.Create, Publication.AttachBefore, Publication.AttachAfter, Publication.Complete]
     writes `shouldReturn` allWrites
     fmap Publication.publicationReceipt <$> runPublisher authorize validate `shouldReturn` fmap Publication.publicationReceipt published
     writes `shouldReturn` allWrites
@@ -2819,9 +2832,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       fmap Publication.publicationReceipt <$> runPublisher authorize validate `shouldReturn` fmap Publication.publicationReceipt published
       writes `shouldReturn` allWrites
     resetRemote
-    let revokeDiagram stage = if stage == Publication.AttachDiagram then pure $ Left Publication.AccessRevoked else authorize stage
-    leftToMaybe <$> runPublisher revokeDiagram validate `shouldReturn` Just Publication.AccessRevoked
-    writes `shouldReturn` (["create", "explanation.mp4"] :: [Text])
+    let revokeAfter stage = if stage == Publication.AttachAfter then pure $ Left Publication.AccessRevoked else authorize stage
+    leftToMaybe <$> runPublisher revokeAfter validate `shouldReturn` Just Publication.AccessRevoked
+    writes `shouldReturn` (["create", "before.png"] :: [Text])
     isRight <$> runPublisher authorize validate `shouldReturn` True
     writes `shouldReturn` allWrites
     -- An interrupted upload is journaled before the CLI command; it is never
@@ -2833,7 +2846,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     failure validate `shouldReturn` Just Publication.UploadUncertain
     writes `shouldReturn` (["create"] :: [Text])
     -- Corrupt media is rejected before creating or updating remote resources.
-    writeFileBS (media </> "explanation.mp4") "corrupted video"
+    writeFileBS (media </> "before.png") "corrupted still"
     failure validate `shouldReturn` Just Publication.SourceChanged
     -- An App installation token cannot upload attachments, so its pull request is created already linking
     -- signed copies: nothing is uploaded and the (here corrupt) retained media is never read. GitHub reports
@@ -2842,7 +2855,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readState >>= writeFileLBS stateFile . AE.encode . withKey "token" (AE.String "ghs_fixture")
     setMode "denied"
     writeIORef stages []
-    let links = Publication.MediaUrls "https://monoscope.example/p/fix/shared/video?sig=a" "https://monoscope.example/p/fix/shared/cause?sig=b"
+    let links = Publication.MediaUrls "https://monoscope.example/p/fix/shared/before?sig=a" "https://monoscope.example/p/fix/shared/after?sig=b"
     linkedReceipt <- runEff $ HTTP.runHTTPRecord httpRequests $ withHTTPResponses fixture $ Publication.runGitPublicationReal (Just store) (Just github) $ Publication.publishFix publication (Publication.installationCredential "ghs_fixture" links) (liftIO . authorize) (liftIO . validate)
     fmap ((.assets) . Publication.publicationReceipt) linkedReceipt `shouldBe` Right links
     writes `shouldReturn` (["create"] :: [Text])
@@ -3019,7 +3032,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     map fst calls `shouldSatisfy` any ("/issues/comments/55/reactions" `T.isSuffixOf`)
     queued `shouldReturn` 2
     asked <- maybe (fail "asked run missing") pure . find ((== sha "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
-    asked.request `shouldBe` Just Reviews.Ask{login = "ada", commentId = 55, command = Reviews.Prove, focus = Just "and check the empty state"}
+    asked.request `shouldBe` Just Reviews.Ask{login = "ada", command = Reviews.Prove, focus = Just "and check the empty state"}
     -- A later ask before any worker starts takes the queued run over instead of queueing twice.
     void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope review"
     queued `shouldReturn` 2
@@ -3248,12 +3261,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     builds `shouldReturn` 1 -- the first base's build finished above; this base queues its own
     -- askOnReviewedHead_answersInANewComment: an ask on a head that already has a progress comment answers below itself.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 55 WHERE revision = ?" (Only $ T.replicate 40 "7")
-    void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", commentId = 78, command = Reviews.Prove, focus = Nothing}) (event 7)
+    void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", command = Reviews.Prove, focus = Nothing}) (event 7)
     dbQuery tr "SELECT state, progress_comment_id FROM projects.pr_review_runs WHERE revision = ?" (Only $ T.replicate 40 "7") `shouldReturn` [("queued" :: Text, Nothing :: Maybe Int64)]
     -- dismissal_setsTheLatestFinishedReviewAside: @monoscope dismiss names who set the latest finished review aside
     -- and rates its proof down; restore takes both back; a pull request with no finished review has nothing to dismiss.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() + interval '1 hour', result = '{}' WHERE id = ?" (Only middle.id)
-    let asked number installationId = Reviews.CommentRequest{owner = middle.owner, repo = middle.repo, installationId, number, ask = Reviews.Ask{login = "ada", commentId = 1, command = Reviews.Dismiss, focus = Nothing}}
+    let asked number installationId = Reviews.CommentRequest{owner = middle.owner, repo = middle.repo, installationId, number, commentId = 1, ask = Reviews.Ask{login = "ada", command = Reviews.Dismiss, focus = Nothing}}
         dismissal who = runQueryEffect tr $ Reviews.setDismissal (asked middle.number 987654) who
         rating = dbOne tr "SELECT rating FROM projects.pr_review_runs WHERE id = ?" (Only middle.id)
     -- A restore with nothing dismissed leaves a member's own rating alone.
@@ -3978,7 +3991,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fmap (.error) <$> runQueryEffect tr (Reviews.getRun run.id) `shouldReturn` Just (Just "GITHUB_APP_ID must be numeric")
     void $ review fakeAgent
     -- askedProof_postsANewComment (#826): an ask's answer lands below it, not in the review comment far above.
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", commentId = 77, command = Reviews.Prove, focus = Nothing}, run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", command = Reviews.Prove, focus = Nothing}, run.id)
     askRequests <- review fakeAgent
     (askRequests `shouldSatisfy` reaches "/issues/7/comments") >> (askRequests `shouldNotSatisfy` reaches "/issues/comments/99")
     -- savedProofSetup_followsItsProofMd: a saved setup is offered until .monoscope/PROOF.md changes after it.
@@ -3992,7 +4005,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- setupRun_leavesTheReviewAlone: a setup-only run gets the setup task, keeps the pull request's review result,
     -- and writes nothing to the pull request.
     [(reviewed, asked)] <- dbQuery tr "SELECT result, request FROM projects.pr_review_runs WHERE id = ?" (Only run.id) :: IO [(Maybe AE.Value, Maybe AE.Value)]
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'queued', request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" 0 Reviews.Setup Nothing, run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'queued', request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing, run.id)
     setupRequests <- fst <$> within (transport True . fakeAgentWith ["--expect-setup-mode"]) (Impact.reviewPullRequest run.id)
     reviewState `shouldReturn` Just Reviews.Completed
     dbOne tr "SELECT result FROM projects.pr_review_runs WHERE id = ?" (Only run.id) `shouldReturn` reviewed
@@ -4967,7 +4980,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     explanation.regressionSha256 `shouldBe` completed.regressionSha256
     completedCapability <- maybe (fail "Authorized publication capability missing") pure =<< runQueryEffect tr (Fixes.publicationForUser testPid fid user)
 
-    publicationRequest <- either (fail . show) pure $ Publication.requestFor completedCapability "main" Publication.Private "https://monoscope.example"
+    fixed <- maybe (fail "Fixed issue missing") pure =<< runQueryEffect tr (Fixes.fixedIssue testPid issue)
+    publicationRequest <- either (fail . show) pure $ Publication.requestFor fixed completedCapability "main" Publication.Private "https://monoscope.example"
     credential <- either (fail . show) pure $ Publication.uploadCredential $ GitSync.PersonalToken "ghp_fixture"
     leftToMaybe (Publication.uploadCredential $ GitSync.AppInstallation 987654) `shouldBe` Just Publication.NativeUnavailable
     let receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" completed.head explanation.source (show (hash (toStrict $ AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (Publication.MediaUrls "https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000001" "https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000002") True Publication.Open
@@ -5098,8 +5112,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
         let withMedia :: Text -> ATBaseCtx a -> ATBaseCtx a
             withMedia mode = interpose @Artifacts.AgentArtifacts \_ -> \case
               Artifacts.RetainFixMedia{} -> pure $ Left Artifacts.StorageUnavailable
-              Artifacts.PackageFixMedia result saved origin -> do
-                received <- if mode == "unavailable" then pure $ Left Artifacts.StorageUnavailable else Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia result saved origin
+              Artifacts.PackageFixMedia fixedIssue result saved origin -> do
+                received <- if mode == "unavailable" then pure $ Left Artifacts.StorageUnavailable else Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia fixedIssue result saved origin
                 when (mode == "revoke") $ liftIO $ active False
                 pure received
               Artifacts.ReadFixMedia saved asset -> do
@@ -5131,10 +5145,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
           entries <- decodeUtf8 @Text <$> readProcessStdout_ (proc "tar" ["-tf", archive])
           sort (lines entries) `shouldBe` sort (["description.md", "evidence.json", "PUBLISHING.md"] <> Map.keys manifest.files)
           description <- decodeUtf8 @Text <$> readProcessStdout_ (proc "tar" ["-xOf", archive, "description.md"])
-          description `shouldSatisfy` T.isInfixOf "![](explanation.mp4)"
-          description `shouldSatisfy` T.isInfixOf "![Reproduction, inferred cause, and verified fix](cause.png)"
-          description `shouldSatisfy` T.isInfixOf (Fixes.revisionText completed.head)
-          description `shouldSatisfy` T.isInfixOf "Same retained regression fails on base"
+          description `shouldSatisfy` \text -> all (`elem` lines text) [Artifacts.mediaImage asset (Artifacts.assetFile asset) | asset <- Artifacts.prMedia]
+          description `shouldSatisfy` T.isInfixOf ("| | Base " <> T.take 7 (Fixes.revisionText completed.base) <> " | This PR " <> T.take 7 (Fixes.revisionText completed.head) <> " |")
           description `shouldNotSatisfy` T.isInfixOf "All checks passed"
           length (words description) `shouldSatisfy` (< 180)
           for_ (Map.keys manifest.files) \name ->
@@ -5145,9 +5157,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
           response <- fetch "normal" method (path <> "/publication.tar") [authorization]
           H.statusCode response.simpleStatus `shouldBe` status
           response.simpleBody `shouldBe` ""
-        invalidOrigin <- runEff $ Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia completed manifest "https://secret@invalid.example/"
+        invalidOrigin <- runEff $ Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia fixed completed manifest "https://secret@invalid.example/"
         leftToMaybe invalidOrigin `shouldBe` Just Artifacts.PublicationUnavailable
-        mismatched <- runEff $ Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia completed manifest{Agent.head = completed.base} "https://monoscope.example"
+        mismatched <- runEff $ Artifacts.runAgentArtifactsReal readCtx $ Artifacts.packageFixMedia fixed completed manifest{Agent.head = completed.base} "https://monoscope.example"
         leftToMaybe mismatched `shouldBe` Just Artifacts.InvalidArtifact
         listed <- fetch "normal" H.methodGet ("/p/" <> testPid.toText <> "/repositories?tab=fixes") [authorization]
         H.statusCode listed.simpleStatus `shouldBe` 200

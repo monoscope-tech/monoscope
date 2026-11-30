@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
+module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), prMedia, fixMarker, mediaMarker, mediaImage, mediaUrl, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
 
 import Conduit (runConduit, (.|))
 import Data.Aeson qualified as AE
@@ -10,8 +10,10 @@ import Data.Conduit.Combinators qualified as CC
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Explanation qualified as Media
 import Data.Effectful.CodeReview.Types (revisionText)
+import Data.List.Extra (lookup)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Time (UTCTime)
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
@@ -26,13 +28,18 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process.Typed (nullStream, proc, readProcessStdout_, setStderr, setStdin)
 import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout qualified as Timeout
+import Utils (countNoun, fmtDate)
 import Web.HttpApiData (FromHttpApiData, ToHttpApiData (..))
 import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
 
 
 data Asset = Video | Diagram | Captions | Before | Cause | Change | After
-  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (AE.ToJSON, FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "" Asset
+  deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "" Asset
+
+
+-- | The issue a fix closes, as its pull request summarises it.
+data FixedIssue = FixedIssue {title :: Text, severity :: Text, service :: Maybe Text, affected :: Int, firstSeen :: UTCTime}
 
 
 data ArtifactFailure = StorageUnavailable | ArtifactUnavailable | InvalidArtifact | PublicationUnavailable
@@ -75,7 +82,7 @@ assetFile = \case Video -> "explanation.mp4"; Diagram -> "diagram.svg"; Captions
 data AgentArtifacts :: Effect where
   RetainFixMedia :: Agent.ExplainedFix -> AgentArtifacts m (Either ArtifactFailure RetainedFix)
   ReadFixMedia :: Agent.Explanation -> Asset -> AgentArtifacts m (Either ArtifactFailure MediaBytes)
-  PackageFixMedia :: Agent.FixResult -> Agent.Explanation -> Text -> AgentArtifacts m (Either ArtifactFailure PublicationArchive)
+  PackageFixMedia :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> AgentArtifacts m (Either ArtifactFailure PublicationArchive)
 
 
 type instance DispatchOf AgentArtifacts = 'Dynamic
@@ -96,8 +103,8 @@ runAgentArtifactsReal ctx = interpret_ \case
     unless (fromIntegral (sum sizes) == explanation.mediaBytes) $ hoistEither $ Left InvalidArtifact
     pure $ RetainedFix explained
   ReadFixMedia explanation asset -> liftIO $ perform \bucket connection -> readObject bucket connection explanation asset
-  PackageFixMedia result explanation origin -> liftIO $ perform \bucket connection -> do
-    files <- hoistEither $ publicationFiles result explanation origin
+  PackageFixMedia issue result explanation origin -> liftIO $ perform \bucket connection -> do
+    files <- hoistEither $ publicationFiles issue result explanation origin
     ExceptT $ withSystemTempDirectory "monoscope-publication" \directory -> runExceptT do
       liftIO $ for_ files \(name, bytes) -> writeFileLBS (directory </> name) bytes
       sizes <- forM [minBound .. maxBound] \asset -> do
@@ -130,45 +137,87 @@ runAgentArtifactsReal ctx = interpret_ \case
         bytes <- Media.readExplanationMedia directory explanation (assetFile asset)
         pure $ first (const ArtifactUnavailable) bytes >>= checkedBytes explanation asset . toLazy
 
-    publicationFiles :: Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure [(FilePath, LBS.ByteString)]
-    publicationFiles result explanation origin = do
-      description <- publicationDescription result explanation origin
+    publicationFiles :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure [(FilePath, LBS.ByteString)]
+    publicationFiles issue result explanation origin = do
+      description <- publicationDescription issue result explanation origin
       pure
         [ ("description.md", encodeUtf8 description)
         , ("evidence.json", AE.encode $ AE.object ["result" AE..= result, "explanation" AE..= explanation])
-        , ("PUBLISHING.md", "This private package is prepared for review; it has not been published.\n\nOnly the retained regression comparison is verified here. Repository review and required checks still apply.\n\nNative uploads need a GitHub CLI with --attach and a supported upload credential. Most GitHub App tokens are unsupported. With the verified candidate already on the PR branch, use:\n\n    gh pr edit PR_NUMBER --repo OWNER/REPO --body-file description.md --attach explanation.mp4 --attach cause.png\n\nThe video and diagram will be copied to GitHub. The captions and original SVG remain in this package and the authenticated player.\n")
+        , ("PUBLISHING.md", "This private package is prepared for review; it has not been published.\n\nOnly the retained regression comparison is verified here. Repository review and required checks still apply.\n\nNative uploads need a GitHub CLI with --attach and a supported upload credential. Most GitHub App tokens are unsupported. With the verified candidate already on the PR branch, use:\n\n    gh pr edit PR_NUMBER --repo OWNER/REPO --body-file description.md --attach before.png --attach after.png\n\nThe before and after stills will be copied to GitHub. The video, captions and diagram remain in this package and the authenticated player.\n")
         ]
 
 
-publicationDescription :: Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure Text
-publicationDescription result explanation origin = do
+publicationDescription :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure Text
+publicationDescription issue result explanation origin = do
   unless ((result.projectId, result.runId, result.issueId, result.candidateId, result.head, result.checkId, result.regressionSha256) == (explanation.projectId, explanation.runId, explanation.issueId, explanation.candidateId, explanation.head, explanation.checkId, explanation.regressionSha256)) $ Left InvalidArtifact
   case parseURI $ toString origin of
     Just uri | uri.uriScheme `elem` ["http:", "https:"], Just authority <- uri.uriAuthority, null authority.uriUserInfo, not (null authority.uriRegName), null uri.uriQuery, null uri.uriFragment -> pass
     _ -> Left PublicationUnavailable
   let project = T.dropWhileEnd (== '/') origin <> "/p/" <> result.projectId.toText
-      description =
-        unlines
-          [ "[Issue](<" <> project <> "/issues/" <> result.issueId.toText <> ">) · [Verification evidence and captions](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
-          , ""
-          , "**Cause (inferred):** " <> code result.rootCause
-          , ""
-          , "**Change:** " <> code result.summary
-          , ""
-          , "**Verification:** Same retained regression fails on base " <> code (revisionText result.base) <> " and passes on candidate " <> code (revisionText result.head) <> "."
-          , ""
-          , "![](explanation.mp4)"
-          , ""
-          , "![Reproduction, inferred cause, and verified fix](cause.png)"
-          , ""
-          , "<!-- monoscope-fix project=" <> result.projectId.toText <> " run=" <> result.runId.toText <> " candidate=" <> result.candidateId.toText <> " source=" <> explanation.source <> " -->"
-          ]
-  pure description
+      -- Bare short SHAs, so GitHub links them to their commits.
+      short = T.take 7 . revisionText
+  pure
+    $ unlines
+    $ [ "### Fixes [" <> plain issue.title <> "](<" <> project <> "/issues/" <> result.issueId.toText <> ">)"
+      , T.intercalate " · " $ ["**" <> plain issue.severity <> "**"] <> ["`" <> clean service <> "`" | Just service <- [issue.service]] <> [countNoun issue.affected "affected request" | issue.affected > 0] <> ["first seen " <> fmtDate "%b %-e, %Y" issue.firstSeen]
+      , ""
+      , "**Likely cause:** " <> plain result.rootCause
+      , ""
+      , "**Fix:** " <> plain result.summary
+      , ""
+      , "| | Base " <> short result.base <> " | This PR " <> short result.head <> " |"
+      , "| :-- | :-- | :-- |"
+      , "| Regression test | ❌ Fails | ✅ Passes |"
+      , ""
+      , "[Watch the walkthrough and open the verification evidence](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
+      , ""
+      ]
+    <> concat [[mediaImage asset (assetFile asset), ""] | asset <- prMedia]
+    <> [fixMarker result explanation]
+
+
+-- | Identifies the pull request Monoscope opened for this fix candidate.
+fixMarker :: Agent.FixResult -> Agent.Explanation -> Text
+fixMarker result explanation = "<!-- monoscope-fix project=" <> result.projectId.toText <> " run=" <> result.runId.toText <> " candidate=" <> result.candidateId.toText <> " source=" <> explanation.source <> " -->"
+
+
+-- | The stills a fix's pull request shows, in order, each below its 'mediaMarker'.
+prMedia :: [Asset]
+prMedia = [Before, After]
+
+
+mediaMarker :: Agent.Explanation -> Asset -> Text
+mediaMarker explanation asset = "<!-- monoscope-fix-media:" <> toUrlPiece asset <> ":" <> fromMaybe "" (Map.lookup (assetFile asset) explanation.files) <> " -->"
+
+
+-- | A still's Markdown line pointing at @target@, under a visible label (GitHub never shows alt text),
+-- and the target back out of one.
+--
+-- >>> mediaUrl Before (mediaImage Before "https://example.com/a.png")
+-- Just "https://example.com/a.png"
+-- >>> mediaUrl After (mediaImage Before "https://example.com/a.png")
+-- Nothing
+mediaImage :: Asset -> Text -> Text
+mediaImage asset target = imagePrefix asset <> target <> ")"
+
+
+mediaUrl :: Asset -> Text -> Maybe Text
+mediaUrl asset = T.stripPrefix (imagePrefix asset) >=> T.stripSuffix ")"
+
+
+imagePrefix :: Asset -> Text
+imagePrefix asset = "**" <> name <> "** · " <> detail <> "<br>![" <> name <> "]("
   where
-    code value =
-      let text = unwords $ words value
-          ticks = T.replicate (1 + foldl' max 0 [T.length part | part <- T.group text, T.isPrefixOf "`" part]) "`"
-       in ticks <> " " <> text <> " " <> ticks
+    (name, detail) = case asset of
+      Before -> ("Before", "the regression fails on the base branch")
+      After -> ("After", "the same regression passes on this branch")
+      (Video; Diagram; Captions; Cause; Change) -> (assetFile asset, "")
+
+
+-- | Model-authored text, escaped for Markdown and defanged so it cannot link, mention or embed.
+plain, clean :: Text -> Text
+plain = T.concatMap (\c -> (if c `elem` ("\\*_|#!" :: String) then "\\" else "") <> one c) . clean
+clean = T.replace "://" ":／／" . T.map (\c -> fromMaybe c $ lookup c ([('[', '［'), (']', '］'), ('@', '＠'), ('<', '‹'), ('>', '›'), ('`', '\''), ('\n', ' '), ('\r', ' ')] :: [(Char, Char)]))
 
 
 runAgentArtifactsTest :: (Agent.Explanation -> Either ArtifactFailure ()) -> (Agent.Explanation -> Asset -> Either ArtifactFailure LBS.ByteString) -> Eff (AgentArtifacts ': es) a -> Eff es a
