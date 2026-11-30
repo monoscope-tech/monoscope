@@ -1,6 +1,6 @@
 # Explicit state-machine audit
 
-The goal covers the server, shared package, CLI, and browser components. This audit is in progress.
+The goal covers the server, shared package, CLI, and browser components. This document records migrated protocols, verified boundaries, and remaining candidates; it is not an exhaustive inventory of the repository.
 An enum alone does not prove that a lifecycle is explicit. Resource ownership, transitions, and failure outcomes also need clear representations.
 
 ## Verified change: browser live stream
@@ -556,7 +556,7 @@ Active onboarding retry/publication ownership still needs a reproducing path bef
 All 74 frontend suites pass (1,205 examples) from `web-components/`. The first repository-root invocation was discarded for three file-path failures caused by its working directory.
 The real Milkdown Chromium check passes, and the CLI's six before/after loopback cases agree.
 The raw development CLI's Homebrew zlib path fails the release linkage policy as expected; the existing packaging script remaps it to system zlib, signs/verifies it, passes linkage checking, and launches version 0.6.31 successfully.
-All changed Haskell files pass formatting and all changed production Haskell modules pass lint. Full integration/CI verification is still pending.
+All changed Haskell files pass formatting and all changed production Haskell modules pass lint. The pull request records final full-suite, image, and CI results.
 
 ## Open candidates
 
@@ -567,4 +567,4 @@ These are source findings, not completed fixes or an exhaustive inventory.
 | Onboarding publication | Terminal outcomes are guarded, but active redelivery and remote PR publication still span local and provider state. | Reproduce publication uncertainty or concurrent active ownership before changing that protocol. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
-Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.
+The pull request records the final review, image, CI, and publication status for this batch.
