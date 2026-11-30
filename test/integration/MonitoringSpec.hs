@@ -26,6 +26,7 @@ import Data.UUID.Quasi (uuid)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Database.PostgreSQL.Simple.Types (Query (..))
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -582,7 +583,7 @@ spec = describe "Monitoring" do
       dbQuery tr [sql|SELECT checked_at, ok, message FROM apis.check_results WHERE check_id = ? ORDER BY checked_at|] (Only m.id)
         `shouldReturn` [(at 0, True, "Run completed"), (at 3900, False, "Missed run" :: Text), (at 4200, True, "Run completed"), (at 8000, False, "Run reported an error")]
 
-    it "sustainedThreshold_anUnchangedApplyPreservesQualification" \tr -> do
+    it "sustainedThreshold_unchangedApplyAndGenerationMigrationPreserveQualification" \tr -> do
       -- Classify schema additions in queryMonitorUpsertSql before updating this partition.
       let runtimeColumns = ["created_at", "updated_at", "last_evaluated", "warning_last_triggered", "alert_last_triggered", "current_status", "current_value", "muted_until", "notification_count", "sustained_state", "evaluation_generation"] :: [Text]
           definitionColumns = ["id", "project_id", "check_interval_mins", "alert_threshold", "warning_threshold", "log_query", "log_query_as_sql", "trigger_less_than", "threshold_sustained_for_mins", "alert_config", "deactivated_at", "deleted_at", "visualization_type", "teams", "widget_id", "dashboard_id", "alert_recovery_threshold", "warning_recovery_threshold", "renotify_interval_mins", "stop_after_count", "time_window_mins", "environment", "service"]
@@ -591,12 +592,21 @@ spec = describe "Monitoring" do
       let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 975
       insertPipelineMonitor tr mid 100 Nothing Nothing
       configured <- fetchMonitor tr mid
+      configured.sustainedState `shouldBe` def
       void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.thresholdSustainedForMins = 2}
       evalMonitorValueAt t0 tr mid 150
       pending <- fetchMonitor tr mid
       runTestBgNoReset tr (Monitors.queryMonitorUpsert pending{Monitors.teams = V.empty}) `shouldReturn` 0
       unchanged <- fetchMonitor tr mid
       (unchanged.sustainedState, unchanged.evaluationGeneration) `shouldBe` (pending.sustainedState, pending.evaluationGeneration)
+      -- Recreate the legacy generation column, then run the applied migration unchanged.
+      dbExec tr "ALTER TABLE monitors.query_monitors ALTER COLUMN evaluation_generation DROP DEFAULT, ALTER COLUMN evaluation_generation TYPE bigint USING 0, ALTER COLUMN evaluation_generation SET DEFAULT 0" ()
+      migration <- readFileBS "static/migrations/0315_monitor_generation_identity.sql"
+      dbExec tr (Query migration) ()
+      migrated <- fetchMonitor tr mid
+      (migrated.sustainedState, migrated.currentStatus, migrated.currentValue, migrated.lastEvaluated)
+        `shouldBe` (unchanged.sustainedState, unchanged.currentStatus, unchanged.currentValue, unchanged.lastEvaluated)
+      migrated.evaluationGeneration `shouldNotBe` unchanged.evaluationGeneration
       evalMonitorValueAt (addUTCTime 120 t0) tr mid 150
       (.currentStatus) <$> fetchMonitor tr mid `shouldReturn` Monitors.MSAlerting
 
