@@ -583,6 +583,11 @@ spec = describe "Monitoring" do
         `shouldReturn` [(at 0, True, "Run completed"), (at 3900, False, "Missed run" :: Text), (at 4200, True, "Run completed"), (at 8000, False, "Run reported an error")]
 
     it "sustainedThreshold_anUnchangedApplyPreservesQualification" \tr -> do
+      -- Classify schema additions in queryMonitorUpsertSql before updating this partition.
+      let runtimeColumns = ["created_at", "updated_at", "last_evaluated", "warning_last_triggered", "alert_last_triggered", "current_status", "current_value", "muted_until", "notification_count", "sustained_state", "evaluation_generation"] :: [Text]
+          definitionColumns = ["id", "project_id", "check_interval_mins", "alert_threshold", "warning_threshold", "log_query", "log_query_as_sql", "trigger_less_than", "threshold_sustained_for_mins", "alert_config", "deactivated_at", "deleted_at", "visualization_type", "teams", "widget_id", "dashboard_id", "alert_recovery_threshold", "warning_recovery_threshold", "renotify_interval_mins", "stop_after_count", "time_window_mins", "environment", "service"]
+      dbQuery tr "SELECT column_name::text FROM information_schema.columns WHERE table_schema = 'monitors' AND table_name = 'query_monitors' ORDER BY column_name" ()
+        `shouldReturn` map Only (sort $ runtimeColumns <> definitionColumns)
       let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 975
       insertPipelineMonitor tr mid 100 Nothing Nothing
       configured <- fetchMonitor tr mid

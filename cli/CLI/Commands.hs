@@ -426,8 +426,11 @@ data ChunkMerge = ChunkMerge
   -- ^ merged raw logsData rows, newest slice first
   , seen :: Set Text
   -- ^ event ids already kept (dedupes slice-boundary overlap)
-  , continuation :: Maybe AE.Value
+  , continuation :: SearchContinuation
   }
+
+
+data SearchContinuation = SearchComplete | SearchMore (Maybe AE.Value)
 
 
 -- | Chunked search. Slices are an internal transport detail — one HTTP
@@ -456,7 +459,7 @@ runChunkedSearch cfg validatedOpts kindM mode slices = do
   let gather st [] = pure st
       gather st (chunkParams : rest) =
         case validatedOpts.limit <&> subtract (length st.rows) of
-          Just remaining | remaining <= 0 -> pure st{continuation = Just AE.Null}
+          Just remaining | remaining <= 0 -> pure st{continuation = SearchMore Nothing}
           remaining -> do
             let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
             withAPIResult cfg "/api/v1/events" params \val -> case decodeEvents val of
@@ -474,17 +477,20 @@ runChunkedSearch cfg validatedOpts kindM mode slices = do
                         { template = st.template <|> Just val
                         , rows = st.rows <> fresh
                         , seen = st.seen <> S.fromList (map keyOf fresh)
-                        , continuation = if sliceMore then Just d.cursor else Nothing
+                        , continuation = if sliceMore then SearchMore (d.cursor <$ guard (d.cursor /= AE.Null)) else SearchComplete
                         }
                 when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
                 if sliceMore || (firstOnly && not (null fresh)) then pure next else gather next rest
-  final <- gather (ChunkMerge Nothing [] mempty Nothing) newestFirst
+  final <- gather (ChunkMerge Nothing [] mempty SearchComplete) newestFirst
   let keptRows = maybe final.rows (`take` final.rows) validatedOpts.limit
+      (hasMore, cursor) = case final.continuation of
+        SearchComplete -> (False, AE.Null)
+        SearchMore next -> (True, fromMaybe AE.Null next)
       patch =
         KM.insert "logsData" (AE.toJSON keptRows)
           . KM.insert "count" (AE.toJSON (length keptRows))
-          . KM.insert "hasMore" (AE.Bool $ isJust final.continuation)
-          . KM.insert "cursor" (fromMaybe AE.Null final.continuation)
+          . KM.insert "hasMore" (AE.Bool hasMore)
+          . KM.insert "cursor" cursor
       merged = case final.template of
         Just (AE.Object o) -> AE.Object (patch o)
         _ -> AE.Object (patch mempty)
