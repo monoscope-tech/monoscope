@@ -110,6 +110,7 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
+import Lucid.Base (makeElement)
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxExt_, hxGet_, hxPatch_, hxPost_, hxPut_, hxSwapOob_, hxSwap_, hxTarget_, hxTrigger_, hxVals_)
 import Lucid.Hyperscript (__)
 import Models.Apis.Issues qualified as Issues
@@ -1228,7 +1229,7 @@ widgetMonitorStatus_ pid statusId widgetId dashboardIdM monitorM = div_ [id_ sta
 
 instance ToHtml WidgetEditor where
   toHtmlRaw = toHtml
-  toHtml (WidgetEditor pid paymentPlan dashId tabSlugM currentRange existingWidgetM monitorM teams activeTab readOnly) = toHtml @(Html ()) $ div_ [class_ "widget-editor group/wgtexp min-h-full pb-6"] do
+  toHtml (WidgetEditor pid paymentPlan dashId tabSlugM currentRange existingWidgetM monitorM teams activeTab readOnly) = toHtml @(Html ()) $ with (makeElement "widget-editor") [class_ "widget-editor block group/wgtexp min-h-full pb-6"] do
     let isNewWidget = isNothing existingWidgetM
         effectiveActiveTab = if isNewWidget then EditTab else activeTab
         defaultWidget =

@@ -317,55 +317,57 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
   });
 }
 
-export function initWidgetEditor(editor: HTMLElement): void {
-  const pane = editor.closest<HTMLElement & { _widgetPreviewResize?: ResizeObserver; _widgetPreviewAbort?: AbortController }>('[role="dialog"]');
-  const header = editor.querySelector<HTMLElement>('.widget-editor-header');
-  if (!pane || !header) return;
-  const update = () => {
-    const compact = editor.classList.contains('is-compact');
-    const next = pane.scrollTop > 0;
-    if (next !== compact) editor.classList.toggle('is-compact', next);
-  };
-  const resize = () => editor.style.setProperty('--widget-header-height', `${header.offsetHeight}px`);
-  pane.onscroll = update;
-  pane._widgetPreviewResize?.disconnect();
-  pane._widgetPreviewResize = new ResizeObserver(resize);
-  pane._widgetPreviewResize.observe(header);
-  pane._widgetPreviewAbort?.abort();
-  pane._widgetPreviewAbort = new AbortController();
-  const initialHeight = window.visualViewport?.height;
-  window.visualViewport?.addEventListener(
-    'resize',
-    () => {
-      if (!initialHeight || !window.visualViewport) return;
-      const keyboardOpen = initialHeight - window.visualViewport.height > 140;
-      editor.classList.toggle('keyboard-open', keyboardOpen);
-      pane.style.height = keyboardOpen ? `${window.visualViewport.height}px` : '';
-    },
-    { signal: pane._widgetPreviewAbort.signal },
-  );
-  editor.addEventListener('change', (e: Event) => {
-    if ((e.target as Element)?.matches('.page-drawer-tab-edit, .page-drawer-tab-monitors')) requestAnimationFrame(update);
-  });
-  resize();
-  update();
-}
+class WidgetEditor extends HTMLElement {
+  private lifecycle?: AbortController;
 
-function mountDashboardAndEditors(fullLoad: boolean): void {
+  connectedCallback() {
+    this.lifecycle?.abort();
+    const pane = this.closest<HTMLElement>('[role="dialog"]');
+    const header = this.querySelector<HTMLElement>('.widget-editor-header');
+    if (!pane || !header) return;
+    this.lifecycle = new AbortController();
+    const { signal } = this.lifecycle;
+    const update = () => { if (!signal.aborted) this.classList.toggle('is-compact', pane.scrollTop > 0); };
+    const resize = () => { if (!signal.aborted) this.style.setProperty('--widget-header-height', `${header.offsetHeight}px`); };
+    pane.addEventListener('scroll', update, { signal });
+    const observer = new ResizeObserver(resize);
+    observer.observe(header);
+    signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+    const initialHeight = window.visualViewport?.height;
+    window.visualViewport?.addEventListener(
+      'resize',
+      () => {
+        if (!initialHeight || !window.visualViewport) return;
+        const keyboardOpen = initialHeight - window.visualViewport.height > 140;
+        this.classList.toggle('keyboard-open', keyboardOpen);
+        pane.style.height = keyboardOpen ? `${window.visualViewport.height}px` : '';
+      },
+      { signal },
+    );
+    this.addEventListener('change', (e: Event) => {
+      if ((e.target as Element)?.matches('.page-drawer-tab-edit, .page-drawer-tab-monitors')) requestAnimationFrame(update);
+    }, { signal });
+    resize();
+    update();
+  }
+
+  disconnectedCallback() {
+    this.lifecycle?.abort();
+  }
+}
+customElements.define('widget-editor', WidgetEditor);
+
+function mountDashboard(fullLoad: boolean): void {
   const page = document.getElementById('dashboardPage');
   if (page && !page.dataset.dashboardInit) {
     page.dataset.dashboardInit = '1';
     initDashboardPage(w.loadDeps('GridStack'), fullLoad);
   }
-  document.querySelectorAll<HTMLElement>('.widget-editor:not([data-widget-editor-init])').forEach(el => {
-    el.dataset.widgetEditorInit = '1';
-    initWidgetEditor(el);
-  });
 }
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => mountDashboardAndEditors(true), { once: true });
+  document.addEventListener('DOMContentLoaded', () => mountDashboard(true), { once: true });
 } else {
-  mountDashboardAndEditors(true);
+  mountDashboard(true);
 }
-document.addEventListener('htmx:after:settle', () => mountDashboardAndEditors(false));
+document.addEventListener('htmx:after:settle', () => mountDashboard(false));
