@@ -7,6 +7,7 @@ module Pkg.Parser.Stats (
   ArithOp (..),
   ScalarExpr (..),
   Section (..),
+  rowFiltersOnly,
   SummarizeByClause (..),
   ByClauseItem (..),
   BinFunction (..),
@@ -1077,6 +1078,24 @@ data Section
     HavingClause Expr
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | These sections select rows without changing their shape, order or cardinality
+-- beyond filtering. They may precede independently queried time buckets.
+--
+-- >>> map (fmap rowFiltersOnly . parseQueryToAST) ["", "\"error\" | where kind == 'log'", "summarize count()", "sort by timestamp asc", "take 1"]
+-- [Right True,Right True,Right False,Right False,Right False]
+rowFiltersOnly :: [Section] -> Bool
+rowFiltersOnly = all \case
+  Search _ -> True
+  WhereClause _ -> True
+  Source _ -> True
+  SummarizeCommand _ _ -> False
+  ExtendCommand _ -> False
+  ProjectCommand _ -> False
+  SortCommand _ -> False
+  TakeCommand _ -> False
+  HavingClause _ -> False
 
 
 -- | Parse a bin function call like 'bin(timestamp, 60)' or 'bin_auto(timestamp)'

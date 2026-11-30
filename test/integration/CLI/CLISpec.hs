@@ -392,10 +392,11 @@ spec = around withCliResources $ describe "CLI" do
     forM_ ids \i -> cliOk tr ["--json", "dashboards", "delete", toString i]
     dashboardIds `shouldReturn` []
 
-  it "chunked search: a wide --since window emits one deduped newest-first envelope; --limit spans slices; --chunk-hours 0 agrees" \tr -> do
+  it "chunked search: preserves partial-hour windows and global queries; deduplicates newest-first; --limit spans slices" \tr -> do
     apiKey <- createTestAPIKey tr testPid "lifecycle-chunk-key"
     -- chunk windows resolve against the real clock: one event per hourly slice of a 3h window
     now <- getCurrentTime
+    Hasql.setTestTime tr.trTestClock now
     forM_ @[] [600, 4200, 7800] \secsAgo -> ingestLog tr apiKey ("chunkevt marker " <> show (secsAgo :: Int)) (addUTCTime (negate (fromIntegral secsAgo)) now)
     wide <- cliJson tr ["events", "search", "chunkevt", "--since", "3h"]
     let ids = idsAt "events" wide
@@ -404,9 +405,16 @@ spec = around withCliResources $ describe "CLI" do
     timestamps `shouldBe` sortOn Down timestamps
     capped <- cliJson tr ["events", "search", "chunkevt", "--since", "3h", "--limit", "2"]
     (length (capped ^.. key "events" . values), capped ^? key "has_more") `shouldBe` (2, Just (AE.Bool True))
-    -- explicit --from/--to is the single-request path; the in-process server resolves
-    -- --since against the frozen clock, so pin the same absolute window
+    -- Explicit bounds take the single-request path over the same window.
     idsAt "events" <$> cliJson tr ["events", "search", "chunkevt", "--from", iso8601Show (addUTCTime (-10800) now), "--to", iso8601Show (addUTCTime 60 now), "--chunk-hours", "0"] `shouldReturn` ids
+    idsAt "events" <$> cliJson tr ["events", "search", "chunkevt", "--since", "150m"] `shouldReturn` ids
+    forM_ [("sort by timestamp asc", reverse ids), ("take 2", take 2 ids)] \(operation, expected) ->
+      idsAt "events" <$> cliJson tr ["events", "search", "\"chunkevt\" | " <> operation, "--since", "3h"] `shouldReturn` expected
+    let aggregate = "\"chunkevt\" | summarize total=count()"
+    single <- cliJson tr ["events", "search", aggregate, "--since", "3h", "--chunk-hours", "0"]
+    (single ^.. key "events" . values . key "total" . _Number) `shouldBe` [3]
+    chunked <- cliJson tr ["events", "search", aggregate, "--since", "3h"]
+    (chunked ^.. key "events" . values . key "total" . _Number) `shouldBe` [3]
 
   it "metrics: query, --assert gates the exit code (and refuses non-scalars), chart, scoped catalog pages, binned stat coercion" \tr -> do
     apiKey <- createTestAPIKey tr testPid "lifecycle-metrics-key"
