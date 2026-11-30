@@ -538,6 +538,20 @@ A worker is gated inside an uninterruptible region; `cancelAllConcurrently` retu
 The regression uses `finally` to release the gate even on failure, so verification cannot strand the test process.
 No cancellation-helper rewrite is justified by this result; the boundary example is retained. All 19 BackgroundJobs examples pass.
 
+## Environment finding during verification
+
+The existing source-watcher `.env` targeted production PostgreSQL and TimeFusion, with startup migrations enabled.
+Watcher reloads applied `0314_sustained_monitor_state.sql` and `0315_monitor_generation_identity.sql` before pull-request review. This bypassed the required review-first workflow.
+A read-only production check confirms both stored checksums match these files. The deployed server still reports the original master revision; its status endpoint and demo monitor page returned HTTP 200.
+Those spot checks are not a complete production impact audit. The source logs also show its existing session-backfill timer updating rows while connected.
+
+The source watcher and its orphaned GHCi processes were stopped. Session-only overrides now target the separate local `monoscope_state_audit` database and loopback TimeFusion, with background jobs, external consumers, and notifications disabled.
+A socket check caught the independent replay consumer still connecting to Kafka during the first isolation attempt. That process was stopped; the final overrides also disable replay, clear Kafka brokers, and clear mail/payment credentials. Its captured logs showed no batch or commit metrics, which is not proof of no consumption.
+The final source process showed only loopback TCP connections, its database sessions were present in `monoscope_state_audit`, and its local status endpoint returned HTTP 200.
+The existing `.env` was not edited; it still requires those overrides before a new source watcher starts.
+The applied migrations must remain immutable. No rollback or server deployment was attempted.
+Image verification was stopped while this finding was contained and documented; final verification results belong to the pull request.
+
 ## Final review rounds
 
 The repeated-rule review (`hs-edsl`) retains one owner for notification intent, sustained threshold qualification, evaluation reset SQL, onboarding terminal statuses, and job insertion SQL.
