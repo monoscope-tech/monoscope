@@ -411,6 +411,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           Projects.PaymentRefunded -> "payment refunded"
           Projects.SubscriptionUnpaid -> "is unpaid"
     OnboardingInstrument pid rid -> OnboardingInstrument.runOnboardingInstrument pid rid
+    PublishOnboardingInstrument pid rid plan -> OnboardingInstrument.publishOnboardingInstrument pid rid plan
   where
     investigateIncident pid eventId rootId = do
       acquired <- withXactLease authCtx ("incident-investigation:" <> rootId.toText)

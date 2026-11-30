@@ -72,7 +72,7 @@ Source: [extraction worker](../../src/Pkg/ExtractionWorker.hs), [shutdown](../..
 | Monitor reset | Shared reset SQL | Definition changes, activation, and resolve reset qualification consistently; duplicate removal of an absent team does not. |
 | Notification intent | One typed decision | Threshold interpretation, recovery, reminder timing, and destination intent have one owner. |
 | Onboarding admission | Project lock and transactional run/job insertion | Current plan and active run are checked under the lock; an unqueued run cannot commit. |
-| Onboarding outcome | Guarded terminal states | Redelivery and late failure cannot reopen or overwrite a completed outcome. |
+| Onboarding outcome | Preparation, queued publication, guarded terminal outcomes | The verified patch and publish job commit together; preparation redelivery cannot replace them. Completion preserves the saved preview and verification time. |
 | Billing change | Opaque plan transition with transactional notice intent | Repeated provider events do not enqueue another transition; historical notices retain their original plan change. |
 
 Monitor threshold comparison already has one definition; query defaults and scope already use `compileAlertSql`.
@@ -91,10 +91,11 @@ Telemetry fixtures allocate their own projects; chart reads, cache keys, and des
 Captured assistant/routine telemetry also has a separate project. Sharded tests must not delete shared fixed-project telemetry.
 
 Existing workspace verification, native Git publication, and queue-offset protocols already have named transitions.
-They were retained instead of introducing another framework. Active onboarding retry and remote-publication ownership remain candidates:
-terminal protection and atomic admission do not establish remote publication exactly once.
+They were retained instead of introducing another framework. Onboarding now separates preparation and publication:
+terminal protection, atomic admission and a durable publish job do not establish remote publication exactly once.
 The instrumentation publisher distinguishes absent branch, existing branch, and published PR.
 It recovers an owned PR before writing; an existing branch must carry the run marker and match
 the planned files at its captured revision before PR creation. Ownership includes the full run UUID,
-marker, repository, head and target branch. Concurrent active deliveries and durable patch ownership
-across regeneration remain candidates; these checks do not establish exactly-once execution.
+marker, repository, head and target branch. A separate publication job owns the verified patch,
+so retries publish the original files. Preparation failure is guarded by its expected phase.
+Concurrent active deliveries before handoff remain a candidate; this does not establish exactly-once execution.

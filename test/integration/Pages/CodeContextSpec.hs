@@ -18,7 +18,7 @@ import Data.Effectful.Wreq qualified as W
 import Data.Map.Strict qualified as M
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
@@ -34,6 +34,7 @@ import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
+import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.ProjectApiKeys qualified as Keys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
@@ -405,6 +406,25 @@ spec = do
       live (Git.fetchFile conn ref path) `shouldReturn` Right "title: monoscope smoke probe\n"
 
   around withTestResources do
+    it "onboardingPublication_usesTheSavedPatchAndIgnoresCompletedRedelivery" \tr -> do
+      void $ grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+      run <- runQueryEffect tr (OI.createRun testPid Nothing "team/dashboards" "main" "backend" "") >>= either (fail . show) pure
+      let plan = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+          provider = gitHost [("/pulls?", "[]"), ("/matching-refs/", "[]"), ("/commits/main", "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"), ("/pulls", "{\"number\":17,\"html_url\":\"https://github.com/team/dashboards/pull/17\"}")] "{\"sha\":\"revision\"}"
+          outcome = dbQuery @_ @(Text, Text, UTCTime, Text) tr [sql|SELECT status, diff_preview, verified_event_at, pr_url FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id)
+      runQueryEffect tr do
+        OI.updateRunProgress run.id OI.RunVerifying "saved stack" (OI.initialPhases "team/dashboards") "saved preview" []
+        OI.queuePublication run.id plan (OI.initialPhases "team/dashboards") "saved preview" [] frozenTime
+      jobs <- pendingJobs tr
+      job <- case [j | j@(BackgroundJobs.PublishOnboardingInstrument _ rid _) <- jobs, rid == run.id] of
+        [j] -> pure j
+        _ -> fail "expected one durable publication job"
+      requests <- runJob tr provider job
+      [payload | (endpoint, payload) <- requests, "/git/trees" `T.isSuffixOf` endpoint] `shouldSatisfy` any (T.isInfixOf "verified contents" . decodeUtf8 . LBS.toStrict)
+      outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
+      runJob tr provider job `shouldReturn` []
+      outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
+
     describe "Repository connections" do
       it "githubAppInstall_bindsOnlyAVerifiedSessionAttemptForTheAccountOwner" \tr -> do
         let configured = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppId = "123", githubClientId = "fixture-client", githubClientSecret = "fixture-secret"}}}

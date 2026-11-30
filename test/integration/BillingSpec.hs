@@ -241,8 +241,10 @@ spec = around withTestResources do
     let plan name = dbExec tr [sql|UPDATE projects.projects SET payment_plan = ? WHERE id = ?|] (name :: Text, pid)
         start session = call session $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
         complete result = for_ result.statusRun \run ->
-          runQueryEffect tr
-            $ OI.completeRun run.id [] "" [] (Just "https://github.com/acme/api/pull/1") (Just 1) (Just frozenTime)
+          runQueryEffect tr do
+            OI.updateRunProgress run.id OI.RunVerifying "test" [] "" []
+            OI.queuePublication run.id (OI.PatchPlan "test" "test" [OI.PatchFile "otel.yaml" "test"]) [] "" [] frozenTime
+            OI.completeRun run.id [] "https://github.com/acme/api/pull/1" 1
     plan "Free"
     freeSession <- fresh tr
     start freeSession >>= complete
@@ -254,6 +256,44 @@ spec = around withTestResources do
     plan "Free"
     (.statusRefusal) <$> start paidSession `shouldReturn` Just OI.UnpaidPrUsed
 
+  it "onboardingInstrument_preparationRedeliveryDoesNotEraseAPatchAwaitingPublication" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+    run <- maybe (fail "expected instrumentation run") pure started.statusRun
+    let phases = OI.initialPhases "acme/api"
+        statusPage = call tr $ Onboarding.onboardingInstrumentStatusGetH pid (Just run.id)
+        patch = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+        publicationJobs = dbQuery @_ @(Only (Aeson BJ.BgJobs)) tr [sql|SELECT payload FROM background_jobs WHERE payload->>'tag' = 'PublishOnboardingInstrument'|] ()
+    dbExec
+      tr
+      [sql|CREATE FUNCTION reject_publication_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'PublishOnboardingInstrument' THEN RAISE EXCEPTION 'injected enqueue failure'; END IF;
+      RETURN NEW; END $$;
+      CREATE TRIGGER reject_publication_job BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_publication_job();|]
+      ()
+    runQueryEffect tr do
+      OI.queuePublication run.id patch phases "verified patch" [] frozenTime
+      OI.completeRun run.id phases "https://github.com/acme/api/pull/1" 1
+    dbOne tr [sql|SELECT status FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` ("queued" :: Text)
+    length <$> publicationJobs `shouldReturn` 0
+    runQueryEffect tr $ OI.updateRunProgress run.id OI.RunVerifying "saved stack" phases "verified patch" []
+    tryAny (runQueryEffect tr $ OI.queuePublication run.id patch phases "verified patch" [] frozenTime) >>= (`shouldSatisfy` isLeft)
+    dbQuery tr [sql|SELECT status, verified_event_at FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` [("verifying" :: Text, Nothing :: Maybe UTCTime)]
+    length <$> publicationJobs `shouldReturn` 0
+    dbExec tr "DROP TRIGGER reject_publication_job ON background_jobs" ()
+    runQueryEffect tr $ OI.queuePublication run.id patch phases "verified patch" [] frozenTime
+    before <- renderT <$> statusPage
+    jobs <- publicationJobs
+    map (\(Only (Aeson job)) -> AE.toJSON job) jobs `shouldBe` [AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id patch]
+    runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx (BJ.OnboardingInstrument pid run.id)
+    runQueryEffect tr do
+      OI.queuePublication run.id (OI.PatchPlan "replacement" "replacement" []) [] "wrong patch" [] frozenTime
+      OI.updateRunProgress run.id OI.RunCloning "stale" [] "stale" []
+      OI.failRun run.id OI.RunCloning [] "stale failure" "stale failure"
+    (fmap (.status) . (.statusRun)) <$> statusPage `shouldReturn` Just OI.RunOpeningPr
+    renderT <$> statusPage `shouldReturn` before
+    map (\(Only (Aeson job)) -> AE.toJSON job) <$> publicationJobs `shouldReturn` [AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id patch]
+
   it "onboardingInstrument_terminalRunsSurviveJobRedeliveryAndStaleProgress" \tr0 -> do
     (tr, pid) <- onboarded tr0
     dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Startup' WHERE id = ?|] (Only pid)
@@ -264,12 +304,15 @@ spec = around withTestResources do
           finish status =
             runQueryEffect tr
               $ if status == OI.RunCompleted
-                then OI.completeRun run.id phases "saved diff" [] (Just "https://github.com/acme/api/pull/1") (Just 1) (Just frozenTime)
-                else OI.failRun run.id phases "saved failure" "saved details"
+                then do
+                  OI.updateRunProgress run.id OI.RunVerifying "test" phases "saved diff" []
+                  OI.queuePublication run.id (OI.PatchPlan "test" "test" [OI.PatchFile "otel.yaml" "test"]) phases "saved diff" [] frozenTime
+                  OI.completeRun run.id phases "https://github.com/acme/api/pull/1" 1
+                else OI.failRun run.id OI.RunQueued phases "saved failure" "saved details"
           statusPage = call tr $ Onboarding.onboardingInstrumentStatusGetH pid (Just run.id)
       finish terminal
       before <- renderT <$> statusPage
-      runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx (BJ.OnboardingInstrument pid run.id)
+      for_ [BJ.OnboardingInstrument pid run.id, BJ.PublishOnboardingInstrument pid run.id (OI.PatchPlan "stale" "stale" [])] \job -> runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx job
       after <- statusPage
       ((.status) <$> after.statusRun) `shouldBe` Just terminal
       renderT after `shouldBe` before

@@ -424,6 +424,7 @@ library
       Models.Projects.ImpactReviews
       Models.Projects.IssueFixes
       Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory
@@ -1010,6 +1011,7 @@ test-suite test-dev
       Models.Projects.ImpactReviews
       Models.Projects.IssueFixes
       Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory

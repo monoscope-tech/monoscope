@@ -21,6 +21,7 @@ import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Ids qualified as Projects
+import Models.Projects.OnboardingInstrument.Types (PatchPlan)
 import Models.Projects.Projects qualified as Billing
 import OddJobs.Job (Job, createJob)
 import OddJobs.Job qualified as OddJobs
@@ -155,6 +156,7 @@ data BgJobs
   | AdConversion Conversion
   | BillingPlanChanged Projects.ProjectId Billing.PlanChange
   | OnboardingInstrument Projects.ProjectId (UUIDId "onboarding_instrument_run")
+  | PublishOnboardingInstrument Projects.ProjectId (UUIDId "onboarding_instrument_run") PatchPlan
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 

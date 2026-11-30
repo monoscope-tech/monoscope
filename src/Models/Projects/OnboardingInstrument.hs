@@ -4,6 +4,8 @@
 module Models.Projects.OnboardingInstrument (
   RunId,
   RunStatus (..),
+  PatchFile (..),
+  PatchPlan (..),
   isTerminal,
   PhaseState (..),
   PhaseItem (..),
@@ -16,6 +18,7 @@ module Models.Projects.OnboardingInstrument (
   getRun,
   latestRunForProject,
   updateRunProgress,
+  queuePublication,
   completeRun,
   failRun,
 ) where
@@ -30,6 +33,7 @@ import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Projects.GitSync (RepositoryId)
+import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
 import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..))
 import Relude
@@ -205,26 +209,39 @@ updateRunProgress rid status detectedStack phases diffPreview suggestedUrls =
                  diff_preview = #{diffPreview},
                  suggested_urls = #{HI.AsJsonb suggestedUrls},
                  updated_at = NOW()
-             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
+             WHERE id = #{rid} AND status <> ALL(#{preparationStoppedStatuses}::text[]) |]
 
 
-completeRun :: DB es => RunId -> [PhaseItem] -> Text -> [SuggestedUrl] -> Maybe Text -> Maybe Int32 -> Maybe UTCTime -> Eff es ()
-completeRun rid phases diffPreview suggestedUrls prUrl prNumber verifiedAt =
+preparationStoppedStatuses :: V.Vector RunStatus
+preparationStoppedStatuses = V.cons RunOpeningPr terminalStatuses
+
+
+-- | The first verified patch and its publication job commit together. Preparation
+-- redelivery cannot replace a patch after publication owns it.
+queuePublication :: DB es => RunId -> PatchPlan -> [PhaseItem] -> Text -> [SuggestedUrl] -> UTCTime -> Eff es ()
+queuePublication rid plan phases diffPreview suggestedUrls verifiedAt = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  projects <-
+    Hasql.queryTx @[HI.OneColumn Projects.ProjectId]
+      [HI.sql| UPDATE projects.onboarding_instrument_runs
+             SET status = #{RunOpeningPr}, detected_stack = #{plan.stack},
+                 phases = #{HI.AsJsonb phases}, diff_preview = #{diffPreview},
+                 suggested_urls = #{HI.AsJsonb suggestedUrls}, verified_event_at = #{verifiedAt}, updated_at = NOW()
+             WHERE id = #{rid} AND status = #{RunVerifying}
+             RETURNING project_id |]
+  for_ projects \(HI.OneColumn pid) -> Jobs.queueJobTx Jobs.WakeNow $ Jobs.PublishOnboardingInstrument pid rid plan
+
+
+completeRun :: DB es => RunId -> [PhaseItem] -> Text -> Int32 -> Eff es ()
+completeRun rid phases prUrl prNumber =
   Hasql.interpExecute_
     [HI.sql| UPDATE projects.onboarding_instrument_runs
-             SET status = #{RunCompleted},
-                 phases = #{HI.AsJsonb phases},
-                 diff_preview = #{diffPreview},
-                 suggested_urls = #{HI.AsJsonb suggestedUrls},
-                 pr_url = #{prUrl},
-                 pr_number = #{prNumber},
-                 verified_event_at = #{verifiedAt},
-                 updated_at = NOW()
-             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
+             SET status = #{RunCompleted}, phases = #{HI.AsJsonb phases},
+                 pr_url = #{prUrl}, pr_number = #{prNumber}, updated_at = NOW()
+             WHERE id = #{rid} AND status = #{RunOpeningPr} AND verified_event_at IS NOT NULL |]
 
 
-failRun :: DB es => RunId -> [PhaseItem] -> Text -> Text -> Eff es ()
-failRun rid phases summary logText =
+failRun :: DB es => RunId -> RunStatus -> [PhaseItem] -> Text -> Text -> Eff es ()
+failRun rid expected phases summary logText =
   Hasql.interpExecute_
     [HI.sql| UPDATE projects.onboarding_instrument_runs
              SET status = #{RunFailed},
@@ -232,4 +249,4 @@ failRun rid phases summary logText =
                  error_summary = #{summary},
                  error_log = #{logText},
                  updated_at = NOW()
-             WHERE id = #{rid} AND status <> ALL(#{terminalStatuses}::text[]) |]
+             WHERE id = #{rid} AND status = #{expected} AND status <> ALL(#{terminalStatuses}::text[]) |]

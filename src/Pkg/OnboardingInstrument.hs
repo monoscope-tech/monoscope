@@ -8,6 +8,7 @@
 -- The PR opens only after the test span is confirmed in otel_logs_and_spans.
 module Pkg.OnboardingInstrument (
   runOnboardingInstrument,
+  publishOnboardingInstrument,
   detectStackFromPaths,
   serviceRoots,
   listServiceRoots,
@@ -26,6 +27,7 @@ import Data.ProtoLens (defMessage, encodeMessage)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Database.PostgreSQL.Simple.Newtypes (getAeson)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
@@ -36,6 +38,7 @@ import Hasql.Interpolate qualified as HI
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
+import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types.Header (hContentType)
@@ -56,23 +59,6 @@ import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource qualifie
 import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as RF
 import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as Trace
 import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as TF
-
-
-data PatchFile = PatchFile
-  { path :: Text
-  , content :: Text
-  }
-  deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
-
-
-data PatchPlan = PatchPlan
-  { stack :: Text
-  , summary :: Text
-  , files :: [PatchFile]
-  }
-  deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 -- | Detect primary stack from repository file paths.
@@ -137,7 +123,7 @@ runOnboardingInstrument pid rid = do
   runM <- OI.getRun pid rid
   case runM of
     Nothing -> Log.logInfo "OnboardingInstrument run not found" (pid, rid)
-    Just run | OI.isTerminal run.status -> Log.logInfo "OnboardingInstrument run already finished" (pid, rid)
+    Just run | OI.isTerminal run.status || run.status == OI.RunOpeningPr -> Log.logInfo "OnboardingInstrument preparation no longer active" (pid, rid)
     Just run -> do
       ctx <- ask @AuthContext
       let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
@@ -146,13 +132,13 @@ runOnboardingInstrument pid rid = do
       connRes <- resolveGitConn encKey pid run.repositoryId run.repoFullName run.branch
       case connRes of
         Left err ->
-          OI.failRun rid (setPhase "clone" OI.PhaseFailed (Just err) phases0) "Could not access the selected GitHub repository. Check GitHub App permissions and try again." err
+          OI.failRun rid OI.RunCloning (setPhase "clone" OI.PhaseFailed (Just err) phases0) "Could not access the selected GitHub repository. Check GitHub App permissions and try again." err
         Right (conn, repoRef) -> do
           -- Phase 1: Fetch tree & key files
           treeRes <- Git.fetchTree conn repoRef (bool (run.rootPath <> "/") "" (T.null run.rootPath))
           case treeRes of
             Left err ->
-              OI.failRun rid (setPhase "clone" OI.PhaseFailed (Just err) phases0) "Could not read files from the repository. Verify the branch exists and retry." err
+              OI.failRun rid OI.RunCloning (setPhase "clone" OI.PhaseFailed (Just err) phases0) "Could not read files from the repository. Verify the branch exists and retry." err
             Right (_, entries) -> do
               -- A monorepo run is scoped to one service root: the agent sees paths relative to it,
               -- and its files, span and service name are placed back under it.
@@ -189,6 +175,7 @@ runOnboardingInstrument pid rid = do
                 Left err ->
                   OI.failRun
                     rid
+                    OI.RunVerifying
                     (setPhase "verify" OI.PhaseFailed (Just err) phases3)
                     "Instrumentation was generated, but live test span verification did not complete. You can finish locally with your coding agent."
                     err
@@ -196,23 +183,29 @@ runOnboardingInstrument pid rid = do
                   void $ Projects.completeOnboardingStep pid (show Projects.Integration)
                   void $ Activation.recordActivationMilestones Activation.IngestVerified Nothing [pid]
                   let phases4 = setPhase "pr" OI.PhaseRunning Nothing $ setPhase "verify" OI.PhaseDone (Just "Test span received in Monoscope") phases3
-                  OI.updateRunProgress rid OI.RunOpeningPr plan.stack phases4 diffTxt suggestedUrls
-                  -- Phase 5: Open secret-free Pull Request
-                  let branchName = "monoscope/auto-instrument-" <> rid.toText
-                      prTitle = "chore(observability): add Monoscope OpenTelemetry instrumentation"
-                      prBody = buildPrBody plan.stack plan.summary (hostPath ctx.config.hostUrl "/v1/traces")
-                      commitFiles = [(f.path, encodeUtf8 f.content) | f <- plan.files]
-                  prRes <- Git.publishPullRequest conn repoRef branchName prTitle prTitle prBody commitFiles
-                  case prRes of
-                    Left err ->
-                      OI.failRun
-                        rid
-                        (setPhase "pr" OI.PhaseFailed (Just err) phases4)
-                        "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally."
-                        err
-                    Right (prNum, prUrl) -> do
-                      let phases5 = setPhase "pr" OI.PhaseDone (Just $ "PR #" <> show prNum) phases4
-                      OI.completeRun rid phases5 diffTxt suggestedUrls (Just prUrl) (Just $ fromIntegral prNum) (Just verifiedAt)
+                  OI.queuePublication rid plan phases4 diffTxt suggestedUrls verifiedAt
+
+
+-- | Publication retries own the verified plan in their durable job payload.
+publishOnboardingInstrument :: Projects.ProjectId -> OI.RunId -> PatchPlan -> ATBackgroundCtx ()
+publishOnboardingInstrument pid rid plan =
+  OI.getRun pid rid >>= \case
+    Just run | run.status == OI.RunOpeningPr -> do
+      ctx <- ask @AuthContext
+      connRes <- resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid run.repositoryId run.repoFullName run.branch
+      let phases = getAeson run.phases
+          failPublication err = OI.failRun rid OI.RunOpeningPr (setPhase "pr" OI.PhaseFailed (Just err) phases) "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally." err
+      case connRes of
+        Left err -> failPublication err
+        Right (conn, repoRef) -> do
+          let branchName = "monoscope/auto-instrument-" <> rid.toText
+              prTitle = "chore(observability): add Monoscope OpenTelemetry instrumentation"
+              prBody = buildPrBody plan.stack plan.summary (hostPath ctx.config.hostUrl "/v1/traces")
+              commitFiles = [(f.path, encodeUtf8 f.content) | f <- plan.files]
+          Git.publishPullRequest conn repoRef branchName prTitle prTitle prBody commitFiles >>= \case
+            Left err -> failPublication err
+            Right (prNum, prUrl) -> OI.completeRun rid (setPhase "pr" OI.PhaseDone (Just $ "PR #" <> show prNum) phases) prUrl (fromIntegral prNum)
+    _ -> Log.logInfo "OnboardingInstrument run is not awaiting publication" (pid, rid)
 
 
 resolveGitConn :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HTTP :> es) => ByteString -> Projects.ProjectId -> Maybe GitSync.RepositoryId -> Text -> Text -> Eff es (Either Text (Git.GitConn, Git.RepoRef))
