@@ -276,6 +276,7 @@ export class LiveTail extends LitElement {
   private fieldOptions: string[] = [];
   private stream: LiveStream | null = null;
   private projectId = '';
+  private facetLoad: AbortController | null = null;
   private leaseSecs = 45;
   private publishTimer: ReturnType<typeof setTimeout> | null = null;
   private renderRow: (row: ArrivedRow) => unknown = () => nothing;
@@ -297,9 +298,14 @@ export class LiveTail extends LitElement {
     this.selectedFields = this.fieldsForKind();
     this.classList.add('group/lt');
     document.addEventListener('visibilitychange', this.onVisibility);
+    if (this.hasUpdated) this.activate();
   }
 
   disconnectedCallback() {
+    this.cancelFacetLoad();
+    this.services = [];
+    this.environments = [];
+    this.schemaFields = [];
     this.closeDetails();
     this.retireAiSearch();
     document.removeEventListener('visibilitychange', this.onVisibility);
@@ -310,6 +316,10 @@ export class LiveTail extends LitElement {
   }
 
   firstUpdated() {
+    if (this.isConnected) this.activate();
+  }
+
+  private activate() {
     this.restart();
     void this.loadFacets();
     this.dispatchEvent(new CustomEvent('arm-deferred-components', { bubbles: true }));
@@ -376,18 +386,31 @@ export class LiveTail extends LitElement {
     if (!this.paused) this.publish();
   };
 
+  private cancelFacetLoad() {
+    const controller = this.facetLoad;
+    this.facetLoad = null;
+    controller?.abort();
+  }
+
   private async loadFacets() {
+    this.cancelFacetLoad();
+    const controller = new AbortController();
+    this.facetLoad = controller;
     try {
-      const response = await fetch(`/p/${this.projectId}/log_explorer/schema`);
+      const response = await fetch(`/p/${this.projectId}/log_explorer/schema`, { signal: controller.signal });
       const fields = (await response.json())?.fields ?? {};
+      if (this.facetLoad !== controller) return;
       const examples = (key: string): string[] => fields[key]?.examples ?? [];
       this.services = examples('resource.service.name');
       this.environments = examples('resource.deployment.environment.name');
       this.schemaFields = Object.keys(fields);
     } catch {
+      if (this.facetLoad !== controller) return;
       this.services = [];
       this.environments = [];
       this.schemaFields = [];
+    } finally {
+      if (this.facetLoad === controller) this.facetLoad = null;
     }
   }
 

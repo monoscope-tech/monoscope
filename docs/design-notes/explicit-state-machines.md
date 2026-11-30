@@ -406,6 +406,26 @@ The Vite watcher was absent; it is now running in the repository's dedicated `tm
 The change adds 40 production lines and 144 test lines. No new client framework or interface copy was added.
 Facet metadata and reconnection remain separate ownership candidates.
 
+## Verified change: Live Tail component lifetime
+
+A disconnected-before-first-render regression first observed a new subscription starting after removal.
+A separate reconnection regression observed no new registration when the existing element was reattached.
+Activation now uses Lit's existing `hasUpdated` and `isConnected` state: initial work starts after the first connected render,
+and an initialized element activates again when it reconnects.
+The shared activation starts the stream, loads facets, and arms deferred children.
+No second initialization flag or parallel component-lifecycle enum was added.
+
+Facet requests now own a native abort controller; absence means no pending facet request.
+Replacement and disconnection retire that owner, and completion/error/finalization check it before changing metadata or clearing authority.
+Disconnection also clears metadata so a new project cannot expose the previous project's service options.
+Two regressions first reproduced an obsolete success replacing current options and an obsolete failure clearing them.
+A third first reproduced metadata publication after disconnection.
+Boundary cases cover old cleanup before a replacement completes, and reconnection to a different project.
+
+All 107 focused stream/Live Tail examples pass. TypeScript checks and the existing Vite watcher build pass.
+The change adds 23 production lines and 86 test lines.
+The review retained the browser's existing lifecycle and cancellation primitives rather than adding a shared request framework.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -423,7 +443,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Live Tail component lifetime | Facet metadata has no request owner, and stream startup currently runs only in `firstUpdated`. | Check stale schema completion and reconnection of an existing element. |
+| Billing transition notifications | Subscription handlers choose notifications from separately read project snapshots and unconditional updates. | Check duplicate delivery and concurrent state changes with recorded provider calls. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

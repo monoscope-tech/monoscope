@@ -741,12 +741,98 @@ describe('Live Tail follows the edge only while the reader is at it', () => {
 describe('Live Tail request ownership', () => {
   const deferred = (route: string) => {
     const base = globalThis.fetch;
-    const requests: { signal?: AbortSignal; resolve: (body: unknown) => void }[] = [];
+    const requests: { signal?: AbortSignal; resolve: (body: unknown) => void; reject: (error: Error) => void }[] = [];
     (globalThis as any).fetch = (url: string, init?: any) => url.includes(route)
-      ? new Promise(resolve => requests.push({ signal: init?.signal, resolve: body => resolve({ ok: true, status: 200, json: async () => body }) }))
+      ? new Promise((resolve, reject) => requests.push({ signal: init?.signal, resolve: body => resolve({ ok: true, status: 200, json: async () => body }), reject }))
       : base(url, init);
     return requests;
   };
+
+  test.each(['success', 'failure'] as const)('obsolete facet loads cannot replace the current service options (%s)', async outcome => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    if (outcome === 'success') requests[0].resolve({ fields: { 'resource.service.name': { examples: ['obsolete-service'] } } });
+    else requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('obsolete facet cleanup cannot retire a still-pending replacement', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+  });
+
+  test('a reconnected element takes its stream and facets from the new project', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    el.dataset.projectId = 'p2';
+    window.history.replaceState({}, '', '/p/p2/live_tail');
+    document.body.appendChild(el);
+    expect(el.services).toEqual([]);
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['new-project-service'] } } });
+    await settle();
+    requests[0].resolve({ fields: { 'resource.service.name': { examples: ['old-project-service'] } } });
+    await old;
+    await el.updateComplete;
+    expect(el.stream.opts.projectId).toBe('p2');
+    expect(el.services).toEqual(['new-project-service']);
+  });
+
+  test('disconnect retires pending facet metadata', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    requests[0].resolve({ fields: { obsolete_field: {} } });
+    await old;
+    expect(el.schemaFields).not.toContain('obsolete_field');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('an element removed before its first render waits for reconnection to start', async () => {
+    stubServer();
+    const el = document.createElement('live-tail') as any;
+    el.dataset.projectId = 'p1';
+    document.body.appendChild(el);
+    el.remove();
+    try {
+      await el.updateComplete;
+      await settle();
+      expect(posted).toHaveLength(0);
+      document.body.appendChild(el);
+      await settle();
+      expect(posted).toHaveLength(1);
+    } finally { el.teardown(); el.remove(); }
+  });
+
+  test('reconnecting an existing element starts a fresh stream', async () => {
+    const el = await mount();
+    await settle();
+    const source = FakeEventSource.last;
+    const registrations = posted.length;
+    el.remove();
+    document.body.appendChild(el);
+    await settle();
+    expect(posted).toHaveLength(registrations + 1);
+    expect(FakeEventSource.last).not.toBe(source);
+    expect(source?.closed).toBe(true);
+  });
 
   test.each(['close', 'disconnect', 'query'] as const)('retiring the detail drawer aborts its request (%s)', async (retire) => {
     const el = await mount();
