@@ -43,6 +43,10 @@ module Models.Projects.Projects (
   updateProjectBilling,
   completeOnboardingStep,
   PlanName (..),
+  PlanChange (..),
+  PlanTransition,
+  runPlanTransition,
+  DowngradeReason (..),
   SubId (..),
   SubItemId (..),
   OrderId (..),
@@ -832,7 +836,39 @@ patchProjectSettings pid p now =
 -- spelling is a contract with Stripe/LemonSqueezy. 'parsePlan' folds it for
 -- gating; the column keeps the name verbatim.
 newtype PlanName = PlanName {unPlanName :: Text}
-  deriving newtype (Eq, HI.EncodeValue, Show)
+  deriving newtype (AE.FromJSON, AE.ToJSON, Eq, HI.EncodeValue, Show)
+
+
+data DowngradeReason = SubscriptionCancelled | SubscriptionExpired | SubscriptionPaused | PaymentRefunded | SubscriptionUnpaid
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | Persisted job payloads keep the plan label as a bare string.
+--
+-- >>> import Data.Aeson qualified as AE
+-- >>> AE.eitherDecode @PlanChange "{\"tag\":\"PlanUpgraded\",\"contents\":\"Startup\"}" == Right (PlanUpgraded (PlanName "Startup"))
+-- True
+-- >>> AE.eitherDecode @PlanChange "{\"tag\":\"PlanDowngraded\",\"contents\":\"SubscriptionUnpaid\"}" == Right (PlanDowngraded SubscriptionUnpaid)
+-- True
+-- >>> AE.toJSON (PlanUpgraded (PlanName "Startup")) == AE.object [("tag", AE.String "PlanUpgraded"), ("contents", AE.String "Startup")]
+-- True
+data PlanChange = PlanUpgraded PlanName | PlanDowngraded DowngradeReason
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | A plan write and the notice describing that write have one constructor owner.
+-- Callers can select a transition, but cannot pair it with a different notice.
+data PlanTransition = PlanTransition PlanChange (Tx.Transaction [Project])
+
+
+runPlanTransition :: PlanTransition -> Tx.Transaction [(Project, PlanChange)]
+runPlanTransition (PlanTransition change transition) = map (,change) <$> transition
+
+
+freePlanName :: PlanName
+freePlanName = PlanName "Free"
 
 
 newtype SubId = SubId {unSubId :: Text}
@@ -1305,22 +1341,29 @@ markUsageSubmissionFailed failure sids err =
 
 
 -- Keep sub_id/order_id/first_sub_item_id intact on downgrade so resume/payment_success can re-upgrade without a new checkout.
-downgradeToFree :: DB es => Int -> Eff es Int64
+downgradeToFree :: Int -> DowngradeReason -> PlanTransition
 -- @projects.projects.order_id@ is TEXT but callers (LemonSqueezy webhooks) pass a
 -- numeric id; cast the bind parameter so PG doesn't reject @text = bigint@.
-downgradeToFree orderId = EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE order_id = #{orderId}::text|]
+downgradeToFree orderId reason = PlanTransition (PlanDowngraded reason) $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE order_id = #{orderId}::text AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
 
 
 -- Match on sub_id when available (stable across plan/order changes), else fall back to order_id.
 -- Using OR with both risks matching a stale preserved row on a different project after downgrade.
-upgradeToPaid :: DB es => Int -> Int -> Int -> PlanName -> Eff es Int64
+upgradeToPaid :: Int -> Int -> Int -> PlanName -> PlanTransition
 upgradeToPaid orderId subId subItemId plan =
-  EHasql.interpExecute
-    [HI.sql|
-      UPDATE projects.projects
-         SET payment_plan = #{plan}, sub_id = #{subId}::text, first_sub_item_id = #{subItemId}::text, billing_provider = #{LemonSqueezyProvider}, active = TRUE
-       WHERE sub_id = #{subId}::text
-          OR (sub_id IS NULL AND order_id = #{orderId}::text) |]
+  PlanTransition (PlanUpgraded plan)
+    $ EHasql.queryTx
+      [HI.sql|
+      WITH previous AS MATERIALIZED (
+        SELECT id, payment_plan FROM projects.projects
+        WHERE sub_id = #{subId}::text OR (sub_id IS NULL AND order_id = #{orderId}::text)
+        FOR NO KEY UPDATE
+      ), updated AS (
+        UPDATE projects.projects p
+        SET payment_plan = #{plan}, sub_id = #{subId}::text, first_sub_item_id = #{subItemId}::text, billing_provider = #{LemonSqueezyProvider}, active = TRUE
+        FROM previous old WHERE p.id = old.id RETURNING p.*
+      ) SELECT updated.* FROM updated JOIN previous old USING (id)
+        WHERE old.payment_plan IS DISTINCT FROM #{plan} |]
 
 
 -- | The free-tier predicate. `payment_plan` is an open-valued text column (paid tiers
@@ -1332,7 +1375,7 @@ upgradeToPaid orderId subId subItemId plan =
 -- >>> map isFreeTier ["Free", "FREE", "free", "Startup", "ONBOARDING"]
 -- [True,True,True,False,False]
 isFreeTier :: Text -> Bool
-isFreeTier = (== "free") . T.toLower
+isFreeTier = (== T.toLower freePlanName.unPlanName) . T.toLower
 
 
 -- | >>> map isOnboarding ["ONBOARDING", "onboarding", "Free"]
@@ -1601,16 +1644,18 @@ isPaidPlan = \case
   Onboarding -> False
 
 
-downgradeToFreeBySubId :: DB es => Text -> Eff es Int64
-downgradeToFreeBySubId sid =
-  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE sub_id = #{sid}|]
+downgradeToFreeBySubId :: Text -> DowngradeReason -> PlanTransition
+downgradeToFreeBySubId sid reason =
+  PlanTransition (PlanDowngraded reason)
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE sub_id = #{sid} AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
 
 
 -- Re-enable a previously-downgraded subscription (paused → active, past_due → active).
 -- IDs were preserved by downgradeToFree* so we match by sub_id.
-setPlanBySubId :: DB es => PlanName -> SubItemId -> SubId -> Eff es Int64
+setPlanBySubId :: PlanName -> SubItemId -> SubId -> PlanTransition
 setPlanBySubId plan firstSubItemId sid =
-  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid}|]
+  PlanTransition (PlanUpgraded plan)
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid} AND lower(payment_plan) = lower(#{freePlanName}) RETURNING *|]
 
 
 updateStripeProjectBilling :: DB es => ProjectId -> PlanName -> SubId -> SubItemId -> CustomerId -> Eff es Int64

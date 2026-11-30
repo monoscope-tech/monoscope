@@ -8,11 +8,14 @@
 module BillingSpec (spec) where
 
 import BackgroundJobs qualified as BJ
+import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
+import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.Notify (EmailData (..), Notification (EmailNotification))
 import Data.Effectful.Wreq (HTTP, Options)
 import Data.HashMap.Strict qualified as HM
 import Data.List (lookup)
@@ -26,8 +29,10 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
+import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.Projects qualified as Projects
@@ -209,20 +214,8 @@ spec = around withTestResources do
 
   it "onboardingInstrument_concurrentStartsAdmitOneRun" \tr0 -> do
     (tr, pid) <- onboarded tr0
-    release <- newEmptyMVar
     let start = (.statusRefusal) <$> call tr (Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing})
-    refusals <- withResource tr.trPool \conn ->
-      withAsync (takeMVar release >> concurrently start start) \requests -> do
-        PGS.withTransaction conn do
-          -- Hold both submissions at the project boundary: before the fix they
-          -- both passed admission and waited on the insert's foreign-key check.
-          void (PGS.query conn [sql|SELECT id FROM projects.projects WHERE id = ? FOR UPDATE|] (Only pid) :: IO [Only Projects.ProjectId])
-          putMVar release ()
-          let blocked = do
-                void (PGS.query_ conn "SELECT pg_stat_clear_snapshot()" :: IO [Only ()])
-                PGS.query_ conn [sql|SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0|] :: IO [Only Int]
-          eventually blocked (== [Only 2]) `shouldReturn` [Only 2]
-        wait requests
+    refusals <- concurrentlyAtProjectLock tr pid start
     length (filter isNothing [fst refusals, snd refusals]) `shouldBe` 1
     length (filter (== Just OI.RunInProgress) [fst refusals, snd refusals]) `shouldBe` 1
     dbOne tr [sql|SELECT COUNT(*) FROM projects.onboarding_instrument_runs WHERE project_id = ?|] (Only pid) `shouldReturn` (1 :: Int)
@@ -349,6 +342,63 @@ spec = around withTestResources do
       map (T.isInfixOf ">Connected<") (status connected <> status savedPage <> status removed) `shouldBe` [True, True, False]
       isNothing . (.s3Bucket) <$> projectOf tr pid `shouldReturn` True
 
+  it "billingPlanChange_duplicateEventsQueueOneNoticeButDistinctTransitionsStayDistinct" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      let noticeCount = length <$> billingNotices tr pid
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 1
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 1
+      replicateM_ 2 (deliver True `shouldReturn` [])
+      noticeCount `shouldReturn` 2
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 3
+      jobs <- billingNotices tr pid
+      (notices, _) <- captureNotifs tr $ traverse_ (BJ.processBackgroundJob tr.trATCtx) jobs
+      [(T.isInfixOf "Plan downgraded" email.subject, T.isInfixOf "Plan upgraded" email.subject) | EmailNotification email <- notices]
+        `shouldBe` [(True, False), (False, True), (True, False)]
+      let upgradedPlan = if provider == StripeFixture then "GraduatedPricing" else "Test Plan"
+      any (T.isInfixOf upgradedPlan) [email.htmlBody | EmailNotification email <- notices] `shouldBe` True
+
+  it "billingPlanChange_concurrentTransitionsOwnOneNotice" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      for_ [(False, 1 :: Int), (True, 2)] \(upgraded, expected) -> do
+        concurrentlyAtProjectLock tr pid (deliver upgraded) `shouldReturn` ([], [])
+        length <$> billingNotices tr pid `shouldReturn` expected
+
+  it "billingPlanChange_samePlanRefreshKeepsMetadataWithoutAnotherNotice" \tr0 -> do
+    (tr, pid, deliver) <- billingTransitionFixture tr0 LemonFixture
+    deliver True `shouldReturn` []
+    runQueryEffect tr (Jobs.queuePlanChange $ Projects.upgradeToPaid 67890 12345 222 $ Projects.PlanName "Test Plan") `shouldReturn` 0
+    (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "222"
+    length <$> billingNotices tr pid `shouldReturn` 1
+
+  it "billingPlanChange_legacyFreeSpellingDoesNotCreateAnotherDowngrade" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'FREE' WHERE id = ?|] (Only pid)
+      deliver False `shouldReturn` []
+      length <$> billingNotices tr pid `shouldReturn` 0
+
+  it "billingPlanChange_enqueueFailureRollsBackThePlanAndCanRetry" \tr0 -> do
+    dbExec
+      tr0
+      [sql|CREATE FUNCTION reject_billing_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'BillingPlanChanged' THEN RAISE EXCEPTION 'injected billing notice failure'; END IF;
+      RETURN NEW; END $$;|]
+      ()
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      dbExec tr "CREATE TRIGGER reject_billing_notice BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_billing_notice()" ()
+      result <- tryAny $ deliver False
+      (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Startup"
+      result `shouldSatisfy` isLeft
+      dbExec tr "DROP TRIGGER reject_billing_notice ON background_jobs" ()
+      deliver False `shouldReturn` []
+      (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+
   it "a Stripe subscription: one trial per human, Stripe's cycle, replacement, dunning, lapse, reactivation and deletion" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let uid = (getResponse tr.trSessAndHeader).user.id
@@ -418,7 +468,7 @@ spec = around withTestResources do
     banner `shouldReturn` []
 
     -- Paying a leftover invoice of a sub Stripe already cancelled must not pretend to reactivate.
-    _ <- runQueryEffect tr $ Projects.downgradeToFreeBySubId "sub_new"
+    _ <- runQueryEffect tr $ Hasql.transaction TxS.ReadCommitted TxS.Write $ Projects.runPlanTransition $ Projects.downgradeToFreeBySubId "sub_new" Projects.SubscriptionCancelled
     let cancelled _ url = pure $ AE.encode (sub "canceled" "si_new") <$ guard (toText url == stripeApi "subscriptions/sub_new")
     (paidReqs, paidStatus) <- stripeWebhook tr cancelled "invoice.paid" $ AE.object ["id" AE..= ("in_gone" :: Text), "customer" AE..= ("cus_test" :: Text), "parent" AE..= AE.object ["subscription_details" AE..= AE.object ["subscription" AE..= ("sub_new" :: Text)]]]
     (paidStatus, stripeApi "subscriptions/sub_new" `elem` map fst paidReqs) `shouldBe` (200, True)
@@ -783,6 +833,71 @@ firstMonitor = Monitors.AlertUpsertForm{unit = Nothing, alertId = Nothing, alert
 
 stripeApi :: Text -> Text
 stripeApi = ("https://api.stripe.com/v1/" <>)
+
+
+billingNotices :: TestResources -> Projects.ProjectId -> IO [BJ.BgJobs]
+billingNotices tr pid =
+  map (\(Only (Aeson job)) -> job)
+    <$> dbQuery
+      tr
+      [sql|SELECT payload FROM background_jobs WHERE payload->>'tag' = 'BillingPlanChanged' AND payload->'contents'->>0 = ? ORDER BY id|]
+      (Only pid.toText)
+
+
+-- | Release two real requests only after both reach the held project row.
+concurrentlyAtProjectLock :: TestResources -> Projects.ProjectId -> IO a -> IO (a, a)
+concurrentlyAtProjectLock tr pid request = do
+  release <- newEmptyMVar
+  withResource tr.trPool \conn ->
+    withAsync (takeMVar release >> concurrently request request) \requests -> do
+      PGS.withTransaction conn do
+        void (PGS.query conn [sql|SELECT id FROM projects.projects WHERE id = ? FOR UPDATE|] (Only pid) :: IO [Only Projects.ProjectId])
+        putMVar release ()
+        let blocked = do
+              void (PGS.query_ conn "SELECT pg_stat_clear_snapshot()" :: IO [Only ()])
+              PGS.query_ conn [sql|SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0|] :: IO [Only Int]
+        eventually blocked (== [Only 2]) `shouldReturn` [Only 2]
+      wait requests
+
+
+data BillingFixture = StripeFixture | LemonFixture deriving stock (Eq)
+
+
+-- | Signed subscription transitions; every HTTP request is recorded, including email.
+billingTransitionFixture :: TestResources -> BillingFixture -> IO (TestResources, Projects.ProjectId, Bool -> IO [(Text, LByteString)])
+billingTransitionFixture tr0 provider = do
+  (tr, pid) <- onboarded tr0
+  void $ runQueryEffect tr $ case provider of
+    StripeFixture -> Projects.updateStripeProjectBilling pid (Projects.PlanName "Startup") (Projects.SubId "sub_notice") (Projects.SubItemId "si_notice") (Projects.CustomerId "cus_notice")
+    LemonFixture -> Projects.updateProjectPricing pid (Projects.PlanName "Startup") (Projects.SubId "12345") (Projects.SubItemId "111") (Projects.OrderId "67890")
+  let app = tr.trATCtx
+      cfg = app.config{Config.smtpHost = "", Config.postmarkToken = "fixture-token", Config.stripeWebhookSecret = "fixture-stripe-signing", Config.lemonSqueezyWebhookSecret = "fixture-lemon-signing", Config.lsWebhookSigEnforce = True}
+      sealed = tr{trATCtx = app{Config.env = cfg, Config.config = cfg}}
+      deliver upgraded = do
+        now <- getTestTime tr.trTestClock
+        (requests, response) <-
+          runAsBaseRecordingHTTP
+            sealed
+            ( case provider of
+                StripeFixture -> do
+                  let body =
+                        stripeEvent (if upgraded then "customer.subscription.updated" else "customer.subscription.deleted")
+                          $ if upgraded
+                            then AE.object ["id" AE..= ("sub_notice" :: Text), "status" AE..= ("active" :: Text), "items" AE..= AE.object ["data" AE..= V.singleton (AE.object ["id" AE..= ("si_notice" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]])]]
+                            else AE.object ["id" AE..= ("sub_notice" :: Text)]
+                  Settings.stripeWebhookPostH (Just $ stripeSig cfg.stripeWebhookSecret now body) body
+                LemonFixture -> do
+                  let body = toStrict $ AE.encode $ lsEvent (if upgraded then "subscription_resumed" else "subscription_cancelled") pid
+                      signature = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString cfg.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+                  Settings.webhookPostH (Just signature) body
+            )
+        renderT response
+          `shouldBe` ( case provider of
+                         StripeFixture -> if upgraded then "subscription updated" else "subscription deleted"
+                         LemonFixture -> if upgraded then "upgraded" else "downgraded"
+                     )
+        pure requests
+  pure (sealed, pid, deliver)
 
 
 -- | A signed checkout.session.completed moving @pid@ onto @newSub@; returns the outgoing Stripe requests.

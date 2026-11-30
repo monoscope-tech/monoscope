@@ -426,6 +426,35 @@ All 107 focused stream/Live Tail examples pass. TypeScript checks and the existi
 The change adds 23 production lines and 86 test lines.
 The review retained the browser's existing lifecycle and cancellation primitives rather than adding a shared request framework.
 
+## Verified change: durable billing-transition notices
+
+Stored-subscription downgrade and reactivation now produce an opaque `PlanTransition`.
+Its private constructor binds the native transaction to the typed `PlanChange` describing that write.
+Handlers choose a transition and its typed downgrade cause; they cannot pair an upgrade notice with a different target plan.
+Paid plan names remain open-valued provider labels. `freePlanName` is shared by the case-insensitive free-tier predicate and its transition queries.
+
+`queuePlanChange` commits the write and its `BillingPlanChanged` job in one read-committed transaction.
+Only projects whose plan actually changed produce intents. PostgreSQL's update predicates or row locks arbitrate concurrent deliveries.
+A same-plan Lemon Squeezy event still refreshes subscription-item metadata without emitting another plan notice.
+The existing job insert SQL now has native effect and transaction interpreters.
+These event jobs use the non-coalescing insert: two downgrades separated by a genuine upgrade are separate events even while the first notice is queued.
+The existing background-job worker renders the saved change, rather than reconstructing it from the project's later plan.
+The shared billing-email renderer moved to that worker module and is re-exported by Settings for its existing callers.
+
+Two regressions failed before the change: no durable notice existed after a transition, and the plan remained changed when notice enqueue was faulted.
+The tests now cover both Stripe and Lemon Squeezy through signed handlers, using recorded HTTP and test notifications.
+The transition/notice transaction rolls back on enqueue failure and permits retry.
+Concurrent downgrade and reactivation are gated by a real held project row and produce one intent each.
+The Free → Paid → Free case preserves three intents and renders the historical upgraded plan even when the current plan is Free.
+Boundary tests also cover same-plan item refresh and legacy `FREE` spelling.
+All 23 billing examples and all 18 BackgroundJobs examples pass. Source lint and formatting pass, and the server compiles and starts.
+Fixed JSON compatibility examples were added for stored notices; those doctests await final sign-off.
+The change adds 62 production lines and 115 test lines.
+
+This is durable notification intent, not an external delivery receipt. Existing mail transport remains best effort, and a retried worker may repeat an external attempt.
+Checkout/replacement and payment-failure notifications still follow their existing paths; they are not claimed as migrated by this slice.
+The Stripe best-practices skill's billing guidance was read for this review. No provider API or SDK version was changed.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
@@ -443,7 +472,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| Billing transition notifications | Subscription handlers choose notifications from separately read project snapshots and unconditional updates. | Check duplicate delivery and concurrent state changes with recorded provider calls. |
+| Configuration authority | `AuthContext` stores both `env` and `config` as independent `EnvConfig` values; callers and test overrides choose different copies. | Reproduce a configured signing-key override that its handler does not observe, then consolidate the source. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

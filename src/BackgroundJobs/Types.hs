@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
+module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, insertJobTx, queuePlanChange, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
@@ -21,6 +21,7 @@ import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Ids qualified as Projects
+import Models.Projects.Projects qualified as Billing
 import OddJobs.Job (Job, createJob)
 import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (TableName)
@@ -152,6 +153,7 @@ data BgJobs
     -- auto-scheduled because parking is a forensic archive by design.
     ReplayParkedMessages Int
   | AdConversion Conversion
+  | BillingPlanChanged Projects.ProjectId Billing.PlanChange
   | OnboardingInstrument Projects.ProjectId (UUIDId "onboarding_instrument_run")
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
@@ -182,7 +184,24 @@ sendJob (QualifiedIdentifier _ queue) enqueue = do
 -- | Queue a job on the request's own DB connection: the odd-jobs row 'BackgroundJobs.enqueueJobs'
 -- writes, for modules that cannot import 'BackgroundJobs' or hold no 'jobsPool'.
 insertJob :: DB es => BgJobs -> Eff es ()
-insertJob job = Hasql.interpExecute_ [HI.sql| INSERT INTO ^{jobTableSql job} (run_at, status, payload) VALUES (now(), 'queued', #{HI.AsJsonb job}) |]
+insertJob = Hasql.interpExecute_ . insertJobSql
+
+
+insertJobTx :: BgJobs -> Tx.Transaction ()
+insertJobTx = Hasql.executeTx . insertJobSql
+
+
+insertJobSql :: BgJobs -> HI.Sql
+insertJobSql job = [HI.sql| INSERT INTO ^{jobTableSql job} (run_at, status, payload) VALUES (now(), 'queued', #{HI.AsJsonb job}) |]
+
+
+-- | Every actual plan transition owns a durable notice. Do not coalesce equal
+-- payloads: Free -> Paid -> Free contains two distinct downgrade events.
+queuePlanChange :: DB es => Billing.PlanTransition -> Eff es Int
+queuePlanChange transition = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  changed <- Billing.runPlanTransition transition
+  for_ changed \(project, change) -> insertJobTx (BillingPlanChanged project.id change)
+  pure $ length changed
 
 
 scheduleJob :: DB es => JobTiming -> BgJobs -> Eff es ()
