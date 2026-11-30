@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>State-machine work — cost, benefit, and evidence</title>
+<style>
+:root{--paper:#f6f4ed;--ink:#252d2b;--muted:#535f5a;--line:#c9cec4;--green:#245840;--orange:#854019;--blue:#315970;--test:#a4b6a3}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 Georgia,"Times New Roman",serif}main{max-width:1100px;margin:auto;padding:52px 32px 72px}a{color:var(--blue);text-underline-offset:3px}a:focus-visible,summary:focus-visible{outline:3px solid var(--orange);outline-offset:4px}header{border-top:6px solid var(--ink);padding-top:20px}.eyebrow,.label,nav,table,summary,footer,.badge{font-family:system-ui,sans-serif}.eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}h1{font-size:clamp(34px,5vw,58px);line-height:1.08;letter-spacing:-.035em;max-width:850px;margin:18px 0 22px}h2{font-size:29px;line-height:1.2;letter-spacing:-.02em;margin:0 0 18px}h3{font-size:20px;line-height:1.3;margin:0 0 10px}p{margin:0 0 15px}.lead{font-size:21px;max-width:840px;line-height:1.5}.muted{color:var(--muted)}nav{display:flex;gap:12px 24px;flex-wrap:wrap;font-size:14px;padding:20px 0;border-bottom:1px solid var(--line);margin-top:24px}section{padding-top:42px;margin-top:8px;scroll-margin-top:16px}.assessment{display:grid;grid-template-columns:1.4fr 1fr;gap:40px}.aside{border-top:2px solid var(--orange);padding-top:16px;font-size:16px}.label{font-size:12px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;color:var(--muted)}.stack{display:flex;height:38px;margin:22px 0 10px;overflow:hidden;background:var(--line)}.stack span{display:block}.stack .prod{background:var(--green);width:15.91%}.stack .tests{background:var(--test);width:82.27%}.stack .docs{background:var(--orange);width:1.5%}.stack .other{background:var(--blue);width:.32%}.legend{display:flex;gap:16px;flex-wrap:wrap;font:13px/1.5 system-ui,sans-serif}.legend i{display:inline-block;width:10px;height:10px;margin-right:5px}.table-wrap{overflow-x:auto;margin-top:20px}table{border-collapse:collapse;width:100%;font-size:14px;text-align:left}th,td{padding:12px 14px 12px 0;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;letter-spacing:.03em;color:var(--muted)}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}tfoot{font-weight:700}.caption{font:13px/1.5 system-ui,sans-serif;color:var(--muted);margin-top:12px}.badge{display:inline-block;font-size:11px;font-weight:700;line-height:1.5;text-transform:uppercase;letter-spacing:.03em;padding:2px 7px;border:1px solid currentColor;white-space:nowrap}.verified{color:var(--green)}.local{color:var(--blue)}.open{color:var(--orange)}.case{display:grid;grid-template-columns:205px 1fr;gap:28px;padding:24px 0;border-top:1px solid var(--line)}.case h3{margin:0 0 10px}.case p:last-child{margin-bottom:0}.before-after{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:14px}.before-after p{margin-top:6px}.evidence{font:13px/1.6 system-ui,sans-serif;color:var(--muted)}.principle{padding:18px 0;border-top:1px solid var(--line);font-size:20px;max-width:850px}.two{display:grid;grid-template-columns:1fr 1fr;gap:36px}.two>div{border-top:2px solid var(--ink);padding-top:18px}ul{padding-left:21px;margin:12px 0}li{margin:0 0 10px}details{border-top:1px solid var(--line);padding:16px 0}summary{cursor:pointer;font-size:14px;font-weight:650}details p,details ul{margin-top:12px}code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.statusline{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}footer{font-size:12px;color:var(--muted);border-top:1px solid var(--line);margin-top:42px;padding-top:18px}.sr{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media(max-width:700px){main{padding:26px 20px 48px}.assessment,.two,.case,.before-after{grid-template-columns:1fr;gap:14px}.case{gap:16px}section{padding-top:32px}th,td{padding-right:12px}table{min-width:530px}.lead{font-size:19px}}
+@media print{main{padding:0;max-width:none}nav{display:none}section{padding-top:24px}.case,.two>div{break-inside:avoid}details{display:block}a{color:inherit}body{background:white}h1{font-size:36px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Monoscope · Review brief · 30 November 2026</div>
+<h1>What did the state-machine work buy us?</h1>
+<p class="lead">It found reproducible data-handoff, query, and UI lifecycle bugs. It also added substantial code: <strong>5,356 lines added, 2,163 removed, +3,193 net across 116 files.</strong> This is a broad behavior change with a maintenance cost.</p>
+<p class="muted">Snapshot: <code>4e9e0ceaa</code> on <code>refactor/explicit-stream-lifecycle</code>. Draft <a href="https://github.com/monoscope-tech/monoscope/pull/1154">PR #1154</a>. The latest local changes are unpublished; the work is incomplete.</p>
+<nav aria-label="Report sections"><a href="#judgment">Assessment</a><a href="#cost">Code cost</a><a href="#behavior">Concrete benefits</a><a href="#model">What changed structurally</a><a href="#verification">Verification</a><a href="#remaining">Open work</a><a href="#sources">Sources &amp; method</a></nav>
+</header>
+<section id="judgment" class="assessment" aria-labelledby="judgment-title">
+<div>
+<h2 id="judgment-title">The strongest benefit is specific failure prevention.</h2>
+<p>Source messages must wait for the downstream handoff they depend on. A cancelled or replaced UI operation must lose permission to update its replacement. A chunked CLI query must retain the meaning of the original query.</p>
+<p>The value is clearest where a regression first failed through the real entry point and then passed after the fix. The broader claim that the repository is now easier to understand has <strong>not been measured</strong>, and the inventory does not establish that every state machine was found.</p>
+</div>
+<aside class="aside" aria-label="Cost and limits">
+<p class="label">The tradeoff</p>
+<p><strong>Production source grew by 508 net lines.</strong> Tests account for about 82% of net growth, but that does not erase the extra production behavior or the review burden of 116 changed files.</p>
+<p><strong>No measured production improvement yet.</strong> This is evidence of corrected failure paths, not a measured reduction in incidents, latency, or operating costs.</p>
+</aside>
+</section>
+<section id="cost" aria-labelledby="cost-title">
+<h2 id="cost-title">Where the additional code went</h2>
+<p>The bar represents <strong>net growth</strong>. The table also shows the much larger gross rewrite, which matters when assessing review effort.</p>
+<div class="stack" role="img" aria-label="Net growth: production 508 lines, tests and fixtures 2627, documentation 48, build and configuration 10"><span class="prod"></span><span class="tests"></span><span class="docs"></span><span class="other"></span></div>
+<div class="legend"><span><i style="background:var(--green)"></i>Production +508</span><span><i style="background:var(--test)"></i>Tests +2,627</span><span><i style="background:var(--orange)"></i>Docs +48</span><span><i style="background:var(--blue)"></i>Build/config +10</span></div>
+<div class="table-wrap"><table><caption class="sr">Whole-branch code accounting against the merge base</caption><thead><tr><th scope="col">Category</th><th scope="col" class="num">Files</th><th scope="col" class="num">Added</th><th scope="col" class="num">Removed</th><th scope="col" class="num">Net</th></tr></thead><tbody>
+<tr><th scope="row">Production source + migrations</th><td class="num">66</td><td class="num">2,408</td><td class="num">1,900</td><td class="num">+508</td></tr>
+<tr><th scope="row">Tests + fixtures</th><td class="num">45</td><td class="num">2,887</td><td class="num">260</td><td class="num">+2,627</td></tr>
+<tr><th scope="row">Documentation</th><td class="num">2</td><td class="num">48</td><td class="num">0</td><td class="num">+48</td></tr>
+<tr><th scope="row">Build/configuration/other</th><td class="num">3</td><td class="num">13</td><td class="num">3</td><td class="num">+10</td></tr>
+</tbody><tfoot><tr><th scope="row">Whole branch</th><td class="num">116</td><td class="num">5,356</td><td class="num">2,163</td><td class="num">+3,193</td></tr></tfoot></table></div>
+<p class="caption">Compared with merge-base <code>1ebe0557a66fba3076210c518421cb46ad7d5558</code> of <code>origin/master</code> and HEAD <code>4e9e0ceaa5eebd63362e48816fbe660d35d6b1d6</code>. Excludes this report and private evidence files.</p>
+<details><summary>Why source additions still deserve scrutiny</summary>
+<p>The largest net increases include monitors (+148), a shared chart lifecycle module (+72), Live Tail (+63), queue handling (+56), and browser-call delivery (+50). The chart module includes code moved out of other files, so its size is not all additional behavior.</p>
+<p>Some changes remove machinery: CLI commands are −40 net lines across the branch, BackgroundJobs −87, and widgets −43. These reductions do not prove that the overall branch is simpler. The useful review question is whether each added mechanism enforces a necessary invariant that simpler control flow or an existing resource owner could enforce.</p>
+<p>The unpublished batch after <code>9760f6fe5146</code> changes 30 files: +1,023/−591, net +432. Within it, source is +22 net, tests +483, documentation −79, and build/config +6. These figures overlap the whole-branch totals; do not add them together.</p>
+</details>
+</section>
+<section id="behavior" aria-labelledby="behavior-title">
+<h2 id="behavior-title">Concrete before → after outcomes</h2>
+<p>These representative fixes are <span class="badge local">Local / unpublished</span>. “Verified” below describes the listed checks; it does not mean the latest whole branch has passed its final gate.</p>
+<article class="case"><div><h3>Kafka chunk completion</h3><span class="badge verified">Regression verified</span></div><div>
+<div class="before-after"><div><span class="label">Before</span><p>Any nonempty acknowledgement list could complete a whole chunk. Topic-only identities could conflate distinct messages.</p></div><div><span class="label">After</span><p>Completion requires coverage of all source messages, identified by topic, partition, and offset. Incomplete coverage takes the reseek path.</p></div></div>
+<p><strong>Impact:</strong> prevents an incomplete downstream handoff from being treated as complete at this boundary.</p><p class="evidence"><code>ae698f69a</code> · source +10 net / test +4 · six Kafka/replay cases passed. <a href="../../src/Pkg/Queue.hs">Queue implementation</a>.</p>
+</div></article>
+<article class="case"><div><h3>PubSub acknowledgement</h3><span class="badge verified">Regression verified</span></div><div>
+<div class="before-after"><div><span class="label">Before</span><p>Source IDs could be returned for acknowledgement while their dead-letter messages were still buffered.</p></div><div><span class="label">After</span><p>Buffered handoffs wait for the required Kafka flush. Flush failure retains the source for retry; healthy or intentionally dropped batches avoid needless Kafka setup.</p></div></div>
+<p><strong>Impact:</strong> removes a demonstrated premature acknowledgement path. Retrying can duplicate delivery; this does not establish exactly-once processing.</p><p class="evidence"><code>31cc70afc</code> · source +17 net / test +27 · 19 ingestion cases passed at that revision.</p>
+</div></article>
+<article class="case"><div><h3>Native Kafka delivery</h3><span class="badge verified">Native client verified</span></div><div>
+<div class="before-after"><div><span class="label">Before</span><p>The native queue could drain while delivery failed. A real broker-timeout test emitted a delivery failure, but flush reported success.</p></div><div><span class="label">After</span><p>The effect interpreter tracks actual delivery reports. Failed receipts remain failures across repeated or concurrent flushes; cancellation restores ownership.</p></div></div>
+<p><strong>Impact:</strong> the interpreter no longer equates “nothing queued” with “successfully delivered.” The raw parking replay caller still bypasses it and remains open.</p><p class="evidence"><code>10acc900c</code> · source +29 net, dependency pin +6, tests +53 · real failure, mock-cluster success, immediate rejection and fresh-scope cases; 21 ingestion cases and 35 upstream instrumentation cases passed. Reuses a published upstream callback API.</p>
+</div></article>
+<article class="case"><div><h3>CLI query meaning</h3><span class="badge verified">Handler + CLI verified</span></div><div>
+<div class="before-after"><div><span class="label">Before</span><p>Chunking could change global summarize/sort/take/project semantics. A 150-minute window could lose its last 30 minutes.</p></div><div><span class="label">After</span><p>Chunking uses the existing query AST to distinguish row filters from global operations. Typed time slices preserve the full window: 60 + 60 + 30 minutes.</p></div></div>
+<p><strong>Impact:</strong> preserves requested query semantics and time coverage while reducing implementation size.</p><p class="evidence"><code>ff8afbd2f</code> · source −19 net / test +8 · seven pagination and four query-shape cases, 438 shared doctests and 16 renderer cases passed. <a href="../../cli/CLI/Commands.hs">CLI commands</a>.</p>
+</div></article>
+<article class="case"><div><h3>Charts and grids</h3><span class="badge verified">DOM + browser verified</span></div><div>
+<div class="before-after"><div><span class="label">Before</span><p>Retired chart work could alter a replacement. Removed offscreen charts retained observers; unchanged metadata suppressed remounts. A mobile dashboard could remain one column on desktop.</p></div><div><span class="label">After</span><p>Deferred work checks its actual owner. Teardown releases pre-render and rendered resources; remounts acquire a fresh chart. Native GridStack events restore the desktop column policy.</p></div></div>
+<p><strong>Impact:</strong> fixes stale UI mutations, missing charts and retained resources across navigation, replacement and resizing.</p><p class="evidence">Latest chart fixes: source +2, +17 and +5 net, respectively; dashboard grid source −25 net. Failing-first DOM tests, native ECharts/GridStack Chromium checks, and dashboard responsive e2e passed. Latest full UI run: 1,240 tests / 80 files. Controlled-frame tests, rather than a separate native browser test, cover the loader mutation specifically.</p>
+</div></article>
+</section>
+<section id="model" aria-labelledby="model-title">
+<h2 id="model-title">What changed structurally</h2>
+<p class="principle">Each operation needs an answer to: <strong>Who owns this work now, what permits completion, and what happens when that owner retires?</strong></p>
+<div class="two"><div><h3>Explicit transitions where they carry meaning</h3><p>Monitor qualification separates severity histories and invalidates old evaluations after definition changes. Browser calls use checkpoint revisions and retain answers until acknowledgement. Billing writes the plan change and its notice intent together; onboarding admission commits with its job.</p><p>These are correctness changes and added recovery behavior. They are not inherently code-reduction wins.</p></div><div><h3>Ordinary scope where it is enough</h3><p>A lazy SSE response acquires its connection when consumed and releases it within that scope. Existing chart owners govern late callbacks. Shared heartbeat control replaces duplicate shutdown logic. Redundant log-list scheduling was deleted instead of adding more cancellation flags.</p><p>The approach uses domain outcomes, transactions, identity checks and resource scopes. It does not require a new state enum for every mutable value.</p></div></div>
+<p class="caption">The <a href="explicit-state-machines.md">short ownership guide</a> maps these rules to implementations. Queue drainage includes callbacks still holding work; circuit recovery allows one current probe; failed dirty-schema claims are restored without overwriting newer observations.</p>
+</section>
+<section id="verification" aria-labelledby="verification-title">
+<h2 id="verification-title">What has actually passed?</h2>
+<div class="two"><div><div class="statusline"><span class="badge verified">Verified earlier snapshot</span><code>9760f6fe5146</code></div><h3>Published draft PR revision</h3><p>Full local CI, production image generation and exact sign-off each exited successfully. Reported suites included 560 integration examples with 30 pending, 144 unit tests, 1,227 UI tests, 183 Playwright passes with one skip, and 25 SDK tests.</p><p><strong>This validates the earlier snapshot.</strong> It does not certify the subsequent local changes. The PR remains a draft; no merge or deployment is claimed.</p></div><div><div class="statusline"><span class="badge local">Local / unpublished</span><code>4e9e0ceaa</code></div><h3>Focused evidence after publication</h3><p>The latest UI suite passed all 1,240 tests across 80 files; TypeScript passed. The source watcher reported 142 modules green. Focused native-client, real-handler and real-browser checks cover the corresponding changes above.</p><p><strong>The final whole-branch CI, image and sign-off have not run for this latest batch.</strong> Passing focused checks does not establish compatibility across the entire branch.</p></div></div>
+</section>
+<section id="remaining" aria-labelledby="remaining-title">
+<h2 id="remaining-title">What remains open</h2>
+<ul>
+<li><span class="badge open">Open</span> <strong>Raw parking replay:</strong> still calls the native producer directly. The queue-drained/delivery-confirmed distinction has not been fixed or regression-tested on that path.</li>
+<li><span class="badge open">Open</span> <strong>Native workspace bridge:</strong> cancellation followed by another RPC may confuse reply ownership. This is a review candidate, not a reproduced bug; serialization and closed-lifetime behavior need evidence before a fix.</li>
+<li><span class="badge open">Open</span> <strong>Durable transitions and recovery:</strong> a separate SQL transition inventory remains; queue-lock expiry, stale attempt completion, lost final-failure callbacks and cached producer shutdown still need review. Lexical resource discovery is not an exhaustive proof.</li>
+<li><span class="badge open">Open</span> <strong>Other lifecycle candidates:</strong> dashboard dependency readiness/report-hook ownership and the periodic logger's unscoped test fallback still need targeted review.</li>
+<li><span class="badge open">Open</span> <strong>Production impact audit:</strong> development watcher reloads ran against production before containment. The <a href="../incidents/2026-11-30-production-watcher.md">public incident note</a> documents the known scope and limits. The full impact remains unverified.</li>
+<li><span class="badge open">Open</span> <strong>Release readiness:</strong> finish the remaining review, then run the final checks and update the draft PR. Local fixes are not yet a release-ready branch.</li>
+</ul>
+<p><strong>Assessment:</strong> the reproduced fixes provide concrete value. Keeping the entire broad refactor requires accepting its production growth and review surface. It is reasonable to judge individual mechanisms by their demonstrated invariant and to trim those without enough evidence.</p>
+</section>
+<section id="sources" aria-labelledby="sources-title">
+<h2 id="sources-title">Sources and counting method</h2>
+<details><summary>Exact comparison and category rules</summary>
+<p><code>git diff --numstat 1ebe0557a66fba3076210c518421cb46ad7d5558 4e9e0ceaa5eebd63362e48816fbe660d35d6b1d6</code></p>
+<p>Tests: <code>test/</code>, <code>e2e/</code>, <code>web-components/test/</code>, <code>cli/test/</code>. Production: <code>src/</code>, <code>shared/src/</code>, <code>cli/CLI/</code>, <code>web-components/src/</code>, <code>static/migrations/</code>. Documentation: <code>docs/</code>. Remaining tracked paths: build/configuration/other. Net = additions − removals. Individual commit costs overlap aggregate branch totals.</p>
+</details>
+<details><summary>Evidence behind the verification claims</summary>
+<p>The local review log (<code>.local/state-machines-review-followup.md</code>) records failing-first outcomes, subsequent checks, caveats and commit-level reviews. The owner inventory (<code>.local/state-machines-owner-inventory.md</code>) records remaining candidates. Inventory entries can lag later fixes, so the latest commit and its recorded result take precedence.</p>
+<ul>
+<li>Latest full UI: <code>state-machines-widget-remount-ui.log</code>; failing regression: <code>state-machines-widget-remount-before.log</code>; native browser: <code>state-machines-widget-remount-browser.log</code>.</li>
+<li>Native delivery: <code>state-machines-kafka-native-delivery-before.log</code>; 21-case ingestion: <code>state-machines-kafka-receipts-ingestion-after.log</code>; upstream suite: <code>state-machines-kafka-upstream-instrumentation-tests.log</code>.</li>
+<li>Dashboard responsive e2e: <code>state-machines-dashboard-grid-e2e-before.log</code> and <code>state-machines-dashboard-grid-e2e-after.log</code>.</li>
+<li>Earlier full CI, image and sign-off: <code>state-machines-9760f6fe5146-{ci,deploy-image,signoff}.log</code> with corresponding <code>.exit</code> files, each recording zero.</li>
+</ul><p>These evidence files are local under <code>.local/</code>; they are not embedded in this report. No private operational incident evidence or environment values are included.</p>
+</details>
+</section>
+<footer>Prepared from the named Git snapshot and recorded local verification. Static, self-contained HTML; no external scripts, fonts, assets, analytics or network requests. This artifact adds documentation only and does not change application behavior.</footer>
+</main>
+</body>
+</html>
