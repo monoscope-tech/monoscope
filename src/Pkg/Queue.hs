@@ -1,5 +1,7 @@
 module Pkg.Queue (
   pubsubService,
+  pubsubBatchAcks,
+  BatchAcks (..),
   kafkaService,
   KafkaRole (..),
   decoupledLoop,
@@ -268,7 +270,7 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
             >>= \batchRes ->
               liftIO
                 $ fromRight []
-                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (routeBatchOutcome appCtx.config.kafkaDeadLetterTopic "pubsub-service" topic validMsgs msgAttrs batchRes)))
+                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks appCtx.config.kafkaDeadLetterTopic topic validMsgs msgAttrs batchRes)))
 
         unless (null msgIds)
           $ void
@@ -709,8 +711,8 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
                 attrs
                 [("messaging.client.id", OA.toAttribute clientId)]
                 (fn payloads attrs)
-          acks <- routeBatchOutcome dlqBase "kafka-service" topic payloads attrs result
-          let acknowledged = S.fromList acks
+          completion <- routeBatchOutcome dlqBase "kafka-service" topic payloads attrs result
+          let acknowledged = S.fromList completion.ackIds
           atomically do
             -- A partial acknowledgement holds the whole chunk for replay.
             if any ((`S.notMember` acknowledged) . fst) payloads
@@ -897,21 +899,20 @@ subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
        in (ackId, fromMaybe "" record.crValue)
 
 
--- | Publish failed messages to dead letter queue. Returns the first Left if
--- any individual publish failed so the caller can refuse to advance the
--- upstream offset/ack — otherwise a broken DLQ silently drops poison data.
+-- | A DB write or intentional drop is ready; an enqueued DLQ copy still needs
+-- delivery before its source can be acknowledged.
+data BatchAcks = AckReady {ackIds :: [Text]} | AckBuffered {ackIds :: [Text]}
+
+
+-- | Publish failed messages to the dead-letter queue, retaining whether their
+-- source acknowledgements still depend on Kafka delivery.
 --
--- Durability: a successful publish only means the record is queued in
--- librdkafka's async buffer (linger.ms/batching), not broker-acked. The Kafka
--- consumer path closes the gap by flushing the producer before committing source
--- offsets (see decoupledLoop's committer), so a crash can't lose a buffered
--- poison copy whose source offset was committed. The PubSub path (pubsubService)
--- acks to Google right after this returns, without a flush, so it retains that
--- SIGKILL/OOM window — acks=all + idempotence + retries cover broker hiccups, but
--- a hard crash before delivery can still drop the buffered copy there.
+-- The Kafka committer flushes before advancing source offsets. Pub/Sub resolves
+-- buffered acknowledgements with a flush before sending its source acknowledgement.
+-- Intentional drops require no Kafka delivery.
 --
 -- Partial-failure semantics: if N-1 messages publish and the last fails, this
--- returns Left and the caller holds the whole batch's offsets. On the next
+-- throws and the caller holds the whole batch's offsets. On the next
 -- poll librdkafka redelivers all N messages and the N-1 already-DLQ'd ones
 -- get DLQ'd again, duplicating in DLQ. The trade — duplicate DLQ entries
 -- vs. losing poison data — favors duplicates: DLQ is rare and replay tooling
@@ -919,7 +920,7 @@ subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
 --
 -- Each message routes by its own reason: one batch can mix a dead identity, which is
 -- dropped and counted at the parking attempt, with poison that must still park.
-publishToDeadLetterQueue :: (IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es ()
+publishToDeadLetterQueue :: (IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es BatchAcks
 publishToDeadLetterQueue base messages attributes = do
   let tiers = retryTiers base
       park = parkingTopicFor base
@@ -945,6 +946,7 @@ publishToDeadLetterQueue base messages attributes = do
     LogBase.logInfo "publishToDeadLetterQueue: dead identity exhausted its retries, dropped instead of parked"
       $ AE.object ["dlq_base" AE..= base, "dropped_messages" AE..= length dropped, "ack_ids" AE..= map fst dropped, "reasons" AE..= ordNub (map snd dropped)]
     Metrics.count Metrics.deadIdentityDropped (length dropped) [("cloudevents.event_type", OA.toAttribute t) | t <- maybeToList (HM.lookup "ce-type" attributes)]
+  pure $ (if length dropped == length messages then AckReady else AckBuffered) [ackId | (ackId, _, _) <- messages]
   where
     -- \| Headers stamped on every DLQ publish. Left-biased '<>' keeps first-failure
     -- forensics (original-topic, original-ack-id, failed-at) intact across
@@ -973,8 +975,23 @@ publishToDeadLetterQueue base messages attributes = do
           ]
 
 
+-- | Source acknowledgements selected by the Pub/Sub batch path.
+pubsubBatchAcks
+  :: (Error K.KafkaError :> es, IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
+  => Text
+  -> Text
+  -> [(Text, ByteString)]
+  -> HM.HashMap Text Text
+  -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
+  -> Eff es [Text]
+pubsubBatchAcks dlqBase topic messages attrs outcome =
+  routeBatchOutcome dlqBase "pubsub-service" topic messages attrs outcome >>= \case
+    AckReady ids -> pure ids
+    AckBuffered ids -> ids <$ KE.flushProducer
+
+
 -- | Decide which source-topic acks to commit given a batch's outcome.
--- Returns an empty list when nothing should be committed (broker redelivers).
+-- An empty ready result holds all source records for redelivery.
 --
 -- Semantics:
 --   * Right (writeAcks, []) — happy path; commit writeAcks.
@@ -997,9 +1014,9 @@ routeBatchOutcome
   -> HM.HashMap Text Text
   -- ^ base attrs (ce-type etc.)
   -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
-  -> Eff es [Text]
+  -> Eff es BatchAcks
 routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
-  Right (Right (writeAcks, [])) -> pure writeAcks
+  Right (Right (writeAcks, [])) -> pure $ AckReady writeAcks
   Right (Right (writeAcks, poison)) -> do
     let firstReason = maybe "" (\(_, _, r) -> r) (listToMaybe poison)
     LogBase.logAttention "routeBatchOutcome: poison messages → DLQ"
@@ -1015,11 +1032,11 @@ routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
     LogBase.logAttention "routeBatchOutcome: non-write exception"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "error" AE..= errText, "message_count" AE..= length validMsgs]
     if Hasql.isTransientException e
-      then pure []
+      then pure $ AckReady []
       else dlqThen (withReason errText validMsgs) attrs (map fst validMsgs)
   where
     -- DLQ publish throws KafkaError on enqueue failure; on failure commit nothing
     -- → broker redelivers (writes repeated on retry; need idempotency downstream).
     dlqThen msgs dlqAttrs acks =
-      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const []) (const acks)
+      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const $ AckReady []) (\completion -> completion{ackIds = acks})
     withReason reason = map \(ackId, raw) -> (ackId, raw, reason)

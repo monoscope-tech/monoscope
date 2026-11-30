@@ -30,8 +30,8 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (Query, execute_)
 import Effectful (Eff, IOE, (:>))
-import Effectful.Dispatch.Dynamic (interpret)
-import Effectful.Error.Static (runErrorNoCallStack)
+import Effectful.Dispatch.Dynamic (interpose, interpret, passthrough)
+import Effectful.Error.Static (runErrorNoCallStack, throwError)
 import Hasql.Errors qualified as HE
 import Hasql.Interpolate qualified as HI
 import Hasql.Pool qualified as HP
@@ -861,6 +861,33 @@ spec = do
       tfReplayBefore <- countDemoSpans tr "ack-tf-replay"
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
+
+    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored or dropped messages" \tr -> do
+      broker <- newTVarIO emptyBroker
+      let messages = [("source-ack", "poison bytes")]
+          poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
+          unavailable = K.KafkaBadSpecification "delivery unavailable"
+          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ runMockProducer broker
+            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
+                FlushProducer | failFlush -> throwError unavailable
+                other -> passthrough handlerEnv other)
+            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          delivered expected = do
+            afterBatch <- readTVarIO broker
+            (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
+      settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
+      delivered 1
+      -- Neither a stored batch nor an intentional drop depends on a Kafka connection.
+      settle True mempty (Right $ Right (["source-ack"], [])) `shouldReturn` Right ["source-ack"]
+      settle True (one ("monoscope-attempt-count", "3")) (poison Telemetry.deadIdentityReason) `shouldReturn` Right ["source-ack"]
+      delivered 1
+      settle True mempty (poison "invalid payload") `shouldReturn` Left unavailable
+      (length . (.pending) <$> readTVarIO broker) `shouldReturn` 1
+      -- A retry can duplicate the DLQ copy, but never release an unconfirmed source ack.
+      settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
+      delivered 3
 
     it "kafka polling: a count-based poll is bounded by bytes, an oversized record is admitted alone, the count limit holds, nothing is committed" \tr -> do
       let poll bVar n = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer ["otlp_logs"] bVar $ Queue.pollKafkaBatch n
