@@ -24,7 +24,7 @@ module Pages.LogExplorer.LiveTail (
   RegisterResponse (..),
 ) where
 
-import Control.Exception.Safe (finally)
+import Control.Exception.Safe (bracket)
 import Data.Aeson qualified as AE
 import Data.ByteString.Builder (Builder, byteString, toLazyByteString)
 import Data.ByteString.Lazy qualified as LBS
@@ -210,10 +210,8 @@ liveTailDeleteH pid rawSid = do
 --
 -- Authorisation happens here, in the effect stack, before a single byte is written:
 -- 'LT.activeSubscriptionFor' scopes the lookup to the caller's project /and/ user, so a
--- subscription id belonging to someone else simply is not found. The streaming body that
--- follows runs in plain 'IO', outside the effect stack, so it touches nothing but the queue
--- captured here — the lease is renewed over a separate route by the browser, precisely so this
--- body never needs a database.
+-- subscription id belonging to someone else simply is not found. The streaming body reads
+-- only its captured queue; teardown deletes its lease, which the browser renews separately.
 liveTailStreamH :: Projects.ProjectId -> Text -> ATAuthCtx (SseHeaders (Servant.SourceIO Builder))
 liveTailStreamH pid rawSid = do
   (sess, _) <- Projects.sessionAndProject pid
@@ -223,29 +221,21 @@ liveTailStreamH pid rawSid = do
     maybe (refuse TailExpired) pure
       =<< LT.activeSubscriptionFor pid sess.user.id sid
   conn <- LT.newConn LT.queueCapacity
-  detach <- LT.attachConn appCtx.liveTail.hub sid conn
-  -- Teardown drops the lease as well as the local queue. The server learns a browser is gone
-  -- the moment the response body fails, which beats waiting out the lease: without this, a
-  -- crashed or slept tab leaves ingest matching and publishing rows nobody will read for the
-  -- full lease period. Safe against reconnects — the client registers a new subscription when
-  -- it reconnects, so this id is always one nothing returns to.
-  let release = detach >> LT.deleteSubscriptionIO appCtx.hasqlPool pid sess.user.id sid
-  pure $ addHeader "no-cache, no-transform" $ addHeader "no" $ streamFrom sub conn release
+  -- Teardown retires both queue and lease. Reconnects register a new subscription.
+  let acquire = LT.attachConn appCtx.liveTail.hub sid conn <&> \detach -> detach >> LT.deleteSubscriptionIO appCtx.hasqlPool pid sess.user.id sid
+  pure $ addHeader "no-cache, no-transform" $ addHeader "no" $ streamFrom sub conn acquire
 
 
--- | The response body: @ready@, then a @log@ frame per batch, forever.
---
--- 'Effect' wraps each step in 'IO' so the generator can block on the queue; the @detach@ in
--- the terminal step is what stops an abandoned connection leaking its queue for the lifetime
--- of the pod, and it runs whether the client disconnected or the stream ended on its own.
-streamFrom :: LT.Subscription -> LT.Conn -> IO () -> Servant.SourceIO Builder
-streamFrom sub conn detach = SourceT \k -> do
+-- | Acquire the connection only while consuming the body and release it on any exit.
+-- Emits @ready@, then @log@ batches and heartbeats.
+streamFrom :: LT.Subscription -> LT.Conn -> IO (IO ()) -> Servant.SourceIO Builder
+streamFrom sub conn acquire = SourceT \k -> bracket acquire id \_ -> do
   -- The drop count on the connection is cumulative — that is what the browser needs, since it
   -- renders a total. A counter needs the opposite, so the last reported value is held here and
   -- only the delta is added; feeding the running total to 'Metrics.count' would count every
   -- drop again on every batch.
   reported <- newIORef (0 :: Int)
-  k (start reported) `finally` detach
+  k (start reported)
   where
     start reported =
       Yield

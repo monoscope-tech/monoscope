@@ -186,7 +186,7 @@ spec = do
     _ <- LT.attachConn hub sub.id conn
     rt <- runtimeWith hub [sub]
     _ <- LT.publishMatches rt testPid (V.fromList [rec' "info" (show i) | i <- [1 .. 250 :: Int]])
-    frames <- takeFrames 4 (LiveTailPage.streamFrom sub conn pass)
+    frames <- takeFrames 4 (LiveTailPage.streamFrom sub conn (pure pass))
     map (length . T.breakOnAll "\"shape\"") (filter ("event: log" `T.isPrefixOf`) frames) `shouldBe` [100, 100, 50]
 
   it "live tail transport: envelopes, routing, reconnects, broken filters, failing brokers" \_ -> do
@@ -772,7 +772,7 @@ spec = do
       (kind <$> listToMaybe slow, kind <$> viaNonEmpty last slow) `shouldBe` (Just (Just "partial"), Just (Just "complete"))
 
     -- Wall-clock, not frozenTime: Postgres evaluates `expires_at > now()`, and the test clock is in 2025.
-    it "live tail storage: owner scoping, in-statement caps, teardown, expiry, relay, direct OTLP delivery, non-member denial" \tr -> do
+    it "live tail storage: abandoned bodies do not attach; owner scoping, caps, teardown, expiry, relay, direct delivery and denial" \tr -> do
       future <- addUTCTime 300 <$> getCurrentTime
       let register user cap pid exp' = runHasqlEffect tr $ LT.insertSubscription pid user (newSub "checkout") (LT.LogTail (Just "checkout") LT.SKLogs) cap 99 exp'
           lookup' pid user sid = fmap (.id) <$> runHasqlEffect tr (LT.activeSubscriptionFor pid user sid)
@@ -791,6 +791,18 @@ spec = do
       LT.deleteSubscriptionIO tr.trATCtx.hasqlPool testPid ownerId sid
       lookup' testPid ownerId sid `shouldReturn` Nothing
       LT.deleteSubscriptionIO tr.trATCtx.hasqlPool testPid ownerId sid
+      let requester = (Servant.getResponse tr.trSessAndHeader).user.id
+      streamed <- register requester 99 testPid future >>= maybe (fail "stream insert refused") pure
+      body <- call tr $ LiveTailPage.liveTailStreamH testPid streamed.toText
+      let attached = HM.member streamed <$> readTVarIO tr.trATCtx.liveTail.hub
+      attached `shouldReturn` False
+      frames <- case body of
+        SourceT consume -> consume \step -> do
+          attached `shouldReturn` True
+          takeFrames 1 $ SourceT \next -> next step
+      frames `shouldSatisfy` any (T.isPrefixOf "event: ready")
+      attached `shouldReturn` False
+      lookup' testPid requester streamed `shouldReturn` Nothing
       -- Expiry, not DELETE, deactivates: crashed tabs and killed pods never send one.
       expired <- register ownerId 9 testPid (addUTCTime (-360) future) >>= maybe (fail "expired insert refused") pure
       (map (.id) <$> runHasqlEffect tr (LT.activeSubscriptions 100)) >>= (`shouldNotContain` [expired])
