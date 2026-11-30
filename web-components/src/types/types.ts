@@ -5,8 +5,8 @@ export {};
 declare global {
   interface Window {
     logListTable?: Element | null;
-    dashboardRefreshInterval: number;
-    dashboardRefreshTimer: ReturnType<typeof setInterval> | null;
+    readonly dashboardRefreshInterval: number;
+    readonly dashboardRefreshTimer: ReturnType<typeof setInterval> | null;
     initTimeTransport: (transport: HTMLElement) => void;
     destroyTimeTransport: (transport: HTMLElement) => void;
     syncTimeTransports: () => void;

@@ -239,26 +239,29 @@ window.updateTimePicker = function (
   return displayLabel;
 };
 
-window.dashboardRefreshInterval = 0;
-window.dashboardRefreshTimer = null;
+type RunningRefresh = { kind: 'running'; interval: number; timer: ReturnType<typeof setInterval>; startedAt: number };
+let refreshClock: { kind: 'paused' } | RunningRefresh = { kind: 'paused' };
+Object.defineProperties(window, {
+  dashboardRefreshInterval: { get: () => refreshClock.kind === 'running' ? refreshClock.interval : 0 },
+  dashboardRefreshTimer: { get: () => refreshClock.kind === 'running' ? refreshClock.timer : null },
+});
 
 const timeTransports = new Set<HTMLElement>();
 
 // The Pause button fills over one refresh interval, so the next refresh is visible at a glance.
 // Each refresh empties it at once; a fill mounted mid-cycle (an htmx swap) joins at the elapsed point.
-let refreshCycleStart = 0;
 const refreshFills = new WeakMap<Element, Animation>();
 const syncRefreshProgress = (restart = false) => {
   const interval = window.dashboardRefreshInterval;
   const still = !interval || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  if (restart) refreshCycleStart = performance.now();
+  if (restart && refreshClock.kind === 'running') refreshClock.startedAt = performance.now();
   document.querySelectorAll('[data-refresh-progress]').forEach((fill) => {
     if (interval && !restart && refreshFills.has(fill)) return;
     refreshFills.get(fill)?.cancel();
     refreshFills.delete(fill);
     if (still || !fill.animate) return;
     const anim = fill.animate([{ scale: '0 1' }, { scale: '1 1' }], { duration: interval, easing: 'linear', fill: 'forwards' });
-    anim.currentTime = performance.now() - refreshCycleStart;
+    anim.currentTime = refreshClock.kind === 'running' ? performance.now() - refreshClock.startedAt : 0;
     refreshFills.set(fill, anim);
   });
 };
@@ -289,15 +292,20 @@ const syncTimeTransports = () => {
 window.syncTimeTransports = syncTimeTransports;
 
 window.setTimeRefreshInterval = (_transport, interval) => {
-  if (window.dashboardRefreshTimer) clearInterval(window.dashboardRefreshTimer);
-  const running = interval > 0;
-  window.dashboardRefreshInterval = running ? interval : 0;
-  window.dashboardRefreshTimer = running
-    ? setInterval(() => {
+  const previous = refreshClock;
+  refreshClock = { kind: 'paused' };
+  if (previous.kind === 'running') clearInterval(previous.timer);
+  if (interval > 0) {
+    const run: RunningRefresh = {
+      kind: 'running', interval, startedAt: performance.now(),
+      timer: setInterval(() => {
+        if (refreshClock !== run) return;
         syncRefreshProgress(true);
         window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } }));
-      }, interval)
-    : null;
+      }, interval),
+    };
+    refreshClock = run;
+  }
   syncRefreshProgress(true);
   syncTimeTransports();
 };

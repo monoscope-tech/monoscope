@@ -493,6 +493,17 @@ The existing connection controller and timer cleanup remain the resource owners.
 All 21 query-builder examples pass, as do TypeScript checking and the Vite watcher build.
 Two review passes found no remaining asynchronous schema initialization caller to migrate. Production code drops by 15 lines; the regression suite adds 44 test lines.
 
+## Dashboard refresh clock
+
+The refresh clock is paused or running; the running alternative owns the interval, timer handle, and progress start time.
+The public interval and timer properties are read-only projections of that state, so they cannot drift independently.
+Replacing or pausing a run retires its identity before clearing its timer. A retired callback cannot issue a query refresh.
+
+The 15 existing refresh examples passed before this representation change and still pass afterward.
+An additional boundary example directly invokes replaced and paused callbacks to pin their ownership guard; it is not claimed as a failing-before reproduction of a browser incident.
+The three refresh/dashboard-variable suites pass all 31 examples. TypeScript checking and the Vite watcher build pass.
+This adds eight production lines and 18 test lines. Review retained the page-wide clock and existing native timer operations, with no general lifecycle framework.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.

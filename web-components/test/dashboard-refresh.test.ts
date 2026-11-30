@@ -188,6 +188,24 @@ describe('auto-refresh interval', () => {
     expect(refreshes).toBe(3); // 3 x 10s, not 3 + 1
   });
 
+  test('retired timer callbacks cannot refresh after replacement or pause', () => {
+    const timers = vi.spyOn(window, 'setInterval');
+    try {
+      selectInterval(10_000);
+      const retired = timers.mock.calls.at(-1)![0];
+      selectInterval(15_000);
+      const current = timers.mock.calls.at(-1)![0];
+      if (typeof retired !== 'function' || typeof current !== 'function') throw new Error('Expected refresh callbacks');
+      retired();
+      expect(refreshes).toBe(0);
+      current();
+      expect(refreshes).toBe(1);
+      selectInterval(0);
+      current();
+      expect(refreshes).toBe(1);
+    } finally { timers.mockRestore(); }
+  });
+
   test('pausing stops refreshing', () => {
     selectInterval(10_000);
     vi.advanceTimersByTime(10_000);
