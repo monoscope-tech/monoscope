@@ -896,31 +896,55 @@ publishConfiguration conn repo branch ownership expectedRevision number files
     post path body = ExceptT $ (>>= first toText . AE.eitherDecode . (^. W.responseBody)) <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo path) body)
 
 
--- | Create a branch from the target branch HEAD, commit files atomically, and open a GitHub PR.
+data InstrumentationPublication = InstrumentationUnpublished | InstrumentationPublished Int Text
+
+
+-- | Recover an owned PR before publishing. A retry after GitHub accepted the PR must
+-- not create another branch/commit or lose its already published result.
 publishPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Text -> Text -> [(Text, ByteString)] -> Eff es (Either Text (Int, Text))
 publishPullRequest conn repo branch commitMsg prTitle prBody files
   | conn.host /= GitHub = pure $ Left "Automated pull requests currently require GitHub."
   | branch == repo.ref = pure $ Left "The branch name must differ from the target branch."
   | null files = pure $ Left "No instrumentation files to commit."
   | otherwise = runExceptT do
-      target <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref)
-      targetSha <- hoistEither $ pickSha target
-      targetTree <- hoistEither $ maybeToRight "GitHub did not return the target tree." $ target ^? key "commit" . key "tree" . key "sha" . _String
-      tree <-
-        post "/git/trees"
-          $ AE.object
-            [ "base_tree" AE..= targetTree
-            , "tree" AE..= [AE.object ["path" AE..= path, "mode" AE..= ("100644" :: Text), "type" AE..= ("blob" :: Text), "content" AE..= (decodeUtf8 body :: Text)] | (path, body) <- files]
-            ]
-      treeSha <- hoistEither $ pickSha tree
-      commit <- post "/git/commits" $ AE.object ["message" AE..= commitMsg, "tree" AE..= treeSha, "parents" AE..= ([targetSha] :: [Text])]
-      commitSha <- hoistEither $ pickSha commit
-      void $ post "/git/refs" $ AE.object ["ref" AE..= ("refs/heads/" <> branch), "sha" AE..= commitSha]
-      response <- post "/pulls" $ AE.object ["title" AE..= prTitle, "head" AE..= branch, "base" AE..= repo.ref, "body" AE..= prBody]
-      num <- hoistEither $ maybeToRight "GitHub did not return the pull request number." $ fromInteger <$> (response ^? key "number" . _Integer)
-      let prUrl = fromMaybe ("https://github.com/" <> repo.owner <> "/" <> repo.repo <> "/pull/" <> show num) $ response ^? key "html_url" . _String
-      pure (num, prUrl)
+      pulls <- ExceptT $ githubJson @[AE.Value] conn repo ("/pulls?state=all&head=" <> enc (repo.owner <> ":" <> branch) <> "&base=" <> enc repo.ref)
+      publication <- hoistEither $ case filter owned pulls of
+        [] -> Right InstrumentationUnpublished
+        [pull] -> do
+          number <- maybeToRight "GitHub did not return the published pull request number." $ fromInteger <$> (pull ^? key "number" . _Integer)
+          prUrl <- maybeToRight "GitHub did not return the published pull request URL." $ pull ^? key "html_url" . _String
+          Right $ InstrumentationPublished number prUrl
+        _ -> Left "Multiple instrumentation pull requests claim this run."
+      case publication of
+        InstrumentationPublished number prUrl -> pure (number, prUrl)
+        InstrumentationUnpublished -> do
+          target <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref)
+          targetSha <- hoistEither $ pickSha target
+          targetTree <- hoistEither $ maybeToRight "GitHub did not return the target tree." $ target ^? key "commit" . key "tree" . key "sha" . _String
+          tree <-
+            post "/git/trees"
+              $ AE.object
+                [ "base_tree" AE..= targetTree
+                , "tree" AE..= [AE.object ["path" AE..= path, "mode" AE..= ("100644" :: Text), "type" AE..= ("blob" :: Text), "content" AE..= (decodeUtf8 body :: Text)] | (path, body) <- files]
+                ]
+          treeSha <- hoistEither $ pickSha tree
+          commit <- post "/git/commits" $ AE.object ["message" AE..= commitMsg, "tree" AE..= treeSha, "parents" AE..= ([targetSha] :: [Text])]
+          commitSha <- hoistEither $ pickSha commit
+          void $ post "/git/refs" $ AE.object ["ref" AE..= ("refs/heads/" <> branch), "sha" AE..= commitSha]
+          response <- post "/pulls" $ AE.object ["title" AE..= prTitle, "head" AE..= branch, "base" AE..= repo.ref, "body" AE..= (prBody <> "\n\n" <> marker)]
+          num <- hoistEither $ maybeToRight "GitHub did not return the pull request number." $ fromInteger <$> (response ^? key "number" . _Integer)
+          let prUrl = fromMaybe ("https://github.com/" <> repo.owner <> "/" <> repo.repo <> "/pull/" <> show num) $ response ^? key "html_url" . _String
+          pure (num, prUrl)
   where
+    marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+    owned pull =
+      maybe False (elem marker . lines) (pull ^? key "body" . _String)
+        && (pull ^? key "head" . key "ref" . _String)
+        == Just branch
+        && (pull ^? key "head" . key "repo" . key "full_name" . _String)
+        == Just (repo.owner <> "/" <> repo.repo)
+        && (pull ^? key "base" . key "ref" . _String)
+        == Just repo.ref
     pickSha :: AE.Value -> Either Text Text
     pickSha value = maybeToRight "GitHub did not return an object revision." $ value ^? key "sha" . _String
     post :: W.HTTP :> es => Text -> AE.Value -> ExceptT Text (Eff es) AE.Value

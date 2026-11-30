@@ -285,6 +285,34 @@ spec = do
         commitOf = \case Git.GitLab -> "[{\"id\":\"c1\",\"short_id\":\"c1\",\"title\":\"Add latest changes\"}]"; Git.Bitbucket -> "{\"values\":[{\"type\":\"commit\",\"hash\":\"c1\"}]}"; _ -> ghCommit
         bbTree = "{\"values\":[{\"path\":\"dashboards/a.yaml\",\"type\":\"commit_file\",\"size\":49}]}"
         repos n = AE.encode $ AE.object ["repositories" AE..= replicate n (AE.object ["full_name" AE..= ("acme/r" :: Text), "default_branch" AE..= ("main" :: Text)])]
+    it "instrumentationPublication_retryRecoversItsPublishedPullRequestWithoutWrites" do
+      let branch = "monoscope/auto-instrument-00000000-0000-0000-0000-000000000001"
+          marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+          pullFor :: Text -> Text -> Text -> Text -> AE.Value
+          pullFor body repository headBranch target = AE.object ["number" AE..= (17 :: Int), "html_url" AE..= ("https://github.com/acme/api/pull/17" :: Text), "body" AE..= body, "head" AE..= AE.object ["ref" AE..= headBranch, "repo" AE..= AE.object ["full_name" AE..= repository]], "base" AE..= AE.object ["ref" AE..= target]]
+          pull = pullFor marker "acme/api" branch "main"
+          publish replies = onHost Git.GitHub Nothing [(["/pulls?"], AE.encode (replies :: [AE.Value]))] \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+      (result, requests) <- publish [pull]
+      map fst requests `shouldBe` ["GET"]
+      map snd requests `shouldSatisfy` all (T.isInfixOf "/pulls?")
+      result `shouldBe` Right (17, "https://github.com/acme/api/pull/17")
+      for_ [pullFor "unowned" "acme/api" branch "main", pullFor marker "fork/api" branch "main", pullFor marker "acme/api" "another-branch" "main", pullFor marker "acme/api" branch "release"] \unowned -> do
+        (rejected, readRequests) <- publish [unowned]
+        rejected `shouldBe` Left "GitHub did not return an object revision."
+        map fst readRequests `shouldBe` ["GET", "GET"]
+      fst <$> publish [pull, pull] `shouldReturn` Left "Multiple instrumentation pull requests claim this run."
+      seen <- newIORef []
+      conn <- either (fail . show) pure $ Git.mkGitConn Git.GitHub Nothing "tok"
+      let reply endpoint
+            | "/pulls?" `T.isInfixOf` endpoint = "[]"
+            | "/commits/main" `T.isSuffixOf` endpoint = "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"
+            | "/pulls" `T.isSuffixOf` endpoint = "{\"number\":17,\"html_url\":\"https://github.com/acme/api/pull/17\"}"
+            | otherwise = "{\"sha\":\"revision\"}"
+      runEff (W.runHTTPRecordWith reply seen $ Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]) `shouldReturn` Right (17, "https://github.com/acme/api/pull/17")
+      writes <- filter (not . LBS.null . snd) <$> readIORef seen
+      length writes `shouldBe` 4
+      [KM.lookup "body" fields | (endpoint, payload) <- writes, "/pulls" `T.isSuffixOf` endpoint, Just (AE.Object fields) <- [AE.decode payload]] `shouldBe` [Just $ AE.String $ "body\n\n" <> marker]
+
     it "reads files and pinned trees, and writes, in each host's own dialect" do
       for_
         ( [ (Git.GitHub, Nothing, "https://api.github.com/repos/acme/api/contents/dashboards/a.yaml?ref=main")

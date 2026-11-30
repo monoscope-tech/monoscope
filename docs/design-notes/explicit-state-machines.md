@@ -93,3 +93,6 @@ Captured assistant/routine telemetry also has a separate project. Sharded tests 
 Existing workspace verification, native Git publication, and queue-offset protocols already have named transitions.
 They were retained instead of introducing another framework. Active onboarding retry and remote-publication ownership remain candidates:
 terminal protection and atomic admission do not establish remote publication exactly once.
+The instrumentation publisher now distinguishes unpublished from published work and recovers an owned PR
+before writing. Ownership checks include the full run UUID, marker, repository, head and target branch.
+Recovery after branch creation but before PR creation, and concurrent active deliveries, remain candidates.

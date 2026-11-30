@@ -198,7 +198,7 @@ runOnboardingInstrument pid rid = do
                   let phases4 = setPhase "pr" OI.PhaseRunning Nothing $ setPhase "verify" OI.PhaseDone (Just "Test span received in Monoscope") phases3
                   OI.updateRunProgress rid OI.RunOpeningPr plan.stack phases4 diffTxt suggestedUrls
                   -- Phase 5: Open secret-free Pull Request
-                  let branchName = "monoscope/auto-instrument-" <> T.take 8 rid.toText
+                  let branchName = "monoscope/auto-instrument-" <> rid.toText
                       prTitle = "chore(observability): add Monoscope OpenTelemetry instrumentation"
                       prBody = buildPrBody plan.stack plan.summary (hostPath ctx.config.hostUrl "/v1/traces")
                       commitFiles = [(f.path, encodeUtf8 f.content) | f <- plan.files]
