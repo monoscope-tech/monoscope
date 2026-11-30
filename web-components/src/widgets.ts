@@ -118,7 +118,6 @@ const ensureECharts = () => {
   }
   return echartsLoad;
 };
-const withECharts = (fn: () => void) => void ensureECharts().then(fn, (e) => logFailure('charts could not load:', e));
 
 // --- Concurrency limiter for response bodies (max 4 in flight) ---
 const MAX_CONCURRENT_FETCHES = 4;
@@ -159,7 +158,9 @@ let initScheduled = false;
 
 const processInitQueue = () => {
   if (initQueue.length > 0) {
-    initQueue.shift()!.fn(); // 1 chart per frame
+    const item = initQueue.shift()!;
+    if (item.el) visibilityObserver.unobserve(item.el);
+    item.fn(); // 1 chart per frame
   }
   if (initQueue.length > 0) {
     requestAnimationFrame(processInitQueue);
@@ -188,20 +189,23 @@ const visibilityObserver = new IntersectionObserver((entries) => {
   }
 });
 
-// Deferred init for off-screen charts — only init just before they enter the viewport.
-const deferredInits = new Map<HTMLElement, () => void>();
+// Initializers waiting for the viewport or the chart library.
+const pendingInits = new Map<HTMLElement, () => void>();
 const deferredInitObserver = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
-    const fn = deferredInits.get(entry.target as HTMLElement);
-    if (fn) {
-      deferredInits.delete(entry.target as HTMLElement);
-      initQueue.push({ fn, el: entry.target as HTMLElement });
-      ensureScheduled();
-    }
+    pendingInits.get(entry.target as HTMLElement)?.();
     deferredInitObserver.unobserve(entry.target);
   }
 }, { rootMargin: '150px' });
+
+const discardChartInit = (el: HTMLElement) => {
+  pendingInits.delete(el);
+  deferredInitObserver.unobserve(el);
+  visibilityObserver.unobserve(el);
+  const host = el.closest<HTMLElement>('[data-chart-config]');
+  if (host) chartConfigurations.delete(host);
+};
 
 const scrollSettled = debounce(() => document.documentElement.removeAttribute('data-scrolling'), 150);
 // Wheel and touch, not scroll: a programmatic scroll (a drawer opening) must not swallow the next hover.
@@ -229,18 +233,21 @@ const queueChartInit = (fn: () => void, chartId?: string) => {
     ensureScheduled();
     return;
   }
+  const load = () => void ensureECharts().then(() => {
+    if (pendingInits.get(el) !== load || !el.isConnected) return;
+    pendingInits.delete(el);
+    initQueue.push({ fn, el });
+    visibilityObserver.observe(el);
+    ensureScheduled();
+  }, error => {
+    if (pendingInits.get(el) !== load) return;
+    discardChartInit(el);
+    logFailure('charts could not load:', error);
+  });
+  pendingInits.set(el, load);
   // Keep a small look-ahead window without instantiating the whole metric grid.
-  const rect = el.getBoundingClientRect();
-  if (isNearChartViewport(rect, window.innerHeight)) {
-    withECharts(() => {
-      initQueue.push({ fn, el });
-      visibilityObserver.observe(el);
-      ensureScheduled();
-    });
-  } else {
-    deferredInits.set(el, () => withECharts(fn));
-    deferredInitObserver.observe(el);
-  }
+  if (isNearChartViewport(el.getBoundingClientRect(), window.innerHeight)) load();
+  else deferredInitObserver.observe(el);
 };
 
 // --- Shared ResizeObserver for all charts ---
@@ -1546,6 +1553,16 @@ const applyThresholds = (chart: any, thresholds: Record<string, number>, unit = 
 
 const chartConfigurations = new WeakMap<HTMLElement, string>();
 function initializeChartWidgets() {
+  const retireDisconnected = (el: HTMLElement | null) => {
+    if (!el || el.isConnected) return false;
+    discardChartInit(el);
+    return true;
+  };
+  for (const el of pendingInits.keys()) retireDisconnected(el);
+  for (let i = initQueue.length - 1; i >= 0; i--) {
+    if (retireDisconnected(initQueue[i].el)) initQueue.splice(i, 1);
+  }
+
   const pageParams = new URLSearchParams(location.search);
   // Opening, resizing or closing log details leaves the widgets' data unchanged.
   for (const key of ['target_event', 'details_width', 'showTrace']) pageParams.delete(key);
