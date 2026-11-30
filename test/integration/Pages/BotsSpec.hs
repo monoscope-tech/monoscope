@@ -3042,7 +3042,10 @@ spec = around withTestResources do
       let model :: Stub
           model = agent (\h _ -> modifyIORef' prompts (toolResults h <>) $> nextStep (toolResults h) [fn "read_page" []] "Read it.") . titled "Read page"
           start n = let request = UUIDId $ UUID.fromWords 0 0 94 n in request <$ (dockAsk tr (\_ _ -> pass) request ("query=What+is+here&allowActions=true&title=Overview&path=/p/" <> testPid.toText <> "/dashboards") >> dockRun tr model request)
-          answer request = call tr . AIThreads.copilotBrowserPostH (\_ _ -> dockRun tr model request) testPid request . formOf @AIThreads.BrowserAnswer
+          answer request text = do
+            Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid request
+            Just saved <- runQueryEffect tr $ Investigations.loadCheckpointFor $ Investigations.RunCheckpoint $ Investigations.RunTurn testPid run.conversationId (uid tr) request
+            call tr $ AIThreads.copilotBrowserPostH (\_ _ -> dockRun tr model request) testPid request saved.revision $ formOf @AIThreads.BrowserAnswer text
       answered <- start 4
       Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid answered
       run.status `shouldBe` Issues.RunRunning
@@ -3050,12 +3053,46 @@ spec = around withTestResources do
         >>= (`shouldContainAll` ["<ai-browser-call", "data-tool=\"read_page\"", "data-call=\"0\"", "/ai/dock/browser/" <> answered.toText, "every 1s", "Using this tab: read page"])
       void $ answer answered "call=0&result=%5Br1%5D+button+%22Save%22"
       settledStatus tr answered `shouldReturn` Just Issues.RunSucceeded
-      void $ answer answered "call=0&result=again"
+      void $ answer answered "call=0&result=duplicate-browser-answer"
       abandoned <- start 5
       advanceTestTime tr 91
       dockRun tr model abandoned
       settledStatus tr abandoned `shouldReturn` Just Issues.RunSucceeded
-      readIORef prompts >>= (`shouldSatisfy` \ps -> any (T.isInfixOf "[r1] button \"Save\"") ps && not (any (T.isInfixOf "again") ps) && any (T.isInfixOf "No browser tab answered") ps)
+      readIORef prompts >>= (`shouldSatisfy` \ps -> any (T.isInfixOf "[r1] button \"Save\"") ps && not (any (T.isInfixOf "duplicate-browser-answer") ps) && any (T.isInfixOf "No browser tab answered") ps && any (T.isInfixOf "may have completed") ps)
+
+    it "dock: a late browser answer cannot settle a later call with the same provider id" \tr -> do
+      prompts <- newIORef []
+      let request = UUIDId $ UUID.fromWords 0 0 94 8
+          model :: Stub
+          model =
+            agent
+              ( \h _ -> do
+                  let results = toolResults h
+                  writeIORef prompts results
+                  pure
+                    $ if length results < 2
+                      then Right $ Chat.Message Chat.Assistant "" Chat.defaultMessageData{Chat.toolCalls = Just [Chat.ToolCall "reused" "function" (fn "read_page" [])]}
+                      else said "Both pages read."
+              )
+              . titled "Read twice"
+          answer revision text = call tr $ AIThreads.copilotBrowserPostH (\_ _ -> pass) testPid request revision $ formOf @AIThreads.BrowserAnswer $ "call=reused&result=" <> text
+      void $ dockAsk tr (\_ _ -> pass) request ("query=Read+twice&allowActions=true&title=Overview&path=/p/" <> testPid.toText <> "/dashboards")
+      dockRun tr model request
+      Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid request
+      let checkpoint = runQueryEffect tr $ Investigations.loadCheckpointFor $ Investigations.RunCheckpoint $ Investigations.RunTurn testPid run.conversationId (uid tr) request
+      Just initial <- checkpoint
+      void $ answer initial.revision "first"
+      dockRun tr model request
+      Just later <- checkpoint
+      (Chat.toolCallId . snd <$> Investigations.checkpointBrowserCall later) `shouldBe` Just "reused"
+      later.revision `shouldSatisfy` (> initial.revision)
+      dockView tr run.conversationId Nothing Nothing >>= (`shouldContainAll` ["id=\"ai-browser-call-" <> request.toText <> "-" <> show later.revision <> "\"", "?revision=" <> show later.revision])
+      void $ answer initial.revision "retired"
+      fmap (.revision) <$> checkpoint `shouldReturn` Just later.revision
+      void $ answer later.revision "second"
+      dockRun tr model request
+      settledStatus tr request `shouldReturn` Just Issues.RunSucceeded
+      readIORef prompts >>= (`shouldSatisfy` \results -> "first" `elem` results && "second" `elem` results && "retired" `notElem` results)
 
     it "web and issue requests commit with a queued run, publish once, roll back on queue failure and cancel when revoked" \tr -> do
       let request n = UUIDId $ UUID.fromWords 0 0 93 n

@@ -1247,7 +1247,7 @@ data PageChange = Visit Text | Reload Text
 
 
 -- | @answer@ is the finished reply, which counts as one step after the tool calls.
-data OpenSession = OpenSession {session :: Issues.CopilotSession, messages :: [Issues.AIChatMessage], calls :: [AI.ToolCallInfo], answer :: Maybe Text, browserCall :: Maybe LLM.ToolCall}
+data OpenSession = OpenSession {session :: Issues.CopilotSession, messages :: [Issues.AIChatMessage], calls :: [AI.ToolCallInfo], answer :: Maybe Text, browserCall :: Maybe (Int64, LLM.ToolCall)}
 
 
 instance Outcome CopilotDock where
@@ -1259,13 +1259,12 @@ data BrowserAnswer = BrowserAnswer {call :: Text, result :: Text}
   deriving anyclass (FromForm)
 
 
--- | The tab's answer to a paused browser call. Only the requester's own tab can answer, and a
--- repeated or stale answer changes nothing.
-copilotBrowserPostH :: RunNow -> Projects.ProjectId -> UUIDId "ai_routine_run" -> BrowserAnswer -> ATAuthCtx (RespHeaders Servant.NoContent)
-copilotBrowserPostH runNow pid runId answer = do
+-- | Only the requester can answer the captured checkpoint; repeated or stale answers change nothing.
+copilotBrowserPostH :: RunNow -> Projects.ProjectId -> UUIDId "ai_routine_run" -> Int64 -> BrowserAnswer -> ATAuthCtx (RespHeaders Servant.NoContent)
+copilotBrowserPostH runNow pid runId revision answer = do
   (sess, _) <- Projects.sessionAndProject pid
   run <- Issues.getRoutineRun pid runId >>= maybe (throwError Servant.err404) pure
-  whenM (Investigations.answerBrowserCall (Investigations.RunTurn pid run.conversationId sess.user.id runId) answer.call (T.take 20000 answer.result)) $ resumeNow runNow pid runId
+  whenM (Investigations.answerBrowserCall (Investigations.RunTurn pid run.conversationId sess.user.id runId) revision answer.call (T.take 20000 answer.result)) $ resumeNow runNow pid runId
   addRespHeaders Servant.NoContent
 
 
@@ -1302,7 +1301,7 @@ copilotDock pid convM seen currentUrl = do
   selected <- forM (convM >>= \convId -> find ((== convId) . (.conversationId)) sessions) \session -> do
     (messages, checkpoint) <- concurrently (Issues.selectChatHistory pid session.conversationId) (Investigations.loadCheckpointFor $ Investigations.RunCheckpoint $ Investigations.RunTurn pid session.conversationId sess.user.id session.runId)
     let saved = (.checkpoint) <$> checkpoint
-    pure $ OpenSession session messages (foldMap Investigations.checkpointToolCalls saved) ((.response) <$> (Investigations.checkpointAnswer =<< saved)) (Investigations.checkpointBrowserCall =<< saved)
+    pure $ OpenSession session messages (foldMap Investigations.checkpointToolCalls saved) ((.response) <$> (Investigations.checkpointAnswer =<< saved)) (Investigations.checkpointBrowserCall =<< checkpoint)
   let fresh = foldMap (\open -> foldMap (`drop` open.calls) seen) selected
       wrote = any (\call -> any Catalog.requiresAutonomy (join $ Map.lookup call.name Catalog.policiesByName)) fresh
       -- An answer in the explorer's own reply shape (a log view) is shown there, unless the run opened a page itself.
@@ -1353,8 +1352,8 @@ copilotDock_ dock =
               span_ [class_ "min-w-0 flex-1 truncate"] $ toHtml session.title
               faSprite_ "thumbtack" "regular" "size-3 text-iconNeutral"
       -- The tab executes a paused browser call once (morph keeps the element) and posts its answer.
-      for_ ((,) <$> dock.selected <*> pending) \(open, call) ->
-        term "ai-browser-call" [id_ $ "ai-browser-call-" <> LLM.toolCallId call, data_ "tool" $ LLM.toolFunctionName $ LLM.toolCallFunction call, data_ "args" $ encodeText $ LLM.toolFunctionArguments $ LLM.toolCallFunction call, data_ "call" $ LLM.toolCallId call, data_ "answer" $ urls.aiDockBrowserPost pid open.session.runId] ""
+      for_ ((,) <$> dock.selected <*> pending) \(open, (revision, call)) ->
+        term "ai-browser-call" [id_ $ "ai-browser-call-" <> open.session.runId.toText <> "-" <> show revision, data_ "tool" $ LLM.toolFunctionName $ LLM.toolCallFunction call, data_ "args" $ encodeText $ LLM.toolFunctionArguments $ LLM.toolCallFunction call, data_ "call" $ LLM.toolCallId call, data_ "answer" $ urls.aiDockBrowserPost pid open.session.runId revision] ""
       whenJust dock.pageChange \case
         -- The child clicks it: navTabAttrs already owns the anchor's hyperscript attribute.
         Visit href -> a_ ([href_ href, class_ "hidden"] <> navTabAttrs) $ span_ [[__|init call my parentElement.click()|]] ""
@@ -1429,7 +1428,7 @@ copilotDock_ dock =
                     faSprite_ "check" "regular" "size-3 shrink-0 text-iconSuccess"
                     span_ [class_ "truncate"] $ toHtml $ maybe (T.replace "_" " " call.name) ("Opened " <>) (openedPath call)
                   li_ [class_ "flex items-center gap-2 text-textStrong", role_ "status"] case session.status of
-                    Issues.RunRunning -> faSprite_ "spinner" "regular" "size-3 shrink-0 animate-spin text-iconBrand" >> maybe "Working…" (\call -> toHtml $ "Using this tab: " <> T.replace "_" " " (LLM.toolFunctionName $ LLM.toolCallFunction call) <> "…") pending
+                    Issues.RunRunning -> faSprite_ "spinner" "regular" "size-3 shrink-0 animate-spin text-iconBrand" >> maybe "Working…" (\(_, call) -> toHtml $ "Using this tab: " <> T.replace "_" " " (LLM.toolFunctionName $ LLM.toolCallFunction call) <> "…") pending
                     status -> statusIcon_ status >> toHtml (snd $ runStatus status)
           form_
             [ id_ "ai-dock-form"

@@ -1501,7 +1501,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     Investigations.BrowserPending step message completed tool remaining deadline -> do
       now <- Time.currentTime
       when (now < deadline) $ throwIO $ AgentAwaitingBrowser deadline
-      advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "No browser tab answered: the user may have closed or left the page." Nothing)]) remaining
+      advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "No browser tab answered. The action may have completed. Read the page again before another action." Nothing)]) remaining
     Investigations.ToolsPending step message completed pending -> case pending of
       [] -> do
         let (calls, results) = unzip completed

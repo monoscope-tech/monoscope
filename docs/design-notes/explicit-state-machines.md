@@ -19,6 +19,7 @@ The production-watcher incident is recorded separately in [the incident note](..
 | Live Tail | Mounted lifetime with owned facets, detail, AI, and clipboard work | Disconnect/reconnect cannot reuse pending work from the previous mount. |
 | Wiki editor | Loading or ready mount | The mount owns the editor and controller; obsolete startup cleanup cannot clear a replacement. |
 | YAML editor | Disconnected, waiting for render, scheduled, ready | Each connection owns its frame, editor, observer and latest import; reconnect preserves edits. |
+| Assistant browser call | Started, result ready, acknowledged per tab | Saved answers can be resent; interrupted actions remain uncertain. Endpoint and element identity carry the checkpoint revision. |
 | Query builder | Synchronous connection setup, asynchronous schema refresh | Each connection installs one listener, including reconnect before first render. |
 | Dashboard refresh | Paused or running clock | A running clock owns its interval and progress timer; retired callbacks cannot tick it. |
 
@@ -32,6 +33,9 @@ Source: [live-stream](../../web-components/src/live-stream.ts), [log-list](../..
 [replay](../../web-components/src/session-replay.ts), [Live Tail](../../web-components/src/live-tail.ts),
 [schema manager](../../web-components/src/query-editor/schema-manager.ts), [wiki editor](../../web-components/src/wiki-editor.ts),
 [YAML editor](../../web-components/src/yaml-editor.ts), [query builder](../../web-components/src/query-editor/query-builder.ts), [refresh clock](../../web-components/src/main.ts).
+
+[Browser calls](../../web-components/src/ai-browser-call.ts) retain delivery independently of DOM replacement.
+Control references belong to one snapshot; the [checkpoint handler](../../src/Models/Apis/Investigations.hs) accepts only its captured revision.
 
 ## Server work and shutdown
 
