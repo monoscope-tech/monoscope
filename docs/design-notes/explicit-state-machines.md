@@ -176,7 +176,7 @@ The existing typed status, Time effect, compare-and-swap persistence, and incide
 The log now records the typed intent instead of reconstructing a reason from those booleans.
 This change removes one net production line across the model, scheduler, and home page. The regression tests add 30 lines.
 
-## Extraction ownership and shutdown (verification in progress)
+## Verified change: extraction ownership and shutdown
 
 The first failing regression observed an empty ingress queue while its callback was still blocked.
 The second recorded worker cancellation before the shutdown drain ran.
@@ -206,10 +206,10 @@ the schema lease stays specific to catalog persistence. No UI behavior or client
 A final catalog flush now runs in the persisting phase before drain completion. Its regression first found zero catalog rows for the final observation; it now finds one and verifies the drained phase.
 The full background-job group passes with 16 examples; the full endpoint group passes with 11. Source lint and formatting checks pass, and the server watcher compiles and starts.
 The final review retains standard STM/bracket ownership and precise effect constraints. This slice adds 43 production lines across the worker, server, and schema persistence modules; test changes are counted separately.
-The startup window between acquiring raw asynchronous services and installing shutdown coordination remains an open candidate.
+Startup acquisition ownership is covered below.
 Timeouts still bound shutdown: this change does not guarantee persistence after a drain deadline or database failure.
 
-## Log-list request ownership (verification in progress)
+## Verified change: log-list request ownership
 
 Three independent loading flags now derive from pending/idle request states owned by a query session.
 Replacing a query creates fresh full, recent, and history request states.
@@ -222,7 +222,7 @@ the callback now checks the owning query session. It remains valid after its own
 The initial four focused suites pass with 166 examples; all 18 log-list suites passed with 452 examples before the extra measurement regression.
 The measurement regression and all 80 tests in its suite pass. TypeScript checking passes.
 The final query-request change adds two production lines; it introduces no shared lifecycle framework.
-The following review covers displayed outcome and disconnection. Nested aggregate/session expansion remains open within this component.
+The following reviews cover displayed outcomes, disconnection, and nested aggregate/session expansion.
 
 ## Log-list retirement and publication
 
@@ -578,7 +578,7 @@ Active onboarding retry/publication ownership still needs a reproducing path bef
 All 74 frontend suites pass (1,205 examples) from `web-components/`. The first repository-root invocation was discarded for three file-path failures caused by its working directory.
 The real Milkdown Chromium check passes, and the CLI's six before/after loopback cases agree.
 The raw development CLI's Homebrew zlib path fails the release linkage policy as expected; the existing packaging script remaps it to system zlib, signs/verifies it, passes linkage checking, and launches version 0.6.31 successfully.
-All changed Haskell files pass formatting and all changed production Haskell modules pass lint. The pull request records final full-suite, image, and CI results.
+Repository source formatting checks pass, and all changed production Haskell modules pass lint. Fixture edits retain an unrelated pre-existing formatter difference in the ingestion spec. The pull request records final full-suite, image, and CI results.
 
 ## Open candidates
 
@@ -590,3 +590,14 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 The pull request records the final review, image, CI, and publication status for this batch.
+
+## Sharded telemetry fixture ownership
+
+The first full container run passed every check except one CLI investigation example: a row found by search disappeared before an exact event lookup. That path uses an explicit time window and does not run the changed chunked CLI gather.
+Review found several fixtures deleting all telemetry under the fixed project id while CI shards share TimeFusion. This supplies a concrete deletion mechanism, though the failed run does not identify which fixture deleted that row.
+Two existing lifecycle examples now seed an unrelated event and assert it survives the Prometheus and chart-cache fixtures. Both failed before isolation with zero rows instead of one, then passed with their fixtures using separate projects.
+
+The standard OTel and SDK request-message fixtures also allocate their own projects. The SDK wire payloads are scoped through their JSON project field, and manually constructed route spans carry the same project as their cache.
+Chart queries, cache keys, and cleanup now take their project explicitly; cleanup still exercises deletion where cache replay needs it, confined to that example's project. The unused shared `clearTelemetry` helper is removed. The remaining review fixture already uses its own project, and process-start fixed-id cleanup remains disabled for sharded runs.
+The repeated-rule review reuses `createTestProject`; it adds no new fixture framework. Constraint and locality reviews introduce no production type changes, warning suppression, or browser behavior. A second review and simplicity pass keep the ownership parameter visible at every chart helper call.
+Final full-suite and container rerun results are recorded in the pull request.

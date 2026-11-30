@@ -19,7 +19,6 @@ module Pkg.TestUtils (
   withSetup,
   withTestResources,
   telemetryDbExec,
-  clearTelemetry,
   flushTelemetry,
   telemetryDbQuery,
   telemetryDbOne,
@@ -1864,12 +1863,6 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 -- | Flush TimeFusion's write buffer: a scan without a project filter sees only flushed rows.
 flushTelemetry :: TestResources -> IO ()
 flushTelemetry tr = telemetryDbExec tr "FLUSH" ()
-
-
--- | Drop a project's telemetry. TimeFusion outlives each example's fresh Postgres, so a spec
--- counting rows under a fixed project id clears it first.
-clearTelemetry :: TestResources -> Projects.ProjectId -> IO ()
-clearTelemetry tr pid = for_ ["otel_logs_and_spans", "otel_metrics"] \tbl -> telemetryDbExec tr (fromString $ "DELETE FROM " <> tbl <> " WHERE project_id = ?") (Only pid.toText)
 
 
 telemetryDbQuery :: forall q r. (PGS.FromRow r, PGS.ToRow q) => TestResources -> PGS.Query -> q -> IO [r]

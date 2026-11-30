@@ -638,109 +638,116 @@ spec = do
       (all isJust <$> mapM (\p -> runHasqlEffect tr (SC.getSummary Nothing p)) (projs <> staleP)) `shouldReturn` True
 
     it "chart cache: hits and partial merges equal fresh reads; streams populate it and replay it without telemetry" \tr -> do
-      key <- createTestAPIKey tr testPid "chart-cache-key"
+      pid <- createTestProject tr "chart-cache"
+      unrelated <- UUID.toText <$> nextRandom
+      unrelatedKey <- createTestAPIKey tr testPid "chart-unrelated-event"
+      ingestTrace tr unrelatedKey unrelated frozenTime
+      key <- createTestAPIKey tr pid "chart-cache-key"
       let countQ = "summarize count(*) by bin_auto(timestamp)"
-          fresh q from to = clearCache tr >> queryMetrics tr q from to
-      clearAllTestData tr
+          fresh q from to = clearCache tr pid >> queryMetrics tr pid q from to
+      clearAllTestData tr pid
       ingestAt tr key "log " [0, 60 .. 1140]
-      miss <- queryMetrics tr countQ (timeAt (-1800)) (timeAt 1800)
-      hit <- queryMetrics tr countQ (timeAt (-1800)) (timeAt 1800)
+      miss <- queryMetrics tr pid countQ (timeAt (-1800)) (timeAt 1800)
+      hit <- queryMetrics tr pid countQ (timeAt (-1800)) (timeAt 1800)
       refetched <- fresh countQ (timeAt (-1800)) (timeAt 1800)
       (V.length miss.dataset > 0, sameResult miss hit, sameResult miss refetched) `shouldBe` (True, True, True)
       -- A partial hit fetches only the delta and merges in timestamp order.
-      clearAllTestData tr
+      clearAllTestData tr pid
       ingestAt tr key "first " [-600, -540 .. -60]
-      _ <- queryMetrics tr countQ (timeAt (-900)) (timeAt 0)
+      _ <- queryMetrics tr pid countQ (timeAt (-900)) (timeAt 0)
       ingestAt tr key "second " [0, 60 .. 540]
-      merged <- queryMetrics tr countQ (timeAt (-900)) (timeAt 900)
+      merged <- queryMetrics tr pid countQ (timeAt (-900)) (timeAt 900)
       (sameResult merged <$> fresh countQ (timeAt (-900)) (timeAt 900)) `shouldReturn` True
       let stamps = V.mapMaybe (join . V.headM) merged.dataset
       V.and (V.zipWith (<=) stamps (V.drop 1 stamps)) `shouldBe` True
       -- Multi-column groups: stats were computed from the first column only after a merge.
-      clearAllTestData tr
+      clearAllTestData tr pid
       let byKind = "summarize count(*) by bin_auto(timestamp), kind"
           mixed reps offsets = forM_ offsets \(i :: Int) -> do
             let ts = addUTCTime (fromIntegral i) baseTime
             replicateM_ reps $ ingestLog tr key ("log " <> show i) ts
             replicateM_ (reps - 1) $ ingestTrace tr key ("GET /api/" <> show i) ts
       mixed 3 [-300, -240 .. -60] >> void (runAllBackgroundJobs frozenTime tr.trATCtx)
-      _ <- queryMetrics tr byKind (timeAt (-600)) (timeAt 0)
+      _ <- queryMetrics tr pid byKind (timeAt (-600)) (timeAt 0)
       mixed 4 [0, 60 .. 240] >> void (runAllBackgroundJobs frozenTime tr.trATCtx)
-      mergedKinds <- queryMetrics tr byKind (timeAt (-600)) (timeAt 600)
+      mergedKinds <- queryMetrics tr pid byKind (timeAt (-600)) (timeAt 600)
       V.length mergedKinds.headers `shouldSatisfy` (>= 3)
       (sameResult mergedKinds <$> fresh byKind (timeAt (-600)) (timeAt 600)) `shouldReturn` True
 
       -- The stream matches the whole query, fills the cache, then serves one frame with telemetry gone.
-      clearAllTestData tr
+      clearAllTestData tr pid
       ingestAt tr key "boundary " [17, 3599, 3600, 86400, 172800, 259200]
       let hourly = "summarize count(*) by bin(timestamp, 1h)"
-          stream q = streamChart tr Hasql.SqlTimefusion (Just q) Nothing
+          stream q = streamChart tr pid Hasql.SqlTimefusion (Just q) Nothing
           final :: [AE.Value] -> IO Charts.MetricsData
           final frames = case viaNonEmpty last frames of
             Just (AE.Object o) | AEKM.lookup "type" o == Just "complete", Just (AE.Success md) <- AE.fromJSON <$> AEKM.lookup "data" o -> pure md
             _ -> fail "missing completion frame"
           shape (md :: Charts.MetricsData) = (md.dataset, md.headers, md.rowsCount)
       expected <- fresh hourly (timeAt 17) (timeAt 259200)
-      clearCache tr
+      clearCache tr pid
       frames <- stream hourly (timeAt 17) (timeAt 259200)
       length frames `shouldSatisfy` (> 2)
       (shape <$> final frames) `shouldReturn` shape expected
-      telemetryDbExec tr [sql|DELETE FROM otel_logs_and_spans WHERE project_id = ?|] (Only testPid)
+      telemetryDbExec tr [sql|DELETE FROM otel_logs_and_spans WHERE project_id = ?|] (Only pid)
       cached <- stream hourly (timeAt 17) (timeAt 259200)
       cachedMd <- final cached
       (length cached, cachedMd.dataset, cachedMd.rowsCount) `shouldBe` (1, expected.dataset, expected.rowsCount)
       -- One query's rows arrive in one burst: framing it as partials redrew every chart three times.
-      clearAllTestData tr
+      clearAllTestData tr pid
       ingestAt tr key "event " [60, 1200, 2400, 3500]
-      clearCache tr
+      clearCache tr pid
       single <- stream "summarize count(*) by bin(timestamp, 10m)" (timeAt 0) (timeAt 3600)
       [k | AE.Object o <- single, Just k <- [AEKM.lookup "type" o], Just (AE.Object d) <- [AEKM.lookup "data" o], Just (AE.Array ds) <- [AEKM.lookup "dataset" d], not (null ds)] `shouldBe` [AE.String "complete"]
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (testPid, unrelated) `shouldReturn` (1 :: Int)
 
     -- Chart SQL failures were swallowed into empty datasets, the same "no data" overlay as an
     -- empty range; and a failed partial-hit delta still advanced `cached_to`, leaving a permanent
     -- hole between the old and new watermark.
     -- No telemetry here: charts read Postgres, the store a spec can break by renaming its table.
     it "chart cache failures: errors surface, the watermark holds, nothing is cached; empty successes are cached and advance" \tr -> do
+      pid <- createTestProject tr "chart-cache-failures"
       let countQ = "summarize count(*) by bin_auto(timestamp)"
           times@(_, t1, t2) = (addUTCTime (-1800) baseTime, baseTime, addUTCTime 1800 baseTime)
           broken = withoutTelemetry tr
-          unscoped t = runQueryEffect t $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just testPid) (Just countQ) Nothing Nothing (Just (timeAt (-1800))) (Just (timeAt 1800)) Nothing Nothing []
-      clearAllTestData tr
-      ((\r -> (r.error, V.length r.dataset)) <$> queryMetrics tr "totally_made_up_column == \"x\" | summarize count(*) by bin_auto(timestamp)" (timeAt (-1800)) (timeAt 1800)) `shouldReturn` (Just "Unknown field \"totally_made_up_column\"", 0)
-      ((.error) <$> queryMetrics broken countQ (timeAt (-1800)) (timeAt 1800)) `shouldReturn` Just "Table not found"
-      dbOne @_ @Int tr [sql|SELECT count(*)::int FROM query_cache WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
-      key <- seedCache tr countQ times
+          unscoped t = runQueryEffect t $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just pid) (Just countQ) Nothing Nothing (Just (timeAt (-1800))) (Just (timeAt 1800)) Nothing Nothing []
+      clearAllTestData tr pid
+      ((\r -> (r.error, V.length r.dataset)) <$> queryMetrics tr pid "totally_made_up_column == \"x\" | summarize count(*) by bin_auto(timestamp)" (timeAt (-1800)) (timeAt 1800)) `shouldReturn` (Just "Unknown field \"totally_made_up_column\"", 0)
+      ((.error) <$> queryMetrics broken pid countQ (timeAt (-1800)) (timeAt 1800)) `shouldReturn` Just "Table not found"
+      dbOne @_ @Int tr [sql|SELECT count(*)::int FROM query_cache WHERE project_id = ?|] (Only pid) `shouldReturn` 0
+      key <- seedCache tr pid countQ times
       ((.error) <$> unscoped broken) `shouldReturn` Just "Table not found"
       cachedToFor tr key `shouldReturn` Just t1
       -- A delta that succeeds with no rows is not a failure: the watermark advances.
       _ <- unscoped tr
       cachedToFor tr key `shouldReturn` Just t2
       -- Empty history is a result too, reused without telemetry; a stored error is never served.
-      clearAllTestData tr
-      let hourly t = queryMetrics t "summarize count(*) by bin(timestamp, 1h)" (timeAt 0) (timeAt 3600)
+      clearAllTestData tr pid
+      let hourly t = queryMetrics t pid "summarize count(*) by bin(timestamp, 1h)" (timeAt 0) (timeAt 3600)
           outcome r = (r.error, r.dataset)
       (outcome <$> hourly tr) `shouldReturn` (Nothing, V.empty)
       (outcome <$> hourly broken) `shouldReturn` (Nothing, V.empty)
-      dbExec tr [sql|UPDATE query_cache SET cached_data = jsonb_set(cached_data, '{error}', '"old failure"') WHERE project_id = ?|] (Only testPid)
+      dbExec tr [sql|UPDATE query_cache SET cached_data = jsonb_set(cached_data, '{error}', '"old failure"') WHERE project_id = ?|] (Only pid)
       (outcome <$> hourly tr) `shouldReturn` (Nothing, V.empty)
 
     it "chart cache scope and streaming: compiler changes and service scope change keys, shared cache expires, streams survive closed connections and slow queries" \tr -> do
+      pid <- createTestProject tr "chart-cache-scope"
       -- Results cached under the old jsonpath predicate must not answer the new compiler's query.
       forM_ ["attributes.url.full matches regex \"^/cache-invalidated$\"", "spans | where attributes.url.full matches regex \"^/cache-invalidated$\"", "attributes.events[*].name == \"exception\""] \predicate -> do
-        clearAllTestData tr
+        clearAllTestData tr pid
         let q = predicate <> " | summarize count(*) by bin(timestamp, 1h)"
             end = addUTCTime 3600 baseTime
         sections <- either (fail . toString) pure $ parseQueryToAST q
-        let cfg = (defSqlQueryCfg testPid baseTime Nothing Nothing){dateRange = (Just baseTime, Just end)}
-            key = QC.generateCacheKey testPid Nothing sections cfg
+        let cfg = (defSqlQueryCfg pid baseTime Nothing Nothing){dateRange = (Just baseTime, Just end)}
+            key = QC.generateCacheKey pid Nothing sections cfg
             legacyKey = key{QC.queryHash = toXXHash $ toQText sections <> "\NULenvironment=\NULservice="} :: QC.CacheKey
-        QC.generateCacheKey testPid Nothing sections cfg{currentTime = end} `shouldBe` key
+        QC.generateCacheKey pid Nothing sections cfg{currentTime = end} `shouldBe` key
         runQueryEffect tr $ QC.updateCache legacyKey (baseTime, end) (seedMetrics baseTime) q
-        ((\md -> (md.error, md.dataset)) <$> queryMetrics tr q (timeAt 0) (timeAt 3600)) `shouldReturn` (Nothing, V.empty)
+        ((\md -> (md.error, md.dataset)) <$> queryMetrics tr pid q (timeAt 0) (timeAt 3600)) `shouldReturn` (Nothing, V.empty)
         runQueryEffect tr (QC.lookupCache key (baseTime, end)) >>= (`shouldSatisfy` \case QC.CacheHit _ -> True; _ -> False)
       sections <- either (fail . toString) pure $ parseQueryToAST "summarize count(*) by bin(timestamp, 1h)"
-      let scoped svc = (defSqlQueryCfg testPid baseTime Nothing Nothing){dateRange = (Just baseTime, Just $ addUTCTime 3600 baseTime), environment = Just "production", service = Just svc}
-      QC.generateCacheKey testPid Nothing sections (scoped "checkout") `shouldNotBe` QC.generateCacheKey testPid Nothing sections (scoped "catalog")
+      let scoped svc = (defSqlQueryCfg pid baseTime Nothing Nothing){dateRange = (Just baseTime, Just $ addUTCTime 3600 baseTime), environment = Just "production", service = Just svc}
+      QC.generateCacheKey pid Nothing sections (scoped "checkout") `shouldNotBe` QC.generateCacheKey pid Nothing sections (scoped "catalog")
       calls <- newIORef (0 :: Int)
       sharedKey <- ("shared-cache-spec-" <>) . show <$> getMonotonicTimeNSec
       let read' = runQueryEffect tr $ QC.withSharedCache sharedKey 300 (liftIO $ atomicModifyIORef' calls \n -> (n + 1, n + 1))
@@ -754,13 +761,13 @@ spec = do
           [Only backend] <- PG.query_ conn "SELECT pg_backend_pid()" :: IO [Only Int]
           dbQuery @_ @(Only Bool) tr "SELECT pg_terminate_backend(?, 5000)" (Only backend)
         -- Postgres is the store whose backends a spec can kill; the query needs no telemetry.
-        frames <- streamChart tr{trATCtx = tr.trATCtx{pool = pool}} Hasql.SqlPostgres Nothing (Just "SELECT 1::integer AS bucket, 'one'::text AS series, 1::float AS value") (timeAt 0) (timeAt 259200)
+        frames <- streamChart (tr{trATCtx = tr.trATCtx{pool = pool}}) pid Hasql.SqlPostgres Nothing (Just "SELECT 1::integer AS bucket, 'one'::text AS series, 1::float AS value") (timeAt 0) (timeAt 259200)
         (case viaNonEmpty last frames of Just (AE.Object o) -> (AEKM.lookup "type" o, AEKM.lookup "data" o >>= \case AE.Object f -> AEKM.lookup "rows_count" f; _ -> Nothing); _ -> (Nothing, Nothing)) `shouldBe` (Just "complete", Just (AE.Number 1))
         PG.query_ active "SELECT 1" `shouldReturn` [Only (1 :: Int)]
       -- 6s outlasts the stream's 5s keep-alive, so a partial frame must precede completion. User SQL
       -- may not call pg_sleep itself, so the wait is a function it cannot see into.
       dbExec tr "CREATE OR REPLACE FUNCTION spec_wait(seconds float8) RETURNS void LANGUAGE sql AS $$ SELECT pg_sleep(seconds) $$" ()
-      slow <- streamChart tr Hasql.SqlPostgres Nothing (Just "SELECT 1::integer AS bucket, 'wait'::text AS series, count(*)::float AS value FROM spec_wait(6)") (timeAt 0) (timeAt 3600)
+      slow <- streamChart tr pid Hasql.SqlPostgres Nothing (Just "SELECT 1::integer AS bucket, 'wait'::text AS series, count(*)::float AS value FROM spec_wait(6)") (timeAt 0) (timeAt 3600)
       let kind = \case AE.Object o -> AEKM.lookup "type" o; _ -> Nothing
       (kind <$> listToMaybe slow, kind <$> viaNonEmpty last slow) `shouldBe` (Just (Just "partial"), Just (Just "complete"))
 
@@ -966,20 +973,20 @@ ingestAt :: TestResources -> Text -> Text -> [Int] -> IO ()
 ingestAt tr key prefix offsets = forM_ offsets (\i -> ingestLog tr key (prefix <> show i) (addUTCTime (fromIntegral i) baseTime)) >> void (runAllBackgroundJobs frozenTime tr.trATCtx)
 
 
-streamChart :: TestResources -> Hasql.SqlSource -> Maybe Text -> Maybe Text -> Text -> Text -> IO [AE.Value]
-streamChart tr src q rawSql from to = runQueryEffect tr (Charts.queryMetricsStream (Just src) (Just Charts.DTMetric) (Just testPid) q rawSql Nothing (Just from) (Just to) (Just "spans") Nothing []) >>= streamFrames >>= either fail pure
+streamChart :: TestResources -> Projects.ProjectId -> Hasql.SqlSource -> Maybe Text -> Maybe Text -> Text -> Text -> IO [AE.Value]
+streamChart tr pid src q rawSql from to = runQueryEffect tr (Charts.queryMetricsStream (Just src) (Just Charts.DTMetric) (Just pid) q rawSql Nothing (Just from) (Just to) (Just "spans") Nothing []) >>= streamFrames >>= either fail pure
 
 
-queryMetrics :: TestResources -> Text -> Text -> Text -> IO Charts.MetricsData
-queryMetrics tr query from to = runQueryEffect tr $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just testPid) (Just query) Nothing Nothing (Just from) (Just to) (Just "spans") Nothing []
+queryMetrics :: TestResources -> Projects.ProjectId -> Text -> Text -> Text -> IO Charts.MetricsData
+queryMetrics tr pid query from to = runQueryEffect tr $ Charts.queryMetrics Nothing (Just Charts.DTMetric) (Just pid) (Just query) Nothing Nothing (Just from) (Just to) (Just "spans") Nothing []
 
 
-clearCache :: TestResources -> IO ()
-clearCache tr = dbExec tr [sql|DELETE FROM query_cache WHERE project_id = ?|] (Only testPid)
+clearCache :: TestResources -> Projects.ProjectId -> IO ()
+clearCache tr pid = dbExec tr [sql|DELETE FROM query_cache WHERE project_id = ?|] (Only pid)
 
 
-clearAllTestData :: TestResources -> IO ()
-clearAllTestData tr = clearCache tr >> telemetryDbExec tr [sql|DELETE FROM otel_logs_and_spans WHERE project_id = ?|] (Only testPid)
+clearAllTestData :: TestResources -> Projects.ProjectId -> IO ()
+clearAllTestData tr pid = clearCache tr pid >> telemetryDbExec tr [sql|DELETE FROM otel_logs_and_spans WHERE project_id = ?|] (Only pid)
 
 
 -- | Chart reads go to Postgres, which holds no telemetry tables: every telemetry query fails.
@@ -999,10 +1006,10 @@ seedMetrics t = def{Charts.dataset = V.singleton (V.fromList [Just (realToFrac (
 
 
 -- | A non-empty entry for @q@ over [t0, t1], keyed as a request over [t0, t2] builds it.
-seedCache :: TestResources -> Text -> (UTCTime, UTCTime, UTCTime) -> IO QC.CacheKey
-seedCache tr q (t0, t1, t2) = do
+seedCache :: TestResources -> Projects.ProjectId -> Text -> (UTCTime, UTCTime, UTCTime) -> IO QC.CacheKey
+seedCache tr pid q (t0, t1, t2) = do
   sections <- either (fail . toString) pure (parseQueryToAST q)
-  let key = QC.generateCacheKey testPid Nothing sections (defSqlQueryCfg testPid baseTime Nothing Nothing){dateRange = (Just t0, Just t2)}
+  let key = QC.generateCacheKey pid Nothing sections (defSqlQueryCfg pid baseTime Nothing Nothing){dateRange = (Just t0, Just t2)}
   runQueryEffect tr $ QC.updateCache key (t0, t1) (seedMetrics t0) q
   pure key
 
