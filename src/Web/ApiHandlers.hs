@@ -548,7 +548,8 @@ saveMonitor pid mid existingM inp = do
   when (inp.timeWindowMins <= 0) $ refuse NonPositiveTimeWindow
   now <- Time.currentTime
   mon <- either (refuse . InvalidMonitorQuery) pure $ monitorFromInput pid now mid existingM inp
-  mon <$ Monitors.queryMonitorUpsert mon
+  void $ Monitors.queryMonitorUpsert mon
+  apiMonitorGet pid mid
 
 
 apiMonitorCreate :: Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor

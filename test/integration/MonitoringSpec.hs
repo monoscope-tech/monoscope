@@ -582,6 +582,117 @@ spec = describe "Monitoring" do
       dbQuery tr [sql|SELECT checked_at, ok, message FROM apis.check_results WHERE check_id = ? ORDER BY checked_at|] (Only m.id)
         `shouldReturn` [(at 0, True, "Run completed"), (at 3900, False, "Missed run" :: Text), (at 4200, True, "Run completed"), (at 8000, False, "Run reported an error")]
 
+    it "sustainedThreshold_anUnchangedApplyPreservesQualification" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 975
+      insertPipelineMonitor tr mid 100 Nothing Nothing
+      configured <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.thresholdSustainedForMins = 2}
+      evalMonitorValueAt t0 tr mid 150
+      pending <- fetchMonitor tr mid
+      runTestBgNoReset tr (Monitors.queryMonitorUpsert pending{Monitors.teams = V.empty}) `shouldReturn` 0
+      unchanged <- fetchMonitor tr mid
+      (unchanged.sustainedState, unchanged.evaluationGeneration) `shouldBe` (pending.sustainedState, pending.evaluationGeneration)
+      evalMonitorValueAt (addUTCTime 120 t0) tr mid 150
+      (.currentStatus) <$> fetchMonitor tr mid `shouldReturn` Monitors.MSAlerting
+
+    it "sustainedThreshold_definitionChangesPauseAndResolveRestartQualification" \tr -> do
+      let resets :: [Monitors.QueryMonitorId -> IO ()]
+          resets =
+            [ \mid -> fetchMonitor tr mid >>= \m -> void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert m{Monitors.alertThreshold = 101}
+            , \mid -> replicateM_ 2 $ void $ runTestBgNoReset tr $ Monitors.monitorToggleActiveById testPid mid
+            , \mid -> runTestBgNoReset tr (Monitors.monitorsBulkUpdate testPid Monitors.BAResolve Nothing [mid]) `shouldReturn` 1
+            ]
+      otherPid <- createTestProject tr "sustained-other-project"
+      let other = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 973
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert def{Monitors.id = other, Monitors.projectId = otherPid, Monitors.alertThreshold = 100, Monitors.thresholdSustainedForMins = 2, Monitors.timeWindowMins = 60}
+      evalMonitorValueAt t0 tr other 150
+      untouched <- fetchMonitor tr other
+      for_ (zip ([969 ..] :: [Word32]) resets) \(number, reset) -> do
+        let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 number
+            statusAfter seconds = evalMonitorValueAt (addUTCTime seconds t0) tr mid 150 >> (.currentStatus) <$> fetchMonitor tr mid
+        insertPipelineMonitor tr mid 100 Nothing Nothing
+        configured <- fetchMonitor tr mid
+        void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.thresholdSustainedForMins = 2}
+        statusAfter 0 `shouldReturn` Monitors.MSNormal
+        reset mid
+        statusAfter 120 `shouldReturn` Monitors.MSNormal
+        statusAfter 240 `shouldReturn` Monitors.MSAlerting
+      current <- fetchMonitor tr other
+      (current.sustainedState, current.evaluationGeneration) `shouldBe` (untouched.sustainedState, untouched.evaluationGeneration)
+      traverse (fmap (.currentStatus) . fetchMonitor tr . Monitors.QueryMonitorId . UUID.fromWords 0 0 0) ([969, 970] :: [Word32]) `shouldReturn` [Monitors.MSAlerting, Monitors.MSAlerting]
+
+    it "sustainedThreshold_aMeasurementGapRestartsQualification" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 972
+          statusAfter seconds = evalMonitorValueAt (addUTCTime seconds t0) tr mid 150 >> (.currentStatus) <$> fetchMonitor tr mid
+      insertPipelineMonitor tr mid 100 Nothing Nothing
+      configured <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.thresholdSustainedForMins = 2, Monitors.logQuery = "name == \"missing-sustained-gauge\" | summarize max(duration)"}
+      statusAfter 0 `shouldReturn` Monitors.MSNormal
+      evalMonitorsAt (addUTCTime 60 t0) tr
+      statusAfter 120 `shouldReturn` Monitors.MSNormal
+      statusAfter 240 `shouldReturn` Monitors.MSAlerting
+
+    it "savedDefinition_doesNotRollBackEvaluationHistory" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 968
+          history m = (m.lastEvaluated, m.warningLastTriggered, m.alertLastTriggered, m.currentStatus, m.notificationCount)
+      insertPipelineMonitor tr mid 100 Nothing Nothing
+      editing <- fetchMonitor tr mid
+      evalMonitorValueAt t0 tr mid 150
+      evaluated <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert editing{Monitors.alertConfig = editing.alertConfig{Monitors.title = "Saved after evaluation"}}
+      saved <- fetchMonitor tr mid
+      history saved `shouldBe` history evaluated
+      saved.alertConfig.title `shouldBe` "Saved after evaluation"
+
+    it "monitorTeamRemoval_retiresReadingsWithTheOldDestinations" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 974
+      Just team <- runQueryEffect tr $ ProjectMembers.createTeam testPid Nothing ProjectMembers.TeamDetails{name = "Ops", description = "", handle = "retired-monitor-team", members = [], notifyEmails = ["ops@example.com"], slackChannels = [], discordChannels = [], phoneNumbers = [], pagerdutyServices = [], disabledChannels = []}
+      insertPipelineMonitor tr mid 100 Nothing Nothing
+      configured <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.teams = V.snoc configured.teams team}
+      previous <- fetchMonitor tr mid
+      void $ call tr $ Alerts.alertTeamDeleteH testPid mid team
+      notifications <- fst <$> captureNotifs tr (evaluateQueryMonitorValue previous t0 150)
+      length notifications `shouldBe` 0
+      current <- fetchMonitor tr mid
+      V.elem team current.teams `shouldBe` False
+      current.currentStatus `shouldBe` Monitors.MSNormal
+
+    it "monitorRecreation_doesNotReuseADeletedRowsEvaluationGeneration" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 976
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert def{Monitors.id = mid, Monitors.projectId = testPid, Monitors.widgetId = Just "recreated-widget", Monitors.alertThreshold = 100, Monitors.timeWindowMins = 60, Monitors.logQuery = "summarize count()", Monitors.alertConfig = def{Monitors.title = "Original definition"}}
+      previous <- fetchMonitor tr mid
+      runTestBgNoReset tr (Monitors.deleteMonitorsByWidgetIds testPid Nothing ["recreated-widget"]) `shouldReturn` 1
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert previous{Monitors.logQuery = "name == \"replacement\""}
+      notifications <- fst <$> captureNotifs tr (evaluateQueryMonitorValue previous t0 150)
+      length notifications `shouldBe` 0
+      current <- fetchMonitor tr mid
+      (current.currentStatus, current.lastEvaluated) `shouldBe` (Monitors.MSNormal, Nothing)
+      current.evaluationGeneration `shouldNotBe` previous.evaluationGeneration
+
+    it "monitorDefinition_rejectsReadingFromPreviousGeneration" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 967
+      insertPipelineMonitor tr mid 100 Nothing Nothing
+      previous <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert previous{Monitors.logQuery = "name == \"replacement\""}
+      notifications <- fst <$> captureNotifs tr (evaluateQueryMonitorValue previous t0 150)
+      length notifications `shouldBe` 0
+      current <- fetchMonitor tr mid
+      (current.currentStatus, current.lastEvaluated) `shouldBe` (Monitors.MSNormal, previous.lastEvaluated)
+
+    it "sustainedThreshold_waitsForEachSeverityAndResetsAfterRecovery" \tr -> do
+      let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 966
+          readings :: [(Int, Double)]
+          readings = [(0, 75), (60, 125), (120, 125), (180, 125), (240, 75), (300, 0), (360, 125), (420, 0), (480, 125), (600, 125)]
+      insertPipelineMonitor tr mid 100 (Just 50) Nothing
+      configured <- fetchMonitor tr mid
+      void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert configured{Monitors.thresholdSustainedForMins = 2}
+      states <- forM readings \(seconds, value) -> do
+        notifications <- evalMonitorValueWithNotifs (addUTCTime (fromIntegral seconds) t0) tr mid value
+        when (seconds < 120) $ length notifications `shouldBe` 0
+        (.currentStatus) <$> fetchMonitor tr mid
+      states `shouldBe` [Monitors.MSNormal, Monitors.MSNormal, Monitors.MSWarning, Monitors.MSAlerting, Monitors.MSWarning, Monitors.MSNormal, Monitors.MSNormal, Monitors.MSNormal, Monitors.MSNormal, Monitors.MSAlerting]
+
     it "notification policy: free tier emails only the owner, chart snapshot, reminders until stop-after, recovery always, mute suppresses then resumes" \tr -> do
       let free = Monitors.QueryMonitorId [uuid|22222222-2222-2222-2222-222222222222|]
           snapshot = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 904

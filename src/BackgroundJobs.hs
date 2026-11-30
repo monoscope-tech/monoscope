@@ -87,6 +87,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (compileAlertSql, monitorToInput)
+import Models.Apis.Monitors (monitorStatus)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PatternMerge qualified as PatternMergeDB
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
@@ -5191,16 +5192,18 @@ runSlackIncidentDeliveries = do
 recordMonitorDataGap :: Monitors.QueryMonitor -> UTCTime -> Monitors.MeasurementFailure -> ATBackgroundCtx ()
 recordMonitorDataGap monitor at reason = do
   ctx <- ask @Config.AuthContext
-  let source = Incidents.MonitorIncident monitor.id
+  let initial = def @Monitors.SustainedState
+      source = Incidents.MonitorIncident monitor.id
       monitorUrl = fromMaybe (hostPath ctx.env.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.env.hostUrl monitor
       suppressed = ctx.config.pauseNotifications || maybe False (> at) monitor.mutedUntil || maybe False (monitor.notificationCount >=) monitor.stopAfterCount
   committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
     HI.RowsAffected changed <-
       Hasql.queryTx
-        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}
+        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}, sustained_state = #{initial}
         WHERE m.id = #{monitor.id} AND m.project_id = #{monitor.projectId}
           AND m.last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
           AND (m.last_evaluated IS NULL OR m.last_evaluated < #{at})
+          AND m.evaluation_generation = #{monitor.evaluationGeneration}
           AND m.current_status = #{monitor.currentStatus}::text
           AND m.muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
           AND m.notification_count = #{monitor.notificationCount}
@@ -5274,15 +5277,7 @@ evaluateWithResults :: Monitors.QueryMonitor -> UTCTime -> Text -> Double -> Int
 evaluateWithResults monitor startWall title total durationNs = do
   ctx <- ask @Config.AuthContext
   let prevStatus = monitor.currentStatus
-      status =
-        monitorStatus
-          monitor.triggerLessThan
-          monitor.warningThreshold
-          monitor.alertThreshold
-          monitor.alertRecoveryThreshold
-          monitor.warningRecoveryThreshold
-          prevStatus
-          total
+      (status, sustainedState) = Monitors.evaluateThreshold monitor startWall total
       severity = case status of Monitors.MSAlerting -> SLError; Monitors.MSWarning -> SLWarn; Monitors.MSNormal -> SLInfo
       attrs =
         Map.fromList
@@ -5320,9 +5315,10 @@ evaluateWithResults monitor startWall title total durationNs = do
             [HI.sql| UPDATE monitors.query_monitors
             SET current_status = #{status}, current_value = #{total}, last_evaluated = #{startWall},
                 warning_last_triggered = #{finalWarningAt}, alert_last_triggered = #{finalAlertAt},
-                notification_count = #{newNotifCount}
+                notification_count = #{newNotifCount}, sustained_state = #{sustainedState}
             WHERE id = #{monId} AND project_id = #{monitor.projectId}
               AND last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
+              AND evaluation_generation = #{monitor.evaluationGeneration}
               AND current_status = #{prevStatus} AND notification_count = #{monitor.notificationCount}
               AND muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
               AND (last_evaluated IS NULL OR last_evaluated < #{startWall})
@@ -5330,7 +5326,7 @@ evaluateWithResults monitor startWall title total durationNs = do
         when (changed == 1) $ Monitors.recordEvaluationTx monitor.projectId monId startWall total status
         pure $ changed == 1
 
-  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, intent /= Monitors.NoNotification, isMuted, intent)
+  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, intent /= Monitors.NoNotification, isMuted, intent, sustainedState)
   committed <-
     if status /= Monitors.MSNormal || prevStatus /= Monitors.MSNormal
       then
@@ -5346,8 +5342,11 @@ evaluateWithResults monitor startWall title total durationNs = do
     $ tryStep "monitor-evaluation-telemetry"
     $ insertSystemLog ctx.hasqlTimefusionUsesPgTypes otelLog{Telemetry.summary = generateSummary otelLog}
   unless committed $ whenJustM (Monitors.queryMonitorById monId) \current ->
-    when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
-      $ evaluateWithResults current startWall title total durationNs
+    if current.evaluationGeneration /= monitor.evaluationGeneration
+      then Log.logAttention "Monitor reading discarded after reset" (monitor.id, monitor.evaluationGeneration, current.evaluationGeneration)
+      else
+        when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
+          $ evaluateWithResults current startWall title total durationNs
 
 
 -- | Feed a deterministic reading through the production monitor state machine.
@@ -5356,73 +5355,6 @@ evaluateWithResults monitor startWall title total durationNs = do
 evaluateQueryMonitorValue :: Monitors.QueryMonitor -> UTCTime -> Double -> ATBackgroundCtx ()
 evaluateQueryMonitorValue monitor at value =
   evaluateWithResults monitor at monitor.alertConfig.title value 0
-
-
--- | Determine monitor status with hysteresis support.
--- Args: triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery previousStatus value
--- For "above" (triggerLessThan=False): alert when value >= threshold, recover when value < recoveryThreshold
--- For "below" (triggerLessThan=True): alert when value <= threshold, recover when value > recoveryThreshold
---
--- Trigger tests (above direction):
--- >>> import "monoscope" BackgroundJobs qualified as BJ
--- >>> import "monoscope" Models.Apis.Monitors qualified as PM
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 150
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 99
--- MSNormal
---
--- Trigger tests (below direction):
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 50
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 101
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (above)
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 79
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (below)
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 105
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 121
--- MSNormal
---
--- Warning threshold with hysteresis
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 75
--- MSWarning
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 59
--- MSNormal
---
--- Edge case: recovery > threshold (above) - no hysteresis band
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 110
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 99
--- MSNormal
---
--- Edge case: recovery < threshold (below) - no hysteresis band
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 101
--- MSNormal
-monitorStatus :: Bool -> Maybe Double -> Double -> Maybe Double -> Maybe Double -> Monitors.MonitorStatus -> Double -> Monitors.MonitorStatus
-monitorStatus triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery prev value
-  | breached alertThreshold = Monitors.MSAlerting
-  | maybe False breached warnThreshold = Monitors.MSWarning
-  | otherwise = case prev of
-      Monitors.MSAlerting -> holdUnless (recovered alertRecovery alertThreshold)
-      Monitors.MSWarning -> holdUnless (recovered warnRecovery (fromMaybe alertThreshold warnThreshold))
-      Monitors.MSNormal -> Monitors.MSNormal
-  where
-    dir = Issues.thresholdDirection triggerLessThan
-    holdUnless r = if r then Monitors.MSNormal else prev
-    breached t = Issues.meetsThreshold dir t value
-    recovered r t = Issues.recoveredFrom dir (fromMaybe t r) value
 
 
 -- ============================================================================

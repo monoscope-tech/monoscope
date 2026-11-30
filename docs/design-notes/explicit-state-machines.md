@@ -252,6 +252,56 @@ Review rounds kept request settlement separate from the displayed outcome, remov
 and reused native promises/finalizers. Browser workers and the virtualized list still require JavaScript; no new client-side tier or framework was added.
 Nested aggregate/session expansion and other deferred work remain candidates.
 
+## Verified change: sustained monitor qualification
+
+The evaluator previously ignored `thresholdSustainedForMins`, despite the public configuration and examples.
+A failing regression sent a notification on the first warning reading instead of waiting two minutes.
+`evaluateThreshold` now owns each severity's in-range, pending, and sustained phase.
+Warning qualification continues while readings are at alert severity. Confirmation uses elapsed time, not a count of checks.
+Recovery follows the existing hysteresis interpretation and resets qualification; already-confirmed severities stay confirmed until recovery.
+Zero-duration monitors retain immediate evaluation.
+
+The existing `monitorStatus` interpreter now lives beside the model, with its doctests; `BackgroundJobs` re-exports it for existing callers.
+The evaluator consumes the one threshold interpretation and persists status, qualification, measurement, and history in its existing transaction.
+A dedicated typed JSON column holds qualification; no phase data is stuffed into alert text or notification configuration.
+The new append-only migration is `0314_sustained_monitor_state.sql`; fetched `origin/master` ended at 0313 before this filename was chosen.
+
+A second failing regression evaluated a reading captured before a saved query definition changed. It sent a notification for the obsolete query.
+`EvaluationGeneration` now retires those readings on definition changes, activation changes, and explicit resets.
+The compare-and-swap checks generation, and a measurement from a retired generation is discarded instead of being reinterpreted under the new query.
+Changed definitions restart pending qualification. API writes reread the persisted monitor so their response carries the stored generation and history.
+
+A third regression first rolled the evaluation timestamp back from 2025 to 2020 and erased its alert trigger when an older edit snapshot was saved.
+Definition updates no longer write evaluation history back from the edit snapshot.
+The regression now preserves the evaluator's history while saving the new title.
+
+Reset verification caught missing parentheses around the new OR-containing action condition before publication.
+The shared bulk query now brackets its action condition. Its regression checks the selected monitor, other monitors in the selected project, and a different project's pending monitor.
+The sustained-duration, measurement-gap, and definition-save/pause/resolve regressions pass together.
+The stale-reading and history-preservation regressions also pass. Source lint is clean and the server starts with the migration.
+The writer review also reproduced two notifications from an obsolete snapshot after a notification team was removed.
+Definition changes, activation changes, bulk resets, and team removal now share one `resetEvaluationSql` value.
+Extracting that value removed one production line compared with keeping the rule at its four callers.
+An unchanged-apply regression then showed that blanket resets would restart qualification on every reconciliation.
+The upsert compares definitions after removing the explicitly listed runtime fields. New columns conservatively count as definition fields.
+An unchanged apply, including the default-team normalization, preserves both qualification and generation.
+
+A deletion/recreation regression exposed reuse of a row-local numeric generation. An old reading sent a notification for the replacement row.
+Generations now use the existing typed UUID-ID representation, with fresh database-issued UUIDs on creation or reset.
+Follow-up migration `0315_monitor_generation_identity.sql` converts the column and its default without rewriting the already-applied 0314 migration.
+The recreation regression passes after both migrations run. The full monitoring group passed with 61 examples before this identity change;
+the expanded monitoring group now passes with 62 examples.
+The final change adds 65 production lines, including both migrations, and 111 test lines. The source lint and formatting checks pass; the server compiles and starts.
+The repository-configuration round-trip and concurrent-edit regression also passes, covering the direct SQL import path.
+
+## Reviewed protocols retained
+
+`Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
+There is no observed two-reference read invariant to repair. The write-only timestamp is pre-existing unused diagnostic metadata and is left in place.
+`Pkg.QueryCache.coalesceQuery` already masks ownership acquisition and publishes the result/removes the registry entry in one STM transaction.
+A private leader boolean chooses between the two scoped actions; it is not stored independently of a mutable result state.
+These inspections do not justify a new cache eDSL or lifecycle framework. Cancellation-specific verification of query coalescing remains an optional follow-up.
+
 ## Open candidates
 
 These are source findings, not completed fixes or an exhaustive inventory.
@@ -259,10 +309,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 | Area | Evidence | Next verification |
 | --- | --- | --- |
 | Log-list nested expansion | Top-level requests, worker retirement, and displayed outcomes now have explicit owners. Aggregate and session expansion still combine loading flags and mutable maps. | Check collapse/reopen, query replacement, and delayed expansion responses. |
-| Ingest subscription cache | `Pkg.LiveTail.SubCache` stores subscriptions and refresh timestamp in separate references. | Inspect all readers and refresh ownership before deciding whether one snapshot type is required. |
-| Query coalescing | `QueryFlights` uses map membership, a leader boolean, and a result variable. Publication and removal already occur in one STM transaction. | Check cancellation tests and decide whether a leader/follower sum improves the existing protocol. |
 | Server startup ownership | `runServer` acquires native asynchronous services before installing its shutdown coordinator. | Check partial acquisition and cancellation during startup without weakening bounded shutdown. |
-| Sustained monitor thresholds | `thresholdSustainedForMins` is stored, patched, and described to users. No evaluator reference appeared in the domain search. | Trace the promised behavior and reproduce it before deciding how pending threshold states belong in the monitor model. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

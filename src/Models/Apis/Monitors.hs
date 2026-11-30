@@ -7,6 +7,10 @@ module Models.Apis.Monitors (
   latestTrigger,
   NotificationIntent (..),
   notificationIntent,
+  monitorStatus,
+  evaluateThreshold,
+  SustainedState,
+  EvaluationGeneration,
   cronMonitorsByProject,
   cronMonitorById,
   updateCronMonitor,
@@ -46,7 +50,7 @@ module Models.Apis.Monitors (
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAsciiLower, isDigit)
-import Data.Default (Default)
+import Data.Default (Default (def))
 import Data.Effectful.Hasql qualified as Hasql
 import Data.OpenApi (ToSchema)
 import Data.Text qualified as T
@@ -94,6 +98,22 @@ data MonitorStatus = MSNormal | MSWarning | MSAlerting
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "MS" MonitorStatus
+
+
+-- | A definition change or explicit reset retires readings from the prior generation.
+type EvaluationGeneration = UUIDId "monitor_evaluation"
+
+
+data ThresholdRun = InRange | Pending UTCTime | Sustained UTCTime
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, Default, NFData, ToSchema)
+
+
+-- | Each severity qualifies independently; alert samples also sustain a warning.
+data SustainedState = SustainedState {warning :: ThresholdRun, alert :: ThresholdRun}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, Default, NFData, ToSchema)
+  deriving (FromField, HI.DecodeValue, HI.EncodeValue, ToField) via Aeson SustainedState
 
 
 data NotificationIntent = NoNotification | Recovery | StatusChanged | MissedInitial | Reminder
@@ -171,6 +191,8 @@ data QueryMonitor = QueryMonitor
   , projectId :: Projects.ProjectId
   , createdAt :: UTCTime
   , updatedAt :: UTCTime
+  , evaluationGeneration :: EvaluationGeneration
+  , sustainedState :: SustainedState
   , checkIntervalMins :: Int
   , alertThreshold :: Double
   , warningThreshold :: Maybe Double
@@ -219,9 +241,16 @@ queryMonitorUpsert qm = do
   pure updated
 
 
+resetEvaluationSql :: HI.Sql
+resetEvaluationSql = [HI.sql|sustained_state=#{def @SustainedState}, evaluation_generation=gen_random_uuid()|]
+
+
+-- | A changed definition restarts pending qualification; evaluation owns its history.
 queryMonitorUpsertSql :: QueryMonitor -> HI.Sql
 queryMonitorUpsertSql qm =
-  [HI.sql|
+  -- New columns count as definition unless explicitly classified as runtime.
+  let runtimeFields = V.fromList ["created_at", "updated_at", "last_evaluated", "warning_last_triggered", "alert_last_triggered", "current_status", "current_value", "muted_until", "notification_count", "sustained_state", "evaluation_generation"] :: V.Vector Text
+   in [HI.sql|
     INSERT INTO monitors.query_monitors (id, project_id, alert_threshold, warning_threshold, log_query,
                   log_query_as_sql, last_evaluated, warning_last_triggered, alert_last_triggered, trigger_less_than,
                   threshold_sustained_for_mins, alert_config, check_interval_mins, visualization_type, teams,
@@ -229,13 +258,11 @@ queryMonitorUpsertSql qm =
                   renotify_interval_mins, stop_after_count, time_window_mins, deactivated_at, environment, service)
     VALUES (#{qm.id},#{qm.projectId},#{qm.alertThreshold},#{qm.warningThreshold},#{qm.logQuery},#{qm.logQueryAsSql},#{qm.lastEvaluated},#{qm.warningLastTriggered},#{qm.alertLastTriggered},#{qm.triggerLessThan},#{qm.thresholdSustainedForMins},#{qm.alertConfig},#{qm.checkIntervalMins},#{qm.visualizationType},#{qm.teams}::uuid[],#{qm.widgetId},#{qm.dashboardId},#{qm.alertRecoveryThreshold},#{qm.warningRecoveryThreshold},#{qm.renotifyIntervalMins},#{qm.stopAfterCount},#{qm.timeWindowMins},#{qm.deactivatedAt},#{qm.environment},#{qm.service})
     ON CONFLICT (id) DO UPDATE SET
+                  ^{resetEvaluationSql},
                   alert_threshold=EXCLUDED.alert_threshold,
                   warning_threshold=EXCLUDED.warning_threshold,
                   log_query=EXCLUDED.log_query,
                   log_query_as_sql=EXCLUDED.log_query_as_sql,
-                  last_evaluated=EXCLUDED.last_evaluated,
-                  warning_last_triggered=EXCLUDED.warning_last_triggered,
-                  alert_last_triggered=EXCLUDED.alert_last_triggered,
                   trigger_less_than=EXCLUDED.trigger_less_than,
                   threshold_sustained_for_mins=EXCLUDED.threshold_sustained_for_mins,
                   alert_config=EXCLUDED.alert_config,
@@ -254,6 +281,8 @@ queryMonitorUpsertSql qm =
                   service=EXCLUDED.service
     -- Keyed on id alone, a caller authorised on one project overwrote another project's monitor.
     WHERE monitors.query_monitors.project_id = EXCLUDED.project_id
+      AND (to_jsonb(query_monitors) - #{runtimeFields}::text[])
+          IS DISTINCT FROM (to_jsonb(EXCLUDED) - #{runtimeFields}::text[])
       |]
 
 
@@ -276,7 +305,7 @@ monitorToggleActiveById pid mid = do
   now <- Time.currentTime
   Hasql.interpExecute
     [HI.sql|
-        UPDATE monitors.query_monitors SET deactivated_at=CASE
+        UPDATE monitors.query_monitors SET ^{resetEvaluationSql}, deactivated_at=CASE
             WHEN deactivated_at IS NOT NULL THEN NULL
             ELSE #{now}::timestamptz
         END
@@ -305,13 +334,13 @@ monitorsBulkUpdate pid action durationMinsM ids = do
   now <- Time.currentTime
   let mutedUntil = maybe Issues.indefiniteUntil (\mins -> addUTCTime (fromIntegral mins * 60) now) durationMinsM
       (set, cond) = case action of
-        BADeactivate -> ([HI.sql|deactivated_at = #{now}|], [HI.sql|deactivated_at IS NULL|])
-        BAReactivate -> ([HI.sql|deactivated_at = NULL|], [HI.sql|deactivated_at IS NOT NULL|])
+        BADeactivate -> ([HI.sql|deactivated_at = #{now}, ^{resetEvaluationSql}|], [HI.sql|deactivated_at IS NULL|])
+        BAReactivate -> ([HI.sql|deactivated_at = NULL, ^{resetEvaluationSql}|], [HI.sql|deactivated_at IS NOT NULL|])
         BAMute -> ([HI.sql|muted_until = #{mutedUntil}|], [HI.sql|TRUE|])
         BAUnmute -> ([HI.sql|muted_until = NULL|], [HI.sql|muted_until IS NOT NULL|])
-        BAResolve -> ([HI.sql|current_status = #{MSNormal}, alert_last_triggered = NULL, warning_last_triggered = NULL, notification_count = 0|], [HI.sql|current_status != #{MSNormal}|])
+        BAResolve -> ([HI.sql|current_status = #{MSNormal}, alert_last_triggered = NULL, warning_last_triggered = NULL, notification_count = 0, ^{resetEvaluationSql}|], [HI.sql|current_status != #{MSNormal} OR sustained_state != #{def @SustainedState}|])
         BADelete -> ([HI.sql|deleted_at = #{now}|], [HI.sql|deleted_at IS NULL|])
-  Hasql.interpExecute [HI.sql| UPDATE monitors.query_monitors SET ^{set} WHERE project_id = #{pid} AND id = ANY(#{ids}::uuid[]) AND ^{cond} |]
+  Hasql.interpExecute [HI.sql| UPDATE monitors.query_monitors SET ^{set} WHERE project_id = #{pid} AND id = ANY(#{ids}::uuid[]) AND (^{cond}) |]
 
 
 queryMonitorsAll :: DB es => Projects.ProjectId -> Eff es [QueryMonitor]
@@ -334,7 +363,7 @@ monitorRemoveTeam pid monitorId teamId =
   Hasql.interpExecute
     [HI.sql|
     UPDATE monitors.query_monitors
-    SET teams = array_remove(teams, #{teamId}::uuid)
+    SET teams = array_remove(teams, #{teamId}::uuid), ^{resetEvaluationSql}
     WHERE project_id = #{pid} AND id = #{monitorId}
     |]
 
@@ -487,3 +516,95 @@ activeThreshold m = \case
   MSNormal
     | m.currentStatus == MSWarning -> fromMaybe m.alertThreshold (m.warningRecoveryThreshold <|> m.warningThreshold)
     | otherwise -> fromMaybe m.alertThreshold m.alertRecoveryThreshold
+
+
+-- | Determine monitor status with hysteresis support.
+-- Args: triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery previousStatus value
+-- For "above" (triggerLessThan=False): alert when value >= threshold, recover when value < recoveryThreshold
+-- For "below" (triggerLessThan=True): alert when value <= threshold, recover when value > recoveryThreshold
+--
+-- Trigger tests (above direction):
+-- >>> import "monoscope" Models.Apis.Monitors qualified as PM
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 100
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 150
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 99
+-- MSNormal
+--
+-- Trigger tests (below direction):
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 100
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 50
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 101
+-- MSNormal
+--
+-- Hysteresis: stays alerting until recovery threshold crossed (above)
+-- >>> PM.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 95
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 79
+-- MSNormal
+--
+-- Hysteresis: stays alerting until recovery threshold crossed (below)
+-- >>> PM.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 105
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 121
+-- MSNormal
+--
+-- Warning threshold with hysteresis
+-- >>> PM.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 75
+-- MSWarning
+-- >>> PM.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 59
+-- MSNormal
+--
+-- Edge case: recovery > threshold (above) - no hysteresis band
+-- >>> PM.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 110
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 99
+-- MSNormal
+--
+-- Edge case: recovery < threshold (below) - no hysteresis band
+-- >>> PM.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 95
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 101
+-- MSNormal
+monitorStatus :: Bool -> Maybe Double -> Double -> Maybe Double -> Maybe Double -> MonitorStatus -> Double -> MonitorStatus
+monitorStatus triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery prev value
+  | breached alertThreshold = MSAlerting
+  | maybe False breached warnThreshold = MSWarning
+  | otherwise = case prev of
+      MSAlerting -> holdUnless (recovered alertRecovery alertThreshold)
+      MSWarning -> holdUnless (recovered warnRecovery (fromMaybe alertThreshold warnThreshold))
+      MSNormal -> MSNormal
+  where
+    dir = Issues.thresholdDirection triggerLessThan
+    holdUnless r = if r then MSNormal else prev
+    breached t = Issues.meetsThreshold dir t value
+    recovered r t = Issues.recoveredFrom dir (fromMaybe t r) value
+
+
+-- | Qualify threshold breaches over successive readings. Recovery remains immediate;
+-- an already-confirmed severity stays confirmed until its recovery condition holds.
+evaluateThreshold :: QueryMonitor -> UTCTime -> Double -> (MonitorStatus, SustainedState)
+evaluateThreshold m now value
+  | m.thresholdSustainedForMins <= 0 = (candidate, def)
+  | otherwise =
+      let next =
+            SustainedState
+              { warning = advance (m.currentStatus /= MSNormal) (candidate /= MSNormal) m.sustainedState.warning
+              , alert = advance (m.currentStatus == MSAlerting) (candidate == MSAlerting) m.sustainedState.alert
+              }
+          status = case (next.alert, next.warning) of
+            (Sustained _, _) -> MSAlerting
+            (_, Sustained _) -> MSWarning
+            _ -> MSNormal
+       in (status, next)
+  where
+    candidate = monitorStatus m.triggerLessThan m.warningThreshold m.alertThreshold m.alertRecoveryThreshold m.warningRecoveryThreshold m.currentStatus value
+    advance active breached previous
+      | not breached = InRange
+      | active || diffUTCTime now since >= fromIntegral m.thresholdSustainedForMins * 60 = Sustained since
+      | otherwise = Pending since
+      where
+        since = case previous of InRange -> now; Pending at -> at; Sustained at -> at
