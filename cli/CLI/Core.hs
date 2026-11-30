@@ -374,7 +374,7 @@ decodeBody (Right bs)
 -- Decode failures (including empty bodies) surface through 'apiGetJson' /
 -- 'decodeBody' as @APIError 0@, rendered by 'renderAPIError' as the bare
 -- message — same as the connection-error branch.
-withAPIResult :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Text -> [(Text, Text)] -> (AE.Value -> Eff es ()) -> Eff es ()
+withAPIResult :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Text -> [(Text, Text)] -> (AE.Value -> Eff es a) -> Eff es a
 withAPIResult cfg path params onSuccess =
   apiGetJson @_ @AE.Value cfg path params >>= \case
     Left err -> dieWith (renderAPIError err)

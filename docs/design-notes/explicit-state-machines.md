@@ -502,7 +502,25 @@ Replacing or pausing a run retires its identity before clearing its timer. A ret
 The 15 existing refresh examples passed before this representation change and still pass afterward.
 An additional boundary example directly invokes replaced and paused callbacks to pin their ownership guard; it is not claimed as a failing-before reproduction of a browser incident.
 The three refresh/dashboard-variable suites pass all 31 examples. TypeScript checking and the Vite watcher build pass.
-This adds eight production lines and 18 test lines. Review retained the page-wide clock and existing native timer operations, with no general lifecycle framework.
+This adds eight production lines and 19 test lines. Review retained the page-wide clock and existing native timer operations, with no general lifecycle framework.
+
+## CLI chunk continuation
+
+Chunked search now carries its accumulator directly through a recursive gather operation.
+Exhausted slices return the result; a server continuation or first-result selection returns immediately; an exhausted limit with older slices retains an opaque continuation marker.
+The accumulator no longer stores an IORef or a separate stop flag. `Maybe Value` binds the continuation cursor to the presence of more results.
+`withAPIResult` returns the callback result instead of forcing unit, so this existing HTTP combinator supports the sequential gather without another transport wrapper.
+
+The real CLI/handler chunked-search example passed before this refactor.
+Before-and-after binaries were also exercised through a loopback HTTP fixture for full results, overlapping slices, cross-slice limits, first result after an empty slice, server cursor, and empty results.
+Every JSON result and request count agrees. `make cli-build`, all 16 CLI renderer examples, source lint, and formatting pass.
+The running integration watcher has the old prebuilt CLI loaded; it is not evidence for the new library. Final CI must rerun its integration coverage with the rebuilt package.
+Production code drops by eight Haskell lines. No new expression language or continuation framework was added.
+
+The CLI test target exposed a build-state mismatch: unlike `cli-build`, it omitted `-O0` and began recompiling shared objects at another optimization level.
+That one-shot command was stopped before linking the replacement shared library. `cli-test` now uses the same development flag and passes all 16 examples.
+Switching back to `cli-build` did not recompile shared modules or change optimization flags. The binary equivalence check still passes.
+The long-lived source and integration watchers were left running.
 
 ## Reviewed protocols retained
 
@@ -526,7 +544,7 @@ These are source findings, not completed fixes or an exhaustive inventory.
 
 | Area | Evidence | Next verification |
 | --- | --- | --- |
-| CLI chunked search | `ChunkMerge` stores `stopped`, `more`, and `cur` independently while an IORef carries a sequential fold. | Check cursor and stopping boundaries through the CLI entry point before choosing a smaller representation. |
+| Onboarding publication | Terminal outcomes are guarded, but active redelivery and remote PR publication still span local and provider state. | Reproduce publication uncertainty or concurrent active ownership before changing that protocol. |
 
 The remaining inventory includes ingestion shutdown, queues, billing/webhooks, onboarding, issues, routines, workspace/review execution, CLI flows, and other browser components.
 Final review loops, image verification, local CI sign-off, and the pull request remain outstanding. No sign-off or publication has run.

@@ -426,9 +426,7 @@ data ChunkMerge = ChunkMerge
   -- ^ merged raw logsData rows, newest slice first
   , seen :: Set Text
   -- ^ event ids already kept (dedupes slice-boundary overlap)
-  , more :: Bool
-  , cur :: AE.Value
-  , stopped :: Bool
+  , continuation :: Maybe AE.Value
   }
 
 
@@ -455,44 +453,38 @@ runChunkedSearch cfg validatedOpts kindM mode slices = do
       baseOpts :: EventsSearchOpts
       baseOpts = validatedOpts{since = Nothing, from = Nothing, to = Nothing}
       baseParams = filter (\(k, _) -> k `notElem` ["since", "from", "to", "limit"]) (buildSearchParams baseOpts kindM)
-  ref <- newIORef (ChunkMerge Nothing [] mempty False AE.Null False)
-  forM_ newestFirst $ \chunkParams -> do
-    st <- readIORef ref
-    let remaining = validatedOpts.limit <&> subtract (length st.rows)
-    if st.stopped || (firstOnly && not (null st.rows))
-      then pass
-      else case remaining of
-        Just r | r <= 0 -> writeIORef ref st{stopped = True, more = True}
-        _ -> do
-          let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
-          withAPIResult cfg "/api/v1/events" params $ \val ->
-            whenJust (decodeEvents val) $ \d -> do
-              st' <- readIORef ref
-              -- Server contract: /api/v1/events rows carry an id column. If it's
-              -- missing, fall back to whole-row JSON as the dedup key (correct
-              -- but O(rowSize) per row) and surface the violation in debug output.
-              let idIdxM = Map.lookup "id" d.idxMap
-                  keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
-                  fresh = filter (\r -> keyOf r `S.notMember` st'.seen) d.rawRows
-                  sliceMore = d.hasMore == AE.Bool True
-              when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
-              writeIORef
-                ref
-                st'
-                  { template = st'.template <|> Just val
-                  , rows = st'.rows <> fresh
-                  , seen = st'.seen <> S.fromList (map keyOf fresh)
-                  , more = st'.more || sliceMore
-                  , cur = if sliceMore then d.cursor else st'.cur
-                  , stopped = sliceMore || (firstOnly && not (null fresh))
-                  }
-  final <- readIORef ref
+  let gather st [] = pure st
+      gather st (chunkParams : rest) =
+        case validatedOpts.limit <&> subtract (length st.rows) of
+          Just remaining | remaining <= 0 -> pure st{continuation = Just AE.Null}
+          remaining -> do
+            let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
+            withAPIResult cfg "/api/v1/events" params \val -> case decodeEvents val of
+              Nothing -> gather st rest
+              Just d -> do
+                -- Server contract: /api/v1/events rows carry an id column. If it's
+                -- missing, fall back to whole-row JSON as the dedup key (correct
+                -- but O(rowSize) per row) and surface the violation in debug output.
+                let idIdxM = Map.lookup "id" d.idxMap
+                    keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
+                    fresh = filter (\r -> keyOf r `S.notMember` st.seen) d.rawRows
+                    sliceMore = d.hasMore == AE.Bool True
+                    next =
+                      st
+                        { template = st.template <|> Just val
+                        , rows = st.rows <> fresh
+                        , seen = st.seen <> S.fromList (map keyOf fresh)
+                        , continuation = if sliceMore then Just d.cursor else Nothing
+                        }
+                when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
+                if sliceMore || (firstOnly && not (null fresh)) then pure next else gather next rest
+  final <- gather (ChunkMerge Nothing [] mempty Nothing) newestFirst
   let keptRows = maybe final.rows (`take` final.rows) validatedOpts.limit
       patch =
         KM.insert "logsData" (AE.toJSON keptRows)
           . KM.insert "count" (AE.toJSON (length keptRows))
-          . KM.insert "hasMore" (AE.Bool final.more)
-          . KM.insert "cursor" final.cur
+          . KM.insert "hasMore" (AE.Bool $ isJust final.continuation)
+          . KM.insert "cursor" (fromMaybe AE.Null final.continuation)
       merged = case final.template of
         Just (AE.Object o) -> AE.Object (patch o)
         _ -> AE.Object (patch mempty)

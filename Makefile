@@ -109,7 +109,7 @@ cli-release-build:
 	./scripts/package-cli.sh "$$BIN" ./monoscope
 
 cli-test:
-	cabal test monoscope-cli:cli-tests --test-show-details=direct
+	cabal test monoscope-cli:cli-tests --ghc-options="-O0" --test-show-details=direct
 
 live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log
