@@ -467,6 +467,20 @@ This removes two production lines and one fixture-construction line; the handler
 The source watcher compiles and starts the server. The signing-key regression, all 24 billing examples, and all 8 Slack examples pass; source lint and formatting pass.
 Two review rounds found no remaining duplicated configuration authority, compatibility adapter, or behavior moved into client code. The final full suite remains required because the shared test fixture changed.
 
+## Rich-text editor mount ownership
+
+The wiki editor now has an absent, loading, or ready mount. A mount owns its Milkdown instance and listener controller; disconnect retires that ownership before aborting listeners.
+A ready editor is destroyed immediately. A loading editor is cleaned up when its uncancellable startup settles.
+Only the current mount may select rich-text mode or publish the Markdown fallback.
+
+Two failing-before browser-component regressions exposed a retired startup failure switching its replacement to source mode, and reconnect leaving the fallback textarea without its required constraint.
+A third failing-before boundary check exposed an old failure message surviving successful remount.
+Late successful startup is also checked: it destroys only the old editor and leaves the replacement intact.
+All 30 examples in the five editor/query-preview suites pass. TypeScript checking and the Vite watcher build pass.
+A separate Chromium check used the real Milkdown bundle: source/rich-text switching and immediate reconnect preserved edited Markdown and left exactly one editor, with no browser exceptions.
+Two review passes found no stale-owner publication or duplicate resource authority left in this slice.
+This adds 13 production lines and 91 test lines. It is a local ownership fix, not a new editor framework.
+
 ## Reviewed protocols retained
 
 `Pkg.LiveTail.SubCache.refreshedAt` currently has no reader; the subscriptions are read by `publishMatches` from one reference.
