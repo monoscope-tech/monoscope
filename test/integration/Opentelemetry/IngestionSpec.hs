@@ -41,6 +41,7 @@ import Kafka.Effectful qualified as KE
 import Kafka.Effectful.Consumer.Effect (KafkaConsumer (..))
 import Kafka.Effectful.Producer.Effect (KafkaProducer (..))
 import Kafka.Producer qualified as KP
+import Ki qualified
 import Log qualified as LogBase
 import Log.Backend.LogList qualified as LogList
 import Log.Data (LogMessage (..))
@@ -227,13 +228,16 @@ spec = do
       void $ OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ createOtelLogAtTime k1 ["bulk-8.1/" <> show i | i <- [1 .. 2000 :: Int]] frozenTime)
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND body::text LIKE '%bulk-8.1/%' |] (Only pid) `shouldReturn` (2000 :: Int)
 
-    it "GRPC_HOSTS opens one OTLP listener per address, so IPv4 and IPv6 clients both connect" \tr -> do
-      let hosts = ["127.0.0.1", "::1"] :: [String]
-          ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = toText <$> hosts, grpcPort = 14317}}
-          connects host = do
-            addr : _ <- toList <$> NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just "14317")
-            isRight <$> try @_ @SomeException (bracket (NS.openSocket addr) NS.close (`NS.connect` NS.addrAddress addr))
-      withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
+    it "GRPC_HOSTS opens IPv4 and IPv6 listeners and stopping the receiver retires its periodic logger" \tr -> Ki.scoped \scope -> do
+      for_ [Nothing, Just scope] \backgroundScope -> do
+        let hosts = ["127.0.0.1", "::1"] :: [String]
+            ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = toText <$> hosts, grpcPort = 14317}, backgroundScope}
+            connects host = do
+              addr : _ <- toList <$> NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just "14317")
+              isRight <$> try @_ @SomeException (bracket (NS.openSocket addr) NS.close (`NS.connect` NS.addrAddress addr))
+        withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
+        timeout 500000 (OtlpServer.runServer tr.trLogger ctx{config = ctx.config{grpcHosts = []}} tr.trTracerProvider) `shouldReturn` Just ()
+        timeout 500000 (atomically $ Ki.awaitAll scope) `shouldReturn` Just ()
     it "HTTP credentials: header-only exports persist, keyed siblings stay isolated, and resource keys retain precedence" \tr -> do
       pid <- createTestProject tr "otlp-http-credentials"
       other <- createTestProject tr "otlp-http-other"
