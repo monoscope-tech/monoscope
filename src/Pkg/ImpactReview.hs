@@ -1,9 +1,9 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.ImpactReview (reviewPullRequest, prepareReviewWorkspace, prepareBaseWorkspace, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery) where
+module Pkg.ImpactReview (reviewPullRequest, prepareReviewWorkspace, prepareBaseWorkspace, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery) where
 
 import BackgroundJobs.Types qualified as Jobs
-import Control.Monad.Trans.Except (throwE)
+import Control.Monad.Trans.Except (mapExceptT, throwE)
 import Data.Aeson qualified as AE
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
@@ -69,13 +69,14 @@ import Pkg.Metrics qualified as Metrics
 import Pkg.Parser.Expr (CmpOp (..), Expr (..), FieldKey (..), Subject (..), ToQueryText (..), Values (..), isErrorSql, sqlStringLit)
 import Pkg.Parser.Stats qualified as KQL
 import Relude hiding (Reader, ask)
+import Relude.Extra.Bifunctor (firstF)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Tracing (Tracing)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (countNoun, fmtInt, formatWithCommas, hostPath, prettyPrintCount)
-import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), fixMediaPath, proofMediaPath, proofRatingPath, urls)
+import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), proofMediaPath, proofRatingPath, urls)
 
 
 -- $setup
@@ -1527,46 +1528,32 @@ data AutofixSkip = RepositoryUnreachable CodeContext.SnippetError | HeadUnavaila
   deriving stock (Show)
 
 
--- | Opens a verified fix's draft pull request. A personal GitHub token connected to the project uploads
--- the before and after stills to GitHub; tokens that cannot push are skipped, and without one the App
--- installation opens it with links to Monoscope-signed copies. The issue's timeline records the PR once.
+-- | Opens a verified fix's draft pull request with a personal GitHub token connected to the project, which
+-- makes that person its author; tokens that cannot push are skipped, and without one the App installation
+-- opens it. The issue's timeline records the PR once its proof review is asked for.
 publishIssueFix :: Projects.ProjectId -> Fixes.FixId -> Eff (Publication.GitPublication ': ATBackgroundEffects) ()
 publishIssueFix pid fid = do
   ctx <- ask @AuthContext
   let cfg = ctx.config
   outcome <- runExceptT do
-    owner <- ExceptT $ maybeToRight NotPublishable <$> Fixes.jobOwner pid fid
-    completed <- ExceptT $ maybeToRight NotPublishable <$> Fixes.publicationForUser pid fid owner
-    run <- ExceptT $ first (const NotPublishable) . (>>= maybeToRight Fixes.Unavailable) <$> Fixes.getRun pid fid
-    issue <- ExceptT $ maybeToRight NotPublishable <$> Fixes.fixedIssue pid run.issueId
-    mapping <- ExceptT $ maybeToRight MappingRemoved . find ((== run.setup.mappingId) . (.id)) <$> CodeContext.getCodeMappings pid
+    published <- mapExceptT raise $ fixPublication pid fid
     accounts <- lift $ GitSync.getGitHubCredentials pid
     personal <-
       lift $ catMaybes <$> forM [c | c <- accounts, c.host == Git.GitHub, isNothing c.apiBase, isNothing c.installationId] \c ->
-        GitSync.getGitHubCredential (encodeUtf8 cfg.apiKeyEncryptionSecretKey) pid c.id <&> \credential -> case credential >>= GitSync.credentialCreds of
-          Just (GitSync.PersonalToken token) -> Just (token, Publication.uploadCredential $ GitSync.PersonalToken token)
-          (Nothing; Just GitSync.AppInstallation{}) -> Nothing
-    installation <- ExceptT $ first TokenUnavailable <$> GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
-    let signed asset = hostPath cfg.hostUrl $ fixMediaPath pid fid asset $ Widget.signWidgetUrl ctx.config.apiKeyEncryptionSecretKey pid (Fixes.fixMediaSignedPath fid asset)
-        linked = Publication.installationCredential installation $ Publication.MediaUrls (signed Artifacts.Before) (signed Artifacts.After)
-        authorize _ = maybe (Left Publication.AccessRevoked) (const $ Right ()) <$> Fixes.publicationForUser pid fid owner
+        GitSync.getGitHubCredential (encodeUtf8 cfg.apiKeyEncryptionSecretKey) pid c.id <&> (rightToMaybe . Publication.personalCredential <=< (GitSync.credentialCreds =<<))
+    let authorize _ = maybe (Left Publication.AccessRevoked) (const $ Right ()) <$> Fixes.publicationForUser pid fid published.owner
+        -- A GitHub failure fails the publication, whose retry asks again.
         record (receipt :: Publication.Receipt) =
-          Right () <$ do
-            let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
-            unlessM (Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|]) do
-              Issues.logIssueActivity pid run.issueId Issues.IELinked (Just owner) (Just link)
-              -- A fix PR opens as a draft, which automatic reviews skip, so it asks for its proof and impact review once.
-              let number = fromIntegral receipt.number
-                  focus = "Monoscope opened this pull request to fix the issue " <> show issue.title <> ". Reproduce that behaviour on the merge base and prove it fixed on this branch."
-              queued <- runExceptT do
-                conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing installation
-                pr <- ExceptT $ Git.getPullRequest conn (Git.RepoRef run.setup.owner run.setup.repo "") number
-                lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just $ T.take 500 focus)) $ Reviews.pullRequestEvent (T.toLower run.setup.owner) (T.toLower run.setup.repo) run.setup.installationId number pr
-              unless (queued `elem` [Right Reviews.RunQueued, Right Reviews.JoinedRun]) $ Log.logAttention "Fix PR review was not queued" (pid, fid, receipt.url, show @Text queued)
-        publishWith (token, credential) = runExceptT do
-          conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing token
-          access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn (Git.RepoRef run.setup.owner run.setup.repo mapping.ref)
-          request <- hoistEither $ first PublicationFailed $ Publication.requestFor issue completed mapping.ref access.visibility cfg.hostUrl
+          Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{published.run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|] >>= \case
+            True -> pure $ Right ()
+            False -> do
+              let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
+              queued <- raise $ runExceptT $ askForProof pid fid published (fromIntegral receipt.number)
+              whenRight (Left Publication.GitHubFailure) queued $ const $ Right () <$ Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
+        publishWith credential = runExceptT do
+          conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing (Publication.credentialToken credential)
+          access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn (Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref)
+          request <- hoistEither $ first PublicationFailed $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
           ExceptT $ first PublicationFailed <$> Publication.publishFix request credential authorize record
         attempt = \case
           [] -> pure $ Left NotPublishable
@@ -1575,7 +1562,7 @@ publishIssueFix pid fid = do
             publishWith candidate >>= \case
               Left (PublicationFailed Publication.AccessRevoked) -> attempt rest
               done -> pure done
-    void $ ExceptT $ attempt $ [(token, credential) | (token, Right credential) <- personal] <> [(installation, linked)]
+    void $ ExceptT $ attempt $ personal <> [Publication.Installation published.installation]
   whenLeft_ outcome \skip -> do
     Log.logAttention "Verified fix was not published" (pid, fid, show @Text skip)
     -- A failure a later attempt or deploy can clear retries hourly while the fix is under three days old.
@@ -1584,10 +1571,66 @@ publishIssueFix pid fid = do
           (TokenUnavailable _; RepositoryUnreadable _) -> True
           PublicationFailed failure -> case failure of
             (Publication.InvalidRequest; Publication.IdentityChanged; Publication.AccessRevoked; Publication.PathChanged; Publication.VisibilityChanged; Publication.NotConfigured; Publication.InvalidReceipt) -> False
-            (Publication.NativeUnavailable; Publication.SourceChanged; Publication.PullRequestChanged; Publication.UploadUncertain; Publication.StateChanged; Publication.GitHubFailure; Publication.PushFailed; Publication.ProtocolFailure; Publication.DeadlineExceeded) -> True
+            (Publication.NativeUnavailable; Publication.SourceChanged; Publication.PullRequestChanged; Publication.StateChanged; Publication.GitHubFailure; Publication.PushFailed; Publication.ProtocolFailure; Publication.DeadlineExceeded) -> True
     now <- Time.currentTime
     recent <- Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.issue_fix_runs WHERE id = #{fid} AND created_at > #{addUTCTime (-3 * nominalDay) now})|]
     when (retryable skip && recent) $ Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 3600 now) (Jobs.PublishFix pid fid)
+
+
+-- | Rewrites a fix pull request opened in an older format, open or closed, with the current title, labels and
+-- description, keeping what other tools appended, and asks for an open one's proof review. A pull request
+-- already current is left alone, and a review is asked for only once.
+refreshFixPullRequest :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
+refreshFixPullRequest pid fid = do
+  cfg <- (.config) <$> ask @AuthContext
+  outcome <- runExceptT do
+    published <- fixPublication pid fid
+    let repo = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
+        (artifacts, explanation) = Fixes.completedFixContents published.completed
+        github :: Eff ATBackgroundEffects (Either Text a) -> ExceptT PublishSkip ATBackgroundCtx a
+        github = ExceptT . firstF RepositoryUnreadable
+    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing published.installation
+    access <- github $ Git.getRepositoryAccess conn repo
+    target <- hoistEither $ bimap PublicationFailed Publication.publication $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
+    prs <- github $ Git.githubJson @[Git.PublicationPullRequest] conn repo ("/pulls?state=all&head=" <> published.run.setup.owner <> ":" <> target.branch)
+    for_ [(pr, current) | pr <- prs, let { current = T.replace "\r\n" "\n" (fromMaybe "" pr.body) }, Artifacts.fixMarker artifacts.result explanation `elem` lines current] \(pr, current) -> do
+      let number = fromIntegral pr.number
+      when (pr.state == Git.Open) $ askForProof pid fid published number
+      unless (Artifacts.ownsBody target.description current) do
+        github $ Git.addLabels conn repo number target.labels
+        github $ Git.editPullRequest conn repo number Git.PullRequestEdit{state = Nothing, title = Just target.title, body = Just $ T.intercalate "\n\n" (target.description : filter (not . T.null) [Artifacts.appendedBody current])}
+  whenLeft_ outcome \skip -> Log.logAttention "Fix pull request was not refreshed" (pid, fid, show @Text skip)
+
+
+-- | What publishing or refreshing a fix's pull request reads first: its owner's authorized fix, the issue it
+-- fixes, its code mapping and the App installation's token.
+data FixPublication = FixPublication {owner :: Projects.UserId, completed :: Fixes.CompletedFix, run :: Fixes.Run Fixes.Progress, issue :: Artifacts.FixedIssue, mapping :: CodeContext.CodeMapping, installation :: Text}
+
+
+fixPublication :: Projects.ProjectId -> Fixes.FixId -> ExceptT PublishSkip ATBackgroundCtx FixPublication
+fixPublication pid fid = do
+  cfg <- (.config) <$> lift (ask @AuthContext)
+  owner <- ExceptT $ maybeToRight NotPublishable <$> Fixes.jobOwner pid fid
+  completed <- ExceptT $ maybeToRight NotPublishable <$> Fixes.publicationForUser pid fid owner
+  run <- ExceptT $ first (const NotPublishable) . (>>= maybeToRight Fixes.Unavailable) <$> Fixes.getRun pid fid
+  issue <- ExceptT $ maybeToRight NotPublishable <$> Fixes.fixedIssue pid run.issueId
+  mapping <- ExceptT $ maybeToRight MappingRemoved . find ((== run.setup.mappingId) . (.id)) <$> CodeContext.getCodeMappings pid
+  FixPublication owner completed run issue mapping <$> ExceptT (first TokenUnavailable <$> GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId))
+
+
+-- | Asks once for a fix pull request's proof and impact review, focused on the issue it fixes. An open pull
+-- request the review queue refuses is logged: its repository has no review grant for the installation.
+askForProof :: Projects.ProjectId -> Fixes.FixId -> FixPublication -> Int -> ExceptT PublishSkip ATBackgroundCtx ()
+askForProof pid fid published number = do
+  let setup = published.run.setup
+      (owner, repo) = (T.toLower setup.owner, T.toLower setup.repo)
+      focus = "Monoscope opened this pull request to fix the issue \"" <> T.take 300 published.issue.title <> "\". Reproduce that behaviour on the merge base and prove it fixed on this branch."
+  unlessM (lift $ Reviews.askedFor owner repo number) do
+    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing published.installation
+    pr <- ExceptT $ first RepositoryUnreadable <$> Git.getPullRequest conn (Git.RepoRef setup.owner setup.repo "") number
+    let event = Reviews.pullRequestEvent owner repo setup.installationId number pr
+    reception <- lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just focus)) event
+    when (reception == Reviews.NotReviewable && event.state /= Reviews.Closed) $ lift $ Log.logAttention "Fix pull request is not reviewable" (pid, fid, number)
 
 
 -- | Why a verified fix has no pull request yet. 'NotPublishable': no longer an approved fix its owner can see.

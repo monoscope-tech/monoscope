@@ -349,6 +349,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     PublishFix pid fid -> do
       github <- liftIO $ findExecutable "gh"
       Publication.runGitPublicationReal (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
+    RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
     RepositorySyncTick scheduled -> unlessStale scheduled 300 do

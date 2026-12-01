@@ -1,11 +1,11 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), prMedia, fixMarker, mediaMarker, mediaImage, mediaUrl, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
+module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
 
 import Conduit (runConduit, (.|))
 import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
-import Data.Char (isHexDigit)
+import Data.Char (isHexDigit, isLower, toLower)
 import Data.Conduit.Combinators qualified as CC
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Explanation qualified as Media
@@ -26,6 +26,7 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process.Typed (nullStream, proc, readProcessStdout_, setStderr, setStdin)
+import Text.Slugify (slugify)
 import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout qualified as Timeout
 import Utils (countNoun, fmtDate)
@@ -34,8 +35,8 @@ import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
 
 
 data Asset = Video | Diagram | Captions | Before | Cause | Change | After
-  deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
-  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "" Asset
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (AE.ToJSON, FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "" Asset
 
 
 -- | The issue a fix closes, as its pull request summarises it.
@@ -143,7 +144,7 @@ runAgentArtifactsReal ctx = interpret_ \case
       pure
         [ ("description.md", encodeUtf8 description)
         , ("evidence.json", AE.encode $ AE.object ["result" AE..= result, "explanation" AE..= explanation])
-        , ("PUBLISHING.md", "This private package is prepared for review; it has not been published.\n\nOnly the retained regression comparison is verified here. Repository review and required checks still apply.\n\nNative uploads need a GitHub CLI with --attach and a supported upload credential. Most GitHub App tokens are unsupported. With the verified candidate already on the PR branch, use:\n\n    gh pr edit PR_NUMBER --repo OWNER/REPO --body-file description.md --attach before.png --attach after.png\n\nThe before and after stills will be copied to GitHub. The video, captions and diagram remain in this package and the authenticated player.\n")
+        , ("PUBLISHING.md", "This private package is prepared for review; it has not been published.\n\nOnly the retained regression comparison is verified here. Repository review and required checks still apply.\n\nWith the verified candidate already on the PR branch, use:\n\n    gh pr edit PR_NUMBER --repo OWNER/REPO --body-file description.md\n\nThe media stay in this package and the authenticated player.\n")
         ]
 
 
@@ -158,7 +159,7 @@ publicationDescription issue result explanation origin = do
       short = T.take 7 . revisionText
   pure
     $ unlines
-    $ [ "### Fixes [" <> plain issue.title <> "](<" <> project <> "/issues/" <> result.issueId.toText <> ">)"
+      [ "### Fixes [" <> plain issue.title <> "](<" <> project <> "/issues/" <> result.issueId.toText <> ">)"
       , T.intercalate " · " $ ["**" <> plain issue.severity <> "**"] <> ["`" <> clean service <> "`" | Just service <- [issue.service]] <> [countNoun issue.affected "affected request" | issue.affected > 0] <> ["first seen " <> fmtDate "%b %-e, %Y" issue.firstSeen]
       , ""
       , "**Likely cause:** " <> plain result.rootCause
@@ -169,49 +170,77 @@ publicationDescription issue result explanation origin = do
       , "| :-- | :-- | :-- |"
       , "| Regression test | ❌ Fails | ✅ Passes |"
       , ""
-      , "[Watch the walkthrough and open the verification evidence](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
+      , "**Proof:** Monoscope's proof and impact review of this pull request posts below, recording the behaviour on the base branch and on this one. [Verification evidence and walkthrough](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
       , ""
+      , fixMarker result explanation
       ]
-    <> concat [[mediaImage asset (assetFile asset), ""] | asset <- prMedia]
-    <> [fixMarker result explanation]
+
+
+-- | A conventional-commit title scoped to the issue's service. The subject's first word is lowercased unless it
+-- is a name, such as an acronym or a camel-cased identifier.
+--
+-- >>> publicationTitle (Just "Talstack API") "Handle WorkOS email_not_available as non-fatal."
+-- "fix(talstack-api): handle WorkOS email_not_available as non-fatal"
+-- >>> map (publicationTitle Nothing) ["WorkOS errors no longer fail invites", "  "]
+-- ["fix: WorkOS errors no longer fail invites","fix: "]
+publicationTitle :: Maybe Text -> Text -> Text
+publicationTitle service summary = "fix" <> foldMap (\s -> "(" <> s <> ")") scope <> ": " <> T.take 72 subject
+  where
+    scope = guarded (not . T.null) . slugify =<< service
+    trimmed = T.dropWhileEnd (== '.') $ unwords $ words summary
+    subject = case T.uncons trimmed of
+      Just (c, rest) | T.all isLower (T.takeWhile (/= ' ') rest) -> T.cons (toLower c) rest
+      _ -> trimmed
+
+
+-- | The label that carries an issue's severity onto its fix's pull request.
+severityLabel :: FixedIssue -> Text
+severityLabel issue = "severity: " <> T.toLower issue.severity
+
+
+-- | The branch a fix candidate's pull request is opened from. A pull request from one is reviewed even as a draft.
+fixBranch :: Agent.FixResult -> Text
+fixBranch result = fixBranchPrefix <> result.projectId.toText <> "/" <> result.runId.toText <> "/" <> result.candidateId.toText
+
+
+fixBranchPrefix :: Text
+fixBranchPrefix = "monoscope/fix/"
 
 
 -- | Identifies the pull request Monoscope opened for this fix candidate.
 fixMarker :: Agent.FixResult -> Agent.Explanation -> Text
-fixMarker result explanation = "<!-- monoscope-fix project=" <> result.projectId.toText <> " run=" <> result.runId.toText <> " candidate=" <> result.candidateId.toText <> " source=" <> explanation.source <> " -->"
+fixMarker result explanation = fixMarkerPrefix <> "project=" <> result.projectId.toText <> " run=" <> result.runId.toText <> " candidate=" <> result.candidateId.toText <> " source=" <> explanation.source <> " -->"
 
 
--- | The stills a fix's pull request shows, in order, each below its 'mediaMarker'.
-prMedia :: [Asset]
-prMedia = [Before, After]
+fixMarkerPrefix :: Text
+fixMarkerPrefix = "<!-- monoscope-fix "
 
 
-mediaMarker :: Agent.Explanation -> Asset -> Text
-mediaMarker explanation asset = "<!-- monoscope-fix-media:" <> toUrlPiece asset <> ":" <> fromMaybe "" (Map.lookup (assetFile asset) explanation.files) <> " -->"
-
-
--- | A still's Markdown line pointing at @target@, under a visible label (GitHub never shows alt text),
--- and the target back out of one.
+-- | A pull request body Monoscope wrote: its own text first, unchanged. Other tools on the repository
+-- (review bots, CI footers) append below it, which a whole-body comparison refused (talstack #740, 2026-11-27).
 --
--- >>> mediaUrl Before (mediaImage Before "https://example.com/a.png")
--- Just "https://example.com/a.png"
--- >>> mediaUrl After (mediaImage Before "https://example.com/a.png")
--- Nothing
-mediaImage :: Asset -> Text -> Text
-mediaImage asset target = imagePrefix asset <> target <> ")"
-
-
-mediaUrl :: Asset -> Text -> Maybe Text
-mediaUrl asset = T.stripPrefix (imagePrefix asset) >=> T.stripSuffix ")"
-
-
-imagePrefix :: Asset -> Text
-imagePrefix asset = "**" <> name <> "** · " <> detail <> "<br>![" <> name <> "]("
+-- >>> map (ownsBody "fix\n\nmedia") ["fix\n\nmedia", "fix\r\n\r\nmedia\n\n<!-- bot footer -->", "fix\n\nmediaX", "fix\n\nedited", ""]
+-- [True,True,False,False,False]
+ownsBody :: Text -> Text -> Bool
+ownsBody expected actual = maybe False (\rest -> T.null rest || "\n" `T.isPrefixOf` rest) $ T.stripPrefix (normalized expected) (normalized actual)
   where
-    (name, detail) = case asset of
-      Before -> ("Before", "the regression fails on the base branch")
-      After -> ("After", "the same regression passes on this branch")
-      (Video; Diagram; Captions; Cause; Change) -> (assetFile asset, "")
+    normalized = T.strip . T.replace "\r\n" "\n"
+
+
+-- | What other tools appended below Monoscope's part of a fix PR body: after its fix marker and any media
+-- blocks an older format added.
+--
+-- >>> let old = "fix\n<!-- monoscope-fix run=r -->\n\n<!-- monoscope-fix-media:video:a -->\nhttps://v\n\n<!-- monoscope-fix-media:diagram:b -->\n![Reproduction](https://d)"
+-- >>> map appendedBody [old <> "\n\n---\nShow it working", "fix\n<!-- monoscope-fix run=r -->\n\n<!-- bot footer -->", old, "no marker"]
+-- ["---\nShow it working","<!-- bot footer -->","",""]
+appendedBody :: Text -> Text
+appendedBody body = T.strip $ unlines $ skipMedia $ fromMaybe [] $ viaNonEmpty last [drop (i + 1) rows | (i, row) <- zip [0 :: Int ..] rows, fixMarkerPrefix `T.isPrefixOf` row]
+  where
+    rows = lines $ T.replace "\r\n" "\n" body
+    blank = T.null . T.strip
+    skipMedia remaining = case dropWhile blank remaining of
+      marker : rest | "<!-- monoscope-fix-media:" `T.isPrefixOf` marker -> skipMedia $ drop 1 $ dropWhile blank rest
+      rest -> rest
 
 
 -- | Model-authored text, escaped for Markdown and defanged so it cannot link, mention or embed.

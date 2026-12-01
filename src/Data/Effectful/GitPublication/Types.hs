@@ -1,4 +1,4 @@
-module Data.Effectful.GitPublication.Types (Stage (..), Failure (..), Authorization (..), MediaUrls (..), Receipt (..), Visibility (..), PullState (..)) where
+module Data.Effectful.GitPublication.Types (Credential (..), credentialToken, Stage (..), Failure (..), Authorization (..), Receipt (..), Visibility (..), PullState (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.CodeReview.Types (Revision)
@@ -7,12 +7,21 @@ import Pkg.Git (PullState (..), Visibility (..))
 import Relude
 
 
-data Stage = Prepare | Discover | Branch | Create | AttachBefore | AttachAfter | Complete
+-- | Who opens a fix's pull request: a person's token, which makes them its author, or the App installation's,
+-- which GitHub reports no repository role.
+data Credential = Personal Text | Installation Text
+
+
+credentialToken :: Credential -> Text
+credentialToken = \case Personal token -> token; Installation token -> token
+
+
+data Stage = Prepare | Discover | Branch | Create | Complete
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Stage
 
 
-data Failure = InvalidRequest | IdentityChanged | AccessRevoked | PathChanged | NativeUnavailable | SourceChanged | VisibilityChanged | PullRequestChanged | UploadUncertain | StateChanged | GitHubFailure | PushFailed | NotConfigured | ProtocolFailure | DeadlineExceeded | InvalidReceipt
+data Failure = InvalidRequest | IdentityChanged | AccessRevoked | PathChanged | NativeUnavailable | SourceChanged | VisibilityChanged | PullRequestChanged | StateChanged | GitHubFailure | PushFailed | NotConfigured | ProtocolFailure | DeadlineExceeded | InvalidReceipt
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -27,18 +36,15 @@ data Authorization = Authorization
   , targetBranch :: Text
   , repo :: Text
   , visibility :: Visibility
+  , title :: Text
   , description :: Text
+  , labels :: [Text]
   , stage :: Stage
   }
   deriving stock (Eq, Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data MediaUrls = MediaUrls {before :: Text, after :: Text}
-  deriving stock (Eq, Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
-
-
-data Receipt = Receipt {number :: Word64, url :: Text, head :: Revision, source :: Text, mediaSha256 :: Text, assets :: MediaUrls, draft :: Bool, state :: PullState}
+data Receipt = Receipt {number :: Word64, url :: Text, head :: Revision, source :: Text, mediaSha256 :: Text, draft :: Bool, state :: PullState}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
