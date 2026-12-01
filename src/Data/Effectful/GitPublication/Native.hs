@@ -132,7 +132,7 @@ publish store executable credential artifacts explanation context authorize = do
           let checkout = artifactCheckout verifiedArtifacts
           permit Discover
           access
-          matches <- concat <$> (pages (endpoint <> "/pulls?state=all&head=" <> encoded (T.takeWhile (/= '/') context.repo <> ":" <> context.branch) <> "&per_page=100") :: ExceptT Failure IO [[PullNumber]])
+          matches <- concat <$> (pages (endpoint <> "/pulls?state=all&head=" <> encoded (T.takeWhile (/= '/') context.repo <> ":" <> context.branch) <> "&per_page=100") :: ExceptT Failure IO [[Git.PullNumber]])
           existing <- case matches of [] -> pure Nothing; [pr] -> Just <$> fetch pr.number; _ -> throwE PullRequestChanged
           ensure StateChanged $ case journal.state of Prepared -> True; Draft n -> fmap (.number) existing == Just n; Finished n -> fmap (.number) existing == Just n
           pr <- case existing of
@@ -162,11 +162,6 @@ publish store executable credential artifacts explanation context authorize = do
     permit stage = ExceptT $ authorize stage
     ensure failure = flip unless $ throwE failure
     normalized = T.strip . T.replace "\r\n" "\n"
-
-
-newtype PullNumber = PullNumber {number :: Word64}
-  deriving stock (Generic)
-  deriving anyclass (AE.FromJSON)
 
 
 newtype Object = Object {sha :: Text}

@@ -2802,8 +2802,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
           pure
             $ Just
             $ if
-              | "/pulls?state=all" `T.isInfixOf` url -> AE.toJSON ([AE.object ["number" AE..= (7 :: Int), "html_url" AE..= opened.url, "body" AE..= body, "state" AE..= ("open" :: Text), "draft" AE..= True, "merged" AE..= False, "head" AE..= side (Fixes.revisionText result.head), "base" AE..= side (Fixes.revisionText base)]] :: [AE.Value])
-              | "/pulls/7" `T.isSuffixOf` url -> pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1
+              -- GitHub's pull request list omits @merged@; only a single pull request carries it.
+              | "/pulls?state=all" `T.isInfixOf` url -> AE.toJSON ([AE.object ["number" AE..= (7 :: Int), "html_url" AE..= opened.url, "body" AE..= body, "state" AE..= ("open" :: Text), "draft" AE..= True, "merged_at" AE..= AE.Null, "head" AE..= side (Fixes.revisionText result.head), "base" AE..= side (Fixes.revisionText base)]] :: [AE.Value])
+              | "/pulls/7" `T.isSuffixOf` url -> AE.object ["number" AE..= (7 :: Int), "html_url" AE..= opened.url, "body" AE..= body, "state" AE..= ("open" :: Text), "draft" AE..= True, "merged" AE..= False, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:00:00Z" :: Text), "head" AE..= side (Fixes.revisionText result.head), "base" AE..= side (Fixes.revisionText base)]
               | otherwise -> AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]
         edits calls = [edit | (url, sent) <- calls, any (`T.isSuffixOf` url) ["/pulls/7", "/issues/7/labels"], Just edit <- [AE.decode @AE.Value sent]]
     -- Older fix PRs were never asked for a review.

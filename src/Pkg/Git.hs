@@ -71,6 +71,7 @@ module Pkg.Git (
   PublicationRef (..),
   PublicationPullRequest (..),
   githubJson,
+  PullNumber (..),
   getRepositoryAccess,
   getPublicationPullRequest,
   getPullRequest,
@@ -726,6 +727,12 @@ newtype RepositoryPermissions = RepositoryPermissions {push :: Bool}
 data RepositoryAccess = RepositoryAccess {fullName :: Text, visibility :: Visibility, permissions :: RepositoryPermissions}
   deriving stock (Generic)
   deriving (AE.FromJSON) via DAE.Snake RepositoryAccess
+
+
+-- | A pull request as GitHub's list endpoint names it; the list omits fields a fetched pull request carries.
+newtype PullNumber = PullNumber {number :: Word64}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
 
 
 newtype PublicationRepository = PublicationRepository {fullName :: Text}
