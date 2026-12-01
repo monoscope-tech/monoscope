@@ -10,6 +10,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isDigit)
 import Data.Default (def)
+import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Outcome (..), Start (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
@@ -21,7 +22,7 @@ import Data.Effectful.GitPublication qualified as Publication
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as LLM
 import Data.Effectful.Wreq qualified as HTTP
-import Data.List.Extra (lookup, nubOrd)
+import Data.List.Extra (nubOrd)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.OpenApi.Schema.Validation qualified as Schema
@@ -450,7 +451,7 @@ requestReview request = runErrorNoCallStack @Text do
   conn <- orThrow $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing token
   let ref = Git.RepoRef request.owner request.repo ""
   writer <- orThrow =<< Git.canWrite conn ref request.ask.login
-  let acknowledge reaction = whenLeftM_ (Git.reactToComment conn ref request.ask.commentId reaction) $ Log.logAttention "Could not acknowledge a PR review ask" . (request.owner,request.repo,request.number,)
+  let acknowledge reaction = whenLeftM_ (Git.reactToComment conn ref request.commentId reaction) $ Log.logAttention "Could not acknowledge a PR review ask" . (request.owner,request.repo,request.number,)
       -- No new run: the latest finished review's comment is redrawn with or without the dismissal.
       dismissal who =
         Reviews.setDismissal request who >>= \case
@@ -1318,12 +1319,6 @@ renderReview host run audience result =
         <> ")"
 
 
--- | Model-authored text, escaped for Markdown and defanged so it cannot link, mention or embed.
-plain, clean :: Text -> Text
-plain = T.concatMap (\c -> (if c `elem` ("\\*_|#!" :: String) then "\\" else "") <> one c) . clean
-clean = T.replace "://" ":／／" . T.map (\c -> fromMaybe c $ lookup c ([('[', '［'), (']', '］'), ('@', '＠'), ('<', '‹'), ('>', '›'), ('`', '\''), ('\n', ' '), ('\r', ' ')] :: [(Char, Char)]))
-
-
 -- | Identifies the project's review comment among the app's comments on a pull request.
 reviewMarker :: Reviews.ReviewRun -> Text
 reviewMarker run = "<!-- monoscope-impact:" <> run.projectId.toText <> " -->"
@@ -1533,7 +1528,7 @@ data AutofixSkip = RepositoryUnreachable CodeContext.SnippetError | HeadUnavaila
 
 
 -- | Opens a verified fix's draft pull request. A personal GitHub token connected to the project uploads
--- the video and diagram to GitHub; tokens that cannot push are skipped, and without one the App
+-- the before and after stills to GitHub; tokens that cannot push are skipped, and without one the App
 -- installation opens it with links to Monoscope-signed copies. The issue's timeline records the PR once.
 publishIssueFix :: Projects.ProjectId -> Fixes.FixId -> Eff (Publication.GitPublication ': ATBackgroundEffects) ()
 publishIssueFix pid fid = do
@@ -1543,6 +1538,7 @@ publishIssueFix pid fid = do
     owner <- ExceptT $ maybeToRight NotPublishable <$> Fixes.jobOwner pid fid
     completed <- ExceptT $ maybeToRight NotPublishable <$> Fixes.publicationForUser pid fid owner
     run <- ExceptT $ first (const NotPublishable) . (>>= maybeToRight Fixes.Unavailable) <$> Fixes.getRun pid fid
+    issue <- ExceptT $ maybeToRight NotPublishable <$> Fixes.fixedIssue pid run.issueId
     mapping <- ExceptT $ maybeToRight MappingRemoved . find ((== run.setup.mappingId) . (.id)) <$> CodeContext.getCodeMappings pid
     accounts <- lift $ GitSync.getGitHubCredentials pid
     personal <-
@@ -1552,17 +1548,25 @@ publishIssueFix pid fid = do
           (Nothing; Just GitSync.AppInstallation{}) -> Nothing
     installation <- ExceptT $ first TokenUnavailable <$> GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
     let signed asset = hostPath cfg.hostUrl $ fixMediaPath pid fid asset $ Widget.signWidgetUrl ctx.config.apiKeyEncryptionSecretKey pid (Fixes.fixMediaSignedPath fid asset)
-        linked = Publication.installationCredential installation $ Publication.MediaUrls (signed Artifacts.Video) (signed Artifacts.Cause)
+        linked = Publication.installationCredential installation $ Publication.MediaUrls (signed Artifacts.Before) (signed Artifacts.After)
         authorize _ = maybe (Left Publication.AccessRevoked) (const $ Right ()) <$> Fixes.publicationForUser pid fid owner
         record (receipt :: Publication.Receipt) =
           Right () <$ do
             let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
-            unlessM (Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|])
-              $ Issues.logIssueActivity pid run.issueId Issues.IELinked (Just owner) (Just link)
+            unlessM (Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|]) do
+              Issues.logIssueActivity pid run.issueId Issues.IELinked (Just owner) (Just link)
+              -- A fix PR opens as a draft, which automatic reviews skip, so it asks for its proof and impact review once.
+              let number = fromIntegral receipt.number
+                  focus = "Monoscope opened this pull request to fix the issue " <> show issue.title <> ". Reproduce that behaviour on the merge base and prove it fixed on this branch."
+              queued <- runExceptT do
+                conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing installation
+                pr <- ExceptT $ Git.getPullRequest conn (Git.RepoRef run.setup.owner run.setup.repo "") number
+                lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just $ T.take 500 focus)) $ Reviews.pullRequestEvent (T.toLower run.setup.owner) (T.toLower run.setup.repo) run.setup.installationId number pr
+              unless (queued `elem` [Right Reviews.RunQueued, Right Reviews.JoinedRun]) $ Log.logAttention "Fix PR review was not queued" (pid, fid, receipt.url, show @Text queued)
         publishWith (token, credential) = runExceptT do
           conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing token
           access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn (Git.RepoRef run.setup.owner run.setup.repo mapping.ref)
-          request <- hoistEither $ first PublicationFailed $ Publication.requestFor completed mapping.ref access.visibility cfg.hostUrl
+          request <- hoistEither $ first PublicationFailed $ Publication.requestFor issue completed mapping.ref access.visibility cfg.hostUrl
           ExceptT $ first PublicationFailed <$> Publication.publishFix request credential authorize record
         attempt = \case
           [] -> pure $ Left NotPublishable

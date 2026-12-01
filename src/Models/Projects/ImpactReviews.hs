@@ -196,15 +196,16 @@ data Command = Review | Prove | Setup | Dismiss | Restore
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Command
 
 
--- | A member's @\@monoscope@ comment. Its focus is untrusted guidance for the agent.
-data Ask = Ask {login :: Text, commentId :: Int64, command :: Command, focus :: Maybe Text}
+-- | A request for a review: a member's @\@monoscope@ comment, or Monoscope's own for the fix pull requests
+-- it opens. Its focus is untrusted guidance for the agent.
+data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (HI.DecodeValue, HI.EncodeValue) via Aeson Ask
 
 
 -- | A verified ask whose head revision is still unknown: comment deliveries carry no PR head.
-data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, ask :: Ask}
+data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, commentId :: Int64, ask :: Ask}
 
 
 newtype Repository = Repository {fullName :: Text}
@@ -298,7 +299,7 @@ decodeComment body = do
   unless (isJust event.issue.pullRequest) $ Left NotAnAsk
   unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` ["OWNER", "MEMBER", "COLLABORATOR"]) $ Left UntrustedAuthor
   (command, focus) <- maybeToRight NotAnAsk $ parseAsk comment.body
-  pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, ask = Ask{login = comment.user.login, commentId = comment.id, command, focus}}
+  pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, commentId = comment.id, ask = Ask{login = comment.user.login, command, focus}}
 
 
 -- | The first @\@monoscope@ command in a comment, and any focus written after it.
@@ -325,7 +326,7 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" body
 
 -- | Grant resolution, receipt, and odd-job insertion are one statement. An
 -- out-of-order delivery cannot replace a newer head, and duplicates queue once.
--- A closure, or a draft in a mode that skips drafts, supersedes the revision's run;
+-- A closure supersedes the revision's run; a draft in a mode that skips drafts supersedes it unless it was asked for;
 -- an ask queues in every mode, replaces a finished run of the same revision and joins a queued one.
 -- A queued review queues its workspace build unless one for the same project, repository and base waits;
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
@@ -359,7 +360,7 @@ receiveEvent request event =
       result = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
       -- An ask answers below itself, so it does not reuse the comment an earlier review of this head updated.
       progress_comment_id = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.progress_comment_id END
-    WHERE EXCLUDED.state = #{Superseded} OR projects.pr_review_runs.state = #{Superseded}
+    WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id
   ), prior AS (
@@ -619,7 +620,7 @@ queueSetupRun run =
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
             AND (r.state IN (#{Queued}, #{Reviewing}) OR r.finished_at > now() - interval '24 hours'))
     ), queued AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" 0 Setup Nothing}, error = NULL
+      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
       WHERE id = #{run.id} AND state = #{Completed} AND EXISTS (SELECT 1 FROM needed) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 

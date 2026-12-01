@@ -143,7 +143,8 @@ issueFixPackageH pid fid request send = do
     then liftIO $ send $ Wai.responseLBS H.status405 ((Header.hAllow, "GET, HEAD") : headers) ""
     else do
       origin <- (.config.hostUrl) <$> Effectful.Reader.Static.ask @AuthContext
-      archive <- either (const $ throwError err503{errHeaders = [(Header.hCacheControl, "private, no-store")]}) (pure . Artifacts.archiveBytes) =<< Artifacts.packageFixMedia result explanation origin
+      issue <- maybe (throwError err404{errHeaders = [(Header.hCacheControl, "private, no-store")]}) pure =<< IssueFixes.fixedIssue pid result.issueId
+      archive <- either (const $ throwError err503{errHeaders = [(Header.hCacheControl, "private, no-store")]}) (pure . Artifacts.archiveBytes) =<< Artifacts.packageFixMedia issue result explanation origin
       void $ issueFixForViewer pid fid session
       liftIO $ send $ Wai.responseLBS H.status200 (headers <> [(Header.hContentType, "application/x-tar"), (Header.hContentDisposition, "attachment; filename=publication.tar"), (Header.hContentLength, encodeUtf8 $ show $ LBS.length archive)]) $ if Wai.requestMethod request == H.methodHead then "" else archive
 

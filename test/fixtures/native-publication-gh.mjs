@@ -21,8 +21,8 @@ else if (args[0] === 'pr' && args[1] === 'edit') {
   const asset = value('--attach'), name = basename(asset), body = readFileSync(value('--body-file'), 'utf8');
   assert.ok(statSync(asset).isFile() && statSync(asset).size > 0);
   if (mode === 'uncertain') process.exit(1);
-  const video = name === 'explanation.mp4', url = 'https://github.com/user-attachments/assets/00000000-0000-4000-8000-00000000000' + (video ? '1' : '2');
-  state.pr.body = body.replaceAll(video ? '![](explanation.mp4)' : '(cause.png)', video ? url : '(' + url + ')');
+  const url = 'https://github.com/user-attachments/assets/00000000-0000-4000-8000-00000000000' + (name === 'before.png' ? '1' : '2');
+  state.pr.body = body.replaceAll('(' + name + ')', '(' + url + ')');
   (state.writes ??= []).push(name); save();
   if (mode === 'after-attachment') process.exit(1);
   console.log('updated');
