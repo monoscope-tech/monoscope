@@ -330,6 +330,7 @@ extra-source-files:
     test/fixtures/github-app-test.pem
     test/fixtures/impact-review-agent.mjs
     test/fixtures/issue-fix-agent.mjs
+    test/fixtures/kafka-delivery-broker.py
     test/fixtures/native-checkout-agent.mjs
     test/fixtures/native-child-lifetime.mjs
     test/fixtures/native-publication-gh.mjs

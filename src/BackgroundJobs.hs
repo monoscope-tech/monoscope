@@ -53,6 +53,7 @@ import Deriving.Aeson qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Concurrent qualified as EC
 import Effectful.Concurrent.Async (concurrently_, forConcurrently, forConcurrently_, race)
+import Effectful.Error.Static (runErrorNoCallStack)
 import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
@@ -68,7 +69,6 @@ import Kafka.Consumer qualified as KC
 import Kafka.Consumer.Types (ConsumerGroupId (..), Offset (..), PartitionOffset (..), TopicPartition (..))
 import Kafka.Metadata qualified as KM
 import Kafka.Producer (KafkaProducer)
-import Kafka.Producer qualified as KProd
 import Kafka.Types (Millis (..), TopicName (..))
 import Kafka.Types qualified as KT
 import Langchain.DocumentLoader.Core qualified
@@ -134,6 +134,7 @@ import Pkg.Metrics qualified as Metrics
 import Pkg.OnboardingInstrument qualified as OnboardingInstrument
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.Queue (getOrInitKafkaProducer, kafkaSaslExtraProps)
+import Pkg.Queue qualified as Queue
 import Pkg.SchemaLearning (SummaryDoc (..))
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.UsageTelemetry qualified as UsageTelemetry
@@ -1412,10 +1413,6 @@ topicInflow producer timeout sinceMs topic isParking = do
 runParkingReplay :: Config.AuthContext -> Int -> ATBackgroundCtx Int
 runParkingReplay authCtx cap = do
   let cfg = authCtx.config
-      parking = cfg.kafkaDeadLetterTopic <> "-parking"
-      -- Give exhausted messages a fresh retry budget: the tiered replay keys off
-      -- these, so leaving them would re-park immediately.
-      dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"] :: [ByteString]
       props =
         KC.brokersList (map KC.BrokerAddress cfg.kafkaBrokers)
           <> KC.groupId (ConsumerGroupId (cfg.kafkaGroupId <> "_parking_redrive"))
@@ -1425,43 +1422,7 @@ runParkingReplay authCtx cap = do
           <> KC.extraProp "max.partition.fetch.bytes" "125829120" -- 120 MiB (must fit the largest re-driven parking message)
           <> KC.extraProp "fetch.max.bytes" "125829120" -- 120 MiB
           <> KC.extraProp "receive.message.max.bytes" "167772160" -- 160 MiB socket buffer (> fetch.max.bytes)
-      sub = KC.topics [TopicName parking] <> KC.offsetReset KC.Earliest
-  producer <- liftIO $ getOrInitKafkaProducer cfg
-  liftIO
-    $ bracket (KC.newConsumer props sub) (either (const pass) (void . KC.closeConsumer))
-    $ \case
-      Left e -> fail ("parking-redrive consumer: " <> toString (show e))
-      Right c -> do
-        -- Flush the async producer BEFORE committing, so a committed parking
-        -- offset always implies the republished message was delivered (never
-        -- consume-and-lose). A produce error aborts before committing, so the
-        -- un-acked message is re-read next run (idempotent via UUIDv5 dedup).
-        let commit = KProd.flushProducer producer >> void (KC.commitAllOffsets KC.OffsetCommit c)
-            go n misses
-              | n >= cap = pure n
-              | misses >= 3 = pure n -- 3 consecutive empty/transient polls ⇒ drained
-              | otherwise =
-                  KC.pollMessage c (KT.Timeout 5000) >>= \case
-                    Left _ -> go n (misses + 1)
-                    Right rec -> do
-                      let out = filter ((`notElem` dropHdrs) . fst) (KT.headersToList (KC.crHeaders rec))
-                      KProd.produceMessage
-                        producer
-                        KProd.ProducerRecord
-                          { KProd.prTopic = TopicName cfg.kafkaDeadLetterTopic
-                          , KProd.prPartition = KProd.UnassignedPartition
-                          , KProd.prKey = KC.crKey rec
-                          , KProd.prValue = KC.crValue rec
-                          , KProd.prHeaders = KT.headersFromList out
-                          }
-                        >>= \case
-                          Just err -> fail ("parking-redrive produce failed (offsets not advanced): " <> toString (show err))
-                          Nothing -> do
-                            when (n `mod` 200 == 199) commit
-                            go (n + 1) 0
-        moved <- go 0 0
-        commit
-        pure moved
+  either throwIO pure =<< runErrorNoCallStack @KT.KafkaError (Queue.runParkingReplayWith (getOrInitKafkaProducer cfg) props cfg.kafkaDeadLetterTopic cap)
 
 
 -- | Retry a Hasql action on deadlock up to 2 times with 50ms/100ms backoff.
