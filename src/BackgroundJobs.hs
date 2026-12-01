@@ -1,16 +1,14 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (notifyPlanChange, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM.TBQueue (isFullTBQueue, readTBQueue, writeTBQueue)
 import Control.Exception qualified as CE
 import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _1, _3)
 import Control.Monad.Except (throwError)
-import Control.Monad.Extra (whileM)
 import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AL
@@ -54,7 +52,7 @@ import Database.PostgreSQL.Simple.Types (QualifiedIdentifier (..))
 import Deriving.Aeson qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Concurrent qualified as EC
-import Effectful.Concurrent.Async (concurrently, concurrently_, forConcurrently, forConcurrently_, race)
+import Effectful.Concurrent.Async (concurrently_, forConcurrently, forConcurrently_, race)
 import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
@@ -88,6 +86,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (compileAlertSql, monitorToInput)
+import Models.Apis.Monitors (monitorStatus)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PatternMerge qualified as PatternMergeDB
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
@@ -98,6 +97,7 @@ import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
+import Models.Projects.OnboardingInstrument qualified as InstrumentRuns
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
@@ -121,7 +121,7 @@ import Pkg.AI qualified as AI
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe, withPgHeartbeat)
 import Pkg.Drain qualified as Drain
 import Pkg.EmailTemplates qualified as ET
 import Pkg.ErrorFingerprint qualified as EF
@@ -153,7 +153,7 @@ import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInst
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
-import UnliftIO.Exception (bracket, catch, finally, throwIO, try, tryAny, withException)
+import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
 import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, toXXHash, truncateHour, usageSettleTime, usageWindowStart)
 import Web.Links
 
@@ -220,11 +220,11 @@ enqueueAIRoutine ctx routineId at = enqueueAt ctx at [Jobs.AIRoutineRun routineI
 
 -- | URL for a project's main view.
 projectUrl :: Config.AuthContext -> Projects.ProjectId -> Text
-projectUrl ctx pid = hostPath ctx.env.hostUrl $ urls.homeGet pid
+projectUrl ctx pid = hostPath ctx.config.hostUrl $ urls.homeGet pid
 
 
 issuePageUrl :: Config.AuthContext -> Projects.ProjectId -> Issues.IssueId -> Text
-issuePageUrl ctx pid iid = hostPath ctx.env.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+issuePageUrl ctx pid iid = hostPath ctx.config.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
 
 
 widgetMonitorUrl :: Text -> Monitors.QueryMonitor -> Maybe Text
@@ -237,6 +237,13 @@ widgetMonitorUrl hostUrl monitor = do
 -- | Render a (subject, body) pair and send it to the given address.
 renderAndSend :: Notify.Notify :> es => Text -> (Text, Html ()) -> Eff es ()
 renderAndSend to (subj, html) = sendRenderedEmail to subj (ET.renderEmail subj html)
+
+
+-- | Render a billing notice from the project's title and billing link.
+notifyPlanChange :: (DB es, Notify.Notify :> es) => Config.EnvConfig -> Projects.Project -> (Text -> Text -> (Text, Html ())) -> Eff es ()
+notifyPlanChange cfg project template = do
+  let message = template project.title (hostPath cfg.hostUrl $ urls.manageBillingGet project.id)
+  Projects.usersByProjectId project.id >>= traverse_ (\user -> renderAndSend (CI.original user.email) message)
 
 
 -- | Process a background job - extracted so it can be run with different effect interpreters
@@ -255,7 +262,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         -- Invitees usually have no Auth0 identity yet: send them to /login with
         -- signup + email hints so they land on the sign-up tab, pre-filled.
         let enc = decodeUtf8 . urlEncode True . encodeUtf8
-            inviteUrl = authCtx.env.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc (urls.homeGet projectId)
+            inviteUrl = authCtx.config.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc (urls.homeGet projectId)
         recipients <- Projects.projectEmailRecipients projectId [reciever]
         forM_ recipients \to -> renderAndSend to (ET.projectInviteEmail user.firstName projectTitle' inviteUrl)
     SlackConnectSync pid create -> void $ Integrations.syncProjectSlackConnect authCtx.config pid create Nothing
@@ -288,7 +295,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           let (issueTitle, issuePath) = case issueM of
                 Just issue -> (issue.title, (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing)
                 Nothing -> (err.errorType <> ": " <> err.message, (urls.issues pid).detailHashGet err.hash Nothing Nothing Nothing Nothing Nothing)
-              issueUrl = hostPath authCtx.env.hostUrl issuePath
+              issueUrl = hostPath authCtx.config.hostUrl issuePath
           recipients <- Projects.projectEmailRecipients pid [userEmail]
           forM_ recipients \to -> renderAndSend to (ET.issueAssignedEmail userName project.title issueTitle issueUrl err.errorType err.message)
         -- The error exists but belongs to a different project than the job names. That is
@@ -395,7 +402,17 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     MonoscopeAdminDaily -> runMonoscopeAdminDaily authCtx
     UsageAuditReport -> runUsageAuditReport authCtx
     AdConversion conv -> AdConversions.sendConversion authCtx conv
+    BillingPlanChanged pid change -> whenJustM (Projects.projectById pid) \project ->
+      notifyPlanChange authCtx.config project $ case change of
+        Projects.PlanUpgraded plan -> ET.planUpgradedEmail plan.unPlanName
+        Projects.PlanDowngraded reason -> ET.planDowngradedEmail case reason of
+          Projects.SubscriptionCancelled -> "was cancelled"
+          Projects.SubscriptionExpired -> "has expired"
+          Projects.SubscriptionPaused -> "was paused"
+          Projects.PaymentRefunded -> "payment refunded"
+          Projects.SubscriptionUnpaid -> "is unpaid"
     OnboardingInstrument pid rid -> OnboardingInstrument.runOnboardingInstrument pid rid
+    PublishOnboardingInstrument pid rid plan -> OnboardingInstrument.publishOnboardingInstrument pid rid plan
   where
     investigateIncident pid eventId rootId = do
       acquired <- withXactLease authCtx ("incident-investigation:" <> rootId.toText)
@@ -439,7 +456,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
                     )
                     `withException` \(_ :: SomeException) -> void (Issues.completeRun context $ Issues.FailedResult $ Issues.RunFailure "Incident investigation worker stopped before recording its result." Issues.RunOnly)
                 now <- Time.currentTime
-                Incidents.queueIncidentReport now authCtx.env.hostUrl pid eventId rootId execution.id
+                Incidents.queueIncidentReport now authCtx.config.hostUrl pid eventId rootId execution.id
       when (isNothing acquired) $ throwIO $ CE.ErrorCall "Another investigation is using this incident thread."
 
     analyzeRepository :: Projects.ProjectId -> GitSync.RepositoryId -> ATBackgroundCtx ()
@@ -583,10 +600,10 @@ deliverReport authCtx routine templateKey (from, to) digest = do
       tz = fromMaybe TZ.utcTZ $ TZ.tzByName $ encodeUtf8 routine.timezone
       day fmt = toText . formatTime defaultTimeLocale fmt . TZ.utcToLocalTimeTZ tz
       period = (if diffUTCTime to from <= nominalDay then day "%a %-d %b %Y" to else day "%-d %b" from <> " – " <> day "%-d %b %Y" to) <> " · " <> routine.timezone
-  items <- AI.reportItems authCtx.env.apiKeyEncryptionSecretKey authCtx.env.hostUrl pid digest
+  items <- AI.reportItems authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid digest
   let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
       body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
-      reportUrl = hostPath authCtx.env.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
+      reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
   -- Home highlights are a side channel: failing to write them must not hold back the report itself.
   whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
     Log.logAttention "Report highlights not saved" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId, "error" AE..= displayException e])
@@ -854,7 +871,7 @@ sendTrialEndingReminder authCtx pid scheduledDaysLeft =
                   let actualDaysLeft =
                         maybe scheduledDaysLeft (\epoch -> max 0 $ ceiling $ (fromIntegral epoch - utcTimeToPOSIXSeconds now :: POSIXTime) / 86400) trialEnd
                   users <- Projects.usersByProjectId pid
-                  let mail = ET.trialEndingEmail project.title actualDaysLeft (hostPath authCtx.env.hostUrl $ urls.manageBillingGet pid)
+                  let mail = ET.trialEndingEmail project.title actualDaysLeft (hostPath authCtx.config.hostUrl $ urls.manageBillingGet pid)
                   forM_ users \u -> whenLeftM_ (tryAny $ renderAndSend (CI.original u.email) mail) \e ->
                     Log.logAttention "TrialEndingReminder: email send failed" (pid.toText, CI.original u.email, displayException e)
                 _ -> Log.logInfo "TrialEndingReminder: sub not trialing, skipping" (pid.toText, scheduledDaysLeft, subId, status)
@@ -1575,7 +1592,7 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
       let attrs = Map.fromList [("seen", AE.toJSON seen), ("kept", AE.toJSON kept), ("limit", AE.toJSON limit), ("payment_plan", AE.String project.paymentPlan)]
       insertSystemLog ctx.hasqlTimefusionUsesPgTypes $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
       users <- Projects.usersByProjectId pid
-      let mail = ET.freeTierUsageEmail project.title (hostPath ctx.env.hostUrl $ urls.manageBillingGet pid) seen kept limit n
+      let mail = ET.freeTierUsageEmail project.title (hostPath ctx.config.hostUrl $ urls.manageBillingGet pid) seen kept limit n
       forM_ users \user -> renderAndSend (CI.original user.email) mail
 
 
@@ -1762,7 +1779,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
 
 trendChartUrl :: Log :> es => Config.AuthContext -> Projects.ProjectId -> Widget.Widget -> Text -> Text -> Eff es (Maybe Text)
 trendChartUrl ctx pid widget fromTxt toTxt =
-  Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
+  Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
 
 
 -- | A Slack image is fetched after its message is sent, so the PNG endpoint
@@ -2011,7 +2028,7 @@ runNotificationDigest _scheduledTime = do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
               summary = unlines ["• [" <> reason <> "] " <> title | (_, reason, title) <- take 10 rows]
               subj = "[" <> project.title <> "] " <> show (length rows) <> " batched notifications"
-              url = hostPath ctx.env.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
+              url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
           Log.logInfo "notification_digest_flushing"
             $ AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "url" AE..= url]
           -- Email-only delivery today; Slack/Discord templates TBD.
@@ -2460,21 +2477,17 @@ processProjectErrors pid errors now = do
 -- | Run an UPDATE on TimeFusion (best-effort, circuit-broken) and return its row count.
 tfExec :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
 tfExec ctx sql' = do
-  now <- Time.currentTime
-  shouldAttempt <- liftIO $ ExtractionWorker.shouldAttemptCircuit ctx.tfCircuit now
-  if not shouldAttempt
-    then pure 0
-    -- A deploy drain refuses every write until the replacement is ready (18–110s measured
-    -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
-    -- every caller's UPDATE is guarded, so a re-run is a no-op.
-    else
-      tryAny (Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql')
-        >>= \case
-          Right n -> liftIO (ExtractionWorker.recordCircuitSuccess ctx.tfCircuit) $> n
-          Left e -> do
-            opened <- liftIO $ ExtractionWorker.recordCircuitFailure ctx.tfCircuit now
-            Log.logAttention (if opened then "TimeFusion circuit opened" else "TimeFusion write failed") (show @Text e)
-            pure 0
+  -- A deploy drain refuses every write until the replacement is ready (18–110s measured
+  -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
+  -- every caller's UPDATE is guarded, so a re-run is a no-op.
+  result <- ExtractionWorker.runCircuitBreaker ctx.tfCircuit $ Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql'
+  case result of
+    ExtractionWorker.CircuitSkipped -> pure 0
+    ExtractionWorker.CircuitSucceeded n -> pure n
+    ExtractionWorker.CircuitFailed err -> failed "TimeFusion write failed" err
+    ExtractionWorker.CircuitTripped err -> failed "TimeFusion circuit opened" err
+  where
+    failed message err = Log.logAttention message (show @Text err) $> 0
 
 
 -- | Cross-batch session/user backfill on TimeFusion.
@@ -2763,8 +2776,7 @@ runDrainFlusher
   -> TracerProvider
   -> ExtractionWorker.ShardState Telemetry.OtelLogsAndSpans
   -> NotInstrumented (IO ())
-runDrainFlusher logger ctx tp shard = forever $ do
-  task <- atomically $ readTBQueue shard.drainFlushQ
+runDrainFlusher logger ctx tp shard = forever $ ExtractionWorker.withNextWork shard.drainFlushQ \task -> do
   tryStepIO logger ctx "drain-flusher:rehydration" $ maybeSpawnRehydration logger ctx tp shard (task.projectId, task.serviceName)
   tryStepIO logger ctx "drain-flusher:task" $ inRootSpan tp "drain-flush" $ runBackground logger ctx tp $ flushDrainTask shard task
 
@@ -2794,7 +2806,7 @@ maybeSpawnRehydration logger ctx tp shard key = do
             tryStepIO logger ctx "drain-rehydrate failed" $ inRootSpan tp "drain-rehydrate" $ runBackground logger ctx tp $ rehydrateTree shard key now existing
             atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
       atomicModifyIORef'_ shard.pendingRehydrations (HashSet.insert key)
-      enqueued <- atomically $ isFullTBQueue shard.rehydrationQ >>= bool (writeTBQueue shard.rehydrationQ job $> True) (pure False)
+      enqueued <- atomically $ ExtractionWorker.enqueueWork shard.rehydrationQ job
       unless enqueued $ atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
 
 
@@ -3130,8 +3142,8 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
     Just p -> do
       targetTeams <- ProjectMembers.teamsOrEveryone monitor.projectId monitor.teams
       installation <- Integrations.getProjectSlackData monitor.projectId
-      let widgetUrlM = widgetMonitorUrl appCtx.env.hostUrl monitor
-          monitorUrl = fromMaybe (hostPath appCtx.env.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
+      let widgetUrlM = widgetMonitorUrl appCtx.config.hostUrl monitor
+          monitorUrl = fromMaybe (hostPath appCtx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
           chartMins = clamp (15, 240) (4 * monitor.checkIntervalMins)
           chartFrom = addUTCTime (negate $ fromIntegral (chartMins * 60)) observedAt
           destinations = slackDestinations installation targetTeams
@@ -3247,7 +3259,7 @@ jobRunnerName = (\system pid -> toText (nodeName system) <> ":" <> show pid) <$>
 releaseStaleLocks :: Pool SimplePG.Connection -> Text -> IO Int64
 releaseStaleLocks pool node =
   jobRunnerName >>= \name -> withResource pool \conn -> do
-    void $ SimplePG.execute conn [sql|UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_until = NULL WHERE lease_node = ? AND lease_until > now()|] (SimplePG.Only node)
+    void $ SimplePG.execute conn [sql|UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL WHERE lease_node = ? AND lease_until > now()|] (SimplePG.Only node)
     SimplePG.execute conn [sql|UPDATE background_jobs_long SET status = 'queued', locked_at = NULL, locked_by = NULL, run_at = now() WHERE status = 'locked' AND locked_by = ?|] (SimplePG.Only name)
 
 
@@ -3271,7 +3283,12 @@ jobsWorkerConfig logger appCtx tp projectTools =
         $ whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier)
         $ \context ->
           void $ Issues.completeRun context completion
+      AE.Success (OnboardingInstrument pid rid) -> finishOnboarding InstrumentRuns.Preparing pid rid
+      AE.Success (PublishOnboardingInstrument pid rid _) -> finishOnboarding InstrumentRuns.Publishing pid rid
       _ -> pass
+    finishOnboarding stage pid rid =
+      let message = "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+       in runBackground logger appCtx tp $ OnboardingInstrument.failOnboardingStage stage pid rid message message
     -- Drop the poll chatter. odd-jobs emits 'LogPoll' on every poll of the job
     -- table, and a LevelWarn @LogText "NOT polling the job queue due to
     -- concurrency control"@ on every poll while at max concurrency — so the
@@ -3501,7 +3518,7 @@ runHostRetentionSweep authCtx pid = do
     projectM <- Projects.projectById pid
     whenJust projectM \project -> unless authCtx.config.pauseNotifications do
       users <- Projects.usersByProjectId pid
-      let catalogUrl = hostPath authCtx.env.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      let catalogUrl = hostPath authCtx.config.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       forM_ users \u -> renderAndSend (CI.original u.email) (ET.hostsUnarchivedEmail u.firstName project.title catalogUrl unarchived)
 
 
@@ -3567,7 +3584,7 @@ sendNewEndpointAlerts pid alertHash candidates = do
           teamM <- ProjectMembers.getEveryoneTeam pid
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.env.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
+            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
 
 
 -- | Announce the new endpoints template discovery has just confirmed are
@@ -3778,18 +3795,7 @@ withXactLease authCtx lockName action = withRunInIO \run ->
       [SimplePG.Only acquired] <- let q = [sql|SELECT pg_try_advisory_xact_lock(hashtext(?))|] in pgSpan conn q (SimplePG.query conn q (SimplePG.Only lockName))
       if not acquired
         then pure Nothing
-        else do
-          stopped <- newEmptyMVar
-          (_, outcome) <-
-            run
-              $ concurrently
-                ( liftIO $ whileM do
-                    running <- isNothing <$> UIO.timeout 5_000_000 (readMVar stopped)
-                    when running $ void (SimplePG.query_ conn "SELECT 1" :: IO [SimplePG.Only Int])
-                    pure running
-                )
-                (tryAny action `finally` putMVar stopped ())
-          either throwIO (pure . Just) outcome
+        else Just <$> run (withPgHeartbeat 5_000_000 conn action)
 
 
 endpointAutoAckLockName :: Text
@@ -5198,16 +5204,18 @@ runSlackIncidentDeliveries = do
 recordMonitorDataGap :: Monitors.QueryMonitor -> UTCTime -> Monitors.MeasurementFailure -> ATBackgroundCtx ()
 recordMonitorDataGap monitor at reason = do
   ctx <- ask @Config.AuthContext
-  let source = Incidents.MonitorIncident monitor.id
-      monitorUrl = fromMaybe (hostPath ctx.env.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.env.hostUrl monitor
+  let initial = def @Monitors.SustainedState
+      source = Incidents.MonitorIncident monitor.id
+      monitorUrl = fromMaybe (hostPath ctx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.config.hostUrl monitor
       suppressed = ctx.config.pauseNotifications || maybe False (> at) monitor.mutedUntil || maybe False (monitor.notificationCount >=) monitor.stopAfterCount
   committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
     HI.RowsAffected changed <-
       Hasql.queryTx
-        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}
+        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}, sustained_state = #{initial}
         WHERE m.id = #{monitor.id} AND m.project_id = #{monitor.projectId}
           AND m.last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
           AND (m.last_evaluated IS NULL OR m.last_evaluated < #{at})
+          AND m.evaluation_generation = #{monitor.evaluationGeneration}
           AND m.current_status = #{monitor.currentStatus}::text
           AND m.muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
           AND m.notification_count = #{monitor.notificationCount}
@@ -5281,15 +5289,7 @@ evaluateWithResults :: Monitors.QueryMonitor -> UTCTime -> Text -> Double -> Int
 evaluateWithResults monitor startWall title total durationNs = do
   ctx <- ask @Config.AuthContext
   let prevStatus = monitor.currentStatus
-      status =
-        monitorStatus
-          monitor.triggerLessThan
-          monitor.warningThreshold
-          monitor.alertThreshold
-          monitor.alertRecoveryThreshold
-          monitor.warningRecoveryThreshold
-          prevStatus
-          total
+      (status, sustainedState) = Monitors.evaluateThreshold monitor startWall total
       severity = case status of Monitors.MSAlerting -> SLError; Monitors.MSWarning -> SLWarn; Monitors.MSNormal -> SLInfo
       attrs =
         Map.fromList
@@ -5308,34 +5308,16 @@ evaluateWithResults monitor startWall title total durationNs = do
           , Telemetry.parent_id = Just monitor.id.toText
           }
 
-  -- Determine notification intent before UPDATE so we can set timestamps correctly
-  let isRecovery = status == Monitors.MSNormal && prevStatus /= Monitors.MSNormal
-      statusChanged = status /= prevStatus
-      hasRenotify = isJust monitor.renotifyIntervalMins
-      reminderIntervalSecs = maybe 0 (fromIntegral . (* 60)) monitor.renotifyIntervalMins :: NominalDiffTime
-      lastTriggered = monitor.alertLastTriggered <|> monitor.warningLastTriggered
-      pastReminderWindow = maybe True (\lt -> diffUTCTime startWall lt >= reminderIntervalSecs) lastTriggered
-      stoppedByCount = maybe False (monitor.notificationCount >=) monitor.stopAfterCount
-      -- If notificationCount is 0 while in a non-normal state, the initial
-      -- notification was suppressed (e.g. muted during the transition). Fire
-      -- it now that we're no longer blocked.
-      missedInitial = status /= Monitors.MSNormal && monitor.notificationCount == 0
-      shouldNotify
-        | isRecovery = True
-        | stoppedByCount = False
-        | statusChanged && status /= Monitors.MSNormal = True
-        | missedInitial = True
-        | not statusChanged && status /= Monitors.MSNormal && hasRenotify && pastReminderWindow = True
-        | otherwise = False
-      -- Update timestamps on transitions OR reminders (prevents spam after reminder window)
-      warningAt = if status == Monitors.MSWarning && (statusChanged || shouldNotify) then Just startWall else monitor.warningLastTriggered
-      alertAt = if status == Monitors.MSAlerting && (statusChanged || shouldNotify) then Just startWall else monitor.alertLastTriggered
-      (finalWarningAt, finalAlertAt) = if isRecovery then (Nothing, Nothing) else (warningAt, alertAt)
-
-  let isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+  let intent = Monitors.notificationIntent monitor status startWall
+      isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+      delivery = if intent /= Monitors.NoNotification && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident
+      stamp level previous = if status == level && (status /= prevStatus || intent /= Monitors.NoNotification) then Just startWall else previous
+      (finalWarningAt, finalAlertAt)
+        | intent == Monitors.Recovery = (Nothing, Nothing)
+        | otherwise = (stamp Monitors.MSWarning monitor.warningLastTriggered, stamp Monitors.MSAlerting monitor.alertLastTriggered)
       newNotifCount
-        | isRecovery = 0
-        | shouldNotify && not isMuted = monitor.notificationCount + 1
+        | intent == Monitors.Recovery = 0
+        | delivery == Incidents.PublishIncident = monitor.notificationCount + 1
         | otherwise = monitor.notificationCount
 
   let monId = monitor.id
@@ -5345,9 +5327,10 @@ evaluateWithResults monitor startWall title total durationNs = do
             [HI.sql| UPDATE monitors.query_monitors
             SET current_status = #{status}, current_value = #{total}, last_evaluated = #{startWall},
                 warning_last_triggered = #{finalWarningAt}, alert_last_triggered = #{finalAlertAt},
-                notification_count = #{newNotifCount}
+                notification_count = #{newNotifCount}, sustained_state = #{sustainedState}
             WHERE id = #{monId} AND project_id = #{monitor.projectId}
               AND last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
+              AND evaluation_generation = #{monitor.evaluationGeneration}
               AND current_status = #{prevStatus} AND notification_count = #{monitor.notificationCount}
               AND muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
               AND (last_evaluated IS NULL OR last_evaluated < #{startWall})
@@ -5355,13 +5338,7 @@ evaluateWithResults monitor startWall title total durationNs = do
         when (changed == 1) $ Monitors.recordEvaluationTx monitor.projectId monId startWall total status
         pure $ changed == 1
 
-  let reason :: Text
-      reason
-        | isRecovery = "recovery"
-        | statusChanged = "status_changed"
-        | missedInitial = "missed_initial"
-        | otherwise = "reminder"
-  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, shouldNotify, isMuted, reason)
+  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, intent /= Monitors.NoNotification, isMuted, intent, sustainedState)
   committed <-
     if status /= Monitors.MSNormal || prevStatus /= Monitors.MSNormal
       then
@@ -5370,15 +5347,18 @@ evaluateWithResults monitor startWall title total durationNs = do
           total
           status
           startWall
-          (if shouldNotify && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident)
+          delivery
           commitStatus
       else Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
   when committed
     $ tryStep "monitor-evaluation-telemetry"
     $ insertSystemLog ctx.hasqlTimefusionUsesPgTypes otelLog{Telemetry.summary = generateSummary otelLog}
   unless committed $ whenJustM (Monitors.queryMonitorById monId) \current ->
-    when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
-      $ evaluateWithResults current startWall title total durationNs
+    if current.evaluationGeneration /= monitor.evaluationGeneration
+      then Log.logAttention "Monitor reading discarded after reset" (monitor.id, monitor.evaluationGeneration, current.evaluationGeneration)
+      else
+        when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
+          $ evaluateWithResults current startWall title total durationNs
 
 
 -- | Feed a deterministic reading through the production monitor state machine.
@@ -5387,73 +5367,6 @@ evaluateWithResults monitor startWall title total durationNs = do
 evaluateQueryMonitorValue :: Monitors.QueryMonitor -> UTCTime -> Double -> ATBackgroundCtx ()
 evaluateQueryMonitorValue monitor at value =
   evaluateWithResults monitor at monitor.alertConfig.title value 0
-
-
--- | Determine monitor status with hysteresis support.
--- Args: triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery previousStatus value
--- For "above" (triggerLessThan=False): alert when value >= threshold, recover when value < recoveryThreshold
--- For "below" (triggerLessThan=True): alert when value <= threshold, recover when value > recoveryThreshold
---
--- Trigger tests (above direction):
--- >>> import "monoscope" BackgroundJobs qualified as BJ
--- >>> import "monoscope" Models.Apis.Monitors qualified as PM
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 150
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 99
--- MSNormal
---
--- Trigger tests (below direction):
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 50
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 101
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (above)
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 79
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (below)
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 105
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 121
--- MSNormal
---
--- Warning threshold with hysteresis
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 75
--- MSWarning
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 59
--- MSNormal
---
--- Edge case: recovery > threshold (above) - no hysteresis band
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 110
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 99
--- MSNormal
---
--- Edge case: recovery < threshold (below) - no hysteresis band
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 101
--- MSNormal
-monitorStatus :: Bool -> Maybe Double -> Double -> Maybe Double -> Maybe Double -> Monitors.MonitorStatus -> Double -> Monitors.MonitorStatus
-monitorStatus triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery prev value
-  | breached alertThreshold = Monitors.MSAlerting
-  | maybe False breached warnThreshold = Monitors.MSWarning
-  | otherwise = case prev of
-      Monitors.MSAlerting -> holdUnless (recovered alertRecovery alertThreshold)
-      Monitors.MSWarning -> holdUnless (recovered warnRecovery (fromMaybe alertThreshold warnThreshold))
-      Monitors.MSNormal -> Monitors.MSNormal
-  where
-    dir = Issues.thresholdDirection triggerLessThan
-    holdUnless r = if r then Monitors.MSNormal else prev
-    breached t = Issues.meetsThreshold dir t value
-    recovered r t = Issues.recoveredFrom dir (fromMaybe t r) value
 
 
 -- ============================================================================
@@ -5626,7 +5539,7 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
     let issue = (fresh :: Issues.Issue){Issues.id = persisted}
     whenJust projectM \project -> do
       chartUrl <- patternVolumeChartUrl authCtx pid (Map.findWithDefault [] (lpRate.sourceField, lpRate.patternHash) volumes) sr.mean scheduledTime
-      let issueUrl = hostPath authCtx.env.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+      let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
           changePct = if sr.mean > 0 then (sr.currentRate - sr.mean) / sr.mean * 100 else 0
           rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
           alert = LogPatternRateChangeAlert rateChange
@@ -5673,7 +5586,7 @@ processNewLogPatterns pid authCtx = do
           Issues.insertIssue issue
           Log.logInfo "Created issue for new log pattern" (pid, lp.id, issue.id)
           whenJust projectM \project -> do
-            let issueUrl = hostPath authCtx.env.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+            let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
                 (subj, html) = ET.logPatternEmail project.title alert
             void $ notifyIssue mempty issue project newPatternCooldownHours "log_pattern" (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl subj html

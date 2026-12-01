@@ -36,7 +36,7 @@ import Servant.API (Header)
 import Servant.API qualified as Servant
 import Servant.API.ResponseHeaders (Headers, addHeader)
 import Servant.Server (ServerError (errBody), err400, err401, err403, err404)
-import System.Config (AuthContext (env), EnvConfig (..))
+import System.Config (AuthContext (config), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBaseCtx)
 import Utils (constEqText, freshWebhookTimestamp, hostPath)
@@ -54,7 +54,7 @@ startInstallGetH pid onboarding = do
   sess <- Projects.getSession
   unlessM (any (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid sess.user.id) $ throwError err403
   nonce <- UUID.toText <$> UUID.genUUID
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let oauthState = T.intercalate "__" $ [pid.toText] <> ["onboarding" | onboarding] <> [nonce]
       params = [("response_type", "code"), ("client_id", envCfg.discordClientId), ("permissions", "277025392640"), ("integration_type", "0"), ("scope", "bot applications.commands"), ("state", oauthState), ("redirect_uri", envCfg.discordRedirectUri)]
       cookie = defaultSetCookie{setCookieName = discordStateCookie, setCookieValue = encodeUtf8 oauthState, setCookiePath = Just "/discord", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
@@ -71,7 +71,7 @@ discordStateCookie = "monoscope_discord_state"
 -- of an editor of that project, and the guild must be the one Discord issued the code for.
 linkDiscordGetH :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe ByteString -> ATBaseCtx (Headers '[Header "Location" Text] BotResponse)
 linkDiscordGetH pidM' codeM guildIdM cookieM = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let (pidM, isOnboarding) = parseInstallState pidM'
       bwconf = (def :: BWConfig){sessM = Nothing, currProject = Nothing, pageTitle = "Discord app installed", config = envCfg}
       discordErr = addHeader "" $ DiscordError $ PageCtx def ()
@@ -210,7 +210,7 @@ refuse e = throwError status{errBody = body}
 
 discordInteractionsH :: Maybe AI.ProjectTools -> BS.ByteString -> Maybe BS.ByteString -> Maybe BS.ByteString -> ATBaseCtx AE.Value
 discordInteractionsH projectTools rawBody signatureM timestampM = do
-  envCfg <- asks @AuthContext env
+  envCfg <- asks @AuthContext (.config)
   now <- Time.currentTime
   validateSignature envCfg signatureM (guarded (freshWebhookTimestamp now . decodeUtf8) =<< timestampM) rawBody
   interaction <- either (const $ refuse InvalidInteraction) pure $ AE.eitherDecode (fromStrict rawBody)

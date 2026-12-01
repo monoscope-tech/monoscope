@@ -31,16 +31,16 @@ const wikilinkText: Handle = (node: { value: string }, _parent, state, info) => 
   return parts.map((part, i) => i % 2 ? part : state.safe(part, { ...info, before: i ? parts[i - 1].slice(-1) : info.before, after: i < parts.length - 1 ? parts[i + 1][0] : info.after })).join('');
 };
 
+type EditorMount = { phase: 'loading' | 'ready'; lifetime: AbortController; crepe: CrepeBuilder };
+
 class WikiEditor extends HTMLElement {
-  private lifetime?: AbortController;
-  private crepe?: CrepeBuilder;
+  private mountState?: EditorMount;
 
   connectedCallback() {
-    const lifetime = this.lifetime = new AbortController();
-    void this.mount(lifetime);
+    void this.mount();
   }
 
-  private async mount(lifetime: AbortController) {
+  private async mount() {
     const source = this.querySelector<HTMLTextAreaElement>('textarea')!;
     const root = this.querySelector<HTMLElement>('[data-rich-editor]')!;
     const mode = this.querySelector<HTMLSelectElement>('[data-editor-mode]')!;
@@ -51,11 +51,14 @@ class WikiEditor extends HTMLElement {
       .addFeature(placeholder, { text: 'Type / for blocks, or [[path]] to link another page' })
       .addFeature(codeMirror, { languages });
     crepe.editor.config(ctx => ctx.update(remarkStringifyOptionsCtx, options => ({ ...options, handlers: { ...options.handlers, text: wikilinkText } })));
+    const lifetime = new AbortController();
+    const state: EditorMount = { phase: 'loading', lifetime, crepe };
+    this.mountState = state;
+    status.textContent = '';
     const { editor } = crepe;
     try {
       await crepe.create();
-      if (lifetime.signal.aborted) { await crepe.destroy(); return; }
-      this.crepe = crepe;
+      if (this.mountState !== state) return;
       // Adopt typing that happened while the widget was loading.
       editor.action(replaceAll(source.value));
       const document = () => editor.action(ctx => ctx.get(editorViewCtx).state.doc);
@@ -89,22 +92,32 @@ class WikiEditor extends HTMLElement {
       const wasFocused = source.matches(':focus');
       mode.value = this.dataset.mode = 'rich';
       if (wasFocused) editor.action(ctx => ctx.get(editorViewCtx).focus());
+      state.phase = 'ready';
     } catch {
-      if (!lifetime.signal.aborted) status.textContent = 'Rich-text editing could not load. You can still edit and save Markdown below.';
-      lifetime.abort();
-      this.crepe = undefined;
-      this.dataset.mode = 'source';
-      source.required = true;
-      root.hidden = controls.hidden = true;
-      await crepe.destroy();
+      if (this.mountState === state) {
+        this.mountState = undefined;
+        lifetime.abort();
+        status.textContent = 'Rich-text editing could not load. You can still edit and save Markdown below.';
+        this.showSource();
+      }
+    } finally {
+      if (this.mountState !== state) await crepe.destroy();
     }
   }
 
-  disconnectedCallback() {
-    this.lifetime?.abort();
-    void this.crepe?.destroy();
-    this.crepe = undefined;
+  private showSource() {
     this.dataset.mode = 'source';
+    this.querySelector<HTMLTextAreaElement>('textarea')!.required = true;
+    this.querySelector<HTMLElement>('[data-rich-editor]')!.hidden = true;
+    this.querySelector<HTMLElement>('[data-editor-controls]')!.hidden = true;
+  }
+
+  disconnectedCallback() {
+    const state = this.mountState;
+    this.mountState = undefined;
+    state?.lifetime.abort();
+    if (state?.phase === 'ready') void state.crepe.destroy();
+    this.showSource();
   }
 }
 

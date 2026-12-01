@@ -490,7 +490,7 @@ redrawReview conn ref run = runErrorNoCallStack @Text do
   includeEvidence <- any (\s -> s.owner == run.owner && s.repo == run.repo && s.includeEvidence) <$> Reviews.repositorySettings run.projectId
   -- Runs finished before their address was kept link to the repository's review settings instead.
   let runUrl = fromMaybe (hostPath ctx.config.hostUrl (urls.codeMappingsSettings run.projectId Nothing)) run.reviewUrl
-  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.env.apiKeyEncryptionSecretKey run)} result)
+  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.config.apiKeyEncryptionSecretKey run)} result)
 
 
 -- | The signed "Did the proof get it right?" link for one answer.
@@ -598,11 +598,10 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
   where
     review run
       | run.revision /= run.latestRevision = Reviews.supersedeRun run >> retire run
-      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` run)) (\claimed -> when claimed $ Reviews.releaseRun run) $ \claimed ->
-          when claimed
-            $ Issues.getEventRoutine run.projectId Issues.EventPullRequest
-            >>= \case
-              Nothing -> Reviews.recordFailure run Reviews.routineMissingError
+      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` run)) (traverse_ Reviews.releaseRun) $ \claimed ->
+          for_ claimed \lease ->
+            Issues.getEventRoutine run.projectId Issues.EventPullRequest >>= \case
+              Nothing -> Reviews.recordFailure lease Reviews.routineMissingError
               Just routine -> do
                 let convId = UUIDId run.threadId.unUUIDId
                     input = "Review " <> run.owner <> "/" <> run.repo <> " #" <> show run.number <> " at " <> run.revision
@@ -611,8 +610,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                 Issues.renameConversation run.projectId convId (run.owner <> "/" <> run.repo <> " #" <> show run.number)
                 whenJustM (Issues.startEventRun routine (Issues.PullRequestReviewRequest run.id) continuation convId input) \execution ->
                   when (execution.status == Issues.RunRunning) do
-                    context <- AI.requireRunContext run.projectId $ Issues.EventClaim (Issues.PullRequestReview run.id) execution.id execution.startedAt
-                    outcome <- tryAny $ Timeout.timeout (reviewSeconds * 1000000) $ runErrorNoCallStack $ execute run execution context
+                    context <- AI.requireRunContext run.projectId $ Reviews.reviewClaim lease execution
+                    outcome <- tryAny $ Timeout.timeout (reviewSeconds * 1000000) $ runErrorNoCallStack $ execute lease execution context
                     let retryMessage = "Review failed; retry to collect current evidence"
                         finish = void . Issues.completeRun context
                         failReview retries failureResult message detail =
@@ -622,12 +621,12 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                               Log.logInfo "Production impact review superseded" (run.id, detail)
                               finish $ Issues.CancelledResult $ Just "A newer commit or the pull request closing replaced this review."
                               Reviews.supersedeRun run >> retire run
-                            _ -> do
+                            _ -> whenM (Reviews.ownsRun lease) do
                               Log.logAttention "Production impact review failed" (run.id, detail)
                               Metrics.count Metrics.reviewFailures 1 [("cause", OA.toAttribute $ failureCause detail)]
                               active <- Issues.routineRunActive run.projectId execution.id
                               finish $ if active then failureResult (Issues.RunFailure message Issues.RunOnly) else Issues.CancelledResult Nothing
-                              Reviews.recordFailure run message
+                              Reviews.recordFailure lease message
                               -- Deferring nodes requeue with fresh odd-jobs attempts, so agent retries are bounded per chain here.
                               -- Publication recovery reuses the stored result, calls no model, and retries until it reconciles.
                               -- A retry continues the chain, which needs a checkpoint once models were called (unless only
@@ -643,22 +642,22 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       Right (Just (Left (ReviewFailure err))) -> failReview True Issues.FailedResult retryMessage err
                       Right (Just (Left NativeSessionLost)) -> failReview False Issues.FailedResult nativeSessionLostMessage nativeSessionLostMessage
                       Right (Just (Left (ReviewStopped reason))) -> failReview False Issues.FailedResult reason reason
-                      Right (Just (Left (ReviewPublicationRefused reason))) -> do
+                      Right (Just (Left (ReviewPublicationRefused reason))) -> whenM (Reviews.ownsRun lease) do
                         finish $ Issues.CancelledResult $ Just reason
-                        Reviews.recordFailure run reason
+                        Reviews.recordFailure lease reason
                         stopProgress run reason
                       Right (Just (Right ())) -> do
                         current <- Reviews.getRun run.id
                         case current of
                           Just completed | completed.state == Reviews.Completed -> completeReview completed execution.id execution.startedAt
-                          _ -> do
+                          _ -> whenM (Reviews.ownsRun lease) do
                             finish $ Issues.CancelledResult $ Just "The PR changed or review authorization was withdrawn before publication."
                             stopProgress run "The pull request changed or review authorization was withdrawn before publication."
     -- Also ends a routine run still marked running: its worker died, and only this job would close it.
     retire :: Reviews.ReviewRun -> ATBackgroundCtx ()
     retire run = do
       whenJustM (Issues.getEventRun run.projectId $ Issues.PullRequestReview run.id) \execution -> when (execution.status == Issues.RunRunning) do
-        context <- AI.requireRunContext run.projectId $ Issues.EventClaim (Issues.PullRequestReview run.id) execution.id execution.startedAt
+        context <- AI.requireRunContext run.projectId $ Issues.FinalReviewClaim run.id execution.id execution.startedAt
         void $ Issues.completeRun context $ Issues.CancelledResult $ Just "A newer commit or the pull request closing replaced this review."
       whenJustM (Reviews.getRun run.id) \latest ->
         stopProgress run
@@ -673,7 +672,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
 
     completeReview :: Reviews.ReviewRun -> UUIDId "ai_routine_run" -> UTCTime -> ATBackgroundCtx ()
     completeReview completed runId startedAt = do
-      context <- AI.requireRunContext completed.projectId $ Issues.EventClaim (Issues.PullRequestReview completed.id) runId startedAt
+      context <- AI.requireRunContext completed.projectId $ Issues.FinalReviewClaim completed.id runId startedAt
       authority <- Issues.runContextAuthority context
       completion <- case traverse (\value -> case AE.fromJSON value of AE.Success parsed -> Right parsed; AE.Error err -> Left err) completed.result of
         Left _ -> pure $ Issues.FailedResult $ Issues.RunFailure "Stored review result could not be read" Issues.RunOnly
@@ -693,9 +692,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       void $ Issues.completeRun context completion
       unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun completed
 
-    execute :: Reviews.ReviewRun -> Issues.EventRun -> Issues.RunContext -> ReviewCtx ()
-    execute run execution context = do
-      requireActive run execution
+    execute :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> ReviewCtx ()
+    execute lease@(Reviews.leasedRun -> run) execution context = do
+      requireActive lease execution
       ctx <- ask @AuthContext
       let cfg = ctx.config
           ref = Git.RepoRef run.owner run.repo run.revision
@@ -718,29 +717,29 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           let inert name = any (`T.isSuffixOf` name) [".md", ".rst", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js", "spec.hs", "_test.py"] || any (`T.isPrefixOf` name) ["docs/", "test/", "tests/", "spec/"] || any (`T.isInfixOf` name) ["/test/", "/tests/", "/__tests__/", "/test_"]
               documentationOnly = isNothing run.request && pr.changedFiles == length files && not (null files) && all (inert . T.toLower . (.filename)) files
           if documentationOnly
-            then Reviews.finishRun run Nothing
+            then Reviews.finishRun lease Nothing
             else do
               let mapped = filter ((== credential.id) . (.credentialId)) mappings
               if Reviews.setupOnly run
                 then do
-                  result <- analyse run execution context conn mapped pr files
-                  requireActive run execution
+                  result <- analyse lease execution context conn mapped pr files
+                  requireActive lease execution
                   Issues.saveRunResult context "Proof setup" (renderReview cfg.hostUrl run MonoscopeView result)
-                  Reviews.markSetupTried run >> Reviews.finishRun run Nothing
+                  Reviews.markSetupTried lease >> Reviews.finishRun lease Nothing
                 else do
                   result <- case run.result of
-                    Nothing -> analyse run execution context conn mapped pr files
+                    Nothing -> analyse lease execution context conn mapped pr files
                     Just retained -> require $ first toText $ AET.parseEither AE.parseJSON retained
-                  requireActive run execution
+                  requireActive lease execution
                   Issues.saveRunResult context "Production impact review" (renderReview cfg.hostUrl run MonoscopeView result)
-                  publish run execution context conn ref pr result
+                  publish lease execution context conn ref pr result
 
     sameRevision :: Git.PullRequest -> Git.PullRequest -> Bool
     sameRevision expected actual = expected.head == actual.head && expected.base == actual.base && actual.state == "open" && expected.state == actual.state && expected.draft == actual.draft
 
-    analyse :: Reviews.ReviewRun -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> [CodeContext.CodeMapping] -> Git.PullRequest -> [Git.PullRequestFile] -> ReviewCtx ReviewResult
-    analyse run execution context conn mappings pr files = do
-      requireActive run execution
+    analyse :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> [CodeContext.CodeMapping] -> Git.PullRequest -> [Git.PullRequestFile] -> ReviewCtx ReviewResult
+    analyse lease@(Reviews.leasedRun -> run) execution context conn mappings pr files = do
+      requireActive lease execution
       cfg <- (.config) <$> ask @AuthContext
       baseRevision <- require $ first show $ Agent.mkRevision pr.base.revision
       headRevision <- require $ first show $ Agent.mkRevision pr.head.revision
@@ -759,8 +758,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       (draft, queried, notes, links) <-
         if mapped
           then do
-            requireActive run execution
-            attemptId <- maybe (throwError $ ReviewFailure "Review is no longer authorized to start an attempt") pure =<< Reviews.startAttempt run initial.provider initial.model
+            requireActive lease execution
+            attemptId <- maybe (throwError $ ReviewFailure "Review is no longer authorized to start an attempt") pure =<< Reviews.startAttempt lease initial.provider initial.model
             let recordedProofs :: DB es' => Eff es' [ProofLink]
                 recordedProofs = map (proofLink ctx run) <$> Reviews.proofSides run attemptId
             (answer, memory) <-
@@ -768,7 +767,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                 $ Agent.reviewRepository
                   (Agent.Retained context.rootId $ Agent.ReviewContext initial <$> State.get @ReviewMemory)
                   Agent.Request{projectId = run.projectId, runId = run.id, attemptId, repository = "https://github.com/" <> run.owner <> "/" <> run.repo <> ".git", base = Agent.revisionText initial.base, head = Agent.revisionText initial.head, gitToken = conn.token.reveal, prompt = initial.prompt, provider = initial.provider, model, thinkingLevel}
-                  (requestEvidence run.projectId (requireActive run execution >> authorizedServices run mappings) from until)
+                  (requestEvidence run.projectId (requireActive lease execution >> authorizedServices lease mappings) from until)
                   ( \request -> do
                       let capability = case request of
                             (Agent.ProjectMemory Memory.List; Agent.ProjectMemory Memory.Search{}) -> Catalog.localPolicy Catalog.ListProjectMemory
@@ -780,21 +779,20 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                         Left denial -> pure $ Left $ AI.toolDenialMessage denial
                         Right _ -> case request of
                           Agent.ProjectMemory (Memory.Write edit) -> do
-                            services <- requireActive run execution >> authorizedServices run mappings
+                            services <- requireActive lease execution >> authorizedServices lease mappings
                             if null services
                               then pure $ Left "Project memory authorization is no longer available"
                               else AI.executeNativeOperation context (Catalog.WriteWiki $ Catalog.WikiWrite attemptId edit) \case
                                 Catalog.WriteWiki write ->
                                   AI.ReconcilableOperation
                                     (AI.AtomicOperation $ writeWiki context write)
-                                    (\original -> reconcileComment run conn original <* unlessM (not . null <$> authorizedServices run mappings) (throwError $ ReviewFailure "Project memory authorization is no longer available"))
+                                    (\original -> reconcileComment run conn original <* unlessM (not . null <$> authorizedServices lease mappings) (throwError $ ReviewFailure "Project memory authorization is no longer available"))
                                 (Catalog.PublishPullRequestComment{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
                           (Agent.ProjectMemory Memory.List; Agent.ProjectMemory Memory.Search{}; Agent.ProjectMemory Memory.Read{}; Agent.Recall{}; Agent.Remember{}; Agent.OpenIssues; Agent.ServiceMonitors) ->
-                            requestKnowledge context attemptId (Git.RepoRef run.owner run.repo run.revision) (requireActive run execution >> authorizedServices run mappings) evidence request
+                            requestKnowledge context attemptId (Git.RepoRef run.owner run.repo run.revision) (requireActive lease execution >> authorizedServices lease mappings) evidence request
                   )
                   ( \call -> do
-                      requireActive run execution
-                      unlessM (Reviews.currentRun run) $ throwError $ ReviewFailure "Review authorization is no longer available"
+                      requireActive lease execution
                       unlessM (Usage.recordCall run.projectId (Usage.Review run.id) call) $ throwError $ ReviewFailure "Model call conflicts with the review attempt"
                   )
                   (\usage -> unlessM (Reviews.recordUsage run usage) $ throwError $ ReviewFailure "Usage receipt conflicts with recorded usage")
@@ -805,14 +803,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   )
                   Agent.ProofHooks
                     { save = \script sides -> do
-                        requireActive run execution
-                        stored <- Reviews.saveProofs run attemptId script sides
+                        requireActive lease execution
+                        stored <- Reviews.saveProofs lease attemptId script sides
                         for_ stored (Log.logInfo "Proof setup" . (run.id,) . snd)
                         pure $ fst <$> stored
-                    , setupFailed = \setup failure -> whenM (Reviews.currentRun run) $ Reviews.recordSetupFailure run setup failure
-                    , progress = \event -> whenM (Reviews.currentRun run) do
+                    , setupFailed = \setup failure -> whenM (Reviews.currentRun lease) $ Reviews.recordSetupFailure lease setup failure
+                    , progress = \event -> whenM (Reviews.currentRun lease) do
                         -- Bookkeeping: a failure is logged and the proof goes on.
-                        updated <- tryAny $ Reviews.recordProgress run event >>= \claims -> unless (Reviews.setupOnly run) $ raise . publishProgress run context conn pr claims =<< recordedProofs
+                        updated <- tryAny $ Reviews.recordProgress lease event >>= traverse_ (\claims -> unless (Reviews.setupOnly run) $ raise . publishProgress lease context conn pr claims =<< recordedProofs)
                         whenLeft_ updated $ Log.logAttention "Proof progress comment failed" . (run.id,) . show @Text
                     }
                   ( \value -> do
@@ -834,8 +832,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           validated = validateResult initial.files allEvidence (initial.coverage <> queryGaps) (emptyResult NoFinding (foldMap (.findings) draft) from until){coverage = maybe ["No mapped service is available for production investigation."] (.coverage) draft, evidence = allEvidence, knowledge = Just notes, summary = (.summary) <$> draft, assessments = (.assessments) <$> draft, claims = guarded (not . null) . (.claims) =<< draft, proofs = guarded (not . null) links, issues = guarded (not . null) =<< (.issues) =<< draft, noProofNeeded = (.noProofNeeded) =<< draft, substitutions = guarded (not . null) =<< (.substitutions) =<< draft}
           reviewed = fromRight (emptyResult CoverageUnknown [] from until){coverage = initial.coverage <> queryGaps <> ["The model review did not produce verifiable findings; rerun the review."], evidence = allEvidence} validated
       whenLeft_ validated $ \err -> Log.logAttention "Production impact model validation failed" (run.id, err)
-      requireActive run execution
-      unless (Reviews.setupOnly run) $ Reviews.saveResult run reviewed
+      requireActive lease execution
+      unless (Reviews.setupOnly run) $ Reviews.saveResult lease reviewed
       pure reviewed
       where
         freshInput cfg baseRevision headRevision = do
@@ -907,9 +905,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   <> decodeUtf8 (AE.encode $ AE.object ["pullRequest" AE..= AE.object ["title" AE..= fmap (T.take 300) pr.title, "description" AE..= fmap (T.take 4000) pr.body, "discussion" AE..= discussion], "files" AE..= [AE.object ["path" AE..= f.filename, "status" AE..= f.status] | f <- files], "evidence" AE..= evidence, "evidenceLimitReached" AE..= truncated, "coverage" AE..= (gaps <> diffGaps), "windowStart" AE..= from, "windowEnd" AE..= until])
           pure $ Agent.ReviewInput{base = baseRevision, head = headRevision, provider = cfg.impactReviewProvider, model = cfg.openaiModel, files, evidence, coverage = gaps <> diffGaps, windowStart = from, windowEnd = until, prompt = execution.instructions <> "\n\n" <> prompt}
 
-    authorizedServices :: DB es => Reviews.ReviewRun -> [CodeContext.CodeMapping] -> Eff es [Text]
-    authorizedServices reviewRun reviewMappings = do
-      current <- Reviews.currentRun reviewRun
+    authorizedServices :: DB es => Reviews.Lease -> [CodeContext.CodeMapping] -> Eff es [Text]
+    authorizedServices lease@(Reviews.leasedRun -> reviewRun) reviewMappings = do
+      current <- Reviews.currentRun lease
       if not current
         then pure []
         else do
@@ -918,22 +916,22 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           let credentialIds = [c.id | c <- currentCredentials, c.host == Git.GitHub, isNothing c.apiBase, isJust c.installationId]
           pure [service | mapping <- currentMappings, mapping.credentialId `elem` credentialIds, any (\original -> original.id == mapping.id && original.credentialId == mapping.credentialId && original.service == mapping.service && T.toLower mapping.owner == reviewRun.owner && T.toLower mapping.repo == reviewRun.repo) reviewMappings, Just service <- [mapping.service]]
 
-    publish :: Reviews.ReviewRun -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> Git.RepoRef -> Git.PullRequest -> ReviewResult -> ReviewCtx ()
-    publish run execution context conn ref pr result =
+    publish :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> Git.RepoRef -> Git.PullRequest -> ReviewResult -> ReviewCtx ()
+    publish lease@(Reviews.leasedRun -> run) execution context conn ref pr result =
       AI.authorizeRunOperation context Catalog.ExternalPublication >>= \case
-        Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> Reviews.finishRun run Nothing
+        Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> Reviews.finishRun lease Nothing
         Left denial -> throwError $ ReviewStopped $ AI.toolDenialMessage denial
         Right _ -> do
           cfg <- (.config) <$> ask @AuthContext
-          whenM (Reviews.currentRun run) do
+          whenM (Reviews.currentRun lease) do
             settings <- Reviews.repositorySettings run.projectId
             let includeEvidence = maybe False (.includeEvidence) $ find (\s -> s.owner == run.owner && s.repo == run.repo) settings
             existing <- reviewComment run conn ref
-            whenM (Reviews.currentRun run) do
+            whenM (Reviews.currentRun lease) do
               current <- require =<< Git.getPullRequest conn ref run.number
               unless (sameRevision pr current) $ throwError $ ReviewFailure "PR changed before publication"
               void $ require . first AI.toolDenialMessage =<< AI.authorizeRunOperation context Catalog.ExternalPublication
-              secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+              secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
               let runUrl = hostPath cfg.hostUrl (urls.aiRoutineRunGet run.projectId context.rootId Nothing)
                   body = reviewMarker run <> "\n" <> renderReview cfg.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink cfg.hostUrl secret run)} result
                   comment = Catalog.ReviewComment run.id body
@@ -943,7 +941,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                     AI.ReconcilableOperation
                       ( AI.EffectfulOperation do
                           unless (frozen == comment) $ throwIO Investigations.OperationProposalChanged
-                          requireActive run execution
+                          requireActive lease execution
                           void $ require . first AI.toolDenialMessage =<< AI.authorizeRunOperation context Catalog.ExternalPublication
                           published <- require =<< Git.publishPullRequestComment conn ref run.number existing frozen.body
                           pure $ Right $ AE.toJSON published
@@ -951,7 +949,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       (reconcileComment run conn)
                   (Catalog.WriteWiki{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
               cid <- require $ first toText $ AET.parseEither AE.parseJSON response
-              Reviews.finishRun run (Just (cid, runUrl))
+              Reviews.finishRun lease (Just (cid, runUrl))
     -- Where a run writes: its progress comment while it still exists; else an ask answers below itself
     -- in a new comment, and a pushed revision updates the latest review.
     reviewComment :: Reviews.ReviewRun -> Git.GitConn -> Git.RepoRef -> ReviewCtx (Maybe Int64)
@@ -965,16 +963,17 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
 
     -- Bookkeeping, so the PR author can watch claims get proved: a failed update is logged and the
     -- review goes on. Every update happens inside the agent's run, before the finished review replaces it.
-    publishProgress :: Reviews.ReviewRun -> Issues.RunContext -> Git.GitConn -> Git.PullRequest -> [Reviews.ClaimProgress] -> [ProofLink] -> ReviewCtx ()
-    publishProgress run context conn pr claims links =
+    publishProgress :: Reviews.Lease -> Issues.RunContext -> Git.GitConn -> Git.PullRequest -> [Reviews.ClaimProgress] -> [ProofLink] -> ReviewCtx ()
+    publishProgress lease@(Reviews.leasedRun -> run) context conn pr claims links =
       -- A publication that waits for a person's approval shows nothing until it is approved.
       whenRightM_ (AI.authorizeRunOperation context Catalog.ExternalPublication) \policy -> when (isNothing $ Issues.reviewApprover policy.execution policy.capability) do
         cfg <- (.config) <$> ask @AuthContext
         let ref = Git.RepoRef run.owner run.repo run.revision
         published <- tryError @ReviewFailure do
           existing <- reviewComment run conn ref
+          unlessM (Reviews.currentRun lease) $ throwError $ ReviewStopped "Review authorization is no longer available"
           require =<< Git.publishPullRequestComment conn ref run.number existing (reviewMarker run <> "\n" <> renderProgress cfg.hostUrl pr.base.revision pr.head.revision claims links)
-        either (\(_, failure) -> Log.logAttention "Proof progress comment failed" (run.id, show @Text failure)) (Reviews.setProgressComment run) published
+        either (\(_, failure) -> Log.logAttention "Proof progress comment failed" (run.id, show @Text failure)) (Reviews.setProgressComment lease) published
 
     reconcileComment :: (Error ReviewFailure :> es, HTTP.HTTP :> es, Reader AuthContext :> es) => Reviews.ReviewRun -> Git.GitConn -> Catalog.OperationCall -> Eff es (Maybe (Either Text AE.Value))
     reconcileComment run conn = \case
@@ -985,8 +984,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         pure $ Right . AE.toJSON . (.id) <$> find (\comment -> fmap (.id) comment.performedViaGithubApp == Just appId && comment.body == retained.body) observed
       (Catalog.ModelCall{}; Catalog.NativeCall Catalog.WriteWiki{}; Catalog.NativeCall Catalog.EnrichIssue{}; Catalog.NativeCall Catalog.PublishPullRequestComment{}) -> pure Nothing
 
-    requireActive :: (DB es, Error ReviewFailure :> es) => Reviews.ReviewRun -> Issues.EventRun -> Eff es ()
-    requireActive run execution = do
+    requireActive :: (DB es, Error ReviewFailure :> es) => Reviews.Lease -> Issues.EventRun -> Eff es ()
+    requireActive lease@(Reviews.leasedRun -> run) execution = do
+      unlessM (Reviews.currentRun lease) $ throwError $ ReviewStopped "Review authorization is no longer available"
       unlessM (Issues.routineRunActive run.projectId execution.id) $ throwError $ ReviewStopped "Routine paused, stopped, or requester access revoked"
       required <- Investigations.conversationEvidencePermission run.projectId (UUIDId run.threadId.unUUIDId)
       audience <- Investigations.conversationEvidenceAudience run.projectId (UUIDId run.threadId.unUUIDId)
@@ -1136,7 +1136,7 @@ serviceSelector item = T.intercalate " and " $ ["resource.service.name == " <> d
 evidencePng :: (Log.Log :> es, Reader AuthContext :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Evidence -> Eff es (Maybe Text)
 evidencePng pid from until item = do
   ctx <- ask @AuthContext
-  join <$> forM (evidenceWidget from until item) \widget -> Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just $ toText $ iso8601Show from) (Just $ toText $ iso8601Show until)
+  join <$> forM (evidenceWidget from until item) \widget -> Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just $ toText $ iso8601Show from) (Just $ toText $ iso8601Show until)
 
 
 proofLink :: AuthContext -> Reviews.ReviewRun -> Reviews.ProofSide -> ProofLink
@@ -1156,7 +1156,7 @@ proofLink ctx run proof =
   where
     url asset =
       let file = Reviews.ProofFile proof.key proof.side asset
-       in hostPath ctx.config.hostUrl $ proofMediaPath run.projectId run.id file $ Widget.signWidgetUrl ctx.env.apiKeyEncryptionSecretKey run.projectId (Reviews.proofSignedPath run.id file)
+       in hostPath ctx.config.hostUrl $ proofMediaPath run.projectId run.id file $ Widget.signWidgetUrl ctx.config.apiKeyEncryptionSecretKey run.projectId (Reviews.proofSignedPath run.id file)
 
 
 -- | Where a review is read. GitHub shows production detail only when the repository opts in, and

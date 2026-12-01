@@ -56,7 +56,7 @@ module Pkg.SchemaLearning (
   defaultPolicy,
   ObservationInput (..),
   observeSpans,
-  takeDirty,
+  withDirty,
   pruneEvicted,
   evictLRU,
   snapshotForFlush,
@@ -85,6 +85,8 @@ import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
+import Effectful (Eff, IOE, type (:>))
+import Effectful.Exception (bracketOnError)
 import GHC.Records (HasField (getField))
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
@@ -629,8 +631,7 @@ data SchemaKey = SchemaKey
 
 
 -- | Single-writer shard state. The shard fiber owns it; the flush fiber
--- only reads via 'takeDirty' (an 'atomicModifyIORef'') which clears
--- 'dirtyKeys' atomically.
+-- claims dirty entries via 'withDirty', which restores them on failed persistence.
 data SchemaShardState = SchemaShardState
   { entries :: !(HashMap SchemaKey CatalogEntry)
   , knownTemplates :: !(HS.HashSet Text)
@@ -798,19 +799,20 @@ combinedWalk grp =
    in [(p, vs, cat) | (p, (vs, cat)) <- HM.toList grouped]
 
 
--- | Atomic dirty-set swap. Returns the dirty entries cloned for the flush
--- writer; clears 'dirtyKeys' so subsequent observations re-mark fresh.
-takeDirty :: IORef SchemaShardState -> IO (V.Vector (SchemaKey, CatalogEntry))
-takeDirty ref =
-  atomicModifyIORef' ref \st ->
-    let dirty =
-          V.fromList
-            [ (k, e{dirty = False})
-            | k <- HS.toList st.dirtyKeys
-            , Just e <- [HM.lookup k st.entries]
-            ]
-        st' = st{dirtyKeys = HS.empty}
-     in (st', dirty)
+-- | Claim dirty entries for persistence. Success acknowledges the claim;
+-- exceptions (including cancellation) re-mark retained keys without overwriting
+-- observations made while the flush was running.
+withDirty :: IOE :> es => IORef SchemaShardState -> (V.Vector (SchemaKey, CatalogEntry) -> Eff es a) -> Eff es a
+withDirty ref =
+  bracketOnError
+    ( atomicModifyIORef' ref \st ->
+        let dirty = V.fromList [(k, e{dirty = False}) | k <- HS.toList st.dirtyKeys, Just e <- [HM.lookup k st.entries]]
+         in (st{dirtyKeys = HS.empty}, dirty)
+    )
+    ( \dirty -> atomicModifyIORef' ref \st ->
+        let retryKeys = HS.fromList [k | (k, _) <- V.toList dirty, HM.member k st.entries]
+         in (st{dirtyKeys = st.dirtyKeys <> retryKeys}, ())
+    )
 
 
 -- | Drop entries the flush writer evicted (e.g. after vacuum), and merge in

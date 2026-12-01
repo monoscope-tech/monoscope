@@ -6,14 +6,18 @@ module BackgroundJobsSpec (spec) where
 
 import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
-import Control.Exception (bracket_)
+import Control.Concurrent.MVar (isEmptyMVar)
+import Control.Concurrent.STM (check)
+import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO, uninterruptibleMask_)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64.URL qualified as B64URL
+import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
+import Data.HashMap.Strict qualified as HM
 import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
@@ -23,14 +27,17 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
 import Database.PostgreSQL.Simple.Notification qualified as PGN
+import Effectful (runEff)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Ki qualified
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Containers qualified as Containers
 import Network.HTTP.Types.URI (parseQueryText, urlDecode)
+import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (pgEventName)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pages.BodyWrapper (PageCtx (..))
@@ -39,17 +46,166 @@ import Pages.Projects qualified as ProjectPages
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.EmailTemplates qualified as Email
+import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parseQueryToAST, parseQueryToComponents)
 import Pkg.TestUtils
 import Servant qualified
 import System.Config qualified as Config
+import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
+import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (concurrently)
-import UnliftIO.Exception (bracket)
+import UnliftIO.Async (cancel, concurrently, wait, withAsync)
+import UnliftIO.Exception (bracket, finally, tryAny)
 
 
 spec :: Spec
 spec = around withTestResources do
+  it "queuePoll_claimsOneRunnableJobPerAttempt" \tr -> do
+    dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() + interval '1 day'|] ()
+    threads <- newIORef mempty
+    let configured = BackgroundJobs.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+        attempts = dbOne @_ @Int tr [sql|SELECT COALESCE(sum(attempts), 0) FROM background_jobs|] ()
+    for_ [0, 30] \deadline -> do
+      BackgroundJobs.enqueueJobs tr.trATCtx [BackgroundJobs.DailyJob, BackgroundJobs.QueryMonitorsCheck, BackgroundJobs.DailyJob]
+      dbExec tr [sql|UPDATE background_jobs SET status = 'retry', attempts = 9, run_at = clock_timestamp() - interval '1 second' WHERE id = (SELECT min(id) FROM background_jobs WHERE status = 'queued' AND run_at <= clock_timestamp())|] ()
+      let worker = configured{OddJobs.cfgDefaultJobTimeout = deadline, OddJobs.cfgJobRunner = const pass, OddJobs.cfgImmediateJobDeletion = const $ pure False, OddJobs.cfgLogger = \_ _ -> pass}
+      replicateM_ 3 do
+        before <- attempts
+        started <- runReaderT (OddJobs.pollRunJob "single-claim-regression" Nothing) $ OddJobs.RunnerEnv worker threads
+        attempt <- maybe (fail "expected a runnable job") pure started
+        outcome <- tryAny $ wait attempt
+        when (deadline /= 0) $ outcome `shouldSatisfy` isRight
+        attempts `shouldReturn` before + 1
+
+  it "extractionDrain_finishesBeforeTheServerCancelsWorkers" \_ -> do
+    events <- newIORef ([] :: [Text])
+    entered <- newEmptyMVar
+    blocked <- newEmptyMVar
+    let record event = atomicModifyIORef' events \xs -> (xs <> [event], ())
+    bracket
+      (forM [sigINT, sigTERM] \signal -> (signal,) <$> installHandler signal Ignore Nothing)
+      (traverse_ \(signal, previous) -> void $ installHandler signal previous Nothing)
+      \_ ->
+        Server.awaitShutdown
+          (const pass)
+          False
+          Server.ShutdownPlan
+            { services = [takeMVar entered]
+            , workers = [(putMVar entered () >> takeMVar blocked) `finally` record "worker stopped"]
+            , drainWorkers = record "drain finished"
+            }
+    readIORef events `shouldReturn` ["drain finished", "worker stopped"]
+
+  it "serverStartup_failureRetiresAlreadyStartedWorkers" \_ -> do
+    release <- newEmptyMVar
+    escaped <- newEmptyMVar
+    outcome <-
+      tryAny
+        $ Server.awaitShutdown
+          (const pass)
+          False
+          Server.ShutdownPlan
+            { workers = [takeMVar release >> putMVar escaped ()]
+            , services = error "startup configuration failed"
+            , drainWorkers = pass
+            }
+    outcome `shouldSatisfy` isLeft
+    putMVar release ()
+    Timeout.timeout 100_000 (takeMVar escaped) `shouldReturn` Nothing
+
+  it "serverStartup_cancellationReapsUnmaskedChildren" \_ -> do
+    entered <- newEmptyMVar
+    stopped <- newEmptyMVar
+    blocked <- newEmptyMVar
+    let plan =
+          Server.ShutdownPlan
+            { workers = [(getMaskingState >>= putMVar entered >> takeMVar blocked) `finally` putMVar stopped ()]
+            , services = []
+            , drainWorkers = pass
+            }
+    Timeout.timeout
+      5_000_000
+      ( withAsync (Server.awaitShutdown (const pass) False plan) \server -> do
+          takeMVar entered `shouldReturn` Unmasked
+          cancel server
+          takeMVar stopped
+      )
+      `shouldReturn` Just ()
+
+  it "serverShutdown_deadlineDoesNotWaitForUninterruptibleWorkers" \_ -> do
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    outcome <- withAsync (uninterruptibleMask_ $ putMVar entered () >> takeMVar release) \worker -> do
+      takeMVar entered
+      withAsync (Server.cancelAllConcurrently 10_000 [worker]) \shutdown ->
+        Timeout.timeout 1_000_000 (wait shutdown) `finally` putMVar release ()
+    outcome `shouldBe` Just ()
+
+  it "extractionDrain_waitsForADequeuedBatchToFinish" \tr -> do
+    worker <- ExtractionWorker.initWorkerState 1 8
+    cache <- runTestBgNoReset tr $ Projects.projectCacheById False testPid
+    let batch = ExtractionWorker.ExtractionBatch{projectId = testPid, projectCache = cache, spans = V.singleton (), spanIds = V.singleton "span", traceIds = V.singleton "trace", batchMinTs = frozenTime, batchMaxTs = frozenTime}
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    atomically $ writeTVar worker.lifecycle ExtractionWorker.Accepting
+    atomically (ExtractionWorker.submitBatch worker batch) `shouldReturn` True
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope $ ExtractionWorker.runShardWorker (const pass) (\_ _ -> putMVar entered () >> takeMVar release) shard
+          takeMVar entered
+          atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` False
+          putMVar release ()
+          eventually (atomically $ ExtractionWorker.allQueuesDrained worker) id `shouldReturn` True
+      )
+      `shouldReturn` Just ()
+
+  it "extractionDrain_releasesFailedAndCancelledClaims" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    failed <- newEmptyMVar
+    entered <- newEmptyMVar
+    blocked <- newEmptyMVar
+    atomically (ExtractionWorker.enqueueWork shard.rehydrationQ (throwIO $ ErrorCall "rehydration failed")) `shouldReturn` True
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope $ ExtractionWorker.runRehydrationWorker (const $ putMVar failed ()) shard
+          takeMVar failed
+          eventually (atomically $ ExtractionWorker.allQueuesDrained worker) id `shouldReturn` True
+          atomically (ExtractionWorker.enqueueWork shard.rehydrationQ (putMVar entered () >> takeMVar blocked)) `shouldReturn` True
+          takeMVar entered
+          atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` False
+      )
+      `shouldReturn` Just ()
+    atomically (ExtractionWorker.allQueuesDrained worker) `shouldReturn` True
+
+  it "extractionDrain_keepsPeriodicFlushesNonblockingAndForcesTheFinalBuffers" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
+        task = ExtractionWorker.DrainFlushTask{projectId = testPid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
+    replicateM_ 32 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ task) `shouldReturn` True
+    let refill = ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
+    refill
+    atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining
+    Timeout.timeout 5_000_000 (ExtractionWorker.collectAgedFlushes worker 0 frozenTime) `shouldReturn` Just ()
+    refill
+    processed <- newTVarIO (0 :: Int)
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          flusher <- Ki.fork scope $ ExtractionWorker.forceFlushAllBuffers worker frozenTime
+          void $ Ki.fork scope $ forever $ ExtractionWorker.withNextWork shard.drainFlushQ \_ -> atomically $ modifyTVar' processed (+ 1)
+          atomically $ Ki.await flusher
+          atomically $ ExtractionWorker.allQueuesDrained worker >>= check
+      )
+      `shouldReturn` Just ()
+    readTVarIO processed `shouldReturn` 72
+    readIORef worker.droppedFlushTasks `shouldReturn` 40
+    HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
+
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs
   -- from before the restart stayed locked for the hour-long job timeout, stalling every review waiting on them.
   -- restartedWorker_releasesItsReviewLeases (2026-11-28): the reviews it was running kept their thread leases for
@@ -59,10 +215,10 @@ spec = around withTestResources do
     dbExec tr "DELETE FROM background_jobs_long" ()
     for_ [name, "another-host:1"] \owner -> dbExec tr "INSERT INTO background_jobs_long (run_at, status, payload, locked_at, locked_by) VALUES (now(), 'locked', '{}', now(), ?)" (Only owner)
     for_ (zip [1 :: Int ..] ["this-node", "another-node" :: Text]) \(number, node) ->
-      dbExec tr "INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at, lease_owner, lease_node, lease_until) VALUES (?, 'stale', 'lease', ?, 'r', now(), gen_random_uuid(), ?, now() + interval '50 minutes')" (testPid, number, node)
+      dbExec tr "INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at, lease_owner, lease_token, lease_node, lease_until) VALUES (?, 'stale', 'lease', ?, 'r', now(), gen_random_uuid(), gen_random_uuid(), ?, now() + interval '50 minutes')" (testPid, number, node)
     BackgroundJobs.releaseStaleLocks tr.trATCtx.jobsPool "this-node" `shouldReturn` 1
     dbQuery tr "SELECT locked_by, status FROM background_jobs_long ORDER BY id" () `shouldReturn` [(Nothing, "queued" :: Text), (Just "another-host:1", "locked")]
-    dbQuery tr "SELECT lease_node FROM projects.pr_review_threads WHERE owner = 'stale' AND lease_until > now()" () `shouldReturn` [Only ("another-node" :: Text)]
+    dbQuery tr "SELECT lease_node, lease_owner IS NOT NULL, lease_token IS NOT NULL, lease_until IS NOT NULL FROM projects.pr_review_threads WHERE owner = 'stale' ORDER BY number" () `shouldReturn` [("this-node" :: Text, False, False, False), ("another-node", True, True, True)]
   it "error alerts: orphan sweep, settings toggle, acknowledgement window, aged subscription, one fingerprint, endpoint gate" \tr -> do
     seedSlackChannel tr
     saveAlertToggle tr (\form v -> form{ProjectPages.errorAlerts = v}) True
@@ -273,6 +429,76 @@ spec = around withTestResources do
     let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
     void $ runTestBg frozenTime tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_drain_target SET n = tf_drain_probe()|]
     dbOne @() @Int tr [sql|SELECT n FROM tf_drain_target|] () `shouldReturn` 1
+
+  it "tfExec_failedRecovery_restartsTheCircuitCooldown" \tr -> do
+    dbExec
+      tr
+      [sql|CREATE SEQUENCE tf_circuit_calls; CREATE TABLE tf_circuit_target (n int); INSERT INTO tf_circuit_target VALUES (0);
+           CREATE FUNCTION tf_circuit_probe() RETURNS int LANGUAGE plpgsql AS $$ BEGIN
+             IF nextval('tf_circuit_calls') <= 6 THEN
+               RAISE EXCEPTION 'write rejected' USING ERRCODE = '22012';
+             END IF;
+             RETURN 1;
+           END $$|]
+      ()
+    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
+        runAt seconds = void $ runTestBg (addUTCTime seconds frozenTime) tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_circuit_target SET n = tf_circuit_probe()|]
+        attempts = dbOne @() @Int tr [sql|SELECT last_value::int FROM tf_circuit_calls|] ()
+    replicateM_ 5 (runAt 0)
+    runAt 59
+    attempts `shouldReturn` 5
+    runAt 60
+    runAt 61
+    attempts `shouldReturn` 6
+    runAt 119
+    attempts `shouldReturn` 6
+    runAt 120
+    dbOne @() @Int tr [sql|SELECT n FROM tf_circuit_target|] () `shouldReturn` 1
+
+  it "tfExec_circuit_ignoresStaleSuccessAndReleasesACancelledRecoveryProbe" \_ -> do
+    cb <- ExtractionWorker.newCircuitBreaker
+    attempts <- newIORef (0 :: Int)
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    returned <- newEmptyMVar
+    let runAt seconds action = do
+          clock <- Hasql.newTestClock (addUTCTime seconds frozenTime)
+          void $ runEff $ Hasql.runMutableTime clock $ ExtractionWorker.runCircuitBreaker cb action
+        failAt seconds = runAt seconds $ liftIO $ throwIO $ ErrorCall "write failed"
+        attemptAt seconds = runAt seconds $ liftIO $ modifyIORef' attempts (+ 1)
+    Ki.scoped \scope -> do
+      old <- Ki.fork scope $ runAt 0 $ liftIO $ putMVar entered () >> takeMVar release
+      takeMVar entered
+      replicateM_ 5 (failAt 0)
+      putMVar release ()
+      atomically $ Ki.await old
+    attemptAt 59
+    readIORef attempts `shouldReturn` 0
+    Timeout.timeout
+      5_000_000
+      ( Ki.scoped \scope -> do
+          void $ Ki.fork scope do
+            runAt 60 $ liftIO $ putMVar entered () >> takeMVar release
+            putMVar returned ()
+          takeMVar entered
+          attemptAt 60
+          readIORef attempts `shouldReturn` 0
+      )
+      `shouldReturn` Just ()
+    isEmptyMVar returned `shouldReturn` True
+    attemptAt 119
+    readIORef attempts `shouldReturn` 0
+    attemptAt 120
+    readIORef attempts `shouldReturn` 1
+    replicateM_ 5 (failAt 180)
+    clock <- Hasql.newTestClock (addUTCTime 240 frozenTime)
+    void $ runEff $ Hasql.runMutableTime clock $ ExtractionWorker.runCircuitBreaker cb $ liftIO do
+      Hasql.advanceTime clock 180
+      throwIO $ ErrorCall "long recovery failed"
+    attemptAt 479
+    readIORef attempts `shouldReturn` 1
+    attemptAt 480
+    readIORef attempts `shouldReturn` 2
 
 
 -- Round-trips the real settings form so the toggle is written the way the UI writes it.

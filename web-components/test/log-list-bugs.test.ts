@@ -2,10 +2,33 @@ import { render } from 'lit';
 import { repeat } from 'lit/directives/repeat.js';
 import { describe, test, expect, vi } from 'vitest';
 import { row, serverTransport, serverTransportFlipped, logPage, treeFromLogs, COLS, deferredTransport, stubFetch, ids, mountList, fakeLiveTransport, stubContainer, stubVirtualizer } from './log-list-harness';
-import { DenseRowFlowLayout, virtualItemKey, MAX_RETAINED_ROWS, HISTORY_PREFETCH_ROWS } from '../src/log-list';
+import { LogList, DenseRowFlowLayout, virtualItemKey, MAX_RETAINED_ROWS, HISTORY_PREFETCH_ROWS } from '../src/log-list';
 import { shouldBufferRecent, atInsertionEdge, cursorFromTimestamp } from '../src/log-list-utils';
 
 describe('LogList — LOWER', () => {
+  test('disconnect cancels queued refetch and deferred chart work', async () => {
+    const chart = vi.spyOn(LogList.prototype as any, 'updateChartMarkArea');
+    const el = await mountList();
+    vi.useFakeTimers();
+    try {
+      const transport = vi.fn(serverTransport(logPage(['row'])));
+      el.transport = transport;
+      await el.fetchData('initial');
+      el.debouncedRefetchLogs();
+      (el as any).debouncedUpdateChartMarkArea();
+      el.remove();
+      (el as any).debouncedUpdateChartMarkArea.flush();
+      await vi.advanceTimersByTimeAsync(1000);
+      (el as any).debouncedUpdateChartMarkArea.flush();
+      expect.soft(transport).toHaveBeenCalledOnce();
+      expect(chart).not.toHaveBeenCalled();
+    } finally {
+      el.remove();
+      chart.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   test('removing the list cancels the pending new-row marker update', async () => {
     const el = await mountList();
     vi.useFakeTimers();
@@ -44,7 +67,7 @@ describe('LogList — LOWER', () => {
     const fetch = vi.spyOn(el, 'fetchData').mockResolvedValue(undefined);
 
     el.handleVisibilityChange({ first: 50, last: 80 });
-    (el as any).isLoadingMore = true;
+    (el as any).fetchSession.history = { kind: 'pending', url: 'history-page' };
     el.handleVisibilityChange({ first: 150, last: 190 });
 
     expect(fetch).not.toHaveBeenCalled();
@@ -266,7 +289,8 @@ describe('LogList — LOWER', () => {
     document.body.addEventListener('showParseError', onParseError);
     const restore = stubFetch({ error: msg });
     try {
-      await expect((el as any).workerFetch('u')).rejects.toThrow(msg);
+      await el.fetchData('u', true);
+      expect((el as any).fetchError).toBe(msg);
       expect(seen).toEqual([msg]);
     } finally {
       restore();
@@ -838,15 +862,13 @@ describe('LogList — lifecycle cleanup (no leaks across disconnect / remount)',
     }
   });
 
-  // Bug: in-flight worker callbacks were never cleared on disconnect; the 120s
-  // timeout could later reject onto a dead component (DOM touch after teardown).
-  test('pending worker callbacks are dropped on disconnect, not rejected', async () => {
+  test('disconnect settles requests without publishing a detached-list error', async () => {
     const el = await mountList();
-    let rejected = false;
-    (el as any).workerCallbacks.set(99, { resolve() {}, reject() { rejected = true; } });
+    const pending = el.fetchData('/pending');
     el.remove();
-    expect((el as any).workerCallbacks.size).toBe(0);
-    expect(rejected).toBe(false);
+    await pending;
+    expect((el as any).workerState.kind).toBe('stopped');
+    expect((el as any).fetchError).toBeNull();
   });
 
   // Bug: live tail stranded — the "N new" pill counted past 200 while the list, visibly at
@@ -1004,6 +1026,95 @@ describe('LogList — aggregate (patterns) child pagination', () => {
 });
 
 describe('LogList — concurrent refresh vs load-more', () => {
+  test.each([false, true])('a mode switch discards old rows while preserving an immediate replacement (%s)', async (replaceImmediately) => {
+    const el = await mountList();
+    const tx = deferredTransport();
+    el.transport = tx as any;
+    const obsolete = el.fetchData('logs');
+    el.mode = 'sessions';
+    const current = replaceImmediately ? el.fetchData('sessions', true) : null;
+    await el.updateComplete;
+    tx.settle(0, treeFromLogs(['obsolete-log']));
+    await obsolete;
+    expect(ids(el)).toEqual([]);
+    if (current) {
+      tx.settle(1, treeFromLogs(['current-session']));
+      await current;
+      expect(ids(el)).toEqual(['current-session']);
+    } else {
+      expect((el as any).isLoading).toBe(false);
+    }
+  });
+
+  test('a response from before disconnect cannot populate a reconnected list', async () => {
+    const el = await mountList();
+    const tx = deferredTransport();
+    el.transport = tx as any;
+    const pending = el.fetchData('before-disconnect');
+    el.remove();
+    document.body.appendChild(el);
+    await el.updateComplete;
+    tx.settle(0, treeFromLogs(['obsolete']));
+    await pending;
+    expect(ids(el)).toEqual([]);
+    expect((el as any).isLoading).toBe(false);
+  });
+
+  test('deferred column measurement cannot outlive its query or list', async () => {
+    const measures: (() => void)[] = [];
+    vi.stubGlobal('requestIdleCallback', (measure: () => void) => measures.push(measure));
+    try {
+      const el = await mountList();
+      el.transport = serverTransport(logPage(['a1']));
+      await el.fetchData('query-A');
+      el.transport = serverTransport(logPage(['b1']));
+      await el.fetchData('query-B', true);
+      const measure = vi.spyOn(el as any, 'updateColumnMaxWidthMap');
+      measures[0]();
+      expect(measure).not.toHaveBeenCalled();
+      vi.useFakeTimers();
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => frames.push(frame));
+      measures[1]();
+      expect(measure).toHaveBeenCalledOnce();
+      const widths = { ...(el as any).columnMaxWidthMap };
+      el.remove();
+      const update = vi.spyOn(el, 'requestUpdate');
+      frames.splice(0).forEach(frame => frame(0));
+      expect((el as any).columnMaxWidthMap).toEqual(widths);
+      await vi.advanceTimersByTimeAsync(100);
+      frames.splice(0).forEach(frame => frame(0));
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([
+    ['history', false, true, 'isLoadingMore'],
+    ['recent', true, false, 'isFetchingRecent'],
+  ] as const)('a replacement query owns its %s request independently of the old query', async (_, recent, more, guard) => {
+    const el = await mountList();
+    const tx = deferredTransport();
+    el.transport = tx as any;
+    const obsolete = el.fetchData('query-A-page', false, recent, more);
+    const refresh = el.fetchData('query-B', true);
+    tx.settle(1, treeFromLogs(['b1']));
+    await refresh;
+
+    const current = el.fetchData('query-B-page', false, recent, more);
+    expect(tx.pending.map((p) => p.url)).toEqual(['query-A-page', 'query-B', 'query-B-page']);
+    tx.settle(0, treeFromLogs(['a2']));
+    await obsolete;
+    expect((el as any)[guard]).toBe(true);
+    tx.settle(2, treeFromLogs(['b2']));
+    await current;
+    expect((el as any)[guard]).toBe(false);
+    expect(ids(el)).not.toContain('a2');
+  });
+
   test('a newer full fetch supersedes an in-flight empty initial response', async () => {
     const el = await mountList();
     const tx = deferredTransport();

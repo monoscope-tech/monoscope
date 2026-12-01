@@ -174,7 +174,7 @@ spec = around withTestResources do
     session <- runQueryEffect tr (Projects.getPersistentSession sid) >>= maybe (fail "session missing") pure
     map (.id) (V.toList session.projects.getProjects) `shouldNotContain` [testPid]
     let asInvitee = tr{trSessAndHeader = tr.trSessAndHeader <&> \s -> s{Projects.user = session.user.getUser, Projects.persistentSession = session}}
-        withDemo = asInvitee{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.showDemoProject = True}}}
+        withDemo = asInvitee{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.showDemoProject = True}}}
     restricted <- call withDemo Pages.listProjectsGetH
     renderT restricted `shouldSatisfy` T.isInfixOf "Only the project owner can access it. Ask the owner to upgrade to enable team access."
     (.restrictedProjectTitles) <$> call asInvitee Pages.listProjectsGetH `shouldReturn` restricted.restrictedProjectTitles

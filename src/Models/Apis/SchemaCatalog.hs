@@ -582,8 +582,7 @@ data FlushResult = FlushResult
   deriving anyclass (NFData)
 
 
--- | One flush pass over a single shard. Pure-Eff except for the
--- 'atomicModifyIORef'' inside 'SchemaLearning.takeDirty'.
+-- | One flush pass over a single shard. The dirty claim is restored on failure.
 --
 -- Order matters: we diff against the prior catalog row /before/ upserting
 -- so we don't see our own write back as the "prior". Anomaly inserts race-
@@ -592,8 +591,7 @@ flushDirty
   :: (DB es, IOE :> es, Time.Time :> es)
   => IORef SchemaShardState
   -> Eff es FlushResult
-flushDirty ref = do
-  dirty <- liftIO $ SchemaLearning.takeDirty ref
+flushDirty ref = SchemaLearning.withDirty ref \dirty -> do
   if V.null dirty
     then pure FlushResult{templatesWritten = 0, catalogRowsWritten = 0, summariesUpdated = 0, dirtyKeys = 0, anomaliesEmitted = 0}
     else do

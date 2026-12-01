@@ -569,7 +569,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
         changes <- ApiChanges.getAnomaliesVM pid d.anomalyHashes
         schemas <- SchemaCatalog.getByKeysBatch (V.singleton (pid, issue.targetHash))
         pure (changes, HM.lookup (pid, issue.targetHash) schemas)
-      secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+      secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
       addRespHeaders
         $ PageCtx bwconf
         $ IssueFound
@@ -2039,7 +2039,7 @@ resolveErrorPostH pid errUuid inNextRelease = act do
 resolveErrorAs :: Projects.User -> ErrorPatterns.ErrorPattern -> UTCTime -> ATAuthCtx Incidents.ErrorResolution
 resolveErrorAs user err now = do
   ctx <- ask @AuthContext
-  let message iid = Mail.resolvedErrorMessage err.errorData (Projects.userLabel user) now (hostPath ctx.env.hostUrl $ urls.homeGet err.projectId) (hostPath ctx.env.hostUrl . issueDetailUrl err.projectId <$> iid)
+  let message iid = Mail.resolvedErrorMessage err.errorData (Projects.userLabel user) now (hostPath ctx.config.hostUrl $ urls.homeGet err.projectId) (hostPath ctx.config.hostUrl . issueDetailUrl err.projectId <$> iid)
   Incidents.resolveErrorIncident err.projectId err.id user.id now message
 
 
@@ -2969,7 +2969,7 @@ issueActivityGetH projectId issueId traceIdM traceTsM = do
   (_sess, _project) <- Projects.sessionAndProject projectId
   activities <- Issues.selectIssueActivity projectId issueId
   now <- Time.currentTime
-  env <- (.env) <$> ask @AuthContext
+  env <- (.config) <$> ask @AuthContext
   -- The journey comes out of the issue's trace, the one read on this page big
   -- enough to time out; it is bounded here so a slow trace costs the journey, not
   -- the issue-events timeline beside it.

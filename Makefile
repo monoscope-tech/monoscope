@@ -48,27 +48,44 @@ run:
 cypress:
 	set -a && . ./.env && npx cypress run --record
 
-# Kill any prior live-reload app + its ghcid/cabal-repl/ghci tree by the PROCESS
-# GROUP of every process holding $(PORT). Group-killing is what avoids orphaned
-# `cabal repl` processes + stale :8080 that pile up when ghcid is C-c'd: SIGINT
-# doesn't reliably reach the GHCi-hosted Warp server, so the old app keeps the
-# port and each restart's `:run Start.startApp` silently fails to rebind. Safe
-# by construction — port owners are in different process groups than this make
-# invocation, so we never kill ourselves.
+# Stop only this checkout's listeners. Snapshot their identities before signalling:
+# clients and a replacement server on the same port belong to different lifetimes.
 kill-live-reload:
-	@PIDS=$$(lsof -ti tcp:$(PORT) 2>/dev/null); \
-	if [ -n "$$PIDS" ]; then \
-		for PID in $$PIDS; do \
-			PGID=$$(ps -o pgid= -p $$PID 2>/dev/null | tr -d ' '); \
-			[ -n "$$PGID" ] && echo "Freeing :$(PORT) — killing process group $$PGID" && kill -TERM -$$PGID 2>/dev/null || true; \
-		done; \
-		sleep 1; \
-		for PID in $$(lsof -ti tcp:$(PORT) 2>/dev/null); do \
-			PGID=$$(ps -o pgid= -p $$PID 2>/dev/null | tr -d ' '); \
-			[ -n "$$PGID" ] && kill -KILL -$$PGID 2>/dev/null || true; \
+	@SELF=$$(ps -o pgid= -p $$$$ | tr -d ' '); \
+	[ -n "$$SELF" ] || exit 1; \
+	PIDS=$$(lsof -ntiTCP:$(PORT) -sTCP:LISTEN 2>/dev/null); \
+	owned() { \
+		PGID=$$(ps -o pgid= -p "$$1" 2>/dev/null | tr -d ' '); \
+		[ -n "$$PGID" ] && [ "$$PGID" != "$$SELF" ] && \
+		[ "$$(lsof -a -p "$$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = "$(CURDIR)" ]; \
+	}; \
+	listening() { lsof -a -p "$$1" -ntiTCP:$(PORT) -sTCP:LISTEN >/dev/null 2>&1; }; \
+	TARGETS=$$(for PID in $$PIDS; do \
+		if ! owned "$$PID"; then \
+			listening "$$PID" || continue; \
+			echo "Refusing port $(PORT) listener $$PID: it is not a separate server job in $(CURDIR)" >&2; exit 1; \
+		fi; \
+		STARTED=$$(ps -o lstart= -p "$$PID" 2>/dev/null | xargs); \
+		if [ -z "$$STARTED" ]; then \
+			listening "$$PID" || continue; \
+			echo "Refusing port $(PORT) listener $$PID: its start time is unavailable" >&2; exit 1; \
+		fi; \
+		printf '%s %s %s\n' "$$PID" "$$PGID" "$$STARTED"; \
+	done) || exit 1; \
+	if [ -n "$$TARGETS" ]; then \
+		for SIGNAL in TERM KILL; do \
+			printf '%s\n' "$$TARGETS" | while read -r PID GROUP STARTED; do \
+				if owned "$$PID" && [ "$$PGID" = "$$GROUP" ] && \
+					[ "$$(ps -o lstart= -p "$$PID" 2>/dev/null | xargs)" = "$$STARTED" ] && \
+					listening "$$PID"; then \
+					echo "Stopping $(CURDIR) listener $$PID ($$SIGNAL)"; \
+					kill -$$SIGNAL -$$GROUP 2>/dev/null || true; \
+				fi; \
+			done; \
+			[ "$$SIGNAL" != TERM ] || sleep 1; \
 		done; \
 	else \
-		echo "Port :$(PORT) already free"; \
+		echo "No original listeners remain on :$(PORT)"; \
 	fi
 
 # ghcid gives up for good ("No files loaded, nothing to wait for") when a branch switch
@@ -109,7 +126,7 @@ cli-release-build:
 	./scripts/package-cli.sh "$$BIN" ./monoscope
 
 cli-test:
-	cabal test monoscope-cli:cli-tests --test-show-details=direct
+	cabal test monoscope-cli:cli-tests --ghc-options="-O0" --test-show-details=direct
 
 live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log

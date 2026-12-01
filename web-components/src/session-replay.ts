@@ -9,6 +9,24 @@ const MS_30 = 30000;
 // Speed presets, shared between keyboard shortcuts and the speed dropdown so
 // ↑/↓ step through exactly the same values the user sees.
 const SPEED_STEPS = [0.5, 1, 1.5, 2, 3, 4, 8, 16] as const;
+type ReplayEvents = [eventWithTime, eventWithTime, ...eventWithTime[]];
+type ReplaySource =
+  | { kind: 'manifest'; base: string; segments: { key: string; firstTs: number }[]; loaded: number }
+  | { kind: 'shared'; url: string };
+type ReplayIdentity = { userEmail?: string | null; userName?: string | null; userId?: string | null };
+type ReplaySession = { id: string; source: ReplaySource; controller: AbortController; identity: ReplayIdentity };
+type Playback = { kind: 'playing' } | { kind: 'paused' } | { kind: 'ended'; resume: 'playing' | 'paused' };
+type Download = { kind: 'streaming'; skipped: number } | { kind: 'complete' } | { kind: 'partial'; skipped: number };
+type Preview = { kind: 'idle' } | { kind: 'visible'; player: Replayer } | { kind: 'retiring'; player: Replayer; timer: number };
+type ReadyReplay = {
+  kind: 'ready'; session: ReplaySession; player: Replayer; events: eventWithTime[];
+  playback: Playback; download: Download; preview: Preview; frame: number | null;
+  observer: MutationObserver; resizeObserver: ResizeObserver | null; resizeTimer: ReturnType<typeof setTimeout> | null;
+  metaData: { startTime: number; endTime: number; totalTime: number };
+};
+type ReplayLoad = { kind: 'idle' } | { kind: 'loading'; session: ReplaySession }
+  | { kind: 'failed'; session: ReplaySession; message: string } | ReadyReplay;
+
 @customElement('session-replay')
 export class SessionReplay extends LitElement {
   @property({ type: String }) private projectId: string = '';
@@ -26,22 +44,13 @@ export class SessionReplay extends LitElement {
   @state() private playSpeed = 1;
   @state() private skipInactive = true;
   @state() private consoleEventsEnable = [true, true, true]; // error, warn, info;
-  @state() private paused = false;
-  @state() private isLoading = false;
-  @state() private loadError: string | null = null;
-  // A shard failed to load after retries; playback continues but is incomplete.
-  @state() private partialLoad = false;
+  @state() private loadState: ReplayLoad = { kind: 'idle' };
 
   @state() private consoleEvents: ConsoleEvent[] = [];
   @state() private currentEventTime: number = 0;
   @state() private currentTime = 0;
-  @state() private finished = false;
   @state() private syncScrolling = true;
   @state() private trickTarget = 0;
-  @state() private currentSessionId: string = '';
-  @state() private userEmail: string | null = null;
-  @state() private userName: string | null = null;
-  @state() private userIdLabel: string | null = null;
   @state() private sessionIdCopied = false;
   @state() private consoleCopy: { timestamp: number; field: 'message' | 'trace'; status: 'copied' | 'failed' } | null = null;
   @state() private momentLinkCopied = false;
@@ -53,42 +62,37 @@ export class SessionReplay extends LitElement {
   @state() private navMarkers: { offset: number; href: string }[] = [];
 
   private startX: number | null = null;
-  private player: Replayer | null = null;
-  private events: eventWithTime[] = [];
-  // Progressive loading: the recording is stored server-side as ordered, bounded
-  // shards. We fetch a manifest, play shard 0 immediately, then lazy-load the rest
-  // via addEvent — so we never download (or hold) the whole session up front.
-  private segments: { key: string; firstTs: number }[] = [];
-  private loadedSegments = 0;
-  private manifestBase = '';
   private sessionStart = 0;
   private seenFirstMeta = false;
   private containerWidth = 1024;
-  private timeout: ReturnType<typeof setTimeout> | null = null;
 
   private containerHeight = 550;
   private iframeWidth = 1117;
-  private trickPlayer: Replayer | null = null;
-  private trickPlayerCleanupTimer: number | null = null;
-  private observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      if (mutation.type === 'attributes' && (mutation.attributeName === 'width' || mutation.attributeName === 'height')) {
-        const iframe = this.player?.iframe;
-        if (iframe) {
-          this.iframeWidth = Number(iframe.getAttribute('width'));
-          this.iframeHeight = Number(iframe.getAttribute('height'));
-          this.updateScale();
-        }
-      }
-    }
-  });
-
   private iframeHeight = 927;
-  private timer: number | null = null;
-  private resizeObserver: ResizeObserver | null = null;
   private abortController: AbortController | null = null;
   private consoleTypesCounts = { error: 0, warn: 0, info: 0 };
-  private metaData: { startTime: number; endTime: number; totalTime: number } = { startTime: 0, endTime: 0, totalTime: 0 };
+  private get player() { return this.loadState.kind === 'ready' ? this.loadState.player : null; }
+  private get metaData() { return this.loadState.kind === 'ready' ? this.loadState.metaData : { startTime: 0, endTime: 0, totalTime: 0 }; }
+  private get isLoading() { return this.loadState.kind === 'loading'; }
+  private get loadError() { return this.loadState.kind === 'failed' ? this.loadState.message : null; }
+  private get currentSessionId() { return this.loadState.kind === 'idle' ? '' : this.loadState.session.id; }
+  private get userEmail() { return this.loadState.kind === 'idle' ? null : this.loadState.session.identity.userEmail ?? null; }
+  private get userName() { return this.loadState.kind === 'idle' ? null : this.loadState.session.identity.userName ?? null; }
+  private get userIdLabel() { return this.loadState.kind === 'idle' ? null : this.loadState.session.identity.userId ?? null; }
+  private get partialLoad() {
+    if (this.loadState.kind !== 'ready') return false;
+    const download = this.loadState.download;
+    return download.kind !== 'complete' && download.skipped > 0;
+  }
+  private get paused() {
+    if (this.loadState.kind !== 'ready') return false;
+    const playback = this.loadState.playback;
+    return playback.kind === 'paused' || (playback.kind === 'ended' && playback.resume === 'paused');
+  }
+  private get finished() { return this.loadState.kind === 'ready' && this.loadState.playback.kind === 'ended'; }
+  private owns(session: ReplaySession) {
+    return (this.loadState.kind === 'loading' || this.loadState.kind === 'ready') && this.loadState.session === session;
+  }
   constructor() {
     super();
     // Hydrate console-panel width from prior session so users don't have to re-size it
@@ -103,7 +107,6 @@ export class SessionReplay extends LitElement {
     this.pause = this.pause.bind(this);
     this.goTo = this.goTo.bind(this);
     this.fetchNewSessionData = this.fetchNewSessionData.bind(this);
-    this.initiatePlayer = this.initiatePlayer.bind(this);
     this.closePlayerWindow = this.closePlayerWindow.bind(this);
   }
 
@@ -176,7 +179,7 @@ export class SessionReplay extends LitElement {
     switch (e.key) {
       case ' ':
       case 'k':
-        this.paused = !this.paused;
+        this.paused ? this.play() : this.pause();
         e.preventDefault();
         break;
       case 'ArrowLeft':
@@ -243,22 +246,39 @@ export class SessionReplay extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
-    // Clean up global listeners and resources
-    this.observer?.disconnect();
-    this.resizeObserver?.disconnect();
-    this.stopTimer();
-    // A morph may already have removed the player's wrapper: rrweb's destroy() pauses, then
-    // root.removeChild throws NotFoundError, which skipped the rest of this cleanup.
-    for (const p of [this.player, this.trickPlayer]) {
-      try { p?.destroy(); } catch (e) { if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e; }
+    try {
+      this.releaseSession();
+    } finally {
+      this.abortController?.abort();
+      this.abortController = null;
+      document.removeEventListener('keydown', this.handleKeydown);
     }
-    if (this.trickPlayerCleanupTimer) {
-      clearTimeout(this.trickPlayerCleanupTimer);
-      this.trickPlayerCleanupTimer = null;
-    }
-    this.abortController?.abort();
-    this.abortController = null;
-    document.removeEventListener('keydown', this.handleKeydown);
+  }
+
+  private destroyPlayer(player: Replayer) {
+    // A morph can remove rrweb's wrapper before cleanup.
+    try { player.destroy(); } catch (e) { if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e; }
+  }
+
+  private releaseSession() {
+    const previous = this.loadState;
+    this.loadState = { kind: 'idle' };
+    if (previous.kind !== 'idle') previous.session.controller.abort();
+    this.currentTime = 0;
+    this.consoleEvents = [];
+    this.errorTicks = [];
+    this.warnTicks = [];
+    this.navMarkers = [];
+    this.consoleTypesCounts = { error: 0, warn: 0, info: 0 };
+    if (previous.kind !== 'ready') return;
+    previous.observer.disconnect();
+    previous.resizeObserver?.disconnect();
+    if (previous.resizeTimer !== null) clearTimeout(previous.resizeTimer);
+    if (previous.frame !== null) cancelAnimationFrame(previous.frame);
+    const preview = previous.preview;
+    if (preview.kind === 'retiring') clearTimeout(preview.timer);
+    try { this.destroyPlayer(previous.player); }
+    finally { if (preview.kind !== 'idle') this.destroyPlayer(preview.player); }
   }
 
   handleConsoleEvents(event: eventWithTime) {
@@ -268,59 +288,77 @@ export class SessionReplay extends LitElement {
   }
 
   play(tm?: number) {
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
     const to = tm !== undefined ? tm : this.currentTime;
     const seek = Math.max(0, Math.min(to, this.metaData.totalTime));
-    this.player?.play(seek);
+    ready.playback = seek >= this.metaData.totalTime ? { kind: 'ended', resume: 'playing' } : { kind: 'playing' };
+    ready.player.play(seek);
+    this.requestUpdate();
     this.loopTimer();
   }
 
   pause() {
-    this.player?.pause();
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
+    this.currentTime = Math.min(ready.metaData.totalTime, ready.player.getCurrentTime());
+    ready.playback = this.currentTime >= ready.metaData.totalTime ? { kind: 'ended', resume: 'paused' } : { kind: 'paused' };
+    ready.player.pause();
     this.stopTimer();
+    this.requestUpdate();
   }
 
   goTo(tm: number, paused = false) {
-    this.pause();
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
+    ready.player.pause();
+    this.stopTimer();
     this.currentTime = Math.max(0, Math.min(tm, this.metaData.totalTime));
-    this.finished = this.currentTime >= this.metaData.totalTime;
-    this.paused = paused;
-    if (paused) this.player?.pause(this.currentTime);
+    ready.playback = this.currentTime >= this.metaData.totalTime ? { kind: 'ended', resume: paused ? 'paused' : 'playing' } : { kind: paused ? 'paused' : 'playing' };
+    if (paused) ready.player.pause(this.currentTime);
     else this.play(this.currentTime);
+    this.requestUpdate();
   }
 
   loopTimer() {
     this.stopTimer();
-
+    if (this.loadState.kind !== 'ready' || this.loadState.playback.kind !== 'playing') return;
+    const ready = this.loadState;
     const update = () => {
-      this.currentTime = Math.min(this.metaData.totalTime, this.player?.getCurrentTime() || 0);
+      if (this.loadState !== ready || ready.playback.kind !== 'playing') return;
+      this.currentTime = Math.min(ready.metaData.totalTime, ready.player.getCurrentTime());
 
       if (this.currentTime < this.metaData.totalTime) {
-        this.finished = false;
-        this.timer = requestAnimationFrame(update);
+        ready.frame = requestAnimationFrame(update);
       } else {
-        this.finished = true;
+        ready.playback = { kind: 'ended', resume: 'playing' };
+        ready.frame = null;
+        this.requestUpdate();
       }
     };
 
-    this.timer = requestAnimationFrame(update);
+    ready.frame = requestAnimationFrame(update);
   }
 
   stopTimer() {
-    if (this.timer) {
-      cancelAnimationFrame(this.timer);
-      this.timer = null;
+    if (this.loadState.kind === 'ready' && this.loadState.frame !== null) {
+      cancelAnimationFrame(this.loadState.frame);
+      this.loadState.frame = null;
     }
   }
 
   debounce(fn: () => void) {
-    if (this.timeout) {
-      clearTimeout(this.timeout);
-    }
-    this.timeout = setTimeout(() => fn(), 10);
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
+    if (ready.resizeTimer !== null) clearTimeout(ready.resizeTimer);
+    ready.resizeTimer = setTimeout(() => {
+      ready.resizeTimer = null;
+      if (this.loadState === ready) fn();
+    }, 10);
   }
 
   updateContainerWidths() {
-    const frameContainer = document.querySelector('.player-frame') as HTMLElement;
+    const frameContainer = this.querySelector('.player-frame') as HTMLElement;
     frameContainer.style.width = `${this.containerWidth}px`;
     frameContainer.style.height = `${this.containerHeight}px`;
   }
@@ -368,15 +406,11 @@ export class SessionReplay extends LitElement {
         this.player?.setConfig({ skipInactive: this.skipInactive });
       }
       if (changedProperties.has('playSpeed')) {
-        this.pause();
+        const playing = this.loadState.kind === 'ready' && this.loadState.playback.kind === 'playing';
+        if (playing) this.currentTime = this.player.getCurrentTime();
+        this.player.pause();
         this.player?.setConfig({ speed: this.playSpeed });
-        this.play();
-      }
-      if (changedProperties.has('paused')) {
-        if (this.paused) {
-          this.currentTime = this.player.getCurrentTime();
-        }
-        this.paused ? this.pause() : this.play();
+        if (playing) this.play();
       }
       if (changedProperties.has('currentEventTime')) {
         if (this.syncScrolling) {
@@ -415,14 +449,8 @@ export class SessionReplay extends LitElement {
     this.consoleEventsEnable = [...this.consoleEventsEnable];
   }
 
-  async initiatePlayer(events: eventWithTime[] | undefined) {
-    if (!events || events.length < 2) {
-      this.loadError = 'This recording has too few events to play back — the session likely ended before recording started.';
-      return;
-    }
-    this.loadError = null;
-    this.events = [...events]; // own copy: appendEvents pushes here without mutating the array handed to Replayer
-    const target = document.querySelector('#playerWrapper') as HTMLElement;
+  private initiatePlayer(events: ReplayEvents, session: ReplaySession): ReadyReplay {
+    const target = this.querySelector('#playerWrapper') as HTMLElement;
     this.currentTime = 0;
     this.consoleEvents = [];
     this.consoleTypesCounts = { error: 0, warn: 0, info: 0 };
@@ -430,9 +458,23 @@ export class SessionReplay extends LitElement {
     this.warnTicks = [];
     this.navMarkers = [];
     this.seenFirstMeta = false;
-    this.player = new Replayer(events, { root: target, plugins: [{ handler: (event) => this.handleConsoleEvents(event as eventWithTime) }], skipInactive: this.skipInactive });
-    this.trickPlayer = null;
-    this.metaData = this.player.getMetaData();
+    const player = new Replayer(events, { root: target, plugins: [{ handler: event => { if (this.owns(session)) this.handleConsoleEvents(event as eventWithTime); } }], skipInactive: this.skipInactive, speed: this.playSpeed });
+    const ready: ReadyReplay = {
+      kind: 'ready', session, player, events: [...events], metaData: player.getMetaData(),
+      playback: { kind: 'playing' }, download: session.source.kind === 'manifest' ? { kind: 'streaming', skipped: 0 } : { kind: 'complete' },
+      preview: { kind: 'idle' }, frame: null, resizeObserver: null, resizeTimer: null,
+      observer: new MutationObserver(mutations => {
+        if (this.loadState !== ready) return;
+        for (const mutation of mutations) {
+          if (mutation.type === 'attributes' && (mutation.attributeName === 'width' || mutation.attributeName === 'height')) {
+            this.iframeWidth = Number(player.iframe.getAttribute('width'));
+            this.iframeHeight = Number(player.iframe.getAttribute('height'));
+            this.updateScale();
+          }
+        }
+      }),
+    };
+    this.loadState = ready;
     this.sessionStart = this.metaData.startTime;
     this.ingestMarkers(events);
     this.updateScale();
@@ -443,13 +485,13 @@ export class SessionReplay extends LitElement {
     const tRaw = params.get('t');
     const startMs = tRaw ? Math.max(0, Math.min(this.metaData.totalTime, Number(tRaw) * 1000)) : 0;
     this.play(startMs);
-    this.observer.disconnect();
-    this.observer.observe(this.player.iframe, { attributes: true, attributeFilter: ['width', 'height'] });
+    ready.observer.observe(player.iframe, { attributes: true, attributeFilter: ['width', 'height'] });
 
     // Create ResizeObserver only when player is active
     const container = this.renderRoot.querySelector<HTMLDivElement>('#replayerOuterContainer');
-    if (container && !this.resizeObserver) {
-      this.resizeObserver = new ResizeObserver((entries) => {
+    if (container) {
+      ready.resizeObserver = new ResizeObserver((entries) => {
+        if (this.loadState !== ready) return;
         this.debounce(() => {
           for (let entry of entries) {
             const { width, height } = entry.contentRect;
@@ -463,8 +505,9 @@ export class SessionReplay extends LitElement {
           }
         });
       });
-      this.resizeObserver.observe(container);
+      ready.resizeObserver.observe(container);
     }
+    return ready;
   }
 
   // Append timeline markers for a batch of events (relative to sessionStart).
@@ -500,36 +543,41 @@ export class SessionReplay extends LitElement {
 
   // Feed a streamed shard's events into the live player and extend derived state.
   private async appendEvents(events: eventWithTime[]) {
-    const player = this.player;
-    if (!player || events.length === 0) return;
+    if (this.loadState.kind !== 'ready' || events.length === 0) return;
+    const ready = this.loadState;
+    const player = ready.player;
     for (const ev of events) {
       try {
         player.addEvent(ev);
       } catch (e) {
         console.warn('addEvent failed for streamed replay event:', e);
       }
-      this.events.push(ev); // grow in place; concat per shard is O(shards²)
+      ready.events.push(ev); // grow in place; concat per shard is O(shards²)
     }
     // rrweb queues addEvent in a microtask; reading metadata sooner misses the shard's tail.
     await Promise.resolve();
-    if (this.player !== player) return;
+    if (this.loadState !== ready) return;
     this.ingestMarkers(events);
-    this.metaData = player.getMetaData();
+    ready.metaData = player.getMetaData();
     // Playback can hit the end of the *loaded-so-far* shards while later ones are
     // still streaming — that's not the real end of the session. Clear the finished
     // state and resume (respecting an explicit user pause) so multi-shard sessions
     // don't halt at a shard boundary showing the "End of session" card.
     if (this.finished && this.currentTime < this.metaData.totalTime) {
-      this.finished = false;
-      if (!this.paused) this.play(this.currentTime);
+      if (this.paused) ready.playback = { kind: 'paused' };
+      else this.play(this.currentTime);
+      this.requestUpdate();
     }
   }
 
-  private async fetchSegment(index: number): Promise<eventWithTime[]> {
-    const seg = this.segments[index];
-    const resp = await fetch(`${this.manifestBase}/shard?key=${encodeURIComponent(seg.key)}`, { method: 'GET', headers: { Accept: 'application/json' } });
-    if (!resp.ok) throw new Error(`Couldn’t load recording segment (HTTP ${resp.status}).`);
-    const data = await resp.json();
+  private async fetchReplayJson(session: ReplaySession, url: string, segment = false) {
+    const resp = await fetch(url, { method: 'GET', headers: { Accept: 'application/json' }, signal: session.controller.signal });
+    if (!resp.ok) throw new Error(segment ? `Couldn’t load recording segment (HTTP ${resp.status}).` : `Couldn’t reach the replay service (HTTP ${resp.status}).`);
+    return resp.json();
+  }
+
+  private async fetchSegment(session: ReplaySession, source: Extract<ReplaySource, { kind: 'manifest' }>): Promise<eventWithTime[]> {
+    const data = await this.fetchReplayJson(session, `${source.base}/shard?key=${encodeURIComponent(source.segments[source.loaded].key)}`, true);
     return Array.isArray(data) ? (data as eventWithTime[]) : [];
   }
 
@@ -537,153 +585,114 @@ export class SessionReplay extends LitElement {
   // live timeline. A transient failure on one shard retries with backoff, then
   // skips that shard and continues (flagging a partial load) rather than
   // truncating the entire tail of the recording. Bails if the user switched away.
-  private async prefetchRemaining(requestedId: string) {
+  private async prefetchRemaining(ready: ReadyReplay) {
+    const { session, download } = ready;
+    const source = session.source;
+    if (source.kind !== 'manifest' || download.kind !== 'streaming') return;
     const maxRetries = 2;
-    while (this.loadedSegments < this.segments.length) {
-      if (this.currentSessionId !== requestedId) return;
+    while (source.loaded < source.segments.length) {
       let attempt = 0;
       for (;;) {
+        if (!this.owns(session)) return;
         try {
-          const evs = await this.fetchSegment(this.loadedSegments);
-          if (this.currentSessionId !== requestedId) return;
+          const evs = await this.fetchSegment(session, source);
+          if (!this.owns(session)) return;
           await this.appendEvents(evs);
+          if (!this.owns(session)) return;
           break;
         } catch (e) {
-          if (this.currentSessionId !== requestedId) return;
+          if (!this.owns(session)) return;
           if (attempt < maxRetries) {
             attempt += 1;
-            await new Promise((r) => setTimeout(r, 300 * attempt));
+            await new Promise<void>(resolve => {
+              const done = () => { clearTimeout(timer); session.controller.signal.removeEventListener('abort', done); resolve(); };
+              const timer = setTimeout(done, 300 * attempt);
+              session.controller.signal.addEventListener('abort', done, { once: true });
+            });
             continue;
           }
           // Give up on this one shard but keep loading the rest; surface that
           // the recording is incomplete instead of silently dropping the tail.
-          console.warn(`Replay shard ${this.loadedSegments} failed after retries; skipping:`, e);
-          this.partialLoad = true;
+          console.warn(`Replay shard ${source.loaded} failed after retries; skipping:`, e);
+          download.skipped++;
+          this.requestUpdate();
           break;
         }
       }
-      this.loadedSegments += 1;
+      source.loaded += 1;
     }
+    ready.download = download.skipped ? { kind: 'partial', skipped: download.skipped } : { kind: 'complete' };
+    this.requestUpdate();
   }
 
-  // Manifest-driven progressive load (authenticated project view): fetch the
-  // ordered shard list, play the first shard(s) with ≥2 events immediately, then
-  // stream the rest in the background. The whole session is never downloaded up
-  // front, and the server never stitches it into one giant response.
-  // Shared validation + player start for both load paths (manifest and share
-  // full-fetch), so the malformed / too-few-events handling can't drift between them.
-  private startPlaybackWith(events: unknown): boolean {
+  // Both transports validate and start playback through the same boundary.
+  private startPlaybackWith(events: unknown, session: ReplaySession): ReadyReplay | null {
     if (!Array.isArray(events)) {
-      this.loadError = 'The replay service returned an unexpected response. Retry, or contact support with the session ID below.';
-      return false;
+      this.failSession(session, 'The replay service returned an unexpected response. Retry, or contact support with the session ID below.');
+      return null;
     }
     if (events.length < 2) {
-      this.loadError = 'This recording has too few events to play back — the session likely ended before recording started (closed tab, network drop, or SDK misconfiguration).';
-      return false;
+      this.failSession(session, 'This recording has too few events to play back — the session likely ended before recording started (closed tab, network drop, or SDK misconfiguration).');
+      return null;
     }
-    this.initiatePlayer(events as eventWithTime[]);
-    return true;
+    return this.initiatePlayer(events as ReplayEvents, session);
   }
 
-  private async loadFromManifest(requestedId: string) {
+  private failSession(session: ReplaySession, message: string) {
+    if (!this.owns(session)) return;
+    this.releaseSession();
+    this.loadState = { kind: 'failed', session, message };
+  }
+
+  private async loadSession(session: ReplaySession) {
+    const source = session.source;
     try {
-      const resp = await fetch(`${this.manifestBase}/manifest`, { method: 'GET', headers: { Accept: 'application/json' } });
-      if (!resp.ok) throw new Error(`Couldn’t reach the replay service (HTTP ${resp.status}).`);
-      const manifest = await resp.json();
-      if (this.currentSessionId !== requestedId) return;
-      this.userEmail = manifest.meta?.userEmail ?? null;
-      this.userName = manifest.meta?.userName ?? null;
-      this.userIdLabel = manifest.meta?.userId ?? null;
-      if (manifest.errorMsg) {
-        this.loadError = manifest.errorMsg;
-        return;
-      }
-      this.segments = Array.isArray(manifest.segments) ? manifest.segments : [];
-      if (this.segments.length === 0) {
-        this.loadError = 'No recorded events found for this session.';
-        return;
-      }
-      // Pull leading shards until we have enough to start playback.
-      let initial: eventWithTime[] = [];
-      while (this.loadedSegments < this.segments.length && initial.length < 2) {
-        const evs = await this.fetchSegment(this.loadedSegments);
-        if (this.currentSessionId !== requestedId) return;
-        this.loadedSegments += 1;
-        initial = initial.concat(evs);
-      }
-      if (!this.startPlaybackWith(initial)) return;
-      this.isLoading = false;
-      void this.prefetchRemaining(requestedId); // stream the rest without blocking first paint
-    } catch (e) {
-      if (this.currentSessionId !== requestedId) return;
-      console.error('Failed to load session replay manifest:', e);
-      this.loadError = (e instanceof Error && e.message) || 'We couldn’t load this session. Check your connection and retry.';
-    } finally {
-      if (this.currentSessionId === requestedId) this.isLoading = false;
-    }
-  }
-
-  // Share-link fallback: the share API serves the whole events array in one
-  // response (no manifest endpoint on that path), so load it directly.
-  private fetchFullSession(url: string, requestedId: string) {
-    fetch(url, { method: 'GET', headers: { Accept: 'application/json' } })
-      .then((response) => {
-        if (!response.ok) throw new Error(`Couldn’t reach the replay service (HTTP ${response.status}).`);
-        return response.json();
-      })
-      .then((data) => {
-        if (this.currentSessionId !== requestedId) return;
-        this.userEmail = data.userEmail ?? null;
-        this.userName = data.userName ?? null;
-        this.userIdLabel = data.userId ?? null;
-        if (data.error) {
-          this.loadError = data.error;
-          return;
+      let events: unknown;
+      if (source.kind === 'shared') {
+        const data = await this.fetchReplayJson(session, source.url);
+        if (!this.owns(session)) return;
+        session.identity = { userEmail: data.userEmail, userName: data.userName, userId: data.userId };
+        if (data.error) return this.failSession(session, data.error);
+        events = data.events;
+      } else {
+        const manifest = await this.fetchReplayJson(session, `${source.base}/manifest`);
+        if (!this.owns(session)) return;
+        session.identity = manifest.meta ?? {};
+        this.requestUpdate();
+        if (manifest.errorMsg) return this.failSession(session, manifest.errorMsg);
+        source.segments = Array.isArray(manifest.segments) ? manifest.segments : [];
+        if (!source.segments.length) return this.failSession(session, 'No recorded events found for this session.');
+        let initial: eventWithTime[] = [];
+        while (source.loaded < source.segments.length && initial.length < 2) {
+          const evs = await this.fetchSegment(session, source);
+          if (!this.owns(session)) return;
+          source.loaded++;
+          initial = initial.concat(evs);
         }
-        this.startPlaybackWith(data.events);
-      })
-      .catch((error) => {
-        if (this.currentSessionId !== requestedId) return;
-        console.error('Failed to load session replay:', error);
-        this.loadError = error.message || 'We couldn’t load this session. Check your connection and retry.';
-      })
-      .finally(() => {
-        if (this.currentSessionId === requestedId) this.isLoading = false;
-      });
+        events = initial;
+      }
+      const ready = this.startPlaybackWith(events, session);
+      if (ready) void this.prefetchRemaining(ready);
+    } catch (error) {
+      if (!this.owns(session)) return;
+      console.error(source.kind === 'manifest' ? 'Failed to load session replay manifest:' : 'Failed to load session replay:', error);
+      this.failSession(session, (error instanceof Error && error.message) || 'We couldn’t load this session. Check your connection and retry.');
+    }
   }
 
   fetchNewSessionData(sessionId: string) {
-    if (this.isLoading) return;
-    this.pause();
     try {
-      this.player?.destroy();
+      this.releaseSession();
     } catch (error) {
       console.warn('Replayer destroy failed:', error);
     }
-    this.isLoading = true;
-    this.loadError = null;
-    this.partialLoad = false;
-    this.currentSessionId = sessionId;
-    // Reset identity + progressive-load + marker state so nothing leaks across sessions.
-    this.userEmail = null;
-    this.userName = null;
-    this.userIdLabel = null;
-    this.errorTicks = [];
-    this.warnTicks = [];
-    this.navMarkers = [];
-    this.consoleTypesCounts = { error: 0, warn: 0, info: 0 };
-    this.segments = [];
-    this.loadedSegments = 0;
-    const requestedId = sessionId;
-
-    if (this.sessionUrl) {
-      // Share context: no manifest endpoint, load the full events array.
-      this.manifestBase = '';
-      this.fetchFullSession(this.sessionUrl, requestedId);
-    } else {
-      this.manifestBase = `/p/${this.projectId}/replay_session/${sessionId}`;
-      void this.loadFromManifest(requestedId);
-    }
+    const session: ReplaySession = {
+      id: sessionId, controller: new AbortController(), identity: {},
+      source: this.sessionUrl ? { kind: 'shared', url: this.sessionUrl }
+        : { kind: 'manifest', base: `/p/${this.projectId}/replay_session/${sessionId}`, segments: [], loaded: 0 },
+    };
+    this.loadState = { kind: 'loading', session };
+    void this.loadSession(session);
   }
 
   // Human label for the session's user, falling back through the identity fields
@@ -771,43 +780,45 @@ export class SessionReplay extends LitElement {
   }
 
   handleTrickPlay(e: MouseEvent) {
-    // Clear any pending cleanup timer
-    if (this.trickPlayerCleanupTimer) {
-      clearTimeout(this.trickPlayerCleanupTimer);
-      this.trickPlayerCleanupTimer = null;
-    }
-
-    if (!this.trickPlayer) {
-      this.trickPlayer = new Replayer(this.events, { root: document.querySelector('#trickPlayerContainer')! });
-    }
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
+    const preview = ready.preview;
+    if (preview.kind === 'retiring') clearTimeout(preview.timer);
+    const player = preview.kind === 'idle' ? new Replayer(ready.events, { root: this.querySelector('#trickPlayerContainer')! }) : preview.player;
+    ready.preview = { kind: 'visible', player };
     const x = e.clientX;
     const bounding = this.progressBar.getBoundingClientRect();
     const toWidth = x - bounding.x;
     const toGo = (toWidth * this.metaData.totalTime) / bounding.width;
-    const el = this.trickPlayer.wrapper;
-    const iframe = this.trickPlayer.iframe;
+    const el = player.wrapper;
+    const iframe = player.iframe;
     const widthSc = 240 / Number(iframe.getAttribute('width'));
     const heightSc = 160 / Number(iframe.getAttribute('height'));
     if (el) {
       el.style.transform = `scale(${Math.min(widthSc, heightSc)}) translate(-50%, -50%)`;
     }
-    this.trickPlayer?.play(toGo);
+    player.play(toGo);
     this.trickTarget = toGo;
   }
 
+  private retirePreview() {
+    if (this.loadState.kind !== 'ready') return;
+    const ready = this.loadState;
+    const preview = ready.preview;
+    if (preview.kind === 'idle') return;
+    if (preview.kind === 'retiring') clearTimeout(preview.timer);
+    preview.player.pause();
+    const retiring = { kind: 'retiring', player: preview.player, timer: window.setTimeout(() => {
+      if (this.loadState !== ready || ready.preview !== retiring) return;
+      this.destroyPlayer(retiring.player);
+      ready.preview = { kind: 'idle' };
+    }, 1000) } satisfies Preview;
+    ready.preview = retiring;
+  }
+
   closePlayerWindow() {
-    document.querySelector(`#${this.containerId}`)?.classList.add('hidden');
-    this.currentTime = 0;
-    this.stopTimer();
-    this.consoleEvents = [];
-    this.loadError = null;
-    this.userEmail = null;
-    this.userName = null;
-    this.userIdLabel = null;
-    this.currentSessionId = '';
-    this.player?.destroy();
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
+    document.getElementById(this.containerId)?.classList.add('hidden');
+    this.releaseSession();
   }
 
   private copyConsoleText = async (event: ConsoleEvent, field: 'message' | 'trace') => {
@@ -1137,7 +1148,7 @@ export class SessionReplay extends LitElement {
                   `
                 : html`
                     <button
-                      @click=${() => (this.paused = false)}
+                      @click=${() => this.play()}
                       class="cursor-pointer text-white"
                       title="Resume playback"
                       aria-label="Resume playback"
@@ -1152,16 +1163,7 @@ export class SessionReplay extends LitElement {
               id="progressBar"
               @mouseover=${this.handleTrickPlay}
               @mousemove=${this.handleTrickPlay}
-              @mouseleave=${() => {
-                this.trickPlayer?.pause();
-                this.trickPlayerCleanupTimer = window.setTimeout(() => {
-                  if (this.trickPlayer) {
-                    this.trickPlayer.destroy();
-                    this.trickPlayer = null;
-                  }
-                  this.trickPlayerCleanupTimer = null;
-                }, 1000);
-              }}
+              @mouseleave=${this.retirePreview}
               class="relative progress-container h-2.5 rounded-sm group bg-fillWeak w-full focus-within:outline-2 focus-within:outline-offset-4 focus-within:outline-strokeBrand-strong"
             >
               <div
@@ -1260,7 +1262,7 @@ export class SessionReplay extends LitElement {
                   : html`
                       <button
                         class="flex justify-center cursor-pointer items-center"
-                        @click=${() => (this.paused = !this.paused)}
+                        @click=${() => this.paused ? this.play() : this.pause()}
                         title=${this.paused ? 'Play (Space)' : 'Pause (Space)'}
                         aria-label=${this.paused ? 'Play' : 'Pause'}
                       >

@@ -685,7 +685,7 @@ maxWidgetJsonBytes = 1024 * 1024
 widgetPostH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> ATAuthCtx (RespHeaders Widget)
 widgetPostH pid sinceM fromM toM widget = do
   authCtx <- Effectful.Reader.Static.ask @AuthContext
-  addRespHeaders =<< stampPngUrl authCtx.env.apiKeyEncryptionSecretKey authCtx.env.hostUrl pid sinceM fromM toM (widget & #_projectId ?~ pid)
+  addRespHeaders =<< stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM (widget & #_projectId ?~ pid)
 
 
 -- | Nothing when the URL would exceed 8000 chars (logged), since chat/email clients reject it.

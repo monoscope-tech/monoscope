@@ -193,7 +193,7 @@ spec = around withTestResources do
     sid <- nextRandom
     let blob = "[{\"type\":4,\"timestamp\":1}]"
         legacyKey = UUID.toText sid <> ".json"
-        (conn, bucket) = projectMinioConn tr.trATCtx.env owner
+        (conn, bucket) = projectMinioConn tr.trATCtx.config owner
         frozen = UTCTime (fromGregorian 2026 5 8) 0
     Storage.runMinio tr.trATCtx.httpManager conn (Minio.putObject bucket legacyKey (CC.sourceLazy blob) (Just $ BL.length blob) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
     dbExec tr [sql| INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at) VALUES (?, ?, now()) |] (sid, testPid)
