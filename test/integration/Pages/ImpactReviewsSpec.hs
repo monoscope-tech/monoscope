@@ -1757,8 +1757,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     checkpoint <- parse (field "path") prepared
     takeFileName (takeDirectory checkpoint) `shouldBe` toString key
     Posix.getFileStatus checkpoint >>= (`shouldSatisfy` (> 0)) . Posix.fileSize
-    loaded <- lookupPrepared options >>= either (fail . toString) pure
-    fmap AE.toJSON loaded `shouldBe` Just prepared
+    loaded <- lookupPrepared options >>= either (fail . toString) (maybe (fail "Missing cache hit") pure)
+    Workspace.preparedOutcome loaded `shouldBe` Workspace.Cached
+    parse (field "outcome") prepared `shouldReturn` AE.toJSON (Workspace.Built Workspace.Cold Nothing)
+    for_ @[] ["manifest", "path"] \checkpointField -> parse (field checkpointField) (AE.toJSON loaded) >>= \value -> parse (field checkpointField) prepared `shouldReturn` (value :: AE.Value)
     writeFileBS archive ""
     isLeft <$> lookupPrepared options `shouldReturn` True
     writeFileBS archive bytes
@@ -1794,7 +1796,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       encoded <- either (\failure -> readFileBS diagnostic >>= fail . (toString failure <>) . toString . decodeUtf8 @Text) pure result
       AE.eitherDecodeStrict @AE.Value (encodeUtf8 encoded) `shouldBe` Right (AE.object (graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [AE.Value])]))
       fingerprint <- parse (field "sha256") manifest :: IO Text
-      map (\receipt -> (receipt.side, receipt.status, AE.toJSON receipt.workspace)) checks `shouldBe` [(Agent.Base, Agent.Passed, AE.toJSON fingerprint), (Agent.Head, Agent.Failed, AE.toJSON fingerprint)]
+      map (\receipt -> (receipt.side, receipt.status)) checks `shouldBe` [(Agent.Base, Agent.Passed), (Agent.Head, Agent.Failed)]
+      map (AE.toJSON . (.workspace)) (filter ((== Agent.Base) . (.side)) checks) `shouldBe` [AE.toJSON fingerprint]
+      checks `shouldSatisfy` all (isJust . (.workspace))
       events <- mapMaybe (AE.decodeStrict @AE.Value) . BSC.lines <$> readFileBS diagnostic
       events `shouldSatisfy` any (\value -> AET.parseEither (field "type") value == Right ("workspace_cache" :: Text) && AET.parseEither (field "status") value == Right ("hit" :: Text) && AET.parseEither (field "sha256") value == Right fingerprint)
 
@@ -3629,7 +3633,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         map (\page -> (page.version, AE.toJSON page.author)) pages `shouldBe` [(1, AE.toJSON $ Memory.Run writingRun) | writes]
 
   for_ ([(ReviewSuspension, 0, 1), (ProviderFailure, 1, 0), (FinalProviderFailure, 0, 1)] :: [(NativeInterruption, Int, Int)]) $ \(interruption, extraCalls, initialCallbacks) ->
-    it ("nativeReview_resumeKeepsTheSdkTranscriptAndCompletedGuestEdit_andRejectsMissingManifest: " <> show interruption) \_ -> withTemp "native-review-resume" \directory -> do
+    it ("nativeReview_resumeKeepsTheSdkTranscriptAndCompletedGuestEdit_andRejectsInvalidManifest: " <> show interruption) \_ -> withTemp "native-review-resume" \directory -> do
       image <- nativeTestImage
       store <- storeIn directory
       let repository = directory </> "repository"
@@ -3684,6 +3688,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   noProofs
                   (const $ pure $ Right ())
             run = invoke (uid 4) request
+        fmap isNothing <$> native (Agent.readSessionContext (Agent.ReviewSubject request.runId) (uid 4)) `shouldReturn` Right True
         suspended <- tryAny run
         case (interruption, suspended) of
           (ReviewSuspension, Left err) -> case fromException err of
@@ -3715,9 +3720,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
         manifestBytes <- readFileBS manifestPath
         let sessionFile = sessionDirectory </> toString (uid 4 :: UUIDId "ai_routine_run").toText <> ".jsonl"
         transcriptBytes <- readFileBS sessionFile
-        bracket_ (removeFile manifestPath) (Native.writePrivateArtifact sessionDirectory "checkpoint.json" $ fromStrict manifestBytes) do
-          orphanedContext <- native $ Agent.readSessionContext (Agent.ReviewSubject request.runId) (uid 4)
-          isLeft orphanedContext `shouldBe` True
+        bracket_ (writeFileBS manifestPath "invalid checkpoint") (Native.writePrivateArtifact sessionDirectory "checkpoint.json" $ fromStrict manifestBytes) do
+          invalidContext <- native $ Agent.readSessionContext (Agent.ReviewSubject request.runId) (uid 4)
+          isLeft invalidContext `shouldBe` True
           run >>= (`shouldSatisfy` isLeft)
           length <$> observed `shouldReturn` initialCalls
           readIORef callbacks `shouldReturn` initialCallbacks
