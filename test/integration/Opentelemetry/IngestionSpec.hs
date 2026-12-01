@@ -81,6 +81,8 @@ import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude.Unsafe qualified as Unsafe
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
+import System.IO qualified as IO
+import System.Process.Typed qualified as Process
 import System.Timeout (timeout)
 import System.Types (ATBackgroundCtx, runBackground)
 import UnliftIO.Async (Async, race_, wait, withAsync)
@@ -902,6 +904,44 @@ spec = do
             $ runErrorNoCallStack @K.KafkaError
             $ Queue.runKafkaProducerWith (pure producer) KE.flushProducer
         fresh `shouldBe` Just (Right ())
+
+    it "parkingReplay_failedDeliveryDoesNotCommitAndHealthyRetryPreservesPayload" \tr -> do
+      let dlq = "parking-delivery-regression"
+          parking = Queue.parkingTopicFor dlq
+      Process.withProcessTerm (Process.setStdin Process.createPipe $ Process.setStdout Process.createPipe $ Process.proc "python3" ["test/fixtures/kafka-delivery-broker.py", toString parking, toString dlq]) \broker -> do
+        address <- toText <$> IO.hGetLine (Process.getStdout broker)
+        let props = K.brokersList [K.BrokerAddress address] <> K.groupId (K.ConsumerGroupId "parking-delivery-regression") <> K.logLevel K.KafkaLogEmerg <> K.noAutoCommit <> K.extraProp "session.timeout.ms" "6000" <> K.extraProp "heartbeat.interval.ms" "1000"
+            withConsumer :: Text -> (K.KafkaConsumer -> IO a) -> IO a
+            withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify")) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
+            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 5000) [(K.TopicName parking, K.PartitionId 0)])
+            control command = do
+              IO.hPutStrLn (Process.getStdin broker) command
+              IO.hFlush $ Process.getStdin broker
+              IO.hGetLine (Process.getStdout broker) `shouldReturn` "ok"
+            run producer cap = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ runErrorNoCallStack @K.KafkaError $ Queue.runParkingReplayWith (pure producer) props dlq cap
+            headers = K.headersFromList [("monoscope-attempt-count", "9"), ("monoscope-next-due-at", "future"), ("monoscope-poison-reason", "old failure"), ("kept", "value")]
+            record value = KP.ProducerRecord (K.TopicName parking) (KP.SpecifiedPartition 0) (Just "key") (Just value) headers
+            publish value = bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
+              KP.produceMessage producer (record value) `shouldReturn` Nothing
+              KP.flushProducer producer
+        bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
+          publish "first"
+          control "fail"
+          outcome <- timeout 20_000_000 (run producer 1)
+          committed `shouldReturn` [K.PartitionOffsetInvalid]
+          outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
+          control "allow"
+          publish "second"
+          timeout 20_000_000 (run producer 2) `shouldReturn` Just (Right 2)
+          committed `shouldReturn` [K.PartitionOffset 2]
+          withConsumer dlq \consumer -> do
+            messages <- replicateM 2 $ either throwIO pure =<< K.pollMessage consumer (K.Timeout 10000)
+            map (.crValue) messages `shouldBe` [Just "first", Just "second"]
+            for_ messages \message -> do
+              message.crKey `shouldBe` Just "key"
+              let actual = K.headersToList message.crHeaders
+              L.lookup "kept" actual `shouldBe` Just "value"
+              filter ((`elem` ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]) . fst) actual `shouldBe` []
 
     it "native Kafka delivery: broker success permits repeated flushes" \tr -> do
       let props = KP.extraProp "test.mock.num.brokers" "1" <> KP.extraProp "message.max.bytes" "1000" <> KP.logLevel KP.KafkaLogEmerg

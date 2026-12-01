@@ -14,6 +14,7 @@ module Pkg.Queue (
   kafkaSaslExtraProps,
   runSharedProducer,
   runKafkaProducerWith,
+  runParkingReplayWith,
   closeSharedKafkaProducer,
   -- exposed for unit tests: the pure consumer logic
   chunksByBytes,
@@ -212,6 +213,29 @@ runKafkaProducerWith getProducer action = do
   where
     unsupported :: Text -> a
     unsupported op = error $ "runSharedKafkaProducer: " <> op <> " is not interpreted by the shared producer"
+
+
+-- | Re-drive parking messages with a fresh retry budget. The caller supplies
+-- connection properties and owns the producer's lifetime.
+runParkingReplayWith :: (Error K.KafkaError :> es, IOE :> es) => IO KP.KafkaProducer -> K.ConsumerProperties -> Text -> Int -> Eff es Int
+runParkingReplayWith getProducer props dlq cap =
+  runKafkaProducerWith getProducer $ KE.runKafkaConsumer props (K.topics [K.TopicName $ parkingTopicFor dlq] <> K.offsetReset K.Earliest) do
+    -- Delivery reports, not an empty producer queue, authorize advancing offsets.
+    let commit = KE.flushProducer >> KE.commitAllOffsets K.OffsetCommit
+        dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]
+        go n misses
+          | n >= cap || misses >= 3 = pure n
+          | otherwise =
+              KE.pollMessage (K.Timeout 5000) >>= \case
+                Nothing -> go n (misses + 1)
+                Just rec -> do
+                  let headers = filter ((`notElem` dropHdrs) . fst) $ K.headersToList rec.crHeaders
+                  KE.produceMessage $ KP.ProducerRecord (K.TopicName dlq) KP.UnassignedPartition rec.crKey rec.crValue (K.headersFromList headers)
+                  when (n `mod` 200 == 199) commit
+                  go (n + 1) 0
+    moved <- go 0 0
+    when (moved > 0) commit
+    pure moved
 
 
 -- | One-shot producer for callers not already in a producer scope (web
