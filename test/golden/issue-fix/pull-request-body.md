@@ -9,9 +9,5 @@
 | :-- | :-- | :-- |
 | Regression test | ❌ Fails | ✅ Passes |
 
-[Watch the walkthrough and open the verification evidence](<https://monoscope.example/p/00000000-0000-0000-0000-000000000000/issue-fixes/00000000-0000-0000-0000-000000000001>)
+**Proof:** Monoscope's proof and impact review of this pull request posts below, recording the behaviour on the base branch and on this one. [Verification evidence and walkthrough](<https://monoscope.example/p/00000000-0000-0000-0000-000000000000/issue-fixes/00000000-0000-0000-0000-000000000001>)
 
-
-**Before** · the regression fails on the base branch<br>![Before](https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000001)
-
-**After** · the same regression passes on this branch<br>![After](https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000002)

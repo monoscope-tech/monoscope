@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.GitPublication (GitPublication (..), Request, requestFor, UploadCredential, uploadCredential, installationCredential, linkedMedia, Visibility (..), Stage (..), Failure (..), Authorization (..), MediaUrls (..), PullState (..), Receipt (..), PublishedFix, publicationReceipt, publishFix, runGitPublicationReal, runGitPublicationTest) where
+module Data.Effectful.GitPublication (GitPublication (..), Request, requestFor, publication, Credential (..), credentialToken, personalCredential, Visibility (..), Stage (..), Failure (..), Authorization (..), PullState (..), Receipt (..), PublishedFix, publicationReceipt, publishFix, runGitPublicationReal, runGitPublicationTest) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isAlphaNum, isAscii)
@@ -13,28 +13,25 @@ import Data.Effectful.GitPublication.Types
 import Data.Effectful.Wreq qualified as HTTP
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Data.UUID qualified as UUID
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.IssueFixes (CompletedFix, completedFixContents)
-import Network.URI (URI (..), URIAuth (..), parseURI)
 import Pkg.Git qualified as Git
 import Relude
 import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout qualified as Timeout
 import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
-import Prelude (until)
 
 
 -- No Generic/FromJSON or exported fields: only an authorized completed DB read
 -- can supply the capability needed to prepare a publication request.
-data Request = Request Agent.ArtifactRequest Agent.Explanation Text Visibility Text Text
+data Request = Request {artifacts :: Agent.ArtifactRequest, explanation :: Agent.Explanation, target :: Text, visibility :: Visibility, description :: Text, repo :: Text, issue :: Artifacts.FixedIssue}
 
 
 instance AE.ToJSON Request where
-  toJSON (Request artifacts explanation target visibility description _) = AE.object ["artifacts" AE..= artifacts, "explanation" AE..= explanation, "targetBranch" AE..= target, "visibility" AE..= visibility, "description" AE..= description]
+  toJSON Request{artifacts, explanation, target, visibility, description} = AE.object ["artifacts" AE..= artifacts, "explanation" AE..= explanation, "targetBranch" AE..= target, "visibility" AE..= visibility, "description" AE..= description]
 
 
 requestFor :: Artifacts.FixedIssue -> CompletedFix -> Text -> Visibility -> Text -> Either Failure Request
@@ -44,33 +41,14 @@ requestFor issue completed target visibility origin = do
   repo <- maybeToRight InvalidRequest $ T.stripPrefix "https://github.com/" artifacts.repository >>= T.stripSuffix ".git"
   description <- first (const InvalidRequest) $ Artifacts.publicationDescription issue artifacts.result explanation origin
   case T.splitOn "/" repo of
-    [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure $ Request artifacts explanation target visibility description repo
+    [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure Request{artifacts, explanation, target, visibility, description, repo, issue}
     _ -> Left InvalidRequest
 
 
--- | How a publication carries its before and after stills. A person's token uploads them as GitHub
--- attachments; an App installation token cannot, so its pull request links Monoscope-signed copies.
-data UploadCredential = AttachedMedia Text | LinkedMedia Text MediaUrls
-
-
-uploadCredential :: GitSync.GitCreds -> Either Failure UploadCredential
-uploadCredential = \case
-  GitSync.PersonalToken token | not (T.null $ T.strip token) -> Right $ AttachedMedia token
+personalCredential :: GitSync.GitCreds -> Either Failure Credential
+personalCredential = \case
+  GitSync.PersonalToken token | not (T.null $ T.strip token) -> Right $ Personal token
   (GitSync.PersonalToken{}; GitSync.AppInstallation{}) -> Left NativeUnavailable
-
-
--- | An installation token and the signed media URLs its pull request links.
-installationCredential :: Text -> MediaUrls -> UploadCredential
-installationCredential = LinkedMedia
-
-
--- | The media a credential's pull request links; 'Nothing' uploads them as attachments.
-linkedMedia :: UploadCredential -> Maybe MediaUrls
-linkedMedia = snd . credentialToken
-
-
-credentialToken :: UploadCredential -> (Text, Maybe MediaUrls)
-credentialToken = \case AttachedMedia token -> (token, Nothing); LinkedMedia token urls -> (token, Just urls)
 
 
 newtype PublishedFix = PublishedFix Receipt
@@ -81,7 +59,7 @@ publicationReceipt (PublishedFix receipt) = receipt
 
 
 data GitPublication :: Effect where
-  PublishFix :: Request -> UploadCredential -> (Stage -> m (Either Failure ())) -> (Receipt -> m (Either Failure ())) -> GitPublication m (Either Failure PublishedFix)
+  PublishFix :: Request -> Credential -> (Stage -> m (Either Failure ())) -> (Receipt -> m (Either Failure ())) -> GitPublication m (Either Failure PublishedFix)
 
 
 type instance DispatchOf GitPublication = 'Dynamic
@@ -92,22 +70,23 @@ makeEffect ''GitPublication
 
 runGitPublicationReal :: (HTTP.HTTP :> es, IOE :> es) => Maybe ArtifactStore -> Maybe FilePath -> Eff (GitPublication ': es) a -> Eff es a
 runGitPublicationReal store githubCli = interpret \env -> \case
-  PublishFix request@(Request artifacts explanation _ _ _ _) (credentialToken -> (token, linked)) authorize validate -> localSeqUnlift env \unlift -> withSeqEffToIO \runInIO -> case (store, githubCli) of
+  PublishFix request@Request{artifacts, explanation} credential authorize validate -> localSeqUnlift env \unlift -> withSeqEffToIO \runInIO -> case (store, githubCli) of
     (Just configured, Just github) -> do
       outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ do
-        published <- Native.publish configured github token linked artifacts explanation (contextFor request Prepare) (runInIO . unlift . authorize)
+        published <- Native.publish configured github credential artifacts explanation (contextFor request Prepare) (runInIO . unlift . authorize)
         case published of
           Left failure -> pure $ Left failure
-          Right receipt | validReceipt request linked receipt -> runInIO $ runExceptT do
-            ExceptT $ confirmRemote request token (isJust linked) receipt
+          Right receipt | validReceipt request receipt -> runInIO $ runExceptT do
+            ExceptT $ confirmRemote request credential receipt
             ExceptT $ unlift $ validate receipt
             pure $ PublishedFix receipt
           _ -> pure $ Left InvalidReceipt
       pure $ case outcome of Left _ -> Left ProtocolFailure; Right Nothing -> Left DeadlineExceeded; Right (Just result) -> result
     _ -> pure $ Left NotConfigured
   where
-    confirmRemote :: HTTP.HTTP :> es => Request -> Text -> Bool -> Receipt -> Eff es (Either Failure ())
-    confirmRemote request@(Request artifacts explanation target visibility _ slug) token installation receipt = runExceptT do
+    confirmRemote :: HTTP.HTTP :> es => Request -> Credential -> Receipt -> Eff es (Either Failure ())
+    confirmRemote request@Request{artifacts, target, visibility, repo = slug} credential receipt = runExceptT do
+      let (token, installation) = (credentialToken credential, case credential of Installation _ -> True; Personal _ -> False)
       conn <- hoistEither $ first (const InvalidRequest) $ Git.mkGitConn Git.GitHub Nothing token
       repo <- hoistEither $ case T.splitOn "/" slug of
         [owner, name] -> Right $ Git.RepoRef owner name target
@@ -117,7 +96,7 @@ runGitPublicationReal store githubCli = interpret \env -> \case
       -- An App installation token is reported no repository role; see Native.publish.
       unless (access.permissions.push || installation) $ hoistEither $ Left AccessRevoked
       remote <- ExceptT $ first (const GitHubFailure) <$> Git.getPublicationPullRequest conn repo receipt.number
-      let context = contextFor request Complete
+      let context = publication request
           sameRepo = (== T.toCaseFold slug) . T.toCaseFold
       unless
         ( all sameRepo [access.fullName, remote.head.repo.fullName, remote.base.repo.fullName]
@@ -139,53 +118,33 @@ runGitPublicationReal store githubCli = interpret \env -> \case
         $ Left PullRequestChanged
       forward <- if remote.merged then pure True else ExceptT $ first (const GitHubFailure) <$> Git.descends conn repo (revisionText artifacts.result.base) remote.base.sha
       unless (remote.head.sha == revisionText artifacts.result.head && forward) $ hoistEither $ Left SourceChanged
-      let blocks = [Artifacts.mediaMarker explanation asset <> "\n" <> Artifacts.mediaImage asset url | (asset, url) <- zip Artifacts.prMedia [receipt.assets.before, receipt.assets.after]]
-      unless (Native.ownsBody (context.description <> "\n\n" <> T.intercalate "\n\n" blocks) (fromMaybe "" remote.body)) $ hoistEither $ Left InvalidReceipt
+      unless (Artifacts.ownsBody context.description (fromMaybe "" remote.body)) $ hoistEither $ Left InvalidReceipt
 
 
 runGitPublicationTest :: (Request -> Either Failure Receipt) -> Eff (GitPublication ': es) a -> Eff es a
 runGitPublicationTest respond = interpret \env -> \case
-  PublishFix request credential authorize validate -> localSeqUnlift env \unlift -> runExceptT do
+  PublishFix request _ authorize validate -> localSeqUnlift env \unlift -> runExceptT do
     receipt <- hoistEither $ respond request
     ExceptT $ unlift $ authorize Prepare
-    unless (validReceipt request (linkedMedia credential) receipt) $ hoistEither $ Left InvalidReceipt
+    unless (validReceipt request receipt) $ hoistEither $ Left InvalidReceipt
     ExceptT $ unlift $ authorize Complete
     ExceptT $ unlift $ validate receipt
     pure $ PublishedFix receipt
 
 
+-- | The pull request a request publishes: its branch, title, labels, and the body Monoscope owns, below which
+-- other tools may only append.
+publication :: Request -> Authorization
+publication request = contextFor request Complete
+
+
 contextFor :: Request -> Stage -> Authorization
-contextFor (Request artifacts explanation target visibility description repo) stage =
+contextFor Request{artifacts, explanation, target, visibility, description, repo, issue} stage =
   let result = artifacts.result
-      cleaned = unlines $ filter (`notElem` [Artifacts.mediaImage asset (Artifacts.assetFile asset) | asset <- Artifacts.prMedia]) $ lines $ T.replace "\r\n" "\n" $ T.strip description
-   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) ("monoscope/fix/" <> result.projectId.toText <> "/" <> result.runId.toText <> "/" <> result.candidateId.toText) target repo visibility (T.strip $ until (not . T.isInfixOf "\n\n\n") (T.replace "\n\n\n" "\n\n") cleaned) stage
+   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (Artifacts.fixBranch result) target repo visibility (Artifacts.publicationTitle issue.service result.summary) (T.strip $ T.replace "\r\n" "\n" description) [Artifacts.severityLabel issue] stage
 
 
-validReceipt :: Request -> Maybe MediaUrls -> Receipt -> Bool
-validReceipt request linked receipt =
-  let context = contextFor request Complete
-   in receipt.number
-        > 0
-        && receipt.head
-        == context.head
-        && receipt.source
-        == context.source
-        && receipt.mediaSha256
-        == context.mediaSha256
-        && T.toLower receipt.url
-        == T.toLower ("https://github.com/" <> context.repo <> "/pull/" <> show receipt.number)
-        && receipt.assets.before
-        /= receipt.assets.after
-        && maybe (all assetUrl [receipt.assets.before, receipt.assets.after]) (== receipt.assets) linked
-  where
-    assetUrl value = case parseURI $ toString value of
-      Just uri
-        | uri.uriScheme == "https:"
-        , Just authority <- uri.uriAuthority
-        , authority.uriRegName == "github.com"
-        , null authority.uriUserInfo
-        , null authority.uriPort
-        , null uri.uriQuery
-        , null uri.uriFragment ->
-            isJust $ T.stripPrefix "/user-attachments/assets/" (toText uri.uriPath) >>= UUID.fromText
-      _ -> False
+validReceipt :: Request -> Receipt -> Bool
+validReceipt request receipt =
+  let context = publication request
+   in receipt.number > 0 && receipt.head == context.head && receipt.source == context.source && receipt.mediaSha256 == context.mediaSha256 && T.toLower receipt.url == T.toLower ("https://github.com/" <> context.repo <> "/pull/" <> show receipt.number)

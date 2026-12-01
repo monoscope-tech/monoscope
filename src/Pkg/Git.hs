@@ -70,6 +70,7 @@ module Pkg.Git (
   PublicationRepository (..),
   PublicationRef (..),
   PublicationPullRequest (..),
+  githubJson,
   getRepositoryAccess,
   getPublicationPullRequest,
   getPullRequest,
@@ -88,8 +89,9 @@ module Pkg.Git (
   getConfigurationPullRequest,
   publishConfiguration,
   publishPullRequest,
-  closeConfigurationPullRequest,
-  reopenConfigurationPullRequest,
+  editPullRequest,
+  PullRequestEdit (..),
+  addLabels,
 
   -- * Webhooks
   WebhookReq (..),
@@ -651,7 +653,7 @@ data DeploymentEvidence = DeploymentEvidence
 
 
 -- | Coordinates come from the verified installation, never from payload URLs.
-newtype CommitRef = CommitRef {revision :: Text}
+data CommitRef = CommitRef {revision :: Text, ref :: Maybe Text, repo :: Maybe PublicationRepository}
   deriving stock (Eq, Generic, Show)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "revision" "sha"]] CommitRef
 
@@ -727,7 +729,7 @@ data RepositoryAccess = RepositoryAccess {fullName :: Text, visibility :: Visibi
 
 
 newtype PublicationRepository = PublicationRepository {fullName :: Text}
-  deriving stock (Generic)
+  deriving stock (Eq, Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PublicationRepository
 
 
@@ -836,14 +838,21 @@ getConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff 
 getConfigurationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
 
 
-closeConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text ())
-closeConfigurationPullRequest conn repo number =
-  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.object ["state" AE..= ("closed" :: Text)]))
+-- | Adds labels to an issue or pull request, creating any the repository lacks.
+addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Text] -> Eff es (Either Text ())
+addLabels conn repo number labels =
+  void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) (AE.object ["labels" AE..= labels]))
 
 
-reopenConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text ())
-reopenConfigurationPullRequest conn repo number =
-  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.object ["state" AE..= ("open" :: Text)]))
+-- | The pull request fields an edit sets; the rest stay as they are.
+data PullRequestEdit = PullRequestEdit {state :: Maybe PullState, title :: Maybe Text, body :: Maybe Text}
+  deriving stock (Generic)
+  deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] PullRequestEdit
+
+
+editPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> PullRequestEdit -> Eff es (Either Text ())
+editPullRequest conn repo number edit =
+  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.toJSON edit))
 
 
 -- | Publish one atomic snapshot against the current target branch. No target-branch writes.

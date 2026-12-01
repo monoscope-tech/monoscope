@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.GitPublication.Native (publish, validToken, ownsBody) where
+module Data.Effectful.GitPublication.Native (publish, validToken) where
 
 import Conduit (runConduit, (.|))
 import Control.Monad (foldM)
@@ -10,14 +10,11 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum, isAscii, isHexDigit)
 import Data.Conduit.Combinators qualified as CC
-import Data.Effectful.AgentArtifacts (Asset (..), assetFile, fixMarker, mediaImage, mediaMarker, mediaUrl, prMedia)
+import Data.Effectful.AgentArtifacts (fixMarker, ownsBody)
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, readPrivateArtifact, withVerifiedArtifacts)
-import Data.Effectful.CodeReview.Explanation (readExplanationMedia)
 import Data.Effectful.CodeReview.Types (ArtifactRequest (..), Explanation (..), FixResult (..), revisionText, validExplanation)
 import Data.Effectful.GitPublication.Types
-import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Data.UUID qualified as UUID
 import Network.HTTP.Types.URI (urlEncode)
 import Pkg.Git qualified as Git
 import Pkg.GitCommand qualified as HostGit
@@ -36,7 +33,7 @@ import UnliftIO.Exception (bracket, tryAny)
 import UnliftIO.Timeout qualified as Timeout
 
 
-data PublicationState = Prepared | Draft Word64 | Uploading Word64 Asset | Finished Word64
+data PublicationState = Prepared | Draft Word64 | Finished Word64
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -46,10 +43,9 @@ data Journal = Journal {identity :: Authorization, state :: PublicationState}
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
--- Backend returns a receipt, never the application's PublishedFix capability. With @linked@ media the
--- pull request is created already carrying those URLs, so no attachment is uploaded.
-publish :: ArtifactStore -> FilePath -> Text -> Maybe MediaUrls -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
-publish store executable token linked artifacts explanation context authorize = do
+-- Backend returns a receipt, never the application's PublishedFix capability.
+publish :: ArtifactStore -> FilePath -> Credential -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
+publish store executable credential artifacts explanation context authorize = do
   outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ runExceptT $ do
     ensure NativeUnavailable $ isAbsolute executable && validToken token
     permit Prepare
@@ -116,7 +112,7 @@ publish store executable token linked artifacts explanation context authorize = 
               ensure VisibilityChanged $ (metadata :: Git.RepositoryAccess).visibility == context.visibility
               -- GitHub reports no repository role to an App installation token (every permission false); its
               -- write access is the installation's grant, which the push and pull request enforce themselves.
-              ensure AccessRevoked $ metadata.permissions.push || isJust linked
+              ensure AccessRevoked $ metadata.permissions.push || case credential of Installation _ -> True; Personal _ -> False
               ensure IdentityChanged $ T.toCaseFold metadata.fullName == T.toCaseFold context.repo
             guardRemote stage = do
               permit stage
@@ -130,37 +126,7 @@ publish store executable token linked artifacts explanation context authorize = 
               ensure PullRequestChanged $ pr.number > 0 && pr.head.sha == revisionText result.head && pr.head.ref == context.branch && pr.base.ref == context.targetBranch && all ((== T.toCaseFold context.repo) . T.toCaseFold) [pr.head.repo.fullName, pr.base.repo.fullName] && T.toCaseFold pr.htmlUrl == T.toCaseFold ("https://github.com/" <> context.repo <> "/pull/" <> show pr.number) && fixMarker result explanation `elem` lines (normalized $ fromMaybe "" pr.body)
               pure pr
             fetch number = api "GET" (endpoint <> "/pulls/" <> show number) Nothing >>= checked
-            observed :: Git.PublicationPullRequest -> ExceptT Failure IO (Map Asset Text)
-            observed pr =
-              Map.fromList . catMaybes <$> forM prMedia \asset -> do
-                let rest = [drop (index + 1) rows | let rows = lines (normalized $ fromMaybe "" pr.body), (index, line) <- zip [0 ..] rows, line == mediaMarker explanation asset]
-                ensure PullRequestChanged $ length rest <= 1
-                pure $ do
-                  following <- viaNonEmpty Relude.head rest
-                  line <- find (not . T.null . T.strip) following
-                  url <- mediaUrl asset line
-                  guard $ assetUrl asset url
-                  pure (asset, url)
-            body :: Map Asset Text -> Maybe Asset -> Text
-            body urls uploading =
-              context.description
-                <> "\n\n"
-                <> T.intercalate
-                  "\n\n"
-                  [ case Map.lookup asset urls of
-                      Just url -> mediaMarker explanation asset <> "\n" <> mediaImage asset url
-                      Nothing | uploading == Just asset -> mediaMarker explanation asset <> "\n" <> mediaImage asset (assetFile asset)
-                      _ -> "_" <> assetFile asset <> " upload pending._"
-                  | asset <- prMedia
-                  ]
-                <> "\n"
         void $ git InvalidRequest temporary HostGit.Local ["check-ref-format", "refs/heads/" <> toString context.targetBranch]
-        when (isNothing linked) do
-          help <- decodeUtf8 @Text <$> gh ["pr", "edit", "--help"]
-          ensure NativeUnavailable $ "--attach" `elem` words help
-          for_ prMedia \asset -> do
-            bytes <- ExceptT $ first (const SourceChanged) <$> readExplanationMedia store.usageDir explanation (assetFile asset)
-            liftIO $ writeFileBS (temporary </> toString (assetFile asset)) bytes
         -- The verifier owns and cleans up the exact bundle-derived checkout.
         verified <- liftIO $ withVerifiedArtifacts store artifacts \verifiedArtifacts -> runExceptT do
           let checkout = artifactCheckout verifiedArtifacts
@@ -168,7 +134,7 @@ publish store executable token linked artifacts explanation context authorize = 
           access
           matches <- concat <$> (pages (endpoint <> "/pulls?state=all&head=" <> encoded (T.takeWhile (/= '/') context.repo <> ":" <> context.branch) <> "&per_page=100") :: ExceptT Failure IO [[PullNumber]])
           existing <- case matches of [] -> pure Nothing; [pr] -> Just <$> fetch pr.number; _ -> throwE PullRequestChanged
-          ensure StateChanged $ case journal.state of Prepared -> True; Draft n -> fmap (.number) existing == Just n; Uploading n _ -> fmap (.number) existing == Just n; Finished n -> fmap (.number) existing == Just n
+          ensure StateChanged $ case journal.state of Prepared -> True; Draft n -> fmap (.number) existing == Just n; Finished n -> fmap (.number) existing == Just n
           pr <- case existing of
             Just found -> pure found
             Nothing -> do
@@ -177,54 +143,25 @@ publish store executable token linked artifacts explanation context authorize = 
               ensure SourceChanged $ isNothing previous || previous == Just (revisionText result.head)
               when (isNothing previous) $ void (git PushFailed checkout (HostGit.GitHub $ Just token) ["push", "--porcelain", "--force-with-lease=refs/heads/" <> toString context.branch <> ":", toString artifacts.repository, toString (revisionText result.head) <> ":refs/heads/" <> toString context.branch])
               guardRemote Create
-              created <- api "POST" (endpoint <> "/pulls") (Just $ AE.object ["title" AE..= result.summary, "head" AE..= context.branch, "base" AE..= context.targetBranch, "draft" AE..= True, "body" AE..= body preset Nothing]) >>= checked
+              created <- api "POST" (endpoint <> "/pulls") (Just $ AE.object ["title" AE..= context.title, "head" AE..= context.branch, "base" AE..= context.targetBranch, "draft" AE..= True, "body" AE..= context.description]) >>= checked
               save $ Draft created.number
               pure created
-          (final, progress) <-
-            foldM
-              ( \(current, progress) asset -> do
-                  remote <- fetch current.number
-                  urls <- observed remote
-                  if Map.member asset urls
-                    then do
-                      let next = case progress of Uploading n pending | pending == asset -> Draft n; (Prepared; Draft{}; Uploading{}; Finished{}) -> progress
-                      save next
-                      pure (remote, next)
-                    else do
-                      when (isJust linked) $ throwE PullRequestChanged
-                      case progress of Finished _ -> throwE StateChanged; Uploading _ _ -> throwE UploadUncertain; (Prepared; Draft{}) -> pass
-                      ensure PullRequestChanged $ remote.state == Open && remote.draft && ownsBody (body urls Nothing) (fromMaybe "" remote.body)
-                      guardRemote $ if asset == Before then AttachBefore else AttachAfter
-                      save $ Uploading remote.number asset
-                      liftIO $ writeFileBS (temporary </> "description.md") $ encodeUtf8 $ body urls (Just asset)
-                      void $ gh ["pr", "edit", show remote.number, "--repo", toString context.repo, "--body-file", temporary </> "description.md", "--attach", temporary </> toString (assetFile asset)]
-                      after <- fetch remote.number
-                      observed after >>= ensure UploadUncertain . Map.member asset
-                      save $ Draft after.number
-                      pure (after, Draft after.number)
-              )
-              (pr, journal.state)
-              prMedia
-          case progress of Finished _ -> permit Complete >> access; (Prepared; Draft{}; Uploading{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}; Uploading{}) -> guardRemote Complete
-          urls <- observed final
-          ensure UploadUncertain $ Map.keys urls == sort prMedia
+          final <- fetch pr.number
+          case journal.state of Finished _ -> permit Complete >> access; (Prepared; Draft{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}) -> guardRemote Complete
           ensure PullRequestChanged $ final.state == Open || final.merged
-          before <- maybe (throwE UploadUncertain) pure $ Map.lookup Before urls
-          after <- maybe (throwE UploadUncertain) pure $ Map.lookup After urls
-          ensure InvalidReceipt $ ownsBody (body urls Nothing) (fromMaybe "" final.body) && before /= after
+          -- Adding labels a pull request already has changes nothing, so a resumed publication adds them again.
+          when (final.state == Open) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
+          ensure InvalidReceipt $ ownsBody context.description (fromMaybe "" final.body)
           save $ Finished final.number
-          pure $ Receipt final.number final.htmlUrl result.head explanation.source context.mediaSha256 (MediaUrls before after) final.draft final.state
+          pure $ Receipt final.number final.htmlUrl result.head explanation.source context.mediaSha256 final.draft final.state
         hoistEither $ fromRight (Left SourceChanged) verified
   pure $ case outcome of Left _ -> Left GitHubFailure; Right Nothing -> Left DeadlineExceeded; Right (Just result') -> result'
   where
     result = artifacts.result
+    token = credentialToken credential
     permit stage = ExceptT $ authorize stage
     ensure failure = flip unless $ throwE failure
     normalized = T.strip . T.replace "\r\n" "\n"
-    preset = maybe Map.empty (\urls -> Map.fromList [(Before, urls.before), (After, urls.after)]) linked
-    assetUrl asset url = case linked of
-      Just _ -> Map.lookup asset preset == Just url
-      Nothing -> maybe False (isJust . UUID.fromText) $ T.stripPrefix "https://github.com/user-attachments/assets/" url
 
 
 newtype PullNumber = PullNumber {number :: Word64}
@@ -248,17 +185,6 @@ decode failure = either (const $ throwE failure) pure . AE.eitherDecodeStrict
 
 sync :: FilePath -> IO ()
 sync path = bracket (Posix.openFd path Posix.ReadOnly Posix.defaultFileFlags{Posix.nofollow = True, Posix.cloexec = True}) Posix.closeFd fileSynchronise
-
-
--- | A pull request body Monoscope wrote: its own text first, unchanged. Other tools on the repository
--- (review bots, CI footers) append below it, which a whole-body comparison refused (talstack #740, 2026-11-27).
---
--- >>> map (ownsBody "fix\n\nmedia") ["fix\n\nmedia", "fix\r\n\r\nmedia\n\n<!-- bot footer -->", "fix\n\nmediaX", "fix\n\nedited", ""]
--- [True,True,False,False,False]
-ownsBody :: Text -> Text -> Bool
-ownsBody expected actual = maybe False (\rest -> T.null rest || "\n" `T.isPrefixOf` rest) $ T.stripPrefix (clean expected) (clean actual)
-  where
-    clean = T.strip . T.replace "\r\n" "\n"
 
 
 -- | A GitHub token the CLI may be handed: a classic 40-hex token, or a prefixed one. GitHub's App
