@@ -738,7 +738,7 @@ data PublicationRef = PublicationRef {ref :: Text, sha :: Text, repo :: Publicat
   deriving anyclass (AE.FromJSON)
 
 
-data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl :: Text, body :: Maybe Text, state :: PullState, draft :: Bool, merged :: Bool, head :: PublicationRef, base :: PublicationRef}
+data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl :: Text, body :: Maybe Text, state :: PullState, draft :: Bool, merged :: Maybe Bool, head :: PublicationRef, base :: PublicationRef}
   deriving stock (Generic)
   deriving (AE.FromJSON) via DAE.Snake PublicationPullRequest
 

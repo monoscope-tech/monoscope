@@ -3,18 +3,21 @@ module Pkg.QueryCacheSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, replicateConcurrently)
 import Control.Exception qualified as E
+import Data.Aeson qualified as AE
 import Data.Effectful.Hasql (SqlSource (..))
+import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Pages.Charts.Charts (DataType (..), MetricsData (..), convertTimestampsToMs)
 import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.Git qualified as Git
 import Pkg.Parser (defPid)
 import Pkg.QueryCache (RawCacheKey (..), coalesceQuery, mergeTimeseriesData, newQueryFlights, trimToRange)
 import Relude
 import System.IO.Error (userError)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
 
 
 mkTime :: Int -> UTCTime
@@ -107,6 +110,14 @@ spec = do
         (convertTimestampsToMs fresh{to = Just end}).rowsPerMin `shouldBe` Just 0
       (convertTimestampsToMs fresh{rowsCount = 0, dataset = V.empty}).rowsPerMin `shouldBe` Just 0
       (convertTimestampsToMs fresh{rowsPerMin = Nothing}).rowsPerMin `shouldBe` Nothing
+
+  it "decodes a GitHub pull listing without merged" do
+    let repository = AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]
+        ref name sha = AE.object ["ref" AE..= (name :: Text), "sha" AE..= (sha :: Text), "repo" AE..= repository]
+        payload = toStrict $ AE.encode ([AE.object ["number" AE..= (7 :: Int), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/7" :: Text), "body" AE..= ("body" :: Text), "state" AE..= ("open" :: Text), "draft" AE..= False, "head" AE..= ref "monoscope/fix/project/run/candidate" (T.replicate 40 "a"), "base" AE..= ref "main" (T.replicate 40 "b")]] :: [AE.Value])
+    case AE.eitherDecodeStrict @[Git.PublicationPullRequest] payload of
+      Left err -> expectationFailure $ "GitHub pull listing without merged failed to decode: " <> err
+      Right _ -> pass
 
 
 rawKey :: Text -> Maybe Text -> Text -> RawCacheKey

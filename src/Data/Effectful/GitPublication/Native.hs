@@ -148,7 +148,7 @@ publish store executable credential artifacts explanation context authorize = do
               pure created
           final <- fetch pr.number
           case journal.state of Finished _ -> permit Complete >> access; (Prepared; Draft{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}) -> guardRemote Complete
-          ensure PullRequestChanged $ final.state == Open || final.merged
+          ensure PullRequestChanged $ final.state == Open || final.merged == Just True
           -- Adding labels a pull request already has changes nothing, so a resumed publication adds them again.
           when (final.state == Open) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
           ensure InvalidReceipt $ ownsBody context.description (fromMaybe "" final.body)

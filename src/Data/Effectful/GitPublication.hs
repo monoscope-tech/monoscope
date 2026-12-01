@@ -112,11 +112,11 @@ runGitPublicationReal store githubCli = interpret \env -> \case
             == receipt.state
             && remote.draft
             == receipt.draft
-            && (remote.state == Open || remote.merged)
+            && (remote.state == Open || remote.merged == Just True)
         )
         $ hoistEither
         $ Left PullRequestChanged
-      forward <- if remote.merged then pure True else ExceptT $ first (const GitHubFailure) <$> Git.descends conn repo (revisionText artifacts.result.base) remote.base.sha
+      forward <- if remote.merged == Just True then pure True else ExceptT $ first (const GitHubFailure) <$> Git.descends conn repo (revisionText artifacts.result.base) remote.base.sha
       unless (remote.head.sha == revisionText artifacts.result.head && forward) $ hoistEither $ Left SourceChanged
       unless (Artifacts.ownsBody context.description (fromMaybe "" remote.body)) $ hoistEither $ Left InvalidReceipt
 
