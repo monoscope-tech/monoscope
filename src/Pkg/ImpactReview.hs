@@ -1592,7 +1592,8 @@ refreshFixPullRequest pid fid = do
     conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing published.installation
     access <- github $ Git.getRepositoryAccess conn repo
     target <- hoistEither $ bimap PublicationFailed Publication.publication $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
-    prs <- github $ Git.githubJson @[Git.PublicationPullRequest] conn repo ("/pulls?state=all&head=" <> published.run.setup.owner <> ":" <> target.branch)
+    numbers <- github $ Git.githubJson @[Git.PullNumber] conn repo ("/pulls?state=all&head=" <> published.run.setup.owner <> ":" <> target.branch)
+    prs <- traverse (github . Git.getPublicationPullRequest conn repo . (.number)) numbers
     for_ [(pr, current) | pr <- prs, let { current = T.replace "\r\n" "\n" (fromMaybe "" pr.body) }, Artifacts.fixMarker artifacts.result explanation `elem` lines current] \(pr, current) -> do
       let number = fromIntegral pr.number
       when (pr.state == Git.Open) $ askForProof pid fid published number
