@@ -1519,6 +1519,19 @@ spec = do
         let collision = pushBody "acme" "config"
         deliver Git.Gitea "push" (Just $ Utils.hmacSha256Hex "gl-secret" collision) collision `shouldReturn` 0
 
+      it "webhooks_ignoreGitHubInstallationEventsWithoutRepositories" \tr -> do
+        let body =
+              toStrict
+                $ AE.encode
+                $ AE.object
+                  [ "action" AE..= ("installation_repositories" :: Text)
+                  , "installation" AE..= AE.object ["id" AE..= (42 :: Int)]
+                  , "repositories_added" AE..= ([] :: [AE.Value])
+                  ]
+            expected = AE.object ["status" AE..= ("ignored" :: Text)]
+        response <- toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH Git.GitHub Nothing Git.WebhookReq{event = Just "installation_repositories", signature = Nothing, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
+        unless (response == expected) $ expectationFailure "installation webhook without repository was not ignored"
+
       it "repositoryExport_retriesFailuresAndUpdatesOneConfigurationPRWithoutWritingToTheTargetBranch" \tr -> do
         sync <- teamDashboards tr
         did <- ownedDash tr sync "Overview" "overview.yaml"
