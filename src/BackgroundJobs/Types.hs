@@ -72,6 +72,7 @@ data BgJobs
   | FixIssue Projects.ProjectId (UUIDId "issue_fix")
   | AutofixIssues Projects.ProjectId
   | PublishFix Projects.ProjectId (UUIDId "issue_fix")
+  | RefreshFixPullRequest Projects.ProjectId (UUIDId "issue_fix")
   | PrepareFixWorkspace Projects.ProjectId (UUIDId "issue_fix")
   | UsageReport
   | AnalyzeRepository Projects.ProjectId (UUIDId "repository")

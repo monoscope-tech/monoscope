@@ -6,6 +6,7 @@ module Models.Projects.ImpactReviews (
   ReviewTrigger (..),
   PullRequestState (..),
   pullRequestEvent,
+  askedFor,
   Reception (..),
   PullRequestEvent (..),
   Ask (..),
@@ -78,6 +79,7 @@ module Models.Projects.ImpactReviews (
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
 import Data.Char (isDigit, isHexDigit)
+import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), reviewSeconds)
@@ -228,6 +230,9 @@ data EventDecodeError = UnsupportedAction | InvalidPayload | NotAnAsk | Untruste
 -- Right (1,Open)
 -- >>> fmap (.state) $ decodeEvent $ encodeUtf8 $ T.replace "\"draft\":false" "\"draft\":true" body
 -- Right Draft
+-- >>> let fixDraft headRepo = fmap (.state) $ decodeEvent $ encodeUtf8 $ T.replace "\"base\":{" "\"base\":{\"repo\":{\"full_name\":\"acme/service\"}," $ T.replace "\"head\":{" ("\"head\":{\"ref\":\"monoscope/fix/p/r/c\",\"repo\":{\"full_name\":\"" <> headRepo <> "\"},") $ T.replace "\"draft\":false" "\"draft\":true" body
+-- >>> map fixDraft ["acme/service", "fork/service"]
+-- [Right Open,Right Draft]
 -- >>> let reject before after = either (show @Text) (const "accepted") $ decodeEvent $ encodeUtf8 $ T.replace before after body
 -- >>> map (uncurry reject) [("\"number\":1", "\"number\":0"), ("\"number\":1", "\"number\":-1"), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "a"), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), ("acme/service", "acme")]
 -- ["InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload"]
@@ -244,9 +249,12 @@ decodeEvent body = do
   pure $ pullRequestEvent owner repo event.installation.id event.number event.pullRequest
 
 
--- | The event a fetched pull request implies, as if GitHub had just delivered it.
+-- | The event a fetched pull request implies, as if GitHub had just delivered it. A pull request Monoscope
+-- opened for a verified fix, from a branch of the same repository, is ready for review as a draft.
 pullRequestEvent :: Text -> Text -> Int64 -> Int -> Git.PullRequest -> PullRequestEvent
-pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft then Draft else Open, mergeCommit = guarded (\sha -> T.length sha == 40 && T.all isHexDigit sha) . T.toLower =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, mergeCommit = guarded (\sha -> T.length sha == 40 && T.all isHexDigit sha) . T.toLower =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+  where
+    fixBranch = any (Artifacts.fixBranchPrefix `T.isPrefixOf`) pr.head.ref && isJust pr.head.repo && pr.head.repo == pr.base.repo
 
 
 repositoryName :: Repository -> Either EventDecodeError (Text, Text)
@@ -396,6 +404,14 @@ receiveEvent request event =
     INSERT INTO background_jobs_long (run_at, status, payload)
     SELECT now(), 'queued', jsonb_build_object('tag', 'ReviewPullRequest', 'contents', id) FROM queued RETURNING 1
   ) SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs) THEN #{RunQueued} WHEN EXISTS (SELECT 1 FROM decided WHERE queue) THEN #{JoinedRun} ELSE #{NotReviewable} END|]
+
+
+-- | Whether a review of the pull request was ever asked for, by a member or by Monoscope for its fix.
+askedFor :: DB es => Text -> Text -> Int -> Eff es Bool
+askedFor owner repo number =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE t.owner = #{owner} AND t.repo = #{repo} AND t.number = #{number} AND r.request IS NOT NULL)|]
 
 
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
