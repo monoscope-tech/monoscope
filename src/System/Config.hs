@@ -548,6 +548,16 @@ instance Default DeploymentEnv where
   def = Staging
 
 
+-- | Only a production deployment migrates the production database (commented @production@):
+-- dev servers share its URL, and with migrations on one applied 0314/0315 34 hours before
+-- their pull request merged (2026-11-29).
+--
+-- >>> [mayAutoMigrate e c | (e, c) <- [(Prod, "production"), (Staging, "production"), (Dev, "production"), (Dev, ""), (Staging, "")]]
+-- [True,False,False,True,True]
+mayAutoMigrate :: DeploymentEnv -> Text -> Bool
+mayAutoMigrate env comment = env == Prod || comment /= "production"
+
+
 -- | The (scrape, probe) managers: pooled TLS with a 10s timeout; a probe's body stops at 1 MB,
 -- so a huge page cannot bloat the worker. Connections to addresses @refused@ matches are refused.
 newProbeManagers :: (IP.IP -> Bool) -> IO (HC.Manager, HC.Manager)
@@ -589,7 +599,12 @@ configToEnv config = do
           [("options", "-c%20timescaledb.max_tuples_decompressed_per_dml_transaction%3D0")]
           (DeriveUtils.addKeepaliveParams (encodeUtf8 config.timefusionPgUrl))
   let createTimefusionPgConnIO = DeriveUtils.connectPostgreSQL tfParams
-  when config.migrateAndInitializeOnStart $ liftIO do
+  allowed <-
+    if config.migrateAndInitializeOnStart
+      then liftIO $ Safe.bracket createPgConnIO PG.close \conn -> mayAutoMigrate config.environment . maybe "" PG.fromOnly . viaNonEmpty head <$> PG.query_ conn "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = current_database()"
+      else pure False
+  when (config.migrateAndInitializeOnStart && not allowed) $ liftIO $ blueMessage "not migrating: this database is production and this is not a production deployment"
+  when allowed $ liftIO do
     conn <- createPgConnIO
     initializationRes <- Migrations.runMigration conn Migrations.defaultOptions Migrations.MigrationInitialization
     blueMessage ("migration initialized " <> show initializationRes)
