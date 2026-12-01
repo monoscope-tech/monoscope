@@ -36,7 +36,7 @@ import Data.Effectful.LLM qualified as LLM
 import Data.Effectful.ReviewEvaluation qualified as Evaluation
 import Data.Effectful.Wreq qualified as HTTP
 import Data.Generics.Product.Fields (field')
-import Data.List (lookup)
+import Data.List (isSuffixOf, lookup)
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
@@ -88,7 +88,7 @@ import Pkg.TestUtils qualified as Test
 import Servant (ServerError (..), getResponse)
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, findExecutable, listDirectory, removeFile, removePathForcibly, renameDirectory)
+import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, findExecutable, listDirectory, removeFile, removePathForcibly, renameDirectory, renameFile)
 import System.Environment (getEnvironment)
 import System.Environment qualified as Environment
 import System.Exit (ExitCode (..))
@@ -1928,6 +1928,19 @@ spec = around withTestResources $ describe "Production impact reviews" do
     FileLock.withFileLock (leases </> ".lease-live" </> "held.lock") FileLock.Exclusive \_ -> do
       void $ CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
       listDirectory leases `shouldReturn` [".lease-live"]
+    -- liveRestore_isNotReclaimedByMaintenance: a stage's own lock spans unlocked downloads.
+    let stageId = "00000000-0000-4000-8000-000000000001" :: String
+        project = cache </> toString testPid.toText
+        stage = project </> "workspaces" </> (".restore-" <> stageId)
+        journal = project </> "stages" </> stageId <> ".json"
+        stageIdentity = AE.object ["projectId" AE..= testPid, "repository" AE..= directory, "base" AE..= T.replicate 40 "a", "imageBuildId" AE..= stageId, "preparationSha256" AE..= T.replicate 64 "a"]
+    traverse_ (createDirectoryIfMissing True) [stage, takeDirectory journal]
+    writeFileLBS journal $ AE.encode $ AE.object ["id" AE..= stageId, "identity" AE..= stageIdentity, "phase" AE..= AE.object ["tag" AE..= ("StageDownload" :: Text)], "startedAt" AE..= frozenTime, "updatedAt" AE..= frozenTime, "resourceCostStatus" AE..= ("unpriced" :: Text)]
+    FileLock.withFileLock (journal <> ".lock") FileLock.Exclusive \_ -> do
+      void $ CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
+      doesDirectoryExist stage `shouldReturn` True
+    void $ CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
+    doesDirectoryExist stage `shouldReturn` False
 
   it "nativeGuest_resumePreservesCompletedEdits" \_ -> do
     profile <- nativeTestImage
@@ -1993,7 +2006,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository) request) >>= either (fail . toString) (maybe (fail "Missing checkpoint") (pure . AE.toJSON))
       loaded <- lookupPrepared original options >>= either (fail . toString) (maybe (fail "Missing cache hit") (pure . AE.toJSON))
       loaded `shouldBe` prepared
-      prepared `shouldBe` promotedPrepared
+      parse (field "outcome") promotedPrepared `shouldReturn` AE.toJSON (Workspace.Built Workspace.Cold Nothing)
+      parse (field "outcome") prepared `shouldReturn` AE.toJSON Workspace.Cached
+      for_ @[] ["manifest", "path"] \key -> parse (field key) prepared >>= \value -> parse (field key) promotedPrepared `shouldReturn` (value :: AE.Value)
       manifest <- parse (field "manifest") prepared
       checkpoint <- parse (field "path") prepared
       fingerprint <- parse (field "sha256" :: AE.Value -> AET.Parser Text) manifest
@@ -2256,11 +2271,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
                     stagedName <- case candidates of [name] -> pure name; _ -> fail "Expected one interrupted restore stage"
                     let staged = parent </> stagedName
                         journal = cache </> toString testPid.toText </> "stages" </> drop (length (".restore-" :: String)) stagedName <> ".json"
-                    void $ maintain maxBound
+                    live <- maintain maxBound
+                    liveStages <- parse (field "recoveries") live :: IO [AE.Value]
+                    mapM (parse $ field "outcome" >=> field "contents") liveStages `shouldReturn` (["pinned"] :: [Text])
                     doesDirectoryExist staged `shouldReturn` True
                     childPid <- getPid child >>= maybe (fail "Restore exited before interruption") pure
                     Signal.signalProcess Signal.sigKILL childPid
                     Timeout.timeout (5 * 1000000) (waitExitCode child) `shouldReturn` Just (ExitFailure (-9))
+                    renameFile (journal <> ".lock") (journal <> ".lock.saved")
+                    void $ maintain maxBound
+                    doesDirectoryExist staged `shouldReturn` True
+                    renameFile (journal <> ".lock.saved") (journal <> ".lock")
                     originalRecord <- readFileBS journal
                     record <- either fail pure $ AE.eitherDecodeStrict @AE.Value originalRecord
                     recordedIdentity <- parse (field "identity") record
@@ -2291,7 +2312,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
               afterCrash `shouldBe` ExitSuccess
               sha256 <$> readFileBS checkpoint `shouldReturn` relocatedHash
             let stageRecords = cache </> toString testPid.toText </> "stages"
-            storedStages <- listDirectory stageRecords >>= traverse (\name -> readJSON (stageRecords </> name))
+            storedStages <- listDirectory stageRecords >>= traverse (\name -> readJSON (stageRecords </> name)) . filter (isSuffixOf ".json")
             expectedIdentity <- parse (field "identity") relocatedManifest :: IO AE.Value
             let retired = filter (\value -> AET.parseMaybe (field "identity") value == Just expectedIdentity && (AET.parseMaybe (field "phase" >=> field "contents" >=> field "tag") value :: Maybe Text) == Just "ArchivedEviction") storedStages
             retiredRecord <- maybe (fail "No retained eviction intent") pure $ viaNonEmpty head retired

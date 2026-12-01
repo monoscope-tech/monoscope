@@ -887,15 +887,16 @@ withStage root operation action = do
   canonical records
   Posix.setFileMode records 0o700
   sync $ takeDirectory records
-  bracket
-    (do publish staged.journal staged.record; createDirectory staged.path; Posix.setFileMode staged.path 0o700; sync $ takeDirectory staged.path; pure staged)
-    ( \value -> case operation of
-        DownloadOperation _ -> do
-          removePathForcibly value.path
-          saveStage value $ StageClosed DownloadStage
-        EvictionOperation verified -> reclaimStage value $ ArchivedEviction verified
-    )
-    (action . (.path))
+  withFileLock (staged.journal <> ".lock") Exclusive $ \_ ->
+    bracket
+      (do publish staged.journal staged.record; createDirectory staged.path; Posix.setFileMode staged.path 0o700; sync $ takeDirectory staged.path; pure staged)
+      ( \value -> case operation of
+          DownloadOperation _ -> do
+            removePathForcibly value.path
+            saveStage value $ StageClosed DownloadStage
+          EvictionOperation verified -> reclaimStage value $ ArchivedEviction verified
+      )
+      (action . (.path))
 
 
 saveStage :: Stage -> StagePhase -> IO ()
@@ -930,51 +931,54 @@ recoverStages root remoteFile pid = do
           let Identifier uid = identifier
               journal = records </> toString (UUID.toText uid) <> ".json"
           attempted <- tryAny do
-            record <- decode @StageRecord =<< readBounded journal 65536
-            ensure $ record.id == identifier && record.identity.projectId == pid && stageKind record.phase == kind
-            let staged = stagePaths root record
-            canonical staged.path
-            Posix.getSymbolicLinkStatus staged.path >>= ensure . Posix.isDirectory
-            let content = if kind == EvictionStage then staged.path </> "entry" else staged.path
-            entries <- listDirectory staged.path
-            when (kind == EvictionStage) $ ensure $ all (== "entry") entries
-            files <-
-              if kind == EvictionStage && null entries
-                then pure []
-                else do
-                  canonical content
-                  listDirectory content
-            ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
-            for_ files \file -> do
-              status <- Posix.getSymbolicLinkStatus $ content </> file
-              ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
-            selected <- case record.phase of
-              StageClosed _ -> invalid
-              StageRecovered _ -> invalid
-              StageReclaiming proof -> pure proof
-              StageDownload ->
-                if "manifest.json" `elem` files
-                  then do
-                    manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
-                    ensure $ manifest.identity == record.identity
-                    pure $ ArchivedDownload $ manifestFingerprint manifest
-                  else pure PartialDownload
-            case selected of
-              PartialDownload -> ensure $ "manifest.json" `notElem` files
-              ArchivedDownload _ -> pass
-              ArchivedEviction _ -> pass
-            for_ selected \expected -> do
-              when ("baseline.qcow2" `elem` files) $ fingerprint (content </> "baseline.qcow2") >>= ensure . (== expected)
-              when ("manifest.json" `elem` files) do
-                manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
-                ensure $ manifest.identity == record.identity && manifestFingerprint manifest == expected
-            archived <- tryAny $ traverse (\expected -> do remote <- readRemote remoteFile; connection <- connectStorage remote; verifyRemote remote connection record.identity expected) selected
-            case archived of
-              Left _ -> pure $ StageRetained ArchiveUnavailable
-              Right verified -> do
-                reclaimed <- tryAny $ reclaimStage staged verified
-                pure $ either (const StageRecoveryFailed) (const $ StageRemoved selected) reclaimed
-          pure $ StageRecovery pid identifier $ either (const $ StageRetained InvalidEntry) Relude.id attempted
+            held <- Posix.getSymbolicLinkStatus $ journal <> ".lock"
+            ensure $ Posix.isRegularFile held && Posix.linkCount held == 1
+            withTryFileLock (journal <> ".lock") Exclusive $ \_ -> do
+              record <- decode @StageRecord =<< readBounded journal 65536
+              ensure $ record.id == identifier && record.identity.projectId == pid && stageKind record.phase == kind
+              let staged = stagePaths root record
+              canonical staged.path
+              Posix.getSymbolicLinkStatus staged.path >>= ensure . Posix.isDirectory
+              let content = if kind == EvictionStage then staged.path </> "entry" else staged.path
+              entries <- listDirectory staged.path
+              when (kind == EvictionStage) $ ensure $ all (== "entry") entries
+              files <-
+                if kind == EvictionStage && null entries
+                  then pure []
+                  else do
+                    canonical content
+                    listDirectory content
+              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
+              for_ files \file -> do
+                status <- Posix.getSymbolicLinkStatus $ content </> file
+                ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
+              selected <- case record.phase of
+                StageClosed _ -> invalid
+                StageRecovered _ -> invalid
+                StageReclaiming proof -> pure proof
+                StageDownload ->
+                  if "manifest.json" `elem` files
+                    then do
+                      manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
+                      ensure $ manifest.identity == record.identity
+                      pure $ ArchivedDownload $ manifestFingerprint manifest
+                    else pure PartialDownload
+              case selected of
+                PartialDownload -> ensure $ "manifest.json" `notElem` files
+                ArchivedDownload _ -> pass
+                ArchivedEviction _ -> pass
+              for_ selected \expected -> do
+                when ("baseline.qcow2" `elem` files) $ fingerprint (content </> "baseline.qcow2") >>= ensure . (== expected)
+                when ("manifest.json" `elem` files) do
+                  manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
+                  ensure $ manifest.identity == record.identity && manifestFingerprint manifest == expected
+              archived <- tryAny $ traverse (\expected -> do remote <- readRemote remoteFile; connection <- connectStorage remote; verifyRemote remote connection record.identity expected) selected
+              case archived of
+                Left _ -> pure $ StageRetained ArchiveUnavailable
+                Right verified -> do
+                  reclaimed <- tryAny $ reclaimStage staged verified
+                  pure $ either (const StageRecoveryFailed) (const $ StageRemoved selected) reclaimed
+          pure $ StageRecovery pid identifier $ either (const $ StageRetained InvalidEntry) (fromMaybe $ StageRetained Pinned) attempted
       pure $ fromMaybe [] result
   where
     parseName name =

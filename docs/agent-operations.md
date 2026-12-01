@@ -167,6 +167,8 @@ Live immutable lease references pin their canonical entry. Lookup, lease acquisi
 
 The JSON report includes `beforeBytes`, `afterBytes`, `leaseBytes`, `targetBytes`, typed entry outcomes and unrecognized names. If retained entries or lease allocation leave the cache above target, the command prints the report and exits unsuccessfully. It does not claim the budget was met or delete active/unverified state to force it. Unknown names, directory symlinks, unexpected entry contents, other projects, Git mirrors and toolchain images are preserved.
 
+Restore and eviction stages hold a native file lock beside their journal for their entire lifetime, including cleanup. Maintenance reports a locked stage as pinned; process exit releases that ownership. Stages without a regular lock sidecar remain local because their ownership is unverified. Persistent `.json.lock` files are metadata, not journals.
+
 Private journals in `CACHE/PROJECT/prunes/` retain started, running and finished states, the partial/final report and elapsed time. Elapsed time includes the initial inventory; a journal starts before scanning entries. A stopped run can leave an incomplete journal. Resource costs remain unpriced, and these maintenance records are not yet customer usage or charges. SIGKILL can also leave `.prepare-*`, `.restore-*`, `.evict-*` or lease directories. They remain visible in allocated usage; safe orphan reconciliation, remote retention and automatic admission control remain unfinished. Host maintenance below automates verified archive and eviction.
 
 ### Automatic host cache maintenance
