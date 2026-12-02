@@ -323,6 +323,12 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 --
 -- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
 -- [True,True,True,True,True,True,True,True,True,True,True]
+--
+-- Mixed case, SELECT … INTO, and EXPLAIN ANALYZE DELETE (which runs the delete) are refused;
+-- a quoted identifier named like a verb is conservatively refused too (telemetry never needs it):
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["hAnDoFf", "SELECT a INTO t FROM otel_metrics", "EXPLAIN ANALYZE DELETE FROM otel_metrics", "SELECT \"update\" FROM otel_metrics"] :: [Text])
+-- [True,True,True,True]
 -- >>> isRight (scopeUserSql False pid "SELECT count(*) FROM otel_metrics GROUP BY ROLLUP (name)")
 -- True
 scopeUserSql :: Bool -> Projects.ProjectId -> Text -> Either Text Text
@@ -334,15 +340,11 @@ scopeUserSql postgres pid sql = do
   Relude.when (any (\case SqlNestedComment -> True; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
-  -- Read-only gate. The statement must lead with SELECT or WITH, so a bare TimeFusion admin
-  -- verb (HANDOFF, FLUSH, VACUUM, OPTIMIZE, ROLLUP, DELTA, FLAG) or DDL (CREATE/DROP/ALTER/
-  -- COPY/SET/…) is refused: on the TimeFusion raw path (Charts.runRawQuery) the scoped text is
-  -- sent unwrapped over the simple protocol, where those verbs reach the shared store's control
-  -- plane. The anywhere-check on the mutating verbs stops a WITH-prefixed DML (WITH x AS (…)
-  -- DELETE …) slipping past the leading-keyword check. (ROLLUP/CUBE stay legal inside GROUP BY
-  -- because only a *leading* ROLLUP is rejected.)
-  Relude.when (maybe True (`notElem` ["select", "with"]) (listToMaybe singleNames)) $ Left "Only SELECT queries are allowed"
-  whenJust (find (`elem` ["insert", "update", "delete", "merge"]) singleNames) \v -> Left $ v <> " is not allowed"
+  -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
+  -- TimeFusion simple-protocol path is refused), and no data-modifying verb anywhere (catches
+  -- WITH x AS (…) DELETE and SELECT … INTO). Leading-only rejection keeps GROUP BY ROLLUP legal.
+  whenJust (guard (maybe True (`notElem` ["select", "with"]) (listToMaybe singleNames)) $> "not a SELECT" <|> find (`elem` ["insert", "update", "delete", "merge", "into"]) singleNames) \v ->
+    Left $ "Only read-only SELECT queries are allowed (" <> v <> ")"
   whenJust (find disallowed names) \ps -> Left $ T.intercalate "." ps <> " is not available to queries"
   let used = filter (\t -> any ((== t) . T.intercalate ".") names) tenantTables
       cte t = alias t <> bool " AS (" " AS NOT MATERIALIZED (" postgres <> "SELECT * FROM " <> t <> " WHERE project_id = '" <> pid.toText <> "')"
