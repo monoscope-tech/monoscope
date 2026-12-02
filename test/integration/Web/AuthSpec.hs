@@ -12,6 +12,7 @@ import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
@@ -161,6 +162,26 @@ spec = around withTestResources do
           :: [(Method, BS.ByteString)]
       )
       `shouldReturn` [Nothing, Nothing, Nothing, Nothing, Nothing, Just 403, Just 403, Just 403]
+
+  -- 2026-12 audit: a browser-published SDK key was full-access, so a leaked key could read all
+  -- telemetry and mint more keys. A ScopeIngest key may only POST session-replay (rrweb); a
+  -- ScopeRead key may only read (and still never enumerate keys).
+  it "apiKey_scopeIsEnforced" \tr -> do
+    let mint scope name = runQueryEffect tr do
+          u <- liftIO UUIDV4.nextRandom
+          let token = ProjectApiKeys.encodeApiKeyB64 tr.trATCtx.config.apiKeyEncryptionSecretKey u
+          ProjectApiKeys.insertProjectApiKey =<< ProjectApiKeys.newProjectApiKeys testPid u name scope token
+          pure token
+        probe key m p =
+          Servant.runHandler
+            $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> encodeUtf8 key)], Wai.pathInfo = []}
+        refused k xs = traverse (\(m, p) -> probe k m p <&> (leftToMaybe . first errHTTPCode)) (xs :: [(Method, BS.ByteString)])
+    ingestK <- mint ProjectApiKeys.ScopeIngest "ingest-only"
+    readK <- mint ProjectApiKeys.ScopeRead "read-only"
+    refused ingestK [("POST", "/api/v1/rrweb"), ("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors")]
+      `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
+    refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
+      `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
 
   -- demoGuestSeededAdmin: migration 0001 seeds the guest identity as the demo project's admin, so
   -- every anonymous visitor (and its public session id as a bearer) passed PEdit/PAdmin gates.

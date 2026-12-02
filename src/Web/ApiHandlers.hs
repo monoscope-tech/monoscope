@@ -133,6 +133,7 @@ import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorT
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -825,6 +826,7 @@ toApiKeySummary k =
     , keyPrefix = T.take 12 k.keyPrefix
     , active = k.active
     , createdAt = k.createdAt
+    , scope = k.keyScope
     }
 
 
@@ -841,7 +843,7 @@ apiKeyCreate pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
   let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
-  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title encryptedKeyB64
+  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
@@ -939,7 +941,7 @@ apiIngestionKey = \case
   Viewer _ -> refuse InsufficientRole
   -- A key already holds the project credential; what it must not hold is the admin authority
   -- that 'principalRefusal' now refuses a key.
-  APIKey pid -> ingestionKey pid
+  APIKey pid _ -> ingestionKey pid
   Authenticated pid -> ingestionKey pid
   -- Settings already shows editors the project's keys.
   Editor pid -> ingestionKey pid

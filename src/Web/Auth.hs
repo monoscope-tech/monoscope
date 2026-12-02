@@ -71,6 +71,7 @@ import Log (Logger)
 import Lucid (Html, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
@@ -312,13 +313,16 @@ demoGuestSession =
 type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 
 
-resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe Projects.ProjectId)
+-- | The project behind a bearer, with the key's scope. The session-token fallback carries a
+-- 'ScopeFull' placeholder: it is discarded, since 'member' only builds an 'APIKey' principal
+-- when the bearer is /not/ a session (see 'apiKeyAuthHandler').
+resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKeyProject bearerToken pidM =
-  runMaybeT $ MaybeT (ProjectApiKeys.getProjectIdByApiKey token) <|> do
+  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey token) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId
-    pid <$ guard (V.any ((== pid) . (.id)) sess.projects.getProjects)
+    (pid, ScopeFull) <$ guard (V.any ((== pid) . (.id)) sess.projects.getProjects)
   where
     token = stripBearer bearerToken
 
@@ -336,7 +340,7 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
           & Effectful.Reader.Static.runReader env
           & runEff
   authed <- join <$> traverse (runEffs . (`resolveApiKeyProject` mbHeaderPid)) mbAuth
-  let member pid =
+  let member (pid, scope) =
         runEffs do
           role <- sessionBearerRole (fromMaybe "" mbAuth) pid
           pure $ case role of
@@ -344,12 +348,12 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
             Just r | r < ProjectMembers.PAdmin -> Editor pid
             Just _ -> Authenticated pid
             -- No session row behind this bearer, so it is an API key: a project credential,
-            -- not an administrator.
-            Nothing -> APIKey pid
+            -- not an administrator, scoped to what it may do.
+            Nothing -> APIKey pid scope
   principal <- case (mbHeaderPid, authed) of
     -- Demo project: world-readable, mirrors the web UI bypass in `sessionByID`.
-    (Just pid, _) | pid == Projects.demoProjectId, authed /= Just pid -> pure $ DemoReader pid
-    (_, Just pid) -> member pid
+    (Just pid, _) | pid == Projects.demoProjectId, (fst <$> authed) /= Just pid -> pure $ DemoReader pid
+    (_, Just resolved) -> member resolved
     _ -> T.throwError $ refusal $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
   maybe (pure principal) (T.throwError . refusal) (principalRefusal principal req)
 
@@ -378,17 +382,29 @@ sessionBearerRole bearer pid = runMaybeT do
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Nothing]
 -- >>> map (principalRefusal (Viewer Projects.demoProjectId)) [req "GET" "/api/v1/api_keys", req "GET" "/api_keys/x", req "GET" "/api/v1/events", req "GET" "/api_keys/", req "GET" "/api/v1/api%5Fkeys"]
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole,Just InsufficientRole]
--- >>> map (principalRefusal (APIKey Projects.demoProjectId)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "PATCH" "/api/v1/members/self", req "POST" "/api/v1/api_keys", req "GET" "/api/v1/api_keys"]
--- [Nothing,Nothing,Nothing,Just InsufficientRole,Just InsufficientRole,Nothing]
+-- A 'ScopeFull' key behaves as a key always has; 'ScopeRead' may only read (like a viewer, so
+-- it also cannot enumerate keys); 'ScopeIngest' may only POST session-replay to @rrweb@ — a
+-- browser-published SDK key that leaks can neither read telemetry nor write anything else.
+-- (Telemetry ingest — OTLP @\/v1\/traces@ etc. — is a separate route that never reaches here.)
+--
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeFull)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/api_keys", req "GET" "/api/v1/api_keys"]
+-- [Nothing,Nothing,Nothing,Nothing,Just InsufficientRole,Nothing]
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeRead)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "GET" "/api/v1/api_keys"]
+-- [Nothing,Nothing,Just InsufficientRole,Just InsufficientRole,Just InsufficientRole]
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeIngest)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/monitors"]
+-- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole]
 principalRefusal :: ApiPrincipal -> Request -> Maybe ApiError
 principalRefusal principal req = case principal of
   Authenticated _ -> Nothing
-  APIKey _ -> InsufficientRole <$ guard (write && any (`elem` ["members", "api_keys", "teams", "project"]) target)
-  Editor _ -> InsufficientRole <$ guard (write && any (`elem` ["members", "api_keys", "teams", "project"]) target)
+  APIKey _ ScopeFull -> InsufficientRole <$ guard (write && adminTarget)
+  APIKey _ ScopeRead -> InsufficientRole <$ guard (not readOnly || target == Just "api_keys")
+  APIKey _ ScopeIngest -> InsufficientRole <$ guard (target /= Just "rrweb")
+  Editor _ -> InsufficientRole <$ guard (write && adminTarget)
   Viewer _ -> InsufficientRole <$ guard (not readOnly || target == Just "api_keys")
   DemoReader _ -> DemoReadOnly <$ guard (not readOnly || target == Just "api_keys")
   where
     target = viaNonEmpty head unprefixed
+    adminTarget = any (`elem` ["members", "api_keys", "teams", "project"]) target
     write = requestMethod req `notElem` [methodGet, methodHead]
     readOnly = not write || requestMethod req == methodPost && any (`BS.isSuffixOf` rawPathInfo req) ["/events/query", "/mcp"]
     unprefixed = case decodePathSegments (rawPathInfo req) of "api" : "v1" : rest -> rest; ps -> ps

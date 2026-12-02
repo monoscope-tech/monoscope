@@ -290,7 +290,7 @@ apiPostH pid apiKeyForm = do
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
   let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
-  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title encryptedKeyB64
+  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title ProjectApiKeys.ScopeFull encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid
   Projects.logAuditS pid Projects.AEApiKeyCreated sess
@@ -329,7 +329,7 @@ apiKeySetActive pid mutation keyid = act do
   if res > 0
     then do
       appCtx <- ask @AuthContext
-      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix cachedProject
+      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix ((,key.keyScope) <$> cachedProject)
       Projects.logAuditS pid event sess Nothing
       Right . ApiKeyToggled mutation pid <$> apiKeysForProject pid
     else pure $ Left ApiKeyNotFound

@@ -325,6 +325,7 @@ extra-source-files:
     static/migrations/0315_monitor_generation_identity.sql
     static/migrations/0316_review_lease_tokens.sql
     static/migrations/0317_request_stop_ownership.sql
+    static/migrations/0319_api_key_scope.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -420,6 +421,7 @@ library
       Models.Ids
       Models.Projects.Activation
       Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
@@ -1007,6 +1009,7 @@ test-suite test-dev
       Models.Ids
       Models.Projects.Activation
       Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
