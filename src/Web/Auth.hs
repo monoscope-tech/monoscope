@@ -777,6 +777,10 @@ deviceTokenH mCode = do
               let projectInfos =
                     mbSess <&> \sess ->
                       [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
+              -- Consume the code on the first successful exchange: the CLI has the session
+              -- bearer now and polls no further, so leaving the row let the bearer be
+              -- re-fetched by anyone replaying the device_code until it expired.
+              EHasql.interpExecute_ [HI.sql| DELETE FROM users.device_auth_codes WHERE device_code = #{dCode} |]
               pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
 
 
