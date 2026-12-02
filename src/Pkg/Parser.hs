@@ -671,7 +671,7 @@ analysisSQL tbl whereSql = \case
           COALESCE(min({el "s.n"}'trace_id')), '') AS sample_trace_id, avg(c.sampled)::text AS sampled_share
         FROM c CROSS JOIN unnest(range(1, {n + 1})) AS s(n)
         WHERE cardinality(c.chain) >= s.n
-        GROUP BY s.n{bool "" ", c.breakdown" (isJust f.breakdown)} ORDER BY s.n{bool "" ", 3 DESC" (isJust f.breakdown)}|]
+        GROUP BY s.n{bool "" ", c.breakdown" (isJust f.breakdown)} ORDER BY s.n{bool "" ", count(DISTINCT c.person) DESC" (isJust f.breakdown)}|]
   Retention r ->
     let bucket x = "time_bucket('" <> Duration.durationToPostgresInterval r.period <> "', " <> x <> ")"
         secs = show (fromRational @Double $ Duration.durationToSeconds r.period) :: Text

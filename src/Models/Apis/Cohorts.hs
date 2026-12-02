@@ -1,19 +1,26 @@
-module Models.Apis.Cohorts (Cohort (..), cohortsByProject, upsertCohort, deleteCohort, memberCap, membersSql, cohortRefs, substituteCohorts) where
+module Models.Apis.Cohorts (Cohort (..), cohortsByProject, upsertCohort, deleteCohort, memberCap, membersSql, cohortRefs, substituteCohorts, resolve) where
 
+import Control.Exception.Safe (tryAny)
+import Control.Monad.Trans.Except (except, throwE)
+import Data.Effectful.Hasql (runHasqlPool)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Map.Strict qualified as Map
+import Data.Pool (withResource)
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
-import Effectful (Eff)
+import Database.PostgreSQL.Simple qualified as PG
+import Database.PostgreSQL.Simple.Types (Query (..))
+import Effectful (Eff, runEff)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
 import Pkg.DeriveUtils (DB)
 import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), ToQueryText (..), buildDateRange, defSqlQueryCfg, parseQueryToComponents, scopedWhere)
-import Pkg.Parser.Expr (Expr (..), MatchOp (..), Values (..))
+import Pkg.Parser.Expr (CmpOp (Eq), Expr (..), MatchOp (..), Values (..))
 import Pkg.Parser.Stats (Section, traverseAst)
 import PyF (fmt)
 import Relude
+import System.Config (AuthContext (..))
 
 
 data Cohort = Cohort {id :: UUID.UUID, name :: Text, query :: Text, lookbackDays :: Int, createdAt :: UTCTime}
@@ -59,14 +66,37 @@ cohortRefs :: [Section] -> [Text]
 cohortRefs = ordNub . map (fst . T.breakOn "\")" . T.drop 8 . snd) . T.breakOnAll "cohort(\"" . toQText
 
 
--- | Replace each @cohort("name")@ with its members; one with none matches nothing.
+-- | Replace each @cohort("name")@ with its members. An empty cohort contains no one, so @in@ it
+-- matches nothing and @!in@ it matches everything (a bare @NOT IN (null)@ would match nothing).
 --
 -- >>> import Pkg.Parser (parseQueryToAST)
 -- >>> let q = parseQueryToAST
--- >>> (substituteCohorts (fromList [("trial", ["u1", "u2"])]) <$> q "attributes.user.id in cohort(\"trial\") or attributes.user.id !in cohort(\"gone\")") == q "attributes.user.id in (\"u1\", \"u2\") or attributes.user.id !in (null)"
+-- >>> (substituteCohorts (fromList [("trial", ["u1", "u2"])]) <$> q "attributes.user.id in cohort(\"trial\") or attributes.user.id in cohort(\"gone\")") == q "attributes.user.id in (\"u1\", \"u2\") or attributes.user.id in (null)"
+-- True
+-- >>> (substituteCohorts mempty <$> q "attributes.user.id !in cohort(\"gone\")") == q "true == true"
 -- True
 substituteCohorts :: Map.Map Text [Text] -> [Section] -> [Section]
 substituteCohorts members =
   runIdentity . traverseAst pure \case
-    Match op s (ScalarFunc "cohort" [Str n]) | op `elem` [In, NotIn] -> Match op s $ List $ case Map.findWithDefault [] n members of [] -> [Null]; ms -> Str <$> ms
+    Match op s (ScalarFunc "cohort" [Str n]) | op `elem` [In, NotIn] -> case (op, Map.findWithDefault [] n members) of
+      (NotIn, []) -> ValCmp Eq (Boolean True) (Boolean True)
+      (_, []) -> Match op s (List [Null])
+      (_, ms) -> Match op s (List $ Str <$> ms)
     e -> e
+
+
+-- | Expand each @cohort("name")@ in a query to the people in it, read from TimeFusion. An unknown
+-- cohort, one whose query fails, or one over 'memberCap' people is an error the caller shows,
+-- never a silent cut. Every path that runs user KQL calls this before building SQL.
+resolve :: AuthContext -> Projects.ProjectId -> UTCTime -> [Section] -> IO (Either Text [Section])
+resolve ctx pid now ast = case cohortRefs ast of
+  [] -> pure $ Right ast
+  refs -> do
+    saved <- runEff $ runHasqlPool ctx.hasqlPool $ cohortsByProject pid
+    runExceptT $ (`substituteCohorts` ast) . Map.fromList <$> forM refs \n -> do
+      let named msg = msg <> " \"" <> n <> "\""
+      c <- maybe (throwE $ named "Unknown cohort") pure $ find ((== n) . (.name)) saved
+      q <- except $ membersSql pid now c
+      ids <- either (const $ throwE $ named "Could not read cohort") (pure . map PG.fromOnly) =<< liftIO (tryAny $ withResource ctx.timefusionPgPool \conn -> PG.query_ conn (Query $ encodeUtf8 q))
+      when (length ids > memberCap) $ throwE $ named ("More than " <> show memberCap <> " people are in cohort")
+      pure (n, ids)

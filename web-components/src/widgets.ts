@@ -1221,7 +1221,11 @@ const queueChartResize = (chartId: string) => {
   }
 };
 
-export const chartWidget = (widgetData: WidGetData) => {
+// A funnel widget whose query is not a `funnel` analysis predates the analysis renderer: it stays a bar chart.
+const asLegacyFunnel = (w: WidGetData): WidGetData => (w.chartType === 'funnel' && !/\|\s*funnel\b|^\s*funnel\b/.test(w.query ?? '') ? { ...w, chartType: 'bar' } : w);
+
+export const chartWidget = (raw: WidGetData) => {
+  let widgetData = asLegacyFunnel(raw);
   const { chartType, chartId } = widgetData,
     chartEl = $(chartId),
     liveStreamCheckbox = $('streamLiveData') as HTMLInputElement;
@@ -1338,7 +1342,7 @@ export const chartWidget = (widgetData: WidGetData) => {
   render();
   (chartEl as any).applyThresholds = (thresholds: Record<string, number>) => applyThresholds(chart, thresholds, widgetData.unit ?? '');
   chartUpdaters.set(chartId, (next) => {
-    widgetData = next;
+    widgetData = asLegacyFunnel(next);
     opt = next.opt;
     // A changed query replaces the drawn data (and any fetch still in flight for the old one);
     // an unchanged lazy widget keeps its drawing and refreshes quietly.

@@ -37,7 +37,8 @@ export const funnelOptions = (opt: any, source: Source, styles: AnalyticsStyles)
       const n = r ? Number(r[at('persons')]) : 0;
       const d = { value: n, label, ofFirst: pct(n, firsts.get(g) ?? 0), ofPrev: pct(n, prev), p50: Number(r?.[at('p50_convert_ms')]), p95: Number(r?.[at('p95_duration_ms')]), err: Number(r?.[at('error_rate')]) || 0, trace: r?.[at('sample_trace_id')] };
       prev = n;
-      return { ...d, itemStyle: { color: d.err > 0.05 ? styles.errorColor : styles.brandColor, borderRadius: [3, 3, 0, 0] } };
+      // A breakdown's series keep their palette colours so the legend reads; one series is brand blue.
+      return { ...d, itemStyle: { color: d.err > 0.05 ? styles.errorColor : groups.length > 1 ? undefined : styles.brandColor, borderRadius: [3, 3, 0, 0] } };
     });
     return {
       type: 'bar', name: g || 'All', data, barMaxWidth: 56, barCategoryGap: '30%', showBackground: true, backgroundStyle: { color: styles.tooltipBorderColor, opacity: 0.35 },
@@ -52,7 +53,8 @@ export const funnelOptions = (opt: any, source: Source, styles: AnalyticsStyles)
     ...blank(opt, source, styles),
     legend: { show: groups.length > 1, bottom: 0, textStyle: { color: styles.textColor } },
     grid: { left: 8, right: 8, top: 24, bottom: groups.length > 1 ? 44 : 24, containLabel: true },
-    xAxis: { type: 'category', data: steps.map(([s, l]) => `${s}. ${l}`), axisTick: { show: false }, axisLabel: { color: styles.textColor, fontSize: 11, width: 140, overflow: 'truncate', interval: 0 } },
+    // `url.path == "/signup"` reads as `/signup` on the axis; the tooltip keeps the whole condition.
+    xAxis: { type: 'category', data: steps.map(([s, l]) => `${s}. ${/^[\w.]+\s*==\s*"(.*)"$/.exec(l)?.[1] ?? l}`), axisTick: { show: false }, axisLabel: { color: styles.textColor, fontSize: 11, width: 140, overflow: 'truncate', interval: 0 } },
     yAxis: { type: 'value', show: true, splitLine: { lineStyle: { color: styles.tooltipBorderColor, type: 'dashed' } }, axisLabel: { color: styles.textColor, formatter: (v: number) => formatNumber(v) } },
     tooltip: { ...opt.tooltip, trigger: 'item', formatter: tip },
     series,
@@ -68,7 +70,7 @@ export const retentionOptions = (ec: any, opt: any, source: Source, styles: Anal
   const shade = (p: number) => ec.color.lerp(0.12 + 0.68 * (p / 100), [styles.tooltipBg, styles.brandColor]);
   const data = rows.map(([c, o, n]) => {
     const p = pct(Number(n), size.get(Number(c)) ?? 0);
-    return { value: [Number(o), cohorts.indexOf(Number(c)), p], n: Number(n), size: size.get(Number(c)) ?? 0, itemStyle: { color: shade(p), borderColor: styles.tooltipBg, borderWidth: 2, borderRadius: 4 } };
+    return { value: [Number(o), cohorts.indexOf(Number(c)), p], n: Number(n), size: size.get(Number(c)) ?? 0 };
   });
   const day = (s: number) => ec.time.format(s * 1000, '{MMM} {d}', false);
   return {
@@ -77,7 +79,17 @@ export const retentionOptions = (ec: any, opt: any, source: Source, styles: Anal
     xAxis: { type: 'category', position: 'top', data: Array.from({ length: offsets + 1 }, (_, i) => (i === 0 ? 'Start' : `+${i}`)), axisTick: { show: false }, axisLine: { show: false }, axisLabel: { color: styles.textColor } },
     yAxis: { type: 'category', inverse: true, data: cohorts.map((c) => `${day(c)} · ${formatNumber(size.get(c) ?? 0)}`), axisTick: { show: false }, axisLine: { show: false }, axisLabel: { color: styles.textColor } },
     tooltip: { ...opt.tooltip, trigger: 'item', formatter: ({ data: d }: any) => `${day(cohorts[d.value[1]])} cohort, ${d.value[0] === 0 ? 'start' : `period +${d.value[0]}`}<br/><b>${pctText(d.value[2])}</b> · ${formatNumber(d.n)} of ${formatNumber(d.size)}` },
-    series: [{ type: 'heatmap', data, label: { show: true, color: styles.textColor, fontSize: 11, formatter: ({ data: d }: any) => pctText(d.value[2]) } }],
+    // Cells are drawn, not a heatmap series: those need a visualMap and do not render in chart-cli's canvas.
+    series: [{
+      type: 'custom', data, encode: { x: 0, y: 1 },
+      renderItem: (_: unknown, api: any) => {
+        const [x, y] = api.coord([api.value(0), api.value(1)]), [w, h] = api.size([1, 1]), p = api.value(2);
+        return { type: 'group', children: [
+          { type: 'rect', shape: { x: x - w / 2 + 2, y: y - h / 2 + 2, width: w - 4, height: h - 4, r: 4 }, style: { fill: shade(p) } },
+          { type: 'text', style: { text: pctText(p), x, y, align: 'center', verticalAlign: 'middle', fill: p > 55 ? '#ffffff' : styles.textColor, fontSize: 11 } },
+        ] };
+      },
+    }],
   };
 };
 
