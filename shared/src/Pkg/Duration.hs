@@ -14,6 +14,7 @@ module Pkg.Duration (
   durationToPostgresInterval,
 ) where
 
+import Data.Aeson qualified as AE
 import Data.Char (isDigit)
 import Data.List (lookup)
 import Data.Text qualified as T
@@ -21,7 +22,8 @@ import Relude
 
 
 data DurationUnit = Ns | Us | Ms | Sec | Min | Hour | Day | Week
-  deriving stock (Bounded, Enum, Eq, Ord, Show)
+  deriving stock (Bounded, Enum, Eq, Generic, Ord, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data CaseSensitivity = CaseSensitive | CaseInsensitive

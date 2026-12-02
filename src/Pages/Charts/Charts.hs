@@ -7,6 +7,7 @@ import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as E
 import Control.Exception.Annotated (checkpoint, try)
 import Control.Monad (foldM)
+import Control.Monad.Trans.Except (except, throwE)
 import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
 import Data.Annotation (toAnnotation)
@@ -38,6 +39,7 @@ import Effectful.Log (Log)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTimeNSec)
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Ids qualified as Projects
 import OpenTelemetry.Attributes qualified as OA
@@ -45,7 +47,7 @@ import Pages.Charts.Types (DataType (..), MetricsData (..), MetricsStats (..))
 import Pkg.Components.TimePicker qualified as Components
 import Pkg.DeriveUtils (DB, pgSpan)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
+import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), analysisShapes, applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
@@ -116,7 +118,8 @@ queryProjectMetrics dbSource (maybeToMonoid -> respDataType) pid queryM querySQL
   authCtx <- Effectful.Reader.Static.ask @AuthContext
   now <- Time.currentTime
   let ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM binDensityM queryM querySQLM allParams
-  case (parsed, sql) of
+  resolved <- either (pure . Left) (withCohorts authCtx pid now) parsed
+  case (resolved, sql) of
     (Left err, _) -> pure (emptyMetricsFor now fromD toD){error = Just err}
     (Right queryAST, Just template) -> do
       let tbl = display (fromMaybe SSpans source)
@@ -136,6 +139,23 @@ queryProjectMetrics dbSource (maybeToMonoid -> respDataType) pid queryM querySQL
             <$> queryMetricsWithCache authCtx dbSource actualDataType pid source queryAST cfg query now liveRange
 
 
+-- | Expand each @cohort("name")@ to the people in it, read from TimeFusion. An unknown cohort, or
+-- one over 'Cohorts.memberCap' people, is an error the chart shows rather than a silent cut.
+withCohorts :: (DB es, IOE :> es) => AuthContext -> Projects.ProjectId -> UTCTime -> [Section] -> Eff es (Either Text [Section])
+withCohorts authCtx pid now ast = case Cohorts.cohortRefs ast of
+  [] -> pure $ Right ast
+  refs -> do
+    saved <- Cohorts.cohortsByProject pid
+    runExceptT $ (`Cohorts.substituteCohorts` ast) . M.fromList <$> forM refs \n -> do
+      let named msg = msg <> " \"" <> n <> "\""
+      c <- maybe (throwE $ named "Unknown cohort") pure $ find ((== n) . (.name)) saved
+      q <- except $ Cohorts.membersSql pid now c
+      md <- either (const $ throwE $ named "Could not read cohort") pure =<< liftIO (fetchMetricsData DTText q now Nothing Nothing authCtx (Just SqlTimefusion))
+      let ids = mapMaybe (V.!? 0) (V.toList md.dataText)
+      when (length ids > Cohorts.memberCap) $ throwE $ named ("More than " <> show Cohorts.memberCap <> " people are in cohort")
+      pure (n, ids)
+
+
 data ChartQuery = ChartQuery
   { config :: !SqlQueryCfg
   , mapping :: !(M.Map Text Text)
@@ -149,7 +169,7 @@ data ChartQuery = ChartQuery
 -- | A grouped result names its columns, so a chart can label its categories and series.
 nameCategories :: SqlQueryCfg -> [Section] -> MetricsData -> MetricsData
 nameCategories cfg ast md
-  | resultShape ast `elem` [Categories, Row] = md{headers = V.fromList $ listToColNames (snd $ queryASTToComponents cfg ast).finalColumns}
+  | resultShape ast `elem` (Categories : Row : analysisShapes) = md{headers = V.fromList $ listToColNames (snd $ queryASTToComponents cfg ast).finalColumns}
   | otherwise = md
 
 
@@ -257,6 +277,7 @@ decoderFor requested queryAST = case (requested, resultShape queryAST) of
   (DTMetric, Events) -> DTText
   (DTMetric, Categories) -> DTText
   (DTMetric, Row) -> DTText
+  (_, s) | s `elem` analysisShapes -> DTText
   (r, _) -> r
 
 

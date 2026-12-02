@@ -11,6 +11,7 @@ import { legendLayout } from './chart-legend';
 import { dayBarsOptions } from './day-bars';
 import { reviveFunctions } from './chart-functions';
 import { geomapOptions, registerWorld } from './geomap';
+import { analysisFilters, analysisNodeField, analysisTop, funnelOptions, retentionOptions, sankeyOptions } from './analytics';
 import debounce from 'lodash/debounce';
 const INITIAL_FETCH_INTERVAL = 5000;
 const $ = (id: string) => document.getElementById(id);
@@ -605,6 +606,9 @@ export const updateChartConfiguration = (widgetData: WidGetData, opt: any, data:
   if (widgetData.chartType === 'heatmap') return heatmapOptions(opt, data, widgetData.unit || 'ns', getChartStyles());
   if (widgetData.chartType === 'daybars') return dayBarsOptions(opt, data, getChartStyles());
   if (widgetData.chartType === 'map') return geomapOptions(window.echarts, opt, data, widgetData.unit ?? '', getChartStyles());
+  if (widgetData.chartType === 'funnel') return funnelOptions(opt, data, getChartStyles());
+  if (widgetData.chartType === 'retention') return retentionOptions(window.echarts, opt, data, getChartStyles());
+  if (widgetData.chartType === 'sankey') return sankeyOptions(opt, data, getChartStyles(), analysisTop(widgetData.query ?? ''));
   const source = collapseLongTail(data, widgetData.summarizeBy && widgetData.summarizeBy !== 'sum' ? (vs) => Math.max(...vs) : undefined);
   opt.dataset = { ...opt.dataset, source };
   // Counts must not get fractional ticks (0.2, 0.6) when the peak is small.
@@ -1245,7 +1249,7 @@ export const chartWidget = (widgetData: WidGetData) => {
   const chart = window.echarts.init(chartEl, theme);
   chart.group = 'default';
   // A heatmap's, map's or day strip's drawn option is built from the data, not the server shell: a resize rebuilds it whole.
-  const builtFromData = ['heatmap', 'map', 'daybars'].includes(chartType);
+  const builtFromData = ['heatmap', 'map', 'daybars', 'funnel', 'retention', 'sankey'].includes(chartType);
   chartLayoutUpdaters.set(chartId, () =>
     builtFromData
       ? drawSized(chart, chartEl, updateChartConfiguration(widgetData, opt, opt.dataset.source), widgetData.unit, true)
@@ -1292,6 +1296,18 @@ export const chartWidget = (widgetData: WidGetData) => {
       if ((document.getElementById('viz-heatmap') as HTMLInputElement | null)?.checked) document.getElementById('viz-logs')?.click();
       editor.handleAddQuery(filter);
       }
+    });
+  // A funnel step or flow node opens the events behind it in the explorer, over the same window.
+  if (chartType === 'funnel' || chartType === 'sankey')
+    chart.on('click', (p: any) => {
+      const field = analysisNodeField(widgetData.query ?? '');
+      const value = chartType === 'funnel' ? p.data?.label : p.dataType === 'node' && field ? String(p.name).slice(String(p.name).indexOf('|') + 1) : undefined;
+      if (!value || value === '$exit' || value === 'Other') return;
+      const filter = chartType === 'funnel' ? value : `${field} == ${JSON.stringify(value)}`;
+      const params = new URLSearchParams();
+      copyParams(new URLSearchParams(window.location.search), params);
+      params.set('query', [analysisFilters(widgetData.query ?? ''), filter].filter(Boolean).join(' | '));
+      window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
     });
   chart.on('legendselectchanged', ({ name, selected }: { name: string; selected: Record<string, boolean> }) => {
     if (shiftClick) {

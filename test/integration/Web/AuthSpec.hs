@@ -35,7 +35,7 @@ import Servant.Server.Experimental.Auth (unAuthHandler)
 import System.Config (AuthContext (hasqlPool))
 import System.Config qualified as Config
 import System.Server qualified as Server
-import System.Types (ApiPrincipal (..))
+import System.Types (ATBaseCtx, ApiPrincipal (..))
 import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
@@ -47,6 +47,7 @@ spec = around withTestResources do
   it "sign-in: unauthenticated challenges, one demo-guest session, basic-auth reuse and scope, Auth0 hints, device approval, API-key metadata" \tr -> do
     let sessionFor url challenge = runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just url) challenge
         sessionRows email = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions ps JOIN users.users u ON u.id = ps.user_id WHERE u.email = ? |] (Only (email :: Text))
+        base :: ATBaseCtx a -> IO (Either ServerError a)
         base = Servant.runHandler . effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider
     -- A fetch/XHR follows a 302 transparently, so redirecting it to the login page hands
     -- JavaScript a 200 HTML document and every `res.json()` throws: one alert an hour for 133 days.

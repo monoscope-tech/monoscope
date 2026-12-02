@@ -362,7 +362,7 @@ pAgoFunction = do
 
 -- | KQL scalar function names (longer names first to avoid prefix matching)
 scalarFuncNames :: [Text]
-scalarFuncNames = ["isnotnull", "isnotempty", "isnull", "isempty", "coalesce", "strcat", "iff", "iif", "todouble", "tofloat", "tolong", "toint", "tostring", "tobool", "log_bin"]
+scalarFuncNames = ["isnotnull", "isnotempty", "isnull", "isempty", "coalesce", "strcat", "iff", "iif", "todouble", "tofloat", "tolong", "toint", "tostring", "tobool", "log_bin", "cohort"]
 
 
 -- | Boolean scalar functions that can be used as standalone expressions in filters
