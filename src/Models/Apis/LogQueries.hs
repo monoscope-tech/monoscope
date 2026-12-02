@@ -316,14 +316,33 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 -- [True,True,True,True,True,True,True,True,True,True,True,True,True,True,True,True]
 -- >>> isRight (scopeUserSql False pid "SELECT set_name, add_count, ts_start FROM otel_metrics /* a */")
 -- True
+--
+-- A TimeFusion raw query goes to the simple protocol unwrapped, so a bare admin verb would
+-- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
+-- refused; GROUP BY ROLLUP stays legal because only a leading ROLLUP is rejected.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
+-- [True,True,True,True,True,True,True,True,True,True,True]
+-- >>> isRight (scopeUserSql False pid "SELECT count(*) FROM otel_metrics GROUP BY ROLLUP (name)")
+-- True
 scopeUserSql :: Bool -> Projects.ProjectId -> Text -> Either Text Text
 scopeUserSql postgres pid sql = do
   let toks = dropTrailingSemicolon $ tokenizeSql sql
       names = [ps | SqlName ps _ <- toks]
+      singleNames = [n | SqlName [n] _ <- toks]
   Relude.when (any isSemicolon toks) $ Left "Only one statement is allowed"
   Relude.when (any (\case SqlNestedComment -> True; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
+  -- Read-only gate. The statement must lead with SELECT or WITH, so a bare TimeFusion admin
+  -- verb (HANDOFF, FLUSH, VACUUM, OPTIMIZE, ROLLUP, DELTA, FLAG) or DDL (CREATE/DROP/ALTER/
+  -- COPY/SET/…) is refused: on the TimeFusion raw path (Charts.runRawQuery) the scoped text is
+  -- sent unwrapped over the simple protocol, where those verbs reach the shared store's control
+  -- plane. The anywhere-check on the mutating verbs stops a WITH-prefixed DML (WITH x AS (…)
+  -- DELETE …) slipping past the leading-keyword check. (ROLLUP/CUBE stay legal inside GROUP BY
+  -- because only a *leading* ROLLUP is rejected.)
+  Relude.when (maybe True (`notElem` ["select", "with"]) (listToMaybe singleNames)) $ Left "Only SELECT queries are allowed"
+  whenJust (find (`elem` ["insert", "update", "delete", "merge"]) singleNames) \v -> Left $ v <> " is not allowed"
   whenJust (find disallowed names) \ps -> Left $ T.intercalate "." ps <> " is not available to queries"
   let used = filter (\t -> any ((== t) . T.intercalate ".") names) tenantTables
       cte t = alias t <> bool " AS (" " AS NOT MATERIALIZED (" postgres <> "SELECT * FROM " <> t <> " WHERE project_id = '" <> pid.toText <> "')"
