@@ -763,25 +763,31 @@ deviceTokenH mCode = do
   case mCode of
     Nothing -> errResp "missing device_code"
     Just dCode -> do
-      rows <-
+      -- Single-use: atomically delete the approved row so two concurrent polls can't both redeem it.
+      consumed <-
         EHasql.interp
-          [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
-      now <- currentTime
-      case rows of
-        [] -> errResp "invalid_device_code"
-        ((mbSessId, expiresAt) : _)
-          | now > expiresAt -> errResp "expired_token"
-          | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
-          | Just sessUuid <- mbSessId -> do
-              mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
-              let projectInfos =
-                    mbSess <&> \sess ->
-                      [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
-              -- Consume the code on the first successful exchange: the CLI has the session
-              -- bearer now and polls no further, so leaving the row let the bearer be
-              -- re-fetched by anyone replaying the device_code until it expired.
-              EHasql.interpExecute_ [HI.sql| DELETE FROM users.device_auth_codes WHERE device_code = #{dCode} |]
-              pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+          [HI.sql| DELETE FROM users.device_auth_codes
+                   WHERE device_code = #{dCode} AND session_id IS NOT NULL AND expires_at > now()
+                   RETURNING session_id |]
+      case (consumed :: [Maybe UUID.UUID]) of
+        (Just sessUuid : _) -> do
+          mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
+          let projectInfos =
+                mbSess <&> \sess ->
+                  [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
+          pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+        -- No approved row consumed: distinguish pending / expired / invalid (or already used).
+        _ -> do
+          rows <-
+            EHasql.interp
+              [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
+          now <- currentTime
+          case rows of
+            [] -> errResp "invalid_device_code"
+            ((mbSessId, expiresAt) : _)
+              | now > expiresAt -> errResp "expired_token"
+              | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
+              | otherwise -> errResp "invalid_device_code"
 
 
 -- | GET shows the confirmation; only the POST approves. A GET that approved let any
