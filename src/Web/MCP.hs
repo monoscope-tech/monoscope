@@ -46,6 +46,7 @@ import Network.Wai qualified as Wai
 -- synchronously and capture its full response.
 
 import Data.Effectful.LLM qualified as ELLM
+import Models.Projects.Projects qualified as ProjectsM
 import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
 import Pkg.AgentCatalog qualified as Catalog
@@ -54,7 +55,6 @@ import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
-import Models.Projects.Projects qualified as ProjectsM
 import System.Types (ATBaseCtx)
 import UnliftIO qualified
 import Utils (encodeText, toUriStr)
@@ -196,7 +196,10 @@ allTools spec nlSearch =
                   cost tokens rate = fromInteger (min (toInteger (maxBound @Int)) ((toInteger tokens * toInteger (Config.aiPriceMicrousd rate) + 999_999) `div` 1_000_000)) :: Int
                   inTok = estTokens prompt
                   outTok = estTokens analysis
-              ProjectsM.recordAIUsage pid cfg.openaiModel ProjectsM.UsageInteractive
+              ProjectsM.recordAIUsage
+                pid
+                cfg.openaiModel
+                ProjectsM.UsageInteractive
                 ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok cfg.aiInputMicrousdPerMillionTokens + cost outTok cfg.aiOutputMicrousdPerMillionTokens}
               pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
