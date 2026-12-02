@@ -13,6 +13,8 @@ import Hasql.Interpolate qualified as HI
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ProjectMembers qualified as PM
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
+import Data.ByteString.Base64 qualified as B64
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
@@ -106,6 +108,13 @@ spec = around withTestResources do
     key <- createTestAPIKey tr testPid "metadata"
     Right meta <- base $ Auth.clientMetadataH (Just key)
     (meta.projectId, meta.topicId, meta.pubsubProjectId) `shouldBe` (testPid, "monoscope-prod-default", "past-3")
+    -- backward compatibility: a token minted with the former AES-CTR format still authenticates
+    -- (the key is matched by key_prefix and decrypted via the legacy fallback in clientMetadataH).
+    legacyUuid <- UUIDV4.nextRandom
+    let legacyTok = decodeUtf8 $ B64.encodeBase64' $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
+    dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyUuid, testPid, legacyTok)
+    Right legacyMeta <- base $ Auth.clientMetadataH (Just legacyTok)
+    legacyMeta.projectId `shouldBe` testPid
     victim <- createTestProject tr "deleted"
     deletedKey <- createTestAPIKey tr victim "metadata"
     dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only victim)

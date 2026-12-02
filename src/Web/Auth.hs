@@ -698,7 +698,13 @@ clientMetadataH (Just authTextB64) = do
   appCtx <- ask @AuthContext
   -- Malformed keys are anyone's to send (a Go client posted a wrong-length one ~30 times a day,
   -- each an attention log): a 401, not a page.
-  let keyIdM = rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 $ stripBearer authTextB64)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey (encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey)
+  -- v1: GCM token (current) decrypts via decryptSecret; a legacy AES-CTR token falls back to the
+  -- old path. Both resolve to the key's UUID; lookup itself is a key_prefix string match.
+  let secret = encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey
+      tok = stripBearer authTextB64
+      keyIdM =
+        (rightToMaybe (ProjectApiKeys.decryptSecret secret tok) >>= UUID.fromASCIIBytes)
+          <|> (rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 tok)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey secret)
   case ProjectApiKeys.ProjectApiKeyId <$> keyIdM of
     Nothing -> throwError err401
     Just apiKeyUUID -> do
