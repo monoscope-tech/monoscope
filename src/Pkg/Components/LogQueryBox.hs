@@ -16,7 +16,8 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
 import Pages.Components (dialogField_, filterInputAttr_, floatingDialog_, keyboardActivateAttr_, options_, searchInput_)
-import Pkg.Components.Widget (VizType (..), vizIsChart, vizWidget)
+import Pkg.Components.Widget (VizType (..), vizDraws, vizIsChart, vizWidget)
+import Pkg.Parser (parseQueryToAST, resultShape)
 import Pkg.SchemaLearning (FacetData (..), FacetValue (..))
 import Relude
 import Utils (copyToClipboardAttr_, displayTimestamp, faSprite_, formatUTC, onpointerdown_, scriptJson, uiToggle_)
@@ -271,6 +272,7 @@ logQueryBox_ config = do
             -- Phones already hide its agg section. On a short row its sections clip from the end
             -- (see query-builder.ts), after the Try chips have given up their space.
             div_ [class_ "min-w-0 @max-[800px]:hidden"] $ termRaw "query-builder" [term "query-editor-selector" "#filterElement"] ("" :: Text)
+            div_ [class_ "shrink-0 @max-[800px]:hidden"] $ termRaw "analysis-builder" [] ("" :: Text)
             whenNothing_ config.targetWidgetPreview popularSearchChips_
 
         whenJust config.mobileExtra
@@ -324,7 +326,9 @@ logQueryBox_ config = do
           -- An explorer-only tab offered in the widget editor was a tab that simply did not
           -- work — the widget could not decode on save. Sessions is additionally not a valid
           -- alerting surface, which is a separate fact from whether a dashboard can hold it.
-          hiddenHere v = (inWidgetEditor && isNothing (vizWidget v)) || (config.alert && v == VizSessions)
+          -- An analysis tab draws only its own query's rows, so it is offered only for one.
+          queryShape = resultShape <$> (rightToMaybe . parseQueryToAST =<< config.query)
+          hiddenHere v = (inWidgetEditor && isNothing (vizWidget v)) || (config.alert && v == VizSessions) || (v `elem` ([VizFunnel, VizRetention, VizSankey] :: [VizType]) && Just v /= config.vizType && not (any (vizDraws v) queryShape))
           -- Same reason Logs is not the default here: on a dashboard the chart types are
           -- what the reader wants, so they lead the strip and Logs moves to the end. The log
           -- explorer keeps Logs first, where it is the view the page is named after.
@@ -339,6 +343,9 @@ logQueryBox_ config = do
                 VizTimeseriesLine -> ("Line", "📈")
                 VizTopList -> ("Top", "🏆")
                 VizHeatmap -> ("Heatmap", "🟧")
+                VizFunnel -> ("Funnel", "🔻")
+                VizRetention -> ("Retention", "🗓️")
+                VizSankey -> ("Flows", "🔀")
                 VizPatterns -> ("Patterns", "🔍")
                 VizSessions -> ("Sessions", "👥")
           label_ [data_ "value" vizType, class_ "tab !shadow-none !border-strokeWeak has-[:checked]:bg-fillBrand-weak! has-[:checked]:border-strokeBrand-strong! has-[:checked]:text-textBrand! flex gap-1 whitespace-nowrap"] do

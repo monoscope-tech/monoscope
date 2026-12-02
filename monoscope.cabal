@@ -326,6 +326,7 @@ extra-source-files:
     static/migrations/0316_review_lease_tokens.sql
     static/migrations/0317_request_stop_ownership.sql
     static/migrations/0318_endpoint_hash_tenant_scope.sql
+    static/migrations/0319_cohorts.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -361,6 +362,7 @@ extra-source-files:
     static/public/dashboards/opentelemetry-collector.yaml
     static/public/dashboards/opentelemetry-tracing.yaml
     static/public/dashboards/postgresql.yaml
+    static/public/dashboards/product-analytics.yaml
     static/public/dashboards/rabbitmq.yaml
     static/public/dashboards/redis.yaml
     static/public/dashboards/rum.yaml
@@ -401,6 +403,7 @@ library
       Data.Effectful.UUID
       Devel
       Models.Apis.ApiChanges
+      Models.Apis.Cohorts
       Models.Apis.Endpoints
       Models.Apis.ErrorPatterns
       Models.Apis.Incidents
@@ -449,6 +452,7 @@ library
       Pages.Bots.Whatsapp
       Pages.Charts.Charts
       Pages.CodeContext
+      Pages.Cohorts
       Pages.CommandPalette
       Pages.Components
       Pages.Containers
@@ -820,6 +824,7 @@ test-suite integration-tests
       Pages.LogExplorer.LogSpec
       Pages.LogPatternsSpec
       Pages.OnboardingSpec
+      Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
       Pkg.EmbeddingFairnessSpec
@@ -988,6 +993,7 @@ test-suite test-dev
       Data.Effectful.UUID
       Devel
       Models.Apis.ApiChanges
+      Models.Apis.Cohorts
       Models.Apis.Endpoints
       Models.Apis.ErrorPatterns
       Models.Apis.Incidents
@@ -1036,6 +1042,7 @@ test-suite test-dev
       Pages.Bots.Whatsapp
       Pages.Charts.Charts
       Pages.CodeContext
+      Pages.Cohorts
       Pages.CommandPalette
       Pages.Components
       Pages.Containers
@@ -1132,6 +1139,7 @@ test-suite test-dev
       Pages.LogExplorer.LogSpec
       Pages.LogPatternsSpec
       Pages.OnboardingSpec
+      Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
       Pkg.EmbeddingFairnessSpec

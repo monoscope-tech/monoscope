@@ -1,5 +1,5 @@
 -- Parser implemented with help and code from: https://markkarpov.com/tutorial/megaparsec.html
-module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape) where
+module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape, analysisShapes) where
 
 import Control.Error (hush)
 import Data.Aeson qualified as AE
@@ -47,6 +47,7 @@ data QueryComponents = QueryComponents
   , extendedColumns :: [(Text, Text)] -- Extended column mappings (alias -> full SQL expression without AS)
   , seriesAggs :: [(SeriesFn, Subject)] -- rate/increase/last leaves; non-empty reads through 'seriesSourceSQL'
   , seriesBinned :: Bool -- the summarize is series aggregations alone, so a binned chart may read 'seriesBinsSQL'
+  , analysis :: Maybe Analysis
   }
   deriving stock (Generic, Show)
   deriving anyclass (Default)
@@ -221,6 +222,7 @@ applySectionToComponent sqlCfg qc = \case
   ProjectCommand cols -> qc{select = map (display . snd) cols}
   SortCommand sortFields -> qc{sortFields = Just sortFields}
   TakeCommand limit -> qc{takeLimit = Just limit}
+  Analyze a -> qc{analysis = Just a}
   where
     conj clause expr = let new = display (resolveWildcardTimes sqlCfg.currentTime expr) in Just $ maybe new (<> " AND " <> new) clause
 
@@ -517,7 +519,8 @@ sqlFromQueryComponents sqlCfg qc =
     -- Generate the summarize query depending on bin functions and data type
     -- Percentiles info is extracted directly from AST in applySectionToComponent
     -- The fieldExpr comes from parser-validated SubjectExpr and is safe for SQL interpolation
-    summarizeQuery =
+    summarizeQuery = maybe summarizeQuery' (analysisSQL fromTable buildWhere) qc.analysis
+    summarizeQuery' =
       case qc.finalSummarizeQuery of
         Just binInterval ->
           case qc.percentilesInfo of
@@ -615,7 +618,7 @@ sqlFromQueryComponents sqlCfg qc =
    in
     ( finalSqlQuery
     , qc
-        { finalColumns = listToColNames tableColumns
+        { finalColumns = maybe (listToColNames tableColumns) analysisColumns qc.analysis
         , finalSqlQuery = finalSqlQuery
         , hasCountOver = countOverIncluded
         , whereClause = Just whereCondition
@@ -623,6 +626,81 @@ sqlFromQueryComponents sqlCfg qc =
         , finalAlertQuery = Just alertQuery
         }
     )
+
+
+-- | The columns an analysis returns, every value as text for the 'DTText' decoder:
+-- a funnel row per step reached, a retention row per (cohort, period offset), a paths row per edge.
+analysisColumns :: Analysis -> [Text]
+analysisColumns = \case
+  Funnel f -> ["step", "label"] <> ["breakdown" | isJust f.breakdown] <> ["persons", "p50_convert_ms", "p95_duration_ms", "error_rate", "sample_trace_id", "sampled_share"]
+  Retention _ -> ["cohort", "offset", "persons", "sampled_share"]
+  Paths _ -> ["depth", "source", "target", "persons", "sampled_share"]
+
+
+-- | SQL for a product analysis over @tbl@ rows matching @whereSql@. Funnels and paths run TimeFusion's
+-- @window_funnel@ / @path_edges@ aggregates per person; retention is two plain aggregates joined.
+--
+-- >>> let sql q = either id (\[Analyze a] -> analysisSQL "otel_logs_and_spans" "TRUE" a) (parseQueryToAST q)
+-- >>> T.isInfixOf "window_funnel(7200000, true, timestamp" (sql "funnel within 2h strict steps (name == \"a\", name == \"b\")")
+-- True
+-- >>> T.isInfixOf "COALESCE(attributes___user___id, attributes___session___id) AS person" (sql "funnel steps (name == \"a\")")
+-- True
+-- >>> T.isInfixOf "path_edges(timestamp, CAST(attributes___url___path AS VARCHAR), true, 5)" (sql "paths node attributes.url.path")
+-- True
+-- >>> T.isInfixOf "time_bucket('1 weeks', min(timestamp))" (sql "retention start (name == \"a\") return (name == \"b\")")
+-- True
+analysisSQL :: Text -> Text -> Analysis -> Text
+analysisSQL tbl whereSql = \case
+  Funnel f ->
+    let conds = toList (display <$> f.steps)
+        n = length conds
+        bd = foldMap (\b -> ", COALESCE((" <> display b <> ")::text, 'null') AS breakdown") f.breakdown
+        bdCol = bool "" "c.breakdown AS breakdown, " (isJust f.breakdown)
+        el k = "get_field(array_element(c.chain, " <> k <> "), "
+        labels = unwords [[fmt|WHEN {i} THEN '{T.replace "'" "''" (toQText e)}'|] | (i, e) <- zip [1 :: Int ..] (toList f.steps)]
+     in [fmt|WITH c AS (
+          SELECT {person f.by} AS person{bd}, window_funnel({Duration.durationToMs f.within}, {sqlBool f.strict}, timestamp,
+            named_struct('trace_id', context___trace_id, 'duration', duration, 'err', status_code = 'ERROR', 'ms', extract(epoch from timestamp) * 1000),
+            {T.intercalate ", " conds}) AS chain, {sampled} AS sampled
+          FROM {tbl} WHERE {whereSql} AND ({T.intercalate " OR " conds}) AND {person f.by} IS NOT NULL
+          GROUP BY 1{bool "" ", 2" (isJust f.breakdown)}{foldMap ((", " <>) . display) f.scope})
+        SELECT s.n::text AS step, CASE s.n {labels} END AS label, {bdCol}count(DISTINCT c.person)::text AS persons,
+          COALESCE(approx_percentile_cont({el "s.n"}'ms') - {el "1"}'ms'), 0.5)::text, '') AS p50_convert_ms,
+          COALESCE((approx_percentile_cont({el "s.n"}'duration'), 0.95) / 1e6)::text, '') AS p95_duration_ms,
+          avg(CASE WHEN {el "s.n"}'err') THEN 1.0 ELSE 0.0 END)::text AS error_rate,
+          COALESCE(min({el "s.n"}'trace_id')), '') AS sample_trace_id, avg(c.sampled)::text AS sampled_share
+        FROM c CROSS JOIN unnest(range(1, {n + 1})) AS s(n)
+        WHERE cardinality(c.chain) >= s.n
+        GROUP BY s.n{bool "" ", c.breakdown" (isJust f.breakdown)} ORDER BY s.n{bool "" ", count(DISTINCT c.person) DESC" (isJust f.breakdown)}|]
+  Retention r ->
+    let bucket x = "time_bucket('" <> Duration.durationToPostgresInterval r.period <> "', " <> x <> ")"
+        secs = show (fromRational @Double $ Duration.durationToSeconds r.period) :: Text
+     in [fmt|WITH s AS (
+          SELECT {person r.by} AS person, {bucket "min(timestamp)"} AS cohort, {sampled} AS sampled FROM {tbl}
+          WHERE {whereSql} AND ({display r.start}) AND {person r.by} IS NOT NULL GROUP BY 1),
+        r AS (
+          SELECT DISTINCT {person r.by} AS person, {bucket "timestamp"} AS p FROM {tbl}
+          WHERE {whereSql} AND ({display r.returning}) AND {person r.by} IS NOT NULL),
+        o AS (
+          SELECT s.cohort, CAST((extract(epoch from r.p) - extract(epoch from s.cohort)) / {secs} AS BIGINT) AS off, s.person
+          FROM s JOIN r ON r.person = s.person)
+        SELECT extract(epoch from cohort)::bigint::text AS cohort, '0' AS offset, count(*)::text AS persons, (SELECT avg(sampled) FROM s)::text AS sampled_share FROM s GROUP BY cohort
+        UNION ALL
+        SELECT extract(epoch from cohort)::bigint::text, off::text, count(DISTINCT person)::text, '' FROM o WHERE off BETWEEN 1 AND {r.periods} GROUP BY cohort, off|]
+  Paths p ->
+    [fmt|WITH p AS (
+        SELECT {person p.by} AS person, path_edges(timestamp, CAST({display p.node} AS VARCHAR), {maybe "true" display p.from}, {p.depth}) AS edges, {sampled} AS sampled
+        FROM {tbl} WHERE {whereSql} AND {person p.by} IS NOT NULL AND {display p.node} IS NOT NULL GROUP BY 1),
+      e AS (
+        SELECT get_field(x.e, 'depth') AS depth, get_field(x.e, 'src') AS src, get_field(x.e, 'dst') AS dst, count(*) AS persons
+        FROM (SELECT unnest(edges) AS e FROM p) x GROUP BY 1, 2, 3),
+      r AS (SELECT *, row_number() OVER (PARTITION BY depth ORDER BY persons DESC) AS rn FROM e)
+      SELECT depth::text AS depth, src AS source, dst AS target, persons::text AS persons, (SELECT avg(sampled) FROM p)::text AS sampled_share FROM r WHERE rn <= {p.top * 4} ORDER BY depth, persons DESC|]
+  where
+    person = maybe "COALESCE(attributes___user___id, attributes___session___id)" display
+    sqlBool = bool "false" "true" :: Bool -> Text
+    -- A person any of whose rows were head-sampled (OTel probability sampling stamps @th:@ in tracestate).
+    sampled = "max(CASE WHEN context___trace_state LIKE '%th:%' THEN 1.0 ELSE 0.0 END)" :: Text
 
 
 -- | How far before the range a series source reads to find each series'
@@ -643,8 +721,13 @@ intervalSeconds = fmap Duration.durationToSeconds . Duration.parsePostgresInterv
 -- the events themselves, one scalar row, a series binned by time, or a value per group.
 -- | 'Row' is several aggregates with no @by@: one row of named columns, not one number and
 -- not a ranking (it has no label column).
-data ResultShape = Events | Scalar | Row | TimeSeries | Categories
+data ResultShape = Events | Scalar | Row | TimeSeries | Categories | FunnelSteps | RetentionGrid | PathEdges
   deriving stock (Eq, Show)
+
+
+-- | What the product analyses return: rows no widget re-bins, each drawn by its own chart.
+analysisShapes :: [ResultShape]
+analysisShapes = [FunnelSteps, RetentionGrid, PathEdges]
 
 
 -- |
@@ -658,8 +741,12 @@ data ResultShape = Events | Scalar | Row | TimeSeries | Categories
 --
 -- >>> fmap resultShape (parseQueryToAST "summarize count(), min(timestamp), max(timestamp)")
 -- Right Row
+--
+-- >>> map (fmap resultShape . parseQueryToAST) ["kind == \"server\" | funnel steps (name == \"a\")", "retention start (name == \"a\") return (name == \"b\")", "paths node name"]
+-- [Right FunnelSteps,Right RetentionGrid,Right PathEdges]
 resultShape :: [Section] -> ResultShape
 resultShape ast = case listToMaybe [(aggs, by) | SummarizeCommand aggs by <- ast] of
+  _ | a : _ <- [a | Analyze a <- ast] -> case a of Funnel _ -> FunnelSteps; Retention _ -> RetentionGrid; Paths _ -> PathEdges
   Nothing -> Events
   Just ([_], Nothing) -> Scalar
   Just (_, Nothing) -> Row

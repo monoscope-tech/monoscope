@@ -8,6 +8,7 @@ import * as echarts from "echarts";
 import { preparePngOptions, type PngProfile, type PngMode } from "./chart-png-options";
 import { reviveFunctions } from "./chart-functions";
 import { geomapOptions, registerWorld } from "./geomap";
+import { funnelOptions, retentionOptions, sankeyOptions } from "./analytics";
 import { formatNumber, formatBytes, convertToNanoseconds, formatDuration } from "./stat-value";
 import world from "../../static/public/assets/deps/world-110m.json";
 
@@ -40,12 +41,17 @@ async function main() {
   finalOptions.animation = false;
   preparePngOptions(finalOptions, canvas.width, canvas.height, darkMode, profile, mode);
   // The page's theme tokens, as hex: there is no stylesheet to read them from here.
-  if (finalOptions.series?.[0]?.type === "map") {
+  const styles = darkMode
+    ? { brandColor: "#4f86f7", textColor: "#cbd5e1", tooltipBg: "#111827", tooltipBorderColor: "#2a2f3a", errorColor: "#f87171", strokeStrong: "#64748b" }
+    : { brandColor: "#0d64ff", textColor: "#334155", tooltipBg: "#ffffff", tooltipBorderColor: "#d3d6e4", errorColor: "#dc2626", strokeStrong: "#94a3b8" };
+  const kind = finalOptions.series?.[0]?.type, source = finalOptions.dataset?.source ?? [];
+  if (kind === "map") {
     registerWorld(echarts, world);
-    const styles = darkMode
-      ? { brandColor: "#4f86f7", textColor: "#cbd5e1", tooltipBg: "#111827", tooltipBorderColor: "#2a2f3a" }
-      : { brandColor: "#0d64ff", textColor: "#334155", tooltipBg: "#ffffff", tooltipBorderColor: "#d3d6e4" };
-    finalOptions = { ...geomapOptions(echarts, finalOptions, finalOptions.dataset?.source ?? [], "", styles), tooltip: { show: false } };
+    finalOptions = { ...geomapOptions(echarts, finalOptions, source, "", styles), tooltip: { show: false } };
+  } else if (["funnel", "retention", "sankey"].includes(kind)) {
+    // An analysis returns `persons`; a funnel widget over a plain `summarize` predates them and stays bars.
+    if (!(source[0] ?? []).includes("persons")) finalOptions.series.forEach((s: any) => (s.type = "bar"));
+    else finalOptions = { ...(kind === "funnel" ? funnelOptions(finalOptions, source, styles) : kind === "retention" ? retentionOptions(echarts, finalOptions, source, styles) : sankeyOptions(finalOptions, source, styles)), tooltip: { show: false } };
   }
 
   if (process.env.DEBUG_CHART) console.error("FINAL OPTIONS:", JSON.stringify(finalOptions, (_, value) => typeof value === "function" ? value.toString() : value, 2));

@@ -1,4 +1,4 @@
-module Pkg.Components.Widget (Widget (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
+module Pkg.Components.Widget (Widget (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception.Safe qualified as Safe
@@ -45,7 +45,7 @@ import Pages.Charts.Charts qualified as Charts
 import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.DeriveUtils (JsonValueSchema (..), UUIDId (..), WrappedEnumSC (..))
-import Pkg.Parser (ResultShape (..), ToQueryText (..), parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
+import Pkg.Parser (ResultShape (..), ToQueryText (..), analysisShapes, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
 import Relude
@@ -127,6 +127,8 @@ data WidgetType
   | WTServiceMap -- Service dependency graph visualization
   | WTHeatmap -- Latency distribution heatmap
   | WTDayBars -- One bar per day, coloured by the day's failures, as status pages draw uptime
+  | WTRetention -- Cohort grid of a `retention` query
+  | WTSankey -- User flows of a `paths` query
   -- Bounded so every widget type can be enumerated ([minBound ..]) rather than listed by
   -- hand: adding a constructor then extends the round-trip/render specs automatically
   -- instead of silently shipping untested.
@@ -142,10 +144,10 @@ data WidgetType
 --
 -- >>> import Data.Text.Display (display)
 -- >>> map display [minBound .. maxBound :: VizType]
--- ["logs","timeseries","timeseries_line","top_list","heatmap","patterns","sessions"]
--- >>> [display w | Just w <- map vizWidget [minBound ..]] == map display [VizLogs .. VizHeatmap]
+-- ["logs","timeseries","timeseries_line","top_list","heatmap","funnel","retention","sankey","patterns","sessions"]
+-- >>> [display w | Just w <- map vizWidget [minBound ..]] == map display [VizLogs .. VizSankey]
 -- True
-data VizType = VizLogs | VizTimeseries | VizTimeseriesLine | VizTopList | VizHeatmap | VizPatterns | VizSessions
+data VizType = VizLogs | VizTimeseries | VizTimeseriesLine | VizTopList | VizHeatmap | VizFunnel | VizRetention | VizSankey | VizPatterns | VizSessions
   deriving stock (Bounded, Enum, Eq, Read, Show)
   deriving (AE.ToJSON, Display, FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "Viz" VizType
 
@@ -158,6 +160,9 @@ vizWidget = \case
   VizTimeseriesLine -> Just WTTimeseriesLine
   VizTopList -> Just WTTopList
   VizHeatmap -> Just WTHeatmap
+  VizFunnel -> Just WTFunnel
+  VizRetention -> Just WTRetention
+  VizSankey -> Just WTSankey
   VizPatterns -> Nothing
   VizSessions -> Nothing
 
@@ -173,13 +178,18 @@ vizIsChart = maybe False (/= WTLogs) . vizWidget
 -- is not refused; this only decides which view a query opens on.
 vizDraws :: VizType -> ResultShape -> Bool
 vizDraws = \case
-  VizTimeseries -> (/= Categories)
-  VizTimeseriesLine -> (/= Categories)
+  VizTimeseries -> (`elem` timeShapes)
+  VizTimeseriesLine -> (`elem` timeShapes)
   VizTopList -> (== Categories)
-  VizHeatmap -> (/= Categories)
+  VizHeatmap -> (`elem` timeShapes)
+  VizFunnel -> (== FunnelSteps)
+  VizRetention -> (== RetentionGrid)
+  VizSankey -> (== PathEdges)
   VizLogs -> (== Events)
   VizPatterns -> (== Events)
   VizSessions -> (== Events)
+  where
+    timeShapes = [Events, Scalar, Row, TimeSeries] :: [ResultShape]
 
 
 -- | The view for a query: the requested one when it can draw the result, else the result's own.
@@ -191,7 +201,7 @@ vizDraws = \case
 --
 -- The view picked always draws the result:
 --
--- >>> and [vizDraws (vizFor s v) s | s <- [Events, Scalar, Row, TimeSeries, Categories], v <- Nothing : map Just [minBound ..]]
+-- >>> and [vizDraws (vizFor s v) s | s <- [Events, Scalar, Row, TimeSeries, Categories, FunnelSteps, RetentionGrid, PathEdges], v <- Nothing : map Just [minBound ..]]
 -- True
 vizFor :: ResultShape -> Maybe VizType -> VizType
 vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
@@ -202,6 +212,9 @@ vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
       Row -> VizTimeseries
       TimeSeries -> VizTimeseries
       Categories -> VizTopList
+      FunnelSteps -> VizFunnel
+      RetentionGrid -> VizRetention
+      PathEdges -> VizSankey
 
 
 data SummarizeBy
@@ -525,10 +538,13 @@ chartQuery :: Widget -> (Maybe Text, Charts.DataType)
 chartQuery w
   | w.wType `elem` [WTLogs, WTTable, WTTopList] = (w.query, Charts.DTText)
   -- A categorical chart of a grouped result plots the groups; binning it would plot time.
-  | categoricalWidget w.wType, Just Categories <- resultShape <$> (rightToMaybe . parseQueryToAST =<< w.query) = (w.query, Charts.DTText)
+  | categoricalWidget w.wType, Just Categories <- astShape = (w.query, Charts.DTText)
+  -- An analysis returns its own rows, which no widget type re-bins.
+  | Just s <- astShape, s `elem` analysisShapes = (w.query, Charts.DTText)
   | otherwise = (shape <$> w.query, dataType)
   where
     isStat = w.wType == WTStat
+    astShape = resultShape <$> (rightToMaybe . parseQueryToAST =<< w.query)
     (summary, dataType)
       | isStat = ("summarize count(*)", Charts.DTFloat)
       -- Latency over time on log buckets, Datadog's default for span durations.
@@ -1779,7 +1795,7 @@ unitValueExprJS unitWord unitM
 
 -- | Widgets that plot groups against each other rather than against time.
 categoricalWidget :: WidgetType -> Bool
-categoricalWidget = (`elem` [WTDistribution, WTPieChart, WTTopList, WTTreeMap, WTFunnel, WTGeomap])
+categoricalWidget = (`elem` [WTDistribution, WTPieChart, WTTopList, WTTreeMap, WTFunnel, WTGeomap, WTRetention, WTSankey])
 
 
 -- Function to convert Widget to ECharts options
@@ -2012,6 +2028,9 @@ mapWidgetTypeToChartType WTServiceMap = "graph" -- ECharts force-directed graph
 mapWidgetTypeToChartType WTHeatmap = "heatmap" -- ECharts heatmap
 mapWidgetTypeToChartType WTGeomap = "map" -- ECharts choropleth over static/public/assets/deps/world-110m.json
 mapWidgetTypeToChartType WTDayBars = "daybars" -- web-components/src/day-bars.ts
+mapWidgetTypeToChartType WTFunnel = "funnel" -- web-components/src/analytics.ts, as the next two
+mapWidgetTypeToChartType WTRetention = "retention"
+mapWidgetTypeToChartType WTSankey = "sankey"
 mapWidgetTypeToChartType _ = "bar"
 
 

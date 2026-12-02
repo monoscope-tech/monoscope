@@ -63,6 +63,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Base (TermRaw (termRaw))
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.LogQueries (ExplorerUrl (..))
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.Monitors (MonitorAlertConfig (..))
@@ -734,6 +735,9 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
         Widget.VizTimeseriesLine -> LogQueries.Data
         Widget.VizTopList -> LogQueries.Data
         Widget.VizHeatmap -> LogQueries.Data
+        Widget.VizFunnel -> LogQueries.Data
+        Widget.VizRetention -> LogQueries.Data
+        Widget.VizSankey -> LogQueries.Data
       -- Chart viz types and trace deep links don't show the log list: its rows would be a
       -- query nobody sees, contending with the one they do.
       preloadUrl = guard (not (Widget.vizIsChart effectiveVizType) && isNothing showTraceM) $> explorerUrl pid dataEndpoint def{query = queryM', cols = cols', since = sinceM, from = fromM, to = toM, source = sourceM, environment = sess.environment, serviceScope = sess.service}
@@ -871,7 +875,8 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       emptyTable = (V.empty, ["timestamp", "summary", "duration"], 0)
   -- Carry a sanitized failure message alongside the (empty) table so the client
   -- can show an error state instead of a misleading "no events" list.
-  let parsed = parseQueryToAST (maybeToMonoid q.query)
+  let typed = parseQueryToAST (maybeToMonoid q.query)
+  parsed <- either (pure . Left) (liftIO . Cohorts.resolve authCtx pid now) typed
   (errM, tableData) <- case parsed of
     Left err ->
       Log.logInfo
@@ -885,7 +890,8 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       when (isNothing q.cursor) do
         (sess, project) <- Projects.sessionAndProject pid
         unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
-        Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText ast) ast Nothing
+        -- History keeps what was typed, not the cohort members it expanded to.
+        forM_ (rightToMaybe typed) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
       resultE <-
         LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
@@ -1603,7 +1609,7 @@ apiLogsPage page = do
 -- (@kind=pattern@), plus a @hasMore@ flag for pagination.
 apiLogExpandH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders AE.Value)
 apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
-  (authCtx, _, fromD, toD, _, _) <- logDataEnv pid sinceM fromM toM
+  (authCtx, now, fromD, toD, _, _) <- logDataEnv pid sinceM fromM toM
   let key = maybeToMonoid keyM
   when (T.null key) $ refuse ExpandMissingKey
   -- Sessions render a trace tree (hence the child-span fetch and larger page);
@@ -1613,7 +1619,7 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
     Just "pattern" -> pure (LogQueries.ExpandPattern key, 20)
     _ -> refuse ExpandUnknownKind
 
-  queryAST <- either (refuse . KqlInvalid) pure (parseQueryToAST (maybeToMonoid queryM))
+  queryAST <- either (refuse . KqlInvalid) pure =<< either (pure . Left) (liftIO . Cohorts.resolve authCtx pid now) (parseQueryToAST (maybeToMonoid queryM))
 
   (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 

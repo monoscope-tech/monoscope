@@ -151,6 +151,7 @@ filterExpr = fmap (fromMaybe matchAll) . foldlM step Nothing
       S.ProjectCommand{} -> Nothing
       S.SortCommand{} -> Nothing
       S.TakeCommand{} -> Nothing
+      S.Analyze{} -> Nothing
     keep acc e = Just (Just (maybe e (`E.And` e) acc))
 
 
