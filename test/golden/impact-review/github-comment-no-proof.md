@@ -4,13 +4,13 @@ Adds a Railway deploy button to the README and drops the obsolete Compose versio
 
 **No proof needed** · Only the README and docker-compose.yml change; the diff shows both.
 
-| Check | Verdict | What raises the risk |
+| Check | Verdict | Risk |
 | :-- | :-- | :-- |
-| **Alignment** | ✅ good | — |
 | **Impact** | ⚠️ large | Changes how payment captures are retried<br>checkout-api serves every order |
 | **Verification** | 👀 decent | No test covers a capture that times out twice |
-| **Rollback cost** | ✅ low | — |
 | **Error detection** | ⚠️ poor | The new retry path logs nothing when it gives up |
+
+<sub>✅ Passing: Alignment · Rollback cost</sub>
 
 <details><summary>What this review could not verify (2)</summary>
 

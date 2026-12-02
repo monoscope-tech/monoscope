@@ -3478,6 +3478,28 @@ spec = around withTestResources $ describe "Production impact reviews" do
     goldenText "impact-review/github-comment-ui-proof.md" $ Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" (Just \case Reviews.Up -> "https://app.monoscope.tech/rate/up"; Reviews.Down -> "https://app.monoscope.tech/rate/down")) uiProof{Impact.issues = Just [Impact.Issue "Receipt total overflows its card at 1280px" "The total runs 9px past the receipt card on the right; it fits at 1440px." ["proof-1"]]}
     -- While proofs run, the comment lists each planned claim and how far it has got.
     goldenText "impact-review/github-comment-progress.md" $ Impact.renderProgress "https://app.monoscope.tech" (T.replicate 40 "d") (T.replicate 40 "a") [Reviews.ClaimProgress "Shows the retry count in the receipt" (Reviews.Proved "proof-1"), Reviews.ClaimProgress "Retries a timed-out capture once" Reviews.Running, Reviews.ClaimProgress "Keeps the receipt link | after a retry" Reviews.Pending] (fold uiProof.proofs)
+    -- Browser/UI proofs lead over CLI proofs even when listed after them.
+    let cliFirst = result{Impact.claims = Just [Impact.Claim "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout." ["proof-2"], Impact.Claim "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once." ["proof-1"]]}
+        cliFirstComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) cliFirst
+    T.takeWhile (/= '\n') cliFirstComment `shouldSatisfy` T.isInfixOf "Shows the retry count in the receipt"
+    -- Dense time-series queries show a chart only (no duplicate table); scanty ones show a table only (no chart).
+    let denseObs = Impact.QueryObservation Impact.Aggregated (V.fromList ["timestamp", "retried_twice", "captures"]) (V.fromList [V.fromList [AE.Number (1794700800 + fromIntegral i * 3600), AE.Number (fromIntegral (i `mod` 3)), AE.Number 1000] | i <- [0 .. 9 :: Int]]) False False
+        denseQuery = (query "1"){Impact.queryResult = Just denseObs}
+        denseComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) result{Impact.evidence = [telemetry, denseQuery], Impact.findings = [finding "src/payments/capture.ts" 88 "Retry bug." "Fix retries."]}
+    denseComment `shouldSatisfy` T.isInfixOf "![checkout-api · retried\\_twice, captures](https://app.monoscope.tech/p/x/widget.png?widgetZ=query)"
+    denseComment `shouldNotSatisfy` T.isInfixOf "<tr><th>timestamp</th>"
+    denseComment `shouldNotSatisfy` T.isInfixOf "Observed service events"
+    -- All-passing assessments omit the risk table completely.
+    let allGood = result{Impact.assessments = Just [Impact.Assessment d Impact.Good [] | d <- universe]}
+    Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) allGood `shouldNotSatisfy` T.isInfixOf "| Check | Verdict | Risk |"
+    -- Unverified claims do not plaster failed-setup screenshots at the top of the PR.
+    let unverifiedLead = result{Impact.claims = Just [Impact.Claim "Payroll dashboard renders" Impact.Unverified "Setup failed before tests ran." ["proof-2"]]}
+        unverifiedComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) unverifiedLead
+    unverifiedComment `shouldNotSatisfy` T.isInfixOf "<img src=\"https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png"
+    unverifiedComment `shouldSatisfy` T.isInfixOf "[Watch recording]("
+    -- Progress preview prefers a browser recording over a CLI recording.
+    let progressBoth = Impact.renderProgress "https://app.monoscope.tech" (T.replicate 40 "d") (T.replicate 40 "a") [Reviews.ClaimProgress "CLI retry check" (Reviews.Proved "proof-2"), Reviews.ClaimProgress "Receipt UI check" (Reviews.Proved "proof-1")] (fold uiProof.proofs)
+    progressBoth `shouldSatisfy` T.isInfixOf "proof-1-head.gif"
 
   it "keeps started calls attributable until matching usage arrives, including after billing changes" \tr -> do
     setup tr
