@@ -1132,7 +1132,7 @@ data AIUsageTotals = AIUsageTotals
   deriving anyclass (HI.DecodeRow)
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
