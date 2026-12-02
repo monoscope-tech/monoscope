@@ -54,7 +54,6 @@ import Pkg.DeriveUtils (UUIDId (..))
 import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
-import Models.Projects.Projects qualified as ProjectsM
 import System.Types (ATBaseCtx)
 import UnliftIO qualified
 import Utils (encodeText, toUriStr)
@@ -196,7 +195,10 @@ allTools spec nlSearch =
                   cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
                   inTok = estTokens prompt
                   outTok = estTokens analysis
-              ProjectsM.recordAIUsage pid cfg.openaiModel ProjectsM.UsageMcp
+              ProjectsM.recordAIUsage
+                pid
+                cfg.openaiModel
+                ProjectsM.UsageMcp
                 ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok cfg.aiInputMicrousdPerMillionTokens + cost outTok cfg.aiOutputMicrousdPerMillionTokens}
               pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
