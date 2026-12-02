@@ -325,6 +325,7 @@ extra-source-files:
     static/migrations/0315_monitor_generation_identity.sql
     static/migrations/0316_review_lease_tokens.sql
     static/migrations/0317_request_stop_ownership.sql
+    static/migrations/0318_endpoint_hash_tenant_scope.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
