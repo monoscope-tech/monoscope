@@ -18,7 +18,7 @@ import Data.Effectful.Wreq qualified as W
 import Data.Map.Strict qualified as M
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
@@ -34,6 +34,7 @@ import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
+import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.ProjectApiKeys qualified as Keys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
@@ -285,6 +286,51 @@ spec = do
         commitOf = \case Git.GitLab -> "[{\"id\":\"c1\",\"short_id\":\"c1\",\"title\":\"Add latest changes\"}]"; Git.Bitbucket -> "{\"values\":[{\"type\":\"commit\",\"hash\":\"c1\"}]}"; _ -> ghCommit
         bbTree = "{\"values\":[{\"path\":\"dashboards/a.yaml\",\"type\":\"commit_file\",\"size\":49}]}"
         repos n = AE.encode $ AE.object ["repositories" AE..= replicate n (AE.object ["full_name" AE..= ("acme/r" :: Text), "default_branch" AE..= ("main" :: Text)])]
+    it "instrumentationPublication_retryRecoversItsPublishedPullRequestWithoutWrites" do
+      let branch = "monoscope/auto-instrument-00000000-0000-0000-0000-000000000001"
+          marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+          pullFor :: Text -> Text -> Text -> Text -> AE.Value
+          pullFor body repository headBranch target = AE.object ["number" AE..= (17 :: Int), "html_url" AE..= ("https://github.com/acme/api/pull/17" :: Text), "body" AE..= body, "head" AE..= AE.object ["ref" AE..= headBranch, "repo" AE..= AE.object ["full_name" AE..= repository]], "base" AE..= AE.object ["ref" AE..= target]]
+          pull = pullFor marker "acme/api" branch "main"
+          publish replies = onHost Git.GitHub Nothing [(["/pulls?"], AE.encode (replies :: [AE.Value])), (["/git/matching-refs/"], "[]")] \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+      (result, requests) <- publish [pull]
+      map fst requests `shouldBe` ["GET"]
+      map snd requests `shouldSatisfy` all (T.isInfixOf "/pulls?")
+      result `shouldBe` Right (17, "https://github.com/acme/api/pull/17")
+      for_ [pullFor "unowned" "acme/api" branch "main", pullFor marker "fork/api" branch "main", pullFor marker "acme/api" "another-branch" "main", pullFor marker "acme/api" branch "release"] \unowned -> do
+        (rejected, readRequests) <- publish [unowned]
+        rejected `shouldBe` Left "GitHub did not return an object revision."
+        map fst readRequests `shouldBe` ["GET", "GET", "GET"]
+      fst <$> publish [pull, pull] `shouldReturn` Left "Multiple instrumentation pull requests claim this run."
+      seen <- newIORef []
+      conn <- either (fail . show) pure $ Git.mkGitConn Git.GitHub Nothing "tok"
+      let reply endpoint
+            | "/pulls?" `T.isInfixOf` endpoint || "/git/matching-refs/" `T.isInfixOf` endpoint = "[]"
+            | "/commits/main" `T.isSuffixOf` endpoint = "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"
+            | "/pulls" `T.isSuffixOf` endpoint = "{\"number\":17,\"html_url\":\"https://github.com/acme/api/pull/17\"}"
+            | otherwise = "{\"sha\":\"revision\"}"
+      runEff (W.runHTTPRecordWith reply seen $ Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]) `shouldReturn` Right (17, "https://github.com/acme/api/pull/17")
+      writes <- filter (not . LBS.null . snd) <$> readIORef seen
+      length writes `shouldBe` 4
+      [KM.lookup "body" fields | (endpoint, payload) <- writes, "/pulls" `T.isSuffixOf` endpoint, Just (AE.Object fields) <- [AE.decode payload]] `shouldBe` [Just $ AE.String $ "body\n\n" <> marker]
+      [KM.lookup "message" fields | (endpoint, payload) <- writes, "/git/commits" `T.isSuffixOf` endpoint, Just (AE.Object fields) <- [AE.decode payload]] `shouldBe` [Just $ AE.String $ "instrument\n\n" <> marker]
+
+    it "instrumentationPublication_retryResumesAnOwnedBranchWithoutReplacingItsCommit" do
+      let branch = "monoscope/auto-instrument-run"
+          marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+          routes = [(["/pulls?"], "[]"), (["/git/matching-refs/"], AE.encode ([AE.object ["ref" AE..= ("refs/heads/" <> branch), "object" AE..= AE.object ["sha" AE..= ("published-sha" :: Text)]]] :: [AE.Value])), (["/git/commits/published-sha"], AE.encode $ AE.object ["message" AE..= ("instrument\n\n" <> marker)]), (["/contents/otel.yaml"], blobOf "instrumentation"), (["/pulls$"], "{\"number\":17,\"html_url\":\"https://github.com/acme/api/pull/17\"}")]
+      (result, requests) <- onHost Git.GitHub Nothing routes \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+      map snd (take 2 requests) `shouldSatisfy` any (T.isInfixOf "/git/matching-refs/")
+      result `shouldBe` Right (17, "https://github.com/acme/api/pull/17")
+      [endpoint | (method, endpoint) <- requests, method /= "GET"] `shouldBe` ["https://api.github.com/repos/acme/api/pulls"]
+      map snd requests `shouldSatisfy` any (T.isInfixOf "?ref=published-sha")
+      for_
+        ([("/git/commits/published-sha", "{\"message\":\"someone else\"}", "The instrumentation branch belongs to another workflow."), ("/contents/otel.yaml", blobOf "different instrumentation", "The instrumentation branch contains a different patch.")] :: [(Text, LBS.ByteString, Text)])
+        \(endpoint, response, expected) -> do
+          (rejected, readRequests) <- onHost Git.GitHub Nothing (([endpoint], response) : routes) \conn -> Git.publishPullRequest conn acme branch "instrument" "instrument" "body" [("otel.yaml", "instrumentation")]
+          rejected `shouldBe` Left expected
+          map fst readRequests `shouldSatisfy` all (== "GET")
+
     it "reads files and pinned trees, and writes, in each host's own dialect" do
       for_
         ( [ (Git.GitHub, Nothing, "https://api.github.com/repos/acme/api/contents/dashboards/a.yaml?ref=main")
@@ -360,6 +406,25 @@ spec = do
       live (Git.fetchFile conn ref path) `shouldReturn` Right "title: monoscope smoke probe\n"
 
   around withTestResources do
+    it "onboardingPublication_usesTheSavedPatchAndIgnoresCompletedRedelivery" \tr -> do
+      void $ grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+      run <- runQueryEffect tr (OI.createRun testPid Nothing "team/dashboards" "main" "backend" "") >>= either (fail . show) pure
+      let plan = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+          provider = gitHost [("/pulls?", "[]"), ("/matching-refs/", "[]"), ("/commits/main", "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"), ("/pulls", "{\"number\":17,\"html_url\":\"https://github.com/team/dashboards/pull/17\"}")] "{\"sha\":\"revision\"}"
+          outcome = dbQuery @_ @(Text, Text, UTCTime, Text) tr [sql|SELECT status, diff_preview, verified_event_at, pr_url FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id)
+      runQueryEffect tr do
+        OI.updateRunProgress run.id OI.RunVerifying "saved stack" (OI.initialPhases "team/dashboards") "saved preview" []
+        OI.queuePublication run.id plan (OI.initialPhases "team/dashboards") "saved preview" [] frozenTime
+      jobs <- pendingJobs tr
+      job <- case [j | j@(BackgroundJobs.PublishOnboardingInstrument _ rid _) <- jobs, rid == run.id] of
+        [j] -> pure j
+        _ -> fail "expected one durable publication job"
+      requests <- runJob tr provider job
+      [payload | (endpoint, payload) <- requests, "/git/trees" `T.isSuffixOf` endpoint] `shouldSatisfy` any (T.isInfixOf "verified contents" . decodeUtf8 . LBS.toStrict)
+      outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
+      runJob tr provider job `shouldReturn` []
+      outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
+
     describe "Repository connections" do
       it "githubAppInstall_bindsOnlyAVerifiedSessionAttemptForTheAccountOwner" \tr -> do
         let configured = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppId = "123", githubClientId = "fixture-client", githubClientSecret = "fixture-secret"}}}
@@ -1453,6 +1518,19 @@ spec = do
         setupSyncOn tr Git.GitLab "acme" "config" (Just "gl-secret")
         let collision = pushBody "acme" "config"
         deliver Git.Gitea "push" (Just $ Utils.hmacSha256Hex "gl-secret" collision) collision `shouldReturn` 0
+
+      it "webhooks_ignoreGitHubInstallationEventsWithoutRepositories" \tr -> do
+        let body =
+              toStrict
+                $ AE.encode
+                $ AE.object
+                  [ "action" AE..= ("installation_repositories" :: Text)
+                  , "installation" AE..= AE.object ["id" AE..= (42 :: Int)]
+                  , "repositories_added" AE..= ([] :: [AE.Value])
+                  ]
+            expected = AE.object ["status" AE..= ("ignored" :: Text)]
+        response <- toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH Git.GitHub Nothing Git.WebhookReq{event = Just "installation_repositories", signature = Nothing, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
+        unless (response == expected) $ expectationFailure "installation webhook without repository was not ignored"
 
       it "repositoryExport_retriesFailuresAndUpdatesOneConfigurationPRWithoutWritingToTheTargetBranch" \tr -> do
         sync <- teamDashboards tr

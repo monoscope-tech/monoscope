@@ -25,7 +25,7 @@ source-repository-package
 source-repository-package
   type: git
   location: https://github.com/tonyalaribe/odd-jobs.git
-  tag: eccaca05da4234571839e0dd808c7760065ec171
+  tag: abbe2b866c107c847733fd21edce7426f226cc2c
   subdir: .
 
 source-repository-package
@@ -110,8 +110,14 @@ source-repository-package
   subdir: instrumentation/conduit
   subdir: instrumentation/http-client
   subdir: instrumentation/postgresql-simple
-  subdir: instrumentation/hw-kafka-client
   subdir: utils/exceptions
+
+-- Kafka delivery callbacks; keep the remaining SDK packages at their existing pin.
+source-repository-package
+  type: git
+  location: https://github.com/iand675/hs-opentelemetry
+  tag: 5a267e690941bc3817b1de8dbd496cb35bb4788c
+  subdir: instrumentation/hw-kafka-client
 
 source-repository-package
   type: git

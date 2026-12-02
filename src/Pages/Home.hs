@@ -103,7 +103,7 @@ homeGetH pid = do
   let slackConfigured = not $ T.null appCtx.config.slackConnectBotToken
   -- Every tile states the same window, so a number on Home always means "the last 24 hours".
   -- Signed like a dashboard's, or /widget refuses a viewer the raw-SQL tiles.
-  let window = Widget.signWidgetSql appCtx.env.apiKeyEncryptionSecretKey pid [] . Widget.pinWidget (dayAgo, now)
+  let window = Widget.signWidgetSql appCtx.config.apiKeyEncryptionSecretKey pid [] . Widget.pinWidget (dayAgo, now)
       glance = map window $ take 1 (templateTab Dashboards.overviewTemplate "Overview" []) <> stackWidgets
       -- A widget's id names its DOM elements, so one shown twice (a starred overview repeats the
       -- golden signals) loads into the first copy and leaves the second a skeleton forever.
@@ -116,7 +116,7 @@ homeGetH pid = do
   addRespHeaders
     $ HomePage
     $ PageCtx bw{pageTitle = "Home", menuItem = Just "Home"}
-    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.env.hostUrl}
+    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
   where
     -- Charts that render on their own: a widget needing its dashboard's variables or constants would only show an error here.
     homeWidget vm w = do
@@ -262,7 +262,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
             span_ [class_ $ "size-2 shrink-0 rounded-full " <> bool "bg-fillWarning-strong" "bg-fillError-strong" alerting] ""
             span_ [class_ $ "shrink-0 text-xs font-medium " <> bool "text-textWarning" "text-textError" alerting] $ bool "Warning" "Alerting" alerting
             span_ [class_ "min-w-0 truncate text-sm font-medium text-textStrong"] $ toHtml m.alertConfig.title
-            span_ [class_ "ms-auto shrink-0 text-xs text-textWeak tabular-nums"] $ toHtml $ formatWithCommas m.currentValue <> foldMap (" " <>) m.alertConfig.unit <> foldMap ((" · since " <>) . agoText d.now) (m.alertLastTriggered <|> m.warningLastTriggered)
+            span_ [class_ "ms-auto shrink-0 text-xs text-textWeak tabular-nums"] $ toHtml $ formatWithCommas m.currentValue <> foldMap (" " <>) m.alertConfig.unit <> foldMap ((" · since " <>) . agoText d.now) (Monitors.latestTrigger m)
 
     homeFooter_ :: Html ()
     homeFooter_ = footer_ [class_ "flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-strokeWeak pt-6 text-xs text-textWeak"] do

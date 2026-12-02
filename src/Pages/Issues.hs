@@ -180,7 +180,8 @@ newtype IssueBulkForm = IssueBulk
 -- endpoint prefix.
 acknowledgeIssueGetH :: Projects.ProjectId -> Bool -> Issues.IssueId -> Maybe Int -> ATAuthCtx (RespHeaders IssueAction)
 acknowledgeIssueGetH pid enable issueId durationM = do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit, not plain membership: (un)acknowledging changes issue state, a write a Viewer must not make.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   now <- Time.currentTime
   let window = maybe Issues.AckIndefinite Issues.AckFor durationM
       until' = Issues.ackUntil now window
@@ -268,7 +269,8 @@ instance ToHtml IssueTriage where
 -- | Priority and assignee, set from the issue header on any issue type. A refused assignee saves neither.
 triagePostH :: Projects.ProjectId -> Issues.IssueId -> TriageForm -> ATAuthCtx (ActionResult TriageRejection IssueTriage)
 triagePostH pid issueId form = act do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit, not plain membership: setting priority/assignee is a write, so a Viewer must not.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   members <- ProjectMembers.selectActiveProjectMembers pid
   Issues.selectIssueById pid issueId >>= \case
     Nothing -> pure $ Left UnknownIssue
@@ -354,7 +356,8 @@ instance ToHtml IssueAction where
 
 issueBulkActionsPostH :: Projects.ProjectId -> IssueBulkAction -> Maybe Int -> Maybe Text -> IssueBulkForm -> ATAuthCtx (RespHeaders IssueAction)
 issueBulkActionsPostH pid action durationM valueM items = do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit: a bulk (un)acknowledge/assign/priority is a write, like triagePostH.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   if null items.itemId
     then do
       addErrorToast "No items selected" Nothing
@@ -569,7 +572,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
         changes <- ApiChanges.getAnomaliesVM pid d.anomalyHashes
         schemas <- SchemaCatalog.getByKeysBatch (V.singleton (pid, issue.targetHash))
         pure (changes, HM.lookup (pid, issue.targetHash) schemas)
-      secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+      secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
       addRespHeaders
         $ PageCtx bwconf
         $ IssueFound
@@ -2039,7 +2042,7 @@ resolveErrorPostH pid errUuid inNextRelease = act do
 resolveErrorAs :: Projects.User -> ErrorPatterns.ErrorPattern -> UTCTime -> ATAuthCtx Incidents.ErrorResolution
 resolveErrorAs user err now = do
   ctx <- ask @AuthContext
-  let message iid = Mail.resolvedErrorMessage err.errorData (Projects.userLabel user) now (hostPath ctx.env.hostUrl $ urls.homeGet err.projectId) (hostPath ctx.env.hostUrl . issueDetailUrl err.projectId <$> iid)
+  let message iid = Mail.resolvedErrorMessage err.errorData (Projects.userLabel user) now (hostPath ctx.config.hostUrl $ urls.homeGet err.projectId) (hostPath ctx.config.hostUrl . issueDetailUrl err.projectId <$> iid)
   Incidents.resolveErrorIncident err.projectId err.id user.id now message
 
 
@@ -2969,7 +2972,7 @@ issueActivityGetH projectId issueId traceIdM traceTsM = do
   (_sess, _project) <- Projects.sessionAndProject projectId
   activities <- Issues.selectIssueActivity projectId issueId
   now <- Time.currentTime
-  env <- (.env) <$> ask @AuthContext
+  env <- (.config) <$> ask @AuthContext
   -- The journey comes out of the issue's trace, the one read on this page big
   -- enough to time out; it is bounded here so a slow trace costs the journey, not
   -- the issue-events timeline beside it.

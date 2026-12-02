@@ -128,7 +128,7 @@ sendConversion ctx conv = whenJustM (Hasql.interpOne subject) \(uid :: Projects.
                   , "event_time" .= (floor now :: Int)
                   , "event_id" .= eventId
                   , "action_source" .= ("website" :: Text)
-                  , "event_source_url" .= ctx.env.hostUrl
+                  , "event_source_url" .= ctx.config.hostUrl
                   , "user_data" .= AE.object (["em" .= one @[Text] (sha email), "external_id" .= one @[Text] (sha uid.toText)] <> [k .= v | (k, a) <- [("fbc", "fbc"), ("fbp", "fbp"), ("client_user_agent", "user_agent")], Just v <- [attr a]])
                   ]
               )

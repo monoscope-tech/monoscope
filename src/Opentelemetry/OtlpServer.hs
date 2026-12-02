@@ -27,7 +27,7 @@ module Opentelemetry.OtlpServer (
   nanosecondsToUTC,
 ) where
 
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (threadDelay)
 import Control.Exception.Annotated (checkpoint)
 import Control.Lens (ASetter', lengthOf)
 import Data.Aeson qualified as AE
@@ -64,13 +64,11 @@ import Effectful
 import Effectful.Concurrent (Concurrent)
 import Effectful.Error.Static (throwError)
 import Effectful.Exception (try)
-import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static (ask)
 import Effectful.Reader.Static qualified as Eff
 import Effectful.Time qualified as Time
-import Ki qualified as RawKi
 import Log (LogLevel (..), Logger, runLogT)
 import Log qualified as LogBase
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -117,7 +115,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Logging qualified as Log
 import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
-import UnliftIO.Async (forConcurrently_)
+import UnliftIO.Async (forConcurrently_, race_)
 import UnliftIO.Exception (throwIO, tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
@@ -153,34 +151,6 @@ noteProfilingStrindex x = unsafePerformIO $ do
     let example = AE.object ["spec" AE..= ("AnyValue.string_value_strindex is profiling-only per OTLP common.proto v1.10; treated as absent per spec" :: Text)]
      in ((HM.alter (Just . maybe (1, example) (first (+ 1))) "schema:profiling_strindex_in_telemetry" m, dropped), ())
   pure x
-
-
--- | Initialize periodic error logging. Runs on the app-lifetime ki scope when present so
--- the daemon is reaped on shutdown; falls back to an untracked fork only when no scope
--- exists (non-server contexts).
-initPeriodicErrorLogging :: Maybe Ki.Scope -> Logger -> IO ()
-initPeriodicErrorLogging scopeM logger = maybe (void . forkIO) (\s -> void . RawKi.fork s) scopeM $ forever $ do
-  threadDelay (60 * 1000000) -- 60 seconds
-  (errors, dropped) <- atomicModifyIORef' wireTypeErrorsRef ((HM.empty, 0),)
-  unless (HM.null errors) $ do
-    let totalErrors = sum $ map fst $ HM.elems errors
-        errorDetails =
-          AE.object
-            $ [ "period_seconds" AE..= (60 :: Int)
-              , "total_errors" AE..= totalErrors
-              , "error_types"
-                  AE..= AE.object
-                    [ AEK.fromText k
-                        AE..= AE.object
-                          [ "count" AE..= count
-                          , "example" AE..= example
-                          ]
-                    | (k, (count, example)) <- HM.toList errors
-                    ]
-              ]
-            ++ ["dropped_categories" AE..= dropped | dropped > 0]
-    runLogT "monoscope" logger LogAttention
-      $ LogBase.logAttention "Wire type errors summary" errorDetails
 
 
 -- | Minimum valid timestamp in nanoseconds (Year 2000)
@@ -1565,9 +1535,31 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
 ---------------------------------------------------------------------------------------
 
 runServer :: Logger -> AuthContext -> TracerProvider -> IO ()
-runServer appLogger appCtx tp = do
-  initPeriodicErrorLogging appCtx.backgroundScope appLogger
-  forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers def ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
+runServer appLogger appCtx tp =
+  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers def ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
+  where
+    reportErrors = forever do
+      threadDelay (60 * 1000000) -- 60 seconds
+      (errors, dropped) <- atomicModifyIORef' wireTypeErrorsRef ((HM.empty, 0),)
+      unless (HM.null errors) $ do
+        let totalErrors = sum $ map fst $ HM.elems errors
+            errorDetails =
+              AE.object
+                $ [ "period_seconds" AE..= (60 :: Int)
+                  , "total_errors" AE..= totalErrors
+                  , "error_types"
+                      AE..= AE.object
+                        [ AEK.fromText k
+                            AE..= AE.object
+                              [ "count" AE..= count
+                              , "example" AE..= example
+                              ]
+                        | (k, (count, example)) <- HM.toList errors
+                        ]
+                  ]
+                ++ ["dropped_categories" AE..= dropped | dropped > 0]
+        runLogT "monoscope" appLogger LogAttention
+          $ LogBase.logAttention "Wire type errors summary" errorDetails
 
 
 -- | Process trace request with optional API key from gRPC metadata (extracted for testing)

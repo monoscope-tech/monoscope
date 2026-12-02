@@ -295,7 +295,7 @@ localTools = Map.fromList [(tool.name, tool) | operation <- [minBound .. maxBoun
       WriteProjectMemory -> memoryTool Policy.WriteProjectMemory
       OpenPage -> readTool "Show the user a page of this project in their browser. Use after creating or changing a resource so they see it, or when they ask to go somewhere." [("path", "string", "Page path starting with /p/<project id>/, with any query string")]
       ReadPage -> optionalReadTool "Read the page open in the user's tab: its URL, headings and visible controls, one per line as [ref] kind \"label\". Refs are valid until the page changes." []
-      Click -> readTool "Click a control on the page open in the user's tab, by the ref read_page gave it. Returns the page afterwards." [("ref", "string", "Ref from read_page, e.g. r12")]
+      Click -> readTool "Click a control on the page open in the user's tab, by the ref read_page gave it. Returns the page afterwards." [("ref", "string", "Ref from read_page")]
       Fill -> readTool "Type into a field on the page open in the user's tab, replacing its value. Returns the page afterwards." [("ref", "string", "Ref from read_page"), ("value", "string", "Text to enter")]
       where
         name = localToolName operation

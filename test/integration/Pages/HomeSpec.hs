@@ -5,14 +5,17 @@ import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as EHasql
 import Data.Effectful.Wreq (runHTTPRecordWith)
 import Data.Text qualified as T
+import Data.Time (addUTCTime)
 import Data.UUID qualified as UUID
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
+import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.BodyWrapper (PageCtx (..))
+import Pages.Components (agoText)
 import Pages.Dashboards qualified as Dashboards
 import Pages.Home qualified as Home
 import Pages.Settings qualified as Settings
@@ -25,6 +28,14 @@ import Web.Routes qualified as Routes
 
 spec :: Spec
 spec = around withTestResources $ describe "Home screen" do
+  it "home_warningUsesTheLatestTriggerAcrossSeverityLevels" \tr -> do
+    let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 906
+        recent = addUTCTime (-60) frozenTime
+    void $ runTestBg frozenTime tr $ Monitors.queryMonitorUpsert def{Monitors.id = mid, Monitors.projectId = testPid, Monitors.logQuery = "summarize count()", Monitors.alertThreshold = 100, Monitors.checkIntervalMins = 1, Monitors.timeWindowMins = 60, Monitors.alertConfig = def{Monitors.title = "Checkout warning"}}
+    dbExec tr "UPDATE monitors.query_monitors SET current_status = 'warning', current_value = 90, alert_last_triggered = ?, warning_last_triggered = ? WHERE id = ?" (addUTCTime (-1860) frozenTime, recent, mid)
+    page <- renderT <$> call tr (Home.homeGetH testPid)
+    page `shouldContainAll` ["Checkout warning", "since " <> agoText frozenTime recent]
+
   it "home_showsTodaysIssuesImprovementsAndRoutineFlagsOnce" \tr -> do
     pid <- createTestProject tr "Acme Shop"
     dbExec tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, endpoint_hash, created_at) VALUES (?, 'runtime_exception', 'Checkout fails on a null cart', 'home-new', 'home-new', ?)|] (pid, frozenTime)

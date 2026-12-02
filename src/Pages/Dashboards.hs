@@ -110,6 +110,7 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
+import Lucid.Base (makeElement)
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxExt_, hxGet_, hxPatch_, hxPost_, hxPut_, hxSwapOob_, hxSwap_, hxTarget_, hxTrigger_, hxVals_)
 import Lucid.Hyperscript (__)
 import Models.Apis.Issues qualified as Issues
@@ -567,7 +568,7 @@ queryRowsToText = map (map valueToText . V.toList) . V.toList
 -- Process a single dashboard variable recursively.
 processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
 processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
       paramsMap = Map.fromList allParams
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
@@ -757,8 +758,11 @@ prefillFor hxRequest = if isJust hxRequest then WidgetsFetchThemselves else Pref
 -- signed one with their own @const-*@) and only a @project_id@ substring check stood in the way.
 authorizeClientSql :: Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx ()
 authorizeClientSql pid params sql rollup sig = when (isJust $ nonEmptyT sql <|> nonEmptyT rollup) do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
-  unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  -- ...AtLeastMember, not ...AtLeast: the anonymous demo guest holds PEdit on the demo
+  -- project, so the plain PEdit fallback let it hand the executor any statement. The Member
+  -- variant 403s the shared guest, keeping unsigned raw SQL to real editors.
+  unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
 
 
 -- | A client-sent widget, once 'authorizeClientSql' passes it and every widget nested in it.
@@ -773,7 +777,7 @@ authorizeClientWidget pid params w = do
 
 processWidget :: Prefill -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
 processWidget prefill pid now timeRange allParams widgetBase = do
-  secret <- (.env.apiKeyEncryptionSecretKey) <$> ask @AuthContext
+  secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (sinceStr, fromDStr, toDStr) = timeRange
       (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
       -- A logs widget bakes its query into <log-list>'s fetch URL, and
@@ -1228,7 +1232,7 @@ widgetMonitorStatus_ pid statusId widgetId dashboardIdM monitorM = div_ [id_ sta
 
 instance ToHtml WidgetEditor where
   toHtmlRaw = toHtml
-  toHtml (WidgetEditor pid paymentPlan dashId tabSlugM currentRange existingWidgetM monitorM teams activeTab readOnly) = toHtml @(Html ()) $ div_ [class_ "widget-editor group/wgtexp min-h-full pb-6"] do
+  toHtml (WidgetEditor pid paymentPlan dashId tabSlugM currentRange existingWidgetM monitorM teams activeTab readOnly) = toHtml @(Html ()) $ with (makeElement "widget-editor") [class_ "widget-editor block group/wgtexp min-h-full pb-6"] do
     let isNewWidget = isNothing existingWidgetM
         effectiveActiveTab = if isNewWidget then EditTab else activeTab
         defaultWidget =
@@ -2701,7 +2705,7 @@ processDashWidgets prefill pid dashId now timeParams paramsWithConstants widgets
   appCtx <- ask @AuthContext
   pooledForConcurrently widgets (processWidget prefill pid now timeParams paramsWithConstants . (#_dashboardId ?~ dashId.toText))
     >>= populateWidgetAlertStatuses
-    >>= mapM (Widget.stampPngUrl appCtx.env.apiKeyEncryptionSecretKey appCtx.config.hostUrl pid sinceStr fromDStr toDStr)
+    >>= mapM (Widget.stampPngUrl appCtx.config.apiKeyEncryptionSecretKey appCtx.config.hostUrl pid sinceStr fromDStr toDStr)
   where
     (sinceStr, fromDStr, toDStr) = timeParams
     populateWidgetAlertStatuses renderedWidgets

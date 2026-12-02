@@ -250,6 +250,12 @@ test.describe("dashboard gridstack", () => {
     expect(await page.locator(ROOT_ITEMS).count()).toBeGreaterThan(0);
     expect(await page.locator(".nested-grid.grid-stack-initialized").count()).toBeGreaterThan(0);
 
+    const desktop = page.viewportSize()!;
+    await page.setViewportSize({ width: 380, height: desktop.height });
+    await expect.poll(() => page.locator(ROOT_GRID).evaluate((el: any) => [el.gridstack.getColumn(), !!el.gridstack.opts.staticGrid])).toEqual([1, true]);
+    await page.setViewportSize(desktop);
+    await expect.poll(() => page.locator(ROOT_GRID).evaluate((el: any) => [el.gridstack.getColumn(), !!el.gridstack.opts.staticGrid])).toEqual([12, false]);
+
     const real = errors.filter((e) => !TRANSIENT.test(e));
     // addWidget(HTMLElement) was removed in v11: it logs and forwards to makeWidget,
     // silently dropping its options argument. A caller only shows up as this log.

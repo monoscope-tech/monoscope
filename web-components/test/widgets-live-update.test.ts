@@ -112,6 +112,31 @@ test('an in-place update with a changed query aborts the pending fetch; an uncha
   expect(new URL(String(vi.mocked(fetch).mock.calls[1][0]), location.origin).searchParams.get('query')).toMatch(/^b\b/);
 });
 
+test.each(['host', 'chart', 'replacement'])('unchanged chart metadata reacquires a rendered owner after %s removal', async mode => {
+  fakeECharts();
+  document.body.innerHTML = panel([[0, 12]]);
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await vi.waitFor(() => expect(instances).toHaveLength(1));
+  const chart = document.getElementById('lcp')!;
+  if (mode === 'replacement') {
+    chart.replaceWith(chart.cloneNode(false));
+  } else {
+    const removed = mode === 'host' ? document.getElementById('panel')! : chart;
+    const parent = removed.parentNode!;
+    removed.remove();
+    document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+    expect(instances[0].dispose).toHaveBeenCalledOnce();
+    parent.appendChild(removed);
+  }
+  document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+  await vi.waitFor(() => expect(instances).toHaveLength(2));
+  expect(instances[0].dispose).toHaveBeenCalledOnce();
+  expect(document.querySelector('#lcp canvas')).not.toBeNull();
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await new Promise(resolve => requestAnimationFrame(() => resolve()));
+  expect(instances).toHaveLength(2);
+});
+
 test('a loader fetch keeps the rendered stat value until the response replaces it', async () => {
   fakeECharts();
   document.body.innerHTML = '<div id="pv" data-chart-widget></div><span id="pvValue">8.7K views</span>';
@@ -124,6 +149,37 @@ test('a loader fetch keeps the rendered stat value until the response replaces i
   resolve(new Response(JSON.stringify({ from: 0, to: 60000, headers: ['timestamp', 'count'], dataset: [[0, 12]], stats: { count: 1, max: 12, max_group_sum: 12, sum: 12 } }), { headers: { 'Content-Type': 'application/json' } }));
   await vi.waitFor(() => expect(document.getElementById('pvValue')!.textContent).not.toBe('8.7K views'));
   expect(document.getElementById('pvValue')!.textContent).toBe('12');
+});
+
+test.each(['pending', 'complete'])('a retired %s fetch cannot change the loader on a replacement chart that already has data', async phase => {
+  fakeECharts();
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  const responses: ((response: Response) => void)[] = [];
+  vi.stubGlobal('fetch', vi.fn((_url, { signal }) => new Promise<Response>((resolve, reject) => {
+    responses.push(resolve);
+    signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  })));
+  const markup = '<div id="retired-loader" data-chart-widget></div><div id="retired-loader_loader" class="hidden"></div><div id="retired-loader_bordered"></div>';
+  document.body.innerHTML = markup;
+  chartWidget({ ...config('retired-loader', []), opt: { dataset: {}, series: [], legend: {}, yAxis: {} }, pid: 'p', query: 'summarize count(*)' });
+  (globalThis as any).triggerIntersection();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  if (phase === 'complete') {
+    responses[0](new Response(JSON.stringify({ headers: ['timestamp', 'P75'], dataset: [[0, 12]] }), { headers: { 'Content-Type': 'application/json' } }));
+    await vi.waitFor(() => expect(instances[0].hideLoading).toHaveBeenCalled());
+  }
+  document.body.innerHTML = markup;
+  chartWidget(config('retired-loader', [[0, 12]]));
+  expect(instances[0].dispose).toHaveBeenCalledOnce();
+  const mutations = new MutationObserver(() => {});
+  for (const id of ['retired-loader_loader', 'retired-loader_bordered']) mutations.observe(document.getElementById(id)!, { attributes: true });
+  frames.splice(0).forEach(callback => callback(0));
+  expect.soft(document.getElementById('retired-loader_loader')!.classList.contains('hidden')).toBe(true);
+  expect.soft(document.getElementById('retired-loader_bordered')!.classList.contains('spotlight-border')).toBe(false);
+  const writes = mutations.takeRecords();
+  mutations.disconnect();
+  expect(writes).toHaveLength(0);
 });
 
 test('a 401 fails the chart unless a second 401 confirms it, and then reloads at most once per cooldown', async () => {

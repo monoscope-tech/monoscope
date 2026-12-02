@@ -37,7 +37,7 @@ jobs:
       skip_e2e: ${{ steps.checks.outputs.skip_e2e }}
       skip_haskell: ${{ steps.haskell.outputs.skip_all }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - id: checks
@@ -54,7 +54,7 @@ jobs:
     if: needs.gate.outputs.skip_haskell != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -190,7 +190,7 @@ jobs:
       CI_SHARDS: '4'
       CI_FINGERPRINTS: .ci/fingerprints.tsv
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -283,7 +283,7 @@ jobs:
       # Pin to the PR head SHA instead of head_ref: head_ref is the branch name,
       # which checkout fetches with a glob refspec that 404s on deleted or fork
       # branches (see i18n-yaml PR fetch failure).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -337,7 +337,7 @@ jobs:
     if: needs.gate.outputs.skip_ui_tests != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Setup Node.js
@@ -370,10 +370,16 @@ jobs:
     name: Release regression tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - name: Install process tools if missing
+        run: |
+          if ! command -v make >/dev/null || ! command -v lsof >/dev/null || ! command -v ps >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y make lsof procps
+          fi
       - run: scripts/ci/ci.sh run release-tests

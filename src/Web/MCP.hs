@@ -46,13 +46,14 @@ import Network.Wai qualified as Wai
 -- synchronously and capture its full response.
 
 import Data.Effectful.LLM qualified as ELLM
+import Models.Projects.Projects qualified as ProjectsM
 import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.DeriveUtils (UUIDId (..))
 import Relude
 import Servant qualified
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
 import System.Types (ATBaseCtx)
 import UnliftIO qualified
 import Utils (encodeText, toUriStr)
@@ -183,9 +184,23 @@ allTools spec nlSearch =
                   $issueJson
                   </issue>
                   |]
-          ELLM.callLLM authCtx.env.openaiModel prompt authCtx.env.openaiApiKey >>= \case
+          ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey >>= \case
             Left err -> pure $ toolError ("LLM call failed: " <> err)
-            Right analysis -> pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
+            Right analysis -> do
+              -- Attribute the operator-key spend to the project. Mirrors Pkg.AI.pricedUsage
+              -- (inlined to avoid the Pkg.AI -> Web.MCP import cycle); analyze_issue previously
+              -- called the LLM with no recordAIUsage, so this spend was unmetered and unbilled.
+              let cfg = authCtx.config
+                  estTokens t = (T.length t + 3) `div` 4
+                  cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
+                  inTok = estTokens prompt
+                  outTok = estTokens analysis
+              ProjectsM.recordAIUsage
+                pid
+                cfg.openaiModel
+                ProjectsM.UsageMcp
+                ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok cfg.aiInputMicrousdPerMillionTokens + cost outTok cfg.aiOutputMicrousdPerMillionTokens}
+              pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
     intArg :: Text -> AE.Object -> Maybe Int
     intArg k o = floor <$> (KM.lookup (AK.fromText k) o >>= preview _Number)

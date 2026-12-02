@@ -1,8 +1,10 @@
 'use strict';
+import { chartDisposers, chartDataPrefetch, type ChartPrefetch, type ChartDataResponse, type ChartRow, type ChartCell } from './chart-lifecycle';
+export { registerChartDisposer } from './chart-lifecycle';
 import { asShown, logFailure, ShownFailure } from './fetch-failures';
 import { getSeriesColor, invalidateLogLevelColors, isDarkTheme, otherBucketLabel, toHexColor } from './colorMapping';
 import { shouldReloadForStaleChunk } from './stale-chunk-reload';
-import { formatNumber, formatBytes, convertToNanoseconds, formatDuration, durationAxisFormatter, DURATION_UNITS, statScalar, formatStatValue, type StatAggregates } from './stat-value';
+import { formatNumber, formatBytes, convertToNanoseconds, formatDuration, durationAxisFormatter, DURATION_UNITS, statScalar, formatStatValue } from './stat-value';
 import { echartsUrls } from './assets';
 import { copyParams, getDashboardConstants } from './time-range-utils';
 import { legendLayout } from './chart-legend';
@@ -116,7 +118,6 @@ const ensureECharts = () => {
   }
   return echartsLoad;
 };
-const withECharts = (fn: () => void) => void ensureECharts().then(fn, (e) => logFailure('charts could not load:', e));
 
 // --- Concurrency limiter for response bodies (max 4 in flight) ---
 const MAX_CONCURRENT_FETCHES = 4;
@@ -157,7 +158,9 @@ let initScheduled = false;
 
 const processInitQueue = () => {
   if (initQueue.length > 0) {
-    initQueue.shift()!.fn(); // 1 chart per frame
+    const item = initQueue.shift()!;
+    if (item.el) visibilityObserver.unobserve(item.el);
+    item.fn(); // 1 chart per frame
   }
   if (initQueue.length > 0) {
     requestAnimationFrame(processInitQueue);
@@ -186,20 +189,23 @@ const visibilityObserver = new IntersectionObserver((entries) => {
   }
 });
 
-// Deferred init for off-screen charts — only init just before they enter the viewport.
-const deferredInits = new Map<HTMLElement, () => void>();
+// Initializers waiting for the viewport or the chart library.
+const pendingInits = new Map<HTMLElement, () => void>();
 const deferredInitObserver = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
-    const fn = deferredInits.get(entry.target as HTMLElement);
-    if (fn) {
-      deferredInits.delete(entry.target as HTMLElement);
-      initQueue.push({ fn, el: entry.target as HTMLElement });
-      ensureScheduled();
-    }
+    pendingInits.get(entry.target as HTMLElement)?.();
     deferredInitObserver.unobserve(entry.target);
   }
 }, { rootMargin: '150px' });
+
+const discardChartInit = (el: HTMLElement) => {
+  pendingInits.delete(el);
+  deferredInitObserver.unobserve(el);
+  visibilityObserver.unobserve(el);
+  const host = el.closest<HTMLElement>('[data-chart-config]');
+  if (host) chartConfigurations.delete(host);
+};
 
 const scrollSettled = debounce(() => document.documentElement.removeAttribute('data-scrolling'), 150);
 // Wheel and touch, not scroll: a programmatic scroll (a drawer opening) must not swallow the next hover.
@@ -227,18 +233,21 @@ const queueChartInit = (fn: () => void, chartId?: string) => {
     ensureScheduled();
     return;
   }
+  const load = () => void ensureECharts().then(() => {
+    if (pendingInits.get(el) !== load || !el.isConnected) return;
+    pendingInits.delete(el);
+    initQueue.push({ fn, el });
+    visibilityObserver.observe(el);
+    ensureScheduled();
+  }, error => {
+    if (pendingInits.get(el) !== load) return;
+    discardChartInit(el);
+    logFailure('charts could not load:', error);
+  });
+  pendingInits.set(el, load);
   // Keep a small look-ahead window without instantiating the whole metric grid.
-  const rect = el.getBoundingClientRect();
-  if (isNearChartViewport(rect, window.innerHeight)) {
-    withECharts(() => {
-      initQueue.push({ fn, el });
-      visibilityObserver.observe(el);
-      ensureScheduled();
-    });
-  } else {
-    deferredInits.set(el, () => withECharts(fn));
-    deferredInitObserver.observe(el);
-  }
+  if (isNearChartViewport(el.getBoundingClientRect(), window.innerHeight)) load();
+  else deferredInitObserver.observe(el);
 };
 
 // --- Shared ResizeObserver for all charts ---
@@ -360,8 +369,9 @@ export const hideNoDataOverlay = (chartId: string) => {
 
 // Loader + spotlight border move together, and both writes are deferred to a frame so a
 // fetch never forces layout in the middle of a scroll.
-const setChartLoading = (chartId: string, on: boolean) =>
+const setChartLoading = (chartId: string, on: boolean, isStale: () => boolean) =>
   requestAnimationFrame(() => {
+    if (isStale()) return;
     $(`${chartId}_loader`)?.classList.toggle('hidden', !on);
     $(`${chartId}_bordered`)?.classList.toggle('spotlight-border', on);
   });
@@ -384,22 +394,6 @@ const applyChartTheme = (opt: Record<string, any>) => {
   };
   opt.backgroundColor = 'transparent';
   return styles;
-};
-
-/** One cell of a chart dataset row: the bin timestamp, then one value per series. */
-type ChartCell = string | number | null;
-type ChartRow = ChartCell[];
-
-/** The /chart_data response body. */
-type ChartDataResponse = {
-  from?: number;
-  to?: number;
-  headers?: string[];
-  dataset?: ChartRow[];
-  data_text?: string[][];
-  rows_per_min?: number;
-  stats?: (Partial<StatAggregates> & { max_group_sum?: number }) | null;
-  error?: string;
 };
 
 // A grouped `summarize` arrives as text rows (a label, then its values) with no time column.
@@ -782,8 +776,6 @@ const canFetchData = (widgetData: WidGetData) => !!widgetData.pid && widgetData.
 // construction and an IntersectionObserver — on the log explorer that put it ~2.8s into
 // the page. Nothing about the request depends on any of that, so it starts as soon as this
 // module evaluates and the chart picks up the in-flight promise when it's ready.
-type ChartPrefetch = { url: string; response: Promise<ChartDataResponse | null>; controller: AbortController; latest?: ChartDataResponse; partial?: (data: ChartDataResponse) => void };
-const chartDataPrefetch = new Map<string, ChartPrefetch>();
 const streamUrl = (url: string) => url.replace('/chart_data?', '/chart_data/stream?');
 class ChartSessionError extends ShownFailure {}
 // /chart_data intermittently answers 401 while the page's session is fine (server-side
@@ -921,7 +913,8 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   const abort = () => request.abort();
   lifetimeSignal.addEventListener('abort', abort, { once: true });
 
-  const isStale = beginChartFetch(chartId);
+  const superseded = beginChartFetch(chartId);
+  const isStale = () => lifetimeSignal.aborted || signal.aborted || superseded();
   let receivedPartial = false;
   const subtitle = $(`${chartId}Subtitle`);
   const retry = () => updateChartData(chart, opt, true, widgetData, lifetimeSignal);
@@ -949,7 +942,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     if (subtitle) subtitle.textContent = 'Loading…';
     $(chartId)?.removeAttribute('data-chart-partial');
     $(chartId)?.setAttribute('aria-busy', 'true');
-    setChartLoading(chartId, true);
+    setChartLoading(chartId, true, isStale);
   }
 
   // The first partial draws at once; later ones only when the final answer is slow. Each is
@@ -957,7 +950,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   let partialTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const drawPartial = (data: ChartDataResponse) => {
-      if (signal.aborted || isStale()) return;
+      if (isStale()) return;
       if (subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
       if (chartRows(data).length) chart.hideLoading();
       hideNoDataOverlay(chartId);
@@ -969,7 +962,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
       element?.setAttribute('data-chart-partial', 'true');
     };
     const partial = (data: ChartDataResponse) => {
-      if (signal.aborted || isStale() || !showLoader) return;
+      if (isStale() || !showLoader) return;
       const first = !receivedPartial;
       receivedPartial = !!chartRows(data).length;
       clearTimeout(partialTimer);
@@ -982,7 +975,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     clearTimeout(partialTimer);
     const { from, to, rows_per_min, stats, error } = data;
     const dataset = chartRows(data);
-    if (signal.aborted || isStale()) return; // a newer fetch already won; don't overwrite its state
+    if (isStale()) return; // a newer fetch already won; don't overwrite its state
     if (error) {
       // Server-reported SQL failure: the error banner, not the "no data" overlay,
       // so the user can distinguish a broken widget from an empty range.
@@ -1020,15 +1013,15 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     window.dispatchEvent(new CustomEvent('chart-updated', { detail: { chartId, total: sumTimeseriesValues(dataset) } }));
   } catch (e) {
     clearTimeout(partialTimer);
-    if (signal.aborted || isStale()) return;
+    if (isStale()) return;
     logFailure('Failed to fetch new data:', e);
     if (e instanceof ChartSessionError) reportFailure(e.message, async () => window.location.reload());
     else reportFailure(e instanceof ChartQueryError ? e.message : "Couldn't load this chart. Retry to fetch it again.");
   } finally {
     lifetimeSignal.removeEventListener('abort', abort);
     if (chartRequests.get(chart) === request) chartRequests.delete(chart);
-    if (!signal.aborted && !isStale()) {
-      setChartLoading(chartId, false);
+    if (!isStale()) {
+      setChartLoading(chartId, false, isStale);
       $(chartId)?.setAttribute('aria-busy', 'false');
     }
   }
@@ -1183,60 +1176,9 @@ const attachExemplars = async (chart: any, url: string, signal: AbortSignal) => 
   );
 };
 
-const chartDisposers = new Map<string, () => void>();
 const chartUpdaters = new Map<string, (widgetData: WidGetData) => void>();
 const chartLayoutUpdaters = new Map<string, () => void>();
-const DISPOSABLE_CHARTS = '[data-chart-widget], [data-service-map]';
-
-const disposeChart = (chartId: string) => {
-  chartDataPrefetch.get(chartId)?.controller.abort();
-  chartDataPrefetch.delete(chartId);
-  const dispose = chartDisposers.get(chartId);
-  if (!dispose) return;
-  chartDisposers.delete(chartId);
-  dispose();
-};
-
-// Registers (and takes over) teardown for a chart container id. Any previously
-// registered disposer for the id runs first, so re-rendering is idempotent.
-export const registerChartDisposer = (chartId: string, dispose: () => void) => {
-  chartDisposers.get(chartId)?.();
-  chartDisposers.set(chartId, dispose);
-};
-
-const disposeChartsIn = (root: Element) => {
-  const charts = root.matches(DISPOSABLE_CHARTS) ? [root] : [...root.querySelectorAll(DISPOSABLE_CHARTS)];
-  charts.forEach((chart) => disposeChart((chart as HTMLElement).id));
-};
-
-// Use the actual swap tasks, including OOB targets. The compatibility shim sets
-// detail.target to the source link, which need not contain the outgoing charts.
-document.addEventListener('htmx:before:swap', (event) => {
-  const e = event as CustomEvent<{
-    tasks?: Array<{ target?: unknown; swapSpec?: { style?: string } }>;
-    target?: unknown;
-    ctx?: { target?: unknown };
-  }>;
-  const tasks = e.detail?.tasks ?? [{ target: e.detail?.ctx?.target ?? e.detail?.target ?? e.target }];
-  for (const task of tasks) {
-    if (['none', 'beforebegin', 'afterbegin', 'beforeend', 'afterend'].includes(task.swapSpec?.style ?? '')) continue;
-    const target = typeof task.target === 'string' ? document.querySelector(task.target) : task.target;
-    if (!(target instanceof Element)) continue;
-    // A morph keeps the chart element (hx-morph-skip in the server markup); chartWidget then updates it in place.
-    if (!/morph/i.test(task.swapSpec?.style ?? '')) disposeChartsIn(target);
-  }
-});
-
-// Morph navigation can replace the target without exposing it in before:swap, and a morph
-// keeps live charts whose element then leaves with the fragment. Sweep only registrations
-// whose container is now gone; same-id replacements are taken over by chartWidget. Both
-// events: an outerMorph settles without ever firing after:swap.
-for (const event of ['htmx:after:swap', 'htmx:after:settle']) document.addEventListener(event, () => {
-  [...new Set([...chartDisposers.keys(), ...chartDataPrefetch.keys()])].forEach((chartId) => {
-    if (!document.getElementById(chartId)?.matches(DISPOSABLE_CHARTS)) disposeChart(chartId);
-  });
-  scheduleChartWidgets();
-});
+for (const event of ['htmx:after:swap', 'htmx:after:settle']) document.addEventListener(event, () => scheduleChartWidgets());
 
 // Global resize queue to batch chart resize operations
 const resizeQueue = new Set<string>();
@@ -1609,8 +1551,19 @@ const applyThresholds = (chart: any, thresholds: Record<string, number>, unit = 
   });
 };
 
-const chartConfigurations = new WeakMap<HTMLElement, string>();
+const chartConfigurations = new WeakMap<HTMLElement, { signature: string; element: HTMLElement | null }>();
 function initializeChartWidgets() {
+  const retireDisconnected = (el: HTMLElement | null) => {
+    if (!el || el.isConnected) return false;
+    discardChartInit(el);
+    return true;
+  };
+  for (const el of pendingInits.keys()) retireDisconnected(el);
+  for (let i = initQueue.length - 1; i >= 0; i--) {
+    if (retireDisconnected(initQueue[i].el)) initQueue.splice(i, 1);
+  }
+
+  const queued = new Set(initQueue.map(item => item.el));
   const pageParams = new URLSearchParams(location.search);
   // Opening, resizing or closing log details leaves the widgets' data unchanged.
   for (const key of ['target_event', 'details_width', 'showTrace']) pageParams.delete(key);
@@ -1619,15 +1572,19 @@ function initializeChartWidgets() {
   // otherwise re-measured every one of them on each of the dozens of events a swap fires.
   [...document.querySelectorAll<HTMLElement>('[data-chart-config]')].flatMap(host => {
     const signature = host.dataset.chartConfig! + params + JSON.stringify(getDashboardConstants(host));
-    return chartConfigurations.get(host) === signature ? [] : [{ host, signature }];
+    const cached = chartConfigurations.get(host);
+    const el = cached?.element;
+    const owned = el?.isConnected && host.contains(el) && (pendingInits.has(el) || queued.has(el) || chartDisposers.has(el.id));
+    return cached?.signature === signature && owned ? [] : [{ host, signature }];
   }).sort((a, b) => b.host.clientHeight - a.host.clientHeight).forEach(({ host, signature }) => {
-    chartConfigurations.set(host, signature);
     const config = JSON.parse(host.dataset.chartConfig!);
+    const configuration = { signature, element: $(config.chartId) };
+    chartConfigurations.set(host, configuration);
     const opt = reviveFunctions(JSON.parse(config.echartOpt));
     const widgetData = { ...config, opt };
     if (!opt.dataset.source) prefetchChartData(widgetData);
     queueChartInit(() => {
-      if (!host.isConnected || chartConfigurations.get(host) !== signature) return;
+      if (!host.isConnected || chartConfigurations.get(host) !== configuration) return;
       opt.tooltip.appendTo = host.closest('.dashboard-grid-wrapper') || 'body';
       bindFunctionsToObjects(opt, opt);
       chartWidget(widgetData);

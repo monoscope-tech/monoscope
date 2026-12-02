@@ -130,7 +130,7 @@ bulkInsertEndpoints eps = do
            SELECT * FROM unnest(#{V.map (.projectId) eps}::uuid[], #{V.map (.urlPath) eps}::text[], #{V.map (.urlParams) eps}::jsonb[],
              #{V.map (.method) eps}::text[], #{V.map (.host) eps}::text[], #{V.map (.hash) eps}::text[], #{V.map (.outgoing) eps}::bool[],
              #{V.map (.serviceName) eps}::text[], #{V.map (.environment) eps}::text[])
-           ON CONFLICT (hash) DO NOTHING |]
+           ON CONFLICT (project_id, hash) DO NOTHING |]
   bulkInsertHosts eps
 
 
@@ -683,7 +683,7 @@ insertCanonicalEndpoints rows =
     [HI.sql| INSERT INTO apis.endpoints (project_id, url_path, url_params, method, host, hash, outgoing, canonical_hash, canonical_path)
            SELECT p, tp, '{}'::jsonb, m, h, eh, FALSE, eh, tp
            FROM unnest(#{pids}::uuid[], #{tpls}::text[], #{methods}::text[], #{hosts}::text[], #{hashes}::text[]) AS t(p, tp, m, h, eh)
-           ON CONFLICT (hash) DO UPDATE SET canonical_hash = EXCLUDED.canonical_hash, canonical_path = EXCLUDED.canonical_path |]
+           ON CONFLICT (project_id, hash) DO UPDATE SET canonical_hash = EXCLUDED.canonical_hash, canonical_path = EXCLUDED.canonical_path |]
   where
     (pids, tpls, methods, hosts, hashes) = L.unzip5 rows
 

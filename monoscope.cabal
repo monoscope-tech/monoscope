@@ -321,11 +321,17 @@ extra-source-files:
     static/migrations/0311_drop_safety_net_reprocess_jobs.sql
     static/migrations/0312_review_dismissal.sql
     static/migrations/0313_drop_postgres_telemetry_tables.sql
+    static/migrations/0314_sustained_monitor_state.sql
+    static/migrations/0315_monitor_generation_identity.sql
+    static/migrations/0316_review_lease_tokens.sql
+    static/migrations/0317_request_stop_ownership.sql
+    static/migrations/0318_endpoint_hash_tenant_scope.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
     test/fixtures/impact-review-agent.mjs
     test/fixtures/issue-fix-agent.mjs
+    test/fixtures/kafka-delivery-broker.py
     test/fixtures/native-checkout-agent.mjs
     test/fixtures/native-child-lifetime.mjs
     test/fixtures/native-publication-gh.mjs
@@ -422,6 +428,7 @@ library
       Models.Projects.ImpactReviews
       Models.Projects.IssueFixes
       Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory
@@ -1008,6 +1015,7 @@ test-suite test-dev
       Models.Projects.ImpactReviews
       Models.Projects.IssueFixes
       Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory

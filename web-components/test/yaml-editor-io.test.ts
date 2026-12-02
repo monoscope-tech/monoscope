@@ -5,7 +5,7 @@
 // both helpers are reachable from inline hyperscript, so a throw here is an uncaught
 // listener error rather than anything the user sees.
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
-import { yamlEditorExport, yamlEditorImport } from '../src/yaml-editor';
+import { YamlEditorComponent, yamlEditorExport, yamlEditorImport } from '../src/yaml-editor';
 
 const YAML = 'title: Overview\nwidgets:\n  - type: timeseries\n    title: Traffic\n';
 
@@ -34,19 +34,27 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  document.body.replaceChildren();
   vi.restoreAllMocks();
   delete (window as any).yamlEditor;
 });
 
-const withEditor = (initial = '') => {
-  let value = initial;
-  (window as any).yamlEditor = { getValue: () => value, setValue: (v: string) => (value = v) };
-  return { get: () => value };
+const mount = async (element = document.createElement('yaml-editor') as YamlEditorComponent) => {
+  document.body.append(element);
+  await element.updateComplete;
+  await new Promise(requestAnimationFrame);
+  return element;
+};
+
+const withEditor = async (initial = '') => {
+  const element = document.createElement('yaml-editor') as YamlEditorComponent;
+  element.setAttribute('data-initial-value', initial);
+  return mount(element);
 };
 
 describe('exporting', () => {
   test('downloads the editor contents under the requested filename', async () => {
-    withEditor(YAML);
+    await withEditor(YAML);
 
     yamlEditorExport('my-dashboard.yaml');
 
@@ -55,26 +63,26 @@ describe('exporting', () => {
     expect(await objectUrls.get([...objectUrls.keys()][0])!.text()).toBe(YAML);
   });
 
-  test('defaults to dashboard.yaml', () => {
-    withEditor(YAML);
+  test('defaults to dashboard.yaml', async () => {
+    await withEditor(YAML);
     yamlEditorExport();
     expect(downloads[0].name).toBe('dashboard.yaml');
   });
 
-  test('serves the file as YAML so the browser does not rename it to .txt', () => {
-    withEditor(YAML);
+  test('serves the file as YAML so the browser does not rename it to .txt', async () => {
+    await withEditor(YAML);
     yamlEditorExport();
     expect([...objectUrls.values()][0].type).toBe('application/x-yaml');
   });
 
-  test('releases the object URL rather than leaking it for the life of the tab', () => {
-    withEditor(YAML);
+  test('releases the object URL rather than leaking it for the life of the tab', async () => {
+    await withEditor(YAML);
     yamlEditorExport();
     expect(revoked).toHaveLength(1);
   });
 
-  test('an empty or missing editor exports nothing instead of an empty file', () => {
-    withEditor('');
+  test('an empty or missing editor exports nothing instead of an empty file', async () => {
+    await withEditor('');
     yamlEditorExport();
     expect(downloads).toHaveLength(0);
 
@@ -86,27 +94,27 @@ describe('exporting', () => {
 
 describe('importing', () => {
   test('replaces the editor contents with the file, byte for byte', async () => {
-    const editor = withEditor('title: Old\n');
+    const editor = await withEditor('title: Old\n');
 
     await yamlEditorImport(fakeFile(YAML));
 
-    expect(editor.get()).toBe(YAML);
+    expect(editor.getValue()).toBe(YAML);
   });
 
   test('a file with no trailing newline or with CRLF is not silently rewritten', async () => {
-    const editor = withEditor();
+    const editor = await withEditor();
     await yamlEditorImport(fakeFile('title: A'));
-    expect(editor.get()).toBe('title: A');
+    expect(editor.getValue()).toBe('title: A');
 
     await yamlEditorImport(fakeFile('title: A\r\nwidgets: []\r\n'));
-    expect(editor.get()).toBe('title: A\r\nwidgets: []\r\n');
+    expect(editor.getValue()).toBe('title: A\r\nwidgets: []\r\n');
   });
 
   // Reachable from inline hyperscript (a cancelled file picker), so it must not throw.
   test('no file selected is a no-op', async () => {
-    const editor = withEditor(YAML);
+    const editor = await withEditor(YAML);
     await expect(yamlEditorImport(undefined as unknown as File)).resolves.toBeUndefined();
-    expect(editor.get()).toBe(YAML);
+    expect(editor.getValue()).toBe(YAML);
   });
 
   test('importing before the editor has mounted does not throw', async () => {
@@ -117,13 +125,67 @@ describe('importing', () => {
 
 describe('round-trip', () => {
   test('export then import returns the identical document', async () => {
-    const editor = withEditor(YAML);
+    const editor = await withEditor(YAML);
 
     yamlEditorExport();
     const exported = await [...objectUrls.values()][0].text();
-    editor.get(); // sanity: still the original
+    editor.getValue(); // sanity: still the original
     await yamlEditorImport(fakeFile(exported));
 
-    expect(editor.get()).toBe(YAML);
+    expect(editor.getValue()).toBe(YAML);
+  });
+});
+
+describe('lifetimes', () => {
+  test('a retired mount frame cannot initialize a removed or reconnected editor', async () => {
+    let frame!: FrameRequestCallback;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => { frame = callback; return 1; });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    const element = document.createElement('yaml-editor') as YamlEditorComponent;
+    document.body.append(element);
+    await element.updateComplete;
+    const retired = frame;
+    element.remove();
+    retired(0);
+    expect(element.querySelector('.monaco-editor')).toBeNull();
+    expect(window.yamlEditor).not.toBe(element);
+    document.body.append(element);
+    await element.updateComplete;
+    retired(0);
+    expect(element.querySelector('.monaco-editor')).toBeNull();
+    frame(0);
+    expect(element.querySelectorAll('.monaco-editor')).toHaveLength(1);
+  });
+
+  test('reconnecting the YAML editor restores one editor with the current edits', async () => {
+    const element = await mount();
+    element.setValue('title: Unsaved edits\n');
+    element.remove();
+    await mount(element);
+    expect(element.querySelectorAll('.monaco-editor')).toHaveLength(1);
+    expect(element.getValue()).toBe('title: Unsaved edits\n');
+    expect(window.yamlEditor).toBe(element);
+  });
+
+  test.each([false, true])('an import cannot overwrite a replacement lifetime (same element: %s)', async sameElement => {
+    const original = await mount();
+    let finish!: (text: string) => void;
+    const pending = yamlEditorImport({ text: () => new Promise<string>(resolve => { finish = resolve; }) } as File);
+    original.remove();
+    const replacement = await mount(sameElement ? original : undefined);
+    replacement.setValue('title: New edits\n');
+    finish('title: Retired import\n');
+    await pending;
+    expect(replacement.getValue()).toBe('title: New edits\n');
+  });
+
+  test('a late file read cannot replace a newer import', async () => {
+    const element = await mount();
+    let finish!: (value: string) => void;
+    const retired = yamlEditorImport({ text: () => new Promise<string>(resolve => { finish = resolve; }) } as File);
+    await yamlEditorImport({ text: async () => 'title: Latest import\n' } as File);
+    finish('title: Older import\n');
+    await retired;
+    expect(element.getValue()).toBe('title: Latest import\n');
   });
 });

@@ -101,6 +101,22 @@ spec = around withTestResources do
     _ <- testServant tr $ Auth.deviceApproveH True (Just code)
     bound `shouldReturn` True
 
+    -- Device token is single-use: an approved code redeems once, a replay is refused, and a
+    -- pending (unapproved) poll must not consume the row.
+    dcode <- UUID.toText <$> UUIDV4.nextRandom
+    ucode <- T.take 8 . UUID.toText <$> UUIDV4.nextRandom
+    dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, ?, now() + interval '5 minutes') |] (dcode, ucode)
+    _ <- testServant tr $ Auth.deviceApproveH True (Just ucode)
+    Right firstExchange <- base $ Auth.deviceTokenH (Just dcode)
+    firstExchange.sessionId `shouldSatisfy` isJust
+    Right replay <- base $ Auth.deviceTokenH (Just dcode)
+    replay.err `shouldBe` Just "invalid_device_code"
+    pcode <- UUID.toText <$> UUIDV4.nextRandom
+    dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, gen_random_uuid()::text, now() + interval '5 minutes') |] (Only pcode)
+    Right pending <- base $ Auth.deviceTokenH (Just pcode)
+    pending.err `shouldBe` Just "authorization_pending"
+    dbOne @_ @Bool tr [sql| SELECT EXISTS(SELECT 1 FROM users.device_auth_codes WHERE device_code = ?) |] (Only pcode) `shouldReturn` True
+
     -- SDK client metadata: a live project's key gets its pubsub config; a bad or wrong-length
     -- (unpadded base64) key, or a key whose project was deleted, is a 401.
     key <- createTestAPIKey tr testPid "metadata"

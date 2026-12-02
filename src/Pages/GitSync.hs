@@ -129,7 +129,9 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_reque
         , attr "vcs.change.id" $ number (key "pull_request" . key "number") <|> number (key "issue" . key "number")
         ]
 gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
-  Nothing -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
+  Nothing
+    | not (Git.isPushEvent host req.event) -> pure $ statusResp "ignored"
+    | otherwise -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
   Just fullName -> do
     let (ownerName, repoName) = Git.splitFullName fullName
     syncs <- GitSync.getGitSyncsByRepo host ownerName repoName
@@ -222,7 +224,7 @@ saveGitSyncH pid existingM form = act do
         $ void
         $ GitSync.upsertGitHubCredential encKey pid sync.host sync.apiBase sync.owner Nothing (Just form.accessToken)
     Log.logTrace (bool "Created git sync config" "Updated git sync config" (isJust existingM)) (pid, Git.hostSlug host, form.owner, form.repo)
-    pure $ GitSyncSettings ctx.env.hostUrl pid syncM Nothing
+    pure $ GitSyncSettings ctx.config.hostUrl pid syncM Nothing
 
 
 -- | What disconnecting answered with. 'ChooseRepository' sends a project with several
@@ -253,7 +255,7 @@ gitSyncSettingsDeleteH pid = do
     [sync] -> gitSyncRepositoryDeleteH pid sync.id
     [] -> do
       ctx <- ask @Config.AuthContext
-      done $ Kept $ GitSyncSettings ctx.env.hostUrl pid Nothing Nothing
+      done $ Kept $ GitSyncSettings ctx.config.hostUrl pid Nothing Nothing
     _ -> addErrorToast "Choose a repository to disconnect" Nothing >> done (ChooseRepository pid)
 
 
@@ -264,7 +266,7 @@ gitSyncRepositoryDeleteH pid sid = do
   ctx <- ask @Config.AuthContext
   GitSync.deleteGitHubSync sid >>= \case
     Left GitSync.ConnectionMissing -> throwError err404
-    Left GitSync.SyncRunning -> done $ Kept $ GitSyncSettings ctx.env.hostUrl pid (Just sync) (Just SyncRunning)
+    Left GitSync.SyncRunning -> done $ Kept $ GitSyncSettings ctx.config.hostUrl pid (Just sync) (Just SyncRunning)
     Right () -> done $ Disconnected sid
 
 
@@ -285,7 +287,7 @@ gitSyncRepositoryRetryH pid sid = do
   whenRight_ job \retry -> do
     BackgroundJobs.enqueueJobs ctx [retry]
     addSuccessToast "Retry queued" (Just "The error stays visible until this operation succeeds.")
-  done $ GitSyncSettings ctx.env.hostUrl pid (Just sync) (leftToMaybe job)
+  done $ GitSyncSettings ctx.config.hostUrl pid (Just sync) (leftToMaybe job)
 
 
 gitSyncRepositoryPauseH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Done GitSyncSettings))
@@ -293,7 +295,7 @@ gitSyncRepositoryPauseH pid sid = do
   requireGitWrite pid
   sync <- GitSync.pauseGitSync pid sid >>= maybe (throwError err404) pure
   ctx <- ask @Config.AuthContext
-  done $ GitSyncSettings ctx.env.hostUrl pid (Just sync) Nothing
+  done $ GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing
 
 
 requireGitWrite :: Projects.ProjectId -> ATAuthCtx ()
@@ -877,4 +879,4 @@ githubAppSelectRepoH pid form = act do
           Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds (guarded (not . T.null) ctx.config.githubAppWebhookSecret) (fromMaybe "" form.pathPrefix)
           Just existing -> pure $ Just existing
     BackgroundJobs.enqueueJobs ctx $ map (BackgroundJobs.GitSyncRepository pid . (.id)) results
-    pure $ SyncPanels [GitSyncSettings ctx.env.hostUrl pid (Just sync) Nothing | sync <- results]
+    pure $ SyncPanels [GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing | sync <- results]

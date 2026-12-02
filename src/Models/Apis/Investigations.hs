@@ -640,20 +640,23 @@ checkpointAnswer = \case
   (ModelPending{}; ToolsPending{}; BrowserPending{}; NativePending{}; NativeReady) -> Nothing
 
 
-checkpointBrowserCall :: Checkpoint -> Maybe LLM.ToolCall
-checkpointBrowserCall = \case
-  BrowserPending _ _ _ call _ _ -> Just call
+checkpointBrowserCall :: SavedCheckpoint -> Maybe (Int64, LLM.ToolCall)
+checkpointBrowserCall SavedCheckpoint{revision, checkpoint} = case checkpoint of
+  BrowserPending _ _ _ call _ _ -> Just (revision, call)
   (ModelPending{}; ToolsPending{}; AnswerReady{}; LegacyUncertain{}; NativePending{}; NativeReady) -> Nothing
 
 
 -- | Save the tab's answer to the paused call; False when the run is no longer waiting on that call.
-answerBrowserCall :: DB es => RunTurn -> Text -> Text -> Eff es Bool
-answerBrowserCall turn callId result =
+answerBrowserCall :: DB es => RunTurn -> Int64 -> Text -> Text -> Eff es Bool
+answerBrowserCall turn expected callId result =
   loadCheckpointFor (RunCheckpoint turn) >>= \case
-    Just SavedCheckpoint{revision, checkpoint = BrowserPending step message completed call remaining _}
-      | LLM.toolCallId call == callId ->
-          isRight <$> try @CheckpointConflict (commitProgress (Just $ CheckpointCursor (RunCheckpoint turn) revision) Nothing (ToolsPending step message (completed <> [(call, ToolResult result Nothing)]) remaining) Nothing)
-    _ -> pure False
+    Just SavedCheckpoint{revision, checkpoint} -> case checkpoint of
+      BrowserPending step message completed call remaining _
+        | revision == expected && LLM.toolCallId call == callId ->
+            isRight <$> try @CheckpointConflict (commitProgress (Just $ CheckpointCursor (RunCheckpoint turn) revision) Nothing (ToolsPending step message (completed <> [(call, ToolResult result Nothing)]) remaining) Nothing)
+        | otherwise -> pure False
+      (ModelPending{}; ToolsPending{}; AnswerReady{}; LegacyUncertain{}; NativePending{}; NativeReady) -> pure False
+    Nothing -> pure False
 
 
 data SavedCheckpoint = SavedCheckpoint {revision :: Int64, checkpoint :: Checkpoint}

@@ -43,7 +43,7 @@ module Pages.Onboarding (
   ProxiedPage (..),
 ) where
 
-import BackgroundJobs.Types (BgJobs (AdConversion, OnboardingInstrument), Conversion (Activated), insertJob)
+import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (Activated), insertJob)
 import Control.Lens qualified as L
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, _Array, _String)
@@ -315,15 +315,14 @@ parseSelectedEndpoints = mapMaybe \entry -> case T.breakOn "||" entry of
 
 onboardingStartInstrumentPostH :: Projects.ProjectId -> StartInstrumentForm -> ATAuthCtx (RespHeaders InstrumentStatusHtml)
 onboardingStartInstrumentPostH pid form = do
-  (_, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == T.strip form.repoFullName) repos
       branch = fromMaybe "main" $ mfilter (not . T.null . T.strip) form.branch
       targetKind = fromMaybe "auto" $ mfilter (not . T.null . T.strip) form.targetKind
-      paid = Projects.isPaidPlan $ Projects.parsePlan project.paymentPlan
       rootPath = maybe "" (T.dropAround (== '/') . T.strip) form.rootPath
-  OI.createRun paid pid ((.id) <$> repoM) (T.strip form.repoFullName) branch targetKind rootPath >>= \case
-    Right run -> insertJob (OnboardingInstrument pid run.id) >> addRespHeaders (InstrumentStatusHtml pid (Just run) Nothing)
+  OI.createRun pid ((.id) <$> repoM) (T.strip form.repoFullName) branch targetKind rootPath >>= \case
+    Right run -> addRespHeaders (InstrumentStatusHtml pid (Just run) Nothing)
     Left refusal -> OI.latestRunForProject pid >>= \runM -> addRespHeaders $ InstrumentStatusHtml pid runM (Just refusal)
 
 
@@ -353,7 +352,8 @@ onboardingFinishPostH pid = do
 
 onboardingAlertsPostH :: Projects.ProjectId -> NotifChannelForm -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
 onboardingAlertsPostH pid form = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  -- ...AtLeastMember: writes @everyone phone/email sent via operator Twilio/mail; keep the demo guest out.
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let cleanEmails = V.fromList $ ordNub $ filter (not . T.null) $ map T.strip form.emails
       cleanPhone = T.strip form.phoneNumber
   let savePhone = unless (T.null cleanPhone) $ case Notify.parsePhoneE164 cleanPhone of
