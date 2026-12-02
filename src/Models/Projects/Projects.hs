@@ -1741,6 +1741,7 @@ insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.per
 sessionMaxAgeDays :: Int
 sessionMaxAgeDays = 30
 
+
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
 getPersistentSession sessionId =
   EHasql.interpOne
@@ -1759,6 +1760,7 @@ getPersistentSession sessionId =
           AND u.active AND u.deleted_at IS NULL
           AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays})
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
+
 
 -- | Revoke every persistent session for a user (web + CLI). Call on deactivation,
 -- member removal, or an explicit "sign out everywhere".
