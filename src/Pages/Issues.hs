@@ -180,7 +180,8 @@ newtype IssueBulkForm = IssueBulk
 -- endpoint prefix.
 acknowledgeIssueGetH :: Projects.ProjectId -> Bool -> Issues.IssueId -> Maybe Int -> ATAuthCtx (RespHeaders IssueAction)
 acknowledgeIssueGetH pid enable issueId durationM = do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit, not plain membership: (un)acknowledging changes issue state, a write a Viewer must not make.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   now <- Time.currentTime
   let window = maybe Issues.AckIndefinite Issues.AckFor durationM
       until' = Issues.ackUntil now window
@@ -268,7 +269,8 @@ instance ToHtml IssueTriage where
 -- | Priority and assignee, set from the issue header on any issue type. A refused assignee saves neither.
 triagePostH :: Projects.ProjectId -> Issues.IssueId -> TriageForm -> ATAuthCtx (ActionResult TriageRejection IssueTriage)
 triagePostH pid issueId form = act do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit, not plain membership: setting priority/assignee is a write, so a Viewer must not.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   members <- ProjectMembers.selectActiveProjectMembers pid
   Issues.selectIssueById pid issueId >>= \case
     Nothing -> pure $ Left UnknownIssue
