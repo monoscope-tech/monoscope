@@ -352,9 +352,7 @@ onboardingFinishPostH pid = do
 
 onboardingAlertsPostH :: Projects.ProjectId -> NotifChannelForm -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
 onboardingAlertsPostH pid form = do
-  -- ...AtLeastMember like phoneEmailPostH/updateNotificationsChannel: this writes the @everyone
-  -- team's phone_numbers/notify_emails, which are delivered through the operator's Twilio and
-  -- mail accounts, so the shared demo guest (PEdit on the demo project) must not reach it.
+  -- ...AtLeastMember: writes @everyone phone/email sent via operator Twilio/mail; keep the demo guest out.
   void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let cleanEmails = V.fromList $ ordNub $ filter (not . T.null) $ map T.strip form.emails
       cleanPhone = T.strip form.phoneNumber

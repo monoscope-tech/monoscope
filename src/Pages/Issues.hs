@@ -356,7 +356,8 @@ instance ToHtml IssueAction where
 
 issueBulkActionsPostH :: Projects.ProjectId -> IssueBulkAction -> Maybe Int -> Maybe Text -> IssueBulkForm -> ATAuthCtx (RespHeaders IssueAction)
 issueBulkActionsPostH pid action durationM valueM items = do
-  (sess, _) <- Projects.sessionAndProject pid
+  -- PEdit: a bulk (un)acknowledge/assign/priority is a write, like triagePostH.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   if null items.itemId
     then do
       addErrorToast "No items selected" Nothing

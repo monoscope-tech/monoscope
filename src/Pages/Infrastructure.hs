@@ -259,10 +259,8 @@ detailFrom cfg title sub render = DetailGet . maybe (emptyState_ cfg title sub) 
 -- has already run instead of reusing it.
 hostDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 hostDetailGetH pid hostM fromParam toParam sinceParam = do
-  -- Membership gate: the list views enforce this via mkPageCtx, but the detail drawers
-  -- render another project's host/image/kubernetes telemetry, so without this any logged-in
-  -- account that knows the project id could read it.
-  _ <- ProjectsM.sessionAndProject pid
+  -- Detail drawers render another project's telemetry; the list views gate via mkPageCtx, these didn't.
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   hosts <- hostsFromRows <$> infraSnapshot pid window
   addRespHeaders
@@ -441,10 +439,7 @@ imagesTable pid window url runtimeM registryM images allImages =
 
 imageDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 imageDetailGetH pid imageM fromParam toParam sinceParam = do
-  -- Membership gate: the list views enforce this via mkPageCtx, but the detail drawers
-  -- render another project's host/image/kubernetes telemetry, so without this any logged-in
-  -- account that knows the project id could read it.
-  _ <- ProjectsM.sessionAndProject pid
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   images <- imagesFromRows <$> infraSnapshot pid window
   addRespHeaders
@@ -617,10 +612,7 @@ kubernetesTable pid window url resource clusterM namespaceM statusM rows allRows
 
 kubernetesDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 kubernetesDetailGetH pid resourceM nameM clusterM namespaceM fromParam toParam sinceParam = do
-  -- Membership gate: the list views enforce this via mkPageCtx, but the detail drawers
-  -- render another project's host/image/kubernetes telemetry, so without this any logged-in
-  -- account that knows the project id could read it.
-  _ <- ProjectsM.sessionAndProject pid
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   let resource = parseParam KubePods display resourceM
   rows <- kubeRowsFromRows resource <$> infraSnapshot pid window

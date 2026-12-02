@@ -181,8 +181,7 @@ storagePage pid = do
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
 brings3PostH pid s3Form = do
-  -- ...AtLeastMember: this probes a tenant-supplied S3 endpoint (no SSRF guard) and stores
-  -- bucket credentials, so the shared demo guest (PEdit on the demo project) must not reach it.
+  -- ...AtLeastMember: probes a tenant S3 endpoint (no SSRF guard) and stores creds; keep the demo guest out.
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   let connectInfo =
