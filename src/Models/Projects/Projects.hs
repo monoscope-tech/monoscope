@@ -533,6 +533,9 @@ recordSampling now counts =
     [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
              SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
              FROM unnest(#{V.fromList pids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
+             -- A batch can still name a project deleted since it was cached; the FK would abort
+             -- every other project's counter in that statement, so skip the orphan row instead.
+             JOIN projects.projects pr ON pr.id = u.p
              ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
   where
     (pids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]

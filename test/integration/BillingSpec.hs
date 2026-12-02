@@ -865,6 +865,16 @@ spec = around withTestResources do
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 
+  -- One batch can name a project that has since been deleted: its row is gone, so the FK used
+  -- to abort the whole counter write and every other project in the batch kept pacing on stale
+  -- history. Counters only steer pacing, so a failure is logged, not fatal — which is exactly
+  -- why losing them silently is worth a regression test.
+  it "an unknown project in a batch keeps the other projects' sampling counters" \tr -> do
+    real <- createTestProject tr "sampling-batch"
+    let ghost = UUIDId (fromMaybe UUID.nil $ UUID.fromString "00000000-0000-4000-8000-00000000dead")
+    runQueryEffect tr $ Projects.recordSampling frozenTime [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]
+    dbQuery tr [sql|SELECT SUM(seen)::INT, SUM(kept)::INT FROM projects.ingest_sampling WHERE project_id = ?|] (Only real) `shouldReturn` [(1 :: Int, 1)]
+
   -- Past its budget a capped project keeps a share paced across the day, each kept record
   -- weighted by how many it stands for. The bounds are statistical.
   it "free tier sampling keeps a paced weighted share, error traces whole and metric series whole" \tr0 -> do
