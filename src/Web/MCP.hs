@@ -53,6 +53,8 @@ import Pkg.DeriveUtils (UUIDId (..))
 import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
+import Models.Projects.Projects qualified as ProjectsM
 import System.Types (ATBaseCtx)
 import UnliftIO qualified
 import Utils (encodeText, toUriStr)
@@ -185,7 +187,18 @@ allTools spec nlSearch =
                   |]
           ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey >>= \case
             Left err -> pure $ toolError ("LLM call failed: " <> err)
-            Right analysis -> pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
+            Right analysis -> do
+              -- Attribute the operator-key spend to the project. Mirrors Pkg.AI.pricedUsage
+              -- (inlined to avoid the Pkg.AI -> Web.MCP import cycle); analyze_issue previously
+              -- called the LLM with no recordAIUsage, so this spend was unmetered and unbilled.
+              let cfg = authCtx.config
+                  estTokens t = ceiling (fromIntegral (T.length t) / (4 :: Double)) :: Int
+                  cost tokens rate = fromInteger (min (toInteger (maxBound @Int)) ((toInteger tokens * toInteger (Config.aiPriceMicrousd rate) + 999_999) `div` 1_000_000)) :: Int
+                  inTok = estTokens prompt
+                  outTok = estTokens analysis
+              ProjectsM.recordAIUsage pid cfg.openaiModel ProjectsM.UsageInteractive
+                ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok cfg.aiInputMicrousdPerMillionTokens + cost outTok cfg.aiOutputMicrousdPerMillionTokens}
+              pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
     intArg :: Text -> AE.Object -> Maybe Int
     intArg k o = floor <$> (KM.lookup (AK.fromText k) o >>= preview _Number)
