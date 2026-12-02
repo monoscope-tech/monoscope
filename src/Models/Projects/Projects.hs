@@ -149,7 +149,6 @@ module Models.Projects.Projects (
   getSession,
   insertSession,
   getPersistentSession,
-  revokeAllUserSessions,
   newPersistentSessionId,
   -- Audit Log
   AuditEvent (..),
@@ -1760,13 +1759,6 @@ getPersistentSession sessionId =
           AND u.active AND u.deleted_at IS NULL
           AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays})
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
-
-
--- | Revoke every persistent session for a user (web + CLI). Call on deactivation,
--- member removal, or an explicit "sign out everywhere".
-revokeAllUserSessions :: DB es => UserId -> Eff es ()
-revokeAllUserSessions uid =
-  EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE user_id = #{uid} |]
 
 
 getSession :: EffReader.Reader (Headers '[Header "Set-Cookie" SetCookie] Session) :> es => Eff es Session
