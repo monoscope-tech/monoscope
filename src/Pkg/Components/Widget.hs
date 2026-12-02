@@ -39,6 +39,7 @@ import Lucid.Hyperscript (__)
 import Models.Apis.LogQueries qualified as LogQueries (ExplorerUrl (..), LogEndpoint (..))
 import Models.Apis.Monitors qualified as Monitors
 import Models.Ids qualified as Projects
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import NeatInterpolation
 import Pages.Charts.Charts qualified as Charts
 import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
@@ -681,9 +682,13 @@ maxWidgetJsonBytes :: Int
 maxWidgetJsonBytes = 1024 * 1024
 
 
--- Used when converting a widget json to its html representation. Eg in a query chart builder
+-- | Sign a widget for @pid@ so it renders through the public @widget.png@ route.
+--
+-- That HMAC is the only authorization the route applies and it runs the widget's query against
+-- @pid@, so minting one for a project the caller cannot see would be a cross-tenant read.
 widgetPostH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> ATAuthCtx (RespHeaders Widget)
 widgetPostH pid sinceM fromM toM widget = do
+  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PView pid
   authCtx <- Effectful.Reader.Static.ask @AuthContext
   addRespHeaders =<< stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM (widget & #_projectId ?~ pid)
 

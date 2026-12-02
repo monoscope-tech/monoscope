@@ -211,6 +211,12 @@ tableWidget =
 
 spec :: Spec
 spec = around withTestResources $ describe "Dashboard widgets" do
+  -- widgetPostH mints the HMAC that widget.png treats as authority to run the widget's query
+  -- against the path project. Signing for a project the caller cannot see made the route a
+  -- cross-tenant read for any account that knew a project UUID.
+  it "posting a widget for a project the caller cannot see signs nothing" \tr -> do
+    foreignPid <- createTestProject tr "widget-post-boundary"
+    assertNonMemberDenied tr foreignPid (Widget.widgetPostH foreignPid Nothing Nothing Nothing (def :: Widget.Widget))
   it "canvas: every widget type survives add, edit, move, resize, drop and reload" \tr -> do
     dashId <- newDashboard tr "overview.yaml" "Widget Lifecycle"
     (_, PageCtx bw page) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
