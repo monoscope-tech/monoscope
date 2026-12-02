@@ -86,6 +86,7 @@ const logRow = (n: number) => ({
 const pushed = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => ({ shape: 'log', log: logRow(from + i) }));
 
 afterEach(() => {
+  vi.restoreAllMocks();
   document.body.innerHTML = '';
   localStorage.clear();
   window.history.replaceState({}, '', '/p/p1/live_tail');
@@ -733,5 +734,234 @@ describe('Live Tail follows the edge only while the reader is at it', () => {
     expect(window.location.href).toBe(url);
     expect(posted).toHaveLength(registrations);
     expect(list.scrollTop).toBe(GEOM.scrollHeight);
+  });
+});
+
+
+describe('Live Tail request ownership', () => {
+  const deferred = (route: string) => {
+    const base = globalThis.fetch;
+    const requests: { signal?: AbortSignal; resolve: (body: unknown) => void; reject: (error: Error) => void }[] = [];
+    (globalThis as any).fetch = (url: string, init?: any) => url.includes(route)
+      ? new Promise((resolve, reject) => requests.push({ signal: init?.signal, resolve: body => resolve({ ok: true, status: 200, json: async () => body }), reject }))
+      : base(url, init);
+    return requests;
+  };
+
+  test.each(['success', 'failure'] as const)('obsolete facet loads cannot replace the current service options (%s)', async outcome => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    if (outcome === 'success') requests[0].resolve({ fields: { 'resource.service.name': { examples: ['obsolete-service'] } } });
+    else requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('obsolete facet cleanup cannot retire a still-pending replacement', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+  });
+
+  test('a reconnected element takes its stream and facets from the new project', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    el.dataset.projectId = 'p2';
+    window.history.replaceState({}, '', '/p/p2/live_tail');
+    document.body.appendChild(el);
+    expect(el.services).toEqual([]);
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['new-project-service'] } } });
+    await settle();
+    requests[0].resolve({ fields: { 'resource.service.name': { examples: ['old-project-service'] } } });
+    await old;
+    await el.updateComplete;
+    expect(el.stream.opts.projectId).toBe('p2');
+    expect(el.services).toEqual(['new-project-service']);
+  });
+
+  test('disconnect retires pending facet metadata', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    requests[0].resolve({ fields: { obsolete_field: {} } });
+    await old;
+    expect(el.schemaFields).not.toContain('obsolete_field');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('an element removed before its first render waits for reconnection to start', async () => {
+    stubServer();
+    const el = document.createElement('live-tail') as any;
+    el.dataset.projectId = 'p1';
+    document.body.appendChild(el);
+    el.remove();
+    try {
+      await el.updateComplete;
+      await settle();
+      expect(posted).toHaveLength(0);
+      document.body.appendChild(el);
+      await settle();
+      expect(posted).toHaveLength(1);
+    } finally { el.teardown(); el.remove(); }
+  });
+
+  test('reconnecting an existing element starts a fresh stream', async () => {
+    const el = await mount();
+    await settle();
+    const source = FakeEventSource.last;
+    const registrations = posted.length;
+    el.remove();
+    document.body.appendChild(el);
+    await settle();
+    expect(posted).toHaveLength(registrations + 1);
+    expect(FakeEventSource.last).not.toBe(source);
+    expect(source?.closed).toBe(true);
+  });
+
+  test.each(['close', 'disconnect', 'query'] as const)('retiring the detail drawer aborts its request (%s)', async (retire) => {
+    const el = await mount();
+    const requests = deferred('/live_tail/records/');
+    el.appendRows([{ ...logRow(1), id: '00000000-0000-4000-8000-000000000001' }]);
+    el.openDetails(el.rows[0]);
+    await el.updateComplete;
+    if (retire === 'close') {
+      const dialog = el.querySelector('dialog');
+      dialog.open = false;
+      dialog.dispatchEvent(new Event('close'));
+    } else if (retire === 'disconnect') el.remove();
+    else el.restart();
+    expect(requests[0].signal?.aborted).toBe(true);
+    requests[0].resolve({ body: 'obsolete complete record' });
+    await settle();
+    expect(el.selectedRow).toBeNull();
+    expect(el.fullRecord).toBeNull();
+  });
+
+  test('a replacement drawer aborts its predecessor and owns the stored record', async () => {
+    const el = await mount();
+    const requests = deferred('/live_tail/records/');
+    el.appendRows([1, 2].map(n => ({ ...logRow(n), id: `00000000-0000-4000-8000-00000000000${n}` })));
+    el.openDetails(el.rows[0]);
+    el.openDetails(el.rows[1]);
+    expect(requests[0].signal?.aborted).toBe(true);
+    requests[0].resolve({ body: 'obsolete complete record' });
+    requests[1].resolve({ body: 'current complete record' });
+    await settle();
+    expect(el.querySelector('dialog').textContent).toContain('current complete record');
+    expect(el.querySelector('dialog').textContent).not.toContain('obsolete complete record');
+  });
+
+  test('an AI result loses authority while waiting for the editor to render', async () => {
+    const el = await mount();
+    const requests = deferred('/ai_search');
+    await el.openAiSearch();
+    let finishRender!: (ready: boolean) => void;
+    const rendering = new Promise<boolean>(resolve => { finishRender = resolve; });
+    Object.defineProperty(el, 'updateComplete', { configurable: true, get: () => rendering });
+    try {
+      el.aiPrompt = 'old prompt';
+      const old = el.submitAiSearch();
+      requests[0].resolve({ query: 'level == "OLD"' });
+      await settle();
+      el.query = 'level == "NEW"';
+      el.restart();
+      finishRender(true);
+      await old;
+      expect(el.query).toBe('level == "NEW"');
+    } finally { delete el.updateComplete; }
+  });
+
+  test.each([true, false])('stored-record retry settles with its own outcome (%s)', async available => {
+    const el = await mount();
+    const base = globalThis.fetch;
+    let attempts = 0;
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      if (!url.includes('/live_tail/records/')) return base(url, init);
+      const ok = ++attempts === 2 && available;
+      return { ok, status: ok ? 200 : 404, json: async () => ({ body: 'stored after retry' }) };
+    };
+    vi.useFakeTimers();
+    try {
+      el.appendRows([{ ...logRow(1), id: '00000000-0000-4000-8000-000000000001' }]);
+      el.openDetails(el.rows[0]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(attempts).toBe(2);
+      expect(el.detailLoading).toBe(false);
+      expect(el.querySelector('dialog').textContent).toContain(available ? 'stored after retry' : 'not available yet');
+    } finally { vi.useRealTimers(); }
+  });
+
+  test.each(['disconnect', 'query'] as const)('a retired AI search cannot apply its query (%s)', async (retire) => {
+    const el = await mount();
+    const requests = deferred('/ai_search');
+    await el.openAiSearch();
+    el.aiPrompt = 'old prompt';
+    const old = el.submitAiSearch();
+    if (retire === 'disconnect') el.remove();
+    else { el.query = 'level == "NEW"'; el.restart(); }
+    const restart = vi.spyOn(el, 'restart');
+    requests[0].resolve({ query: 'level == "OLD"' });
+    await old;
+    expect(restart).not.toHaveBeenCalled();
+    expect(el.query).toBe(retire === 'query' ? 'level == "NEW"' : '');
+  });
+});
+
+
+describe('Live Tail clipboard feedback ownership', () => {
+  const clipboard = () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    return writeText;
+  };
+  afterEach(() => { delete (navigator as any).clipboard; });
+  test.each(['success', 'failure'] as const)('a previous drawer cannot settle the current copy feedback (%s)', async outcome => {
+    const el = await mount();
+    let resolve!: () => void;
+    let reject!: () => void;
+    clipboard()
+      .mockImplementationOnce(() => new Promise<void>((yes, no) => { resolve = yes; reject = no; }))
+      .mockResolvedValue(undefined);
+    el.appendRows([logRow(1), logRow(2)]);
+    el.openDetails(el.rows[0]);
+    const previous = el.copyRecord();
+    el.openDetails(el.rows[1]);
+    if (outcome === 'success') resolve();
+    else { await el.copyRecord(); reject(); }
+    await previous;
+    expect(el.copied).toBe(outcome === 'failure');
+  });
+
+  test('a repeated copy owns its full feedback interval', async () => {
+    const el = await mount();
+    clipboard().mockResolvedValue(undefined);
+    el.appendRows([logRow(1)]);
+    el.openDetails(el.rows[0]);
+    vi.useFakeTimers();
+    try {
+      await el.copyRecord();
+      vi.advanceTimersByTime(1000);
+      await el.copyRecord();
+      vi.advanceTimersByTime(200);
+      expect(el.copied).toBe(true);
+      vi.advanceTimersByTime(1000);
+      expect(el.copied).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 });

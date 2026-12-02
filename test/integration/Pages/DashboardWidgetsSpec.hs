@@ -211,6 +211,12 @@ tableWidget =
 
 spec :: Spec
 spec = around withTestResources $ describe "Dashboard widgets" do
+  -- widgetPostH mints the HMAC that widget.png treats as authority to run the widget's query
+  -- against the path project. Signing for a project the caller cannot see made the route a
+  -- cross-tenant read for any account that knew a project UUID.
+  it "posting a widget for a project the caller cannot see signs nothing" \tr -> do
+    foreignPid <- createTestProject tr "widget-post-boundary"
+    assertNonMemberDenied tr foreignPid (Widget.widgetPostH foreignPid Nothing Nothing Nothing (def :: Widget.Widget))
   it "canvas: every widget type survives add, edit, move, resize, drop and reload" \tr -> do
     dashId <- newDashboard tr "overview.yaml" "Widget Lifecycle"
     (_, PageCtx bw page) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
@@ -434,7 +440,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
           encoded = decodeUtf8 @Text $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTStat, Widget.dataset = Just (def :: Widget.WidgetDataset){Widget.value = Just 1}}
       writeFileText script "#!/bin/sh\nenv\n"
       getPermissions script >>= setPermissions script . setOwnerExecutable True
-      childEnv <- decodeUtf8 @Text . toStrict . Servant.getResponse <$> toBaseServantResponse tr{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.chartCliPath = Just (toText script)}}} (Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid encoded) [])
+      childEnv <- decodeUtf8 @Text . toStrict . Servant.getResponse <$> toBaseServantResponse tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.chartCliPath = Just (toText script)}}} (Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid encoded) [])
       (any (T.isPrefixOf "PATH=") (lines childEnv), any (T.isPrefixOf "HOME=") (lines childEnv)) `shouldBe` (True, False)
     setRole tr testPid ProjectMembers.PView
     httpStatus tr (Routes.widgetGetH testPid (Just $ groupOf child{Widget.sql = Just "SELECT 1 FROM otel_logs_and_spans"}) Nothing Nothing Nothing Nothing []) `shouldReturn` 403
@@ -460,7 +466,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
                 , Widget.dataset = Just (def :: Widget.WidgetDataset){Widget.value = value}
                 }
             encoded = decodeUtf8 @Text $ AE.encode widget
-            signature = Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid encoded
+            signature = Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid encoded
         response <- toBaseServantResponse tr $ Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just signature) [("appearance", Just appearance)]
         let bytes = Servant.getResponse response
         LBS.take 8 bytes `shouldBe` "\137PNG\r\n\26\n"
@@ -471,7 +477,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     for_ [Nothing, Just Widget.PngSlack] \profile -> do
       pngs <- forM [2, 3 :: Int] \count -> do
         let encoded = decodeUtf8 @Text $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTTable, Widget.pngProfile = profile, Widget.dataset = Just (def :: Widget.WidgetDataset){Widget.source = AE.toJSON ([[AE.String "events"], [AE.toJSON count]] :: [[AE.Value]])}}
-        Servant.getResponse <$> toBaseServantResponse tr (Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid encoded) [])
+        Servant.getResponse <$> toBaseServantResponse tr (Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid encoded) [])
       map (LBS.take 8) pngs `shouldBe` replicate 2 "\137PNG\r\n\26\n"
       length (ordNub pngs) `shouldBe` 2
 
@@ -481,7 +487,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- A failed query renders an uncached PNG, never one cached like a genuinely empty result.
     let pngFor query appearance = do
           let encoded = decodeUtf8 @Text $ AE.encode (def :: Widget.Widget){Widget.query = Just query, Widget.pngProfile = Just Widget.PngSlack}
-          toBaseServantResponse tr $ Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing (Just "2025-06-01T11:45:00Z") (Just "2025-06-01T12:00:00Z") Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid encoded) [("appearance", Just appearance)]
+          toBaseServantResponse tr $ Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing (Just "2025-06-01T11:45:00Z") (Just "2025-06-01T12:00:00Z") Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid encoded) [("appearance", Just appearance)]
     failed <- pngFor "name ==" "light"
     failedDark <- pngFor "name ==" "dark"
     emptyPng <- pngFor "name == \"no-such-png-fixture-operation\"" "light"
@@ -493,7 +499,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     for_ [Nothing, Just (def :: MetricsStats){maxGroupSum = 202}] \stats -> do
       let rows = AE.toJSON ([[AE.String "timestamp", AE.String "ERROR", AE.String "OK", AE.String "UNSET", AE.String "null"], [AE.Number 1788451200000, AE.Null, AE.Null, AE.Number 187, AE.Number 5], [AE.Number 1788451320000, AE.Number 1, AE.Null, AE.Number 201, AE.Null]] :: [[AE.Value]])
           encoded = decodeUtf8 @Text $ AE.encode (def :: Widget.Widget){Widget.id = Just "log-explorer-all-traces", Widget.wType = Widget.WTTimeseries, Widget.query = Just "summarize count(*) by bin_auto(timestamp), status_code", Widget.dataset = Just (def :: Widget.WidgetDataset){Widget.source = rows, Widget.from = Just 1788451200000, Widget.to = Just 1788465600000, Widget.stats = stats}, Widget.yAxis = Just (def :: Widget.WidgetAxis){Widget.showOnlyMaxLabel = Just True}, Widget.unit = Just "rows", Widget.legendPosition = Just "top-right", Widget.legendSize = Just Widget.LSXs, Widget.standalone = Just True, Widget.allowZoom = Just True}
-      response <- toBaseServantResponse tr $ Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.env.apiKeyEncryptionSecretKey testPid encoded) []
+      response <- toBaseServantResponse tr $ Routes.widgetPngGetH testPid (Just encoded) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid encoded) []
       LBS.take 8 (Servant.getResponse response) `shouldBe` "\137PNG\r\n\26\n"
 
   it "saved views: save, scope by tab, override, concurrent writes, reject bad names and other projects" \tr -> do
@@ -599,7 +605,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     editors <- forM [(w, tab) | (w, tabs) <- zip (mapMaybe (.id) stored) [[Nothing, Just "alerts"], [Nothing], [Nothing]], tab <- tabs] \(wid, tab) ->
       call tr $ Dashboards.dashboardWidgetExpandGetH testPid dashId wid tab
     -- Per editor: tab radios, actions, seeded widget type, step order, thresholds, monitor form.
-    goldenParts "dashboard-widget-editor" $ foldMap (elementsWith ["-drawer-tab\"", "type=\"submit\" form=\"", "Add widget and monitor", "var widgetJSON", "widget-preview-heading", "Configure query", "Name your widget", "Widget name", "Chart thresholds", "id=\"widgetUnit\"", "id=\"widgetWarningThreshold\"", "id=\"widgetAlertThreshold\"", "id=\"widgetShowThresholdLines\"", "name=\"alertThreshold\"", "empty-state"] . renderT) (newEditor : editors)
+    goldenParts "dashboard-widget-editor" $ tagsWith ["class=\"widget-editor block "] (renderT newEditor) <> foldMap (elementsWith ["-drawer-tab\"", "type=\"submit\" form=\"", "Add widget and monitor", "var widgetJSON", "widget-preview-heading", "Configure query", "Name your widget", "Widget name", "Chart thresholds", "id=\"widgetUnit\"", "id=\"widgetWarningThreshold\"", "id=\"widgetAlertThreshold\"", "id=\"widgetShowThresholdLines\"", "name=\"alertThreshold\"", "empty-state"] . renderT) (newEditor : editors)
 
   it "raw-SQL widgets decode any column type, stream what JSON returns, and route by store" \tr -> do
     -- One uncast column failed the whole widget with `Incompatible {errSQLType = "int4"}`.
@@ -755,7 +761,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
         userId = (Servant.getResponse tr.trSessAndHeader).user.id
         setPermission p = dbExec tr "UPDATE projects.project_members SET permission = ? WHERE project_id = ? AND user_id = ?" (p, testPid, userId)
         chart source ps = toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just source) (Just Charts.DTText) (Just testPid) Nothing (Just clientSql) (Just "24H") Nothing Nothing Nothing Nothing ps
-        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.env.apiKeyEncryptionSecretKey testPid [] (Just clientSql) Nothing)]
+        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] (Just clientSql) Nothing)]
     original <- dbOne tr "SELECT permission FROM projects.project_members WHERE project_id = ? AND user_id = ?" (testPid, userId)
     (.error) <$> chart Hasql.SqlTimefusion [] `shouldReturn` Nothing
     E.bracket_ (setPermission ProjectMembers.PView) (setPermission (original :: ProjectMembers.Permissions)) do

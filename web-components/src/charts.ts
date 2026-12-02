@@ -1,6 +1,7 @@
 import { getContrastTextColor, resolveColor } from './colorMapping';
 import debounce from 'lodash/debounce';
 import { scaleDuration } from './stat-value';
+import { registerChartDisposer } from './chart-lifecycle';
 
 const getTimeBounds = (spans: { start: number; value: number }[]): { minStart: number; range: number } => {
   let minStart = Infinity, maxEnd = -Infinity;
@@ -17,9 +18,9 @@ const RESIZE_EVENTS = ['resize', 'toggle-sidebar', 'loglist-resize'];
 
 function setupTimeCursor(opts: {
   container: HTMLElement; indicator: HTMLElement; timeLabel: HTMLElement; ruler: HTMLElement;
-  maxDuration: number; signal?: AbortSignal; padLeft?: number; resizeEvents?: string[];
+  maxDuration: number; signal: AbortSignal; padLeft?: number; resizeEvents?: string[];
   indicatorLeft?: (x: number) => number; boundingEl?: HTMLElement;
-}): () => void {
+}): void {
   const { container, indicator, timeLabel, ruler, padLeft = 0 } = opts;
   const boundingEl = opts.boundingEl ?? container;
   const events = opts.resizeEvents ?? RESIZE_EVENTS;
@@ -33,16 +34,15 @@ function setupTimeCursor(opts: {
   };
   updateCache();
 
-  let pending = false;
+  let pending: number | undefined;
   const onMove = (e: MouseEvent) => {
     if (!cachedWidth || cachedWidth < 0) updateCache();
     if (cachedLeft === null || !cachedWidth || cachedWidth < 0) return;
     const x = e.clientX - cachedLeft;
     const w = cachedWidth;
-    if (pending) return;
-    pending = true;
-    requestAnimationFrame(() => {
-      pending = false;
+    if (pending !== undefined) return;
+    pending = requestAnimationFrame(() => {
+      pending = undefined;
       if (x < padLeft + 1 || x > w + padLeft) {
         indicator.style.display = 'none';
       } else {
@@ -53,18 +53,16 @@ function setupTimeCursor(opts: {
       }
     });
   };
-  const onLeave = () => { indicator.style.display = 'none'; };
-
-  const listenerOpts = opts.signal ? { signal: opts.signal } : undefined;
-  events.forEach((e) => window.addEventListener(e, updateCache, listenerOpts));
-  container.addEventListener('mousemove', onMove, listenerOpts);
-  container.addEventListener('mouseleave', onLeave, listenerOpts);
-
-  return () => {
-    events.forEach((e) => window.removeEventListener(e, updateCache));
-    container.removeEventListener('mousemove', onMove);
-    container.removeEventListener('mouseleave', onLeave);
+  const onLeave = () => {
+    if (pending !== undefined) cancelAnimationFrame(pending);
+    pending = undefined;
+    indicator.style.display = 'none';
   };
+
+  opts.signal.addEventListener('abort', onLeave, { once: true });
+  events.forEach((e) => window.addEventListener(e, updateCache, { signal: opts.signal }));
+  container.addEventListener('mousemove', onMove, { signal: opts.signal });
+  container.addEventListener('mouseleave', onLeave, { signal: opts.signal });
 }
 
 // Error overlay: left-edge inset-shadow + 45° diagonal stripe (two non-color
@@ -107,16 +105,14 @@ type ItemsWithStyle = Pick<FlameGraphItem, 'name' | 'hasErrors' | 'spanId'> & {
 };
 
 // Abort controllers keyed by renderAt to clean up listeners on re-init
-const abortControllers = new Map<string, AbortController>();
-function acquireSignal(key: string): AbortSignal {
-  abortControllers.get(key)?.abort();
+function acquireSignal(containerId: string): AbortSignal {
   const ac = new AbortController();
-  abortControllers.set(key, ac);
+  registerChartDisposer(containerId, () => ac.abort());
   return ac.signal;
 }
 
 function flameGraphChart(data: FlameGraphItem[], renderAt: string, colorsMap: Record<string, string>) {
-  const signal = acquireSignal('flame-' + renderAt);
+  const signal = acquireSignal('flame-graph-container-' + renderAt);
   const filterJson = (json: FlameGraphItem | FlameGraphItem[], id: string | null = null): FlameGraphItem[] => {
     if (id == null) {
       if (Array.isArray(json)) return json;
@@ -258,8 +254,9 @@ function flameGraphChart(data: FlameGraphItem[], renderAt: string, colorsMap: Re
   const timeElement = document.querySelector('#line-time-' + renderAt) as HTMLElement;
   const timeContainer = document.querySelector('#time-container-' + renderAt) as HTMLElement;
 
-  const redraw = () => flameGraph(fData, renderAt);
+  const redraw = () => { if (!signal.aborted) flameGraph(fData, renderAt); };
   const debouncedRedraw = debounce(redraw, 100);
+  signal.addEventListener('abort', debouncedRedraw.cancel, { once: true });
   RESIZE_EVENTS.forEach((e) => window.addEventListener(e, debouncedRedraw, { signal }));
 
   // Re-render when the tab radio reveals this panel and sends tab-visible
@@ -395,7 +392,7 @@ function waterFallGraphChart(renderAt: string, serviceColors: Record<string, str
   const container = document.querySelector('#waterfall-rows-' + renderAt);
   if (!container) return;
 
-  const signal = acquireSignal('waterfall-' + renderAt);
+  const signal = acquireSignal('waterfall-container-' + renderAt);
 
   // Parse bar data once from DOM attributes, pre-compute colors
   const barEls = container.querySelectorAll<HTMLElement>('[id^="waterfall-bar-"]');
@@ -477,6 +474,7 @@ function waterFallGraphChart(renderAt: string, serviceColors: Record<string, str
   };
 
   const fullRender = () => {
+    if (signal.aborted) return;
     generateTimeIntervals(maxDuration, 'waterfall-time-container-' + renderAt);
     renderGridlines();
     renderBars();
@@ -491,19 +489,18 @@ function waterFallGraphChart(renderAt: string, serviceColors: Record<string, str
   }
 
   const debouncedRender = debounce(fullRender, 150);
+  signal.addEventListener('abort', debouncedRender.cancel, { once: true });
   [...RESIZE_EVENTS, 'waterfallResize'].forEach((e) => window.addEventListener(e, debouncedRender, { signal }));
 
-  // Time cursor — no signal passed; cleanup via returned function to avoid signal lifecycle issues
+  // The cursor shares the render owner with the bars and ruler.
   const wfContainer = document.querySelector('#waterfall-container-' + renderAt) as HTMLElement;
   const wfIndicator = document.querySelector('#wf-time-indicator-' + renderAt) as HTMLElement;
   const wfTimeLabel = document.querySelector('#wf-time-label-' + renderAt) as HTMLElement;
   const wfTimeRuler = document.querySelector('#waterfall-time-container-' + renderAt) as HTMLElement;
   if (wfContainer && wfIndicator && wfTimeLabel && wfTimeRuler) {
-    const old = (wfContainer as any).__wfCursorCleanup as (() => void) | undefined;
-    if (old) old();
-    (wfContainer as any).__wfCursorCleanup = setupTimeCursor({
+    setupTimeCursor({
       container: wfContainer, indicator: wfIndicator, timeLabel: wfTimeLabel, ruler: wfTimeRuler,
-      maxDuration, boundingEl: wfTimeRuler, resizeEvents: [...RESIZE_EVENTS, 'waterfallResize'],
+      maxDuration, signal, boundingEl: wfTimeRuler, resizeEvents: [...RESIZE_EVENTS, 'waterfallResize'],
       indicatorLeft: (x) => wfTimeRuler.offsetLeft + x,
     });
   }

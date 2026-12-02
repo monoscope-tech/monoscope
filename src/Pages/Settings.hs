@@ -91,8 +91,9 @@ import Hasql.Interpolate qualified as HI
 import System.Logging qualified as Log
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 
-import BackgroundJobs (errorTrendChartUrl)
+import BackgroundJobs (errorTrendChartUrl, notifyPlanChange)
 import BackgroundJobs qualified as BJ
+import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Effectful.UUID qualified as UUIDEff
@@ -118,7 +119,7 @@ import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsContentTarget)
 import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), ResourceRow (..), callout_, connectionBadge_, copyField_, copySourceAttr_, dangerAction_, dialogTrigger_, disclosure_, emptyState_, formField_, formSelectFieldWith_, grantsTrial, headerRow_, keyboardActivateAttr_, localTimeFmt_, nativeDialog_, options_, paymentPlanPicker, resourceList_, sectionLabel_, settingsH2_, settingsSection_, tonePill_)
 import Pkg.Components.Table qualified as Table
-import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..))
+import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail (NotificationAlerts (..), sampleAlertByIssueTypeText, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendWhatsAppAlert)
 import Pkg.Prometheus qualified as Prom
@@ -180,7 +181,8 @@ storagePage pid = do
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
 brings3PostH pid s3Form = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  -- ...AtLeastMember: probes a tenant S3 endpoint (no SSRF guard) and stores creds; keep the demo guest out.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   let connectInfo =
         Minio.setCreds (Minio.CredentialValue (Minio.AccessKey s3Form.accessKey) (fromString $ toString s3Form.secretKey) Nothing)
@@ -200,7 +202,7 @@ brings3PostH pid s3Form = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -1004,10 +1006,10 @@ notificationsTestPostH pid TestForm{..} = do
   Log.logTrace "Sending test notification" (channel, pid, issueType)
 
   let projectUrl = urls.homeGet pid
-      issuesUrl = hostPath appCtx.env.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []
+      issuesUrl = hostPath appCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []
       testTemplate
         | Just mk <- lookup issueType [("runtime_exception", ET.runtimeErrorsEmail), ("escalating_errors", ET.escalatingErrorsEmail), ("regressed_errors", ET.regressedErrorsEmail), ("error_spike", ET.errorSpikesEmail)] =
-            mk project.title (hostPath appCtx.env.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
+            mk project.title (hostPath appCtx.config.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
         | otherwise = ET.anomalyEndpointEmail "Test User" project.title issuesUrl [ET.EndpointAlertRow "GET /api/v1/test" (Just "api.example.com") (Just "api-service") (Just "production")]
       sendTestEmail email = let (subj, html) = testTemplate; subj' = "[Test] " <> subj in sendRenderedEmail email subj' (ET.renderEmail subj' html)
 
@@ -1180,14 +1182,6 @@ verifyLemonSqueezySignature sigHeader payload secret =
   maybe False (BA.constEq (hmacSha256 secret payload)) $ rightToMaybe $ B16.decode $ encodeUtf8 sigHeader
 
 
--- | Email every member about a billing change; @mk@ renders from the project title and billing URL
--- (e.g. @ET.planDowngradedEmail reason@).
-notifyPlanChange :: (DB es, Notify.Notify :> es) => EnvConfig -> Projects.Project -> (Text -> Text -> (Text, Html ())) -> Eff es ()
-notifyPlanChange envCfg project mk = do
-  let (subj, html) = mk project.title (billingUrl envCfg.hostUrl project.id)
-  Projects.usersByProjectId project.id >>= traverse_ \u -> sendRenderedEmail (CI.original u.email) subj (ET.renderEmail subj html)
-
-
 -- | An HMAC under the empty key is anyone's to compute: an unset secret refuses every event.
 requireWebhookSecret :: Text -> Text -> ATBaseCtx ()
 requireWebhookSecret provider secret = when (T.null secret) do
@@ -1197,7 +1191,7 @@ requireWebhookSecret provider secret = when (T.null secret) do
 
 webhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 webhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
   requireWebhookSecret "lemon_squeezy" envConfig.lemonSqueezyWebhookSecret
   let secret = encodeUtf8 envConfig.lemonSqueezyWebhookSecret
       sigValid = maybe False (\h -> verifyLemonSqueezySignature h rawBody secret) sigHeaderM
@@ -1222,14 +1216,10 @@ webhookPostH sigHeaderM rawBody = do
       targetProject = maybe (pure Nothing) fst target
       downgrade reason = do
         case target of
-          Just (lookupProject, apply) ->
-            lookupProject >>= \case
-              Just project -> do
-                rows <- apply
-                when (rows == 0) $ Log.logAttention "LS downgrade touched 0 rows" (ids, reason)
-                when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (ids, rows)
-                Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
-              Nothing -> Log.logAttention "LS downgrade: no project for the event's order or subscription" (ids, dat.meta.eventName, reason)
+          Just (_, transition) -> do
+            rows <- Jobs.queuePlanChange (transition reason)
+            when (rows == 0) $ Log.logInfo "LS downgrade made no plan transition" (ids, reason)
+            when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (ids, rows)
           Nothing -> Log.logAttention "LS downgrade: event names no order or subscription" (dat.meta.eventName, reason)
         pure "downgraded"
       -- Created and upgrade events need the subscription object's item, order and plan.
@@ -1260,8 +1250,8 @@ webhookPostH sigHeaderM rawBody = do
         whenJustM (Projects.projectById pid) \project ->
           Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
       pure "subscription created"
-    Right LSSubscriptionCancelled -> downgrade "was cancelled"
-    Right LSSubscriptionExpired -> downgrade "has expired"
+    Right LSSubscriptionCancelled -> downgrade Projects.SubscriptionCancelled
+    Right LSSubscriptionExpired -> downgrade Projects.SubscriptionExpired
     -- Dunning retry: notify only, don't downgrade. Mirrors Stripe's invoice.payment_failed policy.
     -- subscription_expired/_cancelled will downgrade if retries ultimately fail.
     Right LSSubscriptionPaymentFailed -> do
@@ -1269,15 +1259,12 @@ webhookPostH sigHeaderM rawBody = do
         Notify.runNotifyProduction $ notifyPlanChange envConfig project ET.paymentFailedEmail
       Log.logAttention "LS subscription_payment_failed (no downgrade)" ids
       pure "payment failed notified"
-    Right LSSubscriptionPaused -> downgrade "was paused"
-    Right LSSubscriptionPaymentRefunded -> downgrade "payment refunded"
+    Right LSSubscriptionPaused -> downgrade Projects.SubscriptionPaused
+    Right LSSubscriptionPaymentRefunded -> downgrade Projects.PaymentRefunded
     Right (LSSubscriptionResumed; LSSubscriptionUnpaused; LSSubscriptionPaymentSuccess; LSSubscriptionPaymentRecovered; LSSubscriptionPlanChanged) -> withSubscription \subItem orderId plan -> do
-      rows <- Projects.upgradeToPaid orderId subItem.subscriptionId subItem.id (Projects.PlanName plan)
-      when (rows == 0) $ Log.logAttention "LS upgrade touched 0 rows" (show orderId :: Text, subItem.subscriptionId, plan)
+      rows <- Jobs.queuePlanChange $ Projects.upgradeToPaid orderId subItem.subscriptionId subItem.id (Projects.PlanName plan)
+      when (rows == 0) $ Log.logInfo "LS upgrade made no plan transition" (show orderId :: Text, subItem.subscriptionId, plan)
       when (rows > 1) $ Log.logAttention "LS upgrade touched multiple rows" (show orderId :: Text, rows)
-      Projects.projectBySubId (show subItem.subscriptionId) >>= \case
-        Just project -> Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
-        Nothing -> Log.logAttention "LS upgrade: no project for sub_id" (show orderId :: Text, subItem.subscriptionId, plan)
       pure "upgraded"
     Right LSSubscriptionUpdated -> do
       Log.logInfo "LS subscription_updated (no-op)" (ids, attrs.productName)
@@ -1751,7 +1738,7 @@ jsonField k = parseMaybe (AE.withObject "" (AE..: k))
 
 stripeWebhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 stripeWebhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
   requireWebhookSecret "stripe" envConfig.stripeWebhookSecret
   now <- Time.currentTime
   case sigHeaderM of
@@ -1772,7 +1759,7 @@ stripeWebhookPostH sigHeaderM rawBody = do
             handlers =
               [ ("checkout.session.completed", handleStripeCheckout envConfig)
               , ("checkout.session.async_payment_succeeded", handleStripeCheckout envConfig)
-              , ("customer.subscription.deleted", handleStripeDowngrade envConfig "subscription.deleted" "was cancelled")
+              , ("customer.subscription.deleted", handleStripeDowngrade "subscription.deleted" Projects.SubscriptionCancelled)
               , ("customer.subscription.updated", handleStripeSubUpdated envConfig)
               , ("invoice.payment_failed", handleStripePaymentFailed envConfig)
               , ("invoice.paid", handleStripeInvoicePaid envConfig)
@@ -1847,17 +1834,14 @@ handleStripeCheckout envConfig obj = do
       pure "missing fields"
 
 
--- | Shared body of subscription.deleted / .paused: downgrade by sub_id, then notify.
--- @event@ names the Stripe event in logs, @reason@ is the user-facing wording.
-handleStripeDowngrade :: EnvConfig -> Text -> Text -> AE.Value -> ATBaseCtx (Html ())
-handleStripeDowngrade envConfig event reason obj =
+-- | Commit a stored subscription's downgrade and its notice together.
+handleStripeDowngrade :: Text -> Projects.DowngradeReason -> AE.Value -> ATBaseCtx (Html ())
+handleStripeDowngrade event reason obj =
   case jsonField "id" obj :: Maybe Text of
     Just subId -> do
-      rows <- Projects.downgradeToFreeBySubId subId
-      when (rows == 0) $ Log.logAttention ("Stripe " <> event <> ": no project for sub_id") subId
+      rows <- Jobs.queuePlanChange $ Projects.downgradeToFreeBySubId subId reason
+      when (rows == 0) $ Log.logInfo ("Stripe " <> event <> ": no plan transition") subId
       when (rows > 1) $ Log.logAttention ("Stripe " <> event <> " touched multiple rows") (subId, rows)
-      whenJustM (Projects.projectBySubId subId) \project ->
-        Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
       pure $ toHtml $ T.replace "." " " event
     Nothing -> do
       Log.logAttention ("Stripe " <> event <> ": missing sub id") ()
@@ -1875,13 +1859,12 @@ handleStripeSubUpdated envConfig obj = do
   case (jsonField "id" obj :: Maybe Text, itemIdM) of
     (Just subId, Just itemId) -> do
       void $ Projects.updateSubItemIdBySubId itemId subId
-      whenJustM (Projects.projectBySubId subId) \project -> case (jsonField "status" obj :: Maybe Text, Projects.isFreeTier project.paymentPlan) of
-        (Just "unpaid", False) -> void $ handleStripeDowngrade envConfig "subscription.unpaid" "is unpaid" obj
-        (Just "paused", False) -> void $ handleStripeDowngrade envConfig "subscription.paused" "was paused" obj
-        (Just status, True) | status `elem` ["active", "trialing"] -> do
-          let plan = bool "GraduatedPricing" "SystemsPricing" ((item0 >>= jsonField "price" >>= jsonField "id") == Just envConfig.stripePriceIdByos)
-          void $ Projects.setPlanBySubId (Projects.PlanName plan) (Projects.SubItemId itemId) (Projects.SubId subId)
-          Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
+      case jsonField "status" obj :: Maybe Text of
+        Just "unpaid" -> void $ handleStripeDowngrade "subscription.unpaid" Projects.SubscriptionUnpaid obj
+        Just "paused" -> void $ handleStripeDowngrade "subscription.paused" Projects.SubscriptionPaused obj
+        Just status | status `elem` ["active", "trialing"] -> do
+          let plan = Projects.PlanName $ bool "GraduatedPricing" "SystemsPricing" ((item0 >>= jsonField "price" >>= jsonField "id") == Just envConfig.stripePriceIdByos)
+          void $ Jobs.queuePlanChange $ Projects.setPlanBySubId plan (Projects.SubItemId itemId) (Projects.SubId subId)
         _ -> pass
     ids -> Log.logAttention "Stripe subscription.updated missing sub_id or item_id" ids
   pure "subscription updated"

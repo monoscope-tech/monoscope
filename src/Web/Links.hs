@@ -47,8 +47,6 @@ module Web.Links (
   ProofRatingPost,
   proofRatingPath,
   proofMediaPath,
-  FixMediaGet,
-  fixMediaPath,
 ) where
 
 import Data.Aeson qualified as AE
@@ -420,7 +418,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , aiRoutineInstructionsPost :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> "instructions" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.RoutineInstructionsForm") :> Action 'POST (Opaque "AIThreads.PromptError") (Opaque "AIThreads.AIPage")
   , aiDockGet :: mode :- "p" :> ProjectId :> "ai" :> "dock" :> QueryParam "conversation" (UUIDId "conversation") :> QueryParam "seen" Int :> Header "HX-Current-URL" Text :> Get '[HTML] (RespHeaders (Opaque "AIThreads.CopilotDock"))
   , aiDockVisibilityPost :: mode :- "p" :> ProjectId :> "ai" :> "dock" :> Capture "conversation_id" (UUIDId "conversation") :> Capture "visibility" Issues.DockVisibility :> QueryParam "selected" (UUIDId "conversation") :> Post '[HTML] (RespHeaders (Opaque "AIThreads.CopilotDock"))
-  , aiDockBrowserPost :: mode :- "p" :> ProjectId :> "ai" :> "dock" :> "browser" :> Capture "run_id" (UUIDId "ai_routine_run") :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.BrowserAnswer") :> Post '[HTML] (RespHeaders NoContent)
+  , aiDockBrowserPost :: mode :- "p" :> ProjectId :> "ai" :> "dock" :> "browser" :> Capture "run_id" (UUIDId "ai_routine_run") :> QueryParam' '[Required] "revision" Int64 :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.BrowserAnswer") :> Post '[HTML] (RespHeaders NoContent)
   , aiDockPost :: mode :- "p" :> ProjectId :> "ai" :> "dock" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.CopilotForm") :> Action 'POST (Opaque "AIThreads.TurnError") (Opaque "AIThreads.CopilotDock")
   , aiThreadGet :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> QueryParam "doc" Issues.ArtifactKey :> Header "HX-Target" Text :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Html ())))
   , aiThreadsPost :: mode :- "p" :> ProjectId :> "ai" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.AIChatForm") :> Action 'POST (Opaque "AIThreads.NewThreadError") (Opaque "AIThreads.AIPage")
@@ -661,14 +659,6 @@ type ProofRatingPost = "p" :> ProjectId :> "reviews" :> Capture "review_id" (UUI
 
 proofRatingPath :: Projects.ProjectId -> UUIDId "pr_review" -> ImpactReviews.Rating -> Text -> Text
 proofRatingPath pid rid rating sig = safeLink' (("/" <>) . toUrlPiece) (Proxy @ProofRatingGet) (Proxy @ProofRatingGet) pid rid rating (Just sig)
-
-
--- | A verified fix's video or diagram, signed per asset so a pull request opened by the GitHub App can show it.
-type FixMediaGet = "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> "shared" :> Capture "asset" Artifacts.Asset :> QPT "sig" :> RawM
-
-
-fixMediaPath :: Projects.ProjectId -> UUIDId "issue_fix" -> Artifacts.Asset -> Text -> Text
-fixMediaPath pid fid asset sig = safeLink' (("/" <>) . toUrlPiece) (Proxy @FixMediaGet) (Proxy @FixMediaGet) pid fid asset (Just sig)
 
 
 proofMediaPath :: Projects.ProjectId -> UUIDId "pr_review" -> ImpactReviews.ProofFile -> Text -> Text

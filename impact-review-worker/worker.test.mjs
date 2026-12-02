@@ -3,7 +3,6 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -224,12 +223,10 @@ test('sandbox bridge loads its real SDK imports and answers without creating a V
 });
 
 
-test('resolving a guest evicts superseded untagged images only when no VM is live and survives concurrent resolves (2026-11-21: 8 kept, 105 GB)', async () => {
+test('resolving a guest preserves earlier resolutions and unregistered cached images', async () => {
   const root = await mkdtemp(join(tmpdir(), 'impact-image-store-'));
-  const socketPath = `/tmp/impact-sess-${randomUUID().slice(0, 8)}.sock`;
-  const env = { ...process.env, XDG_CACHE_HOME: join(root, 'cache') };
-  const objectsDir = join(root, 'cache', 'gondolin', 'images', 'objects');
-  let liveServer;
+  const env = { ...process.env, GONDOLIN_IMAGE_STORE: join(root, 'images'), GONDOLIN_SESSIONS_DIR: join(root, 'sessions') };
+  const objectsDir = join(root, 'images', 'objects');
   try {
     const makeGuest = async (buildId) => {
       const guest = join(root, buildId);
@@ -257,26 +254,13 @@ test('resolving a guest evicts superseded untagged images only when no VM is liv
     assert.equal((await resolveGuest(join(objectsDir, tagged))).buildId, tagged);
     assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, old].sort());
 
-    // A live Gondolin VM session blocks eviction so in-flight checkpoints/rebases keep their backing rootfs.
-    liveServer = createNetServer();
-    await new Promise((res) => liveServer.listen(socketPath, res));
-    const sessionsDir = join(root, 'cache', 'gondolin', 'sessions');
-    await mkdir(sessionsDir, { recursive: true });
-    await writeFile(join(sessionsDir, 'live.json'), JSON.stringify({ id: 'live', pid: process.pid, socketPath, createdAt: new Date().toISOString() }));
-    assert.equal((await resolveGuest(currentDir)).buildId, current);
-    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
-
-    // Once the live VM closes, concurrent Resolve calls both succeed and evict `old` while preserving tagged & .tmp entries.
-    await new Promise((res) => liveServer.close(res));
-    liveServer = null;
-    await rm(join(sessionsDir, 'live.json'), { force: true });
-    const [r1, r2] = await Promise.all([resolveGuest(currentDir), resolveGuest(currentDir)]);
-    assert.equal(r1.buildId, current);
+    // A resolved image can still be waiting for Create, or back a retained checkpoint.
+    // Concurrent resolution of another profile does not establish its release.
+    const [r1, r2] = await Promise.all([resolveGuest(oldDir), resolveGuest(currentDir)]);
+    assert.equal(r1.buildId, old);
     assert.equal(r2.buildId, current);
-    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current].sort());
+    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
   } finally {
-    if (liveServer) await new Promise((res) => liveServer.close(res));
-    await rm(socketPath, { force: true });
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -121,7 +121,7 @@ spec = around withTestResources $ describe "Issues" do
     traced <- errorIssue "SyntaxError" "JSON parse failed" "at parse (a.js:1)" Nothing (Just spanTrace) (Just "checkout") Nothing
     fmap fst . (.traceRef) <$> viewOf tr (IssuesPage.issueDetailGetH testPid traced (Just "true") Nothing Nothing Nothing Nothing) `shouldReturn` Just spanTrace
     let fetchTrace tr' t = call tr' $ Trace.traceH testPid t (Just frozenTime) Nothing Nothing (Just "true") Nothing
-        starved = tr{trATCtx = (tr.trATCtx){env = (tr.trATCtx.env){traceViewTimeoutSecs = 0}}}
+        starved = tr{trATCtx = (tr.trATCtx){config = (tr.trATCtx.config){traceViewTimeoutSecs = 0}}}
     fetchTrace tr spanTrace >>= \case Trace.TraceDetails{} -> pass; _ -> expectationFailure "default budget renders the trace"
     timedOut <- fetchTrace starved spanTrace
     missing <- fetchTrace tr "missing-trace"

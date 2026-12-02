@@ -1,5 +1,5 @@
 // <ai-browser-call data-tool data-args data-call data-answer>: a call the AI assistant made against
-// this tab. It runs once on arrival and posts its answer; the server then resumes the paused run.
+// this tab. Execution is owned per tab; its answer is retained until the server acknowledges it.
 // The answer is plain text the model reads, so the page is described as one control per line.
 
 const CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=switch]';
@@ -18,10 +18,9 @@ export function snapshot(): string {
   document.querySelectorAll('[data-ai-ref]').forEach(el => el.removeAttribute('data-ai-ref'));
   const lines = [`URL: ${location.pathname}${location.search}`, `Title: ${document.title}`];
   document.querySelectorAll<HTMLElement>('h1, h2, h3').forEach(h => visible(h) && label(h) && lines.push(`${h.tagName.toLowerCase()} ${label(h)}`));
-  let n = 0;
   document.querySelectorAll<HTMLElement>(CONTROLS).forEach(el => {
     if (!visible(el) || (el as HTMLButtonElement).disabled) return;
-    const ref = `r${++n}`;
+    const ref = `r${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
     el.dataset.aiRef = ref;
     const input = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? el : null;
     const kind = el.getAttribute('role') || (el instanceof HTMLInputElement ? `input ${el.type}` : el.tagName.toLowerCase());
@@ -70,30 +69,81 @@ const tools: Record<string, (args: Record<string, string>) => Promise<string>> =
   },
 };
 
-// A reload re-renders a call that is still pending; it must not click twice.
-const seen = (call: string) => {
+type SavedCall = { kind: 'started' } | { kind: 'ready'; result: string } | { kind: 'answered' };
+type CallState = SavedCall | { kind: 'unseen' } | { kind: 'unavailable' };
+
+const loadCall = (key: string, call: string): CallState => {
   try {
-    const done = sessionStorage.getItem(`ai-browser-call:${call}`) !== null;
-    sessionStorage.setItem(`ai-browser-call:${call}`, '');
-    return done;
-  } catch {
-    return false;
-  }
+    const raw = sessionStorage.getItem(key);
+    if (raw === null) return { kind: sessionStorage.getItem(`ai-browser-call:${call}`) === null ? 'unseen' : 'started' };
+    const value: unknown = JSON.parse(raw);
+    if (value !== null && typeof value === 'object' && 'kind' in value) {
+      if (value.kind === 'started' || value.kind === 'answered') return { kind: value.kind };
+      if (value.kind === 'ready' && 'result' in value && typeof value.result === 'string') return { kind: 'ready', result: value.result };
+    }
+  } catch { /* Unknown persisted state must never authorize another click. */ }
+  return { kind: 'unavailable' };
 };
 
-class AiBrowserCall extends HTMLElement {
-  async connectedCallback() {
-    const { tool = '', args = '{}', call = '', answer = '' } = this.dataset;
-    if (!call || seen(call)) return;
-    let result: string;
+const saveCall = (key: string, state: SavedCall): boolean => {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(state));
+    return true;
+  } catch { return false; }
+};
+
+async function runCall(key: string, call: string, answer: string, tool: string, args: string) {
+  const state = loadCall(key, call);
+  const storageError = 'Error: Session storage is unavailable. The browser action was not repeated.';
+  let result: string;
+  switch (state.kind) {
+    case 'answered': return;
+    case 'ready': result = state.result; break;
+    case 'started': result = 'Error: The page reloaded before the browser action returned its answer. It may have completed. Read the page again before another action.'; break;
+    case 'unavailable': result = storageError; break;
+    case 'unseen':
+      if (!saveCall(key, { kind: 'started' })) { result = storageError; break; }
+      try {
+        const run = tools[tool];
+        if (!run) throw new Error(`Unknown browser tool ${tool}`);
+        result = await run(JSON.parse(args));
+      } catch (e) {
+        result = `Error: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      break;
+    default: return state satisfies never;
+  }
+  saveCall(key, { kind: 'ready', result });
+  for (;;) {
+    let delay = 1000;
     try {
-      const run = tools[tool];
-      if (!run) throw new Error(`Unknown browser tool ${tool}`);
-      result = await run(JSON.parse(args));
-    } catch (e) {
-      result = `Error: ${e instanceof Error ? e.message : String(e)}`;
+      const response = await fetch(answer, { method: 'POST', body: new URLSearchParams({ call, result }), signal: AbortSignal.timeout(10_000) });
+      if (response.redirected) return;
+      if (response.ok) { saveCall(key, { kind: 'answered' }); return; }
+      if (response.status < 500 && response.status !== 408 && response.status !== 429) return;
+      const retryAfter = response.headers.get('Retry-After');
+      if (retryAfter !== null) {
+        const seconds = Number(retryAfter);
+        const requested = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+        if (Number.isFinite(requested)) delay = Math.max(1000, Math.min(2_147_483_647, requested));
+      }
+    } catch { /* Keep the result until the answer endpoint acknowledges it. */ }
+    await sleep(delay);
+  }
+}
+
+// A click can replace its own element. The call owns execution and delivery across those mounts.
+const activeCalls = new Map<string, Promise<void>>();
+
+class AiBrowserCall extends HTMLElement {
+  connectedCallback() {
+    const { tool = '', args = '{}', call = '', answer = '' } = this.dataset;
+    if (!call || !answer) return;
+    const key = `ai-browser-call:${JSON.stringify([answer, call])}`;
+    if (!activeCalls.has(key)) {
+      const task = Promise.resolve().then(() => runCall(key, call, answer, tool, args)).finally(() => activeCalls.delete(key));
+      activeCalls.set(key, task);
     }
-    await fetch(answer, { method: 'POST', body: new URLSearchParams({ call, result }) });
   }
 }
 

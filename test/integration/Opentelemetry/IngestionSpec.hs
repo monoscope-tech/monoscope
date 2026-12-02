@@ -10,6 +10,7 @@ import Control.Exception (ErrorCall (..), evaluate)
 import Control.Lens ((%~), (.~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson.Lens qualified as AEL
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
@@ -29,15 +30,18 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (Query, execute_)
 import Effectful (Eff, IOE, (:>))
-import Effectful.Dispatch.Dynamic (interpret)
-import Effectful.Error.Static (runErrorNoCallStack)
+import Effectful.Concurrent.Async (concurrently)
+import Effectful.Dispatch.Dynamic (interpose, interpret, passthrough)
+import Effectful.Error.Static (catchError, runErrorNoCallStack, throwError)
 import Hasql.Errors qualified as HE
 import Hasql.Interpolate qualified as HI
 import Hasql.Pool qualified as HP
 import Kafka.Consumer qualified as K
+import Kafka.Effectful qualified as KE
 import Kafka.Effectful.Consumer.Effect (KafkaConsumer (..))
 import Kafka.Effectful.Producer.Effect (KafkaProducer (..))
 import Kafka.Producer qualified as KP
+import Ki qualified
 import Log qualified as LogBase
 import Log.Backend.LogList qualified as LogList
 import Log.Data (LogMessage (..))
@@ -77,6 +81,8 @@ import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude.Unsafe qualified as Unsafe
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
+import System.IO qualified as IO
+import System.Process.Typed qualified as Process
 import System.Timeout (timeout)
 import System.Types (ATBackgroundCtx, runBackground)
 import UnliftIO.Async (Async, race_, wait, withAsync)
@@ -224,13 +230,16 @@ spec = do
       void $ OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ createOtelLogAtTime k1 ["bulk-8.1/" <> show i | i <- [1 .. 2000 :: Int]] frozenTime)
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND body::text LIKE '%bulk-8.1/%' |] (Only pid) `shouldReturn` (2000 :: Int)
 
-    it "GRPC_HOSTS opens one OTLP listener per address, so IPv4 and IPv6 clients both connect" \tr -> do
-      let hosts = ["127.0.0.1", "::1"] :: [String]
-          ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = toText <$> hosts, grpcPort = 14317}}
-          connects host = do
-            addr : _ <- toList <$> NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just "14317")
-            isRight <$> try @_ @SomeException (bracket (NS.openSocket addr) NS.close (`NS.connect` NS.addrAddress addr))
-      withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
+    it "GRPC_HOSTS opens IPv4 and IPv6 listeners and stopping the receiver retires its periodic logger" \tr -> Ki.scoped \scope -> do
+      for_ [Nothing, Just scope] \backgroundScope -> do
+        let hosts = ["127.0.0.1", "::1"] :: [String]
+            ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = toText <$> hosts, grpcPort = 14317}, backgroundScope}
+            connects host = do
+              addr : _ <- toList <$> NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just "14317")
+              isRight <$> try @_ @SomeException (bracket (NS.openSocket addr) NS.close (`NS.connect` NS.addrAddress addr))
+        withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
+        timeout 500000 (OtlpServer.runServer tr.trLogger ctx{config = ctx.config{grpcHosts = []}} tr.trTracerProvider) `shouldReturn` Just ()
+        timeout 500000 (atomically $ Ki.awaitAll scope) `shouldReturn` Just ()
     it "HTTP credentials: header-only exports persist, keyed siblings stay isolated, and resource keys retain precedence" \tr -> do
       pid <- createTestProject tr "otlp-http-credentials"
       other <- createTestProject tr "otlp-http-other"
@@ -261,7 +270,7 @@ spec = do
               %~ (\resources -> resources <> map (PLF.resource .~ uncredentialed) resources)
           siblingTraces =
             createOtelSpanAtTime key "abc124" "def457" Nothing "GET /resource-only" frozenTime
-              & TSF.resourceSpans
+            & TSF.resourceSpans
               . traverse
               . PTF.resource
               .~ mkResource key [mkAttr "service.name" siblingService]
@@ -561,8 +570,8 @@ spec = do
                        )
 
     it "standard OTel spans: SDK conventions normalised, outgoing summaries name their host, methods recovered, endpoints keyed without hosts, routes shared across a batch, one row per export" \tr -> do
-      clearTelemetry tr testPid
-      apiKey <- createTestAPIKey tr testPid "std-otel"
+      pid <- createTestProject tr "standard-otel"
+      apiKey <- createTestAPIKey tr pid "std-otel"
       let export kind name attrs resource = do
             trId <- show <$> UUIDV4.nextRandom
             spanId' <- show <$> UUIDV4.nextRandom
@@ -571,7 +580,7 @@ spec = do
           stdSpan name method path status host =
             export PT.Span'SPAN_KIND_SERVER name [mkAttr "http.request.method" method, mkAttr "http.response.status_code" (show (status :: Int)), mkAttr "url.path" path, mkAttr "server.address" host] (mkResource apiKey [mkAttr "telemetry.sdk.name" "opentelemetry", mkAttr "telemetry.sdk.language" "nodejs"])
           countWhere :: Query -> Text -> IO Int
-          countWhere q v = telemetryDbOne tr q (testPid, v)
+          countWhere q v = telemetryDbOne tr q (pid, v)
       for_
         ( [ ("java", PT.Span'SPAN_KIND_SERVER, [mkAttr "http.method" "GET", mkAttr "http.target" "/orders/42?expand=true", mkAttr "net.host.name" "api.java.test", mkAttr "http.route" "/orders/{id}"], "/orders/42", "api.java.test", "GET", "/orders/{id}")
           , ("python", PT.Span'SPAN_KIND_SERVER, [mkAttr "http.request.method" "GET", mkAttr "url.path" "/orders/43", mkAttr "server.address" "api.python.test"], "/orders/43", "api.python.test", "GET", "/orders/{number}")
@@ -587,15 +596,15 @@ spec = do
             tr
             [sql| SELECT attributes___url___path, attributes___http___route, attributes___server___address, attributes___http___request___method, attributes->'monoscope'->'endpoint'->>'route'
                            FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |]
-            (testPid, language <> " HTTP")
+            (pid, language <> " HTTP")
             `shouldReturn` [(Just path, Just endpointPath, Just host, Just method, Just endpointPath)]
           -- Outgoing summaries name the called host, so the provider is visible in the list row.
-          summary <- telemetryDbOne tr [sql| SELECT summary FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (testPid, language <> " HTTP")
+          summary <- telemetryDbOne tr [sql| SELECT summary FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (pid, language <> " HTTP")
           V.elem ("host;neutral⇒" <> host) summary `shouldBe` (kind == PT.Span'SPAN_KIND_CLIENT)
       -- A missing method is recovered from the span name, never assumed to be GET.
       for_ ([("POST /orders/{id}", "POST", "/orders/{id}", True, True), ("HTTP /orders/{id}", "_OTHER", "/orders/{id}", True, True), ("HTTP /orders/42", "_OTHER", "/orders/{number}", False, True), ("PATCH /orders/{id}", "PATCH", "/orders/{id}", False, False)] :: [(Text, Text, Text, Bool, Bool)]) \(name, method, endpointRoute, hasRoute, hasPath) -> do
         export PT.Span'SPAN_KIND_SERVER name ([mkAttr "url.path" "/orders/42" | hasPath] <> [mkAttr "http.route" "/orders/{id}" | hasRoute]) (mkResource apiKey [])
-        telemetryDbQuery tr [sql| SELECT attributes___http___request___method, attributes___http___route FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (testPid, name)
+        telemetryDbQuery tr [sql| SELECT attributes___http___request___method, attributes___http___route FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (pid, name)
           `shouldReturn` [(Just method, Just endpointRoute)]
       -- #631 re-keyed every endpoint of a project whose server spans carry no host, and minted
       -- `_OTHER` endpoints for Express middleware and browser documentFetch spans.
@@ -618,10 +627,10 @@ spec = do
       export PT.Span'SPAN_KIND_SERVER "db.query" [] (mkResource apiKey [])
       -- A batch shares a span's declared route with its unrouted siblings, in either order.
       let storesPath = "/api/stores/6a42926ba6838426a09a58c0/business-hours"
-          declared = route "/api/stores/:id/business-hours" storesPath frozenTime
-          unrouted = route "" storesPath frozenTime
-          caches = one (testPid, Projects.defaultProjectCache)
-          storesHash = toXXHash $ testPid.toText <> "GET" <> "/api/stores/{id}/business-hours"
+          declared = (route "/api/stores/:id/business-hours" storesPath frozenTime){Telemetry.project_id = pid.toText}
+          unrouted = (route "" storesPath frozenTime){Telemetry.project_id = pid.toText}
+          caches = one (pid, Projects.defaultProjectCache)
+          storesHash = toXXHash $ pid.toText <> "GET" <> "/api/stores/{id}/business-hours"
           canonical = "/api/stores/{id}/business-hours" :: Text
       for_ ([[declared, unrouted], [unrouted, declared]] :: [[Telemetry.OtelLogsAndSpans]]) \spans -> V.map (.hashes) (stampHashesAtIngest caches $ V.fromList spans) `shouldBe` V.replicate 2 (Just $ V.singleton storesHash)
       let stamped = stampHashesAtIngest caches $ V.fromList [unrouted, declared]
@@ -632,49 +641,51 @@ spec = do
       runTestBg frozenTime tr $ Telemetry.handOffBatches tr.trATCtx.extractionWorker caches stamped
       drainExtractionWorker tr
       let endpointsLike :: Text -> IO [(Text, Text, Text)]
-          endpointsLike p = dbQuery tr [sql| SELECT method, host, url_path FROM apis.endpoints WHERE project_id = ? AND url_path LIKE ? ORDER BY url_path |] (testPid, p)
+          endpointsLike p = dbQuery tr [sql| SELECT method, host, url_path FROM apis.endpoints WHERE project_id = ? AND url_path LIKE ? ORDER BY url_path |] (pid, p)
       endpointsLike "/identity%" `shouldReturn` [("POST", "identity-svc", "/identity/login")]
-      telemetryDbQuery tr [sql| SELECT attributes___server___address FROM otel_logs_and_spans WHERE project_id = ? AND name IN ('POST', 'request handler - /identity/:id') ORDER BY name |] (Only testPid)
+      telemetryDbQuery tr [sql| SELECT attributes___server___address FROM otel_logs_and_spans WHERE project_id = ? AND name IN ('POST', 'request handler - /identity/:id') ORDER BY name |] (Only pid)
         `shouldReturn` replicate 2 (Only (Just ("identity-svc" :: Text)))
       map (\(_, _, p) -> p)
-        <$> dbQuery @_ @(Text, Text, Text) tr [sql| SELECT method, host, url_path FROM apis.endpoints WHERE project_id = ? AND host = 'orders.example.com' ORDER BY url_path |] (Only testPid)
+        <$> dbQuery @_ @(Text, Text, Text) tr [sql| SELECT method, host, url_path FROM apis.endpoints WHERE project_id = ? AND host = 'orders.example.com' ORDER BY url_path |] (Only pid)
         `shouldReturn` ["/api/orders/{number}", "/api/payments"]
-      dbQuery tr [sql| SELECT url_path FROM apis.endpoints WHERE project_id = ? AND host = 'admin.example.com' |] (Only testPid) `shouldReturn` [Only ("/admin/companies/{uuid}/employee-details" :: Text)]
-      dbQuery tr [sql| SELECT url_path, hash FROM apis.endpoints WHERE project_id = ? AND url_path LIKE '/api/stores%' |] (Only testPid) `shouldReturn` [(canonical, storesHash)]
+      dbQuery tr [sql| SELECT url_path FROM apis.endpoints WHERE project_id = ? AND host = 'admin.example.com' |] (Only pid) `shouldReturn` [Only ("/admin/companies/{uuid}/employee-details" :: Text)]
+      dbQuery tr [sql| SELECT url_path, hash FROM apis.endpoints WHERE project_id = ? AND url_path LIKE '/api/stores%' |] (Only pid) `shouldReturn` [(canonical, storesHash)]
       -- Standard spans keep their names (not renamed to monoscope.http); SDK HTTP spans are;
       -- non-HTTP spans are not. With no real TimeFusion, WriteBoth once inserted every span twice.
       countWhere [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] `traverse` ["GET /api/users", "GET /health", "monoscope.http", "db.query"] `shouldReturn` [1, 1, 1, 1]
       countWhere [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND attributes___server___address = ? |] "nodup.example.com" `shouldReturn` 1
       -- A single-span trace reports its own duration (the end-time fold once ignored the first span).
-      trId <- telemetryDbOne tr [sql| SELECT context___trace_id FROM otel_logs_and_spans WHERE project_id = ? AND name = 'db.query' |] (Only testPid)
-      details <- runTestBg frozenTime tr $ Telemetry.getTraceDetails testPid trId (Just frozenTime) frozenTime
+      trId <- telemetryDbOne tr [sql| SELECT context___trace_id FROM otel_logs_and_spans WHERE project_id = ? AND name = 'db.query' |] (Only pid)
+      details <- runTestBg frozenTime tr $ Telemetry.getTraceDetails pid trId (Just frozenTime) frozenTime
       fmap (\(t, ss) -> (t.traceDurationNs > 0, length ss)) details `shouldBe` Just (True, 1)
 
     it "SDK request messages: acked, secrets redacted before storage, hashes and routes stamped at ingest, endpoints minted" \tr -> do
-      clearTelemetry tr testPid
+      pid <- createTestProject tr "sdk-request-messages"
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
-      let encoded = toStrict . AE.encode . Unsafe.fromJust . convert
+      let scoped value = value & AEL.key "project_id" .~ AE.toJSON pid
+          encoded = toStrict . AE.encode . Unsafe.fromJust . convert
           process msgs = runTestBg frozenTime tr (processMessages msgs HM.empty)
           acks msgs = process msgs >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
       -- Hashes once arrived only via the extraction worker's UPDATE, minting a duplicate row
       -- version per span in TimeFusion's merge-on-read store; rows carry them before any job runs.
-      acks [("m1", encoded $ testRequestMsgs.reqMsg1 nowTxt)] `shouldReturn` ["m1"]
-      telemetryDbQuery tr [sql| SELECT array_to_string(hashes, ',') FROM otel_logs_and_spans WHERE project_id = ? |] (Only testPid) `shouldReturn` [Only (toXXHash $ testPid.toText <> "172.31.29.11" <> "GET" <> "/")]
-      telemetryDbQuery tr [sql| SELECT attributes___http___route, attributes->'monoscope'->'endpoint'->>'route' FROM otel_logs_and_spans WHERE project_id = ? |] (Only testPid) `shouldReturn` [(Just "/" :: Maybe Text, Just "/" :: Maybe Text)]
+      acks [("m1", encoded $ scoped $ testRequestMsgs.reqMsg1 nowTxt)] `shouldReturn` ["m1"]
+      telemetryDbQuery tr [sql| SELECT array_to_string(hashes, ',') FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` [Only (toXXHash $ pid.toText <> "172.31.29.11" <> "GET" <> "/")]
+      telemetryDbQuery tr [sql| SELECT attributes___http___route, attributes->'monoscope'->'endpoint'->>'route' FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` [(Just "/" :: Maybe Text, Just "/" :: Maybe Text)]
       let secret = "Bearer must-not-reach-storage" :: Text
-          withSecret = case testRequestMsgs.reqMsg1 nowTxt of
+          withSecret = case scoped (testRequestMsgs.reqMsg1 nowTxt) of
             AE.Object fields -> AE.Object $ KM.insert "request_headers" (AE.object ["authorization" AE..= ([secret] :: [Text])]) fields
             value -> value
       acks [("redaction", toStrict $ AE.encode withSecret)] `shouldReturn` ["redaction"]
-      telemetryDbQuery tr [sql| SELECT attributes->'http'->'request'->'headers'->>'authorization', attributes::text LIKE ? FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'http'->'request'->'headers'->>'authorization' IS NOT NULL |] ("%" <> secret <> "%", testPid)
+      telemetryDbQuery tr [sql| SELECT attributes->'http'->'request'->'headers'->>'authorization', attributes::text LIKE ? FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'http'->'request'->'headers'->>'authorization' IS NOT NULL |] ("%" <> secret <> "%", pid)
         `shouldReturn` [("[\"[REDACTED]\"]" :: Text, False)]
-      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND attributes::text LIKE ? |] (testPid, "%" <> secret <> "%") `shouldReturn` (0 :: Int)
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND attributes::text LIKE ? |] (pid, "%" <> secret <> "%") `shouldReturn` (0 :: Int)
       let rawMsg = "{\"duration\":737639,\"host\":\"3.228.92.161\",\"method\":\"POST\",\"path_params\":{\"0\":\"/service/extension/backup/mboximport\"},\"project_id\":\"00000000-0000-0000-0000-000000000000\",\"proto_minor\":1,\"proto_major\":1,\"query_params\":{\"account-name\":[\"admin\"],\"account-status\":[\"1\"],\"ow\":[\"cmd\"]},\"raw_url\":\"/service/extension/backup/mboximport?account-name=admin&account-status=1&ow=cmd\",\"referer\":\"\",\"request_body\":\"e30=\",\"request_headers\":{\"connection\":[\"upgrade\"],\"host\":[\"3.228.92.161\"],\"x-real-ip\":[\"172.31.5.55\"],\"x-forwarded-for\":[\"138.199.34.206, 172.31.5.55\"],\"content-length\":[\"716\"],\"x-forwarded-proto\":[\"http\"],\"x-forwarded-port\":[\"80\"],\"x-amzn-trace-id\":[\"Root=1-65e01ff0-22108e1659ac458930d6e9b0\"],\"user-agent\":[\"Mozilla/5.0 (Windows NT 6.3; Win64; x64; rv:92.0) Gecko/20100101 Firefox/92.0\"],\"accept-encoding\":[\"gzip, deflate\"],\"content-type\":[\"application/x-www-form-urlencoded\"]},\"response_body\":\"Tm90IEZvdW5k\",\"response_headers\":{\"x-powered-by\":[\"Express\"],\"vary\":[\"Origin\"],\"access-control-allow-credentials\":[\"true\"],\"content-type\":[\"text/html; charset=utf-8\"],\"content-length\":[\"9\"],\"etag\":[\"W/\\\"9-0gXL1ngzMqISxa6S1zx3F4wtLyg\\\"\"]},\"sdk_type\":\"JsExpress\",\"status_code\":404,\"timestamp\":\"" <> nowTxt <> "\",\"url_path\":\"/service/extension/backup/mboximport\",\"errors\":[],\"tags\":[],\"msg_id\":\"fdadc75d-5710-49cd-adfd-2d7547c9ab17\"}"
-      acks [("raw", encodeUtf8 rawMsg)] `shouldReturn` ["raw"]
-      acks [("m1", encoded $ testRequestMsgs.reqMsg1 nowTxt), ("m2", encoded $ testRequestMsgs.reqMsg2 nowTxt)] `shouldReturn` ["m1", "m2"]
+      rawValue <- either fail pure $ AE.eitherDecodeStrict' (encodeUtf8 rawMsg)
+      acks [("raw", toStrict $ AE.encode $ scoped rawValue)] `shouldReturn` ["raw"]
+      acks [("m1", encoded $ scoped $ testRequestMsgs.reqMsg1 nowTxt), ("m2", encoded $ scoped $ testRequestMsgs.reqMsg2 nowTxt)] `shouldReturn` ["m1", "m2"]
       drainExtractionWorker tr
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
-      endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats testPid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
+      endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
       sort (V.toList $ (.urlPath) <$> endpoints) `shouldBe` ["/", "/api/v1/user/login"]
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
@@ -859,6 +870,122 @@ spec = do
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
 
+    it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
+      reports <- newTVarIO ([] :: [KP.DeliveryReport])
+      let props =
+            KP.brokersList [K.BrokerAddress "127.0.0.1:1"]
+              <> KP.extraProp "delivery.timeout.ms" "300"
+              <> KP.extraProp "request.timeout.ms" "100"
+              <> KP.extraProp "linger.ms" "0"
+              <> KP.logLevel KP.KafkaLogEmerg
+              <> KP.setCallback (KP.deliveryCallback (\report -> atomically $ modifyTVar' reports (report :)))
+          acquire = either throwIO pure =<< KP.newProducer props
+          record = KP.ProducerRecord (K.TopicName "native-delivery-regression") KP.UnassignedPartition Nothing (Just "payload") (K.headersFromList [])
+      bracket acquire KP.closeProducer \producer -> do
+        outcome <- timeout 5_000_000
+          $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+          $ runErrorNoCallStack @K.KafkaError
+          $ Queue.runKafkaProducerWith (pure producer)
+          $ do
+            KE.produceMessage record
+            let failed = (False <$ KE.flushProducer) `catchError` (\_ (_ :: K.KafkaError) -> pure True)
+            outcomes <- concurrently failed failed
+            liftIO $ outcomes `shouldBe` (True, True)
+            KE.flushProducer
+        observed <- timeout 1_000_000 $ atomically do
+          received <- readTVar reports
+          check $ not (null received)
+          pure received
+        observed `shouldSatisfy` maybe False (any (\case KP.DeliveryFailure{} -> True; KP.NoMessageError{} -> True; _ -> False))
+        outcome `shouldSatisfy` maybe False isLeft
+        fresh <-
+          timeout 5_000_000
+            $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ Queue.runKafkaProducerWith (pure producer) KE.flushProducer
+        fresh `shouldBe` Just (Right ())
+
+    it "parkingReplay_failedDeliveryDoesNotCommitAndHealthyRetryPreservesPayload" \tr -> do
+      let dlq = "parking-delivery-regression"
+          parking = Queue.parkingTopicFor dlq
+      Process.withProcessTerm (Process.setStdin Process.createPipe $ Process.setStdout Process.createPipe $ Process.proc "python3" ["test/fixtures/kafka-delivery-broker.py", toString parking, toString dlq]) \broker -> do
+        address <- toText <$> IO.hGetLine (Process.getStdout broker)
+        let props = K.brokersList [K.BrokerAddress address] <> K.groupId (K.ConsumerGroupId "parking-delivery-regression") <> K.logLevel K.KafkaLogEmerg <> K.noAutoCommit <> K.extraProp "session.timeout.ms" "6000" <> K.extraProp "heartbeat.interval.ms" "1000"
+            withConsumer :: Text -> (K.KafkaConsumer -> IO a) -> IO a
+            withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify")) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
+            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 5000) [(K.TopicName parking, K.PartitionId 0)])
+            control command = do
+              IO.hPutStrLn (Process.getStdin broker) command
+              IO.hFlush $ Process.getStdin broker
+              IO.hGetLine (Process.getStdout broker) `shouldReturn` "ok"
+            run producer cap = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ runErrorNoCallStack @K.KafkaError $ Queue.runParkingReplayWith (pure producer) props dlq cap
+            headers = K.headersFromList [("monoscope-attempt-count", "9"), ("monoscope-next-due-at", "future"), ("monoscope-poison-reason", "old failure"), ("kept", "value")]
+            record value = KP.ProducerRecord (K.TopicName parking) (KP.SpecifiedPartition 0) (Just "key") (Just value) headers
+            publish value = bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
+              KP.produceMessage producer (record value) `shouldReturn` Nothing
+              KP.flushProducer producer
+        bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
+          publish "first"
+          control "fail"
+          outcome <- timeout 20_000_000 (run producer 1)
+          committed `shouldReturn` [K.PartitionOffsetInvalid]
+          outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
+          control "allow"
+          publish "second"
+          timeout 20_000_000 (run producer 2) `shouldReturn` Just (Right 2)
+          committed `shouldReturn` [K.PartitionOffset 2]
+          withConsumer dlq \consumer -> do
+            messages <- replicateM 2 $ either throwIO pure =<< K.pollMessage consumer (K.Timeout 10000)
+            map (.crValue) messages `shouldBe` [Just "first", Just "second"]
+            for_ messages \message -> do
+              message.crKey `shouldBe` Just "key"
+              let actual = K.headersToList message.crHeaders
+              L.lookup "kept" actual `shouldBe` Just "value"
+              filter ((`elem` ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]) . fst) actual `shouldBe` []
+
+    it "native Kafka delivery: broker success permits repeated flushes" \tr -> do
+      let props = KP.extraProp "test.mock.num.brokers" "1" <> KP.extraProp "message.max.bytes" "1000" <> KP.logLevel KP.KafkaLogEmerg
+          acquire = either throwIO pure =<< KP.newProducer props
+          record = KP.ProducerRecord (K.TopicName "native-delivery-success") KP.UnassignedPartition Nothing (Just "payload") (K.headersFromList [])
+      bracket acquire KP.closeProducer \producer -> do
+        outcome <-
+          timeout 5_000_000
+            $ runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ Queue.runKafkaProducerWith (pure producer)
+            $ do
+              rejected <- (False <$ KE.produceMessage record{KP.prValue = Just $ BS.replicate 2000 0}) `catchError` (\_ (_ :: K.KafkaError) -> pure True)
+              liftIO $ rejected `shouldBe` True
+              KE.produceMessage record >> KE.flushProducer >> KE.flushProducer
+        outcome `shouldBe` Just (Right ())
+
+    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored or dropped messages" \tr -> do
+      broker <- newTVarIO emptyBroker
+      let messages = [("source-ack", "poison bytes")]
+          poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
+          unavailable = K.KafkaBadSpecification "delivery unavailable"
+          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ runMockProducer broker
+            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
+                FlushProducer | failFlush -> throwError unavailable
+                other -> passthrough handlerEnv other)
+            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          delivered expected = do
+            afterBatch <- readTVarIO broker
+            (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
+      settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
+      delivered 1
+      -- Neither a stored batch nor an intentional drop depends on a Kafka connection.
+      settle True mempty (Right $ Right (["source-ack"], [])) `shouldReturn` Right ["source-ack"]
+      settle True (one ("monoscope-attempt-count", "3")) (poison Telemetry.deadIdentityReason) `shouldReturn` Right ["source-ack"]
+      delivered 1
+      settle True mempty (poison "invalid payload") `shouldReturn` Left unavailable
+      (length . (.pending) <$> readTVarIO broker) `shouldReturn` 1
+      -- A retry can duplicate the DLQ copy, but never release an unconfirmed source ack.
+      settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
+      delivered 3
+
     it "kafka polling: a count-based poll is bounded by bytes, an oversized record is admitted alone, the count limit holds, nothing is committed" \tr -> do
       let poll bVar n = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer ["otlp_logs"] bVar $ Queue.pollKafkaBatch n
           seeded n value hdrs = newTVarIO $ appendRecords "otlp_logs" hdrs (replicate n value) emptyBroker
@@ -870,15 +997,17 @@ spec = do
         fmap length <$> poll bVar countLimit `shouldReturn` Right expected
         (Map.lookup ("otlp_logs", 0) . (.cursor) <$> readTVarIO bVar) `shouldReturn` Just expected
 
-    it "kafka commits: contiguous watermark, DLQ flushed before commit, no-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
+    it "kafka commits: contiguous watermark, DLQ flushed before commit, incomplete-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
       let committedTo n bVar = readTVar bVar >>= \b -> check (Map.lookup ("otlp_logs", 0) b.committed == Just n)
           ackAll tuples _ = pure (Right (map fst tuples, []))
           seeded = newTVarIO $ appendRecords "otlp_logs" (K.headersFromList []) (offsets [0 .. 4]) emptyBroker
       bVar <- seeded
-      receivedVar <- newTVarIO ([] :: [ByteString])
-      (b, spans) <- withCapturedSpans \tp -> drive tr{trTracerProvider = tp} bVar ["otlp_logs"] Queue.KafkaPrimary (\tuples attrs -> atomically (modifyTVar' receivedVar (<> map snd tuples)) >> ackAll tuples attrs) (committedTo 5 bVar)
+      receivedVar <- newTVarIO ([] :: [(Text, ByteString)])
+      (b, spans) <- withCapturedSpans \tp -> drive tr{trTracerProvider = tp} bVar ["otlp_logs"] Queue.KafkaPrimary (\tuples attrs -> atomically (modifyTVar' receivedVar (<> tuples)) >> ackAll tuples attrs) (committedTo 5 bVar)
       [(k, textAttr h "messaging.system", textAttr h "messaging.destination.name") | (k, h) <- spans, hotName h == "kafka.process_batch"] `shouldSatisfy` \bs -> not (null bs) && all (== (Consumer, Just "kafka", Just "otlp_logs")) bs
-      sort <$> readTVarIO receivedVar `shouldReturn` sort (map (encodeUtf8 . show) [0 .. 4 :: Int64])
+      received <- readTVarIO receivedVar
+      sort (map snd received) `shouldBe` sort (map (encodeUtf8 . show) [0 .. 4 :: Int64])
+      length (ordNub $ map fst received) `shouldBe` length received
       Map.lookup ("otlp_logs", 0) b.committed `shouldBe` Just 5
       -- Every record poisoned: the DLQ records become durable (leave `pending`) only when the
       -- committer flushes, right before it commits. Without the gate they stay buffered.
@@ -886,7 +1015,8 @@ spec = do
       dlq <- drive tr dlqVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, "forced poison") | (t, raw) <- tuples]))) (committedTo 5 dlqVar)
       let deadLetters = Map.findWithDefault [] "otlp_deadletter" dlq.logs
       (length deadLetters, null dlq.pending, Map.lookup ("otlp_logs", 0) dlq.committed) `shouldBe` (5, True, Just 5)
-      (snd <$> find ((== "monoscope-attempt-count") . fst) (foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters))) `shouldBe` Just "1"
+      let firstHeaders = foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters)
+      map (\name -> snd <$> find ((== name) . fst) firstHeaders) ["monoscope-attempt-count", "original-topic"] `shouldBe` [Just "1", Just "otlp_logs"]
       -- deadIdentityDroppedAtParking: on the attempt that would park, a dead identity is dropped
       -- (nothing published) while other poison in the same batch still parks; all of it commits.
       parkVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList [("monoscope-attempt-count", "3")]) (offsets [0 .. 4]) emptyBroker
@@ -895,12 +1025,13 @@ spec = do
       (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [1, 3], Just 5)
       -- 2026-06-25 commit-starvation wedge: a no-ack chunk pinned the commit base while the poll
       -- cursor moved on, and librdkafka never redelivers in-session (a 7.6M-lag stall). The loop
-      -- seeks back to the un-acked base; ≥2 calls proves the retry fired rather than a first-call ack.
-      reseekVar <- seeded
-      attemptVar <- newTVarIO (0 :: Int)
-      healed <- drive tr reseekVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> atomically (stateTVar attemptVar \k -> (k, k + 1)) <&> \n -> Right (if n == 0 then ([], []) else (map fst tuples, []))) (committedTo 5 reseekVar)
-      Map.lookup ("otlp_logs", 0) healed.committed `shouldBe` Just 5
-      readTVarIO attemptVar >>= (`shouldSatisfy` (>= 2))
+      -- seeks back to an un-acked base, including partial acks; ≥2 calls proves a retry happened.
+      for_ [const [], take 1, concat . replicate 5 . take 1, const ["unrelated" :: Text]] \firstAcks -> do
+        reseekVar <- seeded
+        attemptVar <- newTVarIO (0 :: Int)
+        healed <- drive tr reseekVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> atomically (stateTVar attemptVar \k -> (k, k + 1)) <&> \n -> Right (if n == 0 then (firstAcks $ map fst tuples, []) else (map fst tuples, []))) (committedTo 5 reseekVar)
+        Map.lookup ("otlp_logs", 0) healed.committed `shouldBe` Just 5
+        readTVarIO attemptVar >>= (`shouldSatisfy` (>= 2))
       -- Four normal 8MB chunks run concurrently within the shared byte budget.
       let tr4 = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.kafkaGroupConcurrency = 4}}}
       fourVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList []) (replicate 8 $ BS.replicate (8 * 1024 * 1024) 0) emptyBroker

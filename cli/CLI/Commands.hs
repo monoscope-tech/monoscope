@@ -71,7 +71,6 @@ import Data.Char (isHexDigit)
 import Data.Default (def)
 import Data.Effectful.Wreq (HTTP, runHTTPWreq)
 import Data.HashMap.Strict qualified as HM
-import Data.List.Extra (chunksOf)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -101,6 +100,7 @@ import Pkg.CLIFormat (cleanSummaryValue, escapeControls, evalCond, extractColIdx
 import Pkg.Deriving (decodeEnumSC)
 import Pkg.Duration qualified as Duration
 import Pkg.Parser.Expr (kqlQuoted)
+import Pkg.Parser.Stats (parseQueryToAST, rowFiltersOnly)
 import System.IO (hPutStrLn)
 import System.Process (spawnProcess)
 import UnliftIO.Concurrent (threadDelay)
@@ -393,9 +393,24 @@ runEventsSearch cfg opts mode = do
   -- D5: Validate user input client-side so agents get a clear, actionable
   -- error instead of an opaque server-side HTTP 400.
   kindM <- validateEventsOpts opts
-  case planChunks opts of
+  case slices of
     [] -> withAPIResult cfg "/api/v1/events" (buildSearchParams opts kindM) (renderSearchResult opts mode)
     chunks -> runChunkedSearch cfg opts kindM mode chunks
+  where
+    -- Only raw filtered rows can be merged by concatenation and deduplication.
+    -- Return newest-first relative windows; global query operations stay in one request.
+    slices :: [(NominalDiffTime, NominalDiffTime)]
+    slices
+      | chunkH <= 0 || isJust opts.from || isJust opts.to = []
+      | Just total <- toInteger <$> (parseDurationSecs =<< opts.since)
+      , total > chunk
+      , Right sections <- parseQueryToAST (rewriteBareQuery $ T.strip opts.query)
+      , rowFiltersOnly sections =
+          [(fromInteger $ min total ((i + 1) * chunk), fromInteger $ i * chunk) | i <- [0 .. (total - 1) `div` chunk]]
+      | otherwise = []
+      where
+        chunkH = fromMaybe 1 opts.chunkHours
+        chunk = toInteger chunkH * 3600
 
 
 -- | Shared rendering tail for single and chunked searches — the output
@@ -426,10 +441,11 @@ data ChunkMerge = ChunkMerge
   -- ^ merged raw logsData rows, newest slice first
   , seen :: Set Text
   -- ^ event ids already kept (dedupes slice-boundary overlap)
-  , more :: Bool
-  , cur :: AE.Value
-  , stopped :: Bool
+  , continuation :: SearchContinuation
   }
+
+
+data SearchContinuation = SearchComplete | SearchMore (Maybe AE.Value)
 
 
 -- | Chunked search. Slices are an internal transport detail — one HTTP
@@ -443,117 +459,61 @@ data ChunkMerge = ChunkMerge
 -- following the cursor continues into them without duplicates.
 runChunkedSearch
   :: (Environment :> es, HTTP :> es, IOE :> es)
-  => CLIConfig -> EventsSearchOpts -> Maybe EventKind -> OutputMode -> [(Text, Text)] -> Eff es ()
+  => CLIConfig -> EventsSearchOpts -> Maybe EventKind -> OutputMode -> [(NominalDiffTime, NominalDiffTime)] -> Eff es ()
 runChunkedSearch cfg validatedOpts kindM mode slices = do
-  printDebug $ "auto-chunk: " <> show (length slices `div` 2) <> " slices (use --chunk-hours 0 to disable)"
-  -- Resolve sentinel offsets ("Nh") to absolute ISO 8601 strings anchored on
-  -- one clock so a slow first request can't nudge later slice boundaries.
+  printDebug $ "auto-chunk: " <> show (length slices) <> " slices (use --chunk-hours 0 to disable)"
+  -- Anchor every slice to one clock so slow requests cannot shift boundaries.
   now <- liftIO Data.Time.getCurrentTime
   let firstOnly = validatedOpts.firstOnly || validatedOpts.idOnly
-      -- sliceOffsets emits slices newest-first already (i counts down)
-      newestFirst = map (resolveOffsetPair now) (chunksOf 2 slices)
+      timestamp offset = toText $ iso8601Show $ addUTCTime (negate offset) now
+      newestFirst = [[("from", timestamp older), ("to", timestamp newer)] | (older, newer) <- slices]
       baseOpts :: EventsSearchOpts
       baseOpts = validatedOpts{since = Nothing, from = Nothing, to = Nothing}
       baseParams = filter (\(k, _) -> k `notElem` ["since", "from", "to", "limit"]) (buildSearchParams baseOpts kindM)
-  ref <- newIORef (ChunkMerge Nothing [] mempty False AE.Null False)
-  forM_ newestFirst $ \chunkParams -> do
-    st <- readIORef ref
-    let remaining = validatedOpts.limit <&> subtract (length st.rows)
-    if st.stopped || (firstOnly && not (null st.rows))
-      then pass
-      else case remaining of
-        Just r | r <= 0 -> writeIORef ref st{stopped = True, more = True}
-        _ -> do
-          let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
-          withAPIResult cfg "/api/v1/events" params $ \val ->
-            whenJust (decodeEvents val) $ \d -> do
-              st' <- readIORef ref
-              -- Server contract: /api/v1/events rows carry an id column. If it's
-              -- missing, fall back to whole-row JSON as the dedup key (correct
-              -- but O(rowSize) per row) and surface the violation in debug output.
-              let idIdxM = Map.lookup "id" d.idxMap
-                  keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
-                  fresh = filter (\r -> keyOf r `S.notMember` st'.seen) d.rawRows
-                  sliceMore = d.hasMore == AE.Bool True
-              when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
-              writeIORef
-                ref
-                st'
-                  { template = st'.template <|> Just val
-                  , rows = st'.rows <> fresh
-                  , seen = st'.seen <> S.fromList (map keyOf fresh)
-                  , more = st'.more || sliceMore
-                  , cur = if sliceMore then d.cursor else st'.cur
-                  , stopped = sliceMore || (firstOnly && not (null fresh))
-                  }
-  final <- readIORef ref
+  let gather st [] = pure st
+      gather st (chunkParams : rest) =
+        case validatedOpts.limit <&> subtract (length st.rows) of
+          Just remaining | remaining <= 0 -> pure st{continuation = SearchMore Nothing}
+          remaining -> do
+            let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
+            withAPIResult cfg "/api/v1/events" params \val -> case decodeEvents val of
+              Nothing -> gather st rest
+              Just d -> do
+                -- Server contract: /api/v1/events rows carry an id column. If it's
+                -- missing, fall back to whole-row JSON as the dedup key (correct
+                -- but O(rowSize) per row) and surface the violation in debug output.
+                let idIdxM = Map.lookup "id" d.idxMap
+                    keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
+                    fresh = [(key, r) | r <- d.rawRows, let key = keyOf r, key `S.notMember` st.seen]
+                    sliceMore = d.hasMore == AE.Bool True
+                    next =
+                      st
+                        { template = st.template <|> Just val
+                        , rows = st.rows <> map snd fresh
+                        , seen = st.seen <> S.fromList (map fst fresh)
+                        , continuation = if sliceMore then SearchMore (d.cursor <$ guard (d.cursor /= AE.Null)) else SearchComplete
+                        }
+                when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
+                if sliceMore || (firstOnly && not (null fresh)) then pure next else gather next rest
+  final <- gather (ChunkMerge Nothing [] mempty SearchComplete) newestFirst
   let keptRows = maybe final.rows (`take` final.rows) validatedOpts.limit
+      (hasMore, cursor) = case final.continuation of
+        SearchComplete -> (False, AE.Null)
+        SearchMore next -> (True, fromMaybe AE.Null next)
       patch =
         KM.insert "logsData" (AE.toJSON keptRows)
           . KM.insert "count" (AE.toJSON (length keptRows))
-          . KM.insert "hasMore" (AE.Bool final.more)
-          . KM.insert "cursor" final.cur
+          . KM.insert "hasMore" (AE.Bool hasMore)
+          . KM.insert "cursor" cursor
       merged = case final.template of
         Just (AE.Object o) -> AE.Object (patch o)
         _ -> AE.Object (patch mempty)
   renderSearchResult validatedOpts mode merged
 
 
--- | Decide whether to chunk. Returns:
---
--- - @[]@ when chunking is off, --from/--to are explicit, or --since is short.
--- - Otherwise a flat list of @("from", iso), ("to", iso), ...@ pairs, one
---   pair per slice, newest first. Timestamps are computed client-side so the
---   server endpoint can stay on its native ISO-8601 from/to parsing.
---
--- The planner stays pure by emitting *duration-relative offsets*; the caller
--- resolves them against one 'getCurrentTime' anchor.
-planChunks :: EventsSearchOpts -> [(Text, Text)]
-planChunks opts
-  | chunkH <= 0 = []
-  | isJust opts.from || isJust opts.to = []
-  | otherwise = case parseDurationHours =<< opts.since of
-      Just totalHours
-        | totalHours > chunkH -> sliceOffsets totalHours chunkH
-      _ -> []
-  where
-    chunkH = fromMaybe 1 opts.chunkHours
-
-
 -- | @"<n><unit>"@ → seconds; units @s@/@m@/@h@/@d@, case-insensitive.
 parseDurationSecs :: Text -> Maybe Int
 parseDurationSecs = fmap (round . Duration.durationToSeconds) . Duration.parseDuration Duration.CaseInsensitive Duration.sinceUnits
-
-
-parseDurationHours :: Text -> Maybe Int
-parseDurationHours = fmap (`div` 3600) . parseDurationSecs
-
-
--- | Emit @[("from", "Xh"), ("to", "Yh"), …]@ sentinel pairs that the
--- chunked runner converts to absolute ISO 8601 timestamps using
--- 'getCurrentTime'. Format: @"<hours>h"@ means "now minus that many
--- hours"; this is a CLI-internal protocol, never sent to the server as-is.
-sliceOffsets :: Int -> Int -> [(Text, Text)]
-sliceOffsets totalH chunkH =
-  let nSlices = (totalH + chunkH - 1) `div` chunkH
-      upper i = totalH - i * chunkH
-      lower i = max 0 (totalH - (i + 1) * chunkH)
-   in concat
-        [ [("from", show (upper i) <> "h"), ("to", show (lower i) <> "h")]
-        | i <- [nSlices - 1, nSlices - 2 .. 0]
-        ]
-
-
--- | Resolve a sentinel @"<N>h"@ offset pair to absolute ISO 8601 timestamps
--- anchored on the given 'now'. Slices use the same @now@ so a slow first
--- request can't drift boundaries on later slices.
-resolveOffsetPair :: UTCTime -> [(Text, Text)] -> [(Text, Text)]
-resolveOffsetPair now = map (second resolve)
-  where
-    resolve t = fromMaybe t $ do
-      hours <- readMaybe @Int . toString =<< T.stripSuffix "h" t
-      -- negate so the offset lands in the past
-      pure $ toText $ iso8601Show $ addUTCTime (fromIntegral (negate hours * 3600) :: NominalDiffTime) now
 
 
 -- | Trim an envelope to its first array element under key @k@, preserving

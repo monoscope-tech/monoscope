@@ -16,25 +16,16 @@ assert.ok(!args.join(' ').includes(process.env.GH_TOKEN));
 appendFileSync(join(root, 'commands.jsonl'), JSON.stringify(args) + '\n');
 if (state.pr && mode === 'fork') state.pr.head.repo.full_name = 'impact-org/fork';
 if (state.pr && mode === 'merged') { Object.assign(state.pr, { state: 'closed', merged: true, draft: false }); save(); }
-if (JSON.stringify(args) === JSON.stringify(['pr', 'edit', '--help'])) console.log('Usage: gh pr edit --attach FILE');
-else if (args[0] === 'pr' && args[1] === 'edit') {
-  const asset = value('--attach'), name = basename(asset), body = readFileSync(value('--body-file'), 'utf8');
-  assert.ok(statSync(asset).isFile() && statSync(asset).size > 0);
-  if (mode === 'uncertain') process.exit(1);
-  const video = name === 'explanation.mp4', url = 'https://github.com/user-attachments/assets/00000000-0000-4000-8000-00000000000' + (video ? '1' : '2');
-  state.pr.body = body.replaceAll(video ? '![](explanation.mp4)' : '(cause.png)', video ? url : '(' + url + ')');
-  (state.writes ??= []).push(name); save();
-  if (mode === 'after-attachment') process.exit(1);
-  console.log('updated');
-} else if (args[0] === 'api') {
+if (args[0] === 'api') {
   const [method, path] = args.slice(args.indexOf('--method') + 1);
   if (path.includes('/git/matching-refs/heads/')) emit(mode === 'merged' ? [] : [[{ ref: 'refs/heads/' + state.branch, object: { sha: state.head } }]]);
   else if (path.includes('/compare/')) emit({ status: mode === 'moved' ? 'diverged' : 'ahead' });
   else if (path.includes('/pulls?')) emit([state.pr ? [state.pr] : []]);
+  else if (method === 'POST' && path.endsWith('/labels')) { state.labels = JSON.parse(readFileSync(value('--input'))).labels; save(); emit([]); }
   else if (method === 'POST') {
     const body = JSON.parse(readFileSync(value('--input')));
     assert.ok(body.draft === true && body.head === state.branch && body.base === 'main');
-    state.pr = { number: 7, html_url: 'https://github.com/impact-org/checkout/pull/7', body: body.body, draft: true, state: 'open', merged: false,
+    state.pr = { number: 7, html_url: 'https://github.com/impact-org/checkout/pull/7', title: body.title, body: body.body, draft: true, state: 'open', merged: false,
       head: { sha: state.head, ref: state.branch, repo: { full_name: 'impact-org/checkout' } },
       base: { sha: state.base, ref: 'main', repo: { full_name: 'impact-org/checkout' } } };
     (state.writes ??= []).push('create'); save();

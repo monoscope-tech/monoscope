@@ -91,6 +91,12 @@ const _ensureBadgeClasses = html`
   <span class="bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"></span>
 `;
 
+type SessionExpansion = { kind: 'loading' } | { kind: 'ready' };
+
+type AggregateExpansion = {
+  rows: any[][]; cols: string[]; colIdxMap: ColIdxMap; hasMore: boolean; skip: number; eventLines?: EventLine[];
+} & ({ kind: 'loading' } | { kind: 'ready' });
+
 const noopRef: RefOrCallback = () => {};
 
 // The `--col-<name>-width` custom properties declared by the table and inherited by its rows.
@@ -107,6 +113,21 @@ type VirtualListItem = EventLine | { type: 'fetchRecent' } | { type: 'loadMore' 
 // `index` is the row's position in virtualListItems, so a reader whose anchor row is cut
 // by the retention window can still be put back near where they were.
 type ScrollAnchor = { id: string; offset: number; index: number; scrollTop: number };
+class QueryFailure extends ShownFailure {}
+
+type FetchKind = 'full' | 'recent' | 'history';
+type FetchPhase = { kind: 'idle' } | { kind: 'pending'; url: string };
+type FetchOutcome = { kind: 'initial' } | { kind: 'ready' } | { kind: 'failed'; message: string };
+type FetchSession = { generation: number; mode: LogList['mode']; outcome: FetchOutcome } & Record<FetchKind, FetchPhase>;
+const newFetchSession = (generation: number, mode: LogList['mode'], outcome: FetchOutcome = { kind: 'initial' }): FetchSession => ({
+  generation,
+  mode,
+  outcome,
+  full: { kind: 'idle' },
+  recent: { kind: 'idle' },
+  history: { kind: 'idle' },
+});
+
 type RecentDelivery = 'manual' | 'auto-refresh';
 
 /**
@@ -181,6 +202,10 @@ export type LatencyDim = 'service' | 'kind';
 /** One page from the fetch seam: grouped rows plus the metadata that describes them. */
 type FetchPage = { tree: EventLine[]; meta: FetchMeta };
 
+type WorkerRequest = { url: string; resolve: (page: FetchPage) => void; reject: (error: Error) => void };
+type RunningWorker = { kind: 'running'; worker: Worker; pending: Map<number, WorkerRequest>; nextId: number };
+type WorkerLifecycle = { kind: 'stopped' } | { kind: 'fallback' } | RunningWorker;
+
 /** The /log_explorer/expand body: child rows of one pattern or session. */
 type ExpandResponse = {
   error?: string;
@@ -225,9 +250,8 @@ export class LogList extends LitElement {
   @property({ type: String }) emptyMessage = '';
 
   @state() private expandedTraces: Record<string, boolean> = {};
-  // Session ids whose children are currently being fetched — drives the inline
-  // row spinner so an expanded-but-empty session reads as "loading", not broken.
-  @state() private loadingSessions: Record<string, boolean> = {};
+  // Absence means collapsed; an open session owns either a request or loaded children.
+  @state() private sessionExpansions: Record<string, SessionExpansion> = {};
   @state() private flipDirection: boolean = false;
   @state() private spanListTree: EventLine[] = [];
   // Ids currently in spanListTree, kept so paginated/live appends dedupe the
@@ -294,19 +318,17 @@ export class LogList extends LitElement {
   @state() private totalPatterns: number = 0;
   @state() private totalSessions: number = 0;
   @state() private isLiveStreaming: boolean = false;
-  @state() private isLoading: boolean = false;
-  @state() private hasLoaded = false;
-  @state() private isFetchingRecent: boolean = false;
-  @state() private isLoadingMore: boolean = false;
-  @state() private fetchError: string | null = null;
+  @state() private fetchSession = newFetchSession(0, this.mode);
+  private get isLoading() { return this.fetchSession.full.kind === 'pending'; }
+  private get isFetchingRecent() { return this.fetchSession.recent.kind === 'pending'; }
+  private get isLoadingMore() { return this.fetchSession.history.kind === 'pending'; }
+  private get hasLoaded() { return this.fetchSession.outcome.kind !== 'initial'; }
+  private get fetchError() { return this.fetchSession.outcome.kind === 'failed' ? this.fetchSession.outcome.message : null; }
   @state() private fetchedNew: boolean = false;
   @state() private visibleItems: EventLine[] = [];
   @state() private virtualListItems: VirtualListItem[] = [];
-  // Inline-expand state keyed by aggregate row key (session_id or pattern_hash).
-  @state() private expandedAggregates: Record<
-    string,
-    { rows: any[][]; cols: string[]; colIdxMap: ColIdxMap; hasMore: boolean; loading: boolean; skip: number; eventLines?: EventLine[] }
-  > = {};
+  // Inline pattern expansion; absence means collapsed.
+  @state() private expandedAggregates: Record<string, AggregateExpansion> = {};
   @state() private fixedColumnWidths: Record<string, number> = {};
   // Which dimension the latency bar attributes time to. Persisted like the other column
   // preferences, because "am I looking at services or at span kinds" is a reading mode a
@@ -363,12 +385,10 @@ export class LogList extends LitElement {
   private initChartsTimer: ReturnType<typeof setTimeout> | null = null;
   private _loadMoreObserver: IntersectionObserver | null = null;
   private _visibilityObserver: IntersectionObserver | null = null;
-  private updateBatchTimer: NodeJS.Timeout | null = null;
-  private pendingUpdates: Set<string> = new Set();
   private handleMouseUp: (() => void) | null = null;
   private containerRef = createRef<HTMLDivElement>();
   private nextFetchUrl = '';
-  private fetchGeneration = 0;
+  private get fetchGeneration() { return this.fetchSession.generation; }
   private isNewResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Debounced functions
@@ -426,7 +446,6 @@ export class LogList extends LitElement {
     this.liveStream = null;
     this.liveStreamKey = null;
   };
-  private isCalculatingWidths: boolean = false;
   private lastVisibilityRange: { first: number; last: number } | null = null;
   /**
    * Previous visible range, used only to tell a scroll toward history from a merge.
@@ -441,9 +460,7 @@ export class LogList extends LitElement {
   private prefetchBaseline: { first: number; last: number } | null = null;
   private isScrolling = false;
   private scrollEndTimer: ReturnType<typeof setTimeout> | null = null;
-  private worker: Worker | null = null;
-  private workerReqId = 0;
-  private workerCallbacks = new Map<number, { url: string; resolve: (page: FetchPage) => void; reject: (error: Error) => void }>();
+  private workerState: WorkerLifecycle = { kind: 'stopped' };
   // Seam for tests: the fetch+group step. Defaults to the worker-backed path;
   // tests override it to feed canned {tree, meta} responses deterministically.
   transport: (url: string) => Promise<FetchPage> = (url) => this.workerFetch(url);
@@ -465,7 +482,9 @@ export class LogList extends LitElement {
         void this.fetchData(this.buildLoadMoreUrl(), false, false, true);
       }
     }, 300);
-    this.debouncedUpdateChartMarkArea = debounce(this.updateChartMarkArea.bind(this), 100);
+    this.debouncedUpdateChartMarkArea = debounce(() => {
+      if (this.isConnected) this.updateChartMarkArea();
+    }, 100);
     // Bind resize handler for immediate feedback
     this.boundHandleResize = this.handleResize.bind(this);
     this.expandTrace = this.expandTrace.bind(this);
@@ -474,43 +493,35 @@ export class LogList extends LitElement {
   // Worker + listeners are set up on connect (not in the constructor) so they are
   // symmetric with disconnectedCallback teardown and survive disconnect→reconnect.
   private initWorker() {
-    if (this.worker) return;
-    this.worker = new Worker(LogWorkerUrl, { type: 'module' });
-    this.worker.onmessage = (e) => this.handleWorkerMsg(e);
-    // No message means the worker script never loaded (a chunk gone after a deploy, a page tearing
-    // down): fetch on the main thread instead, including the requests already waiting on it.
-    this.worker.onerror = (e: ErrorEvent) => {
+    if (this.workerState.kind === 'running') return;
+    const session: RunningWorker = { kind: 'running', worker: new Worker(LogWorkerUrl, { type: 'module' }), pending: new Map(), nextId: 0 };
+    this.workerState = session;
+    session.worker.onmessage = (e) => {
+      if (this.workerState === session) this.handleWorkerMsg(session, e);
+    };
+    // A script that never loads falls back to main-thread requests.
+    session.worker.onerror = (e: ErrorEvent) => {
+      if (this.workerState !== session) return;
       if (e.message) return console.error('[Worker] Error:', e.message, e.filename, e.lineno);
       console.warn('[log-list] the log worker failed to load; fetching on the main thread');
-      this.worker?.terminate();
-      this.worker = null;
-      for (const [id, pending] of this.workerCallbacks) {
-        this.workerCallbacks.delete(id);
+      this.workerState = { kind: 'fallback' };
+      session.worker.terminate();
+      for (const [id, pending] of session.pending) {
+        session.pending.delete(id);
         this.workerFetch(pending.url).then(pending.resolve, pending.reject);
       }
     };
   }
 
-  private handleWorkerMsg(e: MessageEvent) {
+  private handleWorkerMsg(session: RunningWorker, e: MessageEvent) {
     const { type, tree, meta, error, queryError, expected, id } = e.data;
-    const cb = this.workerCallbacks.get(id);
+    const cb = session.pending.get(id);
     if (!cb) {
       console.warn('[Worker] No callback found for message id:', id);
       return;
     }
-    this.workerCallbacks.delete(id);
-    if (type !== 'success' && queryError) this.reportQueryError(error);
-    type === 'success' ? cb.resolve({ tree, meta }) : cb.reject(expected ? new ShownFailure(error) : new Error(error));
-  }
-
-  // A server-reported query error (bad field, unsupported query) belongs under
-  // the query box next to the client-side squiggles, not only in the row area.
-  // Same `showParseError` channel the server's HX-Trigger uses, so the page has
-  // one listener rather than a second global entry point. Returns the message so
-  // call sites can throw it in one expression.
-  private reportQueryError(msg: string): string {
-    document.body.dispatchEvent(new CustomEvent('showParseError', { detail: msg, bubbles: true, composed: true }));
-    return msg;
+    session.pending.delete(id);
+    type === 'success' ? cb.resolve({ tree, meta }) : cb.reject(queryError ? new QueryFailure(error) : expected ? new ShownFailure(error) : new Error(error));
   }
 
   private async workerFetch(url: string): Promise<FetchPage> {
@@ -527,25 +538,9 @@ export class LogList extends LitElement {
       } else {
         data = await fetchJson<LogDataResponse>(url);
       }
-      if (data.error) throw new ShownFailure(this.reportQueryError(data.error));
+      if (data.error) throw new QueryFailure(data.error);
       const colIdxMap = data.colIdxMap || {};
       const isSessions = this.mode === 'sessions';
-      // The sessions summary is computed in the same scan as the rows and shipped
-      // as pre-rendered HTML; inject it into the (skeleton) summary region. The
-      // header is script-free (bucket-filter handler lives in the page init), and
-      // tippy tooltips are globally delegated, so innerHTML injection is safe.
-      if (typeof data.summaryHtml === 'string') {
-        const region = document.getElementById('page-summary-region');
-        if (region) {
-          region.innerHTML = data.summaryHtml;
-          region.removeAttribute('aria-busy');
-          // Idempotent; rAF retry guards the load-time race where the formatter
-          // (defined in the page init script) isn't ready at first injection.
-          const applyFmt = () => window.formatSummaryChart?.(region);
-          applyFmt();
-          requestAnimationFrame(applyFmt);
-        }
-      }
       const tree = (data.logsData || []).map((row: any[]) => {
         const sessionId = isSessions ? (row[colIdxMap['trace_id']] as string) || '' : '';
         const eventCount = isSessions ? (row[colIdxMap['event_count']] as number) || 0 : 0;
@@ -586,6 +581,7 @@ export class LogList extends LitElement {
           count: data.count || 0,
           totalPatterns: data.totalPatterns ?? 0,
           totalSessions: data.totalSessions ?? 0,
+          summaryHtml: data.summaryHtml,
           traces: [],
           hasMore: data.hasMore ?? (data.logsData || []).length > 0,
           queryResultCount: data.queryResultCount ?? 0,
@@ -596,16 +592,21 @@ export class LogList extends LitElement {
     // The early preload (set by the server-rendered head script), or the main thread when the
     // worker could not load. A server error surfaces now rather than as a 2-minute "Worker timeout".
     const early = window.logDataPromise;
-    if (early || !this.worker) {
+    const session = this.workerState;
+    if (early || session.kind !== 'running') {
       window.logDataPromise = null;
       const data = early ? await early.catch(asShown) : await fetchJson<any>(url);
-      if (data.error) throw new ShownFailure(this.reportQueryError(data.error));
+      if (data.error) throw new QueryFailure(data.error);
       return toPage(data, this.expandedTraces, this.flipDirection);
     }
-    const id = ++this.workerReqId;
-    return new Promise((resolve, reject) => {
-      this.workerCallbacks.set(id, { url, resolve, reject });
-      this.worker!.postMessage({
+    const id = ++session.nextId;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise<FetchPage>((resolve, reject) => {
+      session.pending.set(id, { url, resolve, reject });
+      timer = setTimeout(() => {
+        if (session.pending.delete(id)) reject(new ShownFailure('Worker timeout'));
+      }, 120000);
+      session.worker.postMessage({
         type: 'fetch',
         url,
         colIdxMap: this.colIdxMap,
@@ -613,12 +614,9 @@ export class LogList extends LitElement {
         flipDirection: this.flipDirection,
         id,
       });
-      setTimeout(() => {
-        if (this.workerCallbacks.has(id)) {
-          this.workerCallbacks.delete(id);
-          reject(new ShownFailure('Worker timeout'));
-        }
-      }, 120000);
+    }).finally(() => {
+      clearTimeout(timer);
+      session.pending.delete(id);
     });
   }
 
@@ -1129,7 +1127,7 @@ export class LogList extends LitElement {
     this.initWorker();
     this.setupEventListeners();
     // Initialize empty state
-    this.hasLoaded = false;
+    this.fetchSession.outcome = { kind: 'initial' };
     this.logsColumns = [];
     this.colIdxMap = {};
     this.serviceColors = {};
@@ -1247,7 +1245,8 @@ export class LogList extends LitElement {
   // value so the initial undefined→mode set doesn't wipe server-seeded rows.
   willUpdate(changedProperties: PropertyValues) {
     if (changedProperties.has('mode') && changedProperties.get('mode') !== undefined) {
-      this.hasLoaded = false;
+      if (this.fetchSession.mode !== this.mode) this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
+      this.retireExpansions();
       this.spanListTree = [];
       this.seenIds.clear();
       this.virtualListItems = [];
@@ -1371,6 +1370,8 @@ export class LogList extends LitElement {
   }
 
   disconnectedCallback() {
+    this.retireExpansions();
+    this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode);
     if (this.blankWatchdog) {
       clearInterval(this.blankWatchdog);
       this.blankWatchdog = null;
@@ -1379,14 +1380,13 @@ export class LogList extends LitElement {
       clearTimeout(this.detailResizeHealTimer);
       this.detailResizeHealTimer = null;
     }
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
+    const session = this.workerState;
+    this.workerState = { kind: 'stopped' };
+    if (session.kind === 'running') {
+      session.worker.terminate();
+      for (const pending of session.pending.values()) pending.reject(new DOMException('Log list disconnected', 'AbortError'));
+      session.pending.clear();
     }
-    // Drop (don't reject) in-flight worker callbacks: the worker is gone, and a
-    // late reject would touch a torn-down component. The pending 120s timeouts
-    // see an empty map and no-op.
-    this.workerCallbacks.clear();
 
     // Clean up all observers and timers
     if (this._loadMoreObserver) {
@@ -1396,10 +1396,6 @@ export class LogList extends LitElement {
     if (this._visibilityObserver) {
       this._visibilityObserver.disconnect();
       this._visibilityObserver = null;
-    }
-    if (this.updateBatchTimer) {
-      clearTimeout(this.updateBatchTimer);
-      this.updateBatchTimer = null;
     }
     if (this.liveStream) {
       this.liveStream.stop();
@@ -1419,6 +1415,8 @@ export class LogList extends LitElement {
       this.initChartsTimer = null;
     }
     this.debouncedLoadMore.cancel();
+    this.debouncedRefetchLogs.cancel();
+    this.debouncedUpdateChartMarkArea.cancel();
 
     // Clean up event listeners
     window.removeEventListener('pointermove', this.boundHandleResize);
@@ -1457,21 +1455,6 @@ export class LogList extends LitElement {
     this.columnMaxWidthMap[this.resizeTarget] = Math.max(MIN_COLUMN_WIDTH, start + diff);
     this.requestUpdate();
     this.mouseState = { x: event.clientX };
-  }
-
-  private batchRequestUpdate(source: string) {
-    this.pendingUpdates.add(source);
-    if (this.updateBatchTimer) {
-      clearTimeout(this.updateBatchTimer);
-    }
-    // Use requestAnimationFrame for better performance
-    this.updateBatchTimer = setTimeout(() => {
-      this.updateBatchTimer = null;
-      requestAnimationFrame(() => {
-        this.pendingUpdates.clear();
-        this.requestUpdate();
-      });
-    }, 16); // ~60fps
   }
 
   buildSpanListTree(logs: any[][]) {
@@ -1543,7 +1526,10 @@ export class LogList extends LitElement {
       const endIdx = this.flipDirection ? virtualItems.length - 1 : Math.min(19, virtualItems.length - 1);
       this.lastVisibilityRange = { first: startIdx, last: endIdx };
       // Defer chart update to allow chart to be ready
-      setTimeout(() => this.debouncedUpdateChartMarkArea(), 500);
+      const session = this.fetchSession;
+      setTimeout(() => {
+        if (this.isConnected && this.fetchSession === session) this.debouncedUpdateChartMarkArea();
+      }, 500);
     }
   }
 
@@ -1575,10 +1561,10 @@ export class LogList extends LitElement {
       this.requestUpdate();
       return;
     }
-    // First open — seed loading entry and fetch.
+    // First open — fetching synchronously claims this empty expansion.
     this.expandedAggregates = {
       ...this.expandedAggregates,
-      [key]: { rows: [], cols: [], colIdxMap: {}, hasMore: false, loading: true, skip: 0 },
+      [key]: { rows: [], cols: [], colIdxMap: {}, hasMore: false, kind: 'ready', skip: 0 },
     };
     rowData.expanded = true;
     this.updateVisibleItems();
@@ -1597,21 +1583,19 @@ export class LogList extends LitElement {
   }
 
   private async fetchAggregateChildren(key: string, skip: number) {
-    // Paging (skip > 0) reuses this path; toggleAggregateRow only seeds loading on
-    // first open, so without this the "Load more" button gave no feedback at all.
-    const pending = this.expandedAggregates[key];
-    if (pending && !pending.loading) {
-      this.expandedAggregates = { ...this.expandedAggregates, [key]: { ...pending, loading: true } };
-      this.requestUpdate();
-    }
+    const existing = this.expandedAggregates[key];
+    if (!existing || existing.kind === 'loading') return;
+    const pending: AggregateExpansion = { ...existing, kind: 'loading' };
+    this.expandedAggregates = { ...this.expandedAggregates, [key]: pending };
+    const ownsRequest = () => this.expandedAggregates[key] === pending;
+    this.requestUpdate();
     try {
       const data = await fetchJson<ExpandResponse>(this.buildExpandUrl(key, skip));
+      if (!ownsRequest()) return;
       if (data.error) throw new ShownFailure(data.error);
       const cols: string[] = data.cols || [];
       const childIdxMap: ColIdxMap = data.colIdxMap || {};
       if (!Object.keys(childIdxMap).length) cols.forEach((c, i) => (childIdxMap[c] = i));
-      const existing = this.expandedAggregates[key];
-      if (!existing) return;
       const newRows: any[][] = data.rows || [];
       const mergedRows = skip === 0 ? newRows : [...existing.rows, ...newRows];
       // Build trace tree from rows + server traces for full tree rendering
@@ -1632,19 +1616,17 @@ export class LogList extends LitElement {
           cols,
           colIdxMap: childIdxMap,
           hasMore: !!data.hasMore && nextSkip < 500,
-          loading: false,
+          kind: 'ready',
           skip: nextSkip,
           eventLines,
         },
       };
       this.requestUpdate();
     } catch (e) {
+      if (!ownsRequest()) return;
       logFailure('fetchAggregateChildren failed:', e);
-      const existing = this.expandedAggregates[key];
-      if (existing) {
-        this.expandedAggregates = { ...this.expandedAggregates, [key]: { ...existing, loading: false } };
-        this.requestUpdate();
-      }
+      this.expandedAggregates = { ...this.expandedAggregates, [key]: existing };
+      this.requestUpdate();
       this.showErrorToast((e as Error).message || 'Failed to load events');
     }
   }
@@ -1653,6 +1635,7 @@ export class LogList extends LitElement {
     const state = this.expandedAggregates[parentKey];
     if (!state) return nothing;
     const eventLines = state.eventLines || [];
+    const loading = state.kind === 'loading';
 
     // Use non-reactive overrides so logItemRow renders with child columns without triggering Lit re-renders
     this._renderOverrides = { colIdxMap: state.colIdxMap, logsColumns: state.cols, mode: 'logs' };
@@ -1661,7 +1644,7 @@ export class LogList extends LitElement {
 
     return html`<tr class="item-row flex w-full">
       <td class="w-full bg-fillWeaker/40 border-l-2 border-strokeBrand-weak py-1">
-        ${state.loading && eventLines.length === 0
+        ${loading && eventLines.length === 0
           ? html`<div class="text-xs text-textWeak px-2 py-1">Loading events…</div>`
           : eventLines.length === 0
             ? html`<div class="text-xs text-textWeak px-2 py-1">No events.</div>`
@@ -1673,12 +1656,12 @@ export class LogList extends LitElement {
                 e.stopPropagation();
                 this.fetchAggregateChildren(parentKey, state.skip);
               }}
-              ?disabled=${state.loading}
-              aria-busy=${state.loading}
+              ?disabled=${loading}
+              aria-busy=${loading}
             >
-              <span class=${clsx('text-textBrand underline', state.loading && 'invisible')}>Load more</span>
+              <span class=${clsx('text-textBrand underline', loading && 'invisible')}>Load more</span>
               <span
-                class=${clsx('absolute left-2 top-1.5 loading loading-dots loading-sm', !state.loading && 'invisible')}
+                class=${clsx('absolute left-2 top-1.5 loading loading-dots loading-sm', !loading && 'invisible')}
                 aria-label="Loading"
               ></span>
             </button>`
@@ -1722,57 +1705,58 @@ export class LogList extends LitElement {
     this.requestUpdate();
   };
 
+  private retireExpansions() {
+    for (const row of this.spanListTree) {
+      const sessionChild = row.parentIds?.some((id) => this.sessionExpansions[id]);
+      if (sessionChild || this.sessionExpansions[row.id] || this.mode === 'patterns') row.expanded = false;
+      if (sessionChild) row.show = false;
+    }
+    this.expandedAggregates = {};
+    this.sessionExpansions = {};
+    if (this.isConnected) this.updateVisibleItems();
+  }
+
   private async expandSessionTrace(sessionId: string) {
-    const parentIdx = this.spanListTree.findIndex((e) => e.id === sessionId);
-    if (parentIdx < 0) {
-      console.warn('expandSessionTrace: session not found in tree', sessionId);
-      return;
-    }
-    const parent = this.spanListTree[parentIdx];
-    const wasExpanded = this.expandedTraces[sessionId];
-    const nextExpanded: Record<string, boolean> = { ...this.expandedTraces, [sessionId]: !wasExpanded };
-    parent.expanded = !wasExpanded;
-
-    if (wasExpanded) {
-      // Collapse: hide children
-      for (const span of this.spanListTree) {
-        if (span.parentIds?.includes(sessionId)) {
-          span.show = false;
-          span.expanded = false;
-          nextExpanded[span.id] = false;
-        }
-      }
-      this.expandedTraces = nextExpanded;
-      this.updateVisibleItems();
-      this.requestUpdate();
-      return;
-    }
-    this.expandedTraces = nextExpanded;
-
-    // Check if children already loaded
-    const hasChildren = this.spanListTree.some((e) => e.parentIds?.includes(sessionId));
-    if (hasChildren) {
-      for (const span of this.spanListTree) {
-        if (span.parentIds?.includes(sessionId) && span.parentIds.length === 1) {
-          span.show = true;
-        }
+    const parent = this.spanListTree.find((e) => e.id === sessionId);
+    if (!parent) return;
+    const open = this.sessionExpansions[sessionId];
+    const children = this.spanListTree.filter((e) => e.parentIds?.includes(sessionId));
+    parent.expanded = !open;
+    if (open) {
+      const closed = new Set([sessionId, ...children.map((span) => span.id)]);
+      this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => !closed.has(id)));
+      for (const span of children) {
+        span.show = false;
+        span.expanded = false;
       }
       this.updateVisibleItems();
       this.requestUpdate();
       return;
     }
 
-    // Fetch children
-    this.loadingSessions = { ...this.loadingSessions, [sessionId]: true };
+    if (children.length) {
+      this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: { kind: 'ready' } };
+      for (const span of children) if (span.parentIds.length === 1) span.show = true;
+      this.updateVisibleItems();
+      this.requestUpdate();
+      return;
+    }
+
+    const pending: SessionExpansion = { kind: 'loading' };
+    this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: pending };
+    const ownsRequest = () => this.sessionExpansions[sessionId] === pending;
     this.requestUpdate();
     try {
       const data = await fetchJson<ExpandResponse>(this.buildExpandUrl(sessionId, 0));
+      if (!ownsRequest()) return;
+      // Live refreshes can replace/reposition the root while its children load.
+      const parentIdx = this.spanListTree.findIndex((e) => e.id === sessionId);
+      if (parentIdx < 0) return;
       if (data.error) throw new ShownFailure(data.error);
       const childIdxMap: ColIdxMap = data.colIdxMap || {};
       const rows = data.rows || [];
       const traces = data.traces || [];
       const eventLines = rows.length ? groupSpans(rows, childIdxMap, {}, false, traces) : [];
-      // Set parent relationship and depth relative to session parent
       for (const el of eventLines) {
         el.parentIds = [sessionId, ...el.parentIds];
         el.depth = el.depth + 1;
@@ -1780,26 +1764,22 @@ export class LogList extends LitElement {
         el.expanded = false;
         el.traceId = el.traceId || sessionId;
       }
-      // Insert children after parent and update children count to actual loaded count
       this.spanListTree.splice(parentIdx + 1, 0, ...eventLines);
       eventLines.forEach((el) => this.seenIds.add(el.id));
-      parent.children = eventLines.filter((el) => el.depth === 1).length;
+      this.spanListTree[parentIdx].children = eventLines.filter((el) => el.depth === 1).length;
+      this.sessionExpansions = { ...this.sessionExpansions, [sessionId]: { kind: 'ready' } };
       this.updateVisibleItems();
       this.requestUpdate();
     } catch (e) {
+      if (!ownsRequest()) return;
       logFailure('Failed to load session children:', e);
-      // Roll back optimistic expansion so the next click retries the fetch
-      // instead of going down the (no-op) collapse branch.
-      parent.expanded = false;
-      const { [sessionId]: _dropped, ...rest } = this.expandedTraces;
-      this.expandedTraces = rest;
+      const currentParent = this.spanListTree.find((e) => e.id === sessionId);
+      if (currentParent) currentParent.expanded = false;
+      const { [sessionId]: _failed, ...rest } = this.sessionExpansions;
+      this.sessionExpansions = rest;
       this.updateVisibleItems();
       this.requestUpdate();
       this.showErrorToast((e as Error).message || 'Failed to load events');
-    } finally {
-      const { [sessionId]: _done, ...rest } = this.loadingSessions;
-      this.loadingSessions = rest;
-      this.requestUpdate();
     }
   }
 
@@ -1822,19 +1802,19 @@ export class LogList extends LitElement {
     if (isLoadMore && this.isLoadingMore) return;
 
     const loadMoreAnchor = isLoadMore ? this.captureScrollAnchor() : null;
-    if (isRecentFetch) this.isFetchingRecent = true;
-    else if (isLoadMore) this.isLoadingMore = true;
-    else this.isLoading = true;
-
-    // A refresh or initial load replaces the whole result set; load-more/recent
-    // append to it. Several decisions below hinge on that distinction.
-    const isFullFetch = !isLoadMore && !isRecentFetch;
-
-    // A full fetch bumps the generation; a load-more/recent captures it and bails
-    // on resolve if a refresh has since replaced the data — otherwise its rows
-    // (from the OLD query) get merged into the NEW query's results.
-    if (isFullFetch) this.fetchGeneration++;
-    const gen = this.fetchGeneration;
+    const kind: FetchKind = isRecentFetch ? 'recent' : isLoadMore ? 'history' : 'full';
+    const isFullFetch = kind === 'full';
+    // A replacement owns fresh requests; old pages cannot block or settle them.
+    if (isFullFetch) {
+      if (!background) this.retireExpansions();
+      const outcome: FetchOutcome = this.fetchSession.mode === this.mode ? this.fetchSession.outcome : { kind: 'initial' };
+      this.fetchSession = newFetchSession(this.fetchGeneration + 1, this.mode, outcome);
+    }
+    const session = this.fetchSession;
+    const request: FetchPhase = { kind: 'pending', url };
+    session[kind] = request;
+    const ownsRequest = () => this.fetchSession === session && session[kind] === request;
+    this.requestUpdate();
 
     // The URL changes before its replacement fetch starts. Stop the old subscription now,
     // rather than letting old-query rows arrive during the request and briefly contaminate
@@ -1859,8 +1839,26 @@ export class LogList extends LitElement {
       // while the head-preloaded request is still running. Full fetches therefore
       // use latest-request-wins too: never let an obsolete empty response replace
       // rows for the URL the charts have already adopted.
-      if (gen !== this.fetchGeneration) return;
-      this.fetchError = null;
+      if (!ownsRequest()) return;
+      session.outcome = { kind: 'ready' };
+      // The sessions summary is computed in the same scan as the rows and shipped
+      // as pre-rendered HTML; inject it into the (skeleton) summary region. The
+      // header is script-free (bucket-filter handler lives in the page init), and
+      // tippy tooltips are globally delegated, so innerHTML injection is safe.
+      if (typeof meta.summaryHtml === 'string') {
+        const region = document.getElementById('page-summary-region');
+        if (region) {
+          region.innerHTML = meta.summaryHtml;
+          region.removeAttribute('aria-busy');
+          // Idempotent; rAF retry guards the load-time race where the formatter
+          // (defined in the page init script) isn't ready at first injection.
+          const applyFmt = () => {
+            if (this.fetchSession === session && region.isConnected) window.formatSummaryChart?.(region);
+          };
+          applyFmt();
+          requestAnimationFrame(applyFmt);
+        }
+      }
       // The server names the chart that draws a result this list can't (a `summarize`).
       // A chart the reader (or the AI) already picked while this fetch was in flight wins.
       if (meta.viz && this.mode === 'logs' && !(window as any).chartVizTypes?.includes((window as any).currentVisualizationType))
@@ -1870,12 +1868,18 @@ export class LogList extends LitElement {
       // this only in the non-empty branch left the old live buffer/pill available on an empty
       // result page, ready to inject rows that did not match the new query.
       if (isRefresh && !background) {
-        this.expandedAggregates = {};
         this.hasNewer = false;
         this.recentDataToBeAdded = [];
         this.resumeBufferedRecentAtEdge = false;
         this.liveDropped = 0;
         this.cachedServerTraces = [];
+      }
+
+      if (isFullFetch && !background) this.retireExpansions();
+      if (isRefresh && background && this.mode === 'sessions') {
+        const roots = new Set(tree.map((row) => row.id));
+        const retained = new Set(this.spanListTree.filter((row) => roots.has(row.id) || roots.has(row.parentIds[0])).map((row) => row.id));
+        this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => retained.has(id)));
       }
 
       // Handle results
@@ -1941,7 +1945,7 @@ export class LogList extends LitElement {
         const sessionRefresh = background && this.mode === 'sessions';
         const children = sessionRefresh ? Map.groupBy(this.spanListTree.filter((r) => r.parentIds[0]), (r) => r.parentIds[0]) : new Map<string, EventLine[]>();
         if (sessionRefresh) {
-          for (const row of tree) row.expanded = this.expandedTraces[row.id] ?? false;
+          for (const row of tree) row.expanded = !!this.sessionExpansions[row.id];
         }
         this.spanListTree = dedupeById(tree.flatMap((row) => [row, ...(children.get(row.id) ?? [])]));
         this.seenIds = new Set(this.spanListTree.map((r) => r.id));
@@ -2008,37 +2012,35 @@ export class LogList extends LitElement {
       // up to 2s later: a list removed in between (tab switch, HTMX swap) would otherwise
       // measure and lay out a detached element it no longer owns.
       const measure = () => {
-        if (this.isConnected) this.updateColumnMaxWidthMap(tree.map((t) => t.data).filter(Boolean));
+        if (this.isConnected && this.fetchSession === session) this.updateColumnMaxWidthMap(tree.map((t) => t.data).filter(Boolean));
       };
       if ('requestIdleCallback' in window) window.requestIdleCallback(measure, { timeout: 2000 });
       else setTimeout(measure, 100);
     } catch (error) {
       // A newer full fetch owns the UI now. Do not surface an error from the
       // obsolete request or replace the newer request's loading state.
-      if (gen !== this.fetchGeneration) return;
+      if (!ownsRequest()) return;
+      if (error instanceof QueryFailure) {
+        document.body.dispatchEvent(new CustomEvent('showParseError', { detail: error.message, bubbles: true, composed: true }));
+      }
       logFailure(error);
       // An Error with an empty message (a bare `new Error()`, some DOM exceptions) took the
       // first branch and produced a blank toast — a failure the reader is shown nothing about.
       const msg = (error instanceof Error && error.message) || 'Network error';
       // Replacement failures stay visible; failed pagination keeps its existing rows and toast.
       if (isFullFetch || this.spanListTree.length === 0) {
-        this.fetchError = msg;
+        session.outcome = { kind: 'failed', message: msg };
       } else {
         this.showErrorToast(msg);
       }
     } finally {
-      // Reset only THIS fetch's guard — the three kinds run concurrently, so
-      // clearing all of them would let an in-flight load-more re-fire when an
-      // unrelated recent/refresh finishes first.
-      if (isRecentFetch) this.isFetchingRecent = false;
-      else if (isLoadMore) this.isLoadingMore = false;
-      else if (gen === this.fetchGeneration) {
-        this.isLoading = false;
-        this.hasLoaded = true;
+      if (ownsRequest()) {
+        session[kind] = { kind: 'idle' };
+        if (isFullFetch && session.outcome.kind === 'initial') session.outcome = { kind: 'ready' };
+        this.showLoadingSpinner(false);
+        if (isFullFetch && (resubscribeLive || this.liveStream !== null)) this.syncLiveSubscription();
+        this.requestUpdate();
       }
-      if (!isFullFetch || gen === this.fetchGeneration) this.showLoadingSpinner(false);
-      if (isFullFetch && gen === this.fetchGeneration && (resubscribeLive || this.liveStream !== null)) this.syncLiveSubscription();
-      this.requestUpdate();
     }
   };
 
@@ -2079,41 +2081,29 @@ export class LogList extends LitElement {
     this.requestUpdate();
   }
   updateColumnMaxWidthMap = (recVecs: any[][]) => {
-    if (this.isCalculatingWidths) return;
-    this.isCalculatingWidths = true;
-
-    // Use fixed widths primarily, only calculate for custom columns
-    requestAnimationFrame(() => {
-      try {
-        // Use fixed widths for standard columns
-        Object.entries(this.fixedColumnWidths).forEach(([key, width]) => {
-          if (!this.columnMaxWidthMap[key]) {
-            this.columnMaxWidthMap[key] = width;
-          }
-        });
-
-        // Only calculate widths for non-standard columns
-        const customColumns = Object.keys(this.colIdxMap).filter((key) => !this.fixedColumnWidths[key] && key !== 'id');
-
-        if (customColumns.length > 0) {
-          // Process only first 10 rows for custom columns
-          const sampleRows = recVecs.slice(0, 10);
-          customColumns.forEach((key) => {
-            const value = this.colIdxMap[key];
-            let maxWidth = MIN_COLUMN_WIDTH * CHAR_WIDTHS.default;
-
-            sampleRows.forEach((vec) => {
-              maxWidth = Math.max(maxWidth, calculateColumnWidth(String(vec[value] || ''), key));
-            });
-
-            this.columnMaxWidthMap[key] = Math.min(maxWidth, 400); // Cap at 400px
-          });
-        }
-        this.batchRequestUpdate('columnWidths');
-      } finally {
-        this.isCalculatingWidths = false;
+    // The caller already defers measurement and checks query ownership. Lit batches the render.
+    Object.entries(this.fixedColumnWidths).forEach(([key, width]) => {
+      if (!this.columnMaxWidthMap[key]) {
+        this.columnMaxWidthMap[key] = width;
       }
     });
+
+    const customColumns = Object.keys(this.colIdxMap).filter((key) => !this.fixedColumnWidths[key] && key !== 'id');
+    if (customColumns.length > 0) {
+      // Process only first 10 rows for custom columns
+      const sampleRows = recVecs.slice(0, 10);
+      customColumns.forEach((key) => {
+        const value = this.colIdxMap[key];
+        let maxWidth = MIN_COLUMN_WIDTH * CHAR_WIDTHS.default;
+
+        sampleRows.forEach((vec) => {
+          maxWidth = Math.max(maxWidth, calculateColumnWidth(String(vec[value] || ''), key));
+        });
+
+        this.columnMaxWidthMap[key] = Math.min(maxWidth, 400); // Cap at 400px
+      });
+    }
+    this.requestUpdate();
   };
   toggleLogRow = (_event: Event, targetInfo: [string, string, string], pid: string) => {
     // Use refs when available, fallback to querySelector
@@ -2304,7 +2294,7 @@ export class LogList extends LitElement {
     const retainedTraces = new Set(kept.map((r) => r.traceId));
     this.cachedServerTraces = this.cachedServerTraces.filter((t) => retainedTraces.has(t.trace_id));
     this.expandedTraces = Object.fromEntries(Object.entries(this.expandedTraces).filter(([id]) => retainedIds.has(id) || retainedTraces.has(id)));
-    this.loadingSessions = Object.fromEntries(Object.entries(this.loadingSessions).filter(([id]) => retainedIds.has(id)));
+    this.sessionExpansions = Object.fromEntries(Object.entries(this.sessionExpansions).filter(([id]) => retainedIds.has(id)));
     if (isRecentFetch) this.hasMore = true;
     else this.hasNewer = true;
     // Cutting the far end under a reader parked at the insertion edge moves nothing on screen;
@@ -2592,7 +2582,7 @@ export class LogList extends LitElement {
     this.recentDataToBeAdded = [];
     this.resumeBufferedRecentAtEdge = false;
     this.updateVisibleItems();
-    this.batchRequestUpdate('recentConcatenation');
+    this.requestUpdate();
   }
 
   /**
@@ -2679,9 +2669,11 @@ export class LogList extends LitElement {
     if (!this.lastVisibilityRange || !this.barChart) return;
 
     const { first, last } = this.lastVisibilityRange;
+    const session = this.fetchSession;
 
     // Use requestIdleCallback for non-critical chart updates
     const updateChart = () => {
+      if (!this.isConnected || this.fetchSession !== session) return;
       let fTarget = this.virtualListItems[first];
       let lTarget = this.virtualListItems[last];
 
@@ -3433,15 +3425,15 @@ export class LogList extends LitElement {
                           this.expandTrace(traceId, id);
                         }}
                         aria-expanded=${expanded}
-                        aria-busy=${!!this.loadingSessions[id]}
-                        aria-label="${this.loadingSessions[id]
+                        aria-busy=${this.sessionExpansions[id]?.kind === 'loading'}
+                        aria-label="${this.sessionExpansions[id]?.kind === 'loading'
                           ? 'Loading'
                           : expanded
                             ? 'Collapse'
                             : 'Expand'} trace (${children} ${children === 1 ? 'span' : 'spans'})"
                         class=${`hover:border-strokeBrand-strong rounded-sm ml-1 cursor-pointer shrink-0 min-w-8 px-1 flex justify-center gap-[2px] text-xs items-center h-5 ${errClas}`}
                       >
-                        ${this.loadingSessions[id]
+                        ${this.sessionExpansions[id]?.kind === 'loading'
                           ? faSprite('spinner', 'regular', 'w-3 h-3 shrink-0 animate-spin')
                           : expanded
                             ? faSprite('minus', 'regular', 'w-3 h-1 shrink-0')

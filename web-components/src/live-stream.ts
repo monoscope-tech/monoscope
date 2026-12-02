@@ -40,31 +40,41 @@ const STALL_MS = 25_000;
 /** Reconnect backoff, capped so a long outage doesn't become a long silence. */
 const BACKOFF_MS = [1000, 2000, 5000, 10000, 15000];
 
+type StreamConnection = {
+  kind: 'opening' | 'live';
+  source: EventSource;
+  subscriptionId: string;
+  attempt: number;
+  renewTimer: number | null;
+  stallTimer: number | null;
+};
+
+type StreamLifecycle =
+  | { kind: 'stopped' }
+  | { kind: 'registering'; attempt: number }
+  | StreamConnection
+  | { kind: 'reconnecting'; attempt: number; timer: number };
+
 export class LiveStream {
-  private source: EventSource | null = null;
-  private subscriptionId: string | null = null;
-  private renewTimer: number | null = null;
-  private reconnectTimer: number | null = null;
-  // Silence past STALL_MS means the connection is dead; a dead stream must not keep showing its
-  // last row as "live".
-  private stallTimer: number | null = null;
-  private attempt = 0;
-  private stopped = true;
-  // Invalidates registrations that are still awaiting fetch/json when the stream is stopped
-  // or replaced. EventSource.close cannot cancel a connection that has not been created yet.
-  private generation = 0;
+  // Async work captures its owning state; replacing it invalidates all of that work.
+  private state: StreamLifecycle = { kind: 'stopped' };
 
   constructor(private readonly opts: LiveStreamOptions) {}
 
   get isRunning(): boolean {
-    return !this.stopped;
+    return this.state.kind !== 'stopped';
   }
 
   async start(): Promise<void> {
+    return this.connect(0);
+  }
+
+  private async connect(attempt: number): Promise<void> {
     this.stop();
-    const generation = ++this.generation;
-    this.stopped = false;
+    const registering: StreamLifecycle = { kind: 'registering', attempt };
+    this.state = registering;
     this.opts.onState('connecting');
+    if (this.state !== registering) return;
 
     let reg: { subscription_id: string; stream_url: string; expires_at?: string };
     try {
@@ -74,56 +84,54 @@ export class LiveStream {
         body: JSON.stringify(this.opts.body()),
       });
       if (!res.ok) {
-        if (generation !== this.generation) return;
+        if (this.state !== registering) return;
         // The server's message names the actual cause — service gate, bad filter, limit hit.
         // Substituting our own would hide which.
         const msg = await res.json().then(j => j.error).catch(() => 'Could not start live mode.');
-        if (generation !== this.generation) return;
-        this.stopped = true;
+        if (this.state !== registering) return;
+        this.stop();
         this.opts.onState('error', msg);
         return;
       }
       reg = await res.json();
     } catch {
-      if (generation !== this.generation) return;
-      this.stopped = true;
+      if (this.state !== registering) return;
+      this.stop();
       this.opts.onState('error', 'Could not reach the server.');
       return;
     }
 
-    if (generation !== this.generation || this.stopped) {
+    if (this.state !== registering) {
       // Registration won the network race after its owner was stopped/replaced. Release the
       // server lease without ever opening an EventSource for obsolete query results.
-      void fetch(`/p/${this.opts.projectId}/live_tail/subscriptions/${reg.subscription_id}`, {
-        method: 'DELETE',
-        keepalive: true,
-      }).catch(() => {});
+      this.releaseLease(reg.subscription_id);
       return;
     }
-    this.subscriptionId = reg.subscription_id;
-    this.open(reg.stream_url);
-    this.scheduleRenew(reg.expires_at);
+    this.open(reg, registering.attempt);
   }
 
-  private open(url: string) {
-    const source = new EventSource(url);
-    this.source = source;
+  private open(reg: { subscription_id: string; stream_url: string; expires_at?: string }, attempt: number) {
+    const source = new EventSource(reg.stream_url);
+    const connection: StreamConnection = { kind: 'opening', source, subscriptionId: reg.subscription_id, attempt, renewTimer: null, stallTimer: null };
+    this.state = connection;
 
     source.addEventListener('ready', () => {
-      this.attempt = 0;
+      if (this.state !== connection) return;
+      connection.kind = 'live';
+      connection.attempt = 0;
       this.opts.onState('live');
     });
 
     // Armed only once the server has pinged: servers that predate `ping` send none.
-    let pinged = false;
     const arm = () => {
-      this.clearStall();
-      this.stallTimer = window.setTimeout(() => source.onerror?.(new Event('error')), STALL_MS);
+      if (connection.stallTimer !== null) window.clearTimeout(connection.stallTimer);
+      connection.stallTimer = window.setTimeout(() => source.onerror?.(new Event('error')), STALL_MS);
     };
-    source.addEventListener('ping', () => ((pinged = true), arm()));
+    source.addEventListener('ping', () => { if (this.state === connection) arm(); });
 
     source.addEventListener('log', e => {
-      if (pinged) arm();
+      if (this.state !== connection) return;
+      if (connection.stallTimer !== null) arm();
       try {
         this.opts.onRows(JSON.parse((e as MessageEvent).data));
       } catch {
@@ -140,6 +148,7 @@ export class LiveStream {
     // `event:` name directly, so `event: error` would land on `onerror` below — the transport's
     // handler — and a permanent server-side fault would be treated as a blip and retried.
     source.addEventListener('notice', e => {
+      if (this.state !== connection) return;
       let msg = 'This live tail stopped working. Start a new one.';
       try {
         msg = JSON.parse((e as MessageEvent).data).message || msg;
@@ -151,6 +160,7 @@ export class LiveStream {
     });
 
     source.addEventListener('dropped', e => {
+      if (this.state !== connection) return;
       try {
         this.opts.onDropped?.(JSON.parse((e as MessageEvent).data).count ?? 0);
       } catch {
@@ -161,19 +171,21 @@ export class LiveStream {
     // EventSource retries on its own, but it can't know the subscription expired — so we own
     // the retry and re-register instead of reconnecting to a lease that is gone.
     source.onerror = () => {
-      this.clearStall();
-      if (this.stopped || this.source !== source) return;
-      source.close();
-      this.source = null;
-      this.scheduleReconnect();
+      if (this.state !== connection) return;
+      this.scheduleReconnect(connection.attempt);
     };
+    this.scheduleRenew(connection, reg.expires_at);
   }
 
-  private scheduleReconnect() {
+  private scheduleReconnect(attempt: number) {
+    this.stop();
+    const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+    const reconnecting = {
+      kind: 'reconnecting', attempt: attempt + 1,
+      timer: window.setTimeout(() => { if (this.state === reconnecting) void this.connect(reconnecting.attempt); }, delay),
+    } satisfies StreamLifecycle;
+    this.state = reconnecting;
     this.opts.onState('reconnecting');
-    const delay = BACKOFF_MS[Math.min(this.attempt, BACKOFF_MS.length - 1)];
-    this.attempt += 1;
-    this.reconnectTimer = window.setTimeout(() => void this.start(), delay);
   }
 
   /**
@@ -185,19 +197,22 @@ export class LiveStream {
    * subscription expire under it. Clamped to a floor so a clock skew or an already-short lease
    * cannot turn into a renewal storm.
    */
-  private scheduleRenew(expiresAt?: string) {
-    if (this.renewTimer) window.clearTimeout(this.renewTimer);
+  private scheduleRenew(connection: StreamConnection, expiresAt?: string) {
+    if (this.state !== connection) return;
+    if (connection.renewTimer !== null) window.clearTimeout(connection.renewTimer);
     const remainingMs = expiresAt ? Date.parse(expiresAt) - Date.now() : this.opts.leaseSecs * 1000;
     const delay = Math.max(5000, (Number.isFinite(remainingMs) ? remainingMs : this.opts.leaseSecs * 1000) / 3);
-    this.renewTimer = window.setTimeout(() => void this.renew(), delay);
+    connection.renewTimer = window.setTimeout(() => { if (this.state === connection) void this.renew(); }, delay);
   }
 
   async renew(): Promise<void> {
-    if (!this.subscriptionId || this.stopped) return;
+    const connection = this.state;
+    if (connection.kind !== 'opening' && connection.kind !== 'live') return;
     try {
-      const res = await fetch(`/p/${this.opts.projectId}/live_tail/subscriptions/${this.subscriptionId}/renew`, {
+      const res = await fetch(`/p/${this.opts.projectId}/live_tail/subscriptions/${connection.subscriptionId}/renew`, {
         method: 'POST',
       });
+      if (this.state !== connection) return;
       if (res.status === 404) {
         // The lease is gone, so rows were missed. Say so rather than silently reconnecting
         // into what would look like an unbroken stream.
@@ -206,36 +221,38 @@ export class LiveStream {
         return;
       }
       const body = await res.json().catch(() => ({}));
-      this.scheduleRenew(body?.expires_at);
+      this.scheduleRenew(connection, body?.expires_at);
     } catch {
       // Transient: the next scheduled renewal or the reconnect path resolves it.
-      this.scheduleRenew();
+      this.scheduleRenew(connection);
     }
-  }
-
-  private clearStall() {
-    if (this.stallTimer) window.clearTimeout(this.stallTimer);
-    this.stallTimer = null;
   }
 
   stop(): void {
-    this.generation++;
-    this.stopped = true;
-    this.source?.close();
-    this.source = null;
-    if (this.renewTimer) window.clearTimeout(this.renewTimer);
-    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-    this.clearStall();
-    this.renewTimer = this.reconnectTimer = null;
-    if (this.subscriptionId) {
-      // `keepalive` so this still goes out during unload — sendBeacon can't, it only POSTs.
-      // Best effort regardless: the lease expiry is what actually guarantees cleanup.
-      void fetch(`/p/${this.opts.projectId}/live_tail/subscriptions/${this.subscriptionId}`, {
-        method: 'DELETE',
-        keepalive: true,
-      }).catch(() => {});
-      this.subscriptionId = null;
+    const previous = this.state;
+    this.state = { kind: 'stopped' };
+    switch (previous.kind) {
+      case 'opening':
+      case 'live':
+        previous.source.close();
+        if (previous.renewTimer !== null) window.clearTimeout(previous.renewTimer);
+        if (previous.stallTimer !== null) window.clearTimeout(previous.stallTimer);
+        this.releaseLease(previous.subscriptionId);
+        break;
+      case 'reconnecting':
+        window.clearTimeout(previous.timer);
+        break;
+      case 'registering':
+      case 'stopped':
+        break;
     }
+  }
+
+  private releaseLease(id: string) {
+    // `keepalive` also releases on unload; expiry guarantees cleanup if this fails.
+    void fetch(`/p/${this.opts.projectId}/live_tail/subscriptions/${id}`, {
+      method: 'DELETE', keepalive: true,
+    }).catch(() => {});
   }
 }
 

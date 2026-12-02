@@ -144,9 +144,9 @@ listProjectsGetH = do
           , Projects.createdAt = project.createdAt
           }
 
-  if V.null projects && null restrictedProjectTitles && not appCtx.env.showDemoProject
+  if V.null projects && null restrictedProjectTitles && not appCtx.config.showDemoProject
     then throwError $ err302{errHeaders = [("Location", encodeUtf8 Links.urls.projects.onboardingProject)]}
-    else addRespHeaders $ ListProjectsGet (PageCtx bwconf (projects, demoProject, appCtx.env.showDemoProject)) restrictedProjectTitles
+    else addRespHeaders $ ListProjectsGet (PageCtx bwconf (projects, demoProject, appCtx.config.showDemoProject)) restrictedProjectTitles
 
 
 data ListProjectsGet = ListProjectsGet
@@ -470,7 +470,7 @@ teamPageData pid = do
   appCtx <- ask @AuthContext
   projMembers <- V.fromList <$> ProjectMembers.selectActiveProjectMembers pid
   channels <- fromRight [] <$> (getProjectSlackData pid >>= resolveSlackChannels)
-  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (Discord.getDiscordChannels appCtx.env.discordBotToken . (.guildId))
+  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
   pure (projMembers, channels, discordChannels)
 
 
@@ -911,7 +911,7 @@ manageTeamPostH pid form tmView = act do
       teamDetails = ProjectMembers.TeamDetails form.teamName form.teamDescription form.teamHandle form.teamMembers form.notifEmails form.slackChannels form.discordChannels form.phoneNumbers form.pagerdutyServices V.empty
       saved outcome = Right outcome <$ addTriggerEvent "closeModal" ""
   appCtx <- ask @AuthContext
-  unbound <- foreignDiscordChannels appCtx.env.discordBotToken pid (V.toList form.discordChannels)
+  unbound <- foreignDiscordChannels appCtx.config.discordBotToken pid (V.toList form.discordChannels)
   case (V.all (`V.elem` validMemberIds) form.teamMembers, validateTeamDetails form.teamName form.teamHandle form.notifEmails, form.teamId) of
     (False, _, _) -> pure $ Left NonMemberInTeam
     (_, Left e, _) -> pure $ Left e

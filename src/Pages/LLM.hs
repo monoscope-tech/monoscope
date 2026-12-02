@@ -59,6 +59,7 @@ import Lucid.Hyperscript (__)
 import Models.Ids qualified as Projects
 import Models.Projects.DashboardTemplates qualified as DashboardTemplates
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects qualified as ProjectsM
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindow, windowed)
@@ -72,7 +73,7 @@ import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
@@ -987,7 +988,19 @@ evaluateSignals pid = do
                 , "For each conversation below, decide whether the signal applies. Answer with JSON only: an array of {\"key\": string, \"match\": boolean, \"reason\": one short sentence}."
                 ]
               <> ["<conversation key=\"" <> c.key <> "\">\n" <> M.findWithDefault "" c.key texts <> "\n</conversation>" | c <- todo]
-      reply <- ELLM.callLLM ctx.env.openaiSmallModel prompt ctx.env.openaiApiKey
+      reply <- ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey
+      -- Meter the operator-key spend: the signal judge ran the LLM with no recordAIUsage, so
+      -- it was unbilled even on paid plans and uncapped per project. (estimate mirrors Pkg.AI.)
+      whenRight_ reply $ \replyText -> do
+        let estTokens t = (T.length t + 3) `div` 4
+            cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
+            inTok = estTokens prompt
+            outTok = estTokens replyText
+        ProjectsM.recordAIUsage
+          pid
+          ctx.config.openaiSmallModel
+          ProjectsM.UsageSignal
+          ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok ctx.config.aiInputMicrousdPerMillionTokens + cost outTok ctx.config.aiOutputMicrousdPerMillionTokens}
       case first JudgeCallFailed reply >>= first JudgeUnparseable . parseVerdicts of
         Left err -> Log.logAttention "LLM signal evaluation failed" (AE.object ["signal" AE..= sig.id, "error" AE..= show @Text err])
         Right verdicts -> do

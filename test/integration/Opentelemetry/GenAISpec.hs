@@ -167,11 +167,12 @@ spec = around withTestResources do
       dbQuery @_ @(Int64, Int64) tr [sql| SELECT input_tokens, output_tokens FROM projects.ai_usage WHERE project_id = ? |] (Only testPid) `shouldReturn` [(1200, 340)]
 
     it "observes Monoscope's own assistant: an agent run, its model calls in order, and its tools" \tr -> do
-      apiKey <- createTestAPIKey tr testPid "self-telemetry"
+      telemetryProject <- createTestProject tr "self-telemetry"
+      apiKey <- createTestAPIKey tr telemetryProject "self-telemetry"
       answer <- withOwnTelemetry tr apiKey \traced ->
-        runTestBg frozenTime traced $ Bot.processAIQuery Nothing AI.ServiceAccess testPid "plot error trend over time" Nothing tr.trATCtx.env.openaiModel tr.trATCtx.env.openaiApiKey
+        runTestBg frozenTime traced $ Bot.processAIQuery Nothing AI.ServiceAccess testPid "plot error trend over time" Nothing tr.trATCtx.config.openaiModel tr.trATCtx.config.openaiApiKey
       answer `shouldSatisfy` isRight
-      spans <- telemetryDbQuery @_ @(Text, AE.Value) tr [sql| SELECT name, attributes->'gen_ai' FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'gen_ai' IS NOT NULL ORDER BY start_time |] (Only testPid)
+      spans <- telemetryDbQuery @_ @(Text, AE.Value) tr [sql| SELECT name, attributes->'gen_ai' FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'gen_ai' IS NOT NULL ORDER BY start_time |] (Only telemetryProject)
       let ops = map (\(_, g) -> g ^? key "operation" . key "name" . _String) spans
           chats = [g | (_, g) <- spans, g ^? key "operation" . key "name" . _String == Just "chat"]
       take 1 ops `shouldBe` [Just "invoke_agent"]
@@ -184,14 +185,14 @@ spec = around withTestResources do
       -- The same run, read back through the pages a user would open.
       -- Through TimeFusion reads, which CI points at a real TimeFusion.
       (from, to) <- around' <$> getCurrentTime
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH testPid Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH telemetryProject Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       run <- maybe (fail "the assistant run is not listed as a conversation") pure $ viaNonEmpty head $ toList table.rows
       (run.agents, run.title, run.llmCalls >= 2, run.toolCalls >= 1) `shouldBe` (["monoscope"], Just "plot error trend over time", True, True)
-      detail <- call tr $ LLM.conversationGetH testPid run.key from to Nothing
+      detail <- call tr $ LLM.conversationGetH telemetryProject run.key from to Nothing
       renderT detail `shouldContainAll` ["plot error trend over time", "System instructions", "Ask AI about this conversation", "Transcript", "Timeline", "Cost by model", "Tools", "Open trace", "showTrace="]
-      [(chatId, chatTs)] <- telemetryDbQuery tr [sql| SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'gen_ai'->'operation'->>'name' = 'chat' ORDER BY start_time LIMIT 1 |] (Only testPid)
+      [(chatId, chatTs)] <- telemetryDbQuery tr [sql| SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND attributes->'gen_ai'->'operation'->>'name' = 'chat' ORDER BY start_time LIMIT 1 |] (Only telemetryProject)
       chatUuid <- maybe (fail "span id is not a uuid") pure $ UUID.fromText chatId
-      drawer <- call tr $ LogItem.expandAPIlogItemH testPid chatUuid chatTs Nothing Nothing Nothing False
+      drawer <- call tr $ LogItem.expandAPIlogItemH telemetryProject chatUuid chatTs Nothing Nothing Nothing False
       renderT drawer `shouldContainAll` ["tab-genai", "Conversation", "plot error trend over time"]
 
 

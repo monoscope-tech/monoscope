@@ -400,7 +400,7 @@ logoutH :: Maybe ByteString -> ATBaseCtx (Headers '[Header "Location" Text, Head
 logoutH cookieM = do
   whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) \sid ->
     unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   let redirectTo = envCfg.auth0Domain <> "/v2/logout?client_id=" <> envCfg.auth0ClientId <> "&returnTo=" <> envCfg.auth0LogoutRedirect
   pure $ addHeader redirectTo $ addHeader Projects.emptySessionCookie NoContent
 
@@ -428,7 +428,7 @@ setLanguageH langText redirectToM = pure $ addHeader (safeRedirect redirectToM) 
 
 loginRedirectH :: Maybe Text -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
 loginRedirectH redirectToM = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   when envCfg.basicAuthEnabled $ throwError basicAuthChallenge
   pure $ addHeader ("/login?redirect_to=" <> toUriStr (safeRedirect redirectToM)) $ addHeader emptySessionCookie NoContent
 
@@ -440,7 +440,7 @@ loginH
   -> Maybe Text -- connection: an Auth0 connection ("github", "google-oauth2") skips its chooser for that provider
   -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
 loginH redirectToM screenHintM loginHintM connectionM = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   when envCfg.basicAuthEnabled $ throwError basicAuthChallenge
   stateVar <- UUID.toText <$> genUUID
   let escapedUri = escapedQueryPartial $ envCfg.auth0Callback <> "?redirect_to=" <> toUriStr (safeRedirect redirectToM)
@@ -462,7 +462,7 @@ data AuthPage = AuthPage {mode :: AuthMode, redirectTo :: Text, email :: Maybe T
 -- | @screen_hint=signup@ (invite emails, "Start for free") opens sign-up; @login_hint@ pre-fills the email.
 loginPageH :: Maybe Text -> Maybe Text -> Maybe Text -> Bool -> Maybe ByteString -> ATBaseCtx (PageCtx AuthPage)
 loginPageH redirectToM screenHintM loginHintM failed cookieM = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   when envCfg.basicAuthEnabled $ throwError basicAuthChallenge
   let mode = bool LogIn SignUp (screenHintM == Just "signup")
       -- The website is light, so first visits are too; a returning user keeps the theme they picked.
@@ -729,7 +729,7 @@ clientMetadataH (Just authTextB64) = do
 -- | Device Authorization Flow (CLI login).
 deviceCodeH :: ATBaseCtx DeviceCodeResponse
 deviceCodeH = do
-  envCfg <- asks env
+  envCfg <- asks @AuthContext (.config)
   deviceCode <- UUID.toText <$> genUUID
   (w1, w2, w3, w4) <- UUID.toWords <$> genUUID
   rowId <- genUUID
@@ -763,21 +763,31 @@ deviceTokenH mCode = do
   case mCode of
     Nothing -> errResp "missing device_code"
     Just dCode -> do
-      rows <-
+      -- Single-use: atomically delete the approved row so two concurrent polls can't both redeem it.
+      consumed <-
         EHasql.interp
-          [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
-      now <- currentTime
-      case rows of
-        [] -> errResp "invalid_device_code"
-        ((mbSessId, expiresAt) : _)
-          | now > expiresAt -> errResp "expired_token"
-          | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
-          | Just sessUuid <- mbSessId -> do
-              mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
-              let projectInfos =
-                    mbSess <&> \sess ->
-                      [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
-              pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+          [HI.sql| DELETE FROM users.device_auth_codes
+                   WHERE device_code = #{dCode} AND session_id IS NOT NULL AND expires_at > now()
+                   RETURNING session_id |]
+      case (consumed :: [Maybe UUID.UUID]) of
+        (Just sessUuid : _) -> do
+          mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
+          let projectInfos =
+                mbSess <&> \sess ->
+                  [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
+          pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+        -- No approved row consumed: distinguish pending / expired / invalid (or already used).
+        _ -> do
+          rows <-
+            EHasql.interp
+              [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
+          now <- currentTime
+          case rows of
+            [] -> errResp "invalid_device_code"
+            ((mbSessId, expiresAt) : _)
+              | now > expiresAt -> errResp "expired_token"
+              | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
+              | otherwise -> errResp "invalid_device_code"
 
 
 -- | GET shows the confirmation; only the POST approves. A GET that approved let any

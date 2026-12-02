@@ -10,28 +10,54 @@ The second retry sent a new key, so the provider saw two charges.
 
 <img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="952">
 
-[Watch recording](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s)
+<details><summary>▶ Play clip</summary>
 
-**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 not verified<br><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"> Gives up after three timeouts<br><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"> Retries a timed-out capture once · [Watch recording](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s)<br><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"> Charges a live card<br><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"> Retries on a 500 from the provider<br><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"> Shows the retry count in the receipt
+<a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.gif?sig=s" alt="Recording" width="100%"></a>
+
+[Watch full video](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s)
+
+</details>
+
+**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 not verified
+
+- <img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"> Gives up after three timeouts
+- <img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"> Charges a live card
+- <img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"> Retries on a 500 from the provider
+- <img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"> Shows the retry count in the receipt
+
+<details><summary><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"> Retries a timed-out capture once</summary>
+
+The capture command now retries after the first timeout and succeeds.
+
+<a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.gif?sig=s" alt="Recording" width="100%"></a>
+
+[Watch full video](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s) · [0:00 Open the receipt](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s#t=0) · [0:06 Retry the charge](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s#t=6.4) · [0:14 Read the retry count](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s#t=14.2)
+
+<table>
+<tr><th width="50%">Merge-base</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
+<tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base-1.png?sig=s" alt="Receipt card" width="360"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-1.png?sig=s" alt="Receipt card" width="360"></td></tr>
+</table>
+
+<sub>This PR <code>aaaaaaaa</code></sub>
+
+<img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-2.png?sig=s" alt="Retry history" width="1280">
+
+</details>
 
 > [!WARNING]
-> **Doesn't do what was asked**
->
-> **Gives up after three timeouts**
->
-> It retried a fourth time before giving up.
+> **Gives up after three timeouts** — It retried a fourth time before giving up.
 
 #### 🟡 Merge risk: medium
 
 Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
 
-| Check | Verdict | What raises the risk |
+| Check | Verdict | Risk |
 | :-- | :-- | :-- |
-| **Alignment** | ✅ good | — |
 | **Impact** | ⚠️ large | Changes how payment captures are retried<br>checkout-api serves every order |
 | **Verification** | 👀 decent | No test covers a capture that times out twice |
-| **Rollback cost** | ✅ low | — |
 | **Error detection** | ⚠️ poor | The new retry path logs nothing when it gives up |
+
+<sub>✅ Passing: Alignment · Rollback cost</sub>
 
 #### Worth checking in production (2)
 

@@ -30,12 +30,16 @@ import Pages.BodyWrapper (PageCtx (..))
 import Pages.Endpoints qualified as ApiCatalog
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (AesonText (..))
+import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.OpenApi qualified as OpenApi
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.TestUtils
 import ProcessMessage qualified
 import Relude.Unsafe qualified as Unsafe
+import System.Config qualified as Config
+import System.Server qualified as Server
 import Text.Printf (printf)
+import UnliftIO.Async (waitCatch, withAsync)
 import Utils (toXXHash)
 
 
@@ -167,6 +171,35 @@ spec = around withTestResources do
     -- One UTC hour straddling the scanNow sweep's window edge still counts once.
     sweep scanNow
     acked `shouldReturn` ["/v1/cross-day", "/v1/orders"]
+
+  it "schemaFlush_failedPersistenceRetainsDirtyEntriesForRetry" \tr -> do
+    ref <- newIORef SchemaLearning.emptySchemaShardState
+    let observe path = SchemaLearning.observeSpans ref SchemaLearning.defaultPolicy testPid $ V.singleton $ observation testPid "GET" path 200 []
+        flush = runHasqlEffect tr (SchemaCatalog.flushDirty ref)
+    observe "/cancelled-flush"
+    withResource tr.trPool \conn -> SimplePG.withTransaction conn do
+      void $ SimplePG.execute_ conn "LOCK TABLE apis.schema_catalog IN ACCESS EXCLUSIVE MODE"
+      withAsync flush \pending -> do
+        eventually (HS.null . (.dirtyKeys) <$> readIORef ref) id `shouldReturn` True
+        -- Learning continues while persistence is blocked; restoring a claim must keep it.
+        observe "/learned-during-flush"
+        eventually
+          (dbQuery @_ @(Only Bool) tr "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM apis.schema_catalog%'" ())
+          (not . null)
+          >>= (`shouldSatisfy` all fromOnly)
+        waitCatch pending >>= (`shouldSatisfy` isLeft)
+    (.catalogRowsWritten) <$> flush `shouldReturn` 2
+    (.catalogRowsWritten) <$> flush `shouldReturn` 0
+
+  it "extractionDrain_persistsTheFinalLearnedSchemaBeforeStopping" \tr -> do
+    let env = tr.trATCtx{Config.config = tr.trATCtx.config{Config.enableSchemaLearning = True}}
+        obs = observation testPid "GET" "/last-before-shutdown" 200 []
+    shard <- maybe (fail "missing extraction shard") pure (env.extractionWorker.shards V.!? 0)
+    SchemaLearning.observeSpans shard.schemaState SchemaLearning.defaultPolicy testPid (V.singleton obs)
+    Server.drainExtraction tr.trLogger env tr.trTracerProvider
+    readTVarIO env.extractionWorker.lifecycle `shouldReturn` ExtractionWorker.Draining
+    atomically (ExtractionWorker.allQueuesDrained env.extractionWorker) `shouldReturn` True
+    dbOne @_ @Int tr "SELECT count(*)::int FROM apis.schema_catalog WHERE project_id = ? AND key_hash = ?" (testPid, obs.keyHash) `shouldReturn` 1
 
   it "schema learning announces an endpoint, its shape, fields and formats once, then only diffs" \tr -> do
     let other = UUIDId (UUID.fromWords 1 1 1 1)

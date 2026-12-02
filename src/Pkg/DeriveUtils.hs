@@ -32,6 +32,7 @@ module Pkg.DeriveUtils (
   showPGFloatArray,
   mkHasqlPool,
   pgSpan,
+  withPgHeartbeat,
   mkHasqlPoolWithIdleTimeout,
   rawSql,
   liveProjectSql,
@@ -44,6 +45,7 @@ module Pkg.DeriveUtils (
 ) where
 
 import Control.Exception (throwIO)
+import Control.Monad.Extra (whileM)
 import Data.Aeson qualified as AE
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
@@ -66,13 +68,15 @@ import Database.PostgreSQL.Entity (_select)
 import Database.PostgreSQL.Entity.Types (Entity)
 import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection, FromRow, ResultError (..), ToRow)
+import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.FromField (Conversion (..), Field, FromField (..), returnError)
 import Database.PostgreSQL.Simple.Internal qualified as PGI
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Database.PostgreSQL.Simple.ToField (ToField (..))
 import Database.PostgreSQL.Simple.Types (Query (..))
 import Deriving.Aeson.Stock qualified as DAE
-import Effectful (type (:>))
+import Effectful (Eff, IOE, type (:>))
+import Effectful.Concurrent.Async (Concurrent, concurrently)
 import GHC.Records (HasField (..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Hasql.Connection.Settings qualified as HCS
@@ -92,6 +96,7 @@ import Relude
 import Servant (FromHttpApiData (..), ToHttpApiData (..))
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.IO.Unsafe (unsafePerformIO)
+import UnliftIO qualified as UIO
 
 
 type DB es = Hasql :> es
@@ -500,6 +505,22 @@ mkHasqlPoolWithIdleTimeout idleTimeout sz cstr =
 -- their @_@ variants format with no parameters, so a literal @?@ throws.
 pgSpan :: Connection -> Query -> IO a -> IO a
 pgSpan conn = pgsSpan conn . fromQuery
+
+
+-- | Keep a checked-out transaction alive and join its heartbeat on completion.
+-- Synchronous action failures are rethrown only after the heartbeat finishes.
+withPgHeartbeat :: (Concurrent :> es, IOE :> es) => Int -> Connection -> Eff es a -> Eff es a
+withPgHeartbeat intervalMicros conn action = do
+  stopped <- newEmptyMVar
+  (_, outcome) <-
+    concurrently
+      ( liftIO $ whileM do
+          running <- isNothing <$> UIO.timeout intervalMicros (readMVar stopped)
+          when running $ void (PG.query_ conn "SELECT 1" :: IO [PG.Only Int])
+          pure running
+      )
+      (UIO.tryAny action `UIO.finally` putMVar stopped ())
+  either UIO.throwIO pure outcome
 
 
 -- | Embed a raw @Text@ value as a literal SQL fragment (no escaping/parameterization).

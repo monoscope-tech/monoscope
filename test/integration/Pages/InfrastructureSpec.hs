@@ -745,23 +745,26 @@ spec = do
       (shellHtml tr (Trace.relatedMetricsGetH logs logRid logTs)) >>= (`shouldContainAll` ["No metric reported a datapoint from this trace", "Metrics from test-service"])
 
     it "prometheus targets: leased claims, scraped bodies as metrics, duplicate saves kept as drafts, viewers locked out" \tr -> do
-      clearTelemetry tr testPid
+      unrelated <- UUID.toText <$> nextRandom
+      unrelatedKey <- createTestAPIKey tr testPid "prometheus-unrelated-event"
+      ingestTrace tr unrelatedKey unrelated frozenTime
+      pid <- createTestProject tr "prometheus-targets"
       let insert p kind name url interval = void $ runQueryEffect tr $ PromCfg.insertConfig p kind name url interval Nothing (AE.object []) Nothing
           configs p = V.toList <$> runQueryEffect tr (PromCfg.configsByProjectId p PromCfg.CKPrometheus)
           claim = length <$> runQueryEffect tr (PromCfg.claimDueConfigs "eu-west" 50)
       -- Each due target is claimed once and leased (multi-node safe); a disabled one never is.
-      insert testPid PromCfg.CKPrometheus "svc-a" "http://a/metrics" 3600
-      insert testPid PromCfg.CKPrometheus "svc-b" "http://b/metrics" 3600
+      insert pid PromCfg.CKPrometheus "svc-a" "http://a/metrics" 3600
+      insert pid PromCfg.CKPrometheus "svc-b" "http://b/metrics" 3600
       sequence [claim, claim] `shouldReturn` [2, 0]
-      insert testPid PromCfg.CKPrometheus "svc-c" "http://c/metrics" 1
-      svcC <- maybe (fail "svc-c missing") pure . find ((== "svc-c") . (.name)) =<< configs testPid
-      void $ runQueryEffect tr $ PromCfg.setEnabled testPid svcC.id False
+      insert pid PromCfg.CKPrometheus "svc-c" "http://c/metrics" 1
+      svcC <- maybe (fail "svc-c missing") pure . find ((== "svc-c") . (.name)) =<< configs pid
+      void $ runQueryEffect tr $ PromCfg.setEnabled pid svcC.id False
       claim `shouldReturn` 0
 
       -- 2 counter series + 1 gauge; the +Inf sample is dropped.
       n <- runTestBg frozenTime tr $ PromCfg.ingestScrapedBody svcC frozenTime promBody
       n `shouldBe` 3
-      (sort <$> telemetryDbQuery @_ @(Text, Text, Maybe Text) tr [sql| SELECT metric_name, metric_type, aggregation_temporality FROM otel_metrics WHERE project_id = ? |] (Only testPid.toText))
+      (sort <$> telemetryDbQuery @_ @(Text, Text, Maybe Text) tr [sql| SELECT metric_name, metric_type, aggregation_temporality FROM otel_metrics WHERE project_id = ? |] (Only pid.toText))
         `shouldReturn` [("http_requests_total", "SUM", Just "CUMULATIVE"), ("http_requests_total", "SUM", Just "CUMULATIVE"), ("temperature_celsius", "GAUGE", Nothing)]
 
       -- A duplicate name hits UNIQUE(project_id, name) (migration 0103) and becomes an inline error
@@ -800,6 +803,8 @@ spec = do
       ((\c -> (c.name, c.url, c.enabled, c.authHeader)) <<$>> configs viewer) `shouldReturn` [(saved.name, saved.url, saved.enabled, saved.authHeader)]
       viewerHtml <- shellHtml tr $ Settings.prometheusGetH viewer
       (T.isInfixOf "Saved target" viewerHtml, filter (`T.isInfixOf` viewerHtml) ["Add target", "Edit Prometheus target", "hx-patch", "hx-delete", "saved-secret"]) `shouldBe` (True, [])
+
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = ? |] (testPid.toText, unrelated) `shouldReturn` (1 :: Int)
 
     -- Unlike every other metrics handler, the card and breakdown never called sessionAndProject.
     it "non-members cannot read container details, metric cards or breakdowns" \tr -> do

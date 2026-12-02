@@ -45,7 +45,7 @@ async function run(request: Request) {
       try {
         reply(id, await load);
       } catch (e) {
-        loads.delete(key);
+        if (loads.get(key) === load) loads.delete(key);
         throw e;
       }
       return;

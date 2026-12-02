@@ -1,9 +1,15 @@
+{-# LANGUAGE OrPatterns #-}
+
 -- | Durable state for autonomous onboarding instrumentation runs.
 -- Each run tracks the Setup agent lifecycle from repository inspection through
 -- ephemeral-key live ingestion verification and secret-free PR creation.
 module Models.Projects.OnboardingInstrument (
   RunId,
   RunStatus (..),
+  RunStage (..),
+  runStage,
+  PatchFile (..),
+  PatchPlan (..),
   isTerminal,
   PhaseState (..),
   PhaseItem (..),
@@ -16,18 +22,23 @@ module Models.Projects.OnboardingInstrument (
   getRun,
   latestRunForProject,
   updateRunProgress,
+  queuePublication,
   completeRun,
   failRun,
 ) where
 
+import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Time (UTCTime)
+import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
-import Models.Ids qualified as Projects
+import Hasql.Transaction.Sessions qualified as TxS
 import Models.Projects.GitSync (RepositoryId)
+import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
+import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..))
 import Relude
 import System.Types (DB)
@@ -50,11 +61,27 @@ data RunStatus
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "Run" RunStatus
 
 
+data RunStage = Preparing | Publishing
+  deriving stock (Eq, Show)
+
+
+-- | The stage that may still change a run; terminal outcomes have no owner.
+--
+-- >>> map runStage [RunQueued, RunVerifying, RunOpeningPr, RunCompleted, RunFailed]
+-- [Just Preparing,Just Preparing,Just Publishing,Nothing,Nothing]
+runStage :: RunStatus -> Maybe RunStage
+runStage = \case
+  (RunQueued; RunCloning; RunDetecting; RunPatching; RunTesting; RunVerifying) -> Just Preparing
+  RunOpeningPr -> Just Publishing
+  (RunCompleted; RunFailed) -> Nothing
+
+
 isTerminal :: RunStatus -> Bool
-isTerminal = \case
-  RunCompleted -> True
-  RunFailed -> True
-  _ -> False
+isTerminal = isNothing . runStage
+
+
+terminalStatuses :: V.Vector RunStatus
+terminalStatuses = V.filter isTerminal $ V.fromList [minBound .. maxBound]
 
 
 data PhaseState = PhasePending | PhaseRunning | PhaseDone | PhaseFailed
@@ -143,52 +170,52 @@ startRefusal paid (active, prs, today)
     unpaidDailyRuns = 3
 
 
--- | Starts a run unless 'startRefusal' says otherwise. A run idle for 30 minutes counts as
--- dead so a crashed worker can't block the project; the guarded insert closes double-submits.
-createRun :: DB es => Bool -> Projects.ProjectId -> Maybe RepositoryId -> Text -> Text -> Text -> Text -> Eff es (Either StartRefusal InstrumentRun)
-createRun paid pid repoId repoFullName branch targetKind rootPath = do
+-- | Admit and queue a run atomically. A run idle for 30 minutes counts as dead.
+-- Serialize on the project row, then count against a fresh read-committed snapshot.
+createRun :: DB es => Projects.ProjectId -> Maybe RepositoryId -> Text -> Text -> Text -> Text -> Eff es (Either StartRefusal InstrumentRun)
+createRun pid repoId repoFullName branch targetKind rootPath = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  HI.OneColumn plan <- Hasql.oneTx [HI.sql|SELECT payment_plan FROM projects.projects WHERE id = #{pid} FOR NO KEY UPDATE|]
   counts <-
-    HI.getOneRow
-      <$> Hasql.interp
-        [HI.sql| SELECT COALESCE(bool_or(status NOT IN (#{RunCompleted}, #{RunFailed}) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
-                        COUNT(*) FILTER (WHERE pr_url IS NOT NULL),
-                        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')
-                 FROM projects.onboarding_instrument_runs WHERE project_id = #{pid} |]
-  case startRefusal paid counts of
+    Hasql.oneTx
+      [HI.sql| SELECT COALESCE(bool_or(status <> ALL(#{terminalStatuses}::text[]) AND updated_at > NOW() - INTERVAL '30 minutes'), FALSE),
+                    COUNT(*) FILTER (WHERE pr_url IS NOT NULL),
+                    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day')
+             FROM projects.onboarding_instrument_runs WHERE project_id = #{pid} |]
+  case startRefusal (Projects.isPaidPlan $ Projects.parsePlan plan) counts of
     Just refusal -> pure $ Left refusal
-    Nothing ->
-      maybeToRight RunInProgress
-        <$> Hasql.interp
+    Nothing -> do
+      run <-
+        Hasql.oneTx
           [HI.sql| INSERT INTO projects.onboarding_instrument_runs
-                     (project_id, repository_id, repo_full_name, branch, target_kind, root_path, status, phases)
-                   SELECT #{pid}, #{repoId}, #{repoFullName}, #{branch}, #{targetKind}, #{rootPath}, #{RunQueued}, #{HI.AsJsonb (initialPhases repoFullName)}
-                   WHERE NOT EXISTS (SELECT 1 FROM projects.onboarding_instrument_runs
-                                     WHERE project_id = #{pid} AND status NOT IN (#{RunCompleted}, #{RunFailed}) AND updated_at > NOW() - INTERVAL '30 minutes')
-                   RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
-                             detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
-                             verified_event_at, error_summary, error_log, created_at, updated_at |]
+                   (project_id, repository_id, repo_full_name, branch, target_kind, root_path, status, phases)
+                 VALUES (#{pid}, #{repoId}, #{repoFullName}, #{branch}, #{targetKind}, #{rootPath}, #{RunQueued}, #{HI.AsJsonb (initialPhases repoFullName)})
+                 RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
+                           detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
+                           verified_event_at, error_summary, error_log, created_at, updated_at |]
+      Jobs.queueJobTx Jobs.WakeNow $ Jobs.OnboardingInstrument pid run.id
+      pure $ Right run
 
 
 getRun :: DB es => Projects.ProjectId -> RunId -> Eff es (Maybe InstrumentRun)
-getRun pid rid =
-  Hasql.interp
-    [HI.sql| SELECT id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
-                    detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
-                    verified_event_at, error_summary, error_log, created_at, updated_at
-             FROM projects.onboarding_instrument_runs
-             WHERE project_id = #{pid} AND id = #{rid} |]
+getRun pid rid = selectRun pid $ Just rid
 
 
 latestRunForProject :: DB es => Projects.ProjectId -> Eff es (Maybe InstrumentRun)
-latestRunForProject pid =
+latestRunForProject pid = selectRun pid Nothing
+
+
+selectRun :: DB es => Projects.ProjectId -> Maybe RunId -> Eff es (Maybe InstrumentRun)
+selectRun pid rid =
   Hasql.interp
     [HI.sql| SELECT id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
                     detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
                     verified_event_at, error_summary, error_log, created_at, updated_at
              FROM projects.onboarding_instrument_runs
-             WHERE project_id = #{pid}
+             WHERE project_id = #{pid} ^{selection}
              ORDER BY created_at DESC
              LIMIT 1 |]
+  where
+    selection = foldMap (\identifier -> [HI.sql|AND id = #{identifier}|]) rid
 
 
 updateRunProgress :: DB es => RunId -> RunStatus -> Text -> [PhaseItem] -> Text -> [SuggestedUrl] -> Eff es ()
@@ -201,26 +228,39 @@ updateRunProgress rid status detectedStack phases diffPreview suggestedUrls =
                  diff_preview = #{diffPreview},
                  suggested_urls = #{HI.AsJsonb suggestedUrls},
                  updated_at = NOW()
-             WHERE id = #{rid} |]
+             WHERE id = #{rid} AND status <> ALL(#{preparationStoppedStatuses}::text[]) |]
 
 
-completeRun :: DB es => RunId -> [PhaseItem] -> Text -> [SuggestedUrl] -> Maybe Text -> Maybe Int32 -> Maybe UTCTime -> Eff es ()
-completeRun rid phases diffPreview suggestedUrls prUrl prNumber verifiedAt =
+preparationStoppedStatuses :: V.Vector RunStatus
+preparationStoppedStatuses = V.filter ((/= Just Preparing) . runStage) $ V.fromList [minBound .. maxBound]
+
+
+-- | The first verified patch and its publication job commit together. Preparation
+-- redelivery cannot replace a patch after publication owns it.
+queuePublication :: DB es => RunId -> PatchPlan -> [PhaseItem] -> Text -> [SuggestedUrl] -> UTCTime -> Eff es ()
+queuePublication rid plan phases diffPreview suggestedUrls verifiedAt = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  projects <-
+    Hasql.queryTx @[HI.OneColumn Projects.ProjectId]
+      [HI.sql| UPDATE projects.onboarding_instrument_runs
+             SET status = #{RunOpeningPr}, detected_stack = #{plan.stack},
+                 phases = #{HI.AsJsonb phases}, diff_preview = #{diffPreview},
+                 suggested_urls = #{HI.AsJsonb suggestedUrls}, verified_event_at = #{verifiedAt}, updated_at = NOW()
+             WHERE id = #{rid} AND status = #{RunVerifying}
+             RETURNING project_id |]
+  for_ projects \(HI.OneColumn pid) -> Jobs.queueJobTx Jobs.WakeNow $ Jobs.PublishOnboardingInstrument pid rid plan
+
+
+completeRun :: DB es => RunId -> [PhaseItem] -> Text -> Int32 -> Eff es ()
+completeRun rid phases prUrl prNumber =
   Hasql.interpExecute_
     [HI.sql| UPDATE projects.onboarding_instrument_runs
-             SET status = #{RunCompleted},
-                 phases = #{HI.AsJsonb phases},
-                 diff_preview = #{diffPreview},
-                 suggested_urls = #{HI.AsJsonb suggestedUrls},
-                 pr_url = #{prUrl},
-                 pr_number = #{prNumber},
-                 verified_event_at = #{verifiedAt},
-                 updated_at = NOW()
-             WHERE id = #{rid} |]
+             SET status = #{RunCompleted}, phases = #{HI.AsJsonb phases},
+                 pr_url = #{prUrl}, pr_number = #{prNumber}, updated_at = NOW()
+             WHERE id = #{rid} AND status = #{RunOpeningPr} AND verified_event_at IS NOT NULL |]
 
 
-failRun :: DB es => RunId -> [PhaseItem] -> Text -> Text -> Eff es ()
-failRun rid phases summary logText =
+failRun :: DB es => RunId -> RunStatus -> [PhaseItem] -> Text -> Text -> Eff es ()
+failRun rid expected phases summary logText =
   Hasql.interpExecute_
     [HI.sql| UPDATE projects.onboarding_instrument_runs
              SET status = #{RunFailed},
@@ -228,4 +268,4 @@ failRun rid phases summary logText =
                  error_summary = #{summary},
                  error_log = #{logText},
                  updated_at = NOW()
-             WHERE id = #{rid} |]
+             WHERE id = #{rid} AND status = #{expected} AND status <> ALL(#{terminalStatuses}::text[]) |]

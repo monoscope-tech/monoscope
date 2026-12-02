@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, MediaViewer (..), mediaFor, fixMediaSignedPath, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
@@ -12,7 +12,7 @@ import Data.Effectful.CodeReview.Types (Candidate (..), Failure (..), Revision, 
 import Data.Effectful.CodeReview.Types qualified as Agent
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
-import Data.Time (addUTCTime, nominalDay)
+import Data.Time (addUTCTime, nominalDay, zonedTimeToUTC)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, (:>))
@@ -32,7 +32,6 @@ import Pkg.DeriveUtils (UUIDId)
 import Relude
 import System.Types (DB)
 import Utils (truncateText)
-import Web.HttpApiData (toUrlPiece)
 
 
 type FixId = UUIDId "issue_fix"
@@ -428,7 +427,7 @@ completedFixContents (CompletedFix artifacts explanation) = (artifacts, explanat
 
 publicationForUser :: DB es => ProjectId -> FixId -> Projects.UserId -> Eff es (Maybe CompletedFix)
 publicationForUser pid fid user = do
-  saved <- mediaFor pid fid (Member user)
+  saved <- mediaFor pid fid user
   case saved of
     Nothing -> pure Nothing
     Just (result, explanation) -> do
@@ -445,25 +444,21 @@ publicationForUser pid fid user = do
         _ -> Nothing
 
 
--- | Who reads retained fix media: an eligible member, or GitHub through a link 'fixMediaSignedPath' signed.
-data MediaViewer = Member Projects.UserId | SignedLink
+-- | The issue a fix's pull request names, with the impact the issue page shows.
+fixedIssue :: DB es => ProjectId -> IssueId -> Eff es (Maybe Artifacts.FixedIssue)
+fixedIssue pid iid = fmap (\issue -> Artifacts.FixedIssue issue.title (show issue.severity) issue.service issue.affectedRequests (zonedTimeToUTC issue.createdAt)) <$> Issues.selectIssueById pid iid
 
 
-mediaFor :: DB es => ProjectId -> FixId -> MediaViewer -> Eff es (Maybe (Agent.FixResult, Agent.Explanation))
-mediaFor pid fid viewer = do
+-- | A completed fix's result and media, for a member it was shared with.
+mediaFor :: DB es => ProjectId -> FixId -> Projects.UserId -> Eff es (Maybe (Agent.FixResult, Agent.Explanation))
+mediaFor pid fid user = do
   row <-
     Hasql.interpOne @(Aeson Agent.FixResult, Aeson Agent.Explanation)
       $ [HI.sql| SELECT j.result, j.explanation FROM projects.issue_fix_jobs j JOIN projects.issue_fix_runs r ON r.id = j.run_id
     WHERE r.project_id = #{pid} AND j.run_id = #{fid}
-      AND j.result IS NOT NULL AND j.explanation IS NOT NULL AND j.media_retained_at IS NOT NULL |]
-      <> case viewer of
-        Member user -> [HI.sql| AND EXISTS (SELECT 1 FROM projects.issue_fix_run_access a WHERE a.run_id = j.run_id AND a.project_id = #{pid} AND a.user_id = #{user}) |]
-        SignedLink -> mempty
+      AND j.result IS NOT NULL AND j.explanation IS NOT NULL AND j.media_retained_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM projects.issue_fix_run_access a WHERE a.run_id = j.run_id AND a.project_id = #{pid} AND a.user_id = #{user}) |]
   pure $ (\(Aeson result, Aeson explanation) -> (result, explanation)) <$> row
-
-
-fixMediaSignedPath :: FixId -> Artifacts.Asset -> Text
-fixMediaSignedPath fid asset = "fix:" <> fid.toText <> "/" <> toUrlPiece asset
 
 
 latestMediaForUser :: DB es => ProjectId -> Projects.UserId -> Eff es [Agent.FixResult]

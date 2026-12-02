@@ -887,15 +887,16 @@ withStage root operation action = do
   canonical records
   Posix.setFileMode records 0o700
   sync $ takeDirectory records
-  bracket
-    (do publish staged.journal staged.record; createDirectory staged.path; Posix.setFileMode staged.path 0o700; sync $ takeDirectory staged.path; pure staged)
-    ( \value -> case operation of
-        DownloadOperation _ -> do
-          removePathForcibly value.path
-          saveStage value $ StageClosed DownloadStage
-        EvictionOperation verified -> reclaimStage value $ ArchivedEviction verified
-    )
-    (action . (.path))
+  withFileLock (staged.journal <> ".lock") Exclusive $ \_ ->
+    bracket
+      (do publish staged.journal staged.record; createDirectory staged.path; Posix.setFileMode staged.path 0o700; sync $ takeDirectory staged.path; pure staged)
+      ( \value -> case operation of
+          DownloadOperation _ -> do
+            removePathForcibly value.path
+            saveStage value $ StageClosed DownloadStage
+          EvictionOperation verified -> reclaimStage value $ ArchivedEviction verified
+      )
+      (action . (.path))
 
 
 saveStage :: Stage -> StagePhase -> IO ()
@@ -930,51 +931,54 @@ recoverStages root remoteFile pid = do
           let Identifier uid = identifier
               journal = records </> toString (UUID.toText uid) <> ".json"
           attempted <- tryAny do
-            record <- decode @StageRecord =<< readBounded journal 65536
-            ensure $ record.id == identifier && record.identity.projectId == pid && stageKind record.phase == kind
-            let staged = stagePaths root record
-            canonical staged.path
-            Posix.getSymbolicLinkStatus staged.path >>= ensure . Posix.isDirectory
-            let content = if kind == EvictionStage then staged.path </> "entry" else staged.path
-            entries <- listDirectory staged.path
-            when (kind == EvictionStage) $ ensure $ all (== "entry") entries
-            files <-
-              if kind == EvictionStage && null entries
-                then pure []
-                else do
-                  canonical content
-                  listDirectory content
-            ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
-            for_ files \file -> do
-              status <- Posix.getSymbolicLinkStatus $ content </> file
-              ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
-            selected <- case record.phase of
-              StageClosed _ -> invalid
-              StageRecovered _ -> invalid
-              StageReclaiming proof -> pure proof
-              StageDownload ->
-                if "manifest.json" `elem` files
-                  then do
-                    manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
-                    ensure $ manifest.identity == record.identity
-                    pure $ ArchivedDownload $ manifestFingerprint manifest
-                  else pure PartialDownload
-            case selected of
-              PartialDownload -> ensure $ "manifest.json" `notElem` files
-              ArchivedDownload _ -> pass
-              ArchivedEviction _ -> pass
-            for_ selected \expected -> do
-              when ("baseline.qcow2" `elem` files) $ fingerprint (content </> "baseline.qcow2") >>= ensure . (== expected)
-              when ("manifest.json" `elem` files) do
-                manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
-                ensure $ manifest.identity == record.identity && manifestFingerprint manifest == expected
-            archived <- tryAny $ traverse (\expected -> do remote <- readRemote remoteFile; connection <- connectStorage remote; verifyRemote remote connection record.identity expected) selected
-            case archived of
-              Left _ -> pure $ StageRetained ArchiveUnavailable
-              Right verified -> do
-                reclaimed <- tryAny $ reclaimStage staged verified
-                pure $ either (const StageRecoveryFailed) (const $ StageRemoved selected) reclaimed
-          pure $ StageRecovery pid identifier $ either (const $ StageRetained InvalidEntry) Relude.id attempted
+            held <- Posix.getSymbolicLinkStatus $ journal <> ".lock"
+            ensure $ Posix.isRegularFile held && Posix.linkCount held == 1
+            withTryFileLock (journal <> ".lock") Exclusive $ \_ -> do
+              record <- decode @StageRecord =<< readBounded journal 65536
+              ensure $ record.id == identifier && record.identity.projectId == pid && stageKind record.phase == kind
+              let staged = stagePaths root record
+              canonical staged.path
+              Posix.getSymbolicLinkStatus staged.path >>= ensure . Posix.isDirectory
+              let content = if kind == EvictionStage then staged.path </> "entry" else staged.path
+              entries <- listDirectory staged.path
+              when (kind == EvictionStage) $ ensure $ all (== "entry") entries
+              files <-
+                if kind == EvictionStage && null entries
+                  then pure []
+                  else do
+                    canonical content
+                    listDirectory content
+              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
+              for_ files \file -> do
+                status <- Posix.getSymbolicLinkStatus $ content </> file
+                ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
+              selected <- case record.phase of
+                StageClosed _ -> invalid
+                StageRecovered _ -> invalid
+                StageReclaiming proof -> pure proof
+                StageDownload ->
+                  if "manifest.json" `elem` files
+                    then do
+                      manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
+                      ensure $ manifest.identity == record.identity
+                      pure $ ArchivedDownload $ manifestFingerprint manifest
+                    else pure PartialDownload
+              case selected of
+                PartialDownload -> ensure $ "manifest.json" `notElem` files
+                ArchivedDownload _ -> pass
+                ArchivedEviction _ -> pass
+              for_ selected \expected -> do
+                when ("baseline.qcow2" `elem` files) $ fingerprint (content </> "baseline.qcow2") >>= ensure . (== expected)
+                when ("manifest.json" `elem` files) do
+                  manifest <- decode @Manifest =<< readBounded (content </> "manifest.json") 65536
+                  ensure $ manifest.identity == record.identity && manifestFingerprint manifest == expected
+              archived <- tryAny $ traverse (\expected -> do remote <- readRemote remoteFile; connection <- connectStorage remote; verifyRemote remote connection record.identity expected) selected
+              case archived of
+                Left _ -> pure $ StageRetained ArchiveUnavailable
+                Right verified -> do
+                  reclaimed <- tryAny $ reclaimStage staged verified
+                  pure $ either (const StageRecoveryFailed) (const $ StageRemoved selected) reclaimed
+          pure $ StageRecovery pid identifier $ either (const $ StageRetained InvalidEntry) (fromMaybe $ StageRetained Pinned) attempted
       pure $ fromMaybe [] result
   where
     parseName name =
@@ -1861,6 +1865,9 @@ withSlot pool action = do
     PreparePool -> held "prepare" slots.builds buildSeconds
 
 
+data BridgePhase = Ready | ReplyPending
+
+
 -- | Cleanup is observed before restoring the action's exception, including cancellation.
 -- The bridge and the VMs it starts run at the lowest CPU priority and low best-effort I/O priority
 -- (idle I/O could starve a guest outright), so ingestion and web requests preempt a guest's compile.
@@ -1874,22 +1881,26 @@ withSandboxRelease pool bridge released action = withSlot pool do
     (bracketOnError (startProcess $ setCreateGroup True $ setEnv environment $ setStdin createPipe $ setStdout createPipe $ setStderr nullStream $ proc program arguments) stopProcess \process -> (process,) <$> (getPid process >>= maybe invalid pure))
     (\(process, owner) -> stopProcess process `Exception.finally` (Signal.signalProcessGroup Signal.sigKILL owner `catchIOError` \failure -> unless (isDoesNotExistError failure) $ throwIO failure))
     \(process, _) -> Exception.mask \restore -> do
-      pending <- newIORef False
-      let receive = Exception.mask \restoreRead -> do
-            bytes <- restoreRead $ B8.hGetLine $ getStdout process
-            writeIORef pending False
-            ensure $ BS.length bytes <= 1048576
-            pure bytes
+      -- Taking the phase owns the command/reply exchange, including any abandoned reply.
+      phase <- newMVar Ready
+      let receive = B8.hGetLine $ getStdout process
+          validate bytes = ensure $ BS.length bytes <= 1048576
           rpc :: forall value. AE.FromJSON value => Command value -> IO value
           rpc command = Exception.mask \restoreCall -> do
-            writeIORef pending True
-            LBS.hPut (getStdin process) (AE.encode command <> "\n")
-            hFlush $ getStdin process
-            bytes <- restoreCall receive
-            either (const invalid) (either (const invalid) pure) $ AE.eitherDecodeStrict @(Either Text value) bytes
+            previous <- takeMVar phase
+            let ready = putMVar phase Ready
+                pending = putMVar phase ReplyPending
+            case previous of
+              Ready -> pass
+              ReplyPending -> do
+                abandoned <- restoreCall receive `Exception.onException` pending
+                validate abandoned `Exception.onException` ready
+            bytes <-
+              (LBS.hPut (getStdin process) (AE.encode command <> "\n") >> hFlush (getStdin process) >> restoreCall receive)
+                `Exception.onException` pending
+            (validate bytes >> either (const invalid) (either (fail . toString) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
       result <- Exception.try @SomeException $ restore $ action rpc
       closed <- Exception.try @SomeException $ restore $ Timeout.timeout (2 * 1000000) do
-        whenM (readIORef pending) $ void receive
         rpc $ Close ()
         hClose $ getStdin process
         void $ waitExitCode process

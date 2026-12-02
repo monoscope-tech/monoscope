@@ -6,6 +6,7 @@ module Models.Projects.ImpactReviews (
   ReviewTrigger (..),
   PullRequestState (..),
   pullRequestEvent,
+  askedFor,
   Reception (..),
   PullRequestEvent (..),
   Ask (..),
@@ -19,11 +20,15 @@ module Models.Projects.ImpactReviews (
   recordFailure,
   getRun,
   claimRun,
+  Lease,
+  leasedRun,
+  reviewClaim,
   routineMissingError,
   retryRoutineBlockedRuns,
   announceReviewWorker,
   reviewWorkerRunning,
   currentRun,
+  ownsRun,
   saveResult,
   finishRun,
   releaseRun,
@@ -78,6 +83,7 @@ module Models.Projects.ImpactReviews (
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
 import Data.Char (isDigit, isHexDigit)
+import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), reviewSeconds)
@@ -94,6 +100,7 @@ import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
+import Models.Apis.Issues qualified as Issues
 import Models.Ids (ProjectId)
 import Models.Projects.AgentUsage (ProjectUsage (..), UsageCost (..), UsageTotals (..), customerUsage)
 import Models.Projects.AgentUsage qualified as Usage
@@ -191,15 +198,16 @@ data Command = Review | Prove | Setup | Dismiss | Restore
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Command
 
 
--- | A member's @\@monoscope@ comment. Its focus is untrusted guidance for the agent.
-data Ask = Ask {login :: Text, commentId :: Int64, command :: Command, focus :: Maybe Text}
+-- | A request for a review: a member's @\@monoscope@ comment, or Monoscope's own for the fix pull requests
+-- it opens. Its focus is untrusted guidance for the agent.
+data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (HI.DecodeValue, HI.EncodeValue) via Aeson Ask
 
 
 -- | A verified ask whose head revision is still unknown: comment deliveries carry no PR head.
-data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, ask :: Ask}
+data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, commentId :: Int64, ask :: Ask}
 
 
 newtype Repository = Repository {fullName :: Text}
@@ -227,6 +235,9 @@ data EventDecodeError = UnsupportedAction | InvalidPayload | NotAnAsk | Untruste
 -- Right (1,Open)
 -- >>> fmap (.state) $ decodeEvent $ encodeUtf8 $ T.replace "\"draft\":false" "\"draft\":true" body
 -- Right Draft
+-- >>> let fixDraft headRepo = fmap (.state) $ decodeEvent $ encodeUtf8 $ T.replace "\"base\":{" "\"base\":{\"repo\":{\"full_name\":\"acme/service\"}," $ T.replace "\"head\":{" ("\"head\":{\"ref\":\"monoscope/fix/p/r/c\",\"repo\":{\"full_name\":\"" <> headRepo <> "\"},") $ T.replace "\"draft\":false" "\"draft\":true" body
+-- >>> map fixDraft ["acme/service", "fork/service"]
+-- [Right Open,Right Draft]
 -- >>> let reject before after = either (show @Text) (const "accepted") $ decodeEvent $ encodeUtf8 $ T.replace before after body
 -- >>> map (uncurry reject) [("\"number\":1", "\"number\":0"), ("\"number\":1", "\"number\":-1"), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "a"), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), ("acme/service", "acme")]
 -- ["InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload"]
@@ -243,9 +254,12 @@ decodeEvent body = do
   pure $ pullRequestEvent owner repo event.installation.id event.number event.pullRequest
 
 
--- | The event a fetched pull request implies, as if GitHub had just delivered it.
+-- | The event a fetched pull request implies, as if GitHub had just delivered it. A pull request Monoscope
+-- opened for a verified fix, from a branch of the same repository, is ready for review as a draft.
 pullRequestEvent :: Text -> Text -> Int64 -> Int -> Git.PullRequest -> PullRequestEvent
-pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft then Draft else Open, mergeCommit = guarded (\sha -> T.length sha == 40 && T.all isHexDigit sha) . T.toLower =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, mergeCommit = guarded (\sha -> T.length sha == 40 && T.all isHexDigit sha) . T.toLower =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+  where
+    fixBranch = any (Artifacts.fixBranchPrefix `T.isPrefixOf`) pr.head.ref && isJust pr.head.repo && pr.head.repo == pr.base.repo
 
 
 repositoryName :: Repository -> Either EventDecodeError (Text, Text)
@@ -293,7 +307,7 @@ decodeComment body = do
   unless (isJust event.issue.pullRequest) $ Left NotAnAsk
   unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` ["OWNER", "MEMBER", "COLLABORATOR"]) $ Left UntrustedAuthor
   (command, focus) <- maybeToRight NotAnAsk $ parseAsk comment.body
-  pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, ask = Ask{login = comment.user.login, commentId = comment.id, command, focus}}
+  pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, commentId = comment.id, ask = Ask{login = comment.user.login, command, focus}}
 
 
 -- | The first @\@monoscope@ command in a comment, and any focus written after it.
@@ -320,7 +334,7 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" body
 
 -- | Grant resolution, receipt, and odd-job insertion are one statement. An
 -- out-of-order delivery cannot replace a newer head, and duplicates queue once.
--- A closure, or a draft in a mode that skips drafts, supersedes the revision's run;
+-- A closure supersedes the revision's run; a draft in a mode that skips drafts supersedes it unless it was asked for;
 -- an ask queues in every mode, replaces a finished run of the same revision and joins a queued one.
 -- A queued review queues its workspace build unless one for the same project, repository and base waits;
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
@@ -354,7 +368,7 @@ receiveEvent request event =
       result = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
       -- An ask answers below itself, so it does not reuse the comment an earlier review of this head updated.
       progress_comment_id = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.progress_comment_id END
-    WHERE EXCLUDED.state = #{Superseded} OR projects.pr_review_runs.state = #{Superseded}
+    WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id
   ), prior AS (
@@ -397,6 +411,14 @@ receiveEvent request event =
   ) SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs) THEN #{RunQueued} WHEN EXISTS (SELECT 1 FROM decided WHERE queue) THEN #{JoinedRun} ELSE #{NotReviewable} END|]
 
 
+-- | Whether a review of the pull request was ever asked for, by a member or by Monoscope for its fix.
+askedFor :: DB es => Text -> Text -> Int -> Eff es Bool
+askedFor owner repo number =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE t.owner = #{owner} AND t.repo = #{repo} AND t.number = #{number} AND r.request IS NOT NULL)|]
+
+
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
 getRun rid = listToMaybe <$> selectRuns Nothing (Just rid)
 
@@ -424,17 +446,48 @@ reviewWorkerRunning :: DB es => UTCTime -> Eff es Bool
 reviewWorkerRunning now = Hasql.interpScalar [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.review_workers WHERE agents > 0 AND seen_at > #{now} - interval '3 minutes') |]
 
 
+-- | One acquisition of a review's lease, distinct from the review it executes.
+data Lease = Lease ReviewRun (UUIDId "review_lease")
+
+
+leasedRun :: Lease -> ReviewRun
+leasedRun (Lease run _) = run
+
+
+-- | Bind the worker's captured acquisition, rather than whichever claim exists at lookup time.
+reviewClaim :: Lease -> Issues.EventRun -> Issues.RunClaim
+reviewClaim (Lease run owner) execution = Issues.ReviewClaim run.id execution.id execution.startedAt owner
+
+
+-- Keep the ownership check and its writes under the same lock as a replacement claim.
+withLease :: DB es => Lease -> Tx.Transaction a -> Eff es (Maybe a)
+withLease (Lease run owner) action = Hasql.transaction TxS.ReadCommitted TxS.Write do
+  held <-
+    Hasql.queryTx @(Maybe (HI.OneColumn Bool))
+      [HI.sql|SELECT true FROM projects.pr_review_threads
+      WHERE id = #{run.threadId} AND lease_owner = #{run.id} AND lease_token = #{owner} FOR UPDATE|]
+  traverse (const action) held
+
+
+withCurrentRun :: DB es => Lease -> Tx.Transaction a -> Eff es (Maybe a)
+withCurrentRun lease@(Lease run owner) action =
+  join <$> withLease lease do
+    current <- Hasql.oneTx @Bool $ [HI.sql|SELECT EXISTS (|] <> Issues.currentReviewSql run.id owner <> [HI.sql|)|]
+    if current then Just <$> action else pure Nothing
+
+
 -- | Admission happens here, before a review's time budget starts: past this node's agent slots, or two
 -- reviews of this project across nodes (so one busy tenant cannot take every slot), the run waits in
 -- the job queue instead of for a VM.
-claimRun :: DB es => Workspace.Slots -> ReviewRun -> Eff es Bool
+claimRun :: DB es => Workspace.Slots -> ReviewRun -> Eff es (Maybe Lease)
 claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   let payload = Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id
   -- Concurrent claims would each count the others' leases as free; the lock makes them take turns,
   -- and read committed gives the counting statement a snapshot taken after the lock.
   void $ Hasql.queryTx @[Text] [HI.sql|SELECT pg_advisory_xact_lock(hashtextextended('pr_review_admission', 0))::text|]
-  Hasql.oneTx @Bool
-    [HI.sql|WITH busy AS (
+  fmap (Lease run . HI.getOneColumn)
+    <$> Hasql.queryTx @(Maybe (HI.OneColumn (UUIDId "review_lease")))
+      [HI.sql|WITH busy AS (
     SELECT count(*) FILTER (WHERE o.project_id = #{run.projectId}) >= 2 OR count(*) FILTER (WHERE o.lease_node = #{slots.node}) >= #{fromIntegral @Int @Int64 slots.agents} AS saturated
     FROM projects.pr_review_threads o WHERE o.id <> #{run.threadId} AND o.lease_until > now()
   ), building AS (
@@ -450,11 +503,11 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
         WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
           AND j.payload->'contents' = jsonb_build_array(t.project_id, t.owner, t.repo, #{run.base}::text))) AS pending
   ), leased AS (
-    UPDATE projects.pr_review_threads t SET lease_owner = #{run.id}, lease_node = #{slots.node}, lease_until = now() + make_interval(secs => #{fromIntegral @Int @Int32 (Agent.reviewSeconds + 300)})
+    UPDATE projects.pr_review_threads t SET lease_owner = #{run.id}, lease_token = gen_random_uuid(), lease_node = #{slots.node}, lease_until = now() + make_interval(secs => #{fromIntegral @Int @Int32 (Agent.reviewSeconds + 300)})
     WHERE t.id = #{run.threadId} AND t.latest_revision = #{run.revision}
       AND (t.lease_until IS NULL OR t.lease_until < now()) AND NOT (SELECT saturated FROM busy) AND NOT (SELECT pending FROM building)
       AND EXISTS (SELECT 1 FROM projects.pr_review_runs r WHERE r.id = #{run.id} AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}))
-    RETURNING t.id
+    RETURNING t.id, t.lease_token
   ), claimed AS (
     UPDATE projects.pr_review_runs SET state = #{Reviewing}, error = NULL
     WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING id
@@ -467,31 +520,30 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     WHERE r.id = #{run.id} AND t.latest_revision = r.revision AND (t.lease_until > now() OR (SELECT saturated FROM busy) OR (SELECT pending FROM building))
       AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}) AND NOT EXISTS (SELECT 1 FROM claimed)
     RETURNING id
-  ) SELECT EXISTS (SELECT 1 FROM claimed)|]
+  ) SELECT lease_token FROM leased WHERE EXISTS (SELECT 1 FROM claimed)|]
 
 
-currentRun :: DB es => ReviewRun -> Eff es Bool
-currentRun run =
-  fromMaybe False
-    <$> Hasql.interpOne
-      [HI.sql|SELECT t.latest_revision = r.revision AND t.lease_owner = r.id AND t.lease_until > now()
-    AND r.state = #{Reviewing}
-    AND EXISTS (SELECT 1 FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
-      WHERE m.project_id = t.project_id AND lower(m.owner) = t.owner AND lower(m.repo) = t.repo AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL)
-    FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-    WHERE r.id = #{run.id}|]
+currentRun :: DB es => Lease -> Eff es Bool
+currentRun lease = isJust <$> withCurrentRun lease pass
 
 
-saveResult :: (AE.ToJSON a, DB es) => ReviewRun -> a -> Eff es ()
-saveResult run result = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET result = #{Aeson $ AE.toJSON result} WHERE id = #{run.id}|]
+-- | Cleanup still belongs to an expired or revoked claim until a replacement takes it.
+ownsRun :: DB es => Lease -> Eff es Bool
+ownsRun lease = isJust <$> withLease lease pass
+
+
+saveResult :: (AE.ToJSON a, DB es) => Lease -> a -> Eff es ()
+saveResult lease@(Lease run _) result = void $ withCurrentRun lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET result = #{Aeson $ AE.toJSON result} WHERE id = #{run.id}|]
 
 
 -- | Completes a run with the comment it published and the full review's address, which a later
 -- dismissal needs to redraw the same comment.
-finishRun :: DB es => ReviewRun -> Maybe (Int64, Text) -> Eff es ()
-finishRun run published =
-  Hasql.interpExecute_
-    [HI.sql|WITH finished AS (UPDATE projects.pr_review_runs SET state = #{Completed}, finished_at = now(), review_url = #{snd <$> published}
+finishRun :: DB es => Lease -> Maybe (Int64, Text) -> Eff es ()
+finishRun lease@(Lease run owner) published =
+  void
+    $ withCurrentRun lease
+    $ Hasql.executeTx
+      [HI.sql|WITH finished AS (UPDATE projects.pr_review_runs SET state = #{Completed}, finished_at = now(), review_url = #{snd <$> published}
     WHERE id = #{run.id} AND state = #{Reviewing} RETURNING id, thread_id, revision, result),
     remembered AS (
       INSERT INTO projects.pr_review_knowledge
@@ -509,18 +561,18 @@ finishRun run published =
           AND k.window_end = (f.result->>'windowEnd')::timestamptz)
     )
     UPDATE projects.pr_review_threads SET comment_id = coalesce(#{fst <$> published}, comment_id)
-    WHERE id IN (SELECT thread_id FROM finished) AND lease_owner = #{run.id}|]
+    WHERE id IN (SELECT thread_id FROM finished) AND lease_owner = #{run.id} AND lease_token = #{owner}|]
 
 
-recordFailure :: DB es => ReviewRun -> Text -> Eff es ()
-recordFailure run err = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET error = #{err} WHERE id = #{run.id}|]
+recordFailure :: DB es => Lease -> Text -> Eff es ()
+recordFailure lease@(Lease run _) err = void $ withLease lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET error = #{err} WHERE id = #{run.id}|]
 
 
-releaseRun :: DB es => ReviewRun -> Eff es ()
-releaseRun run =
+releaseRun :: DB es => Lease -> Eff es ()
+releaseRun (Lease run owner) =
   Hasql.interpExecute_
-    [HI.sql|WITH released AS (UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_until = NULL
-    WHERE id = #{run.threadId} AND lease_owner = #{run.id} RETURNING latest_revision)
+    [HI.sql|WITH released AS (UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL
+    WHERE id = #{run.threadId} AND lease_owner = #{run.id} AND lease_token = #{owner} RETURNING latest_revision)
     UPDATE projects.pr_review_runs SET state = CASE
       WHEN revision <> (SELECT latest_revision FROM released) THEN #{Superseded}
       WHEN state = #{Reviewing} THEN #{Incomplete} ELSE state END,
@@ -584,13 +636,13 @@ queueSetupRun run =
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
             AND (r.state IN (#{Queued}, #{Reviewing}) OR r.finished_at > now() - interval '24 hours'))
     ), queued AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" 0 Setup Nothing}, error = NULL
+      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
       WHERE id = #{run.id} AND state = #{Completed} AND EXISTS (SELECT 1 FROM needed) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 
-markSetupTried :: DB es => ReviewRun -> Eff es ()
-markSetupTried run = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_proof_recipes SET setup_tried_at = now() WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}|]
+markSetupTried :: DB es => Lease -> Eff es ()
+markSetupTried lease@(Lease run _) = void $ withCurrentRun lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_proof_recipes SET setup_tried_at = now() WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}|]
 
 
 -- | A setup-only run: it builds the repository's proof setup and publishes nothing to the pull request.
@@ -617,12 +669,10 @@ supersedeRun :: DB es => ReviewRun -> Eff es ()
 supersedeRun run = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET state = #{Superseded}, finished_at = now() WHERE id = #{run.id}|]
 
 
-startAttempt :: DB es => ReviewRun -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
-startAttempt run provider modelSpec = do
-  current <- currentRun run
-  -- An attempt shows only its own proofs; the comment it updates stays the run's.
-  when current $ Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = '[]' WHERE id = #{run.id}|]
-  if current then Usage.startAttempt run.projectId (Usage.Review run.id) provider modelSpec else pure Nothing
+startAttempt :: DB es => Lease -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
+startAttempt lease@(Lease run _) provider modelSpec = do
+  cleared <- withCurrentRun lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = '[]' WHERE id = #{run.id}|]
+  if isJust cleared then Usage.startAttempt run.projectId (Usage.Review run.id) provider modelSpec else pure Nothing
 
 
 recordUsage :: DB es => ReviewRun -> Agent.ModelUsage -> Eff es Bool
@@ -746,21 +796,18 @@ data SetupReuse = NoSetup | Reused | Changed
 -- | Stores one proof's recordings, all sides or none, under the run's next unused key. Only the run
 -- holding the review lease can record, so a superseded attempt cannot add media. The setup behind a
 -- successful head recording becomes the repository's saved recipe.
-saveProofs :: DB es => ReviewRun -> UUIDId "agent_attempt" -> Agent.ProofScript -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
-saveProofs run attempt script sides = Hasql.transaction TxS.ReadCommitted TxS.Write do
-  HI.OneColumn leased <-
-    Hasql.oneTx
-      [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-    WHERE r.id = #{run.id} AND r.state = #{Reviewing} AND t.lease_owner = r.id AND t.lease_until > now())|]
-  (used :: Int64, taken :: Int64) <- Hasql.oneTx [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt}) FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
-  let key = "proof-" <> show (used + 1)
-      full = taken >= fromIntegral Agent.proofBudget
-  stored <-
-    if not leased || full
-      then pure []
-      else forM (toList sides) \proof ->
-        Hasql.queryTx @(Maybe (HI.OneColumn Bool))
-          [HI.sql|WITH saved AS (INSERT INTO projects.pr_review_proofs (run_id, attempt_id, key, side, revision, exit_code, cast_bytes, gif, mp4, browser, chapters, script)
+saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Agent.ProofScript -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
+saveProofs lease@(Lease run _) attempt script sides =
+  fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
+    (used :: Int64, taken :: Int64) <- Hasql.oneTx [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt}) FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
+    let key = "proof-" <> show (used + 1)
+        full = taken >= fromIntegral Agent.proofBudget
+    stored <-
+      if full
+        then pure []
+        else forM (toList sides) \proof ->
+          Hasql.queryTx @(Maybe (HI.OneColumn Bool))
+            [HI.sql|WITH saved AS (INSERT INTO projects.pr_review_proofs (run_id, attempt_id, key, side, revision, exit_code, cast_bytes, gif, mp4, browser, chapters, script)
         VALUES (#{run.id}, #{attempt}, #{key}, #{proof.side}, #{proof.revision}, #{fromIntegral @Int @Int32 <$> proof.exitCode}, #{proof.cast}, #{proof.gif}, #{proof.mp4}, #{proof.browser}, #{Aeson proof.chapters}, #{Aeson script})
         ON CONFLICT (run_id, key, side) DO NOTHING RETURNING run_id, key, side
       ), shots AS (
@@ -768,22 +815,21 @@ saveProofs run attempt script sides = Hasql.transaction TxS.ReadCommitted TxS.Wr
         SELECT saved.run_id, saved.key, saved.side, shot.n, shot.label, shot.png
         FROM saved, unnest(#{V.fromList (map fst proof.shots)}::text[], #{V.fromList (map snd proof.shots)}::bytea[]) WITH ORDINALITY AS shot(label, png, n)
       ) SELECT true FROM saved|]
-  let setup = script.setup
-      reachOf wanted = find ((== wanted) . (.side)) (toList sides) >>= (.setup)
-      -- Older guests print no stage; a head that passed still proves the setup ran.
-      headStage = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
-      -- The base runs on the prepared build, so its time is the setup's own cost rather than the PR's rebuild.
-      seconds = (\h -> maybe h.seconds (.seconds) (mfilter ((== h.stage) . (.stage)) (reachOf Agent.Base))) <$> reachOf Agent.Head
-      stage = fromIntegral @Int @Int16 $ fromEnum headStage
-  if
-    | not leased -> Left "Review authorization is no longer available" <$ Tx.condemn
-    | full -> Left "Proof budget exhausted; cite the proofs already recorded" <$ Tx.condemn
-    | all isJust stored ->
-        Right
-          . (key,)
-          . HI.getOneColumn
-          <$> Hasql.oneTx
-            [HI.sql|WITH prior AS (
+    let setup = script.setup
+        reachOf wanted = find ((== wanted) . (.side)) (toList sides) >>= (.setup)
+        -- Older guests print no stage; a head that passed still proves the setup ran.
+        headStage = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
+        -- The base runs on the prepared build, so its time is the setup's own cost rather than the PR's rebuild.
+        seconds = (\h -> maybe h.seconds (.seconds) (mfilter ((== h.stage) . (.stage)) (reachOf Agent.Base))) <$> reachOf Agent.Head
+        stage = fromIntegral @Int @Int16 $ fromEnum headStage
+    if
+      | full -> Left "Proof budget exhausted; cite the proofs already recorded" <$ Tx.condemn
+      | all isJust stored ->
+          Right
+            . (key,)
+            . HI.getOneColumn
+            <$> Hasql.oneTx
+              [HI.sql|WITH prior AS (
           SELECT setup FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
         ), saved AS (
           INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, setup_seconds)
@@ -803,7 +849,7 @@ saveProofs run attempt script sides = Hasql.transaction TxS.ReadCommitted TxS.Wr
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo} AND setup = #{setup}
             AND #{headStage > Agent.SetupFailed} AND NOT EXISTS (SELECT 1 FROM saved)
         ) SELECT CASE WHEN #{setup}::text IS NULL THEN #{NoSetup} WHEN (SELECT setup FROM prior) = #{setup} THEN #{Reused} ELSE #{Changed} END|]
-    | otherwise -> Left ("Proof " <> key <> " was already recorded; record the proof again") <$ Tx.condemn
+      | otherwise -> Left ("Proof " <> key <> " was already recorded; record the proof again") <$ Tx.condemn
 
 
 -- | A repository's best setup so far: how far it got, how long it took on the prepared build, and its last error.
@@ -837,10 +883,12 @@ proofRecipe run = Hasql.interpOne [HI.sql|SELECT setup, revision, stage, setup_s
 
 -- | Keeps a failed setup's error for the next attempt to repair: on the saved setup itself, or, before any
 -- setup has worked, as the starting point the next review fixes rather than rewrites.
-recordSetupFailure :: DB es => ReviewRun -> Text -> Text -> Eff es ()
-recordSetupFailure run setup failure =
-  Hasql.interpExecute_
-    [HI.sql|INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, failure)
+recordSetupFailure :: DB es => Lease -> Text -> Text -> Eff es ()
+recordSetupFailure lease@(Lease run _) setup failure =
+  void
+    $ withCurrentRun lease
+    $ Hasql.executeTx
+      [HI.sql|INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, failure)
     VALUES (#{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, 0, #{T.take 2000 failure})
     ON CONFLICT (project_id, owner, repo) DO UPDATE SET failure = EXCLUDED.failure, setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, updated_at = now()
     WHERE projects.pr_review_proof_recipes.setup = EXCLUDED.setup OR projects.pr_review_proof_recipes.stage = 0|]
@@ -886,12 +934,13 @@ advance event claims = case event of
     mark covered next = [ClaimProgress p.claim (if p.claim `elem` covered then next else p.state) | p <- claims] <> [ClaimProgress c next | c <- toList covered, c `notElem` map (.claim) claims]
 
 
--- | Applies a proof event to the run's plan; one agent drives a run, so the read and write cannot race.
-recordProgress :: DB es => ReviewRun -> Agent.ProofProgress -> Eff es [ClaimProgress]
-recordProgress run event = do
-  current <- fromMaybe [] <$> Hasql.interpOneJson [HI.sql|SELECT proof_progress FROM projects.pr_review_runs WHERE id = #{run.id}|]
-  let next = advance event current
-  next <$ Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = #{Aeson next} WHERE id = #{run.id}|]
+-- | Serializes the active claim's plan updates; a retired claim returns Nothing.
+recordProgress :: DB es => Lease -> Agent.ProofProgress -> Eff es (Maybe [ClaimProgress])
+recordProgress lease@(Lease run _) event =
+  withCurrentRun lease do
+    HI.OneColumn (Aeson current) <- Hasql.oneTx [HI.sql|SELECT proof_progress FROM projects.pr_review_runs WHERE id = #{run.id}|]
+    let next = advance event current
+    next <$ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = #{Aeson next} WHERE id = #{run.id}|]
 
 
 -- | The comment a run still owns: a newer run of the pull request takes it over by updating it or finishing.
@@ -904,8 +953,8 @@ progressComment run =
       AND (n.progress_comment_id = r.progress_comment_id OR n.state = #{Completed}))|]
 
 
-setProgressComment :: DB es => ReviewRun -> Int64 -> Eff es ()
-setProgressComment run cid = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET progress_comment_id = #{cid} WHERE id = #{run.id}|]
+setProgressComment :: DB es => Lease -> Int64 -> Eff es ()
+setProgressComment lease@(Lease run _) cid = void $ withCurrentRun lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET progress_comment_id = #{cid} WHERE id = #{run.id}|]
 
 
 -- | The PR author's answer to "Did the proof get it right?".

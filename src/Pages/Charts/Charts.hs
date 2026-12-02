@@ -47,7 +47,7 @@ import Pkg.DeriveUtils (DB, pgSpan)
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (Subject (..))
-import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, queryErrorText)
+import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
 import Relude
 import Servant qualified
@@ -819,7 +819,7 @@ chunkableChart sections = case reverse sections of
             _ -> False
         )
         items
-      && all (\case Search _ -> True; WhereClause _ -> True; Source _ -> True; _ -> False) preceding
+      && rowFiltersOnly preceding
   _ -> False
 
 

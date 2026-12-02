@@ -676,7 +676,7 @@ unifiedMonitorOverviewH pid monitorId = do
       (channels, discordChannels) <-
         concurrently
           (maybe (pure []) (\sd -> maybe [] (fromMaybe [] . (.channels)) <$> Slack.getSlackChannels sd.botToken sd.teamId) slackDataM)
-          (maybe (pure []) (Discord.getDiscordChannels appCtx.env.discordBotToken . (.guildId)) discordDataM)
+          (maybe (pure []) (Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId)) discordDataM)
       let mr = urls.monitors pid
           isInactive = isJust alert.deactivatedAt
           deactLabel = bool "Deactivate" "Activate" isInactive

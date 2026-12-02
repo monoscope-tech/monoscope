@@ -30,7 +30,7 @@ import Models.Projects.Projects qualified as Projects
 import Numeric (showHex)
 import Pkg.EmailTemplates (EndpointAlertRow (..), NewLogPattern (..), ReportItem (..), groupedByContext, stripSummaryBadges, traceExplorerUrl)
 import Relude hiding (Reader, ask)
-import System.Config (AuthContext (env))
+import System.Config (AuthContext (config))
 import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
@@ -113,7 +113,7 @@ sendDiscordAlert replyToMsgIdM alert pid pTitle channelIdM' = do
   case channelIdM of
     Nothing -> Nothing <$ Log.logAttention "Discord alert skipped: no channel configured" (AE.object ["project_id" AE..= pid])
     Just cid -> do
-      let payloadM = case alertPayload appCtx.env.hostUrl pid pTitle alert of
+      let payloadM = case alertPayload appCtx.config.hostUrl pid pTitle alert of
             Nothing -> Nothing
             Just (Left (headline, period, highlights, reportUrl)) ->
               Just
@@ -141,7 +141,7 @@ sendSlackAlert threadTsM alert pid pTitle channelM = do
   slackData <- getProjectSlackData pid
   case (channelM, slackData) of
     (Just cid, Just sd) -> do
-      let payloadM = case alertPayload appCtx.env.hostUrl pid pTitle alert of
+      let payloadM = case alertPayload appCtx.config.hostUrl pid pTitle alert of
             Nothing -> Nothing
             Just (Left (headline, period, highlights, reportUrl)) ->
               fmap AE.toJSON

@@ -7,7 +7,6 @@ import Data.Effectful.Wreq qualified as W
 import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (getCurrentTime)
 import Database.PostgreSQL.Simple qualified as PG
 import Effectful (runEff)
 import Network.HTTP.Client (defaultManagerSettings)
@@ -76,16 +75,13 @@ spec = around withTestResources do
     [(hotName h, hotStatus h) | (_, h) <- spans, "tick." `T.isPrefixOf` hotName h] `shouldMatchList` [("tick.cancelled", Unset), ("tick.failed", Error "boom")]
 
   -- 2026-11-22: per-call helpers were ~60% of prod's 620k self-spans/hour.
-  it "AutoInstrument skips NotInstrumented helpers but still wraps the rest" \_ -> do
-    (_, spans) <- withCapturedSpans \_ -> do
+  it "AutoInstrument skips NotInstrumented helpers but still wraps the rest" \tr -> do
+    (_, spans) <- withCapturedSpans \tp -> do
       cb <- ExtractionWorker.newCircuitBreaker
-      now <- getCurrentTime
-      void $ ExtractionWorker.shouldAttemptCircuit cb now
-      ExtractionWorker.recordCircuitSuccess cb
-      void $ ExtractionWorker.recordCircuitFailure cb now
+      runBackground tr.trLogger tr.trATCtx tp $ void $ ExtractionWorker.runCircuitBreaker cb pass
     let names = map (hotName . snd) spans
     when (null names) $ pendingWith "library compiled without the AutoInstrument plugin (test-dev)"
-    names `shouldMatchList` ["newCircuitBreaker", "recordCircuitFailure"]
+    names `shouldMatchList` ["newCircuitBreaker"]
 
   -- 2026-11-28: every schema-flush pass ran under its fiber's never-ending span, so a day of
   -- one-per-tick upserts shared a trace and read as a 165x N+1.

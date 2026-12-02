@@ -1501,7 +1501,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     Investigations.BrowserPending step message completed tool remaining deadline -> do
       now <- Time.currentTime
       when (now < deadline) $ throwIO $ AgentAwaitingBrowser deadline
-      advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "No browser tab answered: the user may have closed or left the page." Nothing)]) remaining
+      advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "No browser tab answered. The action may have completed. Read the page again before another action." Nothing)]) remaining
     Investigations.ToolsPending step message completed pending -> case pending of
       [] -> do
         let (calls, results) = unzip completed
@@ -1519,7 +1519,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
         Log.logTrace "AI requesting tool" (AE.object ["iteration" AE..= step.iteration, "tool" AE..= LLM.toolFunctionName (LLM.toolCallFunction tool)])
         record $ Investigations.ToolStarted step.iteration tool
         let callFunction = LLM.toolCallFunction tool
-        capture <- ELLM.capturesContent . (.env.otelInstrumentationGenaiCaptureContent) <$> Reader.ask @Config.AuthContext
+        capture <- ELLM.capturesContent . (.config.otelInstrumentationGenaiCaptureContent) <$> Reader.ask @Config.AuthContext
         outcome <- withSpanKind Internal ("execute_tool " <> LLM.toolFunctionName callFunction) ([("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", OA.toAttribute $ LLM.toolFunctionName callFunction), ("gen_ai.tool.call.id", OA.toAttribute $ LLM.toolCallId tool)] <> [("gen_ai.tool.call.arguments", OA.toAttribute $ encodeText $ LLM.toolFunctionArguments callFunction) | capture]) \sp -> do
           outcome <- executeToolAt turn config{timeRange = step.timeRange} tool
           outcome <$ case outcome of

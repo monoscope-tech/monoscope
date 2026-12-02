@@ -738,7 +738,7 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
       -- query nobody sees, contending with the one they do.
       preloadUrl = guard (not (Widget.vizIsChart effectiveVizType) && isNothing showTraceM) $> explorerUrl pid dataEndpoint def{query = queryM', cols = cols', since = sinceM, from = fromM, to = toM, source = sourceM, environment = sess.environment, serviceScope = sess.service}
 
-  let stampPng = Widget.stampPngUrl authCtx.env.apiKeyEncryptionSecretKey authCtx.env.hostUrl pid sinceM fromM toM
+  let stampPng = Widget.stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM
   chartWidget <- stampPng logChartWidget
   latencyWidget <- stampPng logLatencyWidget
   heatmapWidget <- stampPng logHeatmapWidget

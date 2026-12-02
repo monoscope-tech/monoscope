@@ -15,50 +15,59 @@ The receipt shows Retried once under the charge; before, it showed only the amou
 
 <img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-2.png?sig=s" alt="Retry history" width="1280">
 
-**Also checked** · 1 match<br><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"> Retries a timed-out capture once · [Watch recording](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s)
+**Also checked** · 1 match
+
+<details><summary><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"> Retries a timed-out capture once</summary>
+
+The capture command retries after the first timeout and succeeds.
+
+<sub>Merge-base · exit 1</sub>
+
+<img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png?sig=s" alt="Capture retried twice" width="952">
+
+<sub>This PR <code>aaaaaaaa</code></sub>
+
+<img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="952">
+
+<details><summary>▶ Play clip</summary>
+
+<a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.gif?sig=s" alt="Recording" width="100%"></a>
+
+[Watch full video](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s)
+
+</details>
+
+</details>
 
 > [!CAUTION]
-> **New issue found while testing**
->
-> **Receipt total overflows its card at 1280px**
->
+> **New issue: Receipt total overflows its card at 1280px**
 > The total runs 9px past the receipt card on the right; it fits at 1440px. · [Watch recording](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s)
 
 #### 🟡 Merge risk: medium
 
 Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
 
-| Check | Verdict | What raises the risk |
+| Check | Verdict | Risk |
 | :-- | :-- | :-- |
-| **Alignment** | ✅ good | — |
 | **Impact** | ⚠️ large | Changes how payment captures are retried<br>checkout-api serves every order |
 | **Verification** | 👀 decent | No test covers a capture that times out twice |
-| **Rollback cost** | ✅ low | — |
 | **Error detection** | ⚠️ poor | The new retry path logs nothing when it gives up |
+
+<sub>✅ Passing: Alignment · Rollback cost</sub>
 
 #### Worth checking in production (2)
 
 > [!WARNING]
 > **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
 > A retried capture reuses the same idempotency key only on the first retry; a second timeout sends a fresh key, so a slow provider can charge twice.
->
-> **Next check:** Count captures with two or more retries in the last week, then add a test for a double timeout.
->
-> [checkout-api in production](https://app.monoscope.tech/p/x/log_explorer): 120.3K events and 312 errors, Jan 1 to Jan 8, 2025
-> [checkout-api](https://app.monoscope.tech/p/x/settings): query results
+> **Next:** Count captures with two or more retries in the last week, then add a test for a double timeout.
+> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
 
 > [!WARNING]
 > **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
 > The give-up branch swallows the provider error, so a failed capture leaves no log or span error.
->
-> **Next check:** Log the provider error and mark the span as an error before returning.
->
-> [checkout-api in production](https://app.monoscope.tech/p/x/log_explorer): 120.3K events and 312 errors, Jan 1 to Jan 8, 2025
-> [checkout-api](https://app.monoscope.tech/p/x/settings): query results
-
-![Observed service events](https://app.monoscope.tech/p/x/widget.png?widgetZ=fixture)
-
-![Review query results](https://app.monoscope.tech/p/x/widget.png?widgetZ=query)
+> **Next:** Log the provider error and mark the span as an error before returning.
+> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
 
 <table>
 <tr><th>timestamp</th><th align="right">retried_twice</th><th align="right">captures</th></tr>

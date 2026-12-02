@@ -2,7 +2,7 @@
 //
 // Unlike a trace, a session's children are not in the page — clicking fetches them,
 // splices them under the parent and adopts them into the dedup set. That makes it the one
-// expansion path with a network call, a loading flag and a rollback, and none of it was
+// expansion path with a network call, a loading phase and a rollback, and none of it was
 // tested. A failed rollback is the nasty case: the row looks expanded, so the next click
 // takes the collapse branch and the reader can never retry.
 import { describe, test, expect, vi, afterEach } from 'vitest';
@@ -131,23 +131,23 @@ describe('when the fetch fails', () => {
     await (el as any).expandSessionTrace(SESSION);
 
     expect((el as any).spanListTree[0].expanded).toBe(false);
-    expect((el as any).expandedTraces[SESSION]).toBeUndefined();
+    expect((el as any).sessionExpansions[SESSION]).toBeUndefined();
 
     await (el as any).expandSessionTrace(SESSION);
     expect(attempts).toHaveLength(2); // it really tried again
     restore();
   });
 
-  test('the loading flag is cleared whether the fetch succeeds or fails', async () => {
+  test('a request settles as ready on success and closed on failure', async () => {
     const el = await sessionsList();
     const restoreFail = failing(() => {});
     await (el as any).expandSessionTrace(SESSION);
-    expect((el as any).loadingSessions[SESSION]).toBeUndefined();
+    expect((el as any).sessionExpansions[SESSION]?.kind).toBeUndefined();
     restoreFail();
 
     const restoreOk = stubFetch(childPayload(['e1']));
     await (el as any).expandSessionTrace(SESSION);
-    expect((el as any).loadingSessions[SESSION]).toBeUndefined();
+    expect((el as any).sessionExpansions[SESSION]?.kind).toBe('ready');
     restoreOk();
   });
 

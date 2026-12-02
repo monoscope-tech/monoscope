@@ -19,7 +19,6 @@ module Pkg.TestUtils (
   withSetup,
   withTestResources,
   telemetryDbExec,
-  clearTelemetry,
   flushTelemetry,
   telemetryDbQuery,
   telemetryDbOne,
@@ -149,7 +148,6 @@ where
 import BackgroundJobs qualified
 import Configuration.Dotenv qualified as Dotenv
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM.TBQueue (isEmptyTBQueue, readTBQueue)
 import Control.Exception (ErrorCall (..), bracket, finally, throwIO, try)
 import Control.Exception.Safe qualified as Safe
 import Control.Lens ((%~), (.~), (^.), (^..))
@@ -268,7 +266,6 @@ import Proto.Opentelemetry.Proto.Trace.V1.Trace (Span'Event, Status)
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude
-import Relude.Extra.Enum (prev)
 import Relude.Extra.Tuple (toSnd)
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
@@ -958,7 +955,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
       -- Tests never use a Kafka broker, whatever KAFKA_BROKERS the local .env sets.
       envConfig = envConfig1{kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
   extractionWorker <- ExtractionWorker.initWorkerState envConfig.extractionWorkerShards envConfig.extractionQueueCapacity
-  atomically $ writeTVar extractionWorker.acceptingBatches True
+  atomically $ writeTVar extractionWorker.lifecycle ExtractionWorker.Accepting
   traceSessionCache <- QueryCache.newTraceSessionCache
   tfCircuit <- ExtractionWorker.newCircuitBreaker
   ingestBudget <- IngestBudget.newIngestBudget
@@ -976,7 +973,6 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   geoDb <- GeoIP2.openGeoDB "test/fixtures/GeoIP2-City-Test.mmdb"
   let atAuthCtx =
         AuthContext
-          envConfig
           httpManager
           scrapeManager
           probeManager
@@ -1598,14 +1594,13 @@ drainExtractionWorker :: TestResources -> IO ()
 drainExtractionWorker TestResources{..} = do
   let shards = V.toList trATCtx.extractionWorker.shards
   for_ shards \shard ->
-    drainSTM (isEmptyTBQueue shard.ingressQ) (readTBQueue shard.ingressQ <* modifyTVar' shard.queueDepth prev) \batch ->
+    drainQueue shard.ingressQ \batch ->
       runTestBackgroundWithLogger frozenTime trLogger trATCtx $ BackgroundJobs.processEagerBatch batch shard
   now <- getCurrentTime
   ExtractionWorker.forceFlushAllBuffers trATCtx.extractionWorker now
   for_ shards \shard ->
-    drainSTM
-      (isEmptyTBQueue shard.drainFlushQ)
-      (readTBQueue shard.drainFlushQ)
+    drainQueue
+      shard.drainFlushQ
       (runTestBackgroundWithLogger frozenTime trLogger trATCtx . BackgroundJobs.flushDrainTask shard)
   -- Persist the schema-learning catalog's dirty entries (and enqueue
   -- NewAnomaly jobs). In prod runSchemaFlusherFiber does this on a timer;
@@ -1616,9 +1611,9 @@ drainExtractionWorker TestResources{..} = do
       $ runTestBackgroundWithLogger frozenTime trLogger trATCtx
       $ SchemaCatalog.flushDirty shard.schemaState
   where
-    drainSTM isEmpty pop process = do
-      mItem <- atomically $ isEmpty >>= \case True -> pure Nothing; False -> Just <$> pop
-      for_ mItem \item -> process item >> drainSTM isEmpty pop process
+    drainQueue queue process = do
+      drained <- atomically $ ExtractionWorker.workQueueDrained queue
+      unless drained $ ExtractionWorker.withNextWork queue process >> drainQueue queue process
 
 
 processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString)] -> IO ()
@@ -1868,12 +1863,6 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 -- | Flush TimeFusion's write buffer: a scan without a project filter sees only flushed rows.
 flushTelemetry :: TestResources -> IO ()
 flushTelemetry tr = telemetryDbExec tr "FLUSH" ()
-
-
--- | Drop a project's telemetry. TimeFusion outlives each example's fresh Postgres, so a spec
--- counting rows under a fixed project id clears it first.
-clearTelemetry :: TestResources -> Projects.ProjectId -> IO ()
-clearTelemetry tr pid = for_ ["otel_logs_and_spans", "otel_metrics"] \tbl -> telemetryDbExec tr (fromString $ "DELETE FROM " <> tbl <> " WHERE project_id = ?") (Only pid.toText)
 
 
 telemetryDbQuery :: forall q r. (PGS.FromRow r, PGS.ToRow q) => TestResources -> PGS.Query -> q -> IO [r]

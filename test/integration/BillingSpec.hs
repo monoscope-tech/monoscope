@@ -8,11 +8,15 @@
 module BillingSpec (spec) where
 
 import BackgroundJobs qualified as BJ
+import BackgroundJobs.Types qualified as Jobs
+import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
+import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.Notify (EmailData (..), Notification (EmailNotification))
 import Data.Effectful.Wreq (HTTP, Options)
 import Data.HashMap.Strict qualified as HM
 import Data.List (lookup)
@@ -26,8 +30,10 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Database.PostgreSQL.Simple.Newtypes (Aeson (..), getAeson)
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
+import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.Projects qualified as Projects
@@ -35,6 +41,7 @@ import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defau
 import Network.HTTP.Client.Internal (Response (..))
 import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.URI (parseSimpleQuery)
+import OddJobs.Job qualified as OddJobs
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (PageCtx (..))
@@ -59,7 +66,8 @@ import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
 import System.Types (Done (..), RespHeaders)
-import UnliftIO.Exception (bracket, throwIO)
+import UnliftIO.Async (concurrently, wait, withAsync)
+import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
@@ -179,9 +187,11 @@ spec = around withTestResources do
     lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=Pricing")
     -- Starting durable auto-instrumentation creates a persisted run visible via status endpoint
     started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Just "main", targetKind = Just "backend", rootPath = Nothing}
-    started.statusRun `shouldSatisfy` isJust
-    fetched <- call tr $ Onboarding.onboardingInstrumentStatusGetH pid Nothing
-    fetched.statusRun `shouldSatisfy` isJust
+    run <- maybe (fail "expected instrumentation run") pure started.statusRun
+    for_ [Nothing, Just run.id] \selection -> do
+      fetched <- call tr $ Onboarding.onboardingInstrumentStatusGetH pid selection
+      (.id) <$> fetched.statusRun `shouldBe` Just run.id
+    runQueryEffect tr (OI.getRun testPid run.id) >>= (`shouldSatisfy` isNothing)
     -- One run at a time on every plan; unpaid projects get one PR and 3 attempts a day
     let start = (.statusRefusal) <$> call tr (Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing})
         failRuns = dbExec tr [sql|UPDATE projects.onboarding_instrument_runs SET status = 'failed' WHERE project_id = ?|] (Only pid)
@@ -205,6 +215,153 @@ spec = around withTestResources do
     step (Just Onboarding.Instrument) >>= \case
       Onboarding.InstrumentHubStep{apiKey = k} -> k `shouldNotBe` "<API_KEY>"
       other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
+
+  it "onboardingInstrument_concurrentStartsAdmitOneRun" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let start = (.statusRefusal) <$> call tr (Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing})
+    refusals <- concurrentlyAtProjectLock tr pid start
+    length (filter isNothing [fst refusals, snd refusals]) `shouldBe` 1
+    length (filter (== Just OI.RunInProgress) [fst refusals, snd refusals]) `shouldBe` 1
+    dbOne tr [sql|SELECT COUNT(*) FROM projects.onboarding_instrument_runs WHERE project_id = ?|] (Only pid) `shouldReturn` (1 :: Int)
+
+  it "onboardingInstrument_enqueueFailureDoesNotStrandAQueuedRun" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let start = call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+    dbExec
+      tr
+      [sql|CREATE FUNCTION reject_instrument_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'OnboardingInstrument' THEN RAISE EXCEPTION 'injected enqueue failure'; END IF;
+      RETURN NEW; END $$;
+      CREATE TRIGGER reject_instrument_job BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_instrument_job();|]
+      ()
+    tryAny start >>= (`shouldSatisfy` isLeft)
+    dbOne tr [sql|SELECT COUNT(*) FROM projects.onboarding_instrument_runs WHERE project_id = ?|] (Only pid) `shouldReturn` (0 :: Int)
+    dbExec tr "DROP TRIGGER reject_instrument_job ON background_jobs" ()
+    (.statusRefusal) <$> start `shouldReturn` Nothing
+    dbOne tr [sql|SELECT COUNT(*) FROM background_jobs WHERE payload->>'tag' = 'OnboardingInstrument'|] () `shouldReturn` (1 :: Int)
+
+  it "onboardingInstrument_admissionUsesTheCurrentPlanAfterAPlanChange" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let plan name = dbExec tr [sql|UPDATE projects.projects SET payment_plan = ? WHERE id = ?|] (name :: Text, pid)
+        start session = call session $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+        complete result = for_ result.statusRun \run ->
+          runQueryEffect tr do
+            OI.updateRunProgress run.id OI.RunVerifying "test" [] "" []
+            OI.queuePublication run.id (OI.PatchPlan "test" "test" [OI.PatchFile "otel.yaml" "test"]) [] "" [] frozenTime
+            OI.completeRun run.id [] "https://github.com/acme/api/pull/1" 1
+    plan "Free"
+    freeSession <- fresh tr
+    start freeSession >>= complete
+    plan "Startup"
+    upgraded <- start freeSession
+    upgraded.statusRefusal `shouldBe` Nothing
+    complete upgraded
+    paidSession <- fresh tr
+    plan "Free"
+    (.statusRefusal) <$> start paidSession `shouldReturn` Just OI.UnpaidPrUsed
+
+  it "onboardingInstrument_preparationRedeliveryDoesNotEraseAPatchAwaitingPublication" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+    run <- maybe (fail "expected instrumentation run") pure started.statusRun
+    let phases = OI.initialPhases "acme/api"
+        statusPage = call tr $ Onboarding.onboardingInstrumentStatusGetH pid (Just run.id)
+        patch = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+        publicationJobs = dbQuery @_ @(Only (Aeson BJ.BgJobs)) tr [sql|SELECT payload FROM background_jobs WHERE payload->>'tag' = 'PublishOnboardingInstrument'|] ()
+    dbExec
+      tr
+      [sql|CREATE FUNCTION reject_publication_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'PublishOnboardingInstrument' THEN RAISE EXCEPTION 'injected enqueue failure'; END IF;
+      RETURN NEW; END $$;
+      CREATE TRIGGER reject_publication_job BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_publication_job();|]
+      ()
+    runQueryEffect tr do
+      OI.queuePublication run.id patch phases "verified patch" [] frozenTime
+      OI.completeRun run.id phases "https://github.com/acme/api/pull/1" 1
+    dbOne tr [sql|SELECT status FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` ("queued" :: Text)
+    length <$> publicationJobs `shouldReturn` 0
+    runQueryEffect tr $ OI.updateRunProgress run.id OI.RunVerifying "saved stack" phases "verified patch" []
+    tryAny (runQueryEffect tr $ OI.queuePublication run.id patch phases "verified patch" [] frozenTime) >>= (`shouldSatisfy` isLeft)
+    dbQuery tr [sql|SELECT status, verified_event_at FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` [("verifying" :: Text, Nothing :: Maybe UTCTime)]
+    length <$> publicationJobs `shouldReturn` 0
+    dbExec tr "DROP TRIGGER reject_publication_job ON background_jobs" ()
+    runQueryEffect tr $ OI.queuePublication run.id patch phases "verified patch" [] frozenTime
+    before <- renderT <$> statusPage
+    jobs <- publicationJobs
+    map (\(Only (Aeson job)) -> AE.toJSON job) jobs `shouldBe` [AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id patch]
+    runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx (BJ.OnboardingInstrument pid run.id)
+    runQueryEffect tr do
+      OI.queuePublication run.id (OI.PatchPlan "replacement" "replacement" []) [] "wrong patch" [] frozenTime
+      OI.updateRunProgress run.id OI.RunCloning "stale" [] "stale" []
+      OI.failRun run.id OI.RunCloning [] "stale failure" "stale failure"
+    (fmap (.status) . (.statusRun)) <$> statusPage `shouldReturn` Just OI.RunOpeningPr
+    renderT <$> statusPage `shouldReturn` before
+    map (\(Only (Aeson job)) -> AE.toJSON job) <$> publicationJobs `shouldReturn` [AE.toJSON $ BJ.PublishOnboardingInstrument pid run.id patch]
+
+  it "onboardingWorker_exhaustionSettlesOnlyTheStageThatStillOwnsTheRun" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Startup' WHERE id = ?|] (Only pid)
+    for_ [(stage, timeout, retired) | stage <- [OI.Preparing, OI.Publishing], timeout <- [False, True], retired <- [False, True]] \(stage, timedOut, retired) -> do
+      run <- runQueryEffect tr (OI.createRun pid Nothing "acme/api" "main" "backend" "") >>= either (fail . show) pure
+      let publishing = stage == OI.Publishing
+          plan = OI.PatchPlan "saved stack" "saved summary" [OI.PatchFile "otel.yaml" "verified contents"]
+          phase = OI.PhaseItem (if publishing then "pr" else "verify") "Active setup stage" OI.PhaseRunning Nothing
+          payload = Aeson $ AE.toJSON $ if publishing then BJ.PublishOnboardingInstrument pid run.id plan else BJ.OnboardingInstrument pid run.id
+          instrumentationStatus = fmap (fmap (.status)) $ runQueryEffect tr $ OI.getRun pid run.id
+          jobState = dbOne @_ @Text tr [sql|SELECT status::text FROM background_jobs WHERE payload = ?|] (Only payload)
+      runQueryEffect tr do
+        OI.updateRunProgress run.id OI.RunVerifying "saved stack" [phase] "saved patch" []
+        when publishing $ OI.queuePublication run.id plan [phase] "saved patch" [] frozenTime
+      threads <- newIORef mempty
+      let configured = BJ.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+          worker = configured{OddJobs.cfgDefaultJobTimeout = if timedOut then 0 else 30, OddJobs.cfgJobRunner = \_ -> if timedOut then threadDelay 1_000_000 else throwIO $ userError "injected onboarding failure", OddJobs.cfgLogger = \_ _ -> pass}
+          step = do
+            dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() + interval '1 day' WHERE payload <> ? AND status IN ('queued', 'retry')|] (Only payload)
+            Just attempt <- runReaderT (OddJobs.pollRunJob "onboarding-exhaustion-regression" Nothing) $ OddJobs.RunnerEnv worker threads
+            void $ tryAny $ wait attempt
+      dbExec tr [sql|UPDATE background_jobs SET attempts = ?, run_at = clock_timestamp() - interval '1 second' WHERE payload = ?|] (worker.cfgDefaultMaxAttempts - 2, payload)
+      step
+      (,) <$> jobState <*> instrumentationStatus `shouldReturn` ("retry", Just $ if publishing then OI.RunOpeningPr else OI.RunVerifying)
+      when retired
+        $ runQueryEffect tr
+        $ if publishing
+          then OI.completeRun run.id [phase{OI.state = OI.PhaseDone}] "https://github.com/acme/api/pull/17" 17
+          else OI.queuePublication run.id plan [phase{OI.key = "pr"}] "saved patch" [] frozenTime
+      dbExec tr [sql|UPDATE background_jobs SET run_at = clock_timestamp() - interval '1 second' WHERE payload = ?|] (Only payload)
+      step
+      (,) <$> jobState <*> instrumentationStatus `shouldReturn` ("failed", Just $ if not retired then OI.RunFailed else if publishing then OI.RunCompleted else OI.RunOpeningPr)
+      final <- runQueryEffect tr (OI.getRun pid run.id) >>= maybe (fail "expected retained run") pure
+      map (.state) (getAeson final.phases) `shouldBe` [if not retired then OI.PhaseFailed else if publishing then OI.PhaseDone else OI.PhaseRunning]
+      final.errorSummary `shouldBe` if retired then Nothing else Just "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+      dbOne tr [sql|SELECT diff_preview FROM projects.onboarding_instrument_runs WHERE id = ?|] (Only run.id) `shouldReturn` ("saved patch" :: Text)
+
+      when (retired && not publishing) $ runQueryEffect tr $ OI.completeRun run.id [] "https://github.com/acme/api/pull/17" 17
+
+  it "onboardingInstrument_terminalRunsSurviveJobRedeliveryAndStaleProgress" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Startup' WHERE id = ?|] (Only pid)
+    for_ [OI.RunCompleted, OI.RunFailed] \terminal -> do
+      started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Nothing}
+      run <- maybe (fail "expected instrumentation run") pure started.statusRun
+      let phases = map (\p -> p{OI.state = if terminal == OI.RunCompleted then OI.PhaseDone else if p.key == "clone" then OI.PhaseFailed else OI.PhasePending}) $ OI.initialPhases "acme/api"
+          finish status =
+            runQueryEffect tr
+              $ if status == OI.RunCompleted
+                then do
+                  OI.updateRunProgress run.id OI.RunVerifying "test" phases "saved diff" []
+                  OI.queuePublication run.id (OI.PatchPlan "test" "test" [OI.PatchFile "otel.yaml" "test"]) phases "saved diff" [] frozenTime
+                  OI.completeRun run.id phases "https://github.com/acme/api/pull/1" 1
+                else OI.failRun run.id OI.RunQueued phases "saved failure" "saved details"
+          statusPage = call tr $ Onboarding.onboardingInstrumentStatusGetH pid (Just run.id)
+      finish terminal
+      before <- renderT <$> statusPage
+      for_ [BJ.OnboardingInstrument pid run.id, BJ.PublishOnboardingInstrument pid run.id (OI.PatchPlan "stale" "stale" [])] \job -> runTestBgNoReset tr $ BJ.processBackgroundJob tr.trATCtx job
+      after <- statusPage
+      ((.status) <$> after.statusRun) `shouldBe` Just terminal
+      renderT after `shouldBe` before
+      runQueryEffect tr $ OI.updateRunProgress run.id OI.RunCloning "stale stack" phases "stale diff" []
+      finish $ if terminal == OI.RunCompleted then OI.RunFailed else OI.RunCompleted
+      renderT <$> statusPage `shouldReturn` before
 
   it "project settings: defaults, alert toggles, members, storage, super-admin notice and an unbilled deletion" \tr0 -> do
     (tr, pid) <- onboarded tr0
@@ -271,6 +428,71 @@ spec = around withTestResources do
       map (T.isInfixOf ">Connected<") (status connected <> status savedPage <> status removed) `shouldBe` [True, True, False]
       isNothing . (.s3Bucket) <$> projectOf tr pid `shouldReturn` True
 
+  it "configurationOverride_handlersReadTheConfiguredSigningKey" \tr -> do
+    now <- getTestTime tr.trTestClock
+    let key = "fixture-reconfigured-signing"
+        body = stripeEvent "unused.configuration-regression" (AE.object [])
+        cfg = tr.trATCtx.config{Config.stripeWebhookSecret = key}
+        configured = tr{trATCtx = tr.trATCtx{Config.config = cfg}}
+    stripeDeliver configured (\_ _ -> pure Nothing) (Just $ stripeSig key now body) body `shouldReturn` ([], 200)
+
+  it "billingPlanChange_duplicateEventsQueueOneNoticeButDistinctTransitionsStayDistinct" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      let noticeCount = length <$> billingNotices tr pid
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 1
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 1
+      replicateM_ 2 (deliver True `shouldReturn` [])
+      noticeCount `shouldReturn` 2
+      deliver False `shouldReturn` []
+      noticeCount `shouldReturn` 3
+      jobs <- billingNotices tr pid
+      (notices, _) <- captureNotifs tr $ traverse_ (BJ.processBackgroundJob tr.trATCtx) jobs
+      [(T.isInfixOf "Plan downgraded" email.subject, T.isInfixOf "Plan upgraded" email.subject) | EmailNotification email <- notices]
+        `shouldBe` [(True, False), (False, True), (True, False)]
+      let upgradedPlan = if provider == StripeFixture then "GraduatedPricing" else "Test Plan"
+      any (T.isInfixOf upgradedPlan) [email.htmlBody | EmailNotification email <- notices] `shouldBe` True
+
+  it "billingPlanChange_concurrentTransitionsOwnOneNotice" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      for_ [(False, 1 :: Int), (True, 2)] \(upgraded, expected) -> do
+        concurrentlyAtProjectLock tr pid (deliver upgraded) `shouldReturn` ([], [])
+        length <$> billingNotices tr pid `shouldReturn` expected
+
+  it "billingPlanChange_samePlanRefreshKeepsMetadataWithoutAnotherNotice" \tr0 -> do
+    (tr, pid, deliver) <- billingTransitionFixture tr0 LemonFixture
+    deliver True `shouldReturn` []
+    runQueryEffect tr (Jobs.queuePlanChange $ Projects.upgradeToPaid 67890 12345 222 $ Projects.PlanName "Test Plan") `shouldReturn` 0
+    (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "222"
+    length <$> billingNotices tr pid `shouldReturn` 1
+
+  it "billingPlanChange_legacyFreeSpellingDoesNotCreateAnotherDowngrade" \tr0 ->
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'FREE' WHERE id = ?|] (Only pid)
+      deliver False `shouldReturn` []
+      length <$> billingNotices tr pid `shouldReturn` 0
+
+  it "billingPlanChange_enqueueFailureRollsBackThePlanAndCanRetry" \tr0 -> do
+    dbExec
+      tr0
+      [sql|CREATE FUNCTION reject_billing_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.payload->>'tag' = 'BillingPlanChanged' THEN RAISE EXCEPTION 'injected billing notice failure'; END IF;
+      RETURN NEW; END $$;|]
+      ()
+    for_ [StripeFixture, LemonFixture] \provider -> do
+      (tr, pid, deliver) <- billingTransitionFixture tr0 provider
+      dbExec tr "CREATE TRIGGER reject_billing_notice BEFORE INSERT ON background_jobs FOR EACH ROW EXECUTE FUNCTION reject_billing_notice()" ()
+      result <- tryAny $ deliver False
+      (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Startup"
+      result `shouldSatisfy` isLeft
+      dbExec tr "DROP TRIGGER reject_billing_notice ON background_jobs" ()
+      deliver False `shouldReturn` []
+      (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+
   it "a Stripe subscription: one trial per human, Stripe's cycle, replacement, dunning, lapse, reactivation and deletion" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let uid = (getResponse tr.trSessAndHeader).user.id
@@ -322,7 +544,7 @@ spec = around withTestResources do
     -- An unsigned, malformed, wrong-secret, stale or tampered event changes nothing and calls no one.
     now <- getTestTime tr.trTestClock
     let unpaidEvent = stripeEvent "customer.subscription.updated" (sub "unpaid" "si_new")
-        secret = tr.trATCtx.env.stripeWebhookSecret
+        secret = tr.trATCtx.config.stripeWebhookSecret
     for_ @[] [Nothing, Just "garbage", Just (stripeSig "whsec_wrong" now unpaidEvent), Just (stripeSig secret (addUTCTime (-301) now) unpaidEvent), Just (stripeSig secret now "{}")] \h ->
       stripeDeliver tr noFixture h unpaidEvent `shouldReturn` ([], 400)
     (,) <$> plan <*> ((.subId) <$> project) `shouldReturn` ("GraduatedPricing", Just "sub_new")
@@ -340,7 +562,7 @@ spec = around withTestResources do
     banner `shouldReturn` []
 
     -- Paying a leftover invoice of a sub Stripe already cancelled must not pretend to reactivate.
-    _ <- runQueryEffect tr $ Projects.downgradeToFreeBySubId "sub_new"
+    _ <- runQueryEffect tr $ Hasql.transaction TxS.ReadCommitted TxS.Write $ Projects.runPlanTransition $ Projects.downgradeToFreeBySubId "sub_new" Projects.SubscriptionCancelled
     let cancelled _ url = pure $ AE.encode (sub "canceled" "si_new") <$ guard (toText url == stripeApi "subscriptions/sub_new")
     (paidReqs, paidStatus) <- stripeWebhook tr cancelled "invoice.paid" $ AE.object ["id" AE..= ("in_gone" :: Text), "customer" AE..= ("cus_test" :: Text), "parent" AE..= AE.object ["subscription_details" AE..= AE.object ["subscription" AE..= ("sub_new" :: Text)]]]
     (paidStatus, stripeApi "subscriptions/sub_new" `elem` map fst paidReqs) `shouldBe` (200, True)
@@ -403,7 +625,7 @@ spec = around withTestResources do
     (tr, pid) <- onboarded tr0
     let webhook event = do
           let body = toStrict $ AE.encode $ lsEvent event pid
-              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
           (reqs, _) <- runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just sig) body
           -- No billing-provider call; the plan-change email now goes through the HTTP effect too.
           filter (not . T.isInfixOf "postmarkapp.com" . fst) reqs `shouldBe` []
@@ -422,19 +644,19 @@ spec = around withTestResources do
     -- The subscription_created safety net must not move a subscription already billing one project onto another.
     other <- createTestProject tr "ls-billed-elsewhere"
     let otherBody = toStrict $ AE.encode $ lsEvent "subscription_created" other
-    void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) otherBody :: HMAC.HMAC SHA256)) otherBody
+    void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) otherBody :: HMAC.HMAC SHA256)) otherBody
     (.firstSubItemId) <$> projectOf tr other `shouldReturn` Nothing
     -- A Lemon Squeezy project keeps the locally-derived cycle, with no Stripe call made for it.
     (billingReqs, d) <- billing
     (billingReqs, d.cycleEnd, (.total) <$> d.currentInvoice) `shouldBe` ([], Nothing, Nothing)
     -- Enforced, an unsigned, malformed or wrong-secret event is refused and changes nothing.
-    let enforced = tr{trATCtx = tr.trATCtx{Config.env = tr.trATCtx.env{Config.lsWebhookSigEnforce = True}}}
+    let enforced = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.lsWebhookSigEnforce = True}}}
         cancel = toStrict $ AE.encode $ lsEvent "subscription_cancelled" pid
         lsSig key = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString key) cancel :: HMAC.HMAC SHA256)
         deliver h = first (filter (not . T.isInfixOf "postmarkapp.com" . fst)) <$> runAsBaseRecordingHTTP enforced (catchError @ServantS.ServerError (Settings.webhookPostH h cancel $> 200) (\_ err -> pure err.errHTTPCode))
     for_ @[] [Nothing, Just "not-hex", Just (lsSig "wrong-secret")] \h -> deliver h `shouldReturn` ([], 400 :: Int)
     plan `shouldReturn` "Test Plan"
-    deliver (Just $ lsSig tr.trATCtx.env.lemonSqueezyWebhookSecret) `shouldReturn` ([], 200)
+    deliver (Just $ lsSig tr.trATCtx.config.lemonSqueezyWebhookSecret) `shouldReturn` ([], 200)
     plan `shouldReturn` "Free"
     (_, cancelled) <- billing
     notice <- banner
@@ -447,7 +669,7 @@ spec = around withTestResources do
     -- first_subscription_item, an expiry nulls it and order_id yet still downgrades, by subscription.
     let lsRaw event typ dataId attrs = do
           let body = toStrict $ AE.encode $ AE.object ["meta" AE..= AE.object ["event_name" AE..= (event :: Text)], "data" AE..= AE.object ["type" AE..= (typ :: Text), "id" AE..= (dataId :: Text), "attributes" AE..= AE.object (("user_email" AE..= ("test@example.com" :: Text)) : attrs)]]
-              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.env.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+              sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
           snd <$> runAsBaseRecordingHTTP tr (catchError @ServantS.ServerError (Settings.webhookPostH (Just sig) body $> 200) (\_ err -> pure err.errHTTPCode))
     lsRaw "subscription_payment_success" "subscription-invoices" "9098357" ["subscription_id" AE..= (12345 :: Int)] `shouldReturn` (200 :: Int)
     plan `shouldReturn` "Test Plan"
@@ -464,7 +686,7 @@ spec = around withTestResources do
   it "billing webhooks refuse every event when their signing secret is unset" \tr0 -> do
     pid <- createTestProject tr0 "webhook-empty-secret"
     now <- getTestTime tr0.trTestClock
-    let tr = tr0{trATCtx = tr0.trATCtx{Config.env = tr0.trATCtx.env{Config.stripeWebhookSecret = "", Config.lemonSqueezyWebhookSecret = ""}}}
+    let tr = tr0{trATCtx = tr0.trATCtx{Config.config = tr0.trATCtx.config{Config.stripeWebhookSecret = "", Config.lemonSqueezyWebhookSecret = ""}}}
         checkout = stripeEvent "checkout.session.completed" $ AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_forged" :: Text), "customer" AE..= ("cus_forged" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["settles_invoices" AE..= ("in_victim" :: Text)]]
         created = toStrict $ AE.encode $ lsEvent "subscription_created" pid
         lsForged = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac ("" :: ByteString) created :: HMAC.HMAC SHA256)
@@ -643,6 +865,16 @@ spec = around withTestResources do
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 
+  -- One batch can name a project that has since been deleted: its row is gone, so the FK used
+  -- to abort the whole counter write and every other project in the batch kept pacing on stale
+  -- history. Counters only steer pacing, so a failure is logged, not fatal — which is exactly
+  -- why losing them silently is worth a regression test.
+  it "an unknown project in a batch keeps the other projects' sampling counters" \tr -> do
+    real <- createTestProject tr "sampling-batch"
+    let ghost = UUIDId (fromMaybe UUID.nil $ UUID.fromString "00000000-0000-4000-8000-00000000dead")
+    runQueryEffect tr $ Projects.recordSampling frozenTime [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]
+    dbQuery tr [sql|SELECT SUM(seen)::INT, SUM(kept)::INT FROM projects.ingest_sampling WHERE project_id = ?|] (Only real) `shouldReturn` [(1 :: Int, 1)]
+
   -- Past its budget a capped project keeps a share paced across the day, each kept record
   -- weighted by how many it stands for. The bounds are statistical.
   it "free tier sampling keeps a paced weighted share, error traces whole and metric series whole" \tr0 -> do
@@ -696,7 +928,7 @@ noticeOf pid tr noticeId = elementsWith ["id=\"" <> noticeId <> "\""] <$> settin
 
 
 realS3Form :: TestResources -> Projects.ProjectS3Bucket
-realS3Form tr = let env = tr.trATCtx.env in Projects.ProjectS3Bucket{accessKey = env.s3AccessKey, secretKey = env.s3SecretKey, region = env.s3Region, bucket = env.s3Bucket, endpointUrl = env.s3Endpoint}
+realS3Form tr = let env = tr.trATCtx.config in Projects.ProjectS3Bucket{accessKey = env.s3AccessKey, secretKey = env.s3SecretKey, region = env.s3Region, bucket = env.s3Bucket, endpointUrl = env.s3Endpoint}
 
 
 firstMonitor :: Monitors.AlertUpsertForm
@@ -705,6 +937,71 @@ firstMonitor = Monitors.AlertUpsertForm{unit = Nothing, alertId = Nothing, alert
 
 stripeApi :: Text -> Text
 stripeApi = ("https://api.stripe.com/v1/" <>)
+
+
+billingNotices :: TestResources -> Projects.ProjectId -> IO [BJ.BgJobs]
+billingNotices tr pid =
+  map (\(Only (Aeson job)) -> job)
+    <$> dbQuery
+      tr
+      [sql|SELECT payload FROM background_jobs WHERE payload->>'tag' = 'BillingPlanChanged' AND payload->'contents'->>0 = ? ORDER BY id|]
+      (Only pid.toText)
+
+
+-- | Release two real requests only after both reach the held project row.
+concurrentlyAtProjectLock :: TestResources -> Projects.ProjectId -> IO a -> IO (a, a)
+concurrentlyAtProjectLock tr pid request = do
+  release <- newEmptyMVar
+  withResource tr.trPool \conn ->
+    withAsync (takeMVar release >> concurrently request request) \requests -> do
+      PGS.withTransaction conn do
+        void (PGS.query conn [sql|SELECT id FROM projects.projects WHERE id = ? FOR UPDATE|] (Only pid) :: IO [Only Projects.ProjectId])
+        putMVar release ()
+        let blocked = do
+              void (PGS.query_ conn "SELECT pg_stat_clear_snapshot()" :: IO [Only ()])
+              PGS.query_ conn [sql|SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0|] :: IO [Only Int]
+        eventually blocked (== [Only 2]) `shouldReturn` [Only 2]
+      wait requests
+
+
+data BillingFixture = StripeFixture | LemonFixture deriving stock (Eq)
+
+
+-- | Signed subscription transitions; every HTTP request is recorded, including email.
+billingTransitionFixture :: TestResources -> BillingFixture -> IO (TestResources, Projects.ProjectId, Bool -> IO [(Text, LByteString)])
+billingTransitionFixture tr0 provider = do
+  (tr, pid) <- onboarded tr0
+  void $ runQueryEffect tr $ case provider of
+    StripeFixture -> Projects.updateStripeProjectBilling pid (Projects.PlanName "Startup") (Projects.SubId "sub_notice") (Projects.SubItemId "si_notice") (Projects.CustomerId "cus_notice")
+    LemonFixture -> Projects.updateProjectPricing pid (Projects.PlanName "Startup") (Projects.SubId "12345") (Projects.SubItemId "111") (Projects.OrderId "67890")
+  let app = tr.trATCtx
+      cfg = app.config{Config.smtpHost = "", Config.postmarkToken = "fixture-token", Config.stripeWebhookSecret = "fixture-stripe-signing", Config.lemonSqueezyWebhookSecret = "fixture-lemon-signing", Config.lsWebhookSigEnforce = True}
+      sealed = tr{trATCtx = app{Config.config = cfg}}
+      deliver upgraded = do
+        now <- getTestTime tr.trTestClock
+        (requests, response) <-
+          runAsBaseRecordingHTTP
+            sealed
+            ( case provider of
+                StripeFixture -> do
+                  let body =
+                        stripeEvent (if upgraded then "customer.subscription.updated" else "customer.subscription.deleted")
+                          $ if upgraded
+                            then AE.object ["id" AE..= ("sub_notice" :: Text), "status" AE..= ("active" :: Text), "items" AE..= AE.object ["data" AE..= V.singleton (AE.object ["id" AE..= ("si_notice" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]])]]
+                            else AE.object ["id" AE..= ("sub_notice" :: Text)]
+                  Settings.stripeWebhookPostH (Just $ stripeSig cfg.stripeWebhookSecret now body) body
+                LemonFixture -> do
+                  let body = toStrict $ AE.encode $ lsEvent (if upgraded then "subscription_resumed" else "subscription_cancelled") pid
+                      signature = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString cfg.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
+                  Settings.webhookPostH (Just signature) body
+            )
+        renderT response
+          `shouldBe` ( case provider of
+                         StripeFixture -> if upgraded then "subscription updated" else "subscription deleted"
+                         LemonFixture -> if upgraded then "upgraded" else "downgraded"
+                     )
+        pure requests
+  pure (sealed, pid, deliver)
 
 
 -- | A signed checkout.session.completed moving @pid@ onto @newSub@; returns the outgoing Stripe requests.
@@ -722,7 +1019,7 @@ stripeWebhook :: TestResources -> (Options -> String -> IO (Maybe LByteString)) 
 stripeWebhook tr responses eventType obj = do
   now <- getTestTime tr.trTestClock
   let body = stripeEvent eventType obj
-  stripeDeliver tr responses (Just $ stripeSig tr.trATCtx.env.stripeWebhookSecret now body) body
+  stripeDeliver tr responses (Just $ stripeSig tr.trATCtx.config.stripeWebhookSecret now body) body
 
 
 -- | POST @body@ with the Stripe-Signature header @sigHeader@, answering Stripe calls from

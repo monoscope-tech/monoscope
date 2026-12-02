@@ -82,7 +82,7 @@ issueFixForViewer :: (DB es, Error ServerError :> es) => Projects.ProjectId -> I
 issueFixForViewer pid fid session = do
   let missing = err404{errHeaders = [(Header.hCacheControl, "private, no-store")]}
   when (session.persistentSession.id == demoGuestSessionId) $ throwError missing
-  maybe (throwError missing) pure =<< IssueFixes.mediaFor pid fid (IssueFixes.Member session.user.id)
+  maybe (throwError missing) pure =<< IssueFixes.mediaFor pid fid session.user.id
 
 
 issueFixGetH :: Projects.ProjectId -> IssueFixes.FixId -> ATAuthCtx (Headers '[Header "Cache-Control" Text] (Html ()))
@@ -106,7 +106,7 @@ issueFixEvidenceH :: Projects.ProjectId -> IssueFixes.FixId -> ATAuthCtx (Html (
 issueFixEvidenceH pid fid = do
   session <- Projects.getSession
   when (session.persistentSession.id == demoGuestSessionId) $ throwError err404
-  media <- IssueFixes.mediaFor pid fid (IssueFixes.Member session.user.id)
+  media <- IssueFixes.mediaFor pid fid session.user.id
   pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid) media
 
 
@@ -143,7 +143,8 @@ issueFixPackageH pid fid request send = do
     then liftIO $ send $ Wai.responseLBS H.status405 ((Header.hAllow, "GET, HEAD") : headers) ""
     else do
       origin <- (.config.hostUrl) <$> Effectful.Reader.Static.ask @AuthContext
-      archive <- either (const $ throwError err503{errHeaders = [(Header.hCacheControl, "private, no-store")]}) (pure . Artifacts.archiveBytes) =<< Artifacts.packageFixMedia result explanation origin
+      issue <- maybe (throwError err404{errHeaders = [(Header.hCacheControl, "private, no-store")]}) pure =<< IssueFixes.fixedIssue pid result.issueId
+      archive <- either (const $ throwError err503{errHeaders = [(Header.hCacheControl, "private, no-store")]}) (pure . Artifacts.archiveBytes) =<< Artifacts.packageFixMedia issue result explanation origin
       void $ issueFixForViewer pid fid session
       liftIO $ send $ Wai.responseLBS H.status200 (headers <> [(Header.hContentType, "application/x-tar"), (Header.hContentDisposition, "attachment; filename=publication.tar"), (Header.hContentLength, encodeUtf8 $ show $ LBS.length archive)]) $ if Wai.requestMethod request == H.methodHead then "" else archive
 
@@ -920,7 +921,7 @@ repositoryResumePostH pid rid = do
   requireReviewWrite pid
   page <- repositoryGetH pid rid
   for_ (getResponse page).content.dashboardSync \sync -> do
-    result <- withRepositoryPullRequest pid sync Git.reopenConfigurationPullRequest
+    result <- withRepositoryPullRequest pid sync \conn repo number -> Git.editPullRequest conn repo number Git.PullRequestEdit{state = Just Git.Open, title = Nothing, body = Nothing}
     case result of
       Left err -> addErrorToast "Could not resume export" (Just err)
       Right () -> do
@@ -1003,7 +1004,7 @@ repositoryDeleteH pid rid = do
       (pure $ Right ())
       ( \sync -> withRepositoryPullRequest pid sync $ \conn repo number -> runExceptT do
           pr <- ExceptT $ Git.getConfigurationPullRequest conn repo number
-          when (pr.state == "open") $ ExceptT $ Git.closeConfigurationPullRequest conn repo number
+          when (pr.state == "open") $ ExceptT $ Git.editPullRequest conn repo number Git.PullRequestEdit{state = Just Git.Closed, title = Nothing, body = Nothing}
       )
       (getResponse page).content.dashboardSync
   done =<< case closed of
