@@ -25,6 +25,7 @@ module Models.Projects.Projects (
   demoGuestEmail,
   usersByProjectId,
   projectEmailRecipients,
+  projectPhoneRecipients,
   accessibleMembership,
   freeTierOwner,
   usersByIds,
@@ -777,12 +778,18 @@ usersByProjectId pid =
     <> accessibleMembership
 
 
-projectEmailRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
-projectEmailRecipients pid recipients =
+-- | On the free tier, alerts reach only the project's own members' addresses and numbers.
+projectEmailRecipients, projectPhoneRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
+projectEmailRecipients = memberRecipients (Just . (.email))
+projectPhoneRecipients = memberRecipients (fmap CI.mk . (.phoneNumber))
+
+
+memberRecipients :: DB es => (User -> Maybe (CI.CI Text)) -> ProjectId -> [Text] -> Eff es [Text]
+memberRecipients key pid recipients =
   projectById pid >>= \case
     Just project | isFreeTier project.paymentPlan -> do
       users <- usersByProjectId pid
-      pure $ filter ((`elem` map (.email) users) . CI.mk) recipients
+      pure $ filter ((`elem` mapMaybe key users) . CI.mk) recipients
     Just _ -> pure recipients
     Nothing -> pure []
 

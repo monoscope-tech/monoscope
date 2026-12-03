@@ -1719,7 +1719,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
     QueuedSlack -> pure Nothing
     InlineSlack -> fanChannel ProjectMembers.Slack team.slack_channels (.slackTs) \parent cid -> sendSlackAlert parent alert pid title (Just cid)
   discordMsgId <- fanChannel ProjectMembers.Discord team.discord_channels (.discordMsgId) \parent cid -> sendDiscordAlert parent alert pid title (Just cid)
-  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title team.phone_numbers
+  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title . V.fromList =<< Projects.projectPhoneRecipients pid (V.toList team.phone_numbers)
   ProjectMembers.whenChannelEnabled ProjectMembers.Pagerduty team $ forM_ team.pagerduty_services \k -> sendPagerdutyAlertToService k alert title alertUrl
   pure ThreadRefs{slackTs, discordMsgId}
   where

@@ -346,6 +346,23 @@ spec = around withTestResources do
     setEveryone tr "disabled_channels" []
     sort . slackTo <$> send "runtime_exception" TCSlack Nothing `shouldReturn` ["C_ONE", "C_TWO"]
 
+  -- Email on the free tier reaches members only; WhatsApp went through the operator's Twilio
+  -- sender to any number an owner typed in.
+  it "whatsappAlert_freeTierNonMemberNumbers_areNotMessaged" \tr -> do
+    pid <- createTestProject tr "free-whatsapp"
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only pid)
+    dbExec tr [sql|INSERT INTO projects.teams (project_id, name, handle, is_everyone, phone_numbers) VALUES (?, 'Everyone', 'everyone', TRUE, '{+15550001234,+15550001235}')|] (Only pid)
+    let whatsapp = do
+          dbExec tr [sql|DELETE FROM apis.notification_test_history WHERE project_id = ?|] (Only pid)
+          (ns, _) <- testServantWithNotifications tr (Settings.notificationsTestPostH pid (TestForm "runtime_exception" TCWhatsapp Nothing))
+          pure [Notify.to d | WhatsAppNotification d <- ns]
+        setPhone :: Maybe Text -> IO ()
+        setPhone p = dbExec tr [sql|UPDATE users.users SET phone_number = ? WHERE id = '00000000-0000-0000-0000-000000000001'|] (Only p)
+    whatsapp `shouldReturn` []
+    setPhone (Just "+15550001235")
+    whatsapp `shouldReturn` ["+15550001235"]
+    setPhone Nothing
+
   it "notification settings: PagerDuty and Slack connect and disconnect, saves are authoritative, identityOn is opt-out" \tr -> do
     let save enabled slack identityOn = void $ call tr $ Pages.updateNotificationsChannel testPid (Pages.NotifListForm enabled [] [] slack identityOn)
         slackRows = dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT channel_id, team_name FROM apis.slack WHERE project_id = ?|] (Only testPid)
