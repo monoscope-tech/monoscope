@@ -734,13 +734,16 @@ signWidgetUrl secret pid widgetJson = hmacSha256Hex secret $ encodeUtf8 (pid.toT
 -- >>> (sig [("const-f", Just "TRUE")] t == sig [("const-f", Just "TRUE"), ("var-s", Just "x")] t, sig [("const-f", Just "TRUE")] t == sig [("const-f", Just "TRUE OR 1=1")] t)
 -- (True,False)
 --
--- The default order fills @{{table_sort}}@ and the store picks the pool, so both are signed:
+-- The default order fills @{{table_sort}}@ and the store picks the pool, so both are signed
+-- (an unset store routes to TimeFusion, so it signs as one):
 --
 -- >>> let sorted = (q "SELECT 1 ORDER BY {{table_sort}}"){defaultSort = mkSqlOrder "1"}
 -- >>> (sig [] sorted == sig [] sorted{defaultSort = mkSqlOrder "(SELECT 1)"}, sig [] sorted == sig [] sorted{dbSource = Just Hasql.SqlPostgres})
 -- (False,False)
+-- >>> sig [] sorted == sig [] sorted{dbSource = Just Hasql.SqlTimefusion}
+-- True
 sqlSignature :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Widget -> Text
-sqlSignature secret pid params w = signWidgetUrl secret pid $ T.intercalate "\0" ["sql", fold w.sql, fold w.rollupSql, encodeText (templateBindings params $ fold w.sql <> "\n" <> fold w.rollupSql), encodeText w.dbSource, foldMap (.unSqlOrder) w.defaultSort]
+sqlSignature secret pid params w = signWidgetUrl secret pid $ T.intercalate "\0" ["sql", fold w.sql, fold w.rollupSql, encodeText (templateBindings params $ fold w.sql <> "\n" <> fold w.rollupSql), encodeText (fromMaybe Hasql.SqlTimefusion w.dbSource), foldMap (.unSqlOrder) w.defaultSort]
 
 
 -- | Constant-time check of the 'sqlSig' the browser echoed back on a widget.
