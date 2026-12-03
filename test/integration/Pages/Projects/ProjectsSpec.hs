@@ -351,7 +351,7 @@ spec = around withTestResources do
   it "whatsappAlert_freeTierNonMemberNumbers_areNotMessaged" \tr -> do
     pid <- createTestProject tr "free-whatsapp"
     dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only pid)
-    dbExec tr [sql|INSERT INTO projects.teams (project_id, name, handle, description, is_everyone, phone_numbers) VALUES (?, 'Everyone', 'everyone', '', TRUE, '{+15550001234,+15550001235}')|] (Only pid)
+    dbExec tr [sql|UPDATE projects.teams SET phone_numbers = '{+15550001234,+15550001235}' WHERE project_id = ? AND is_everyone AND deleted_at IS NULL|] (Only pid)
     let whatsapp = do
           dbExec tr [sql|DELETE FROM apis.notification_test_history WHERE project_id = ?|] (Only pid)
           (ns, _) <- testServantWithNotifications tr (Settings.notificationsTestPostH pid (TestForm "runtime_exception" TCWhatsapp Nothing))
