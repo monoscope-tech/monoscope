@@ -26,15 +26,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       fingerprints: ${{ steps.checks.outputs.fingerprints }}
-      skip_build: ${{ steps.checks.outputs.skip_build }}
-      skip_doctests: ${{ steps.checks.outputs.skip_doctests }}
-      skip_unit_tests: ${{ steps.checks.outputs.skip_unit_tests }}
-      skip_cli_tests: ${{ steps.checks.outputs.skip_cli_tests }}
-      skip_integration_tests: ${{ steps.checks.outputs.skip_integration_tests }}
       skip_hlint: ${{ steps.checks.outputs.skip_hlint }}
       skip_repo_lint: ${{ steps.checks.outputs.skip_repo_lint }}
       skip_ui_tests: ${{ steps.checks.outputs.skip_ui_tests }}
-      skip_e2e: ${{ steps.checks.outputs.skip_e2e }}
       skip_haskell: ${{ steps.haskell.outputs.skip_all }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -194,8 +188,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Cache dist-newstyle
-        uses: actions/cache@v6
+      # Restore/save split: the cache action's post step only saves on success, so a
+      # PR whose tests failed never saved its build and every push recompiled the
+      # whole library. Saved below even when a check fails.
+      - name: Restore dist-newstyle
+        uses: actions/cache/restore@v6
         with:
           path: dist-newstyle
           key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
@@ -222,45 +219,39 @@ jobs:
           FINGERPRINTS: ${{ needs.gate.outputs.fingerprints }}
         run: mkdir -p .ci && printf '%s\n' "$FINGERPRINTS" > .ci/fingerprints.tsv
 
-      # package.yaml already passes -fwrite-ide-info; the build emits .hie files
-      # alongside .o files in dist-newstyle, which weeder walks below.
-      - name: Build
-        if: needs.gate.outputs.skip_build != 'true'
-        run: scripts/ci/ci.sh run build
+      # One invocation, not a step per check: after build, ci.sh runs doctests,
+      # integration-tests and e2e as parallel lanes on the binaries build produced
+      # (unit/cli-tests in the foreground), prepares the frontend once, and skips
+      # whatever the gate found attested. Separate steps serialised all of it and
+      # each one rebuilt the frontend and relinked the library.
+      - name: Build and test
+        env:
+          CI_ATTEST_OUT: .ci/attest.tsv
+        run: scripts/ci/ci.sh run build doctests unit-tests cli-tests integration-tests e2e
 
+      # Publishes whichever checks passed, even when another one failed.
+      - name: Publish attestations
+        if: ${{ !cancelled() }}
+        run: scripts/ci/ci.sh publish .ci/attest.tsv
+
+      - name: Save dist-newstyle
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: dist-newstyle
+          key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+
+      # package.yaml already passes -fwrite-ide-info; the build emits .hie files
+      # alongside .o files in dist-newstyle, which weeder walks.
       - name: Check unused code (weeder)
+        if: ${{ !cancelled() }}
         # Informational only for now — there's a real backlog of findings we want
         # to surface but not block PRs on. Note it is NOT attested while it can't
         # fail: a check that always passes proves nothing worth caching.
+        # The frontend from the step above is current; rebuilding it rewrites
+        # manifest.json and recompiles the modules that embed it.
         continue-on-error: true
-        run: CI_NO_ATTEST=true scripts/ci/ci.sh run weeder
-
-      - name: Run doctests
-        if: needs.gate.outputs.skip_doctests != 'true'
-        run: scripts/ci/ci.sh run doctests
-
-      - name: Run unit-tests
-        if: needs.gate.outputs.skip_unit_tests != 'true'
-        run: scripts/ci/ci.sh run unit-tests
-
-      - name: Run cli-tests
-        if: needs.gate.outputs.skip_cli_tests != 'true'
-        run: scripts/ci/ci.sh run cli-tests
-
-      # No explicit wait: the TF service container starts at "Initialize
-      # containers" (before the multi-minute build) and boots in ~1s, so it's long
-      # ready by the time integration tests connect. The hasql TF pool also
-      # retries, and TF's early-bind responder holds :5432 from the start.
-      - name: Run integration-tests
-        if: needs.gate.outputs.skip_integration_tests != 'true'
-        run: scripts/ci/ci.sh run integration-tests
-
-      # Runs here rather than in its own job because this is the only one that already
-      # has all three capabilities the check needs: ghc to build the server, node for
-      # Playwright, and the postgres service. scripts/e2e.sh starts its own server.
-      - name: Run e2e
-        if: needs.gate.outputs.skip_e2e != 'true'
-        run: scripts/ci/ci.sh run e2e
+        run: CI_NO_ATTEST=true CI_FRONTEND_PREPARED=true scripts/ci/ci.sh run weeder
 
       # The step above prints the failures; this keeps the surrounding output
       # (setup, per-example progress, the app's own logs) for anything the summary
