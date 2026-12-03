@@ -25,9 +25,9 @@
 <input class="input input-sm w-full" value="fixture-access" name="accessKey" id="accessKey" type="text" placeholder="Access Key ID" required="true">
 </fieldset>
 <fieldset class="fieldset flex-1 min-w-0">
-<label class="label text-xs text-textStrong" for="secretKey">Secret Access Key<span class="text-textError">*</span>
-</label>
-<input class="input input-sm w-full" value="replacement-secret" name="secretKey" id="secretKey" type="password" placeholder="Secret Access Key" required="true">
+<label class="label text-xs text-textStrong" for="secretKey">Secret Access Key</label>
+<input class="input input-sm w-full" value name="secretKey" id="secretKey" type="password" placeholder="Secret Access Key" aria-describedby="secretKey-hint">
+<p id="secretKey-hint" class="text-xs text-textWeak">Leave blank to keep the saved key.</p>
 </fieldset>
 <fieldset class="fieldset flex-1 min-w-0">
 <label class="label text-xs text-textStrong" for="region">Region<span class="text-textError">*</span>
