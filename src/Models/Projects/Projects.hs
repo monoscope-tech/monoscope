@@ -1173,9 +1173,9 @@ recordAIUsage pid model source usage = do
 --
 -- >>> let other = UUIDId (UUID.fromWords 0 0 0 1)
 -- >>> [aiDailyTokenCap pid plan | (pid, plan) <- [(demoProjectId, Paid), (other, Free), (other, Onboarding), (other, Paid)]]
--- [Just 1000000,Just 1000000,Just 1000000,Nothing]
+-- [Just 10000000,Just 10000000,Just 10000000,Nothing]
 aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
-aiDailyTokenCap pid plan = 1_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
+aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
 
 
 -- | Whether @pid@ may make another operator-key LLM call: checked before the call, as 'recordAIUsage' meters after it.

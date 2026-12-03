@@ -1813,7 +1813,7 @@ spec = around withTestResources do
       paidPid <- createTestProject tr "Paid AI usage"
       calls <- newIORef (0 :: Int)
       let askIn pid = runTestBg frozenTime tr $ agent (\_ _ -> modifyIORef' calls (+ 1) $> said "Nothing failed.") $ Bot.processAIQuery Nothing AI.ServiceAccess pid "What failed?" Nothing "model" "api-key"
-          spend pid = dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 900000, 100000, 0, ?)|] (pid, frozenTime)
+          spend pid = dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 9000000, 1000000, 0, ?)|] (pid, frozenTime)
       for_ [testPid, freePid, paidPid] \pid -> askIn pid >>= (`shouldSatisfy` isRight)
       traverse_ spend [testPid, freePid, paidPid]
       -- The public demo and unpaid plans are not billed, so a spent allowance refuses the turn; a paid plan is billed for it.
