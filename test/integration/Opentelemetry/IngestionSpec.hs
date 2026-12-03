@@ -12,6 +12,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AEL
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Sleep (sleepMicros)
@@ -49,7 +50,13 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry hiding (BulkCol (..))
-import Network.GRPC.Common (GrpcError (..), GrpcException (..))
+import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, withConnection, withRPC)
+import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
+import Network.GRPC.Common.Binary (RawRpc)
+import Network.GRPC.Common.Compression qualified as Compr
+import Network.HTTP.Types (status200, statusCode)
+import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
+import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
 import Network.GRPC.Common.Protobuf (Proto (..))
 import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
@@ -72,6 +79,7 @@ import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService qualified a
 import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields qualified as MSF
 import Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields qualified as TSF
 import Proto.Opentelemetry.Proto.Common.V1.Common qualified as PC
+import Proto.Opentelemetry.Proto.Common.V1.Common_Fields qualified as PCF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Metrics.V1.Metrics qualified as PM
 import Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields qualified as PMF
@@ -83,12 +91,22 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.IO qualified as IO
 import System.Process.Typed qualified as Process
+import System.Server qualified as Server
 import System.Timeout (timeout)
 import System.Types (ATBackgroundCtx, runBackground)
 import UnliftIO.Async (Async, race_, wait, withAsync)
 import UnliftIO.Concurrent (forkIO, threadDelay)
 import UnliftIO.Exception (bracket, finally, throwIO, try)
 import Utils (toXXHash)
+
+
+-- | The logs Export method as raw bytes, so a test can send any payload with any compression.
+type OtlpLogsRaw = RawRpc "opentelemetry.proto.collector.logs.v1.LogsService" "Export"
+
+
+type instance RequestMetadata OtlpLogsRaw = NoMetadata
+type instance ResponseInitialMetadata OtlpLogsRaw = NoMetadata
+type instance ResponseTrailingMetadata OtlpLogsRaw = NoMetadata
 
 
 spec :: Spec
@@ -240,6 +258,35 @@ spec = do
         withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
         timeout 500000 (OtlpServer.runServer tr.trLogger ctx{config = ctx.config{grpcHosts = []}} tr.trTracerProvider) `shouldReturn` Just ()
         timeout 500000 (atomically $ Ki.awaitAll scope) `shouldReturn` Just ()
+    it "otlpExportLimits_oversizeRefusedBeforeDecode: gRPC exports past the cap as sent or as inflated, HTTP /v1 bodies past it; replay uploads keep their own limit" \tr -> do
+      let mib :: Num a => a
+          mib = 1024 * 1024
+          ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = ["127.0.0.1"], grpcPort = 14318}}
+          -- Compression applies once a connection has negotiated it, so each export follows a small one.
+          -- Receive alongside the send, as real clients do: the server stops reading at the cap.
+          export (compr, body) =
+            withConnection def{connCompression = compr} (ServerInsecure $ Address "127.0.0.1" 14318 Nothing) \conn ->
+              for_ @[] [logOf 1, body] \b -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> withAsync (sendFinalInput rpc b) \_ -> void (recvFinalOutput rpc)
+          logOf n = BL.fromStrict $ encodeMessage $ createOtelLogAtTime "" [T.replicate n "a"] frozenTime
+      withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> do
+        void $ eventually (try @_ @SomeException $ export (Compr.none, logOf 1)) isRight
+        -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
+        traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
+          `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
+      let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
+          post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
+      traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
+
+    it "storedAttributes_neverKeepIngestCredentials: metric points and nested grpc.metadata / http.headers maps" \tr -> do
+      pid <- createTestProject tr "otlp-credential-strip"
+      key <- createTestAPIKey tr pid "strip-key"
+      let headers k = defMessage & PCF.key .~ k & PCF.value . PCF.kvlistValue . PCF.values .~ [mkAttr "x-api-key" key, mkAttr "Authorization" ("Bearer " <> key), mkAttr "user-agent" "sdk"]
+          resAttrs = [headers "grpc.metadata", headers "http.headers"]
+          stored tbl = telemetryDbQuery tr ("SELECT (attributes::text || resource::text) LIKE ?, resource::text LIKE '%user-agent%' FROM " <> tbl <> " WHERE project_id = ?") ("%" <> key <> "%", pid.toText)
+      ingestMetric tr key resAttrs [mkAttr "x-api-key" key, mkAttr "route" "/"] "strip.metric" 1 frozenTime
+      runTestBg frozenTime tr $ OtlpServer.processLogsRequest Nothing (createOtelLogAtTime key ["strip log"] frozenTime & LSF.resourceLogs . traverse . PLF.resource . PRF.attributes %~ (<> resAttrs))
+      traverse @[] stored ["otel_metrics", "otel_logs_and_spans"] `shouldReturn` [[(False, True)], [(False, True)]]
+
     it "HTTP credentials: header-only exports persist, keyed siblings stay isolated, and resource keys retain precedence" \tr -> do
       pid <- createTestProject tr "otlp-http-credentials"
       other <- createTestProject tr "otlp-http-other"

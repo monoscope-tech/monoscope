@@ -624,6 +624,7 @@ library
     , http-api-data
     , http-client
     , http-client-tls
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable
@@ -1250,6 +1251,7 @@ test-suite test-dev
     , http-api-data
     , http-client
     , http-client-tls
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable

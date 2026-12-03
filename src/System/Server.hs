@@ -1,4 +1,4 @@
-module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
@@ -28,13 +28,14 @@ import Kafka.Types qualified as KT
 import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
-import Network.HTTP.Types (methodGet, methodHead, status200, status404, status500)
+import Network.HTTP.Types (methodGet, methodHead, status200, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
 import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
+import Network.Wai.Middleware.RequestSizeLimit (defaultRequestSizeLimitSettings, requestSizeLimitMiddleware, setMaxLengthForRequest, setOnLengthExceeded)
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware, requestContext)
@@ -332,6 +333,18 @@ reportSkew appLogger env tp skewed lastReport = everyN 60 lastReport do
 -- replica that doesn't have the requested build must 404 instead. Paths that exist
 -- verbatim — Vite's own hashed output, and the unhashed URLs the TS bundle falls back
 -- to — are passed straight through.
+-- | 413 for an OTLP/HTTP export (@/v1/*@) past 'OtlpServer.maxOtlpBytes', before the body is
+-- buffered or its key checked. Other routes, e.g. multi-MB replay uploads, keep their own limits.
+otlpBodyLimit :: Middleware
+otlpBodyLimit =
+  requestSizeLimitMiddleware
+    $ defaultRequestSizeLimitSettings
+    & setMaxLengthForRequest (\req -> pure $ fromIntegral OtlpServer.maxOtlpBytes <$ guard (take 1 (pathInfo req) == ["v1"]))
+    & setOnLengthExceeded \_ _ _ respond -> do
+      Metrics.bump Metrics.otlpOversizeRejected [("transport", OA.toAttribute ("http" :: Text))]
+      respond $ responseLBS status413 [] "OTLP export exceeds the 16 MiB limit"
+
+
 hashedAssetMiddleware :: Middleware
 hashedAssetMiddleware app req respond
   | not ("public/" `T.isPrefixOf` path) || HM.member path staticAssetHashes = app req respond
@@ -411,6 +424,7 @@ runServer appLogger env tp = do
           -- Behind the proxy the span's peer is the proxy; ingest reads the client from these ('deriveClientAddress').
           . (\app req respond -> traverse_ (\sp -> addAttributes sp $ HM.fromList [("http.request.header." <> decodeUtf8 (CI.foldedCase k), OA.toAttribute ([decodeUtf8 v] :: [Text])) | (k, v) <- requestHeaders req, k `elem` ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"]]) (Context.lookupSpan =<< requestContext req) >> app req respond)
           -- . loggingMiddleware
+          . otlpBodyLimit
           . AdConversions.attributionMiddleware
           . hashedAssetMiddleware
           . (\app req respond -> app req (respond . mapResponseHeaders (("X-Monoscope-Build", encodeUtf8 frontendBuild) :)))

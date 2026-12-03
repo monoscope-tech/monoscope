@@ -146,6 +146,7 @@
 - postgresql-libpq
 - ki-effectful
 - grapesy
+- http-semantics
 - langchain-hs
 - openai
 - minio-hs
