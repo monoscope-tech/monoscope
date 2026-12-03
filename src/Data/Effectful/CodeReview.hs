@@ -35,7 +35,7 @@ import Network.HTTP.Client qualified as HTTP
 import Network.HTTP.Types.Status qualified as HTTP
 import Pkg.DeriveUtils (UUIDId (..), UpTo, natInt, unrefine, upTo)
 import Relude
-import System.Config (newProbeManagers)
+import System.Config (newProbeManagers, resolveHost)
 import System.Directory (doesFileExist, listDirectory, removeFile, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.FilePath (takeDirectory, (</>))
@@ -1092,7 +1092,7 @@ fetchDocument url
   | not (documentUrlOk url && safeScrapeUrl url) = pure $ Left "Only short public https:// document URLs, without a query string, can be fetched"
   | otherwise =
       first (const "The page could not be fetched") <$> tryAny do
-        (_, manager) <- newProbeManagers internalAddress
+        (_, _, manager) <- newProbeManagers resolveHost internalAddress
         request <- HTTP.parseRequest (toString url)
         HTTP.withResponse request{HTTP.redirectCount = 0, HTTP.requestHeaders = [("User-Agent", "monoscope-review")]} manager \response -> do
           body <- toStrict <$> HTTP.brReadSome (HTTP.responseBody response) 524288

@@ -448,9 +448,10 @@ evidenceWindow begin end = And (Cmp GTEq timestamp (TimestampLit $ toText $ iso8
 -- before recording the ask; the 👀 reaction tells the asker it was queued.
 requestReview :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
 requestReview request = runErrorNoCallStack @Text do
-  cfg <- (.config) <$> ask @AuthContext
+  ctx <- ask @AuthContext
+  let cfg = ctx.config
   token <- orThrow =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation request.installationId)
-  conn <- orThrow $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing token
+  conn <- orThrow $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing token
   let ref = Git.RepoRef request.owner request.repo ""
   writer <- orThrow =<< Git.canWrite conn ref request.ask.login
   let acknowledge reaction = whenLeftM_ (Git.reactToComment conn ref request.commentId reaction) $ Log.logAttention "Could not acknowledge a PR review ask" . (request.owner,request.repo,request.number,)
@@ -507,7 +508,8 @@ reviewConnection (projectId, owner, repo) = runErrorNoCallStack @Text do
   credentials <- GitSync.getGitHubCredentials projectId
   (credential, installationId) <- maybe (throwError @Text "Repository installation is no longer linked") pure $ listToMaybe [(c, installationId) | c <- credentials, c.host == Git.GitHub, isNothing c.apiBase, any ((== c.id) . (.credentialId)) mappings, Just installationId <- [c.installationId]]
   token <- either throwError pure =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation installationId)
-  conn <- either (throwError . Git.gitConnErrorMessage) pure $ GitSync.credentialConn credential token
+  mgr <- (.tenantManager) <$> ask @AuthContext
+  conn <- either (throwError . Git.gitConnErrorMessage) pure $ GitSync.credentialConn mgr credential token
   pure (mappings, credential, installationId, conn)
 
 
@@ -1647,7 +1649,7 @@ publishIssueFix pid fid = do
               queued <- raise $ runExceptT $ askForProof pid fid published (fromIntegral receipt.number)
               whenRight (Left Publication.GitHubFailure) queued $ const $ Right () <$ Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
         publishWith credential = runExceptT do
-          conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing (Publication.credentialToken credential)
+          conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing (Publication.credentialToken credential)
           let repoRef = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
               branch = Artifacts.fixBranch (fst $ Fixes.completedFixContents published.completed).result
           access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn repoRef
@@ -1683,14 +1685,15 @@ publishIssueFix pid fid = do
 -- already current is left alone, and a review is asked for only once.
 refreshFixPullRequest :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 refreshFixPullRequest pid fid = do
-  cfg <- (.config) <$> ask @AuthContext
+  ctx <- ask @AuthContext
+  let cfg = ctx.config
   outcome <- runExceptT do
     published <- fixPublication pid fid
     let repo = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
         (artifacts, explanation) = Fixes.completedFixContents published.completed
         github :: Eff ATBackgroundEffects (Either Text a) -> ExceptT PublishSkip ATBackgroundCtx a
         github = ExceptT . firstF RepositoryUnreadable
-    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing published.installation
+    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing published.installation
     access <- github $ Git.getRepositoryAccess conn repo
     target <- hoistEither $ bimap PublicationFailed Publication.publication $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
     numbers <- github $ Git.githubJson @[Git.PullNumber] conn repo ("/pulls?state=all&head=" <> published.run.setup.owner <> ":" <> target.branch)
@@ -1728,7 +1731,8 @@ askForProof pid fid published number = do
       (owner, repo) = (T.toLower setup.owner, T.toLower setup.repo)
       focus = "Monoscope opened this pull request to fix the issue \"" <> T.take 300 published.issue.title <> "\". Reproduce that behaviour on the merge base and prove it fixed on this branch."
   unlessM (lift $ Reviews.askedFor owner repo number) do
-    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn Git.GitHub Nothing published.installation
+    mgr <- lift $ (.tenantManager) <$> ask @AuthContext
+    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn mgr Git.GitHub Nothing published.installation
     pr <- ExceptT $ first RepositoryUnreadable <$> Git.getPullRequest conn (Git.RepoRef setup.owner setup.repo "") number
     let event = Reviews.pullRequestEvent owner repo setup.installationId number pr
     reception <- lift $ Reviews.receiveEvent (Just $ Reviews.Ask "monoscope" Reviews.Prove (Just focus)) event
@@ -1820,7 +1824,7 @@ runFix pid fid = bracket (Fixes.claimJob pid fid) (traverse_ Fixes.releaseJob) \
           recordUsage receipt = unlessM (Usage.recordUsage pid target receipt) $ throwError $ ReviewFailure "Usage receipt conflicts with the fix attempt"
       credential <- maybe (throwError $ ReviewFailure "Repository installation is no longer linked") pure . find ((== setup.credentialId) . (.id)) =<< GitSync.getGitHubCredentials pid
       token <- require =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation setup.installationId)
-      conn <- require $ first Git.gitConnErrorMessage $ GitSync.credentialConn credential token
+      conn <- require $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager credential token
       issue <- maybe (throwError $ ReviewFailure "Issue is no longer available") pure =<< Issues.selectIssueById pid run.issueId
       unlessM (Fixes.currentJob lease) $ throwError $ ReviewFailure "Fix authorization is no longer available"
       saved <- require =<< Agent.readSessionContext (Agent.FixSubject fid) context.rootId

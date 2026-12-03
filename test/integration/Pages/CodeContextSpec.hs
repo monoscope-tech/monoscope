@@ -40,7 +40,8 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
-import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultRequest)
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultManagerSettings, defaultRequest, newManager)
+import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Client.Internal (Response (..))
 import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.URI (urlEncode)
@@ -59,6 +60,7 @@ import Pkg.TestUtils
 import Servant (ServerError (..), getHeaders, getResponse)
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
 import System.Directory (doesFileExist)
 import System.Environment (getEnvironment)
 import System.Process.Typed (proc, readProcessStdout_, setEnv)
@@ -167,7 +169,8 @@ getOnly expected body = interpose @W.HTTP \_ -> \case
 onHost :: Git.GitHost -> Maybe Text -> [([Text], LBS.ByteString)] -> (Git.GitConn -> Eff '[W.HTTP, IOE] a) -> IO (a, [(Text, Text)])
 onHost host origin routes act = do
   seen <- newIORef []
-  conn <- either (fail . show) pure $ Git.mkGitConn host origin "tok"
+  mgr <- newManager defaultManagerSettings
+  conn <- either (fail . show) pure $ Git.mkGitConn mgr host origin "tok"
   let matches url fragment = maybe (fragment `T.isInfixOf` url) (`T.isSuffixOf` url) (T.stripSuffix "$" fragment)
       reply method endpoint = liftIO do
         modifyIORef' seen ((method, toText endpoint) :)
@@ -303,7 +306,8 @@ spec = do
         map fst readRequests `shouldBe` ["GET", "GET", "GET"]
       fst <$> publish [pull, pull] `shouldReturn` Left "Multiple instrumentation pull requests claim this run."
       seen <- newIORef []
-      conn <- either (fail . show) pure $ Git.mkGitConn Git.GitHub Nothing "tok"
+      mgr <- newManager defaultManagerSettings
+      conn <- either (fail . show) pure $ Git.mkGitConn mgr Git.GitHub Nothing "tok"
       let reply endpoint
             | "/pulls?" `T.isInfixOf` endpoint || "/git/matching-refs/" `T.isInfixOf` endpoint = "[]"
             | "/commits/main" `T.isSuffixOf` endpoint = "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"
@@ -389,8 +393,8 @@ spec = do
   -- GIT_SMOKE_HOST (github|gitlab|bitbucket|gitea), GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER, GIT_SMOKE_REPO,
   -- and optionally GIT_SMOKE_ORIGIN (required for Gitea) and GIT_SMOKE_BRANCH (default main).
   smoke <-
-    runIO $ traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
-      [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn h origin token))
+    runIO $ newManager tlsManagerSettings >>= \mgr -> traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
+      [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn mgr h origin token))
       _ -> Nothing
   it "live git host: lists repositories, names a default branch, and round-trips a write at the sha it reported" case smoke of
     Nothing -> pendingWith "set GIT_SMOKE_HOST, GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER and GIT_SMOKE_REPO to run"
@@ -682,6 +686,15 @@ spec = do
         Cache.lookup tr.trATCtx.repoListCache account.id `shouldReturn` Nothing
         dbExec tr "DELETE FROM projects.git_credentials WHERE project_id = ? AND id = ?" (testPid, account.id)
         map (.credentialId) <$> runQueryEffect tr (GitSync.getRepositories testPid) `shouldReturn` [Nothing, Nothing]
+
+      -- Git calls ran on the unguarded manager and followed redirects, so a self-hosted origin
+      -- (or a redirect from one) could point the server, and the token, at an internal address.
+      it "gitOrigin_internalAddress_isNeverContacted" \tr -> do
+        (tenant, _, _) <- Config.newProbeManagers Config.resolveHost Utils.internalAddress
+        let refusing = tr{trATCtx = tr.trATCtx{tenantManager = tenant}}
+        pid <- createTestProject tr "Internal git origin"
+        connectsTo (\port -> call refusing $ GitSyncPage.gitSyncSettingsPostH pid $ GitSyncPage.GitSyncForm (Just Git.Gitea) (Just $ "https://127.0.0.1:" <> show port) "team" "dashboards" "" "fixture" Nothing Nothing)
+          `shouldReturn` False
 
       it "repositoryIdentity_keepsTheSameNamesOnDifferentServersIndependent" \tr -> do
         let origins = [Nothing, Just "https://git.example.com"] :: [Maybe Text]

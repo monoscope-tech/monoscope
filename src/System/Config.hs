@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Exception.Safe qualified as Safe
@@ -25,12 +25,14 @@ import Database.PostgreSQL.Simple.Migration qualified as Migrations
 import Effectful
 import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
+import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Projects.ApiKeyScope (ApiKeyScope, KeyUse)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.ContainerTypes qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
+import Network.Connection qualified as NC
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Client.Internal qualified as HCI
 import Network.HTTP.Client.TLS qualified as HCTLS
@@ -50,6 +52,7 @@ import System.Directory (getDirectoryContents)
 import System.Envy (DefConfig (..), FromEnv (..), Var (..), decodeWithDefaults, fromVar, toVar)
 import System.IO.Error (userError)
 import System.Logging qualified as Logging
+import System.Timeout (timeout)
 import System.Tracing qualified as Tracing
 import Text.Show (showString, showsPrec)
 import Utils (internalAddress)
@@ -475,8 +478,10 @@ type CodeBlobKey = (DeriveUtils.UUIDId "github_credential", Text, Maybe Text, Te
 data AuthContext = AuthContext
   { httpManager :: HC.Manager
   -- ^ Traced, pooled TLS for every outbound call that names no other manager: S3 and the HTTP effect.
+  , tenantManager :: HC.Manager
+  -- ^ Git hosts and a project's own S3: internal addresses refused, no redirect followed.
   , scrapeManager :: HC.Manager
-  -- ^ Prometheus scrapes: pooled, 10s timeout.
+  -- ^ Prometheus scrapes and dashboard files: internal addresses refused, 10s timeout, a body over 10 MB fails.
   , probeManager :: HC.Manager
   -- ^ Uptime probes: as 'scrapeManager', but a response body stops at 1 MB.
   , pool :: Pool.Pool Connection
@@ -550,40 +555,65 @@ instance Default DeploymentEnv where
   def = Staging
 
 
--- | The (scrape, probe) managers: pooled TLS with a 10s timeout; a probe's body stops at 1 MB,
--- so a huge page cannot bloat the worker. Connections to addresses @refused@ matches are refused.
-newProbeManagers :: (IP.IP -> Bool) -> IO (HC.Manager, HC.Manager)
-newProbeManagers refused = (,) <$> Tracing.newTracedManager settings <*> Tracing.newTracedManager settings{HC.managerModifyResponse = capBody}
+-- | Managers for user-supplied destinations, refusing every address @refused@ matches:
+-- (tenant, scrape, probe). The tenant one (Git origins, a project's own S3) follows no redirect,
+-- since a redirect would carry its credentials elsewhere. Scrape and probe time out after 10s;
+-- a scrape body over 10 MB fails, a probe's stops at 1 MB; reading either gives up after 30s.
+newProbeManagers :: (String -> Int -> IO [NS.AddrInfo]) -> (IP.IP -> Bool) -> IO (HC.Manager, HC.Manager, HC.Manager)
+newProbeManagers resolve refused = do
+  ctx <- NC.initConnectionContext
+  let public = HCTLS.tlsManagerSettings{HC.managerRawConnection = pure $ publicOnly resolve refused ctx False, HC.managerTlsConnection = pure $ publicOnly resolve refused ctx True}
+      timed = public{HC.managerResponseTimeout = HC.responseTimeoutMicro 10_000_000}
+  (,,)
+    <$> Tracing.newTracedManager public{HC.managerModifyRequest = \r -> pure r{HC.redirectCount = 0}}
+    <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody False 10_485_760}
+    <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody True 1_048_576}
   where
-    tls = HCTLS.tlsManagerSettings
-    settings =
-      tls
-        { HC.managerResponseTimeout = HC.responseTimeoutMicro 10_000_000
-        , HC.managerRawConnection = publicOnly refused <$> HC.managerRawConnection tls
-        , HC.managerTlsConnection = publicOnly refused <$> HC.managerTlsConnection tls
-        }
-    capBody response = do
-      left <- newIORef (1_048_576 :: Int)
-      pure response{HC.responseBody = readIORef left >>= \n -> if n <= 0 then pure mempty else HC.brRead (HC.responseBody response) >>= \chunk -> BS.take n chunk <$ writeIORef left (n - BS.length chunk)}
+    -- Past @limit@ bytes a truncating body ends, any other fails; so does one still unread at 30s.
+    capBody truncating limit response = do
+      left <- newIORef (limit :: Int)
+      deadline <- (+ 30) <$> getMonotonicTime
+      let refuse = Safe.throwIO $ userError "response body over its size or time limit"
+      pure
+        response
+          { HC.responseBody =
+              readIORef left >>= \n ->
+                if n <= 0 && truncating
+                  then pure mempty
+                  else do
+                    remaining <- (deadline -) <$> getMonotonicTime
+                    chunk <- maybe refuse pure =<< timeout (max 0 $ round $ remaining * 1_000_000) (HC.brRead $ HC.responseBody response)
+                    writeIORef left (n - BS.length chunk)
+                    if BS.length chunk > n && not truncating then refuse else pure $ BS.take n chunk
+          }
 
 
--- | Probe and scrape targets are user-supplied. 'Utils.safeScrapeUrl' vets the URL's literal
--- host when it is saved; this vets every address the name resolves to when it connects, so an
--- internal DNS name or a wildcard name like 127.0.0.1.nip.io is refused. Plain HTTP connects to
--- the IPv4 address that was checked; http-client-tls ignores it and resolves again, so a
--- rebinding answer between the two lookups still reaches an https target.
-publicOnly :: (IP.IP -> Bool) -> (Maybe NS.HostAddress -> String -> Int -> IO HCI.Connection) -> Maybe NS.HostAddress -> String -> Int -> IO HCI.Connection
-publicOnly refused connect _ host port = do
-  addrs <- map NS.addrAddress <$> NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just $ show port)
-  let ips = mapMaybe (fmap fst . IP.fromSockAddr) addrs
-  when (null ips || any refused ips) $ Safe.throwIO $ userError $ "refusing to connect to an internal address for " <> host
-  connect (listToMaybe [a | NS.SockAddrInet _ a <- addrs]) host port
+-- | The system resolver, as 'newProbeManagers' takes it.
+resolveHost :: String -> Int -> IO [NS.AddrInfo]
+resolveHost host port = NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just $ show port)
+
+
+-- | Probe, scrape and tenant targets are user-supplied. 'Utils.safeScrapeUrl' vets the URL's
+-- literal host when it is saved; this vets every address the name resolves to, then dials one of
+-- those very addresses (TLS over that socket, verified against the name). Letting http-client or
+-- the TLS library resolve again would let a rebinding answer reach an internal address.
+publicOnly :: (String -> Int -> IO [NS.AddrInfo]) -> (IP.IP -> Bool) -> NC.ConnectionContext -> Bool -> Maybe NS.HostAddress -> String -> Int -> IO HCI.Connection
+publicOnly resolve refused ctx secure _ host port = do
+  addrs <- resolve host port
+  let ips = mapMaybe (fmap fst . IP.fromSockAddr . NS.addrAddress) addrs
+  vetted <- maybe (Safe.throwIO $ userError $ "refusing to connect to an internal address for " <> host) pure $ guard (not (null ips || any refused ips)) *> nonEmpty addrs
+  sock <- dial vetted
+  if secure
+    then Safe.onException (NC.connectFromSocket ctx sock (NC.ConnectionParams host (fromIntegral port) (Just def) Nothing)) (NS.close sock) >>= \c -> HCI.makeConnection (NC.connectionGetChunk c) (NC.connectionPut c) (NC.connectionClose c)
+    else HCI.socketConnection sock 8192
+  where
+    dial (a :| rest) = Safe.bracketOnError (NS.openSocket a) NS.close (\s -> s <$ NS.connect s (NS.addrAddress a)) `Safe.catchIO` \e -> maybe (Safe.throwIO e) dial (nonEmpty rest)
 
 
 configToEnv :: IOE :> es => EnvConfig -> Eff es AuthContext
 configToEnv config = do
   httpManager <- liftIO $ Tracing.newTracedManager HCTLS.tlsManagerSettings
-  (scrapeManager, probeManager) <- liftIO $ newProbeManagers internalAddress
+  (tenantManager, scrapeManager, probeManager) <- liftIO $ newProbeManagers resolveHost internalAddress
   let createPgConnIO = PG.connectPostgreSQL $ DeriveUtils.addKeepaliveParams $ encodeUtf8 config.databaseUrl
       -- Raise TimescaleDB DML decompression limit for UPDATE queries on compressed hypertables
       tfParams =
@@ -709,6 +739,7 @@ configToEnv config = do
       , hasqlTimefusionPool
       , hasqlTimefusionUsesPgTypes = False -- prod TF is a real TimeFusion: bare text→Variant
       , httpManager
+      , tenantManager
       , scrapeManager
       , probeManager
       , projectCache

@@ -991,7 +991,7 @@ withRepositoryPullRequest pid observed action = case observed.pullRequestNumber 
       sync <- ExceptT $ maybeToRight "This sync connection is unavailable." <$> GitSync.getGitSyncByIdDecrypted (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid observed.id GitSync.ExportDashboards
       credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.syncCreds sync
       token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-      conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.syncConn sync token
+      conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.syncConn ctx.tenantManager sync token
       ExceptT $ action conn (GitSync.syncRepoRef sync) (fromIntegral number)
 
 
@@ -1430,7 +1430,7 @@ credentialRepos repositoryM cred = do
     Just repos -> pure $ Right repos
     Nothing ->
       ( runExceptT do
-          conn <- repoConn ctx.config cred
+          conn <- repoConn ctx cred
           case repositoryM of
             Nothing -> ExceptT $ maybe (Git.listTokenRepos conn) (const $ Git.listRepos conn) cred.installationId
             Just (owner, repo) -> pure <$> ExceptT (Git.fetchRepository conn $ Git.RepoRef owner repo "HEAD")
@@ -1580,7 +1580,7 @@ repositoryTokenPostH pid form = do
       token = T.strip form.accessToken
       safePage = page{content = (page.content :: RepositoryTokenGet){host = form.host, apiBase = form.apiBase, repoFullName = fullName}}
   result <- runExceptT do
-    conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn form.host form.apiBase token
+    conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager form.host form.apiBase token
     let (owner, name) = Git.splitFullName fullName
     when (T.null owner || T.null name) $ hoistEither $ Left "Enter the full repository name, such as team/checkout."
     repository <- ExceptT $ first (const "Could not access this repository. Check its name, server URL, and token permissions.") <$> Git.fetchRepository conn (Git.RepoRef owner name "HEAD")
@@ -1650,11 +1650,11 @@ codeContextCredential pid requested = do
 
 
 -- | A connection to the credential's host, minted per call because installation tokens expire.
-repoConn :: (IOE :> es, W.HTTP :> es) => EnvConfig -> GitSync.GitHubCredential -> ExceptT Text (Eff es) Git.GitConn
-repoConn cfg cred = do
+repoConn :: (IOE :> es, W.HTTP :> es) => AuthContext -> GitSync.GitHubCredential -> ExceptT Text (Eff es) Git.GitConn
+repoConn ctx cred = do
   creds <- hoistEither $ maybeToRight "That credential has neither an installation nor a token." $ GitSync.credentialCreds cred
-  token <- ExceptT $ GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey creds
-  hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn cred token
+  token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds
+  hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager cred token
 
 
 -- | Save a mapping. The two path fields are derived from the sample frame path when one is
@@ -1719,11 +1719,10 @@ saveCodeMapping pid form = do
     deriveFromRepo :: GitSync.GitHubCredential -> GitSync.RepoRef -> Text -> ATAuthCtx (Either MappingRejection (Text, Text))
     deriveFromRepo cred repoRef sample = do
       ctx <- Effectful.Reader.Static.ask @AuthContext
-      let cfg = ctx.config
       W.runHTTPWreqVia ctx.httpManager $ runExceptT do
         let unreadable :: Either Text b -> Either MappingRejection b
             unreadable = first (RepositoryUnreadable repoRef.repo)
-        conn <- ExceptT $ unreadable <$> runExceptT (repoConn cfg cred)
+        conn <- ExceptT $ unreadable <$> runExceptT (repoConn ctx cred)
         -- Whole tree, not a prefix: the point is to find where the frame path lands, and we do not
         -- yet know which directory that is. Paths only, so Bitbucket's missing blob shas cost nothing.
         (_, entries) <- ExceptT $ unreadable <$> Git.fetchTree conn repoRef ""

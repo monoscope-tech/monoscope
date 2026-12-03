@@ -18,6 +18,7 @@ import Effectful.Dispatch.Dynamic
 import Effectful.TH
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.IssueFixes (CompletedFix, completedFixContents)
+import Network.HTTP.Client (Manager)
 import Pkg.Git qualified as Git
 import Relude
 import UnliftIO.Exception (tryAny)
@@ -68,8 +69,8 @@ type instance DispatchOf GitPublication = 'Dynamic
 makeEffect ''GitPublication
 
 
-runGitPublicationReal :: (HTTP.HTTP :> es, IOE :> es) => Maybe ArtifactStore -> Maybe FilePath -> Eff (GitPublication ': es) a -> Eff es a
-runGitPublicationReal store githubCli = interpret \env -> \case
+runGitPublicationReal :: (HTTP.HTTP :> es, IOE :> es) => Manager -> Maybe ArtifactStore -> Maybe FilePath -> Eff (GitPublication ': es) a -> Eff es a
+runGitPublicationReal manager store githubCli = interpret \env -> \case
   PublishFix request@Request{artifacts, explanation} credential authorize validate -> localSeqUnlift env \unlift -> withSeqEffToIO \runInIO -> case (store, githubCli) of
     (Just configured, Just github) -> do
       outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ do
@@ -87,7 +88,7 @@ runGitPublicationReal store githubCli = interpret \env -> \case
     confirmRemote :: HTTP.HTTP :> es => Request -> Credential -> Receipt -> Eff es (Either Failure ())
     confirmRemote request@Request{artifacts, target, visibility, repo = slug} credential receipt = runExceptT do
       let (token, installation) = (credentialToken credential, case credential of Installation _ -> True; Personal _ -> False)
-      conn <- hoistEither $ first (const InvalidRequest) $ Git.mkGitConn Git.GitHub Nothing token
+      conn <- hoistEither $ first (const InvalidRequest) $ Git.mkGitConn manager Git.GitHub Nothing token
       repo <- hoistEither $ case T.splitOn "/" slug of
         [owner, name] -> Right $ Git.RepoRef owner name target
         _ -> Left InvalidRequest
