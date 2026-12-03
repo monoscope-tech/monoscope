@@ -612,9 +612,15 @@ setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
 
 
--- | Whether a live project other than @pid@ is already billed to this subscription item.
+-- | Whether a live project other than @pid@ is already billed to this subscription item, or the
+-- signed subscription_created webhook bound it to another project.
 subItemBilledElsewhere :: DB es => ProjectId -> Text -> Eff es Bool
-subItemBilledElsewhere pid itemId = isJust <$> EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL LIMIT 1 |]
+subItemBilledElsewhere pid itemId =
+  isJust
+    <$> EHasql.interpOne @(HI.OneColumn Bool)
+      [HI.sql| SELECT true FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL
+               UNION ALL SELECT true FROM apis.subscriptions WHERE first_sub_id::text = #{itemId} AND project_id NOT IN ('', #{pid}::text)
+               LIMIT 1 |]
 
 
 -- | The project only if it is live. A deactivated or soft-deleted project reads

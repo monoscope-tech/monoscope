@@ -162,6 +162,12 @@ spec = around withTestResources do
     let pricing o = call tr $ CreateProject.pricingUpdateH pid def{CreateProject.orderIdM = Just o}
     pricing "42/../x" `shouldReturn` Left CreateProject.SubscriptionLookupFailed
     pricing "42" `shouldReturn` Left CreateProject.SubscriptionBilledElsewhere
+    -- pricingUpdateH_inactiveOrder_doesNotRestorePaidPlan: a downgrade keeps the order's ids, and
+    -- re-posting an expired or refunded order put the project straight back on the paid plan.
+    pricing "43" `shouldReturn` Left CreateProject.SubscriptionNotActive
+    -- The signed subscription_created webhook already bound order 44's subscription to `other`.
+    dbExec tr [sql|INSERT INTO apis.subscriptions (project_id, subscription_id, order_id, first_sub_id, product_name, user_email) VALUES (?, 74, 44, 7004, 'Pro', 'o@example.com') ON CONFLICT (subscription_id) DO UPDATE SET project_id = EXCLUDED.project_id|] (Only other.toText)
+    pricing "44" `shouldReturn` Left CreateProject.SubscriptionBilledElsewhere
     (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 

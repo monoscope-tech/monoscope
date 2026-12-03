@@ -110,7 +110,7 @@ import Pages.Settings qualified as Settings
 import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
-import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Relude hiding (ask, asks)
 import Servant (addHeader)
@@ -1532,9 +1532,16 @@ createProjectPostH pid createP = do
 data SubAttributes = SubAttributes
   { firstSubscriptionItem :: Settings.FirstSubItem
   , productName :: Text
+  , status :: LSSubStatus
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake SubAttributes
+
+
+-- | Lemon Squeezy's subscription statuses; an unknown one fails the decode, so it never attaches.
+data LSSubStatus = LSOnTrial | LSActive | LSPaused | LSPastDue | LSUnpaid | LSCancelled | LSExpired
+  deriving stock (Eq, Read, Show)
+  deriving (AE.FromJSON) via WrappedEnumSC 'Nothing "LS" LSSubStatus
 
 
 newtype SubDataVals = SubDataVals {attributes :: SubAttributes}
@@ -1565,7 +1572,7 @@ instance Outcome PricingUpdated where
     PricingSaved -> Just "Pricing updated successfully"
 
 
-data PricingRejection = SubscriptionLookupFailed | SubscriptionBilledElsewhere
+data PricingRejection = SubscriptionLookupFailed | SubscriptionBilledElsewhere | SubscriptionNotActive
   deriving stock (Eq, Generic, Show)
 
 
@@ -1573,6 +1580,7 @@ instance Refusal PricingRejection where
   refusalMessage = \case
     SubscriptionLookupFailed -> "Something went wrong while fetching subscription id"
     SubscriptionBilledElsewhere -> "This subscription already belongs to another project"
+    SubscriptionNotActive -> "This subscription is no longer active"
 
 
 pricingUpdateH :: Projects.ProjectId -> PricingUpdateForm -> ATAuthCtx (ActionResult PricingRejection PricingUpdated)
@@ -1601,7 +1609,8 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
       Right () <$ ProjectMembers.activateAllMembers pid
     _ -> case orderIdM of
       -- The order id comes from the form: it must be a number (it is spliced into the provider
-      -- URL), and its subscription must not already pay for another project, or one admin could
+      -- URL), its subscription must still be live (a cancelled, expired or refunded order kept its
+      -- ids after the downgrade), and must not already pay for another project, or one admin could
       -- meter their usage onto someone else's subscription.
       Just orderId | T.null orderId || not (T.all isDigit orderId) -> pure $ Left SubscriptionLookupFailed
       Just orderId ->
@@ -1610,12 +1619,14 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
             let subId = show target.attributes.firstSubscriptionItem.subscriptionId
                 firstSubId = show target.attributes.firstSubscriptionItem.id
                 productName = target.attributes.productName
-            ifM (Projects.subItemBilledElsewhere pid firstSubId) (pure $ Left SubscriptionBilledElsewhere) do
-              _ <- updatePricing productName subId firstSubId orderId
-              auditPlan productName
-              handleOnboarding
-              void $ ProjectMembers.activateAllMembers pid
-              Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
+            if target.attributes.status `notElem` [LSActive, LSOnTrial, LSPastDue]
+              then pure $ Left SubscriptionNotActive
+              else ifM (Projects.subItemBilledElsewhere pid firstSubId) (pure $ Left SubscriptionBilledElsewhere) do
+                _ <- updatePricing productName subId firstSubId orderId
+                auditPlan productName
+                handleOnboarding
+                void $ ProjectMembers.activateAllMembers pid
+                Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
           _ -> pure $ Left SubscriptionLookupFailed
       Nothing -> do
         -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
