@@ -28,6 +28,7 @@ import Pages.BodyWrapper qualified as BodyWrapper
 import Pages.CodeContext qualified as CodeContext
 import Pages.GitSync qualified as GitSyncP
 import Pages.Home qualified as Home
+import Pages.LLM qualified as LLM
 import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as ProjectsP
 import Pages.Settings qualified as Settings
@@ -251,6 +252,8 @@ spec = around withTestResources do
     httpStatus asGuest (void $ Home.homeGetH demoPid) `shouldReturn` 200
     -- The demo's GitHub credential is the operator's installation: the guest neither lists, connects nor unlinks through it.
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]
+    -- demoGuest_cannotSpendOperatorLLMOrGitCredential: auto-instrument acts through that credential; signals judge on the operator's LLM key.
+    traverse (httpStatus asGuest) [void $ Onboarding.onboardingStartInstrumentPostH demoPid (Onboarding.StartInstrumentForm "acme/api" Nothing Nothing Nothing), void $ Onboarding.onboardingServiceRootsGetH demoPid (Just "acme/api"), void $ LLM.llmSignalPostH demoPid (LLM.SignalForm "Guest signal" "Anything"), void $ LLM.llmSignalRunPostH demoPid] `shouldReturn` [403, 403, 403, 403]
     -- Chat stays open to the guest: its turn is admitted and runs, read-only.
     call asGuest (AIThreads.startThreadPostHWithTools Nothing demoPid $ fromRightShow $ urlDecodeAsForm "query=What+failed%3F&mode=chat") >>= (`shouldSatisfy` isRight)
     runId <- dbOne tr [sql| SELECT id FROM apis.ai_routine_runs WHERE project_id = ? AND requested_by = ? |] (demoPid, (getResponse guest).user.id)

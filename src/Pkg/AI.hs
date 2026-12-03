@@ -300,6 +300,10 @@ completeAgenticResponse config userQuery model apiKey answer = do
   pure $ parseAgenticResponse answer
 
 
+aiBudgetSpent :: Text
+aiBudgetSpent = "This project has used today's AI allowance. Try again later."
+
+
 ensureConversationTitle :: (DB es, ELLM.LLM :> es, IOE :> es, Time.Time :> es, W.HTTP :> es) => AgenticConfig -> Text -> Text -> Text -> Maybe AgenticChatResult -> Eff es (Maybe Text)
 ensureConversationTitle config userQuery model apiKey answer = do
   void $ requireConfigAccess config
@@ -313,7 +317,7 @@ ensureConversationTitle config userQuery model apiKey answer = do
                 <> encodeText (AE.object ["user" AE..= userQuery, "assistant" AE..= (T.take 1000 . (.response) <$> answer)])
             titleModel = maybe model (.openaiSmallModel) config.sourceConfig
             clean = T.take 100 . T.dropAround (`elem` ("\"' " :: String)) . T.takeWhile (/= '\n')
-        response <- ELLM.callLLM titleModel prompt apiKey
+        response <- ifM (Projects.withinAIBudget config.projectId) (ELLM.callLLM titleModel prompt apiKey) (pure $ Left aiBudgetSpent)
         for_ response $ \title -> do
           Projects.recordAIUsage config.projectId titleModel Projects.UsageConversationTitle $ pricedUsage config.sourceConfig (estimatedTokens prompt) (estimatedTokens title)
           void $ requireConfigAccess config
@@ -1466,14 +1470,18 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
           let finalRound = step.iteration >= config.maxIterations
               request = if finalRound then step.request{OpenAIV1.tools = mfilter (not . V.null) $ V.filter ((== Just (toText $ encodeEnumSC @"" SaveArtifact)) . toolName) <$> step.request.tools <* guard (step.iteration == config.maxIterations)} else step.request
           Log.logTrace "AI agentic loop iteration" (AE.object ["iteration" AE..= step.iteration, "historySize" AE..= length step.history, "finalRound" AE..= finalRound])
-          response <- ELLM.callAgenticChat step.history request apiKey
+          response <- ifM (Projects.withinAIBudget config.projectId) (Just <$> ELLM.callAgenticChat step.history request apiKey) (pure Nothing)
           void $ requireConfigAccess config
           case response of
-            Left err -> do
+            Nothing -> do
+              record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
+              Log.logAttention "AI turn refused: the project's daily AI allowance is spent" (AE.object ["project_id" AE..= config.projectId])
+              pure $ Left aiBudgetSpent
+            Just (Left err) -> do
               record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
               Log.logAttention "LLM API error" (AE.object ["error" AE..= show @Text err])
               pure $ Left "LLM service temporarily unavailable"
-            Right (ELLM.Reply message usage) -> do
+            Just (Right (ELLM.Reply message usage)) -> do
               let interactive = case config.access of
                     SlackInvestigationAccess{} -> Projects.UsageSlackInvestigation
                     (ServiceAccess; MemberAccess{}; SlackAccess{}; SlackCommandAccess{}) -> Projects.UsageInteractive
@@ -1485,7 +1493,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
               Projects.recordAIUsage config.projectId (show request.model) source $ pricedUsage config.sourceConfig (maybe (estimatedTokens (step.history, request)) (round . (.input)) usage) (maybe (estimatedTokens message) (round . (.output)) usage)
               -- Calls the round did not offer are dropped from the message too: a call left without a result is rejected by the provider.
               let requested = fromMaybe [] $ LLM.toolCalls $ LLM.messageData message
-                  offered t = not finalRound || any (V.elem (Just $ LLM.toolFunctionName $ LLM.toolCallFunction t) . V.map toolName) request.tools
+                  offered t = not finalRound || offeredBy request t
                   (kept, dropped) = L.partition offered requested
                   acted = message{LLM.messageData = (LLM.messageData message){LLM.toolCalls = kept <$ nonEmpty kept}}
                   next = case kept of
@@ -1511,7 +1519,11 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
             newTools = foldl' (\defs tool -> if any ((== toolName tool) . toolName) defs then defs else V.snoc defs tool) tools loaded
         advance $ Investigations.ModelPending step{Investigations.history = history, Investigations.request = step.request{OpenAIV1.tools = Just newTools}, Investigations.iteration = step.iteration + 1, Investigations.toolCalls = step.toolCalls <> zipWith Investigations.mkToolCallInfo calls results}
       tool : remaining
-        | LLM.toolFunctionName (LLM.toolCallFunction tool) `elem` map Catalog.localToolName [ReadPage, Click, Fill] -> do
+        -- Click and fill are offered only to turns allowed to act; a call this turn was not offered never reaches the tab.
+        | browserCall tool
+        , not (offeredBy step.request tool) ->
+            advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "This browser action was not offered for this turn." Nothing)]) remaining
+        | browserCall tool -> do
             deadline <- addUTCTime 90 <$> Time.currentTime
             void $ Investigations.commitProgress turn journal (Investigations.BrowserPending step message completed tool remaining deadline) $ Just $ Investigations.ToolStarted step.iteration tool
             throwIO $ AgentAwaitingBrowser deadline
@@ -1554,6 +1566,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     record event = for_ journal (`Investigations.recordEvent` event)
     continue updated = runAgenticLoopRaw updated journal config apiKey
     advance next = Investigations.commitProgress turn journal next Nothing >>= (`continue` next)
+    browserCall t = LLM.toolFunctionName (LLM.toolCallFunction t) `elem` map Catalog.localToolName [ReadPage, Click, Fill]
+    offeredBy request t = any (V.elem (Just $ LLM.toolFunctionName $ LLM.toolCallFunction t) . V.map toolName) request.tools
     toolName = \case
       OAITool.Tool_Function fn -> Just fn.name
       (OAITool.Tool_Code_Interpreter{}; OAITool.Tool_File_Search{}; OAITool.Tool_Web_Search) -> Nothing
@@ -1604,7 +1618,7 @@ callRoutineLLM config model context task = do
     then pure $ Left "Routine paused, stopped, or requester access revoked"
     else do
       let prompt = foldMap (<> "\n\n") context.instructions <> task
-      response <- ELLM.callLLM model prompt config.openaiApiKey
+      response <- ifM (Projects.withinAIBudget context.projectId) (ELLM.callLLM model prompt config.openaiApiKey) (pure $ Left aiBudgetSpent)
       for_ response $ \answer -> Projects.recordAIUsage context.projectId model Projects.UsageRoutine $ pricedUsage (Just config) (estimatedTokens prompt) (estimatedTokens answer)
       stillActive <- isJust <$> Issues.runContextPolicy context
       pure $ if stillActive then response else Left "Routine paused, stopped, or requester access revoked"

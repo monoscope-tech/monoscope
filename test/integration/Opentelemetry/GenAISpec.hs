@@ -79,6 +79,12 @@ spec = around withTestResources do
       Right LLM.SignalCreated{} <- call tr $ LLM.llmSignalPostH pid (LLM.SignalForm "Slow checkout" "The user asks why checkout is slow.")
       traverse (call tr . LLM.llmSignalPostH pid) [LLM.SignalForm " slow CHECKOUT " "again", LLM.SignalForm "Tool error" "clashes with a built-in", LLM.SignalForm "  " "blank"]
         `shouldReturn` [Left (LLM.SignalNameTaken "slow CHECKOUT"), Left (LLM.SignalNameTaken "Tool error"), Left LLM.SignalIncomplete]
+      -- signalJudge_spendIsBounded: re-runs coalesce into the one queued judge job, and a project's signals are capped.
+      replicateM_ 2 $ call tr $ LLM.llmSignalRunPostH pid
+      dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? AND status = 'queued' |] (Only pid) `shouldReturn` (1 :: Int)
+      dbExec tr [sql| INSERT INTO apis.llm_signals (project_id, name, description) SELECT ?, 'Filler ' || n, 'x' FROM generate_series(1, 19) n |] (Only pid)
+      call tr (LLM.llmSignalPostH pid (LLM.SignalForm "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
+      dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name LIKE 'Filler %' |] (Only pid)
       prompts <- newIORef []
       let judge = interpose @ELLM.LLM \_ -> \case
             ELLM.CallLLM _ prompt _ -> modifyIORef prompts (prompt :) $> Right "```json\n[{\"key\":\"conv-1\",\"match\":true,\"reason\":\"Asks about checkout latency.\"}]\n```"

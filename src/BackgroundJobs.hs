@@ -605,15 +605,18 @@ deliverReport authCtx routine templateKey (from, to) digest = do
   let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
       body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
       reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
+  -- A report that read evidence not every member may see (e.g. its owner's private Slack) stays in its own conversation.
+  shared <- (&&) . (<= ProjectMembers.PView) <$> Investigations.conversationEvidencePermission pid routine.conversationId <*> ((== Investigations.ProjectAudience) <$> Investigations.conversationEvidenceAudience pid routine.conversationId)
+  unless shared $ Log.logAttention "Report drew on restricted evidence; kept to its conversation" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId])
   -- Home highlights are a side channel: failing to write them must not hold back the report itself.
-  whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
+  when shared $ whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
     Log.logAttention "Report highlights not saved" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId, "error" AE..= displayException e])
   for_ (rightToMaybe key) \k ->
     whenLeftM_ (Issues.saveArtifact pid routine.conversationId k (Just digest.headline) body Issues.ArtifactReplace) \rejection ->
       Log.logAttention "Report document was not saved" $ AE.object ["conversation_id" AE..= routine.conversationId, "project_id" AE..= pid, "reason" AE..= show @Text rejection]
   -- Delivered by code (a read-only report cannot post) through the team fan-out alerts use, so a
   -- report reaches the same channels and recipients an alert would: email when chosen, team chat always.
-  unless (routine.destination == Issues.DestinationConversation) $ whenJustM (Projects.activeProjectById pid) \project ->
+  unless (routine.destination == Issues.DestinationConversation || not shared) $ whenJustM (Projects.activeProjectById pid) \project ->
     whenJustM (ProjectMembers.getEveryoneTeam pid) \team -> do
       users <- Projects.usersByProjectId pid
       let (subject, html) = ET.routineReportEmail project.title period digest.headline reportUrl items

@@ -166,6 +166,7 @@ module Models.Apis.Issues (
   CommandOriginError (..),
   commandOrigin,
   routineRunActive,
+  runningConversationRuns,
   incidentReportAllowed,
   ExecutionPolicy (..),
   permitsActions,
@@ -2132,6 +2133,7 @@ data EventRoutine = EventRoutine
   , requestedBy :: Projects.UserId
   , instructions :: Text
   , templateVersion :: Int
+  , policy :: ExecutionPolicy
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
@@ -2810,7 +2812,7 @@ getEventRoutineFor :: DB es => Projects.ProjectId -> RoutineEvent -> HI.Sql -> E
 getEventRoutineFor pid event scope = do
   Investigations.classifyLegacyEvidence pid Nothing
   Hasql.interpOne
-    $ [HI.sql|SELECT r.id, r.project_id, r.schedule_kind, r.conversation_id, r.requested_by, r.instructions, r.template_version::bigint
+    $ [HI.sql|SELECT r.id, r.project_id, r.schedule_kind, r.conversation_id, r.requested_by, r.instructions, r.template_version::bigint, r.policy
       FROM apis.ai_routines r JOIN (|]
     <> ProjectMembers.memberPermissionsSql [HI.sql|member.project_id = #{pid}|]
     <> [HI.sql|) member ON member.user_id = r.requested_by
@@ -3235,6 +3237,14 @@ advanceRoutineScheduleTx now completion = do
     WHERE id = #{completion.id} AND next_run_at = #{completion.scheduledAt} AND running_since = #{completion.leasedAt}
     RETURNING CASE WHEN active THEN next_run_at END|]
   pure $ ScheduledRoutine completion.id <$> HI.getOneColumn at
+
+
+-- | A member's conversation turns started within a run's 20-minute cap and still running.
+runningConversationRuns :: DB es => Projects.UserId -> Eff es Int
+runningConversationRuns user =
+  Hasql.interpScalar
+    [HI.sql|SELECT count(*)::bigint FROM apis.ai_routine_runs WHERE requested_by = #{user} AND status = #{RunRunning}
+      AND source->>'tag' = 'ConversationRun' AND started_at > app_now() - interval '20 minutes'|]
 
 
 routineRunActive :: DB es => Projects.ProjectId -> UUIDId "ai_routine_run" -> Eff es Bool
