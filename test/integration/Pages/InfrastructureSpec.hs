@@ -814,6 +814,10 @@ spec = do
       assertNonMemberDenied tr victim $ Containers.containerDetailGetH victim (Just "checkout") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       assertNonMemberDenied tr victim $ Trace.metricCardGetH victim "victim.secret" Nothing Nothing
       assertNonMemberDenied tr victim $ Trace.metricBreakdownGetH victim "victim.secret" Nothing
+
+    it "traceH_nonMember_isRedirected" \tr -> do
+      victim <- createTestProject tr "victim"
+      for_ @[] [Nothing, Just "next"] \nav -> assertNonMemberDenied tr victim $ Trace.traceH victim "0123456789abcdef0123456789abcdef" (Just frozenTime) Nothing nav Nothing Nothing
   where
     redpanda = "srv-captain--redpanda-0.1.tt13bkp5"
     swarm = "srv-captain--api.2.wcxx3mlmh1q1jpwk9ohyjjv7c"
