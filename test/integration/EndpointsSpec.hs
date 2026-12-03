@@ -191,6 +191,21 @@ spec = around withTestResources do
     (.catalogRowsWritten) <$> flush `shouldReturn` 2
     (.catalogRowsWritten) <$> flush `shouldReturn` 0
 
+  -- "f37451" and "f134434" skeletons share a 32-bit XXH32 template hash.
+  it "schemaTemplate_hashCollisionAcrossProjects_doesNotShareFields" \tr -> do
+    let learn pid path = do
+          let t = SchemaLearning.Template SchemaLearning.HttpEndpoint $ HM.singleton path $ SchemaLearning.FieldStruct (HS.singleton SchemaLearning.FTString) HS.empty SchemaLearning.FCRequestBody False
+              h = SchemaLearning.templateHash t
+          runHasqlEffect tr do
+            SchemaCatalog.upsertTemplates $ V.singleton $ SchemaCatalog.TemplateRow h t.keyKind t.fields frozenTime
+            SchemaCatalog.upsertCatalogRows $ V.singleton $ SchemaCatalog.CatalogRow pid t.keyKind "collide" h SchemaLearning.emptyScope HM.empty HM.empty 1 frozenTime frozenTime
+        learned pid = map (HM.keys . (.template.fields) . snd) . V.toList <$> runHasqlEffect tr (SchemaCatalog.endpointCatalog pid Nothing Nothing Nothing 10)
+    a <- createTestProject tr "template-a"
+    b <- createTestProject tr "template-b"
+    learn a "f37451" >> learn b "f134434"
+    learned a `shouldReturn` [["f37451"]]
+    learned b `shouldReturn` [["f134434"]]
+
   it "extractionDrain_persistsTheFinalLearnedSchemaBeforeStopping" \tr -> do
     let env = tr.trATCtx{Config.config = tr.trATCtx.config{Config.enableSchemaLearning = True}}
         obs = observation testPid "GET" "/last-before-shutdown" 200 []
