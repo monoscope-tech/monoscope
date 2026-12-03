@@ -300,9 +300,17 @@ renderInline p b c (Inline xs) = flip foldMap xs \case
   CodePiece t -> c t
 
 
+-- | Telemetry text stays literal in Discord too: no masked link, emphasis or heading from a service name.
+--
+-- >>> renderDiscordInline (Bold "[Sign in](https://attacker.example)" <> Plain " *e*")
+-- "**\\[Sign in\\](https://attacker.example)** \\*e\\*"
 renderSlackInline, renderDiscordInline :: Inline -> Text
 renderSlackInline = renderInline slackEscape bold (\t -> "`" <> slackEscape (inertCode t) <> "`")
-renderDiscordInline = renderInline id (\t -> "**" <> t <> "**") (\t -> "`" <> inertCode t <> "`")
+renderDiscordInline = renderInline discordEscape (\t -> "**" <> discordEscape t <> "**") (\t -> "`" <> inertCode t <> "`")
+
+
+discordEscape :: Text -> Text
+discordEscape = T.concatMap \c -> if T.elem c "\\*_~`|[]<>#" then T.cons '\\' (one c) else one c
 
 
 -- | Transport-neutral evidence block inside a 'Card'.
@@ -397,7 +405,7 @@ renderDiscordCard c =
       CardText t -> t
       CardGroups groups ->
         T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
-          foldMap (\h -> "**" <> h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
+          foldMap (\h -> "**" <> discordEscape h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> discordEscape x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
 
 
 -- | Build the transport-neutral alert payload: 'Right' for alerts sharing the
