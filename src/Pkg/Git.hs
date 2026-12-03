@@ -381,7 +381,8 @@ normalizeOrigin raw
 -- The one place the "Gitea has no SaaS" and "Bitbucket has no self-hosted" rules are enforced,
 -- so no operation downstream needs an arm for a host with nowhere to talk to.
 --
--- >>> m <- Network.HTTP.Client.newManager Network.HTTP.Client.defaultManagerSettings
+-- >>> import Network.HTTP.Client (defaultManagerSettings, newManager)
+-- >>> m <- newManager defaultManagerSettings
 -- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub Nothing "t"
 -- Right "https://api.github.com"
 -- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitLab Nothing "t"
