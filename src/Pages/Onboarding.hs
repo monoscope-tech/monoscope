@@ -319,7 +319,7 @@ parseSelectedEndpoints = mapMaybe \entry -> case T.breakOn "||" entry of
 
 onboardingStartInstrumentPostH :: Projects.ProjectId -> StartInstrumentForm -> ATAuthCtx (RespHeaders InstrumentStatusHtml)
 onboardingStartInstrumentPostH pid form = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == T.strip form.repoFullName) repos
       branch = fromMaybe "main" $ mfilter (not . T.null . T.strip) form.branch
@@ -340,7 +340,7 @@ onboardingInstrumentStatusGetH pid runIdM = do
 -- | The repository's default branch and service folders; the picker shows only for monorepos.
 onboardingServiceRootsGetH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders ServiceRootsHtml)
 onboardingServiceRootsGetH pid repoFullNameM = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let repoFullName = maybe "" T.strip repoFullNameM
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == repoFullName) repos

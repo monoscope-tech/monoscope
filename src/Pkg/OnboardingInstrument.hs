@@ -14,11 +14,13 @@ module Pkg.OnboardingInstrument (
   serviceRoots,
   listServiceRoots,
   buildDiffPreview,
+  safeRepoPath,
 ) where
 
 import Control.Lens ((.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
+import Data.Char (isAlphaNum)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as LLM
 import Data.Effectful.UUID qualified as UUIDEff
@@ -130,7 +132,7 @@ runOnboardingInstrument pid rid = do
       let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
       let phases0 = OI.initialPhases run.repoFullName
       OI.updateRunProgress rid OI.RunCloning "" (setPhase "clone" OI.PhaseRunning Nothing phases0) "" []
-      connRes <- resolveGitConn encKey pid run.repositoryId run.repoFullName run.branch
+      connRes <- resolveGitConn encKey pid run.repositoryId run.repoFullName
       case connRes of
         Left err ->
           OI.failRun rid OI.RunCloning (setPhase "clone" OI.PhaseFailed (Just err) phases0) "Could not access the selected GitHub repository. Check GitHub App permissions and try again." err
@@ -193,11 +195,12 @@ publishOnboardingInstrument pid rid plan =
   OI.getRun pid rid >>= \case
     Just run | OI.runStage run.status == Just OI.Publishing -> do
       ctx <- ask @AuthContext
-      connRes <- resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid run.repositoryId run.repoFullName run.branch
+      connRes <- resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid run.repositoryId run.repoFullName
       let phases = getAeson run.phases
           failPublication = failOnboardingStage OI.Publishing pid rid "Live test span verified, but GitHub rejected opening the Pull Request. Check repository write permissions or apply the diff locally."
       case connRes of
         Left err -> failPublication err
+        Right _ | not (all (safeRepoPath . (.path)) plan.files) -> failPublication "The patch names a file outside the repository's plain source paths."
         Right (conn, repoRef) -> do
           let branchName = "monoscope/auto-instrument-" <> rid.toText
               prTitle = "chore(observability): add Monoscope OpenTelemetry instrumentation"
@@ -218,14 +221,15 @@ failOnboardingStage stage pid rid summary details = whenJustM (OI.getRun pid rid
     failRunning phase = if phase.state == OI.PhaseRunning then phase{OI.state = OI.PhaseFailed, OI.detail = Just details} else phase
 
 
-resolveGitConn :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HTTP :> es) => ByteString -> Projects.ProjectId -> Maybe GitSync.RepositoryId -> Text -> Text -> Eff es (Either Text (Git.GitConn, Git.RepoRef))
-resolveGitConn encKey pid repositoryId repoFullName branch = do
+-- | The repository's connection at its default branch: the PR's base is never a caller-chosen ref.
+resolveGitConn :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HTTP :> es) => ByteString -> Projects.ProjectId -> Maybe GitSync.RepositoryId -> Text -> Eff es (Either Text (Git.GitConn, Git.RepoRef))
+resolveGitConn encKey pid repositoryId repoFullName = do
   ctx <- ask @AuthContext
   let toConn cred owner repo = runExceptT do
         credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.credentialCreds cred
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
         conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager cred token
-        pure (conn, Git.RepoRef owner repo branch)
+        (conn,) . Git.RepoRef owner repo <$> lift (Git.defaultBranchOf conn $ Git.RepoRef owner repo "HEAD")
   repos <- GitSync.getRepositories pid
   let matchedRepo = (repositoryId >>= \rid -> find ((== rid) . (.id)) repos) <|> find (\r -> r.owner <> "/" <> r.repo == repoFullName) repos
   case matchedRepo of
@@ -244,10 +248,9 @@ listServiceRoots :: (DB es, IOE :> es, Log :> es, Reader AuthContext :> es, W.HT
 listServiceRoots pid repositoryId repoFullName = do
   ctx <- ask @AuthContext
   runExceptT do
-    (conn, r) <- ExceptT $ resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid repositoryId repoFullName "HEAD"
-    branch <- lift $ Git.defaultBranchOf conn r
-    (_, entries) <- ExceptT $ Git.fetchTree conn (Git.RepoRef r.owner r.repo branch) ""
-    pure (branch, serviceRoots [e.path | e <- entries, e.isBlob])
+    (conn, r) <- ExceptT $ resolveGitConn (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid repositoryId repoFullName
+    (_, entries) <- ExceptT $ Git.fetchTree conn r ""
+    pure (r.ref, serviceRoots [e.path | e <- entries, e.isBlob])
 
 
 isContextFile :: Text -> Bool
@@ -276,10 +279,22 @@ generateInstrumentationPlan detected repoName paths fileContents = do
           <> T.intercalate "\n---\n" [p <> ":\n" <> c | (p, c) <- fileContents]
   LLM.callLLM sysPrompt userPrompt "" <&> \case
     Right raw ->
+      -- The model only adds files at plain paths: never one that exists, nor one under a dot directory.
       case AE.eitherDecodeStrict @PatchPlan (encodeUtf8 $ LLM.stripCodeBlock raw) of
-        Right plan | not (null plan.files) -> plan
+        Right plan | files@(_ : _) <- filter (\f -> safeRepoPath f.path && f.path `notElem` paths) plan.files -> plan{files}
         _ -> fallbackPlan detected repoName
     Left _ -> fallbackPlan detected repoName
+
+
+-- | A plain repository-relative path an instrumentation PR may write: no traversal, absolute or
+-- empty segment, and no dot segment, so nothing under @.github/@, @.git/@ or a dotfile CI config.
+--
+-- >>> map safeRepoPath ["otel.ts", "services/api/otel.py", "../package.json", "/etc/x", ".github/workflows/ci.yml", "a/./b", "a//b", ".gitlab-ci.yml", "a\\b", ""]
+-- [True,True,False,False,False,False,False,False,False,False]
+safeRepoPath :: Text -> Bool
+safeRepoPath p = T.length p <= 300 && all segment (T.splitOn "/" p)
+  where
+    segment s = not (T.null s || "." `T.isPrefixOf` s) && T.all (\c -> isAlphaNum c || c `elem` ("-_.+@" :: String)) s
 
 
 fallbackPlan :: Text -> Text -> PatchPlan
