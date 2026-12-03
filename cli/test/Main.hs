@@ -106,7 +106,7 @@ main = hspec do
       let osc = "\ESC]52;c;SGVsbG8=\a" :: Text
           widget = AE.object ["title" AE..= osc, "w_type" AE..= ("table" :: Text), "headers" AE..= [osc], "rows" AE..= ([] :: [Text]), "columns" AE..= ([] :: [Text]), "text_rows" AE..= [[osc]], "children" AE..= ([] :: [Text])]
           d = decodeOrDie $ AE.object ["title" AE..= osc, "tab" AE..= osc, "tabs" AE..= [osc, osc], "widgets" AE..= [widget]]
-      Dash.renderDashboard False 80 d `shouldSatisfy` all (not . T.any (\c -> isControl c && c /= '\t'))
+      Dash.renderDashboard False 80 d `shouldSatisfy` (not . any (T.any (\c -> isControl c && c /= '\t')))
 
 
 opts :: ChartOpts
