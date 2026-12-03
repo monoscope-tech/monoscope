@@ -353,6 +353,25 @@ describe('Live Tail fields and details', () => {
     expect(el.querySelector('[aria-label="AI search prompt"]')).toBeNull();
   });
 
+  test('links from a streamed record to its time window and scope in Explorer', async () => {
+    history.replaceState({}, '', '?environment=production');
+    const el = await mount();
+    el.appendRows([logRow(1)]);
+    el.openDetails(el.rows[0]);
+    await el.updateComplete;
+
+    const link = el.querySelector('dialog a[href*="/log_explorer"]') as HTMLAnchorElement;
+    expect(link).not.toBeNull();
+    const url = new URL(link.href);
+    expect(url.pathname).toBe('/p/p1/log_explorer');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      from: '2023-12-31T23:58:00.000Z',
+      to: '2024-01-01T00:02:00.000Z',
+      service_scope: 'checkout',
+      environment: 'production',
+    });
+  });
+
   test('loads the complete durable record into the drawer instead of stopping at streamed fields', async () => {
     const el = await mount();
     const fetchStub = globalThis.fetch;

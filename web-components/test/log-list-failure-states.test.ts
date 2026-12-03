@@ -173,6 +173,22 @@ describe('a superseded request', () => {
 });
 
 describe('an empty result', () => {
+  test('widens the time range while keeping the active query', async () => {
+    const query = 'level == "ERROR"';
+    history.replaceState({}, '', `/?${new URLSearchParams({ since: '1H', query })}`);
+    const el = await mountList();
+    const fetchData = vi.spyOn(el, 'fetchData').mockResolvedValue();
+
+    const widen = [...el.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Choose a wider time range');
+    expect(widen).toBeDefined();
+    widen?.click();
+
+    expect(fetchData).toHaveBeenCalledOnce();
+    const params = new URL(fetchData.mock.calls[0][0], window.location.origin).searchParams;
+    expect(params.get('since')).toBe('3H');
+    expect(params.get('query')).toBe(query);
+  });
+
   test('offers clearing an active query', async () => {
     history.replaceState({}, '', '/?query=level%20%3D%3D%20%22ERROR%22');
     const queryEditorCall = vi.fn();

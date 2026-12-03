@@ -908,6 +908,8 @@ export class LiveTail extends LitElement {
   }
 
   private detailsTemplate(): TemplateResult {
+    const eventTime = Date.parse(this.selectedRow?.timestamp ?? '');
+    const investigationRadiusMs = 2 * 60 * 1000;
     const row = this.selectedRow;
     const detailFields: Record<string, FieldValue> = row
       ? this.fullRecord
@@ -946,6 +948,18 @@ export class LiveTail extends LitElement {
                 </div>
                 <h2 id="live-tail-detail-title" class="text-lg font-semibold text-textStrong">Record details</h2>
                 <p class="text-xs text-textWeak truncate">${row.service ?? 'Unknown service'}${row.name ? ` · ${row.name}` : ''}</p>
+                ${Number.isFinite(eventTime)
+                  ? html`<a
+                      class="link link-hover text-xs text-textBrand"
+                      href=${`/p/${this.projectId}/log_explorer?${new URLSearchParams({
+                        from: new Date(eventTime - investigationRadiusMs).toISOString(),
+                        to: new Date(eventTime + investigationRadiusMs).toISOString(),
+                        ...(row.service || this.service ? { service_scope: row.service || this.service } : {}),
+                        ...(this.environment ? { environment: this.environment } : {}),
+                      })}`}
+                      >Investigate ±2 min</a
+                    >`
+                  : nothing}
               </div>
               <button
                 type="button"
