@@ -913,7 +913,9 @@ spec = do
         let props = K.brokersList [K.BrokerAddress address] <> K.groupId (K.ConsumerGroupId "parking-delivery-regression") <> K.logLevel K.KafkaLogEmerg <> K.noAutoCommit <> K.extraProp "session.timeout.ms" "6000" <> K.extraProp "heartbeat.interval.ms" "1000"
             withConsumer :: Text -> (K.KafkaConsumer -> IO a) -> IO a
             withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify")) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
-            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 5000) [(K.TopicName parking, K.PartitionId 0)])
+            -- Each probe joins and abandons the replay's group mid-join; the mock coordinator then holds the next
+            -- join (and this probe's offset fetch) until that ghost member's session expires.
+            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 15000) [(K.TopicName parking, K.PartitionId 0)])
             control command = do
               IO.hPutStrLn (Process.getStdin broker) command
               IO.hFlush $ Process.getStdin broker
@@ -932,7 +934,7 @@ spec = do
           outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
           control "allow"
           publish "second"
-          timeout 20_000_000 (run producer 2) `shouldReturn` Just (Right 2)
+          timeout 45_000_000 (run producer 2) `shouldReturn` Just (Right 2)
           committed `shouldReturn` [K.PartitionOffset 2]
           withConsumer dlq \consumer -> do
             messages <- replicateM 2 $ either throwIO pure =<< K.pollMessage consumer (K.Timeout 10000)

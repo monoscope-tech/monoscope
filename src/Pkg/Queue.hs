@@ -223,17 +223,19 @@ runParkingReplayWith getProducer props dlq cap =
     -- Delivery reports, not an empty producer queue, authorize advancing offsets.
     let commit = KE.flushProducer >> KE.commitAllOffsets K.OffsetCommit
         dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]
-        go n misses
-          | n >= cap || misses >= 3 = pure n
+        -- An empty poll before the group assigns a partition says nothing about the topic: a slow
+        -- rebalance once ended the replay having moved nothing. Waiting for an assignment has its own bound.
+        go n misses unassigned
+          | n >= cap || misses >= 3 || unassigned >= 12 = pure n
           | otherwise =
               KE.pollMessage (K.Timeout 5000) >>= \case
-                Nothing -> go n (misses + 1)
+                Nothing -> KE.assignment >>= \assigned -> if null assigned then go n misses (unassigned + 1) else go n (misses + 1) unassigned
                 Just rec -> do
                   let headers = filter ((`notElem` dropHdrs) . fst) $ K.headersToList rec.crHeaders
                   KE.produceMessage $ KP.ProducerRecord (K.TopicName dlq) KP.UnassignedPartition rec.crKey rec.crValue (K.headersFromList headers)
                   when (n `mod` 200 == 199) commit
-                  go (n + 1) 0
-    moved <- go 0 0
+                  go (n + 1) 0 unassigned
+    moved <- go 0 0 0
     when (moved > 0) commit
     pure moved
 
