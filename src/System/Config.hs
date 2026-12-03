@@ -1,6 +1,7 @@
 module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
+import Control.Concurrent.QSem (QSem, newQSem)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64
 import Data.ByteString qualified as BS
@@ -520,6 +521,9 @@ data AuthContext = AuthContext
   , extractionWorker :: ExtractionWorker.WorkerState Telemetry.OtelLogsAndSpans
   , traceSessionCache :: QueryCache.TraceSessionCache
   , tfCircuit :: ExtractionWorker.CircuitBreaker
+  , demoChartSlots :: QSem
+  -- ^ How many of a replica's 'timefusionPgPool' connections the public demo project's chart
+  -- reads may hold at once, so its anonymous readers cannot starve every tenant's charts.
   , ingestBudget :: IngestBudget.IngestBudget
   , metricCatalogBuffer :: Telemetry.MetricCatalogBuffer
   , liveTail :: LiveTail.Runtime
@@ -666,6 +670,7 @@ configToEnv config = do
   extractionWorker <- liftIO $ ExtractionWorker.initWorkerState config.extractionWorkerShards config.extractionQueueCapacity
   traceSessionCache <- liftIO QueryCache.newTraceSessionCache
   tfCircuit <- liftIO ExtractionWorker.newCircuitBreaker
+  demoChartSlots <- liftIO $ newQSem 4
   ingestBudget <- liftIO IngestBudget.newIngestBudget
   metricCatalogBuffer <- liftIO Telemetry.newMetricCatalogBuffer
   -- The emit callback is the local hub by default. Server startup replaces it with the Kafka
@@ -724,6 +729,7 @@ configToEnv config = do
       , extractionWorker
       , traceSessionCache
       , tfCircuit
+      , demoChartSlots
       , ingestBudget
       , metricCatalogBuffer
       , liveTail

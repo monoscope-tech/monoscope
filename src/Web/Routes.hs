@@ -830,7 +830,7 @@ chartDataH run dbSource0 dt pid q qSql0 since fromD toD src density params = do
   let param k = join $ L.lookup k params
   scopedParams <- chartScopeParams pid params
   case pid of
-    Just p -> Dashboards.authorizeClientSql p scopedParams qSql0 (param "rollup_sql") (param "sql_sig")
+    Just p -> Dashboards.authorizeClientSql p scopedParams def{Widget.sql = qSql0, Widget.rollupSql = param "rollup_sql", Widget.sqlSig = param "sql_sig", Widget.dbSource = dbSource0}
     Nothing -> when (isJust $ Utils.nonEmptyT qSql0 <|> Utils.nonEmptyT (param "rollup_sql")) $ Error.throwError err400{errBody = "SQL needs a project"}
   now <- Time.currentTime
   let (dbSource, qSql) = rollupRoute now (TimePicker.TimePicker since fromD toD) scopedParams (dbSource0, qSql0)
@@ -890,7 +890,8 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
   addRespHeaders processedWidget
 
 
--- | Signed links never expire, so verify both the HMAC signature and that the project is still active.
+-- | Verify both the HMAC signature and that the project is still active: a signed link carries no
+-- expiry unless its payload does (see 'Widget.stampPngUrl').
 withVerifiedProject :: Projects.ProjectId -> Text -> Maybe Text -> ATBaseCtx ()
 withVerifiedProject pid payload sigM = do
   ctx <- ask @AuthContext
@@ -932,6 +933,8 @@ widgetPngGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr widthM heightM s
   withVerifiedProject pid v sigM
 
   widget <- either (const $ Error.throwError err400{errBody = "Invalid or missing widgetJSON parameter"}) pure $ AE.eitherDecode (encodeUtf8 v)
+  now <- Time.currentTime
+  when (any (< now) widget.pngExpiresAt) $ Error.throwError err403{errBody = "This chart link has expired"}
   let (defaultWidth, defaultHeight) = Widget.pngExportSize widget.pngProfile
       width = clamp (100, 2000) $ fromMaybe defaultWidth widthM
       height = clamp (100, 2000) $ fromMaybe defaultHeight heightM
