@@ -291,7 +291,7 @@ secretCipher key iv = do
 -- >>> import Effectful qualified as Eff
 -- >>> import Data.Effectful.UUID qualified as UUIDEff
 -- >>> import Data.UUID qualified as UUID
--- >>> let key = toText (BS.replicate 32 7); u = UUID.nil
+-- >>> let key = decodeUtf8 (BS.replicate 32 7) :: Text; u = UUID.nil
 -- >>> tok <- Eff.runEff . UUIDEff.runStaticUUID [UUID.nil] $ encodeApiKeyB64 key u
 -- >>> (decryptSecret (encodeUtf8 key) tok >>= maybeToRight InvalidSecretEnvelope . UUID.fromASCIIBytes) == Right u
 -- True

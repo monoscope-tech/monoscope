@@ -382,6 +382,7 @@ sessionBearerRole bearer pid = runMaybeT do
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Nothing]
 -- >>> map (principalRefusal (Viewer Projects.demoProjectId)) [req "GET" "/api/v1/api_keys", req "GET" "/api_keys/x", req "GET" "/api/v1/events", req "GET" "/api_keys/", req "GET" "/api/v1/api%5Fkeys"]
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole,Just InsufficientRole]
+--
 -- A 'ScopeFull' key behaves as a key always has; 'ScopeRead' may only read (like a viewer, so
 -- it also cannot enumerate keys); 'ScopeIngest' may only POST session-replay to @rrweb@ — a
 -- browser-published SDK key that leaks can neither read telemetry nor write anything else.
