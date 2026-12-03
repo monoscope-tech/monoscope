@@ -29,6 +29,7 @@ jobs:
       skip_hlint: ${{ steps.checks.outputs.skip_hlint }}
       skip_repo_lint: ${{ steps.checks.outputs.skip_repo_lint }}
       skip_ui_tests: ${{ steps.checks.outputs.skip_ui_tests }}
+      skip_e2e: ${{ steps.checks.outputs.skip_e2e }}
       skip_haskell: ${{ steps.haskell.outputs.skip_all }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -94,11 +95,11 @@ jobs:
     # attestation for the checks it never reached, so the next run pays for them
     # again — the wall would quietly defeat the caching.
     timeout-minutes: 60
-    container:
+    container: &hs-container
       image: ghcr.io/monoscope-tech/monoscope-deps:latest
       env:
         CABAL_DIR: /root/.cabal
-    services:
+    services: &hs-services
       postgres:
         image: timescale/timescaledb-ha:pg16-all
         env:
@@ -163,7 +164,7 @@ jobs:
           TIMEFUSION_FOYER_DISABLED: 'true'
           TIMEFUSION_BUFFER_MAX_MEMORY_MB: '512'
           OTEL_TRACES_EXPORTER: none
-    env:
+    env: &hs-env
       # Every step below runs through scripts/ci/ci.sh, which reads these both to
       # decide the environment's capabilities and to point the suite at the services.
       USE_EXTERNAL_DB: 'true'
@@ -184,14 +185,16 @@ jobs:
       CI_SHARDS: '4'
       CI_FINGERPRINTS: .ci/fingerprints.tsv
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout-head
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
       # Restore/save split: the cache action's post step only saves on success, so a
       # PR whose tests failed never saved its build and every push recompiled the
       # whole library. Saved below even when a check fails.
-      - name: Restore dist-newstyle
+      - &restore-cabal
+        name: Restore dist-newstyle
         uses: actions/cache/restore@v6
         with:
           path: dist-newstyle
@@ -200,13 +203,15 @@ jobs:
             ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
             ${{ runner.os }}-container-cabal-
 
-      - name: Download frontend artifacts
+      - &download-frontend
+        name: Download frontend artifacts
         uses: actions/download-artifact@v8
         with:
           name: frontend-assets
           path: static/public/assets
 
-      - name: Setup static directories
+      - &setup-static
+        name: Setup static directories
         run: |
           mkdir -p static/public/assets/css
           mkdir -p static/public/assets/web-components/dist/js
@@ -214,20 +219,21 @@ jobs:
 
       # Attest the fingerprints the gate looked up, not ones recomputed after the
       # steps below have rewritten files in the tree.
-      - name: Pin fingerprints from gate
+      - &pin-fingerprints
+        name: Pin fingerprints from gate
         env:
           FINGERPRINTS: ${{ needs.gate.outputs.fingerprints }}
         run: mkdir -p .ci && printf '%s\n' "$FINGERPRINTS" > .ci/fingerprints.tsv
 
-      # One invocation, not a step per check: after build, ci.sh runs doctests,
-      # integration-tests and e2e as parallel lanes on the binaries build produced
+      # One invocation, not a step per check: after build, ci.sh runs doctests and
+      # integration-tests as parallel lanes on the binaries build produced
       # (unit/cli-tests in the foreground), prepares the frontend once, and skips
       # whatever the gate found attested. Separate steps serialised all of it and
       # each one rebuilt the frontend and relinked the library.
       - name: Build and test
         env:
           CI_ATTEST_OUT: .ci/attest.tsv
-        run: scripts/ci/ci.sh run build doctests unit-tests cli-tests integration-tests e2e
+        run: scripts/ci/ci.sh run build doctests unit-tests cli-tests integration-tests
 
       # Publishes whichever checks passed, even when another one failed.
       - name: Publish attestations
@@ -263,6 +269,28 @@ jobs:
           name: integration-shard-logs
           path: build-shard-*.log
           retention-days: 14
+
+  # Its own runner: sharing the 4-vCPU one with the integration shards and
+  # doctests starved either e2e's 30s page loads or the suite's timing-sensitive
+  # specs. Restores the cache but never saves it, so a lib+server-only tree can't
+  # win the key from the job that builds every suite.
+  e2e:
+    name: E2E
+    needs: [gate, frontend]
+    if: needs.gate.outputs.skip_e2e != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: *hs-container
+    services: *hs-services
+    env: *hs-env
+    steps:
+      - *checkout-head
+      - *restore-cabal
+      - *download-frontend
+      - *setup-static
+      - *pin-fingerprints
+      - name: Run e2e
+        run: scripts/ci/ci.sh run e2e
 
   lint:
     name: Lint (hlint)
