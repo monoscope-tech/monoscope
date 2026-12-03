@@ -340,6 +340,10 @@ instance Show EnvConfig where
   showsPrec _ _ = showString "EnvConfig{redacted}"
 
 
+-- | An unset ENVIRONMENT is production: Dev opens the public @/dev@ routes, so it must be asked for.
+--
+-- >>> (defConfig :: EnvConfig).environment
+-- Prod
 instance DefConfig EnvConfig where
   defConfig =
     (def :: EnvConfig)
@@ -350,7 +354,7 @@ instance DefConfig EnvConfig where
         lsWebhookSigEnforce = True
       , grpcHosts = ["0.0.0.0"]
       , httpHost = "*4"
-      , environment = Dev
+      , environment = Prod
       , telemetryEndpoint = "https://app.monoscope.tech/telemetry/v1/report"
       , migrationsDir = "./static/migrations/"
       , messagesPerPubsubPullBatch = 1000
