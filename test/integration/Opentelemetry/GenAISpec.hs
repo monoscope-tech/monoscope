@@ -81,7 +81,7 @@ spec = around withTestResources do
         `shouldReturn` [Left (LLM.SignalNameTaken "slow CHECKOUT"), Left (LLM.SignalNameTaken "Tool error"), Left LLM.SignalIncomplete]
       -- signalJudge_spendIsBounded: re-runs coalesce into the one queued judge job, and a project's signals are capped.
       replicateM_ 2 $ call tr $ LLM.llmSignalRunPostH pid
-      dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? AND status = 'queued' |] (Only pid) `shouldReturn` (1 :: Int)
+      dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? AND status = 'queued' |] (Only pid.toText) `shouldReturn` (1 :: Int)
       dbExec tr [sql| INSERT INTO apis.llm_signals (project_id, name, description) SELECT ?, 'Filler ' || n, 'x' FROM generate_series(1, 19) n |] (Only pid)
       call tr (LLM.llmSignalPostH pid (LLM.SignalForm "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
       dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name LIKE 'Filler %' |] (Only pid)
