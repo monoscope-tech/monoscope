@@ -939,20 +939,20 @@ apiIngestionKey :: ApiPrincipal -> ATBaseCtx (Headers '[Header "Cache-Control" T
 apiIngestionKey = \case
   DemoReader _ -> refuse AuthenticationRequired
   Viewer _ -> refuse InsufficientRole
-  -- A read-only key must not obtain a key that writes, and an ingest-only key only another
-  -- ingest-only key; a full key, like a user, could already mint any key.
+  -- A read-only key must not obtain a key that writes; an ingest-only key never gets this far
+  -- ('principalRefusal'). A full key, like a user, could already mint any key.
   APIKey _ ScopeRead -> refuse InsufficientRole
-  APIKey pid ScopeIngest -> ingestionKey pid (== ScopeIngest)
-  APIKey pid ScopeFull -> ingestionKey pid (/= ScopeRead)
-  Authenticated pid -> ingestionKey pid (/= ScopeRead)
+  APIKey _ ScopeIngest -> refuse InsufficientRole
+  APIKey pid ScopeFull -> ingestionKey pid
+  Authenticated pid -> ingestionKey pid
   -- Settings already shows editors the project's keys.
-  Editor pid -> ingestionKey pid (/= ScopeRead)
+  Editor pid -> ingestionKey pid
   where
     -- An ingest-only key is preferred: it is what an SDK needs, and the least a leak exposes.
-    ingestionKey pid allowed = do
+    ingestionKey pid = do
       whenNothingM_ (Projects.activeProjectById pid) $ refuse ProjectInactive
       keys <- ProjectApiKeys.projectApiKeysByProjectId pid
-      k <- maybe (refuse NoActiveIngestionKey) pure $ viaNonEmpty head $ sortOn ((/= ScopeIngest) . (.keyScope)) [key | key <- keys, key.active, isNothing key.deletedAt, allowed key.keyScope]
+      k <- maybe (refuse NoActiveIngestionKey) pure $ viaNonEmpty head $ sortOn ((/= ScopeIngest) . (.keyScope)) [key | key <- keys, key.active, isNothing key.deletedAt, key.keyScope /= ScopeRead]
       pure $ addHeader ("no-store" :: Text) (Wire.IngestionKey k.keyPrefix)
 
 

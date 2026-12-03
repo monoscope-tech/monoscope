@@ -209,16 +209,16 @@ spec = describe "API v1" do
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
       fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
-      -- A read-only key cannot fetch a key that writes; an ingest-only key gets only an ingest-only key back.
+      -- A full key is handed an ingest-only key first; read-only and ingest-only keys get none.
       let scoped scope name =
             call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = name, from = Nothing, scope = Just scope}) >>= \case
               Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
               _ -> fail "scoped key not created"
       readKey <- scoped ScopeRead "read-only"
       ingestKey <- scoped ScopeIngest "ingest-only"
-      status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer readKey] `shouldReturn` 403
-      handedOut <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, bearer ingestKey]
-      fmap snd <$> runQueryEffect tr (resolveApiKeyProject handedOut.key Nothing) `shouldReturn` Just ScopeIngest
+      traverse (\k -> status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer k]) [readKey, ingestKey] `shouldReturn` [403, 403]
+      preferred <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, bearer apiKey]
+      preferred.key `shouldBe` ingestKey
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"
       let mcp body = request app H.methodPost "/api/v1/mcp" [json, bearer mcpKey] (AE.encode body) <&> \r -> (status r, AE.decode @AE.Value (WT.simpleBody r))

@@ -19,7 +19,7 @@ import Database.PostgreSQL.Simple (Query)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Monitors qualified as Monitors
-import Models.Projects.ApiKeyScope (ApiKeyScope (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as Keys
 import Models.Projects.ProjectMembers (Permissions (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -136,6 +136,17 @@ spec = around withTestResources do
     Right (Settings.ApiKeyToggled _ _ reactivated) <- call tr $ Settings.apiActivateH testPid apiKey.id
     keyActive apiKey.id reactivated `shouldBe` Just True
     ingestLog tr keyText "accepted after activation" frozenTime
+    -- Each key records what it was used for, so a full key that only ingests can be narrowed in one click.
+    lastIngest <- (.lastIngestAt) <<$>> find ((== apiKey.id) . (.id)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid)
+    isJust <$> lastIngest `shouldBe` Just True
+    Done (Settings.ApiPost _ _ (Just (full, fullText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Full", from = Nothing, scope = Just ScopeFull}
+    renderT <$> call tr (Settings.apiGetH testPid) >>= (`shouldSatisfy` T.isInfixOf "Restrict to ingest")
+    Right (Settings.ApiKeyToggled _ _ narrowed) <- call tr $ Settings.apiRestrictH testPid full.id
+    (.keyScope) <$> find ((== full.id) . (.id)) narrowed `shouldBe` Just ScopeIngest
+    -- The cached scope narrows with the row, and an API call is recorded like ingest.
+    runQueryEffect tr (Keys.resolveApiKey UsedForApi fullText) `shouldReturn` Just (testPid, ScopeIngest)
+    isJust . (.lastApiAt) <<$>> find ((== full.id) . (.id)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid) `shouldReturn` Just True
+    isLeft <$> call tr (Settings.apiRestrictH testPid full.id) `shouldReturn` True
     html <- renderT <$> call tr (Settings.apiGetH testPid)
     html `shouldContainAll` ["aria-label=\"Show value for Test\"", "aria-label=\"Copy Test\"", "aria-label=\"Revoke Test\"", "for=\"api-key-title\""]
     T.count "<main" html `shouldBe` 1

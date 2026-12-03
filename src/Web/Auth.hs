@@ -71,7 +71,7 @@ import Log (Logger)
 import Lucid (Html, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
-import Models.Projects.ApiKeyScope (ApiKeyScope (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
@@ -318,7 +318,7 @@ type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 -- when the bearer is /not/ a session (see 'apiKeyAuthHandler').
 resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKeyProject bearerToken pidM =
-  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey token) <|> do
+  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId
@@ -382,6 +382,7 @@ sessionBearerRole bearer pid = runMaybeT do
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Nothing]
 -- >>> map (principalRefusal (Viewer Projects.demoProjectId)) [req "GET" "/api/v1/api_keys", req "GET" "/api_keys/x", req "GET" "/api/v1/events", req "GET" "/api_keys/", req "GET" "/api/v1/api%5Fkeys"]
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole,Just InsufficientRole]
+--
 -- A 'ScopeFull' key behaves as a key always has; 'ScopeRead' may only read (like a viewer, so
 -- it also cannot enumerate keys); 'ScopeIngest' may only POST session-replay to @rrweb@ — a
 -- browser-published SDK key that leaks can neither read telemetry nor write anything else.

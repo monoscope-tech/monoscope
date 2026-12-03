@@ -397,6 +397,7 @@ cookieProtectedServer projectTools runNow =
       apiGet = Settings.apiGetH
     , apiDelete = Settings.apiDeleteH
     , apiPatch = Settings.apiActivateH
+    , apiRestrict = Settings.apiRestrictH
     , apiPost = Settings.apiPostH
     , -- Chart and widget handlers
       chartsDataGet = chartsDataGetH

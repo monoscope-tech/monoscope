@@ -311,15 +311,15 @@ spec = around withTestResources do
   it "sessions: an over-TTL session and a deactivated user's session stop resolving" \tr -> do
     uid <- dbOne @_ @UUID.UUID tr [sql| SELECT user_id FROM projects.project_members WHERE project_id = ? LIMIT 1 |] (Only testPid)
     sid <- dbOne @_ @UUID.UUID tr [sql| INSERT INTO users.persistent_sessions (id, user_id, session_data) VALUES (gen_random_uuid(), ?, '{}') RETURNING id |] (Only uid)
-    let get = runQueryEffect tr $ Projects.getPersistentSession (Projects.PersistentSessionId sid)
+    let stored = runQueryEffect tr $ Projects.getPersistentSession (Projects.PersistentSessionId sid)
     -- fresh, active user → resolves
-    get >>= (`shouldSatisfy` isJust)
+    stored >>= (`shouldSatisfy` isJust)
     -- past the absolute TTL → refused
     dbExec tr [sql| UPDATE users.persistent_sessions SET created_at = now() - interval '31 days' WHERE id = ? |] (Only sid)
-    get >>= (`shouldSatisfy` isNothing)
+    stored >>= (`shouldSatisfy` isNothing)
     -- within TTL again but the user is deactivated → refused
     dbExec tr [sql| UPDATE users.persistent_sessions SET created_at = now() WHERE id = ? |] (Only sid)
     dbExec tr [sql| UPDATE users.users SET active = false WHERE id = ? |] (Only uid)
-    get >>= (`shouldSatisfy` isNothing)
+    stored >>= (`shouldSatisfy` isNothing)
     dbExec tr [sql| UPDATE users.users SET active = true WHERE id = ? |] (Only uid)
-    get >>= (`shouldSatisfy` isJust)
+    stored >>= (`shouldSatisfy` isJust)
