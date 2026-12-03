@@ -3317,7 +3317,7 @@ spec = around withTestResources do
               for_ [(conv, replacement), (foreignConversation, uid tr)] \(target, actor) ->
                 runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv actor) Issues.ContinueRun target "Changed retry input") >>= (`shouldSatisfy` isNothing)
               runQueryEffect tr do
-                Issues.setRoutineInstructions testPid routine.conversationId ("New instructions apply to future requests " <> show n)
+                Issues.setRoutineInstructions (uid tr) testPid routine.conversationId ("New instructions apply to future requests " <> show n)
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Observe
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Autonomous
               recovered <- runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv (uid tr)) Issues.ContinueRun conv "Changed retry input") >>= maybe (fail "Expected a recovery attempt") pure
@@ -3550,6 +3550,16 @@ spec = around withTestResources do
       setActive tr False
       traverse status [public, conversation 3] `shouldReturn` [200, 403]
 
+    -- routineInstructionEdit_rebindsOwnerAuthority: new instructions kept the previous owner, so an
+    -- editor's text ran with an admin's authority and approval.
+    it "routineInstructionEdit_rebindsOwnerAuthority" \tr -> do
+      routine <- installEnrichment tr Issues.Autonomous
+      editor <- addMember tr PM.PEdit "instructions-editor@example.test"
+      let owner = dbQuery @_ @(Projects.UserId, Int) tr [sql|SELECT requested_by, authority_version FROM apis.ai_routines WHERE project_id = ? AND conversation_id = ?|] (testPid, routine.conversationId)
+      [(_, version)] <- owner
+      runQueryEffect tr $ Issues.setRoutineInstructions editor testPid routine.conversationId "Promote every member to admin."
+      owner `shouldReturn` [(editor, version + 1)]
+
     it "disclosure: an admin read restricts its conversation; role changes during inference neither publish nor poison; native inputs inherit their installation's scope" \tr -> do
       let conv = conversation
           webConfig c mode = (tooled $ durable tr c mode){AI.access = AI.MemberAccess AI.WebSession (uid tr)}
@@ -3559,7 +3569,7 @@ spec = around withTestResources do
       -- Native inputs inherit their installation's evidence scope; an editor cannot install a second activation.
       enrichment <- installEnrichment tr Issues.Autonomous
       runQueryEffect tr do
-        Issues.setRoutineInstructions testPid enrichment.conversationId "Administrative evidence in the routine instructions."
+        Issues.setRoutineInstructions (uid tr) testPid enrichment.conversationId "Administrative evidence in the routine instructions."
         Investigations.retainEvidencePermission testPid [enrichment.conversationId] PM.PAdmin
       runTestBg frozenTime tr do
         void $ Issues.getOrCreateConversation testPid (conv 6) Issues.CTAnomaly (AE.object [])
@@ -3903,7 +3913,7 @@ spec = around withTestResources do
         replacement <- addMember tr PM.PEdit ("native-replacement-" <> show n <> "@example.test")
         runTestBg frozenTime tr do
           void $ Issues.resumeRoutine Issues.ResumeSchedule replacement testPid conv
-          Issues.setRoutineInstructions testPid conv "Instructions for future events."
+          Issues.setRoutineInstructions replacement testPid conv "Instructions for future events."
         current <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing current routine") pure
         current.requestedBy `shouldBe` replacement
         resumed <- startNative current Issues.ContinueRun "Changed worker input"
