@@ -380,7 +380,7 @@ spec = describe "API v1" do
       NoContent <- runB $ ApiH.apiMemberRemove testPid added.userId
       (runB (ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
 
-      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1"}
+      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
       (key'.summary.title, T.null key'.key) `shouldBe` ("k1", False)
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
@@ -401,7 +401,7 @@ spec = describe "API v1" do
       monitor <- runB $ ApiH.apiMonitorCreate otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
       dash <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       foreignTeam <- runB $ ApiH.apiTeamCreate otherPid (team "foreign" "foreign")
-      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign"}
+      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
       [ownId, foreignId] <- replicateM 2 (UUIDId <$> UUIDV4.nextRandom)
       sourceId <- UUIDV4.nextRandom
       runB
