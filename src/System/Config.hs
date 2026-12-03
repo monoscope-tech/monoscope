@@ -27,6 +27,7 @@ import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
+import Models.Projects.ApiKeyScope (ApiKeyScope)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.ContainerTypes qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -514,7 +515,7 @@ data AuthContext = AuthContext
   -- revoking one is not masked by another's entry, and only successes are stored.
   -- Spelled structurally rather than as @GitSync.GitHubCredentialId@: importing that module
   -- here closes a cycle through 'Models.Projects.ProjectApiKeys'.
-  , projectKeyCache :: Cache Text (Maybe Projects.ProjectId)
+  , projectKeyCache :: Cache Text (Maybe (Projects.ProjectId, ApiKeyScope))
   , extractionWorker :: ExtractionWorker.WorkerState Telemetry.OtelLogsAndSpans
   , traceSessionCache :: QueryCache.TraceSessionCache
   , tfCircuit :: ExtractionWorker.CircuitBreaker

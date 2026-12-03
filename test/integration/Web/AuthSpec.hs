@@ -2,7 +2,9 @@ module Web.AuthSpec (spec) where
 
 import BackgroundJobs qualified
 import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (..))
+import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as B64
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List qualified as L
 import Data.Text qualified as T
@@ -12,9 +14,8 @@ import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
-import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
-import Data.ByteString.Base64 qualified as B64
+import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
@@ -128,7 +129,7 @@ spec = around withTestResources do
     -- backward compatibility: a token minted with the former AES-CTR format still authenticates
     -- (the key is matched by key_prefix and decrypted via the legacy fallback in clientMetadataH).
     legacyUuid <- UUIDV4.nextRandom
-    let legacyTok = decodeUtf8 $ B64.encodeBase64' $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
+    let legacyTok = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
     dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyUuid, testPid, legacyTok)
     Right legacyMeta <- base $ Auth.clientMetadataH (Just legacyTok)
     legacyMeta.projectId `shouldBe` testPid
@@ -141,7 +142,7 @@ spec = around withTestResources do
     let sid = UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
         -- Servant runs the auth check at the routed leaf, where pathInfo is already consumed.
         api hs m p = Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = hs, Wai.pathInfo = []}
-        outcome = fmap (bimap errHTTPCode \case Authenticated _ -> rw; APIKey _ -> rw; Editor _ -> ed; Viewer _ -> vw; DemoReader _ -> ro)
+        outcome = fmap (bimap errHTTPCode \case Authenticated _ -> rw; APIKey{} -> rw; Editor _ -> ed; Viewer _ -> vw; DemoReader _ -> ro)
         rw, ed, vw, ro :: Text
         (rw, ed, vw, ro) = ("rw", "ed", "vw", "ro")
         asMember = api [(hAuthorization, "Bearer " <> sid), ("X-Project-Id", encodeUtf8 testPid.toText)]
@@ -188,6 +189,26 @@ spec = around withTestResources do
       )
       `shouldReturn` [Nothing, Nothing, Nothing, Nothing, Nothing, Just 403, Just 403, Just 403]
 
+  -- 2026-12 audit: a browser-published SDK key was full-access, so a leaked key could read all
+  -- telemetry and mint more keys. A ScopeIngest key may only POST session-replay (rrweb); a
+  -- ScopeRead key may only read (and still never enumerate keys).
+  it "apiKey_scopeIsEnforced" \tr -> do
+    let mint scope name = runQueryEffect tr do
+          u <- liftIO UUIDV4.nextRandom
+          token <- ProjectApiKeys.encodeApiKeyB64 tr.trATCtx.config.apiKeyEncryptionSecretKey u
+          ProjectApiKeys.insertProjectApiKey =<< ProjectApiKeys.newProjectApiKeys testPid u name scope token
+          pure token
+        probe key m p =
+          Servant.runHandler
+            $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> encodeUtf8 key)], Wai.pathInfo = []}
+        refused k xs = traverse (\(m, p) -> probe k m p <&> (leftToMaybe . first errHTTPCode)) (xs :: [(Method, BS.ByteString)])
+    ingestK <- mint ProjectApiKeys.ScopeIngest "ingest-only"
+    readK <- mint ProjectApiKeys.ScopeRead "read-only"
+    refused ingestK [("POST", "/api/v1/rrweb"), ("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors")]
+      `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
+    refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
+      `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
+
   -- demoGuestSeededAdmin: migration 0001 seeds the guest identity as the demo project's admin, so
   -- every anonymous visitor (and its public session id as a bearer) passed PEdit/PAdmin gates.
   it "demoGuestSeededAdmin_cappedAtEdit: the anonymous demo guest edits the demo sandbox but cannot mint keys, invite, change plan or set notification targets" \tr -> do
@@ -195,7 +216,7 @@ spec = around withTestResources do
     let demoPid = Projects.demoProjectId
         asGuest = tr{trSessAndHeader = guest}
     runQueryEffect tr (PM.getSessionPermission demoPid (getResponse guest).user.id) `shouldReturn` Just PM.PEdit
-    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
+    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
     httpStatus asGuest (void $ Home.homeGetH demoPid) `shouldReturn` 200
     -- The demo's GitHub credential is the operator's installation: the guest neither lists, connects nor unlinks through it.
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]

@@ -1725,7 +1725,7 @@ withFreeTierGate :: AuthContext -> Maybe Text -> (req -> res) -> req -> IO res -
 withFreeTierGate appCtx keyM reject req accept = do
   exceeded <-
     isJust <$> runMaybeT do
-      pid <- MaybeT . fmap join . Cache.lookup appCtx.projectKeyCache =<< hoistMaybe keyM
+      pid <- MaybeT . fmap (fmap fst . join) . Cache.lookup appCtx.projectKeyCache =<< hoistMaybe keyM
       guard . overFreeTierQuota =<< MaybeT (Cache.lookup appCtx.projectCache pid)
   if exceeded then reject req <$ Metrics.bump Metrics.freeTierBatchesDropped [] else accept
 

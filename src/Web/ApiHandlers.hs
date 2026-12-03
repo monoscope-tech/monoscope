@@ -133,6 +133,7 @@ import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorT
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -825,6 +826,7 @@ toApiKeySummary k =
     , keyPrefix = T.take 12 k.keyPrefix
     , active = k.active
     , createdAt = k.createdAt
+    , scope = k.keyScope
     }
 
 
@@ -841,7 +843,7 @@ apiKeyCreate pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
   encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
-  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title encryptedKeyB64
+  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
@@ -937,16 +939,20 @@ apiIngestionKey :: ApiPrincipal -> ATBaseCtx (Headers '[Header "Cache-Control" T
 apiIngestionKey = \case
   DemoReader _ -> refuse AuthenticationRequired
   Viewer _ -> refuse InsufficientRole
-  -- A key already holds the project credential; what it must not hold is the admin authority
-  -- that 'principalRefusal' now refuses a key.
-  APIKey pid -> ingestionKey pid
-  Authenticated pid -> ingestionKey pid
+  -- A read-only key must not obtain a key that writes, and an ingest-only key only another
+  -- ingest-only key; a full key, like a user, could already mint any key.
+  APIKey _ ScopeRead -> refuse InsufficientRole
+  APIKey pid ScopeIngest -> ingestionKey pid (== ScopeIngest)
+  APIKey pid ScopeFull -> ingestionKey pid (/= ScopeRead)
+  Authenticated pid -> ingestionKey pid (/= ScopeRead)
   -- Settings already shows editors the project's keys.
-  Editor pid -> ingestionKey pid
+  Editor pid -> ingestionKey pid (/= ScopeRead)
   where
-    ingestionKey pid = do
+    -- An ingest-only key is preferred: it is what an SDK needs, and the least a leak exposes.
+    ingestionKey pid allowed = do
       whenNothingM_ (Projects.activeProjectById pid) $ refuse ProjectInactive
-      k <- maybe (refuse NoActiveIngestionKey) pure . find (\key -> key.active && isNothing key.deletedAt) =<< ProjectApiKeys.projectApiKeysByProjectId pid
+      keys <- ProjectApiKeys.projectApiKeysByProjectId pid
+      k <- maybe (refuse NoActiveIngestionKey) pure $ viaNonEmpty head $ sortOn ((/= ScopeIngest) . (.keyScope)) [key | key <- keys, key.active, isNothing key.deletedAt, allowed key.keyScope]
       pure $ addHeader ("no-store" :: Text) (Wire.IngestionKey k.keyPrefix)
 
 

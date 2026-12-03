@@ -72,6 +72,7 @@ import GHC.Generics (C1, D1, Rep, U1)
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, Symbol, TypeError, symbolVal)
 import Log qualified
 import Lucid (Html, ToHtml (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.Projects qualified as Sessions
 import OpenTelemetry.Trace (TracerProvider)
 import Pkg.DeriveUtils (DB)
@@ -308,7 +309,7 @@ type instance
 -- credential, which is not an administrator (see 'principalRefusal').
 data ApiPrincipal
   = Authenticated {projectId :: Sessions.ProjectId}
-  | APIKey {projectId :: Sessions.ProjectId}
+  | APIKey {projectId :: Sessions.ProjectId, apiKeyScope :: ApiKeyScope}
   | Editor {projectId :: Sessions.ProjectId}
   | Viewer {projectId :: Sessions.ProjectId}
   | DemoReader {projectId :: Sessions.ProjectId}
