@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
+module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarkerPrefix, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
 
 import Conduit (runConduit, (.|))
 import Data.Aeson qualified as AE

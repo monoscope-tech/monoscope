@@ -4893,9 +4893,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
         seed ty target at = seedIssue tr (issueSeed ty target){service = Just "test-service", at}
     void $ seed Issues.ApiChange "autofix-schema" frozenTime
     void $ seed Issues.Performance "autofix-fresh" (addUTCTime (-60) sweepAt)
+    alreadyFixed <- seed Issues.RuntimeException "autofix-existing-pr" frozenTime
     Right (routine, _) <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate (getResponse tr.trSessAndHeader :: Projects.Session).user.id testPid "UTC" Issues.issueAutofixTemplate
     cfg <- githubApp tr
-    let sweep = void $ runTestBgRecordingHTTP sweepAt tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (\url -> pure $ AE.object ["sha" AE..= revision] <$ guard ("/commits/" `T.isInfixOf` url)) $ BackgroundJobs.processBackgroundJob tr.trATCtx $ Jobs.AutofixIssues testPid
+    let existingPr = AE.object ["number" AE..= (77 :: Int), "title" AE..= ("fix(test-service): already open" :: Text), "body" AE..= ("### Fixes [issue](<https://app.monoscope.tech/p/x/issues/" <> alreadyFixed.toText <> ">)\n\n<!-- monoscope-fix project=x -->" :: Text), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/77" :: Text), "head" AE..= AE.object ["sha" AE..= revision, "ref" AE..= ("monoscope/fix/x/r/c" :: Text)], "user" AE..= AE.object ["login" AE..= ("monoscope-bot[bot]" :: Text)]]
+        sweep = void $ runTestBgRecordingHTTP sweepAt tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (\url -> pure $ if "/pulls?" `T.isInfixOf` url then Just (AE.Array $ V.singleton existingPr) else AE.object ["sha" AE..= revision] <$ guard ("/commits/" `T.isInfixOf` url)) $ BackgroundJobs.processBackgroundJob tr.trATCtx $ Jobs.AutofixIssues testPid
         fixed = dbQuery tr "SELECT run.issue_id FROM projects.issue_fix_runs run JOIN projects.issue_fix_jobs job ON job.run_id = run.id ORDER BY run.created_at" ()
     dbExec tr [sql|UPDATE apis.issues SET title = ? WHERE id = ?|] (T.replicate 20 "Vacuum failed ", issue)
     -- API changes and issues triage has not had an hour with are skipped; a second sweep adds nothing.
@@ -4928,6 +4930,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     candidates `shouldReturn` [untried]
     ranHoursAgo 47
     candidates `shouldReturn` [untried, issue]
+    -- Once an issue has a completed fix result, autofix never re-queues it.
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        fid1 = UUIDId $ UUID.fromWords 97 0 0 1
+    runQueryEffect tr (Fixes.queueJob testPid user fid1) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET result = '{}'::jsonb, investigation = '{}'::jsonb, finished_at = now() WHERE run_id = ?" (Only fid1)
+    ranHoursAgo 120
+    candidates `shouldReturn` [untried]
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"

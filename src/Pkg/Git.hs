@@ -70,10 +70,12 @@ module Pkg.Git (
   PublicationRepository (..),
   PublicationRef (..),
   PublicationPullRequest (..),
+  OpenPullRequest (..),
   githubJson,
   PullNumber (..),
   getRepositoryAccess,
   getPublicationPullRequest,
+  listOpenPullRequests,
   getPullRequest,
   getPullRequestFiles,
   filesBetween,
@@ -750,12 +752,21 @@ data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl 
   deriving (AE.FromJSON) via DAE.Snake PublicationPullRequest
 
 
+data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON) via DAE.Snake OpenPullRequest
+
+
 getRepositoryAccess :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text RepositoryAccess)
 getRepositoryAccess conn repo = githubJson conn repo ""
 
 
 getPublicationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Word64 -> Eff es (Either Text PublicationPullRequest)
 getPublicationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
+
+
+listOpenPullRequests :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [OpenPullRequest])
+listOpenPullRequests conn repo = paginate 100 \page -> githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
 
 
 getPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text PullRequest)

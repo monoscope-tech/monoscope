@@ -195,6 +195,7 @@ autofixCandidates pid n =
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND i.created_at BETWEEN #{addUTCTime (-7 * nominalDay) now} AND #{addUTCTime (-3600) now}
       AND ^{appCredential}
+      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND j.result IS NOT NULL)
       AND (tried.n = 0 OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
     ORDER BY tried.n, i.created_at DESC, i.id, length(m.path_prefix) DESC LIMIT #{n}|]
 
