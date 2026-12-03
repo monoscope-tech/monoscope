@@ -188,9 +188,9 @@ brings3PostH pid submitted = do
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   ctx <- ask @AuthContext
   page <- storagePage pid
-  -- The page never shows the saved secret: left blank, it is kept for the same endpoint.
+  -- The page never shows the saved secret: left blank, it is kept for the same key and endpoint.
   let s3Form = case page.content.savedBucket of
-        Just saved | T.null submitted.secretKey && saved.endpointUrl == submitted.endpointUrl -> submitted{Projects.secretKey = saved.secretKey}
+        Just saved | T.null submitted.secretKey && (saved.accessKey, saved.endpointUrl) == (submitted.accessKey, submitted.endpointUrl) -> submitted{Projects.secretKey = saved.secretKey}
         _ -> submitted
       endpoint = s3Form.endpointUrl
       connectInfo =
@@ -199,7 +199,7 @@ brings3PostH pid submitted = do
           $ bool (fromString $ toString endpoint) Minio.awsCI (T.null endpoint)
       validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
   res <-
-    if T.null endpoint || ctx.config.environment == Dev || "https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint
+    if T.null endpoint || ctx.config.environment == Dev || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
       then first humanizeMinioErr <$> liftIO (Storage.runMinio ctx.tenantManager connectInfo $ Minio.bucketExists s3Form.bucket)
       else pure $ Left "The custom endpoint must be a public https:// URL."
   case res of

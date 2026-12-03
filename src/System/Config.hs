@@ -10,6 +10,7 @@ import Data.Default (Default (..))
 import Data.Effectful.LLM (GenAIContentCapture)
 import Data.GeoIP2 qualified as GeoIP2
 import Data.IP qualified as IP
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as M
 import Data.Pool as Pool (Pool, defaultPoolConfig, newPool, setNumStripes)
 import Data.Pool qualified as Pool
@@ -602,7 +603,8 @@ publicOnly resolve refused ctx secure _ host port = do
   addrs <- resolve host port
   let ips = mapMaybe (fmap fst . IP.fromSockAddr . NS.addrAddress) addrs
   vetted <- maybe (Safe.throwIO $ userError $ "refusing to connect to an internal address for " <> host) pure $ guard (not (null ips || any refused ips)) *> nonEmpty addrs
-  sock <- dial vetted
+  -- IPv4 first: an unroutable IPv6 answer would otherwise stall the connect.
+  sock <- dial $ NE.sortWith ((/= NS.AF_INET) . NS.addrFamily) vetted
   if secure
     then Safe.onException (NC.connectFromSocket ctx sock (NC.ConnectionParams host (fromIntegral port) (Just def) Nothing)) (NS.close sock) >>= \c -> HCI.makeConnection (NC.connectionGetChunk c) (NC.connectionPut c) (NC.connectionClose c)
     else HCI.socketConnection sock 8192
