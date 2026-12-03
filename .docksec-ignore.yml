@@ -1,0 +1,10 @@
+ignores:
+  - id: DL3008
+    reason: >-
+      Debian security updates replace package versions in the archive, so pinned
+      apt versions break the build. Releases pin each base image by digest instead
+      (scripts/ci/release.sh).
+  - id: DS001
+    reason: >-
+      Hits are the DEPS_IMAGE default and the per-arch agg stage alias. Releases
+      always pass DEPS_IMAGE and RUNTIME_IMAGE as digests (scripts/ci/release.sh).
