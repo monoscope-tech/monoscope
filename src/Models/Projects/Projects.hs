@@ -1733,6 +1733,14 @@ insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es
 insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO NOTHING |]
 
 
+-- | Absolute lifetime of a persistent session (web cookie and CLI bearer alike).
+-- Past this, the session stops resolving and the principal must re-authenticate.
+-- NOTE: tunable policy — changing it is a product decision; a shorter value logs out
+-- older sessions (including CLI device-flow bearers) on the next request.
+sessionMaxAgeDays :: Int
+sessionMaxAgeDays = 30
+
+
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
 getPersistentSession sessionId =
   EHasql.interpOne
@@ -1743,8 +1751,13 @@ getPersistentSession sessionId =
         left join projects.project_members pm on (ps.user_id=pm.user_id)
         left join projects.projects p on (p.id=pm.project_id) |]
     <> accessibleMembership
+    -- Refuse a session that has outlived its absolute TTL, or whose user is deactivated or
+    -- deleted: previously a session never expired and a deactivated/removed user kept access
+    -- until they happened to log out.
     <> [HI.sql|
         where ps.id=#{sessionId}
+          AND u.active AND u.deleted_at IS NULL
+          AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays})
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
 
 
