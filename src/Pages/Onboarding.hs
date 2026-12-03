@@ -105,7 +105,7 @@ onboardingGetH pid stepM = do
       host = T.dropWhileEnd (== '/') appCtx.config.hostUrl
       activeKey = do
         (perms, keys) <- concurrently (ProjectMembers.getSessionPermission pid sess.user.id) (ProjectApiKeys.projectApiKeysByProjectId pid)
-        pure $ if any (>= ProjectMembers.PEdit) perms then maybe "<API_KEY>" (.keyPrefix) (find (.active) keys) else "<API_KEY>"
+        pure $ if not (Projects.isDemoGuest sess.user) && any (>= ProjectMembers.PEdit) perms then maybe "<API_KEY>" (.keyPrefix) (find (.active) keys) else "<API_KEY>"
       loadInstrumentData initialTab = do
         ((creds, repos), (latestRun, apiKey)) <-
           concurrently

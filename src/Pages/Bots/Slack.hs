@@ -223,6 +223,8 @@ linkIdentityGetH linkId = do
     $ H.main_ [H.class_ "mx-auto max-w-lg p-6 space-y-4"] do
       H.h1_ [H.class_ "text-xl font-semibold text-textStrong"] "Link your Slack account"
       H.p_ [H.class_ "text-sm text-textWeak"] $ H.toHtml $ "Connect Slack user " <> request.slackUserId <> " in workspace " <> request.teamId <> " to your Monoscope account."
+      -- The link is a bearer: whoever opens it binds that Slack user, so the opener must know it is theirs.
+      H.p_ [H.class_ "text-sm text-textError"] "Only continue if you asked the Monoscope bot for this link from your own Slack account. The Slack user above will act as you in Slack."
       if null projects
         then H.p_ [H.class_ "text-sm text-textWeak"] "You need access to a project connected to this Slack workspace. Ask a project admin to invite you, then request a new link in Slack."
         else H.form_ [H.method_ "post", H.action_ ("/slack/link/" <> linkId.toText), H.class_ "space-y-4"] do

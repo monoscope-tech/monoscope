@@ -30,6 +30,8 @@ module Web.Auth (
   deviceCodeH,
   deviceTokenH,
   deviceApproveH,
+  deviceLogoutH,
+  DeviceCodeForm (..),
 ) where
 
 import Control.Error (note)
@@ -97,6 +99,7 @@ import System.Types (ATAuthCtx, ATBaseCtx, ApiPrincipal (..), DB, RespHeaders, a
 import Utils (constEqText, escapedQueryPartial, faSprite_, hostPath, nonEmptyT, toUriStr)
 import Web.ApiTypes (ApiError (..), refusal)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
+import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -322,6 +325,8 @@ resolveApiKeyProject bearerToken pidM =
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId
+    -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
+    guard $ not $ Projects.isDemoGuest sess.user.getUser
     (pid, ScopeFull) <$ guard (V.any ((== pid) . (.id)) sess.projects.getProjects)
   where
     token = stripBearer bearerToken
@@ -415,11 +420,19 @@ principalRefusal principal req = case principal of
 -- token kept working after logout. The shared demo guest session is never deleted.
 logoutH :: Maybe ByteString -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
 logoutH cookieM = do
-  whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) \sid ->
-    unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
+  whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) deleteSession
   envCfg <- asks @AuthContext (.config)
   let redirectTo = envCfg.auth0Domain <> "/v2/logout?client_id=" <> envCfg.auth0ClientId <> "&returnTo=" <> envCfg.auth0LogoutRedirect
   pure $ addHeader redirectTo $ addHeader Projects.emptySessionCookie NoContent
+
+
+-- | The CLI's logout: it holds its session as a bearer, not a cookie, so 'logoutH' never saw it.
+deviceLogoutH :: Maybe Text -> ATBaseCtx NoContent
+deviceLogoutH authM = NoContent <$ whenJust (Projects.PersistentSessionId <$> (UUID.fromText . stripBearer =<< authM)) deleteSession
+
+
+deleteSession :: DB es => Projects.PersistentSessionId -> Eff es ()
+deleteSession sid = unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
 
 
 -- | A post-login or post-switch destination, kept on this site: a path, never a scheme,
@@ -713,40 +726,18 @@ clientMetadataH :: Maybe Text -> NotInstrumented (ATBaseCtx ClientMetadata)
 clientMetadataH Nothing = throwError err401
 clientMetadataH (Just authTextB64) = do
   appCtx <- ask @AuthContext
-  -- Malformed keys are anyone's to send (a Go client posted a wrong-length one ~30 times a day,
-  -- each an attention log): a 401, not a page.
-  -- v1: GCM token (current) decrypts via decryptSecret; a legacy AES-CTR token falls back to the
-  -- old path. Both resolve to the key's UUID; lookup itself is a key_prefix string match.
-  let secret = encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey
-      tok = stripBearer authTextB64
-      keyIdM =
-        (rightToMaybe (ProjectApiKeys.decryptSecret secret tok) >>= UUID.fromASCIIBytes)
-          <|> (rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 tok)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey secret)
-  case ProjectApiKeys.ProjectApiKeyId <$> keyIdM of
-    Nothing -> throwError err401
-    Just apiKeyUUID -> do
-      -- The project lookup is the SECOND half of authenticating this key, not
-      -- a decoration: an API key outlives the project it belongs to, so
-      -- without this a deleted or deactivated project's key still collects
-      -- pubsub credentials and keeps ingesting. It was previously fetched
-      -- and discarded, which validated nothing.
-      pApiKey <-
-        ProjectApiKeys.getProjectApiKey apiKeyUUID >>= \case
-          Nothing -> Logging.logAttention "clientMetadata: no api key with given id" () >> throwError err401
-          Just pApiKey ->
-            Projects.activeProjectById pApiKey.projectId >>= \case
-              Nothing -> Logging.logInfo "clientMetadata: api key for inactive or deleted project" pApiKey.projectId >> throwError err401
-              Just _ -> pure pApiKey
-      serviceAccountJson <-
-        maybe (Logging.logAttention "clientMetadata: failed to decode service account from env" () >> throwError Servant.err500) pure
-          $ AE.decodeStrict (B64.decodeBase64Lenient $ encodeUtf8 appCtx.config.monoscopePusherServiceAccountB64)
-      pure
-        $ ClientMetadata
-          { projectId = pApiKey.projectId
-          , pubsubProjectId = "past-3"
-          , topicId = fromMaybe "" $ listToMaybe appCtx.config.requestPubsubTopics
-          , pubsubPushServiceAccount = serviceAccountJson
-          }
+  -- Resolved exactly like ingest: the stored key_prefix, live key and project, and a scope that may ingest.
+  pid <- ProjectApiKeys.getProjectIdByApiKey (stripBearer authTextB64) >>= maybe (throwError err401) pure
+  serviceAccountJson <-
+    maybe (Logging.logAttention "clientMetadata: failed to decode service account from env" () >> throwError Servant.err500) pure
+      $ AE.decodeStrict (B64.decodeBase64Lenient $ encodeUtf8 appCtx.config.monoscopePusherServiceAccountB64)
+  pure
+    $ ClientMetadata
+      { projectId = pid
+      , pubsubProjectId = "past-3"
+      , topicId = fromMaybe "" $ listToMaybe appCtx.config.requestPubsubTopics
+      , pubsubPushServiceAccount = serviceAccountJson
+      }
 
 
 -- | Device Authorization Flow (CLI login).
@@ -759,7 +750,8 @@ deviceCodeH = do
   now <- currentTime
   let expiresAt = addUTCTime 300 now
       userCode = deviceUserCode (w1, w2, w3, w4)
-      verificationUri = hostPath envCfg.hostUrl ("device?code=" <> userCode)
+      -- No code in the link: whoever approves types the code their own terminal shows.
+      verificationUri = hostPath envCfg.hostUrl "device"
   void
     $ EHasql.interpExecute
       [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (#{rowId}, #{deviceCode}, #{userCode}, #{expiresAt}) |]
@@ -813,30 +805,33 @@ deviceTokenH mCode = do
               | otherwise -> errResp "invalid_device_code"
 
 
--- | GET shows the confirmation; only the POST approves. A GET that approved let any
--- link bind an attacker's CLI device code to whoever clicked it (the Lax session
--- cookie rides top-level GETs, not cross-site POSTs).
-deviceApproveH :: Bool -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-deviceApproveH approve codeM = do
+newtype DeviceCodeForm = DeviceCodeForm {code :: Text}
+  deriving stock (Generic)
+  deriving anyclass (FromForm)
+
+
+-- | GET asks for the code; only the POST approves. A GET that approved let any link bind an
+-- attacker's CLI device code to whoever clicked it, and a link carrying the code still made
+-- approval one click, so the approver now types the code their own terminal shows.
+deviceApproveH :: Maybe DeviceCodeForm -> ATAuthCtx (RespHeaders (Html ()))
+deviceApproveH formM = do
   sess <- Projects.getSession
-  result <- runExceptT $ do
-    userCode <- hoistEither $ note "Invalid request: no code provided" codeM
-    if approve
-      then do
-        -- Check before minting: each failed guess used to leave a live, orphaned session row.
-        pending <- lift $ EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-        when (isNothing pending) $ hoistEither $ Left "Invalid, expired, or already used code."
-        persistentSessId <- lift Projects.newPersistentSessionId
-        lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
-        let sessUuid = persistentSessId.getPersistentSessionId
-        updated <-
-          lift
-            $ EHasql.interpExecute
-              [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
-                WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-        when (updated == 0) $ hoistEither $ Left "Invalid, expired, or already used code."
-        pure True
-      else pure False
+  result <- runExceptT $ forM formM \form -> do
+    let userCode = T.toUpper $ T.strip form.code
+    -- The shared demo guest is anyone on the internet; a session minted from it is no one's.
+    when (Projects.isDemoGuest sess.user) $ hoistEither $ Left "Sign in to authorize the CLI."
+    -- Check before minting: each failed guess used to leave a live, orphaned session row.
+    pending <- lift $ EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
+    when (isNothing pending) $ hoistEither $ Left "Invalid, expired, or already used code."
+    persistentSessId <- lift Projects.newPersistentSessionId
+    lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
+    let sessUuid = persistentSessId.getPersistentSessionId
+    updated <-
+      lift
+        $ EHasql.interpExecute
+          [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
+            WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
+    when (updated == 0) $ hoistEither $ Left "Invalid, expired, or already used code."
   addRespHeaders $ html_ do
     head_ do
       title_ "Monoscope - Device Authorization"
@@ -846,8 +841,12 @@ deviceApproveH approve codeM = do
       h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
       case result of
         Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
-        Right True -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
-        Right False -> whenJust codeM \code -> do
-          p_ [style_ "font-size:1.2rem"] $ "Confirm CLI login with code: " <> toHtml code
-          form_ [method_ "POST", action_ $ "/device?code=" <> toUriStr code]
-            $ button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+        Right (Just ()) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+        Right Nothing -> do
+          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
+          p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
+          form_ [method_ "POST", action_ "/device"] do
+            label_ [style_ "display:block;margin:16px 0"] do
+              "Code shown in your terminal"
+              input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
+            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"

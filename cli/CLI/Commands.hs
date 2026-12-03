@@ -53,8 +53,8 @@ module CLI.Commands (
 import Relude
 
 import CLI.Chart qualified as Chart
-import CLI.Config (CLIConfig (..), ConfigKey (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
-import CLI.Core (Ingestion, OutputMode (..), apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
+import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
+import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView (EventRow (..), LogFormat (..), eventRows, parseLogFormat, renderEventLine, renderLogfmt, renderWaterfall)
 import CLI.Resource qualified as CLIResource
@@ -179,6 +179,11 @@ runAuth = \case
           putTextLn $ "API URL: " <> cfg.apiUrl
           whenJust cfg.projectId $ \p -> putTextLn $ "Project: " <> p
   AuthLogout -> do
+    cfg <- resolveConfig
+    -- Deleting the local file alone left a copied token valid on the server.
+    whenJust cfg.credential \case
+      Session _ -> whenLeftM_ (apiDelete cfg "/api/device/session") $ printError . ("Could not end the session on the server: " <>) . renderAPIError
+      ApiKey _ -> pass
     removeToken
     putTextLn "Logged out"
 

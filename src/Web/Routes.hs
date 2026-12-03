@@ -216,6 +216,7 @@ data Routes mode = Routes
   , proxyLanding :: mode :- "proxy" :> CaptureAll "path" Text :> Get '[HTML] (RespHeaders Onboarding.ProxiedPage)
   , deviceCode :: mode :- "api" :> "device" :> "code" :> Post '[JSON] Auth.DeviceCodeResponse
   , deviceToken :: mode :- "api" :> "device" :> "token" :> QPT "device_code" :> Post '[JSON] Auth.DeviceTokenResponse
+  , deviceLogout :: mode :- "api" :> "device" :> "session" :> Header "Authorization" Text :> DeleteNoContent
   , emailPreviewList :: mode :- "dev" :> "emails" :> Get '[HTML] (Html ())
   , emailPreview :: mode :- "dev" :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
   , reportPreview :: mode :- "dev" :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
@@ -285,6 +286,7 @@ server otlpTraces otlpLogs collectUsage runNow =
               & State.evalState (HXReswap Nothing)
         , deviceCode = Auth.deviceCodeH
         , deviceToken = Auth.deviceTokenH
+        , deviceLogout = Auth.deviceLogoutH
         , emailPreviewList = emailPreviewListH
         , emailPreview = emailPreviewH
         , reportPreview = reportPreviewH projectTools
@@ -502,8 +504,8 @@ cookieProtectedServer projectTools runNow =
     , aiRoutineDestinationPost = AIThreads.routineDestinationPostH
     , aiRoutineDelete = AIThreads.routineDeleteH
     , -- Device auth
-      deviceApprove = Auth.deviceApproveH False
-    , deviceApprovePost = Auth.deviceApproveH True
+      deviceApprove = Auth.deviceApproveH Nothing
+    , deviceApprovePost = Auth.deviceApproveH . Just
     , -- Sub-route handlers
       projects = projectsServer
     , logExplorer = logExplorerServer
@@ -1114,6 +1116,7 @@ type instance Opaque "ApiCatalog.EnpReqStatsVM" = ApiCatalog.EnpReqStatsVM
 type instance Opaque "ApiCatalog.HostBulkActionForm" = ApiCatalog.HostBulkActionForm
 type instance Opaque "ApiCatalog.HostEventsVM" = ApiCatalog.HostEventsVM
 type instance Opaque "ApiT.LogResult" = ApiT.LogResult
+type instance Opaque "Auth.DeviceCodeForm" = Auth.DeviceCodeForm
 type instance Opaque "BotUtils.BotResponse" = BotUtils.BotResponse
 type instance Opaque "CommandPalette.RecentForm" = CommandPalette.RecentForm
 type instance Opaque "Containers.ContainersGet" = Containers.ContainersGet

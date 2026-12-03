@@ -373,7 +373,8 @@ apiGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders ApiGet)
 apiGetH pid = do
   (session, _, bw) <- mkPageCtx pid
   apiKeys <- apiKeysForProject pid
-  permission <- ProjectMembers.getSessionPermission pid session.user.id
+  -- The public demo guest edits the sandbox but never sees its credentials.
+  permission <- if Projects.isDemoGuest session.user then pure Nothing else ProjectMembers.getSessionPermission pid session.user.id
   addRespHeaders $ ApiGet $ PageCtx bw{pageTitle = "API Keys", isSettingsPage = True} (ApiKeySettings pid apiKeys permission)
 
 

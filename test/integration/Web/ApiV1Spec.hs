@@ -204,20 +204,22 @@ spec = describe "API v1" do
       noRoute <- request app H.methodGet "/api/v1/no-such-route" [demo] ""
       [(status r, (\p -> (p.error.code, p.error.field)) <$> AE.decode @ApiT.ApiProblemBody (WT.simpleBody r)) | r <- take 1 responses <> [missing, badKql, badSort, noRoute]]
         `shouldBe` [(401, Just (ApiT.PUnauthorized, Nothing)), (404, Just (ApiT.PNotFound, Nothing)), (400, Just (ApiT.PInvalidQuery, Nothing)), (400, Just (ApiT.PInvalidRequest, Nothing)), (404, Just (ApiT.PNotFound, Nothing))]
-      accepted <- getPath tr "/api/v1/ingestion-key" [demo, bearer apiKey]
+      -- ingestionKey_apiKey_isRefused: a full key was handed a sibling key that outlived its own revocation.
+      let member = bearer $ UUID.toText (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+      accepted <- getPath tr "/api/v1/ingestion-key" [demo, member]
       status accepted `shouldBe` 200
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
       fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
-      -- A full key is handed an ingest-only key first; read-only and ingest-only keys get none.
+      -- A member is handed an ingest-only key first; no API key gets one.
       let scoped scope name =
             call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = name, from = Nothing, scope = Just scope}) >>= \case
               Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
               _ -> fail "scoped key not created"
       readKey <- scoped ScopeRead "read-only"
       ingestKey <- scoped ScopeIngest "ingest-only"
-      traverse (\k -> status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer k]) [readKey, ingestKey] `shouldReturn` [403, 403]
-      preferred <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, bearer apiKey]
+      traverse (\k -> status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer k]) [readKey, ingestKey, apiKey] `shouldReturn` [403, 403, 403]
+      preferred <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, member]
       preferred.key `shouldBe` ingestKey
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"

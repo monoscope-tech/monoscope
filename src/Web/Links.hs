@@ -434,8 +434,8 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , aiRoutineDestinationPost :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> "destination" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.RoutineDestinationForm") :> Action 'POST (Opaque "AIThreads.EmailOnlyForReports") (Opaque "AIThreads.AIPage")
   , aiRoutineDelete :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> Unrefusable 'DELETE (Opaque "AIThreads.AIPage")
   , -- Device auth
-    deviceApprove :: mode :- "device" :> QPT "code" :> Get '[HTML] (RespHeaders (Html ()))
-  , deviceApprovePost :: mode :- "device" :> QPT "code" :> Post '[HTML] (RespHeaders (Html ()))
+    deviceApprove :: mode :- "device" :> Get '[HTML] (RespHeaders (Html ()))
+  , deviceApprovePost :: mode :- "device" :> ReqBody '[FormUrlEncoded] (Opaque "Auth.DeviceCodeForm") :> Post '[HTML] (RespHeaders (Html ()))
   , -- Sub-route groups
     projects :: mode :- ProjectsRoutes
   , issues :: mode :- "p" :> ProjectId :> "issues" :> IssuesRoutes

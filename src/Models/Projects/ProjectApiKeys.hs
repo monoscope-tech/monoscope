@@ -49,6 +49,7 @@ import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils (UUIDId (..), selectFrom)
 import Relude hiding (ask, id)
+import System.Clock (TimeSpec (..))
 import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
@@ -178,7 +179,8 @@ resolveApiKey use projectKey = do
           whenJust (mfilter (\(_, _, ok) -> not ok) row) \(pid, _, _) ->
             Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
           let resolved = (\(pid, scope, _) -> (pid, scope)) <$> mfilter (\(_, _, ok) -> ok) row
-          liftIO $ Cache.insert appCtx.projectKeyCache projectKey resolved
+          -- Revocation clears only this process's entry; other processes see it when a live entry expires.
+          liftIO $ if isJust resolved then Cache.insert' appCtx.projectKeyCache (Just $ TimeSpec 30 0) projectKey resolved else Cache.insert appCtx.projectKeyCache projectKey resolved
           pure resolved
 
 
@@ -286,7 +288,7 @@ secretCipher key iv = do
 -- nonce per key), @v1:@-prefixed — the one-shot token shown to the user and stored in
 -- @key_prefix@. Unlike the former AES-CTR-with-null-IV, the token can't be derived from a known
 -- key id, so a leaked id no longer yields the bearer. Legacy (unprefixed) tokens keep working:
--- lookup is a @key_prefix@ string match (format-agnostic), and 'clientMetadataH' decrypts either.
+-- lookup is a @key_prefix@ string match (format-agnostic), never a decryption of the token.
 --
 -- >>> import Effectful qualified as Eff
 -- >>> import Data.Effectful.UUID qualified as UUIDEff

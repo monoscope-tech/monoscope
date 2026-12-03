@@ -330,7 +330,9 @@ spec = around withTestResources do
       (sent >>= (^? key "channel" . _String)) `shouldBe` Just "CIDENTITY"
       (sent >>= (^? key "text" . _String)) `shouldSatisfy` maybe False (T.isInfixOf $ "<https://qa.monoscope.test/slack/link/" <> linkId.toText <> "|Link account>")
       resolve >>= (`shouldSatisfy` isNothing)
-      void $ toServantResponse tr $ SlackPage.linkIdentityGetH linkId
+      -- slackLink_forwardedLink_warnsOpener: the link binds whoever opens it, so the page says so before submit.
+      linkPage <- call tr $ SlackPage.linkIdentityGetH linkId
+      renderT linkPage `shouldSatisfy` T.isInfixOf "from your own Slack account"
       void $ toServantResponse tr $ SlackPage.linkIdentityPostH linkId $ SlackPage.SlackLinkForm testPid
       principal <- resolve
       fmap (\p -> (p.userId, p.projectId)) principal `shouldBe` Just (userId, testPid)
