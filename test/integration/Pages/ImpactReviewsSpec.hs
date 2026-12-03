@@ -5112,7 +5112,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     tryAny (run spentId "--app-job-time-budget") >>= (`shouldSatisfy` isRight)
     dbOne tr [sql|SELECT failure FROM projects.issue_fix_jobs WHERE run_id = ?|] (Only spentId) `shouldReturn` (Just "Review agent exceeded its time budget" :: Maybe Text)
     (requests, ()) <- run fid "--app-job"
-    requests `shouldNotSatisfy` any (\(url, _) -> "/pulls" `T.isInfixOf` url || "/comments" `T.isInfixOf` url)
+    -- The job reads open pull requests to avoid duplicate fixes, but never publishes.
+    map fst requests `shouldSatisfy` any ("/pulls?state=open" `T.isInfixOf`)
+    requests `shouldNotSatisfy` any (\(url, _) -> ("/pulls" `T.isInfixOf` url && not ("/pulls?state=open" `T.isInfixOf` url)) || "/comments" `T.isInfixOf` url)
     completed <- maybe (fail "Verified application result missing") pure =<< runQueryEffect tr (Fixes.completedResult testPid fid)
     Fixes.revisionText completed.head `shouldBe` T.replicate 40 "b"
     completed.runId `shouldBe` fid
