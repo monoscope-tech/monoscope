@@ -210,8 +210,8 @@ spec = describe "API v1" do
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
       fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
       -- A read-only key cannot fetch a key that writes; an ingest-only key gets only an ingest-only key back.
-      let scoped scope title =
-            call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title, from = Nothing, scope = Just scope}) >>= \case
+      let scoped scope name =
+            call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = name, from = Nothing, scope = Just scope}) >>= \case
               Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
               _ -> fail "scoped key not created"
       readKey <- scoped ScopeRead "read-only"
