@@ -1757,7 +1757,7 @@ getPersistentSession sessionId =
     <> [HI.sql|
         where ps.id=#{sessionId}
           AND u.active AND u.deleted_at IS NULL
-          AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays})
+          AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
 
 
