@@ -813,8 +813,9 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     none <- newQSem 0
     other <- createTestProject tr "Not the demo"
     let starved = tr{trATCtx = tr.trATCtx{Config.demoChartSlots = none}}
-        chartOn pid = timeout 2_000_000 $ runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
-    traverse (fmap isJust . chartOn) [testPid, other] `shouldReturn` [False, True]
+        chartOn pid = runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
+    timeout 1_000_000 (chartOn testPid) >>= (`shouldSatisfy` isNothing)
+    (.error) <$> chartOn other `shouldReturn` Nothing
 
   -- The probe counts real executions (each run advances the sequence), so a hit repeats a value.
   it "chart cache: refreshing a live range never sends a query narrower than one bucket" \tr -> do
