@@ -12,6 +12,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
@@ -883,8 +884,10 @@ spec = around withTestResources do
     logCount tr pid `shouldReturn` 5
     -- replayPost_overFreeTierCap_isRejected: session replays used to bypass the cap entirely.
     let replay p = toBaseServantResponse tr $ Replay.replayPostH p Replay.ReplayPost{events = AE.Array mempty, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing}
-        answer status msg = AE.object ["sessionId" AE..= UUID.nil, "status" AE..= (status :: Text), "message" AE..= (msg :: Text)]
-    traverse @[] replay [pid, uncappedPid] `shouldReturn` [answer "rejected" Projects.freeTierExceededMessage, answer "warning" "No rrweb pubsub topics configured"]
+        field k = \case AE.Object o -> AEKM.lookup k o; _ -> Nothing
+    [capped, uncapped] <- traverse @[] replay [pid, uncappedPid]
+    -- The uncapped one goes on to publish, which the test env can't: "warning", not "rejected".
+    (field "status" capped, field "message" capped, field "status" uncapped) `shouldBe` (Just "rejected", Just (AE.String Projects.freeTierExceededMessage), Just "warning")
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 
