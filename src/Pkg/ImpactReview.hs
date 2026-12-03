@@ -778,21 +778,27 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             Agent.ProjectMemory Memory.Write{} -> Catalog.localPolicy Catalog.WriteProjectMemory
                             (Agent.Recall{}; Agent.OpenIssues; Agent.ServiceMonitors) -> Catalog.ReadOnly ProjectMembers.PView
                             Agent.Remember{} -> Catalog.ConversationWrite
-                      AI.authorizeRunOperation context capability >>= \case
-                        Left denial -> pure $ Left $ AI.toolDenialMessage denial
-                        Right _ -> case request of
-                          Agent.ProjectMemory (Memory.Write edit) -> do
-                            services <- requireActive lease execution >> authorizedServices lease mappings
-                            if null services
-                              then pure $ Left "Project memory authorization is no longer available"
-                              else AI.executeNativeOperation context (Catalog.WriteWiki $ Catalog.WikiWrite attemptId edit) \case
-                                Catalog.WriteWiki write ->
-                                  AI.ReconcilableOperation
-                                    (AI.AtomicOperation $ writeWiki context write)
-                                    (\original -> reconcileComment run conn original <* unlessM (not . null <$> authorizedServices lease mappings) (throwError $ ReviewFailure "Project memory authorization is no longer available"))
-                                (Catalog.PublishPullRequestComment{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
-                          (Agent.ProjectMemory Memory.List; Agent.ProjectMemory Memory.Search{}; Agent.ProjectMemory Memory.Read{}; Agent.Recall{}; Agent.Remember{}; Agent.OpenIssues; Agent.ServiceMonitors) ->
-                            requestKnowledge context attemptId (Git.RepoRef run.owner run.repo run.revision) (requireActive lease execution >> authorizedServices lease mappings) evidence request
+                          -- Only collaborators can push branches to the base repository, so a fork's head may be an
+                          -- outsider's, and the run reads its text and instructions: none of it may become project knowledge.
+                          forked = pr.head.repo /= pr.base.repo
+                      if forked && capability == Catalog.ProjectMemoryWrite
+                        then pure $ Left "Reviews of pull requests from forks cannot change the project wiki"
+                        else
+                          AI.authorizeRunOperation context capability >>= \case
+                            Left denial -> pure $ Left $ AI.toolDenialMessage denial
+                            Right _ -> case request of
+                              Agent.ProjectMemory (Memory.Write edit) -> do
+                                services <- requireActive lease execution >> authorizedServices lease mappings
+                                if null services
+                                  then pure $ Left "Project memory authorization is no longer available"
+                                  else AI.executeNativeOperation context (Catalog.WriteWiki $ Catalog.WikiWrite attemptId edit) \case
+                                    Catalog.WriteWiki write ->
+                                      AI.ReconcilableOperation
+                                        (AI.AtomicOperation $ writeWiki context write)
+                                        (\original -> reconcileComment run conn original <* unlessM (not . null <$> authorizedServices lease mappings) (throwError $ ReviewFailure "Project memory authorization is no longer available"))
+                                    (Catalog.PublishPullRequestComment{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
+                              (Agent.ProjectMemory Memory.List; Agent.ProjectMemory Memory.Search{}; Agent.ProjectMemory Memory.Read{}; Agent.Recall{}; Agent.Remember{}; Agent.OpenIssues; Agent.ServiceMonitors) ->
+                                requestKnowledge context attemptId (Git.RepoRef run.owner run.repo run.revision) (requireActive lease execution >> authorizedServices lease mappings) evidence request
                   )
                   ( \call -> do
                       requireActive lease execution
@@ -1596,10 +1602,19 @@ matchingOpenFixPullRequest iid =
   find (\pr -> isMonoscopePullRequest pr && maybe False (("/issues/" <> iid.toText) `T.isInfixOf`) pr.body)
 
 
--- | While the autofix routine is active, queues fix runs for its candidates, owned by its installer.
+-- | Whether the autofix routine's policy lets a fix open its pull request. Fix runs have no approval
+-- step, so a policy that reviews external publication holds it like a read-only one.
+--
+-- >>> map publishesFixes [Issues.Observe, Issues.Autonomous]
+-- [False,True]
+publishesFixes :: Issues.ExecutionPolicy -> Bool
+publishesFixes policy = Issues.permitsActions policy && isNothing (Issues.reviewApprover policy Catalog.ExternalPublication)
+
+
+-- | While the autofix routine is active and may publish, queues fix runs for its candidates, owned by its installer.
 -- A run is named by its issue and base revision, so overlapping sweeps converge on one run.
 autofixIssues :: Projects.ProjectId -> ATBackgroundCtx ()
-autofixIssues pid = whenJustM (Issues.getEventRoutine pid Issues.EventIssueFix) \_ -> do
+autofixIssues pid = whenJustM (mfilter (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix) \_ -> do
   cfg <- (.config) <$> ask @AuthContext
   candidates <- Fixes.autofixCandidates pid 3
   mappings <- CodeContext.getCodeMappings pid
@@ -1614,7 +1629,7 @@ autofixIssues pid = whenJustM (Issues.getEventRoutine pid Issues.EventIssueFix) 
         base <- ExceptT $ (first InvalidHead . Fixes.mkRevision <=< first HeadUnavailable) <$> Git.headRevision conn repoRef
         let fid = UUIDId $ UUID5.generateNamed issue.unUUIDId $ BS.unpack $ encodeUtf8 $ Fixes.revisionText base
         -- Image and head lookups take time; a routine paused meanwhile must not start this run.
-        current <- ExceptT $ maybeToRight RoutineStopped <$> Issues.getEventRoutine pid Issues.EventIssueFix
+        current <- ExceptT $ maybeToRight RoutineStopped . mfilter (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix
         void $ ExceptT $ maybeToRight RunRefused <$> Fixes.createRun pid fid issue mid base image
         unlessM (lift $ Fixes.queueJob pid current.requestedBy fid) $ throwE QueueRefused
       whenLeft_ queued \skip -> Log.logAttention "Autofix could not queue a fix" (pid, issue, show @Text skip)
@@ -1635,6 +1650,8 @@ publishIssueFix pid fid = do
   let cfg = ctx.config
   outcome <- runExceptT do
     published <- mapExceptT raise $ fixPublication pid fid
+    -- The routine's policy applies immediately, so a fix verified before it turned read-only stays unpublished.
+    whenJustM (lift $ Issues.getEventRoutine pid Issues.EventIssueFix) \routine -> unless (publishesFixes routine.policy) $ throwE PolicyHeld
     accounts <- lift $ GitSync.getGitHubCredentials pid
     personal <-
       lift $ catMaybes <$> forM [c | c <- accounts, c.host == Git.GitHub, isNothing c.apiBase, isNothing c.installationId] \c ->
@@ -1670,7 +1687,7 @@ publishIssueFix pid fid = do
     Log.logAttention "Verified fix was not published" (pid, fid, show @Text skip)
     -- A failure a later attempt or deploy can clear retries hourly while the fix is under three days old.
     let retryable = \case
-          (NotPublishable; MappingRemoved; DuplicatePullRequest _) -> False
+          (NotPublishable; MappingRemoved; DuplicatePullRequest _; PolicyHeld) -> False
           (TokenUnavailable _; RepositoryUnreadable _) -> True
           PublicationFailed failure -> case failure of
             (Publication.InvalidRequest; Publication.IdentityChanged; Publication.AccessRevoked; Publication.PathChanged; Publication.VisibilityChanged; Publication.NotConfigured; Publication.InvalidReceipt) -> False
@@ -1739,8 +1756,9 @@ askForProof pid fid published number = do
     when (reception == Reviews.NotReviewable && event.state /= Reviews.Closed) $ lift $ Log.logAttention "Fix pull request is not reviewable" (pid, fid, number)
 
 
--- | Why a verified fix has no pull request yet. 'NotPublishable': no longer an approved fix its owner can see.
-data PublishSkip = NotPublishable | MappingRemoved | DuplicatePullRequest Word64 | TokenUnavailable Text | RepositoryUnreadable Text | PublicationFailed Publication.Failure
+-- | Why a verified fix has no pull request yet. 'NotPublishable': no longer an approved fix its owner can see;
+-- 'PolicyHeld': the autofix routine's policy does not allow publication.
+data PublishSkip = NotPublishable | MappingRemoved | DuplicatePullRequest Word64 | PolicyHeld | TokenUnavailable Text | RepositoryUnreadable Text | PublicationFailed Publication.Failure
   deriving stock (Show)
 
 

@@ -1071,25 +1071,69 @@ validReviewContext request verified =
 
 
 -- | The review agent's page fetch. Its context holds production telemetry and text the PR author
--- wrote, so a fetched URL is an exfiltration channel: only short, plain document addresses go
--- out (at most 160 URL-safe characters: no query, fragment or userinfo), which caps what one
--- call can carry. Removing the tool from automatic runs is the full fix.
+-- wrote, so a fetched URL is an exfiltration channel: only short, plain document addresses on a
+-- known documentation host go out (at most 160 URL-safe characters: no query, fragment, userinfo
+-- or port), so no URL reaches a server whose logs the PR author could read.
 --
--- >>> map documentUrlOk ["https://docs.example.com/guide/install", "https://evil.example/?d=secret", "https://evil.example?d=secret", "https://evil.example/" <> T.replicate 200 "a", "https://evil.example/a#frag", "https://user:pw@evil.example/"]
--- [True,False,False,False,False,False]
+-- >>> map documentUrlOk ["https://docs.python.org/3/library/json.html", "https://evil.example/c2VjcmV0", "https://docs.python.org/?d=secret", "https://docs.python.org/" <> T.replicate 200 "a", "https://docs.python.org/a#frag", "https://user:pw@docs.python.org/", "https://docs.python.org:8443/", "https://docs.python.org.evil.example/"]
+-- [True,False,False,False,False,False,False,False]
 documentUrlOk :: Text -> Bool
-documentUrlOk = maybe False (\rest -> T.length rest <= 160 && T.all (\c -> isAlphaNum c || c `elem` ("/._-~:" :: String)) rest) . T.stripPrefix "https://"
+documentUrlOk = maybe False (\rest -> T.length rest <= 160 && T.all (\c -> isAlphaNum c || c `elem` ("/._-~" :: String)) rest && T.takeWhile (/= '/') rest `elem` documentHosts) . T.stripPrefix "https://"
+
+
+documentUrlRefusal :: Text
+documentUrlRefusal = "Only short https:// URLs on a known documentation host, without a query string, can be fetched"
+
+
+-- | Language, framework and registry documentation hosts, none of which hands its request logs to the
+-- people whose content it serves (unlike GitHub, npm package pages or hosted-docs subdomains).
+documentHosts :: [Text]
+documentHosts =
+  [ "docs.python.org"
+  , "docs.djangoproject.com"
+  , "flask.palletsprojects.com"
+  , "fastapi.tiangolo.com"
+  , "nodejs.org"
+  , "developer.mozilla.org"
+  , "www.typescriptlang.org"
+  , "react.dev"
+  , "nextjs.org"
+  , "pkg.go.dev"
+  , "go.dev"
+  , "doc.rust-lang.org"
+  , "docs.rs"
+  , "hackage.haskell.org"
+  , "www.stackage.org"
+  , "docs.oracle.com"
+  , "docs.spring.io"
+  , "kotlinlang.org"
+  , "learn.microsoft.com"
+  , "www.php.net"
+  , "laravel.com"
+  , "symfony.com"
+  , "ruby-doc.org"
+  , "api.rubyonrails.org"
+  , "guides.rubyonrails.org"
+  , "hexdocs.pm"
+  , "dart.dev"
+  , "api.flutter.dev"
+  , "opentelemetry.io"
+  , "www.postgresql.org"
+  , "redis.io"
+  , "docs.docker.com"
+  , "kubernetes.io"
+  ]
 
 
 -- | A documentation page for the agent, fetched by the host so the guest stays off the web: public
 -- https:// only ('documentUrlOk' and the scrape-target SSRF guard on the literal host, the scrape
 -- manager's on every address the name resolves to), no redirects, the first 512 KB, HTML reduced to text.
 --
--- >>> traverse fetchDocument ["https://127.0.0.1/admin", "http://example.com/docs", "https://169.254.169.254/latest"]
--- [Left "Only short public https:// document URLs, without a query string, can be fetched",Left "Only short public https:// document URLs, without a query string, can be fetched",Left "Only short public https:// document URLs, without a query string, can be fetched"]
+-- >>> (== replicate 4 (Left documentUrlRefusal)) <$> traverse fetchDocument ["https://127.0.0.1/admin", "http://example.com/docs", "https://169.254.169.254/latest", "https://attacker.example/c2VjcmV0"]
+-- True
 fetchDocument :: Text -> IO (Either Text AE.Value)
 fetchDocument url
-  | not (documentUrlOk url && safeScrapeUrl url) = pure $ Left "Only short public https:// document URLs, without a query string, can be fetched"
+  | not (documentUrlOk url && safeScrapeUrl url) = pure $ Left documentUrlRefusal
   | otherwise =
       first (const "The page could not be fetched") <$> tryAny do
         (_, _, manager) <- newProbeManagers resolveHost internalAddress
