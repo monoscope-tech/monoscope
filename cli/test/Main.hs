@@ -10,6 +10,7 @@ import CLI.Dashboard qualified as Dash
 import CLI.LogView
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ.Simple (aesonQQ)
+import Data.Char (isControl)
 import Data.Text qualified as T
 import Relude
 import Test.Hspec
@@ -100,6 +101,12 @@ main = hspec do
 
     it "shows a widget's query error instead of an empty box" do
       Dash.renderDashboard False 80 (decodeOrDie sampleDashboard) `shouldSatisfy` any (T.isInfixOf "query failed")
+
+    it "dashboardRender_telemetryControlChars_areEscaped" do
+      let osc = "\ESC]52;c;SGVsbG8=\a" :: Text
+          widget = AE.object ["title" AE..= osc, "w_type" AE..= ("table" :: Text), "headers" AE..= [osc], "rows" AE..= ([] :: [Text]), "columns" AE..= ([] :: [Text]), "text_rows" AE..= [[osc]], "children" AE..= ([] :: [Text])]
+          d = decodeOrDie $ AE.object ["title" AE..= osc, "tab" AE..= osc, "tabs" AE..= [osc, osc], "widgets" AE..= [widget]]
+      Dash.renderDashboard False 80 d `shouldSatisfy` all (not . T.any (\c -> isControl c && c /= '\t'))
 
 
 opts :: ChartOpts

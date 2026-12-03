@@ -67,7 +67,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AL
-import Data.Char (isHexDigit)
+import Data.Char (isHexDigit, isSpace)
 import Data.Default (def)
 import Data.Effectful.Wreq (HTTP, runHTTPWreq)
 import Data.HashMap.Strict qualified as HM
@@ -83,6 +83,7 @@ import Effectful
 import Effectful.Environment (Environment)
 import Effectful.Environment qualified as Env
 import Effectful.FileSystem (FileSystem)
+import Network.HTTP.Client qualified as HTTP
 import Network.HTTP.Types qualified as HT
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context.ThreadLocal qualified as OtelCtx
@@ -140,13 +141,15 @@ runAuth = \case
     -- input.
     whenM isJsonOutput $ dieWith "non-interactive output mode (--json/--yaml or piped stdout): pass --token; interactive login is disabled"
     cfg <- resolveConfig
+    -- The login is saved for every later command: never take it from a server a cloned repo chose.
+    whenJust cfg.untrustedBy \file -> dieWith $ file <> " sets api_url to " <> cfg.apiUrl <> ". Set MONOSCOPE_API_URL=" <> cfg.apiUrl <> " to log in there if you trust it."
     let baseUrl = cfg.apiUrl
     result <- runExceptT $ do
       bs <- ExceptT $ first show <$> apiPostUnauth baseUrl "/api/device/code" []
       resp <- hoistEither $ first toText $ AE.eitherDecode @DeviceCodeResponse bs
-      putTextLn $ "\nYour authorization code: " <> resp.userCode
-      putTextLn $ "Opening browser to: " <> resp.verificationUri
-      liftIO $ tryOpenBrowser (toString resp.verificationUri)
+      putTextLn $ "\nYour authorization code: " <> escapeControls resp.userCode
+      putTextLn $ "Opening browser to: " <> escapeControls resp.verificationUri
+      liftIO $ tryOpenBrowser resp.verificationUri
       tty <- lift isInteractiveTTY
       tokenResp <-
         ExceptT
@@ -1040,15 +1043,7 @@ runMetricsList cfg opts mode =
       renderWith mode val $ case val ^? AL.key "metrics" . AL._Array of
         Nothing -> renderJSON val
         Just metrics -> do
-          renderTable
-            ["metric", "type", "unit", "last seen"]
-            [ [ fromMaybe "" $ metric ^? AL.key "metricName" . AL._String
-              , fromMaybe "" $ metric ^? AL.key "metricType" . AL._String
-              , fromMaybe "" $ metric ^? AL.key "metricUnit" . AL._String
-              , fromMaybe "" $ metric ^? AL.key "lastSeen" . AL._String
-              ]
-            | metric <- V.toList metrics
-            ]
+          renderTable ["metric", "type", "unit", "last seen"] (metricCatalogRow <$> V.toList metrics)
           when (val ^? AL.key "hasMore" . AL._Bool == Just True)
             $ putTextLn "More metrics are available; use --offset to read the next page."
 
@@ -1302,7 +1297,7 @@ runOpen cfg opts = do
     AE.Success me -> do
       let url = T.dropWhileEnd (== '/') me.hostUrl <> uiPath me.projectId target opts.arg opts.since
       putTextLn url
-      unless opts.printOnly $ liftIO (tryOpenBrowser (toString url))
+      unless opts.printOnly $ liftIO (tryOpenBrowser url)
 
 
 -- | Just the fields of @/api/v1/me@ the CLI uses.
@@ -1348,6 +1343,14 @@ runDashboardRender cfg opts mode = do
         mapM_ putTextLn (Dash.renderDashboard color w d)
       (_, AE.Success _) -> renderJSON val
       (_, AE.Error msg) -> printDebug ("dashboard decode failed: " <> toText msg) >> renderJSON val
+
+
+-- | A catalog row: metric names, types and units are ingested telemetry, so they reach the terminal inert.
+--
+-- >>> metricCatalogRow (AE.object ["metricName" AE..= ("m\ESC]0;x\a" :: Text), "metricUnit" AE..= ("ms" :: Text)])
+-- ["m\\ESC]0;x\\a","","ms",""]
+metricCatalogRow :: AE.Value -> [Text]
+metricCatalogRow metric = [escapeControls $ fromMaybe "" $ metric ^? AL.key k . AL._String | k <- ["metricName", "metricType", "metricUnit", "lastSeen"]]
 
 
 metricsParams :: Text -> Maybe Text -> Maybe Text -> Maybe Text -> [(Text, Text)]
@@ -1432,8 +1435,20 @@ pollForToken baseUrl deviceCode remaining = do
     _ -> pollForToken baseUrl deviceCode (remaining - 1)
 
 
-tryOpenBrowser :: String -> IO ()
-tryOpenBrowser url =
+-- | Only a web page reaches the system opener: a server-chosen file path or custom scheme could
+-- launch a local program. Plain http is for a local install.
+--
+-- >>> map openableUrl ["https://app.monoscope.tech/device?code=AB", "http://localhost:8080/device", "./x.command", "file:///tmp/x", "javascript:alert(1)", "http://evil.example/x", "GET https://a.b"]
+-- [Just "https://app.monoscope.tech/device?code=AB",Just "http://localhost:8080/device",Nothing,Nothing,Nothing,Nothing,Nothing]
+openableUrl :: Text -> Maybe Text
+openableUrl u = do
+  guard $ not (T.any isSpace u)
+  req <- HTTP.parseRequest (toString u)
+  u <$ guard (HTTP.secure req || HTTP.host req `elem` ["localhost", "127.0.0.1"])
+
+
+tryOpenBrowser :: Text -> IO ()
+tryOpenBrowser u = whenJust (toString <$> openableUrl u) \url ->
   void
     $ tryAny
     $ void (spawnProcess "open" [url])
