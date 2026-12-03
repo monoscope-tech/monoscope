@@ -596,9 +596,7 @@ start_background() { # <check>
     integration-tests) prepare_web_deps; prepare_browser ;;
     e2e) prepare_browser ;;
   esac
-  # e2e's page loads time out at 30s; on a 4-vCPU runner the CPU-bound lanes starve it.
-  local prio=10; [ "$1" != e2e ] || prio=0
-  CI_ATTEST_OUT="$BG_DIR/$1.result" nice -n "$prio" "$0" run "$1" > "$BG_DIR/$1.log" 2>&1 &
+  CI_ATTEST_OUT="$BG_DIR/$1.result" "$0" run "$1" > "$BG_DIR/$1.log" 2>&1 &
   echo $! > "$BG_DIR/$1.pid"
 }
 collect_background() { # <check>
