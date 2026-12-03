@@ -52,13 +52,14 @@ import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.Wreq (HTTP)
-import Data.Effectful.Wreq qualified as W (get, responseBody)
+import Data.Effectful.Wreq qualified as W (defaults, getWith, responseBody)
 import Data.Text qualified as T
 import Data.Time (addUTCTime)
 import Data.Vector qualified as V (Vector, fromList, (!?))
 import Database.PostgreSQL.Simple.Newtypes (getAeson)
 import Effectful (Eff, (:>))
 import Effectful.Concurrent.Async (concurrently)
+import Effectful.Error.Static (Error, throwError)
 import Effectful.Reader.Static (ask)
 import Effectful.State.Static.Local qualified as State
 import Effectful.Time qualified as Time
@@ -78,6 +79,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (OnboardingStep (..))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
+import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), loadDeps, mkAIPageCtx, stepUrl)
 import Pages.Components
 import Pages.Uptime qualified as UptimePage
@@ -85,8 +87,10 @@ import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
+import Servant (ServerError, err404)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done)
+import Text.HTML.SanitizeXSS (sanitizeBalance)
 import Utils (LoadingSize (..), LoadingType (..), faSprite_, loadingIndicator_, lookupValueText, safeScrapeUrl)
 import Web.FormUrlEncoded
 import Web.Links
@@ -650,7 +654,7 @@ newtype ProxiedPage = ProxiedPage Text
 
 
 instance ToHtml ProxiedPage where
-  toHtml (ProxiedPage t) = toHtmlRaw $ T.replace "href=\"/" "href=\"https://monoscopehq.com/" t
+  toHtml (ProxiedPage t) = toHtmlRaw $ T.replace "href=\"/" "href=\"https://monoscopehq.com/" $ sanitizeBalance t
   toHtmlRaw = toHtml
 
 
@@ -2007,7 +2011,10 @@ stepIndicatorOf total step title prevUrl = do
     span_ [class_ "text-textStrong text-xl md:text-4xl mt-1 md:mt-4"] $ toHtml title
 
 
-proxyLandingH :: (HTTP :> es, State.State HXRedirectDest :> es, State.State HXReswap :> es, State.State TriggerEvents :> es, State.State XWidgetJSON :> es) => [Text] -> Eff es (RespHeaders ProxiedPage)
-proxyLandingH path = do
-  response <- W.get $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path
-  addRespHeaders $ ProxiedPage $ decodeUtf8 $ fromMaybe "" $ response L.^? W.responseBody
+-- | The SDK guides the onboarding pages embed, and nothing else: this route is public.
+proxyLandingH :: (Error ServerError :> es, HTTP :> es, State.State HXRedirectDest :> es, State.State HXReswap :> es, State.State TriggerEvents :> es, State.State XWidgetJSON :> es) => [Text] -> Eff es (RespHeaders ProxiedPage)
+proxyLandingH = \case
+  path@("docs" : "sdks" : guide) | T.intercalate "/" guide `elem` [fw.docsPath | g <- integrationGroups, l <- g.languages, fw <- l.frameworks] -> do
+    response <- W.getWith (W.defaults & Wreq.redirects L..~ 0) $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path
+    addRespHeaders $ ProxiedPage $ decodeUtf8 $ fromMaybe "" $ response L.^? W.responseBody
+  _ -> throwError err404
