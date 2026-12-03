@@ -759,7 +759,10 @@ prefillFor hxRequest = if isJust hxRequest then WidgetsFetchThemselves else Pref
 authorizeClientSql :: Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx ()
 authorizeClientSql pid params sql rollup sig = when (isJust $ nonEmptyT sql <|> nonEmptyT rollup) do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
-  unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  -- ...AtLeastMember, not ...AtLeast: the anonymous demo guest holds PEdit on the demo
+  -- project, so the plain PEdit fallback let it hand the executor any statement. The Member
+  -- variant 403s the shared guest, keeping unsigned raw SQL to real editors.
+  unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
 
 
 -- | A client-sent widget, once 'authorizeClientSql' passes it and every widget nested in it.

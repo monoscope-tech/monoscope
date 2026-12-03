@@ -369,7 +369,7 @@ ensureActiveApiKey encKey pid = do
     Just k -> pure k.keyPrefix
     Nothing -> do
       keyUuid <- UUIDEff.genUUID
-      let encoded = ProjectApiKeys.encodeApiKeyB64 encKey keyUuid
+      encoded <- ProjectApiKeys.encodeApiKeyB64 encKey keyUuid
       apiKey <- ProjectApiKeys.newProjectApiKeys pid keyUuid "Onboarding API Key" ProjectApiKeys.ScopeFull encoded
       void $ ProjectApiKeys.insertProjectApiKey apiKey
       pure apiKey.keyPrefix

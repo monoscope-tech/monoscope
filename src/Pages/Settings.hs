@@ -181,7 +181,8 @@ storagePage pid = do
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
 brings3PostH pid s3Form = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  -- ...AtLeastMember: probes a tenant S3 endpoint (no SSRF guard) and stores creds; keep the demo guest out.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   let connectInfo =
         Minio.setCreds (Minio.CredentialValue (Minio.AccessKey s3Form.accessKey) (fromString $ toString s3Form.secretKey) Nothing)
@@ -201,7 +202,7 @@ brings3PostH pid s3Form = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -289,7 +290,7 @@ apiPostH pid apiKeyForm = do
   sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
-  let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
+  encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
   pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title ProjectApiKeys.ScopeFull encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid

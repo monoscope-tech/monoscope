@@ -256,8 +256,19 @@ secretCipher key iv = do
 -- >>> let seal :: BS.ByteString -> BS.ByteString -> IO (Either SecretError Text); seal key = Eff.runEff . UUIDEff.runStaticUUID [UUID.nil] . encryptSecret key
 
 
--- | Encrypt a random UUID with the project's secret key, base64-encode it — the one-shot
--- plaintext token presented to the user. Reuses the same format stored in @key_prefix@.
-encodeApiKeyB64 :: Text -> UUID.UUID -> Text
+-- | Encrypt a random UUID with the project's secret via authenticated AES-256-GCM (one fresh
+-- nonce per key), @v1:@-prefixed — the one-shot token shown to the user and stored in
+-- @key_prefix@. Unlike the former AES-CTR-with-null-IV, the token can't be derived from a known
+-- key id, so a leaked id no longer yields the bearer. Legacy (unprefixed) tokens keep working:
+-- lookup is a @key_prefix@ string match (format-agnostic), and 'clientMetadataH' decrypts either.
+--
+-- >>> import Effectful qualified as Eff
+-- >>> import Data.Effectful.UUID qualified as UUIDEff
+-- >>> import Data.UUID qualified as UUID
+-- >>> let key = toText (BS.replicate 32 7); u = UUID.nil
+-- >>> tok <- Eff.runEff . UUIDEff.runStaticUUID [UUID.nil] $ encodeApiKeyB64 key u
+-- >>> (decryptSecret (encodeUtf8 key) tok >>= maybeToRight InvalidSecretEnvelope . UUID.fromASCIIBytes) == Right u
+-- True
+encodeApiKeyB64 :: UUIDEff.UUIDEff :> es => Text -> UUID.UUID -> Eff es Text
 encodeApiKeyB64 secret keyUUID =
-  B64T.extractBase64 . B64.encodeBase64 $ encryptAPIKey (encodeUtf8 secret) (encodeUtf8 $ UUID.toText keyUUID)
+  either (error . ("encodeApiKeyB64: " <>) . show) identity <$> encryptSecret (encodeUtf8 secret) (encodeUtf8 $ UUID.toText keyUUID)

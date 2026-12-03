@@ -33,6 +33,7 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Ids qualified as Projects
+import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.Containers (ContainerRow (..), Runtime (..), Scope (..), cpuPctOfLimit, memPctOfLimit, ratio, runtimeOf)
 import Pages.BodyWrapper (PageCtx (..), mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), RefreshingDeferred (..), callout_, detailSection_, emptyState_, entityDrawer_, entityHeader_, factGrid_, metaChip_, pivotLinks_, tableSkeleton_, timeRefreshListener_, tonePill_, withDeferredBody)
@@ -258,6 +259,8 @@ detailFrom cfg title sub render = DetailGet . maybe (emptyState_ cfg title sub) 
 -- has already run instead of reusing it.
 hostDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 hostDetailGetH pid hostM fromParam toParam sinceParam = do
+  -- Detail drawers render another project's telemetry; the list views gate via mkPageCtx, these didn't.
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   hosts <- hostsFromRows <$> infraSnapshot pid window
   addRespHeaders
@@ -436,6 +439,7 @@ imagesTable pid window url runtimeM registryM images allImages =
 
 imageDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 imageDetailGetH pid imageM fromParam toParam sinceParam = do
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   images <- imagesFromRows <$> infraSnapshot pid window
   addRespHeaders
@@ -608,6 +612,7 @@ kubernetesTable pid window url resource clusterM namespaceM statusM rows allRows
 
 kubernetesDetailGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DetailGet)
 kubernetesDetailGetH pid resourceM nameM clusterM namespaceM fromParam toParam sinceParam = do
+  void $ ProjectsM.sessionAndProject pid
   window <- mkWindow fromParam toParam sinceParam
   let resource = parseParam KubePods display resourceM
   rows <- kubeRowsFromRows resource <$> infraSnapshot pid window

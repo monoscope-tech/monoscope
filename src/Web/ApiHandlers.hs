@@ -842,7 +842,7 @@ apiKeyCreate :: Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
 apiKeyCreate pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
-  let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
+  encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
   k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}

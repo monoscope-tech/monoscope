@@ -352,7 +352,8 @@ onboardingFinishPostH pid = do
 
 onboardingAlertsPostH :: Projects.ProjectId -> NotifChannelForm -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
 onboardingAlertsPostH pid form = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  -- ...AtLeastMember: writes @everyone phone/email sent via operator Twilio/mail; keep the demo guest out.
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let cleanEmails = V.fromList $ ordNub $ filter (not . T.null) $ map T.strip form.emails
       cleanPhone = T.strip form.phoneNumber
   let savePhone = unless (T.null cleanPhone) $ case Notify.parsePhoneE164 cleanPhone of

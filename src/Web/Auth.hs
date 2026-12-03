@@ -714,7 +714,13 @@ clientMetadataH (Just authTextB64) = do
   appCtx <- ask @AuthContext
   -- Malformed keys are anyone's to send (a Go client posted a wrong-length one ~30 times a day,
   -- each an attention log): a 401, not a page.
-  let keyIdM = rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 $ stripBearer authTextB64)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey (encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey)
+  -- v1: GCM token (current) decrypts via decryptSecret; a legacy AES-CTR token falls back to the
+  -- old path. Both resolve to the key's UUID; lookup itself is a key_prefix string match.
+  let secret = encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey
+      tok = stripBearer authTextB64
+      keyIdM =
+        (rightToMaybe (ProjectApiKeys.decryptSecret secret tok) >>= UUID.fromASCIIBytes)
+          <|> (rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 tok)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey secret)
   case ProjectApiKeys.ProjectApiKeyId <$> keyIdM of
     Nothing -> throwError err401
     Just apiKeyUUID -> do
@@ -779,21 +785,31 @@ deviceTokenH mCode = do
   case mCode of
     Nothing -> errResp "missing device_code"
     Just dCode -> do
-      rows <-
+      -- Single-use: atomically delete the approved row so two concurrent polls can't both redeem it.
+      consumed <-
         EHasql.interp
-          [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
-      now <- currentTime
-      case rows of
-        [] -> errResp "invalid_device_code"
-        ((mbSessId, expiresAt) : _)
-          | now > expiresAt -> errResp "expired_token"
-          | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
-          | Just sessUuid <- mbSessId -> do
-              mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
-              let projectInfos =
-                    mbSess <&> \sess ->
-                      [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
-              pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+          [HI.sql| DELETE FROM users.device_auth_codes
+                   WHERE device_code = #{dCode} AND session_id IS NOT NULL AND expires_at > now()
+                   RETURNING session_id |]
+      case (consumed :: [Maybe UUID.UUID]) of
+        (Just sessUuid : _) -> do
+          mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
+          let projectInfos =
+                mbSess <&> \sess ->
+                  [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
+          pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+        -- No approved row consumed: distinguish pending / expired / invalid (or already used).
+        _ -> do
+          rows <-
+            EHasql.interp
+              [HI.sql| SELECT session_id, expires_at FROM users.device_auth_codes WHERE device_code = #{dCode} |]
+          now <- currentTime
+          case rows of
+            [] -> errResp "invalid_device_code"
+            ((mbSessId, expiresAt) : _)
+              | now > expiresAt -> errResp "expired_token"
+              | Nothing <- (mbSessId :: Maybe UUID.UUID) -> errResp "authorization_pending"
+              | otherwise -> errResp "invalid_device_code"
 
 
 -- | GET shows the confirmation; only the POST approves. A GET that approved let any

@@ -14,6 +14,8 @@ import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
+import Data.ByteString.Base64 qualified as B64
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
@@ -36,7 +38,7 @@ import Servant.Server.Experimental.Auth (unAuthHandler)
 import System.Config (AuthContext (hasqlPool))
 import System.Config qualified as Config
 import System.Server qualified as Server
-import System.Types (ApiPrincipal (..))
+import System.Types (ATBaseCtx, ApiPrincipal (..))
 import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
@@ -48,6 +50,7 @@ spec = around withTestResources do
   it "sign-in: unauthenticated challenges, one demo-guest session, basic-auth reuse and scope, Auth0 hints, device approval, API-key metadata" \tr -> do
     let sessionFor url challenge = runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just url) challenge
         sessionRows email = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions ps JOIN users.users u ON u.id = ps.user_id WHERE u.email = ? |] (Only (email :: Text))
+        base :: ATBaseCtx a -> IO (Either ServerError a)
         base = Servant.runHandler . effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider
     -- A fetch/XHR follows a 302 transparently, so redirecting it to the login page hands
     -- JavaScript a 200 HTML document and every `res.json()` throws: one alert an hour for 133 days.
@@ -102,11 +105,34 @@ spec = around withTestResources do
     _ <- testServant tr $ Auth.deviceApproveH True (Just code)
     bound `shouldReturn` True
 
+    -- Device token is single-use: an approved code redeems once, a replay is refused, and a
+    -- pending (unapproved) poll must not consume the row.
+    dcode <- UUID.toText <$> UUIDV4.nextRandom
+    ucode <- T.take 8 . UUID.toText <$> UUIDV4.nextRandom
+    dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, ?, now() + interval '5 minutes') |] (dcode, ucode)
+    _ <- testServant tr $ Auth.deviceApproveH True (Just ucode)
+    Right firstExchange <- base $ Auth.deviceTokenH (Just dcode)
+    firstExchange.sessionId `shouldSatisfy` isJust
+    Right replay <- base $ Auth.deviceTokenH (Just dcode)
+    replay.err `shouldBe` Just "invalid_device_code"
+    pcode <- UUID.toText <$> UUIDV4.nextRandom
+    dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, gen_random_uuid()::text, now() + interval '5 minutes') |] (Only pcode)
+    Right pending <- base $ Auth.deviceTokenH (Just pcode)
+    pending.err `shouldBe` Just "authorization_pending"
+    dbOne @_ @Bool tr [sql| SELECT EXISTS(SELECT 1 FROM users.device_auth_codes WHERE device_code = ?) |] (Only pcode) `shouldReturn` True
+
     -- SDK client metadata: a live project's key gets its pubsub config; a bad or wrong-length
     -- (unpadded base64) key, or a key whose project was deleted, is a 401.
     key <- createTestAPIKey tr testPid "metadata"
     Right meta <- base $ Auth.clientMetadataH (Just key)
     (meta.projectId, meta.topicId, meta.pubsubProjectId) `shouldBe` (testPid, "monoscope-prod-default", "past-3")
+    -- backward compatibility: a token minted with the former AES-CTR format still authenticates
+    -- (the key is matched by key_prefix and decrypted via the legacy fallback in clientMetadataH).
+    legacyUuid <- UUIDV4.nextRandom
+    let legacyTok = decodeUtf8 $ B64.encodeBase64' $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
+    dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyUuid, testPid, legacyTok)
+    Right legacyMeta <- base $ Auth.clientMetadataH (Just legacyTok)
+    legacyMeta.projectId `shouldBe` testPid
     victim <- createTestProject tr "deleted"
     deletedKey <- createTestAPIKey tr victim "metadata"
     dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only victim)
@@ -169,7 +195,7 @@ spec = around withTestResources do
   it "apiKey_scopeIsEnforced" \tr -> do
     let mint scope name = runQueryEffect tr do
           u <- liftIO UUIDV4.nextRandom
-          let token = ProjectApiKeys.encodeApiKeyB64 tr.trATCtx.config.apiKeyEncryptionSecretKey u
+          token <- ProjectApiKeys.encodeApiKeyB64 tr.trATCtx.config.apiKeyEncryptionSecretKey u
           ProjectApiKeys.insertProjectApiKey =<< ProjectApiKeys.newProjectApiKeys testPid u name scope token
           pure token
         probe key m p =
