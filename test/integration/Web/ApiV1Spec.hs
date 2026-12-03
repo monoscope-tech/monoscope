@@ -216,8 +216,9 @@ spec = describe "API v1" do
               _ -> fail "scoped key not created"
       readKey <- scoped ScopeRead "read-only"
       ingestKey <- scoped ScopeIngest "ingest-only"
-      fmap snd <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just ScopeIngest
       traverse (\k -> status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer k]) [readKey, ingestKey] `shouldReturn` [403, 403]
+      preferred <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, bearer apiKey]
+      preferred.key `shouldBe` ingestKey
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"
       let mcp body = request app H.methodPost "/api/v1/mcp" [json, bearer mcpKey] (AE.encode body) <&> \r -> (status r, AE.decode @AE.Value (WT.simpleBody r))
