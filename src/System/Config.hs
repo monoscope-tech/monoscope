@@ -27,7 +27,7 @@ import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
-import Models.Projects.ApiKeyScope (ApiKeyScope)
+import Models.Projects.ApiKeyScope (ApiKeyScope, KeyUse)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.ContainerTypes qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -516,6 +516,7 @@ data AuthContext = AuthContext
   -- Spelled structurally rather than as @GitSync.GitHubCredentialId@: importing that module
   -- here closes a cycle through 'Models.Projects.ProjectApiKeys'.
   , projectKeyCache :: Cache Text (Maybe (Projects.ProjectId, ApiKeyScope))
+  , keyUseStamps :: Cache (KeyUse, Text) ()
   , extractionWorker :: ExtractionWorker.WorkerState Telemetry.OtelLogsAndSpans
   , traceSessionCache :: QueryCache.TraceSessionCache
   , tfCircuit :: ExtractionWorker.CircuitBreaker
@@ -648,6 +649,7 @@ configToEnv config = do
   projectCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
   -- Revocation clears only this process's entry; other replicas keep a revoked key until it expires.
   projectKeyCache <- liftIO $ newCache (Just $ TimeSpec (5 * 60) 0)
+  keyUseStamps <- liftIO $ newCache (Just $ TimeSpec (60 * 60) 0)
   logsPatternCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
   hostStatsCache <- liftIO $ newCache (Just $ TimeSpec 300 0)
   endpointStatsCache <- liftIO $ newCache (Just $ TimeSpec 300 0)
@@ -711,6 +713,7 @@ configToEnv config = do
       , probeManager
       , projectCache
       , projectKeyCache
+      , keyUseStamps
       , logsPatternCache
       , hostStatsCache
       , endpointStatsCache

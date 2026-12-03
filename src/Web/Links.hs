@@ -324,6 +324,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
     apiGet :: mode :- "p" :> ProjectId :> "apis" :> Get '[HTML] (RespHeaders (Opaque "Settings.ApiGet"))
   , apiDelete :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> Action 'DELETE (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
   , apiPatch :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> Action 'PATCH (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
+  , apiRestrict :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> "restrict" :> Action 'POST (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
   , apiPost :: mode :- "p" :> ProjectId :> "apis" :> ReqBody '[FormUrlEncoded] (Opaque "Settings.GenerateAPIKeyForm") :> Unrefusable 'POST (Opaque "Settings.ApiMut")
   , -- Charts and widgets
     chartsDataGet :: mode :- "chart_data" :> QueryParam "db_source" Hasql.SqlSource :> QueryParam "data_type" Charts.DataType :> QueryParam "pid" Projects.ProjectId :> QPT "query" :> QPT "query_sql" :> QPT "since" :> QPT "from" :> QPT "to" :> QPT "source" :> QueryParam "chart_type" Parser.BinDensity :> AllQueryParams :> Get '[JSON] Charts.MetricsData

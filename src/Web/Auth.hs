@@ -71,7 +71,7 @@ import Log (Logger)
 import Lucid (Html, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
-import Models.Projects.ApiKeyScope (ApiKeyScope (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
@@ -318,7 +318,7 @@ type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 -- when the bearer is /not/ a session (see 'apiKeyAuthHandler').
 resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKeyProject bearerToken pidM =
-  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey token) <|> do
+  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId

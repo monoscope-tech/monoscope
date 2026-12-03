@@ -913,6 +913,7 @@ withTestResources :: (TestResources -> IO ()) -> IO ()
 withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   projectCache <- newCache (Just $ TimeSpec (60 * 60) 0)
   projectKeyCache <- newCache (Just $ TimeSpec (60 * 60) 0)
+  keyUseStamps <- newCache (Just $ TimeSpec (60 * 60) 0)
   logsPatternCache <- newCache (Just $ TimeSpec (30 * 60) 0) -- Cache for log patterns, 30 minutes TTL
   hostStatsCache <- newCache (Just $ TimeSpec 300 0)
   endpointStatsCache <- newCache (Just $ TimeSpec 300 0)
@@ -993,6 +994,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           codeBlobCache
           repoListCache
           projectKeyCache
+          keyUseStamps
           extractionWorker
           traceSessionCache
           tfCircuit

@@ -15,6 +15,7 @@ module Pages.Settings (
   apiGetH,
   apiPostH,
   apiActivateH,
+  apiRestrictH,
   apiDeleteH,
   GenerateAPIKeyForm (..),
   ApiGet (..),
@@ -312,7 +313,11 @@ apiActivateH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCt
 apiActivateH pid = apiKeySetActive pid ActivateApiKey
 
 
-data ApiKeyMutation = ActivateApiKey | RevokeApiKey
+apiRestrictH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
+apiRestrictH pid = apiKeySetActive pid RestrictToIngest
+
+
+data ApiKeyMutation = ActivateApiKey | RevokeApiKey | RestrictToIngest
 
 
 data ApiKeyNotFound = ApiKeyNotFound
@@ -325,14 +330,15 @@ apiKeySetActive pid mutation keyid = act do
   sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   currentKeys <- ProjectApiKeys.projectApiKeysByProjectId pid
   let ownedKey = find ((== keyid) . (.id)) currentKeys
-      (apply, event, cachedProject) = case mutation of
-        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, Just pid)
-        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, Nothing)
+      (apply, event, cached) = case mutation of
+        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, \key -> Just (pid, key.keyScope))
+        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, const Nothing)
+        RestrictToIngest -> (ProjectApiKeys.restrictToIngest, Projects.AEApiKeyRestricted, const $ Just (pid, ScopeIngest))
   res <- maybe (pure 0) (const $ apply keyid) ownedKey
   if res > 0
     then do
       appCtx <- ask @AuthContext
-      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix ((,key.keyScope) <$> cachedProject)
+      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix (cached key)
       Projects.logAuditS pid event sess Nothing
       Right . ApiKeyToggled mutation pid <$> apiKeysForProject pid
     else pure $ Left ApiKeyNotFound
@@ -359,6 +365,7 @@ instance Outcome ApiMut where
       ApiPostCopy _ -> "Created API Key successfully"
       ApiKeyToggled ActivateApiKey _ _ -> "Activated API Key Successfully"
       ApiKeyToggled RevokeApiKey _ _ -> "Revoked API Key Successfully"
+      ApiKeyToggled RestrictToIngest _ _ -> "Restricted the API key to ingest"
 
 
 -- | apiGetH renders the api keys list page which includes a modal for creating the apikeys.
@@ -452,6 +459,19 @@ makeApiKeysTable pid canEdit apiKeys elemId =
       [ Table.col "Title" \apiKey ->
           span_ [class_ "text-textStrong font-semibold text-sm truncate min-w-0 block max-w-48"] $ toHtml apiKey.title
       , Table.col "Access" \apiKey -> span_ [class_ "text-sm text-textWeak whitespace-nowrap"] $ toHtml $ fst $ scopeText apiKey.keyScope
+      , -- A full key that never called the API only ingests: offer to narrow it, saying since when.
+        Table.col "Last used" \apiKey -> div_ [class_ "flex flex-col gap-1 text-xs text-textWeak whitespace-nowrap"] do
+          forM_ ([("Ingest ", apiKey.lastIngestAt), ("API ", apiKey.lastApiAt)] :: [(Text, Maybe UTCTime)]) \(use, at) -> span_ $ toHtml use >> maybe "never" (localTimeFmt_ "MMM d") at
+          when (canEdit && apiKey.active && apiKey.keyScope == ScopeFull && isNothing apiKey.lastApiAt)
+            $ button_
+              [ type_ "button"
+              , class_ "btn btn-xs btn-ghost w-fit px-1 text-textBrand"
+              , hxPost_ $ urls.apiRestrict pid apiKey.id
+              , hxConfirm_ $ "Restrict " <> apiKey.title <> " to ingest? It will no longer read telemetry or change settings."
+              , hxTarget_ settingsContentTarget
+              , title_ $ "No API use recorded since " <> fmtDate "%b %-e, %Y" apiKey.usageSince
+              ]
+              "Restrict to ingest"
       , -- Titles repeat (two "js-sdk2"); the creation date is what tells such keys apart.
         Table.col "Created" \apiKey -> span_ [class_ "text-sm text-textWeak tabular-nums whitespace-nowrap"] $ localTimeFmt_ "MMM d, yyyy" apiKey.createdAt
       , Table.col "Key" \apiKey ->

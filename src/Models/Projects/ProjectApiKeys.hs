@@ -8,6 +8,7 @@ module Models.Projects.ProjectApiKeys (
   getProjectIdByApiKey,
   resolveApiKey,
   activateApiKey,
+  restrictToIngest,
   decryptAPIKey,
   SecretError (..),
   encryptSecret,
@@ -42,8 +43,9 @@ import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Hasql.Session qualified as Session
+import Hasql.Statement (Statement)
 import Models.Ids qualified as Projects
-import Models.Projects.ApiKeyScope (ApiKeyScope (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils (UUIDId (..), selectFrom)
 import Relude hiding (ask, id)
@@ -76,6 +78,9 @@ data ProjectApiKey = ProjectApiKey
   , title :: Text
   , keyPrefix :: Text
   , keyScope :: ApiKeyScope
+  , lastIngestAt :: Maybe UTCTime
+  , lastApiAt :: Maybe UTCTime
+  , usageSince :: UTCTime
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData, ToRow)
@@ -85,14 +90,14 @@ data ProjectApiKey = ProjectApiKey
 newProjectApiKeys :: Time :> es => Projects.ProjectId -> UUID.UUID -> Text -> ApiKeyScope -> Text -> Eff es ProjectApiKey
 newProjectApiKeys projectId projectKeyUUID title keyScope keyPrefix = do
   createdAt <- Time.currentTime
-  pure ProjectApiKey{id = ProjectApiKeyId projectKeyUUID, updatedAt = createdAt, deletedAt = Nothing, active = True, ..}
+  pure ProjectApiKey{id = ProjectApiKeyId projectKeyUUID, updatedAt = createdAt, deletedAt = Nothing, active = True, lastIngestAt = Nothing, lastApiAt = Nothing, usageSince = createdAt, ..}
 
 
 insertProjectApiKey :: DB es => ProjectApiKey -> Eff es ()
 insertProjectApiKey ProjectApiKey{..} =
   Hasql.interpExecute_
-    [HI.sql| INSERT INTO projects.project_api_keys (id, created_at, updated_at, deleted_at, active, project_id, title, key_prefix, key_scope)
-           VALUES (#{id}, #{createdAt}, #{updatedAt}, #{deletedAt}, #{active}, #{projectId}, #{title}, #{keyPrefix}, #{keyScope}) |]
+    [HI.sql| INSERT INTO projects.project_api_keys (id, created_at, updated_at, deleted_at, active, project_id, title, key_prefix, key_scope, usage_since)
+           VALUES (#{id}, #{createdAt}, #{updatedAt}, #{deletedAt}, #{active}, #{projectId}, #{title}, #{keyPrefix}, #{keyScope}, #{usageSince}) |]
 
 
 projectApiKeysByProjectId :: DB es => Projects.ProjectId -> Eff es [ProjectApiKey]
@@ -105,6 +110,13 @@ revokeApiKey :: (DB es, Time :> es) => ProjectApiKeyId -> Eff es Int64
 revokeApiKey kid = do
   now <- Time.currentTime
   Hasql.interpExecute [HI.sql| UPDATE projects.project_api_keys SET deleted_at = #{now}, active = false WHERE id = #{kid} |]
+
+
+-- | Narrows a full key to ingest only; any other key is left alone.
+restrictToIngest :: DB es => ProjectApiKeyId -> Eff es Int64
+restrictToIngest kid =
+  Hasql.interpExecute
+    [HI.sql| UPDATE projects.project_api_keys SET key_scope = #{ScopeIngest} WHERE id = #{kid} AND key_scope = #{ScopeFull} AND active |]
 
 
 activateApiKey :: DB es => ProjectApiKeyId -> Eff es Int64
@@ -126,41 +138,55 @@ getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE
 -- nothing for 17 days behind this @Nothing@ while its subscription kept billing.
 -- The log is emitted on the cache miss, so a rejected key costs one line per key
 -- per TTL rather than one per request.
-resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
-resolveApiKey projectKey = do
+--
+-- A resolved key's use is stamped at most hourly per process ('Config.keyUseStamps'), so ingest
+-- pays one in-memory lookup per request; a failed stamp is logged and never fails the request.
+resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
+resolveApiKey use projectKey = do
   appCtx <- Effectful.ask @Config.AuthContext
-  liftIO (Cache.lookup appCtx.projectKeyCache projectKey) >>= \case
-    Just cached -> pure cached
-    Nothing -> do
-      row :: Maybe (Projects.ProjectId, ApiKeyScope, Bool) <-
-        liftIO
-          $ OHasql.use
-            appCtx.hasqlPool
-            ( Session.statement
-                ()
-                ( HI.interp
-                    True
-                    [HI.sql|
+  resolved <- lookupKey appCtx
+  when (isJust resolved) $ whenNothingM_ (liftIO $ Cache.lookup appCtx.keyUseStamps (use, projectKey)) do
+    liftIO $ Cache.insert appCtx.keyUseStamps (use, projectKey) ()
+    let stamp = case use of
+          UsedToIngest -> [HI.sql| UPDATE projects.project_api_keys SET last_ingest_at = app_now() WHERE key_prefix = #{projectKey} |]
+          UsedForApi -> [HI.sql| UPDATE projects.project_api_keys SET last_api_at = app_now() WHERE key_prefix = #{projectKey} |]
+    stamped <- liftIO $ OHasql.use appCtx.hasqlPool (Session.statement () (HI.interp True stamp :: Statement () HI.RowsAffected))
+    whenLeft_ stamped $ Log.logAttention "api key use was not recorded" . show @Text
+  pure resolved
+  where
+    lookupKey appCtx =
+      liftIO (Cache.lookup appCtx.projectKeyCache projectKey) >>= \case
+        Just cached -> pure cached
+        Nothing -> do
+          row :: Maybe (Projects.ProjectId, ApiKeyScope, Bool) <-
+            liftIO
+              $ OHasql.use
+                appCtx.hasqlPool
+                ( Session.statement
+                    ()
+                    ( HI.interp
+                        True
+                        [HI.sql|
       SELECT k.project_id, k.key_scope, (p.active AND p.deleted_at IS NULL)
         FROM projects.project_api_keys k
         JOIN projects.projects p ON p.id = k.project_id
        WHERE k.key_prefix = #{projectKey} AND k.active = TRUE AND k.deleted_at IS NULL
     |]
+                    )
                 )
-            )
-          >>= either (throwIO . Hasql.HasqlException) pure
-      whenJust (mfilter (\(_, _, ok) -> not ok) row) \(pid, _, _) ->
-        Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
-      let resolved = (\(pid, scope, _) -> (pid, scope)) <$> mfilter (\(_, _, ok) -> ok) row
-      liftIO $ Cache.insert appCtx.projectKeyCache projectKey resolved
-      pure resolved
+              >>= either (throwIO . Hasql.HasqlException) pure
+          whenJust (mfilter (\(_, _, ok) -> not ok) row) \(pid, _, _) ->
+            Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
+          let resolved = (\(pid, scope, _) -> (pid, scope)) <$> mfilter (\(_, _, ok) -> ok) row
+          liftIO $ Cache.insert appCtx.projectKeyCache projectKey resolved
+          pure resolved
 
 
 -- | Project-only resolution for the telemetry-ingest paths (OTLP, Pub/Sub, Kafka), which
 -- never reach 'Web.Auth.principalRefusal'. A 'ScopeRead' key must not ingest, so it is
 -- filtered here; 'ScopeIngest'/'ScopeFull' ingest as before.
 getProjectIdByApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => Text -> Eff es (Maybe Projects.ProjectId)
-getProjectIdByApiKey = fmap (fmap fst . mfilter ((/= ScopeRead) . snd)) . resolveApiKey
+getProjectIdByApiKey = fmap (fmap fst . mfilter ((/= ScopeRead) . snd)) . resolveApiKey UsedToIngest
 
 
 projectIdsByProjectApiKeys :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => V.Vector Text -> Eff es (V.Vector (Text, Projects.ProjectId))

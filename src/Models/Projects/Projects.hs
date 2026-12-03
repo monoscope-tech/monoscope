@@ -1851,6 +1851,7 @@ data AuditEvent
   | AEApiKeyCreated
   | AEApiKeyRevoked
   | AEApiKeyActivated
+  | AEApiKeyRestricted
   | AEMonitorDeleted
   | AES3Configured
   | AES3Removed
