@@ -2,7 +2,9 @@ module Web.AuthSpec (spec) where
 
 import BackgroundJobs qualified
 import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (..))
+import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as B64
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List qualified as L
 import Data.Text qualified as T
@@ -14,9 +16,6 @@ import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
-import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
-import Data.Base64.Types qualified as B64T
-import Data.ByteString.Base64 qualified as B64
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
@@ -217,7 +216,7 @@ spec = around withTestResources do
     let demoPid = Projects.demoProjectId
         asGuest = tr{trSessAndHeader = guest}
     runQueryEffect tr (PM.getSessionPermission demoPid (getResponse guest).user.id) `shouldReturn` Just PM.PEdit
-    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
+    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
     httpStatus asGuest (void $ Home.homeGetH demoPid) `shouldReturn` 200
     -- The demo's GitHub credential is the operator's installation: the guest neither lists, connects nor unlinks through it.
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]

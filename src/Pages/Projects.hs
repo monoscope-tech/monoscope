@@ -1431,7 +1431,7 @@ projectOnboardingH = do
       _ <- Projects.insertProject Projects.CreateProject{id = pid, title = "Onboarding Project", description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
       projectKeyUUID <- UUID.genUUID
       encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
-      pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeFull encryptedKeyB64
+      pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeIngest encryptedKeyB64
       _ <- ProjectApiKeys.insertProjectApiKey pApiKey
       _ <- ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers pid sess.user.id ProjectMembers.PAdmin]
       Projects.logAuditS pid Projects.AEProjectCreated sess Nothing

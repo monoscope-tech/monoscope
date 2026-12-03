@@ -21,6 +21,7 @@ import Effectful (Eff, IOE, (:>))
 import Hasql.Interpolate qualified as HI
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as PM
@@ -36,6 +37,7 @@ import Pages.Charts.Charts qualified as Charts
 import Pages.Charts.Types (MetricsData (..))
 import Pages.Dashboards qualified as DashPage
 import Pages.LogExplorer.Log qualified as Log
+import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
@@ -50,7 +52,7 @@ import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Environment (setEnv, unsetEnv)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Types (ATBaseCtx, ApiPrincipal (..), effToServantHandlerTestHTTP)
+import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
@@ -207,6 +209,16 @@ spec = describe "API v1" do
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
       fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
+      -- A read-only key cannot fetch a key that writes; an ingest-only key gets only an ingest-only key back.
+      let scoped scope title =
+            call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title, from = Nothing, scope = Just scope}) >>= \case
+              Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
+              _ -> fail "scoped key not created"
+      readKey <- scoped ScopeRead "read-only"
+      ingestKey <- scoped ScopeIngest "ingest-only"
+      status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer readKey] `shouldReturn` 403
+      handedOut <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, bearer ingestKey]
+      fmap snd <$> runQueryEffect tr (resolveApiKeyProject handedOut.key Nothing) `shouldReturn` Just ScopeIngest
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"
       let mcp body = request app H.methodPost "/api/v1/mcp" [json, bearer mcpKey] (AE.encode body) <&> \r -> (status r, AE.decode @AE.Value (WT.simpleBody r))

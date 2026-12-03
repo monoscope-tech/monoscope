@@ -212,6 +212,7 @@ import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -1663,7 +1664,7 @@ mergeSpanRequests reqs = defMessage & TSF.resourceSpans .~ concatMap (^. TSF.res
 -- | Helper to create an API key for testing using handler
 createTestAPIKey :: TestResources -> Projects.ProjectId -> Text -> IO Text
 createTestAPIKey tr projectId keyName = do
-  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing)
+  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing (Just ScopeFull))
   case result of
     Done (Api.ApiPost _ _ (Just (_, keyText))) -> pure keyText
     _ -> error "Failed to create API key via handler"

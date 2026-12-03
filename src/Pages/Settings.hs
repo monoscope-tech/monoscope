@@ -110,6 +110,7 @@ import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.PrometheusScrapeConfigs (safeScrapeUrl)
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Projects.Activation qualified as Activation
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (Team (..), getTeamsById, resolveTeamEmails)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -280,6 +281,7 @@ instance ToHtml StorageGet where
 data GenerateAPIKeyForm = GenerateAPIKeyForm
   { title :: Text
   , from :: Maybe Text
+  , scope :: Maybe ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
@@ -291,7 +293,7 @@ apiPostH pid apiKeyForm = do
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
   encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
-  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title ProjectApiKeys.ScopeFull encryptedKeyB64
+  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title (fromMaybe ScopeIngest apiKeyForm.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid
   Projects.logAuditS pid Projects.AEApiKeyCreated sess
@@ -398,6 +400,13 @@ apiKeysPage settings = do
           p_ [class_ "mt-1 text-sm text-textWeak text-pretty"] "Keys authenticate the telemetry your services send to this project."
           form_ [hxPost_ $ urls.apiPost pid, class_ "flex flex-col gap-6 pt-4", hxTarget_ settingsContentTarget] do
             formField_ FieldMd def{placeholder = "Production collector", hint = Just "Name it after the service or environment that uses it.", inputId = Just "api-key-title", extraAttrs = [maxlength_ "100", autocomplete_ "off"]} "Key title" "title" True Nothing
+            fieldset_ [class_ "flex flex-col gap-2"] do
+              legend_ [class_ "mb-1 text-sm font-medium text-textStrong"] "Access"
+              forM_ [minBound .. maxBound] \scope -> label_ [class_ "flex cursor-pointer items-start gap-3 rounded-lg border border-strokeWeak p-3 has-[:checked]:border-strokeBrand-strong"] do
+                input_ $ [type_ "radio", name_ "scope", value_ (display scope), class_ "radio radio-sm mt-0.5"] <> [checked_ | scope == ScopeIngest]
+                span_ [class_ "flex flex-col"] do
+                  span_ [class_ "text-sm text-textStrong"] $ toHtml $ fst $ scopeText scope
+                  span_ [class_ "text-xs text-textWeak text-pretty"] $ toHtml $ snd $ scopeText scope
             div_ [class_ "mt-3 flex justify-end gap-2"] do
               button_ [type_ "button", class_ "btn", onclick_ "this.closest('dialog').close()"] "Cancel"
               button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Create key"
@@ -406,6 +415,14 @@ apiKeysPage settings = do
   where
     pid = settings.projectId
     canEdit = maybe False (>= ProjectMembers.PEdit) settings.permission
+
+
+-- | A scope's name and what a key with it may do, as the key form and list show them.
+scopeText :: ApiKeyScope -> (Text, Text)
+scopeText = \case
+  ScopeIngest -> ("Ingest only", "Sends telemetry and session replays. Use it in services and browser SDKs.")
+  ScopeRead -> ("Read only", "Queries telemetry through the API, CLI, or MCP. Cannot change anything.")
+  ScopeFull -> ("Full access", "Reads and changes monitors, dashboards, and settings. Keep it out of apps.")
 
 
 apiMainContent :: Projects.ProjectId -> Bool -> V.Vector ProjectApiKeys.ProjectApiKey -> Maybe (ProjectApiKeys.ProjectApiKey, Text) -> Html ()
@@ -434,6 +451,7 @@ makeApiKeysTable pid canEdit apiKeys elemId =
     apiKeyColumns =
       [ Table.col "Title" \apiKey ->
           span_ [class_ "text-textStrong font-semibold text-sm truncate min-w-0 block max-w-48"] $ toHtml apiKey.title
+      , Table.col "Access" \apiKey -> span_ [class_ "text-sm text-textWeak whitespace-nowrap"] $ toHtml $ fst $ scopeText apiKey.keyScope
       , -- Titles repeat (two "js-sdk2"); the creation date is what tells such keys apart.
         Table.col "Created" \apiKey -> span_ [class_ "text-sm text-textWeak tabular-nums whitespace-nowrap"] $ localTimeFmt_ "MMM d, yyyy" apiKey.createdAt
       , Table.col "Key" \apiKey ->

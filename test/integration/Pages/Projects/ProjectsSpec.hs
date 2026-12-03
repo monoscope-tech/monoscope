@@ -19,6 +19,7 @@ import Database.PostgreSQL.Simple (Query)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectApiKeys qualified as Keys
 import Models.Projects.ProjectMembers (Permissions (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -125,8 +126,9 @@ spec = around withTestResources do
     let keyActive kid = fmap (.active) . find ((== kid) . (.id))
     Settings.ApiGet (PageCtx _ settings) <- call tr $ Settings.apiGetH testPid
     length settings.keys `shouldBe` 1
-    Done (Settings.ApiPost pid created (Just (apiKey, keyText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Test", from = Nothing}
-    (pid, length created, apiKey.title, apiKey.active, apiKey.keyPrefix) `shouldBe` (testPid, 2, "Test", True, keyText)
+    Done (Settings.ApiPost pid created (Just (apiKey, keyText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Test", from = Nothing, scope = Nothing}
+    -- Most keys only send telemetry, so a key made without choosing an access level only ingests.
+    (pid, length created, apiKey.title, apiKey.active, apiKey.keyPrefix, apiKey.keyScope) `shouldBe` (testPid, 2, "Test", True, keyText, ScopeIngest)
     ingestLog tr keyText "accepted before revoke" frozenTime
     Right (Settings.ApiKeyToggled _ _ revoked) <- call tr $ Settings.apiDeleteH testPid apiKey.id
     keyActive apiKey.id revoked `shouldBe` Just False
@@ -142,7 +144,7 @@ spec = around withTestResources do
     setRole tr testPid PView
     viewer <- renderT <$> call tr (Settings.apiGetH testPid)
     filter (`T.isInfixOf` viewer) (["New Key", "aria-label=\"Revoke ", "aria-label=\"Activate ", "aria-label=\"Show value for ", "aria-label=\"Copy "] <> map (.keyPrefix) keys) `shouldBe` []
-    traverse (httpStatus tr) [void $ Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "Forbidden" Nothing), void $ Settings.apiDeleteH testPid apiKey.id, void $ Settings.apiActivateH testPid apiKey.id] `shouldReturn` [403, 403, 403]
+    traverse (httpStatus tr) [void $ Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "Forbidden" Nothing Nothing), void $ Settings.apiDeleteH testPid apiKey.id, void $ Settings.apiActivateH testPid apiKey.id] `shouldReturn` [403, 403, 403]
     map (\k -> (k.id, k.active)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid) `shouldReturn` map (\k -> (k.id, k.active)) keys
 
   it "members and teams: invite, re-role, remove, re-add; non-admins cannot; the free tier hides invitees; teams validate" \tr -> do
