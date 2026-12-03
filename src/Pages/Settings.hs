@@ -108,6 +108,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxIndicator_, hxPatch_, hxPost_, hxSwapOob_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.PrometheusScrapeConfigs (safeScrapeUrl)
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Projects.Activation qualified as Activation
@@ -606,18 +607,25 @@ instance ToHtml AuditLogGet where
 -- | Who did what in this project: people's changes, issue lifecycle, and AI agent operations, newest first.
 auditLogGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> ATAuthCtx (RespHeaders AuditLogGet)
 auditLogGetH pid sourceM actorM beforeM = do
-  (_, _, bw) <- mkPageCtx pid
-  entries <- Projects.projectActivity pid sourceM actorM beforeM 100
+  (sess, _, bw) <- mkPageCtx pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM beforeM 100
   addRespHeaders $ AuditLogGet $ PageCtx bw{pageTitle = "Audit log", isSettingsPage = True} (pid, sourceM, actorM, entries)
 
 
 auditLogCsvGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> ATAuthCtx (Headers '[Header "Content-Disposition" Text] Text)
 auditLogCsvGetH pid sourceM actorM = do
-  _ <- Projects.sessionAndProject pid
-  entries <- Projects.projectActivity pid sourceM actorM Nothing 10000
+  (sess, _) <- Projects.sessionAndProject pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM Nothing 10000
   let row = T.intercalate "," . map (\t -> "\"" <> T.replace "\"" "\"\"" t <> "\"")
       rows = row ["time", "source", "actor_kind", "actor", "event", "target_kind", "target", "target_id"] : [row [formatUTC e.at, display e.source, display e.actorKind, fold e.actor, e.event, fold e.targetKind, fold e.targetTitle, fold e.targetId] | e <- entries]
   pure $ addHeader ("attachment; filename=\"audit-log-" <> pid.toText <> ".csv\"") $ unlines rows
+
+
+viewerActivity :: Projects.ProjectId -> Projects.UserId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> ATAuthCtx [Projects.ActivityEntry]
+viewerActivity pid uid sourceM actorM beforeM limit = do
+  role <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid uid
+  visible <- Investigations.visibleConversationIds pid role (Investigations.MemberViewer uid)
+  Projects.projectActivity pid visible sourceM actorM beforeM limit
 
 
 auditLogPage_ :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> [Projects.ActivityEntry] -> Html ()

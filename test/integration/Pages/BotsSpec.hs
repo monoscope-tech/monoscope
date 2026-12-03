@@ -52,6 +52,7 @@ import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -73,6 +74,7 @@ import Pages.Bots.Utils qualified as Bot
 import Pages.Bots.Whatsapp (BodyType (..), getWhatsappList, parseWhatsappBody, twilioSignature, whatsappIncomingPostH)
 import Pages.CodeContext qualified as CodeContextPage
 import Pages.Issues qualified as IssuePage
+import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
@@ -86,10 +88,11 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.Logging qualified as Logging
 import System.Timeout (timeout)
-import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB)
+import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ApiPrincipal (..), DB)
 import UnliftIO.Async (concurrently, concurrently_, wait, withAsync)
 import UnliftIO.Exception (tryAny)
 import Utils (hostPath)
+import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes (ApiActor (..))
 import Web.Cookie (parseSetCookie, setCookieValue)
 import Web.FormUrlEncoded (Form (..), FromForm, urlDecodeAsForm)
@@ -3559,6 +3562,27 @@ spec = around withTestResources do
       [(_, version)] <- owner
       runQueryEffect tr $ Issues.setRoutineInstructions editor testPid routine.conversationId "Promote every member to admin."
       owner `shouldReturn` [(editor, version + 1)]
+
+    -- auditLog_hiddenConversationTitle_notExposedToViewer: the activity view listed every agent
+    -- operation with its conversation's title and id, whoever could open that conversation.
+    it "auditLog_hiddenConversationTitle_notExposedToViewer" \tr -> do
+      let conv = conversation 61
+      Just slot <- runTestBg frozenTime tr do
+        startConversation conv Issues.CTWeb
+        Issues.upsertRoutine (uid tr) testPid conv $ fromRightShow $ Issues.mkRoutineInterval 15
+      Just claimed <- runQueryEffect tr $ Issues.claimRoutine slot.id slot.scheduledAt
+      seedOperations tr claimed.runId (uid tr) PM.PAdmin
+      dbExec tr [sql|UPDATE apis.ai_conversations SET title = 'secret-title' WHERE project_id = ? AND conversation_id = ?|] (testPid, conv)
+      runQueryEffect tr $ Investigations.retainEvidencePermission testPid [conv] PM.PAdmin
+      let csv = call tr (Settings.auditLogCsvGetH testPid (Just Projects.ASAgent) Nothing)
+          api principal = map (\(e :: Projects.ActivityEntry) -> (e.targetTitle, e.targetId)) <$> toBaseServantResponse tr (case Routes.apiV1Server principal of ApiH.ApiV1Routes{ApiH.auditEventsList = audit} -> audit (Just Projects.ASAgent) Nothing Nothing Nothing)
+      csv >>= (`shouldContainAll` ["secret-title", conv.toText])
+      dbExec tr [sql|UPDATE users.users SET is_sudo = FALSE WHERE id = ?|] (Only $ uid tr)
+      setRole tr testPid PM.PView
+      viewerCsv <- csv
+      length (lines viewerCsv) `shouldBe` 3
+      viewerCsv `shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText]
+      for_ @[] [Viewer testPid, APIKey testPid ScopeRead] \principal -> api principal `shouldReturn` replicate 2 (Nothing, Nothing)
 
     it "disclosure: an admin read restricts its conversation; role changes during inference neither publish nor poison; native inputs inherit their installation's scope" \tr -> do
       let conv = conversation
