@@ -665,13 +665,13 @@ getCanonicalTemplateKeys pid =
           WHERE project_id = #{pid} AND canonical_path IS NOT NULL |]
 
 
-setEndpointCanonical :: DB es => [(Text, Text, Text)] -> Eff es Int64
-setEndpointCanonical [] = pure 0
-setEndpointCanonical triples =
+setEndpointCanonical :: DB es => Projects.ProjectId -> [(Text, Text, Text)] -> Eff es Int64
+setEndpointCanonical _ [] = pure 0
+setEndpointCanonical pid triples =
   Hasql.interpExecute
     [HI.sql| UPDATE apis.endpoints SET canonical_hash = u.chash, canonical_path = u.cpath
         FROM (SELECT unnest(#{hashes}::text[]) AS hash, unnest(#{chashes}::text[]) AS chash, unnest(#{cpaths}::text[]) AS cpath) u
-        WHERE apis.endpoints.hash = u.hash |]
+        WHERE apis.endpoints.project_id = #{pid} AND apis.endpoints.hash = u.hash |]
   where
     (hashes, chashes, cpaths) = unzip3 triples
 

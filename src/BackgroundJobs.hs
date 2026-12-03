@@ -3998,7 +3998,7 @@ endpointTemplateDiscovery pid = do
           foldMap
             (\(k, hs) -> let ch = Endpoints.hashEndpoint pid.toText k.host k.method k.canonicalPath in (map (,ch,k.canonicalPath) hs, [(pid, k.canonicalPath, k.method, k.host, ch)]))
             eligible
-    void $ Endpoints.setEndpointCanonical allUpdates
+    void $ Endpoints.setEndpointCanonical pid allUpdates
     Endpoints.insertCanonicalEndpoints allInserts
     Log.logInfo
       "Endpoint template discovery complete"
@@ -4199,7 +4199,7 @@ applyConfirmedGroups pid confirmed = do
           unless (null agreeing) do
             let canonOf method hst = Endpoints.hashEndpoint pid.toText hst method
                 canonicals = [canonOf m hst tp | ((m, hst, tp), _) <- agreeing]
-            void $ Endpoints.setEndpointCanonical [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
+            void $ Endpoints.setEndpointCanonical pid [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
             Endpoints.insertCanonicalEndpoints [(pid, tp, m, hst, canonOf m hst tp) | ((m, hst, tp), _) <- agreeing]
             -- Every canonical this verdict produced, so the quarantine covers
             -- all of them and a revert can find them all again.
