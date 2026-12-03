@@ -1806,6 +1806,7 @@ maxOtlpBytes = 16 * 1024 * 1024
 -- compressed message inflates to (lazily, so a decompression bomb stops at the cap). Either
 -- cap fails grapesy's inbound side, which can then no longer answer, so the refusal is sent
 -- here as a Trailers-Only RESOURCE_EXHAUSTED.
+
 {- HLINT ignore otlpServerParams "Avoid lambda" -}
 otlpServerParams :: ServerParams
 otlpServerParams =
