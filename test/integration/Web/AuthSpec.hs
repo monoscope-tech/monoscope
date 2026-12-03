@@ -258,8 +258,8 @@ spec = around withTestResources do
     fmap (.policy) <$> runQueryEffect tr (Issues.runContextAuthority run) `shouldReturn` Just Issues.Observe
     let guestBearer (m, p) = Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> UUID.toASCIIBytes Auth.demoGuestSessionId.getPersistentSessionId), ("X-Project-Id", encodeUtf8 demoPid.toText)]}
     -- demoGuest_publicSessionIdBearer_isDemoReader: the guest's published session id as a bearer was an
-    -- Editor, which fetched the demo's ingestion key; it now reads like any anonymous demo caller.
-    traverse (fmap (bimap errHTTPCode \case DemoReader _ -> True; _ -> False) . guestBearer) [("GET", "/api/v1/events"), ("GET", "/api/v1/ingestion-key"), ("POST", "/api/v1/api_keys")] `shouldReturn` ([Right True, Right True, Left 401] :: [Either Int Bool])
+    -- Editor, which fetched the demo's ingestion key and saved widget SQL; it now reads like any anonymous demo caller.
+    traverse (fmap (bimap errHTTPCode \case DemoReader _ -> True; _ -> False) . guestBearer) [("GET", "/api/v1/events"), ("GET", "/api/v1/ingestion-key"), ("POST", "/api/v1/api_keys"), ("PUT", "/api/v1/dashboards/" <> UUID.toASCIIBytes UUID.nil <> "/widgets"), ("POST", "/api/v1/dashboards")] `shouldReturn` ([Right True, Right True, Left 401, Left 401, Left 401] :: [Either Int Bool])
     -- demoGuest_apiKeysPage_hidesKeyValues: the guest's edit role revealed the demo's full keys.
     demoKey <- createTestAPIKey tr demoPid "demo-full"
     keysPage <- call asGuest (Settings.apiGetH demoPid)
