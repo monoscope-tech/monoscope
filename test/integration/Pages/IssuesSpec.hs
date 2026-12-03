@@ -373,6 +373,44 @@ spec = around withTestResources $ describe "Issues" do
     -- On a phone the buttons read only as icons; their labels stay visible at every width.
     actions `shouldNotSatisfy` T.isInfixOf "max-md:hidden"
 
+  -- issueWrites_viewer_areRefused: archive/resolve, self-assign (which then unlocked resolving),
+  -- subscription, unmerge, saved views and timeline entries were gated on membership alone.
+  it "issueWrites_viewer_areRefused" \tr -> do
+    let uid = (Servant.getResponse tr.trSessAndHeader).user.id
+    pid <- createTestProject tr "viewer writes"
+    iid <- seedIssue tr (issueSeed Issues.RuntimeException "viewer-writes"){pid}
+    [canonical, member] <- replicateM 2 UUID.nextRandom
+    let errData = [aesonQQ|{"when":"2026-01-01T00:00:00Z","error_type":"T","root_error_type":"T","message":"m","root_error_message":"m","stack_trace":"","hash":"viewer-member","is_framework":false}|]
+    dbExec tr [sql| INSERT INTO apis.error_patterns (id, project_id, hash, error_type, message, stacktrace, error_data) VALUES (?, ?, 'viewer-canonical', 'T', 'm', '', ?) |] (canonical, pid, errData)
+    dbExec tr [sql| INSERT INTO apis.error_patterns (id, project_id, hash, error_type, message, stacktrace, error_data, canonical_id, merge_override, subscribed) VALUES (?, ?, 'viewer-member', 'T', 'm', '', ?, ?, FALSE, TRUE) |] (member, pid, errData, canonical)
+    vid <- dbOne @_ @DataUUID.UUID tr [sql| INSERT INTO apis.issue_views (project_id, name, query, created_by) VALUES (?, 'Shared', 'q', ?) RETURNING id |] (pid, uid)
+    let snapshot =
+          (,,,)
+            <$> dbQuery @_ @(Bool, Bool) tr [sql| SELECT archived_at IS NOT NULL, acknowledged_at IS NOT NULL FROM apis.issues WHERE id = ? |] (Only iid)
+            <*> dbQuery @_ @(Bool, Bool, Bool, Text) tr [sql| SELECT assignee_id IS NOT NULL, subscribed, merge_override, state::text FROM apis.error_patterns WHERE id = ? |] (Only member)
+            <*> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_views WHERE project_id = ? |] (Only pid)
+            <*> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event <> 'viewed' |] (Only iid)
+    before <- snapshot
+    setRole tr pid ProjectMembers.PView
+    traverse
+      (httpStatus tr)
+      [ void $ IssuesPage.archiveIssueGetH pid iid (Just Issues.ArchiveIndefinite)
+      , void $ IssuesPage.resolveIssueGetH pid iid
+      , void $ IssuesPage.assignErrorPostH pid member (IssuesPage.AssignErrorForm (Just uid.toText))
+      , void $ IssuesPage.errorSubscriptionPostH pid member (IssuesPage.ErrorSubscriptionForm (Just 0))
+      , void $ IssuesPage.errorUnmergePostH pid member
+      , void $ IssuesPage.saveViewPostH pid (IssuesPage.SaveViewForm "Mine" "q")
+      , void $ IssuesPage.deleteViewPostH pid vid
+      , void $ IssuesPage.commentPostH pid iid (IssuesPage.CommentForm "viewer note")
+      , void $ IssuesPage.linkPostH pid iid (IssuesPage.LinkForm "https://github.com/acme/shop/issues/1" Nothing)
+      ]
+      `shouldReturn` replicate 9 403
+    -- Unassigned, the viewer's resolve is refused by the assignee rule.
+    void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
+    snapshot `shouldReturn` before
+    -- Recording that the viewer opened the issue is a read, not a write.
+    httpStatus tr (void $ IssuesPage.issueViewedPostH pid iid) `shouldReturn` 200
+
   it "the test clock drives auto-resolve stamps, the 24h window and scoped lists" \tr -> do
     let errHash = "auto-resolve-hash" :: Text
     dbExec tr [sql| INSERT INTO apis.error_patterns (project_id, error_type, message, stacktrace, hash, state, created_at, updated_at) VALUES (?, 'TestError', 'm', 's', ?, 'new', ?, ?) |] (testPid, errHash, frozenTime, frozenTime)

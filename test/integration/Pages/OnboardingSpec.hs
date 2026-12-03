@@ -25,6 +25,9 @@ spec = around withTestResources $ describe "Onboarding" do
     setRole tr pid ProjectMembers.PView
     httpStatus tr (void $ quickStart "Renamed by a viewer") `shouldReturn` 403
     httpStatus tr (void $ Onboarding.onboardingFinishPostH pid) `shouldReturn` 403
+    -- onboardingInfoPostH/onboardingConfPostH: the step forms had the same membership-only gate.
+    httpStatus tr (void $ Onboarding.onboardingInfoPostH pid (Onboarding.OnboardingInfoForm "Vic" "Viewer" "Renamed by a viewer" "1-10" "search")) `shouldReturn` 403
+    httpStatus tr (void $ Onboarding.onboardingConfPostH pid (Onboarding.OnboardingConfForm "usa" ["logs"])) `shouldReturn` 403
     (,) <$> title <*> completedSteps `shouldReturn` ("Acme Shop", 0)
 
     setRole tr pid ProjectMembers.PEdit

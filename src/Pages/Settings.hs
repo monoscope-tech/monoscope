@@ -1021,13 +1021,14 @@ instance Outcome TestOutcome where
 
 notificationsTestPostH :: Projects.ProjectId -> TestForm -> ATAuthCtx (RespHeaders (Done TestOutcome))
 notificationsTestPostH pid TestForm{..} = do
+  -- Sends through operator accounts, so Editors only and never the demo guest.
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   -- Rate limit: check if test was sent in last 60 seconds
   now <- Time.currentTime
   recentCount <- fromMaybe (0 :: Int) <$> Hasql.interpOne [HI.sql|SELECT COUNT(*)::BIGINT FROM apis.notification_test_history WHERE project_id = #{pid} AND created_at > #{now}::timestamptz - interval '60 seconds'|]
   when (recentCount > 0)
     $ throwError err400{errBody = "Rate limit: Please wait 60 seconds between test notifications"}
 
-  (_, project) <- Projects.sessionAndProject pid
   let baseAlert = sampleAlertByIssueTypeText issueType project.title
   -- Build a real signed widget URL so the test exercises the same image path
   -- as production alerts (webhook transport lifts it into attachments.image_url).
