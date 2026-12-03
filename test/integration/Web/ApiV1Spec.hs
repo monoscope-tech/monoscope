@@ -171,7 +171,7 @@ spec = describe "API v1" do
       (attrs ^? key "monoscope" . key "usage_report", "203.0.113.7" `T.isInfixOf` decodeUtf8 (AE.encode attrs)) `shouldBe` (Just (AE.toJSON report), False)
     it "HTTP auth: API keys gate /api/v1 and MCP, the demo project is open, secrets are never echoed or cached" \tr -> do
       apiKey <- createTestAPIKey tr testPid "ingestion-key-auth"
-      runQueryEffect tr (traverse (`resolveApiKeyProject` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
+      map (fmap fst) <$> runQueryEffect tr (traverse (`resolveApiKeyProject` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
       let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
           widgetBody extra = AE.encode $ case AE.toJSON ((def :: Widget.Widget){Widget.warningThreshold = Just 7}) of
             AE.Object fields -> AE.Object $ fields <> foldMap (\field -> AEKM.singleton field (AE.toJSON (7 :: Double))) extra
@@ -206,7 +206,7 @@ spec = describe "API v1" do
       status accepted `shouldBe` 200
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
-      runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
+      fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"
       let mcp body = request app H.methodPost "/api/v1/mcp" [json, bearer mcpKey] (AE.encode body) <&> \r -> (status r, AE.decode @AE.Value (WT.simpleBody r))

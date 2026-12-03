@@ -15,6 +15,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
+import Data.Base64.Types qualified as B64T
 import Data.ByteString.Base64 qualified as B64
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
@@ -129,7 +130,7 @@ spec = around withTestResources do
     -- backward compatibility: a token minted with the former AES-CTR format still authenticates
     -- (the key is matched by key_prefix and decrypted via the legacy fallback in clientMetadataH).
     legacyUuid <- UUIDV4.nextRandom
-    let legacyTok = decodeUtf8 $ B64.encodeBase64' $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
+    let legacyTok = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
     dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyUuid, testPid, legacyTok)
     Right legacyMeta <- base $ Auth.clientMetadataH (Just legacyTok)
     legacyMeta.projectId `shouldBe` testPid
@@ -142,7 +143,7 @@ spec = around withTestResources do
     let sid = UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
         -- Servant runs the auth check at the routed leaf, where pathInfo is already consumed.
         api hs m p = Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = hs, Wai.pathInfo = []}
-        outcome = fmap (bimap errHTTPCode \case Authenticated _ -> rw; APIKey _ -> rw; Editor _ -> ed; Viewer _ -> vw; DemoReader _ -> ro)
+        outcome = fmap (bimap errHTTPCode \case Authenticated _ -> rw; APIKey{} -> rw; Editor _ -> ed; Viewer _ -> vw; DemoReader _ -> ro)
         rw, ed, vw, ro :: Text
         (rw, ed, vw, ro) = ("rw", "ed", "vw", "ro")
         asMember = api [(hAuthorization, "Bearer " <> sid), ("X-Project-Id", encodeUtf8 testPid.toText)]
