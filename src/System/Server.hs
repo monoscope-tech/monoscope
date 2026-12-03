@@ -1,4 +1,4 @@
-module System.Server (runMonoscope, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
@@ -85,11 +85,22 @@ runMonoscope tp =
       -- lives until shutdown, then ki reaps any still-running background fibers.
       envWithLiveTail <- liftIO (withLiveTailTransport env)
       withLogger \l -> do
-        -- The quick-start compose publishes these values; a deployment still using them lets
-        -- anyone forge chart links and API keys, or sign in as sudo.
-        let published = [("API_KEY_ENCRYPTION_SECRET_KEY", env.config.apiKeyEncryptionSecretKey == "monoscope123456monoscope12345678"), ("BASIC_AUTH_PASSWORD", env.config.basicAuthEnabled && env.config.basicAuthPassword `elem` ["changeme", ""])]
-        for_ [k | (k, True) <- published] \k -> runLogT "startup" l LogInfo $ LogBase.logAttention "Insecure default configuration: change it before exposing this deployment" (AE.object ["setting" AE..= (k :: Text)])
+        let published = publishedDefaults env.config
+        for_ published \k -> runLogT "startup" l LogInfo $ LogBase.logAttention "Insecure default configuration: change it before exposing this deployment" (AE.object ["setting" AE..= k])
+        when (env.config.environment /= Dev && not (null published))
+          $ die
+          $ toString
+          $ "Refusing to start outside ENVIRONMENT=DEV with the published default "
+          <> T.intercalate ", " published
+          <> "; set your own values."
         runServer l envWithLiveTail{backgroundScope = Just backgroundScope} tp
+
+
+-- | Settings still on the values the quick-start compose publishes: with them anyone can forge
+-- chart links and API keys, or sign in as sudo.
+publishedDefaults :: EnvConfig -> [Text]
+publishedDefaults cfg =
+  [k | (k, True) <- [("API_KEY_ENCRYPTION_SECRET_KEY", cfg.apiKeyEncryptionSecretKey == "monoscope123456monoscope12345678"), ("BASIC_AUTH_PASSWORD", cfg.basicAuthEnabled && cfg.basicAuthPassword `elem` ["changeme", ""])]]
 
 
 -- | One log shape for every Live Tail fiber.

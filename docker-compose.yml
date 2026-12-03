@@ -99,8 +99,9 @@ services:
     container_name: monoscope-app
     restart: unless-stopped
     ports:
-      - '8080:8080' # HTTP API
-      - '4317:4317' # gRPC port for OpenTelemetry
+      # Loopback only, like the databases above: publish wider once the defaults below are changed.
+      - '127.0.0.1:8080:8080' # HTTP API
+      - '127.0.0.1:4317:4317' # gRPC port for OpenTelemetry
     environment:
       - DATABASE_URL=host=timescaledb user=postgres password=postgres dbname=monoscope port=5432 sslmode=disable
       # Telemetry lives in TimeFusion; Postgres keeps projects, users, monitors and other app state.
