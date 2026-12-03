@@ -317,6 +317,12 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 -- >>> isRight (scopeUserSql False pid "SELECT set_name, add_count, ts_start FROM otel_metrics /* a */")
 -- True
 --
+-- TimeFusion's own catalog and functions serve every tenant: its stats name other projects,
+-- and its profiler switch is process-wide.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT * FROM timefusion_stats", "SELECT timefusion_heap_profile(true)"] :: [Text])
+-- [True,True]
+--
 -- A TimeFusion raw query goes to the simple protocol unwrapped, so a bare admin verb would
 -- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
 -- refused; GROUP BY ROLLUP stays legal because only a leading ROLLUP is rejected.
@@ -376,9 +382,9 @@ scopeUserSql postgres pid sql = do
         n
           `elem` ["background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
           || ("otel_" `T.isPrefixOf` n && n `notElem` tenantTables)
-          || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb"]
+          || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb", "timefusion_"]
           || (any (`T.isPrefixOf` n) ["add_", "remove_"] && "_policy" `T.isSuffixOf` n)
-      [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb"]) && (q <> "." <> n) `notElem` tenantTables
+      [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb", "timefusion"]) && (q <> "." <> n) `notElem` tenantTables
       _ -> True
 
 
