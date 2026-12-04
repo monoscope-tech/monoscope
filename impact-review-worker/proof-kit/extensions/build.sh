@@ -3,7 +3,8 @@
 # (theseus-rs/postgresql-binaries) and packs them as an overlay of that install: lib/ and share/extension/.
 # usage: build.sh <postgres version, e.g. 16.16.0> <arch, x86_64|aarch64> <out dir>
 set -euo pipefail
-pg=$1 arch=$2 out=$3
+pg=$1 arch=$2
+mkdir -p "$3" && out=$(cd "$3" && pwd)
 timescaledb=2.22.1 toolkit=1.21.0
 work=$(mktemp -d) root=$work/postgresql-$pg-$arch-unknown-linux-gnu
 curl -fsSL "https://github.com/theseus-rs/postgresql-binaries/releases/download/$pg/postgresql-$pg-$arch-unknown-linux-gnu.tar.gz" | tar -xz -C "$work"
@@ -21,6 +22,5 @@ cargo pgrx init "--pg$major=$pg_config" >/dev/null
 (cd "$work/toolkit/extension" && cargo pgrx install --release --pg-config "$pg_config" >/dev/null)
 (cd "$work/toolkit" && cargo run --manifest-path tools/post-install/Cargo.toml -- "$pg_config" >/dev/null)
 
-mkdir -p "$out"
 (cd "$root" && comm -13 <(echo "$before") <(find lib share/extension -type f | sort) | tar -czf "$out/postgresql-$major-timescaledb-$arch-unknown-linux-gnu.tar.gz" -T -)
 rm -rf "$work"
