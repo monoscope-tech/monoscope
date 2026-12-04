@@ -329,6 +329,7 @@ extra-source-files:
     static/migrations/0319_api_key_scope.sql
     static/migrations/0320_ai_usage_mcp_signal_sources.sql
     static/migrations/0321_api_key_last_use.sql
+    static/migrations/0322_device_auth_requester.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

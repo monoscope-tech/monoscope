@@ -214,7 +214,7 @@ data Routes mode = Routes
   , proofRatingGet :: mode :- ProofRatingGet
   , proofRatingPost :: mode :- ProofRatingPost
   , proxyLanding :: mode :- "proxy" :> CaptureAll "path" Text :> Get '[HTML] (RespHeaders Onboarding.ProxiedPage)
-  , deviceCode :: mode :- "api" :> "device" :> "code" :> Post '[JSON] Auth.DeviceCodeResponse
+  , deviceCode :: mode :- "api" :> "device" :> "code" :> Header "X-Real-IP" Text :> RemoteHost :> Header "User-Agent" Text :> Post '[JSON] Auth.DeviceCodeResponse
   , deviceToken :: mode :- "api" :> "device" :> "token" :> QPT "device_code" :> Post '[JSON] Auth.DeviceTokenResponse
   , deviceLogout :: mode :- "api" :> "device" :> "session" :> Header "Authorization" Text :> DeleteNoContent
   , emailPreviewList :: mode :- "dev" :> "emails" :> Get '[HTML] (Html ())
@@ -284,7 +284,7 @@ server otlpTraces otlpLogs collectUsage runNow =
               & State.evalState @HXRedirectDest Nothing
               & State.evalState @XWidgetJSON Nothing
               & State.evalState (HXReswap Nothing)
-        , deviceCode = Auth.deviceCodeH
+        , deviceCode = \realIp -> Auth.deviceCodeH . sender realIp
         , deviceToken = Auth.deviceTokenH
         , deviceLogout = Auth.deviceLogoutH
         , emailPreviewList = emailPreviewListH

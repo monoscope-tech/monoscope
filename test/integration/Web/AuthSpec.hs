@@ -2,6 +2,7 @@ module Web.AuthSpec (spec) where
 
 import BackgroundJobs qualified
 import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (..))
+import Data.Aeson qualified as AE
 import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
@@ -106,19 +107,30 @@ spec = around withTestResources do
     prompt <- call tr $ Auth.deviceApproveH Nothing
     renderT prompt `shouldSatisfy` T.isInfixOf "method=\"POST\""
     bound `shouldReturn` False
-    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm code)
+    -- A code from before requester context was recorded still renders, then approves on confirm.
+    legacy <- call tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm code Nothing)
+    renderT legacy `shouldContainAll` ["Requested from", "unknown", "name=\"confirm\""]
+    bound `shouldReturn` False
+    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm code (Just True))
     bound `shouldReturn` True
     -- devicePrefilledCode_oneClickApproval: the CLI's link carried its code, so a phishing link
     -- approved in one click; the approver now types the code shown in their own terminal.
-    Right issued <- base Auth.deviceCodeH
+    -- deviceApproval_showsRequester: typing a phished code gave no hint the request was a stranger's,
+    -- so the code records the requesting IP and agent, shown (escaped) before the approver confirms.
+    issuedResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.requestHeaders = [("X-Real-IP", "203.0.113.9"), ("User-Agent", "monoscope-cli/<b>1</b>")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+    issued <- either fail pure $ AE.eitherDecode @Auth.DeviceCodeResponse issuedResp.simpleBody
     issued.userCode `shouldNotSatisfy` (`T.isInfixOf` issued.verificationUri)
+    shown <- renderT <$> call tr (Auth.deviceApproveH (Just $ Auth.DeviceCodeForm (T.toLower issued.userCode) Nothing))
+    shown `shouldContainAll` ["203.0.113.9", "monoscope-cli/&lt;b&gt;1&lt;/b&gt;", "monoscope auth login", "value=\"" <> issued.userCode <> "\""]
+    shown `shouldNotSatisfy` T.isInfixOf "<b>1</b>"
+    dbOne @_ @Bool tr [sql| SELECT session_id IS NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only issued.userCode) `shouldReturn` True
 
     -- Device token is single-use: an approved code redeems once, a replay is refused, and a
     -- pending (unapproved) poll must not consume the row.
     dcode <- UUID.toText <$> UUIDV4.nextRandom
     ucode <- T.toUpper . T.take 8 . UUID.toText <$> UUIDV4.nextRandom
     dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, ?, now() + interval '5 minutes') |] (dcode, ucode)
-    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm ucode)
+    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm ucode (Just True))
     Right firstExchange <- base $ Auth.deviceTokenH (Just dcode)
     firstExchange.sessionId `shouldSatisfy` isJust
     Right replay <- base $ Auth.deviceTokenH (Just dcode)
@@ -271,7 +283,7 @@ spec = around withTestResources do
     -- that the demo checks keyed on the shared session id never recognised.
     gcode <- T.toUpper . T.take 8 . UUID.toText <$> UUIDV4.nextRandom
     dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), gen_random_uuid()::text, ?, now() + interval '5 minutes') |] (Only gcode)
-    _ <- testServant asGuest $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm gcode)
+    _ <- testServant asGuest $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm gcode (Just True))
     dbOne @_ @Bool tr [sql| SELECT session_id IS NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only gcode) `shouldReturn` True
     otherSid <- Projects.PersistentSessionId <$> UUIDV4.nextRandom
     runQueryEffect tr $ Projects.insertSession otherSid (getResponse guest).user.id (Projects.SessionData mempty)
