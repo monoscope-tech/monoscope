@@ -113,7 +113,7 @@ advance setup progress (Observe check) = do
   case check.status of
     Agent.Passed -> unless (check.exitCode == Just 0) $ Left InvalidCheck
     Agent.Failed -> unless (maybe False (\code -> code > 0 && code `notElem` [126, 127]) check.exitCode && check.logBytes > 0) $ Left InvalidCheck
-    (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> pass
+    (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> pass
   case progress of
     Collecting -> do
       expect Agent.Base setup.base
@@ -133,7 +133,7 @@ advance setup progress (Observe check) = do
           pure case check.status of
             Agent.Failed -> Checking repro candidate $ AwaitingCandidate $ Reproduction check
             Agent.Passed -> Collecting
-            (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate RerunBase
+            (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate RerunBase
         Agent.Head -> do
           expect Agent.Head candidate.revision
           case verification of
@@ -148,7 +148,7 @@ advance setup progress (Observe check) = do
               pure case check.status of
                 Agent.Passed -> Checked repro candidate baseline check
                 Agent.Failed -> Reproduced repro
-                (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate AwaitingBase
+                (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate AwaitingBase
     (Reproduced{}; Checked{}) -> Left UnexpectedCheck
   where
     digest text = T.length text == 64 && T.all isHexDigit text

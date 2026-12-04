@@ -8,7 +8,7 @@ import Data.Aeson qualified as AE
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.Conduit.Combinators qualified as CC
-import Data.Effectful.AgentWorkspace (AllocationOutcome (..), AllocationReceipt, Command (..), Copy (..), Execution (..), GuestCommand (..), Image (..), ImageId (..), Isolation (..), LogExit (..), LoggedCommand (..), Overflow (..), Pool (..), RegressionOptions (..), Revision, Sandbox (..), Seat (..), TestArtifact (..), agentCommand, agentResources, hostAllocation, revisionText, withSandboxRelease)
+import Data.Effectful.AgentWorkspace (AllocationOutcome (..), AllocationReceipt, Command (..), Copy (..), Execution (..), GuestCommand (..), Image (..), ImageId (..), Isolation (..), LogExit (..), LoggedCommand (..), Overflow (..), Pool (..), RegressionOptions (..), Revision, Sandbox (..), VmShape (..), Seat (..), TestArtifact (..), agentCommand, agentResources, hostAllocation, revisionText, withSandboxRelease)
 import Data.Effectful.AgentWorkspace qualified as AgentWorkspace
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -32,7 +32,11 @@ import "base64" Data.ByteString.Base64 qualified as Base64
 
 
 -- | Trusted host inputs for an agent VM; skill directories are listed in precedence order.
-data Host = Host {image :: Text, bridge :: FilePath, skills :: [FilePath], workspace :: Maybe Workspace}
+-- | @shape@ sizes the session's check VMs.
+--
+-- >>> (.shape) <$> AE.decode @Host "{\"image\":\"guest\",\"bridge\":\"sandbox.mjs\",\"skills\":[],\"workspace\":null}"
+-- Just Standard
+data Host = Host {image :: Text, bridge :: FilePath, skills :: [FilePath], workspace :: Maybe Workspace, shape :: VmShape}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
 
@@ -247,7 +251,7 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
       let suspend path = do
             void $ run "/" $ "/bin/sh" :| ["-c", "set -eu; umask 077; mkdir -p /var/lib/monoscope-agent; cd /run; tar --exclude=monoscope-skills -cf /var/lib/monoscope-agent/run.tar -- monoscope-*"]
             Suspended revision imageBuildId (AgentWorkspace.checkpointSummary <$> leased) <$> AgentWorkspace.captureSnapshot rpc imageBuildId path
-      let verifierAt artifacts = RegressionOptions artifacts checkout host.image host.bridge (15 * 60)
+      let verifierAt artifacts = RegressionOptions artifacts checkout host.image host.bridge (15 * 60) host.shape
       -- The head is built once per session while the agent reads the code; until it is ready, or if it fails,
       -- head checks resume from the base build as before.
       headReady <- newIORef Nothing

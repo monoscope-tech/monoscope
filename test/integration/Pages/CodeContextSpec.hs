@@ -908,7 +908,7 @@ spec = do
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettings "foreign" "private" ImpactReviews.WhenAsked False)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing)
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.

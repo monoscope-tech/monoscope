@@ -224,7 +224,7 @@ pullRequestAt base headRevision changed = AE.object ["head" AE..= AE.object ["sh
 
 
 noProofs :: Applicative m => Agent.ProofHooks m
-noProofs = Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ -> pure $ Left "Unexpected proof", progress = const $ pure ()}
+noProofs = Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const $ pure (), environment = []}
 
 
 -- | The fall-through of every test interpreter: operations a spec does not expect are refused.
@@ -466,7 +466,7 @@ withAllocationBridge mode action = withTemp "allocation-regression" \directory -
        """
   Posix.setFileMode bridge 0o700
   writeFileBS (directory </> "operations.log") ""
-  action (Guest.Host "fixture" bridge [] Nothing) directory
+  action (Guest.Host "fixture" bridge [] Nothing Workspace.Standard) directory
 
 
 -- | The SDK worker against the fixture model: @models : image : diagnostic : options@.
@@ -505,7 +505,7 @@ spec :: Spec
 spec = around withTestResources $ describe "Production impact reviews" do
   -- 2026-11-19: three fix runs ended as "Review agent could not be executed" when the agent gave up.
   it "agentExitsWithoutSubmitting_saysSoInsteadOfCouldNotBeExecuted" \_ -> do
-    let request = Agent.Request{projectId = testPid, runId = UUIDId UUID.nil, attemptId = UUIDId UUID.nil, repository = "fixture", base = revision, head = revision, gitToken = "", prompt = "Review.", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off}
+    let request = Agent.Request{projectId = testPid, runId = UUIDId UUID.nil, attemptId = UUIDId UUID.nil, repository = "fixture", base = revision, head = revision, gitToken = "", prompt = "Review.", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
     result <- runEff $ Agent.runCodeReviewWith Nothing (Right Nothing) (Just \_ -> proc "sh" ["-c", "read request"]) $ Agent.reviewPatch request (const pass) (const pass) (const $ pure $ Right ())
     leftToMaybe result `shouldBe` Just "Review agent exited without submitting a result"
   -- 2026-11-19: reproduce_issue's admission agent waited 45 s for the slot its own parent fix held, then failed the fix.
@@ -688,7 +688,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             then pure $ SdkUnavailable "Provider failed after checked admission submission"
             else (`SdkResponse` SdkTokens 7 0) <$> next results
     withSdkProvider directory "admission-fixture" provider \models requests -> do
-      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Issue: retry_token must preserve the original retry token.", provider = "admission-fixture", model = "fixture", thinkingLevel = Agent.Off}
+      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Issue: retry_token must preserve the original retry token.", provider = "admission-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
           admission = Agent.AdmissionRequest (Agent.FixRequest request (uid 3) imageId) (Agent.TestArtifact "bash regression.sh" testPatch "retry token lost")
           withArtifact artifact = admission{Agent.artifact = artifact}
           checkDecision expected = either (\failure -> readFileBS diagnostic >>= expectationFailure . (toString failure <>) . decodeUtf8) (parse (field "tag") . AE.toJSON >=> (`shouldBe` expected))
@@ -809,7 +809,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                , verify
                , submit
                ]
-        request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off}
+        request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) imageId
         continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
     plan <- newIORef steps
@@ -1243,7 +1243,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           step <- atomicModifyIORef' plan \case [] -> ([], const $ pure $ SdkText "Review submitted."); action : rest -> (rest, action)
           step results
     withSdkModel directory "exploration-fixture" next \models requests -> do
-      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-git-token", prompt = "Review telemetry-1.", provider = "exploration-fixture", model = "fixture", thinkingLevel = Agent.Off}
+      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-git-token", prompt = "Review telemetry-1.", provider = "exploration-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
           run n steps = do
             writeIORef plan steps
             writeIORef replies []
@@ -1269,7 +1269,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass}
+                  Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment = []}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1434,7 +1434,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                           response <- atomicModifyIORef' baseline (jsonText accepted,)
                           pure $ SdkResponse (SdkText response) (SdkTokens 7 2)
     withSdkProvider directory "evaluation-fixture" next \models requests -> do
-      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "", prompt = "Review telemetry-1.", provider = "evaluation-fixture", model = "fixture", thinkingLevel = Agent.Off}
+      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "", prompt = "Review telemetry-1.", provider = "evaluation-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
       writeFileLBS caseFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base, "head" AE..= headRevision, "provider" AE..= request.provider, "model" AE..= request.model, "evidenceKind" AE..= ("synthetic" :: Text), "evidence" AE..= V.fromList [AE.object ["key" AE..= ("telemetry-1" :: Text), "kind" AE..= ("telemetry" :: Text), "description" AE..= ("synthetic-evaluation-evidence" :: Text)], AE.object ["key" AE..= ("monitor-1" :: Text), "kind" AE..= ("monitor" :: Text)]], "rubric" AE..= (["private-grading-not-model"] :: [Text])]
       let both = Agent.BoundedPatch :| [Agent.CheckoutHarness]
           evaluateAt modes output =
@@ -1585,7 +1585,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       (record, checked) <- recorder
       let unused :: a -> Either Text b
           unused _ = Left "Unexpected fixture operation"
-          request = Agent.Request testPid (UUIDId UUID.nil) (UUIDId UUID.nil) "." revision (T.replicate 40 "b") "" "Fixture review" "fixture" "fixture" Agent.Off
+          request = Agent.Request testPid (UUIDId UUID.nil) (UUIDId UUID.nil) "." revision (T.replicate 40 "b") "" "Fixture review" "fixture" "fixture" Agent.Off Workspace.Standard
           rejected = if structured then "{}" else "not-json"
           accepted = if structured then "{\"findings\":[]}" else "accepted"
           run response validation = runEff $ Agent.runCodeReviewTest (const response) unused unused unused unused unused do
@@ -1603,7 +1603,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       checked `shouldReturn` [rejected, accepted]
     withSystemTempDirectory "review-suspension" \directory -> do
       let uid n = UUIDId $ UUID.fromWords 59 0 0 n
-          request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = "unavailable-source", base = revision, head = revision, gitToken = "", prompt = "Retain pending work", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off}
+          request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = "unavailable-source", base = revision, head = revision, gitToken = "", prompt = "Retain pending work", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
           script = directory </> "review.sh"
           drained = directory </> "drained"
       writeFileBS script "read request\nprintf '%s\\n' '{\"tag\":\"Knowledge\",\"contents\":{\"tag\":\"Recall\",\"contents\":\"test-service\"}}'\nread reply\nsleep 0.25\nprintf drained > \"$1\"\n"
@@ -1637,7 +1637,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             (recordCall, calls) <- recorder
             (recordUsage, usage) <- recorder
             requestCount <- length <$> requests
-            let request = Agent.Request{projectId = testPid, runId = uid n, attemptId = uid 10, repository = toText repository, base = commitRevision, head = commitRevision, gitToken = "", prompt = "Review this empty patch.", provider = "patch-fixture", model = "fixture", thinkingLevel = Agent.Off}
+            let request = Agent.Request{projectId = testPid, runId = uid n, attemptId = uid 10, repository = toText repository, base = commitRevision, head = commitRevision, gitToken = "", prompt = "Review this empty patch.", provider = "patch-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
                 retained identifier expected = readJSON (store.usageDir </> toString request.runId.toText </> toString identifier <> ".json") `shouldReturn` expected
             result <-
               runEff
@@ -1776,7 +1776,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           1 -> SdkTool "submit_review" (AE.object (graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [AE.Value])]))
           _ -> SdkText "Fixture finished."
     withSdkModel directory "dependency-fixture" next \models requests -> do
-      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "", prompt = "Check actual offline dependency behavior.", provider = "dependency-fixture", model = "fixture", thinkingLevel = Agent.Off}
+      let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "", prompt = "Check actual offline dependency behavior.", provider = "dependency-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
           run n trustedScript = do
             checks <- newIORef ([] :: [Agent.CheckReceipt])
             result <-
@@ -1834,7 +1834,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let runOn sides session artifact expectedPatch = do
           headRevision <- revisionAt
           let request = AE.object ["projectId" AE..= testPid, "runId" AE..= uid 1, "attemptId" AE..= uid 2, "sessionId" AE..= uid session, "base" AE..= base, "imageBuildId" AE..= imageId, "workspace" AE..= AE.object ["tag" AE..= ("Pristine" :: Text)], "artifact" AE..= artifact, "revisions" AE..= sides ([["base", base], ["head", headRevision]] :: [[Text]])]
-              options = Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60)
+              options = Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60) Workspace.Standard
               requestPath = directory </> "request.json"
           writeFileLBS requestPath $ AE.encode request
           outcome <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression options requestPath
@@ -1891,11 +1891,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- 2026-11-27: five fix runs spent their three comparisons on setup failures and could not verify a reproduced fix.
     -- Only a verdict spends one, so session 3 (one verdict, two blocked/invalidated) still has two.
     for_ @[] [1, 2 :: Int] \_ -> run 3 "bash regression.sh" testPatch >>= \(_, verdicts, _) -> statuses verdicts `shouldReturn` ["failed", "passed"]
-    exhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60)) (directory </> "request.json")
+    exhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60) Workspace.Standard) (directory </> "request.json")
     leftToMaybe (first Workspace.regressionErrorText exhausted) `shouldBe` Just "Local check comparison budget is exhausted (3 verdicts, 8 attempts per phase); submit with the evidence already recorded"
     -- 2026-11-28: three fix runs probed on base, then had no verdict left to re-verify the revision their review asked for.
     for_ @[] [1, 2, 3 :: Int] \_ -> runAs (take 1) 3 "bash regression.sh" testPatch >>= \(_, verdicts, _) -> statuses verdicts `shouldReturn` ["failed"]
-    probesExhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60)) (directory </> "request.json")
+    probesExhausted <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60) Workspace.Standard) (directory </> "request.json")
     leftToMaybe (first Workspace.regressionErrorText probesExhausted) `shouldBe` Just "Local check comparison budget is exhausted (3 verdicts, 8 attempts per phase); submit with the evidence already recorded"
     void $ git ["rm", "--quiet", "regression.sh"]
     void $ git ["commit", "--quiet", "-m", "fix without retained test"]
@@ -1951,7 +1951,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     withTemp "native-guest-resume" \directory -> do
       bridge <- canonicalizePath "test/fixtures/native-sandbox.sh"
       let repository = directory </> "repository"
-          host = Guest.Host (toText profile) bridge [] Nothing
+          host = Guest.Host (toText profile) bridge [] Nothing Workspace.Standard
       initRepo repository
       base <- commit repository [("completed.txt", "original\n")] >>= either (fail . show) pure . Workspace.mkRevision
       let open :: Guest.Start -> (Guest.Session -> IO a) -> IO (Either Text a)
@@ -2033,7 +2033,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       writeFileBS script "exec make prepared-app"
       let regression snapshotPath snapshotHash = AE.object ["projectId" AE..= testPid, "runId" AE..= testPid, "attemptId" AE..= testPid, "sessionId" AE..= testPid, "base" AE..= base, "imageBuildId" AE..= imageId, "workspace" AE..= AE.object ["tag" AE..= ("PreparedCheckpoint" :: Text), "contents" AE..= AE.object ["path" AE..= (snapshotPath :: FilePath), "sha256" AE..= (snapshotHash :: Text)]], "artifact" AE..= AE.object ["script" AE..= ("exec make check" :: Text), "failureMessage" AE..= ("cached dependency decoding failed" :: Text)], "revisions" AE..= ([["base", base], ["head", headRevision]] :: [[Text]])]
       writeFileLBS request $ AE.encode $ regression checkpoint fingerprint
-      result <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60)) request) >>= either (fail . show) (pure . AE.toJSON)
+      result <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60) Workspace.Standard) request) >>= either (fail . show) (pure . AE.toJSON)
       rows <- parse (field "report" >=> field "results") result :: IO [AE.Value]
       traverse (parse $ field "status") rows `shouldReturn` (["passed", "failed"] :: [Text])
       outputTails <- traverse (parse $ field "tail") rows :: IO [Text]
@@ -2046,7 +2046,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           relocatedManifest = withKey "bytes" (AE.toJSON $ BS.length relocatedBytes) $ withKey "sha256" (AE.String relocatedHash) manifest
       writeFileLBS manifestPath $ AE.encode relocatedManifest
       writeFileLBS request $ AE.encode $ regression checkpoint relocatedHash
-      relocated <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60)) request) >>= either (fail . show) (pure . AE.toJSON)
+      relocated <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60) Workspace.Standard) request) >>= either (fail . show) (pure . AE.toJSON)
       sha256 <$> readFileBS checkpoint `shouldReturn` relocatedHash
       isRight <$> lookupPrepared original options `shouldReturn` True
       relocatedRows <- parse (field "report" >=> field "results") relocated :: IO [AE.Value]
@@ -2063,7 +2063,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             sha256 <$> readFileBS immutable `shouldReturn` relocatedHash
             removeFile checkpoint
             writeFileLBS request $ AE.encode $ regression immutable relocatedHash
-          replay <- Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60)) request
+          replay <- Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60) Workspace.Standard) request
           liftIO do
             replayed <- either (fail . show) (pure . AE.toJSON) replay
             statuses <- parse (field "report" >=> field "results") replayed >>= traverse (parse $ field "status")
@@ -2136,7 +2136,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             originalAssetDir <- parse (field "assetDir") manifest :: IO FilePath
             parse (field "manifest" >=> field "assetDir") normalized `shouldReturn` originalAssetDir
             writeFileLBS request $ AE.encode $ replace "sessionId" (AE.toJSON $ UUID.fromWords 0 0 0 97) $ regression checkpoint relocatedHash
-            replay <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60)) request) >>= either (fail . show) (pure . AE.toJSON)
+            replay <- runEff (Workspace.runWorkspaceReal $ Workspace.runRegression (Workspace.RegressionOptions checks repository (toText profile) bridge (15 * 60) Workspace.Standard) request) >>= either (fail . show) (pure . AE.toJSON)
             statuses <- parse (field "report" >=> field "results") replay >>= traverse (parse $ field "status")
             statuses `shouldBe` (["passed", "failed"] :: [Text])
             sha256 <$> readFileBS checkpoint `shouldReturn` relocatedHash
@@ -2362,7 +2362,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     writeFiles repository [(".agents/skills/untracked/SKILL.md", "Uncommitted skill\n")]
     recoveredCalls <- newIORef (0 :: Int)
     let request :: Agent.Request "pr_review"
-        request = Agent.Request{projectId = testPid, runId = UUIDId $ UUID.fromWords 42 0 0 1, attemptId = UUIDId $ UUID.fromWords 42 0 0 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-secret-token", prompt = "Review actual callers", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off}
+        request = Agent.Request{projectId = testPid, runId = UUIDId $ UUID.fromWords 42 0 0 1, attemptId = UUIDId $ UUID.fromWords 42 0 0 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-secret-token", prompt = "Review actual callers", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         mirror = store.cacheDir </> toString testPid.toText </> toString (show (hash (encodeUtf8 request.repository :: ByteString) :: Digest SHA256) :: Text)
         decode = either (fail . toString) pure . AE.eitherDecodeStrict @AE.Value . encodeUtf8
         at key = AET.parseEither (field key)
@@ -2407,7 +2407,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     plans <- newIORef ([] :: [[Text]])
     let planReply = directory </> "plan-reply.json"
         planned = \case Agent.Planned claims -> modifyIORef' plans (<> [toList claims]); (Agent.Started{}; Agent.Recorded{}; Agent.Unproved{}) -> pass
-    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ -> pure $ Left "Unexpected proof", progress = liftIO . planned} (const $ pure $ Right ())
+    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = liftIO . planned, environment = []} (const $ pure $ Right ())
     readIORef plans `shouldReturn` [["Shows the retry count", "Retries once"]]
     readJSON planReply `shouldReturn` AE.object ["Right" AE..= AE.object ["planned" AE..= (2 :: Int)]]
     (preparedSecond, preparedThird) <- concurrently (check (withRun 2 request) []) (check (withRun 3 request) [])
@@ -2520,7 +2520,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "recovers durable receipts in Haskell before starting the worker and retains rejected usage" \_ -> withTemp "native-receipts" \directory -> do
     let uid n = UUIDId $ UUID.fromWords 43 0 0 n
         store = Agent.ArtifactStore directory (directory </> "cache")
-        request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText $ directory </> "unavailable-source", base = revision, head = revision, gitToken = "", prompt = "Recover recorded work", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off}
+        request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText $ directory </> "unavailable-source", base = revision, head = revision, gitToken = "", prompt = "Recover recorded work", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) (uid 4)
         call = Agent.ModelCall{id = uid 99, attemptId = request.attemptId, provider = "fixture", model = "fixture"}
         usage = Agent.ModelUsage{id = uid 50, attemptId = request.attemptId, callId = Just call.id, provider = "fixture", model = "fixture", responseId = Nothing, inputTokens = 7, outputTokens = 3, cacheReadTokens = 0, cacheWriteTokens = 0, costNanousd = Nothing, pricing = AE.Null, succeeded = False}
@@ -3006,7 +3006,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
     runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) (Agent.ProofScript "obsolete" "true" Nothing) (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) (Agent.ProofScript "obsolete" "true" Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
     runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
     dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
@@ -3078,6 +3078,52 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
     fst <$> runReview next new Test.id >>= (`shouldSatisfy` any (T.isInfixOf "closed")) . progressEdits
 
+  -- Proofs of apps behind Stripe or Auth0 need the repository's test-mode keys: write-only, encrypted, replaceable, removable.
+  it "testCredentials_areEncryptedWriteOnlyAndRemovable" \tr -> do
+    setup tr
+    let key = encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey
+        save credentials remove = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "Acme" "Shop" Reviews.ReadyPullRequests False credentials remove)
+        saved = runQueryEffect tr $ Reviews.testCredentials key testPid "acme" "shop"
+        flagged = any (\e -> (e.owner, e.repo, e.credentials) == ("acme", "shop", True)) <$> runQueryEffect tr (Reviews.proofEnvironments testPid)
+    save (Just "STRIPE_SECRET_KEY=sk_test_1\nAUTH0_DOMAIN=dev.example.com") Nothing
+    saved `shouldReturn` Right [("STRIPE_SECRET_KEY", "sk_test_1"), ("AUTH0_DOMAIN", "dev.example.com")]
+    dbOne tr "SELECT test_credentials NOT LIKE '%sk_test_1%' FROM projects.pr_review_environments WHERE project_id = ?" (Only testPid) `shouldReturn` True
+    flagged `shouldReturn` True
+    -- An empty field keeps them; an invalid one changes nothing.
+    save (Just "  ") Nothing >> save (Just "lowercase=1") Nothing
+    saved `shouldReturn` Right [("STRIPE_SECRET_KEY", "sk_test_1"), ("AUTH0_DOMAIN", "dev.example.com")]
+    save (Just "STRIPE_SECRET_KEY=sk_test_2") Nothing
+    saved `shouldReturn` Right [("STRIPE_SECRET_KEY", "sk_test_2")]
+    save Nothing (Just True)
+    saved `shouldReturn` Right []
+    flagged `shouldReturn` False
+
+  -- TimeFusion's nextest builds were SIGKILLed in 6 GiB check VMs on every proof (Dec 2026): cargo exits 101, so only
+  -- the guest's OOM count tells. One out-of-memory check moves the repository's later checks to 12 GiB.
+  it "outOfMemoryCheck_enlargesTheRepositorysNextReview" \tr -> do
+    setup tr
+    appConfig <- githubApp tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [opened] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    shapes <- newIORef ([] :: [Workspace.VmShape])
+    let base = T.replicate 40 "d"
+        cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
+        files = [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")]
+        outOfMemory = interpose @Agent.CodeReview \env -> \case
+          Agent.ReviewRepository _ request _ _ _ _ _ recordCheck _ _ -> localSeqUnliftIO env \unlift -> do
+            modifyIORef' shapes (<> [request.shape])
+            unlift $ recordCheck Agent.CheckReceipt{id = UUIDId request.runId.unUUIDId, attemptId = request.attemptId, checkId = UUIDId $ UUID.fromWords 44 0 1 0, side = Agent.Base, revision = base, imageBuildId = "fixture", scriptSha256 = T.replicate 64 "a", regression = Nothing, status = Agent.OutOfMemory, exitCode = Just 101, durationMs = 1, cpus = 4, memoryMiB = 6144, logBytes = 0, logSha256 = T.replicate 64 "b", workspace = Nothing}
+            pure $ Left "stop"
+          operation -> pure $ refuse operation
+        review at run = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi files [] pass (pullRequestAt base at 1) $ outOfMemory $ tryAny $ Impact.reviewPullRequest run.id
+    void $ review revision opened
+    runQueryEffect tr (Reviews.checkShape testPid opened.owner opened.repo) `shouldReturn` Workspace.Large
+    let next = T.replicate 40 "b"
+    void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
+    Just pushed <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    void $ review next pushed
+    readIORef shapes `shouldReturn` [Workspace.Standard, Workspace.Large]
+
   -- Three review routine runs sat "running" from 2026-11-24: their worker died mid-review, a push superseded the
   -- review, and the retried job only retired the review, never the routine run.
   it "supersededReview_cancelsItsDanglingRoutineRun" \tr -> do
@@ -3113,7 +3159,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let next = T.replicate 40 "b"
         media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         script = Agent.ProofScript "Shows the retry count" "node proof.mjs" (Just "monoscope-app")
-        record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) script{Agent.command} (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
+        record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
     record "node proof.mjs" 0
     record "node broken-proof.mjs" 1
@@ -3318,26 +3364,27 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A node admits up to its agent slots across projects; another node's reviews leave its own free.
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late)) `shouldReturn` False
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late)) `shouldReturn` True
-    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores at most five proofs.
+    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores at most six proofs
+    -- (five charged, plus one Monoscope's environment could not run).
     let attempt = UUIDId UUID.nil
-        saveProof = runQueryEffect tr $ Reviews.saveProofs middleLease attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof = runQueryEffect tr $ Reviews.saveProofs middleLease attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     -- The first replays no saved recipe; later ones replay the one it saved.
-    traverse (const saveProof) [1 .. 6 :: Int] `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [Left "Proof budget exhausted; cite the proofs already recorded"] :: [Either Text (Text, Reviews.SetupReuse)])
+    traverse (const saveProof) [1 .. 7 :: Int] `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 6 :: Int]] <> [Left "Proof budget exhausted; cite the proofs already recorded"] :: [Either Text (Text, Reviews.SetupReuse)])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
     let other = UUIDId (UUID.fromWords 0 0 0 1)
         script = Agent.ProofScript "Checks a page" "node proof.mjs" . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
-    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "true") (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
-    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "app") (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other (script "app") Agent.PullRequest (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "app"
     -- setupProgress_keepsTheFurthestThenFastest: a setup that starts the app beats one that only ran, even when
     -- the proof's command failed; between two that start it, the faster on the base (the prepared build) wins;
     -- a failed run of the saved setup keeps its error for repair until that setup works again.
     let reached stage took side = (sideProof side 1){Proof.setup = Just Agent.SetupReach{stage, seconds = took, roles = [], failure = Nothing}}
-        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middleLease (UUIDId $ UUID.fromWords 0 0 1 n) (script candidate) (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
+        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middleLease (UUIDId $ UUID.fromWords 0 0 1 n) (script candidate) Agent.PullRequest (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
         progress = fmap (\r -> (r.setup, r.stage, r.setupSeconds, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)
     saveReached 1 "slow app" Agent.AppAnswers 90 300
     progress `shouldReturn` Just ("slow app", 2, Just 90, Nothing)
@@ -3363,14 +3410,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     progress `shouldReturn` Just ("third try", 1, Just 30, Nothing)
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.
-    -- setupSession_healsPartialSetup: a setup short of per-role logins is retried once per version of it.
+    -- setupSession_healsPartialSetup: a setup short of a passing browser proof is retried once per version of it.
     let setupJobs = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest middle.id)
         finished = dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), request = NULL WHERE id = ?" (Only middle.id)
         command = dbOne tr "SELECT request->>'command' FROM projects.pr_review_runs WHERE id = ?" (Only middle.id)
         queue = finished >> runQueryEffect tr (Reviews.queueSetupRun middle)
         recipeAt stage = dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = ?, updated_at = now() WHERE project_id = ?" (stage :: Int16, testPid)
     before <- setupJobs
-    recipeAt 3 >> queue
+    recipeAt 4 >> queue
     setupJobs `shouldReturn` before
     command `shouldReturn` (Nothing :: Maybe Text)
     recipeAt 1 >> queue
@@ -3467,7 +3514,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                 , Impact.Claim "Retries on a 500 from the provider" Impact.Skipped "The fixture provider never returns a 500; left to the integration suite." []
                 ]
             )
-            (Just [Impact.ProofLink key side (T.replicate 40 (if side == Agent.Base then "d" else "a")) (Just $ if side == Agent.Base then 1 else 0) (media "gif") (media "mp4") (media "cast") (Just browser) (Just [Impact.Shot label (media (show n <> ".png")) (Just width) | (n, (label, width)) <- zip [1 :: Int ..] (if browser then take (if side == Agent.Base then 1 else 2) [("Receipt card", 720), ("Retry history", 2560)] else [("Capture retried twice", 1904)])]) (Just [(t, step) | browser, (t, step) <- [(0, "Open the receipt"), (6.4, "Retry the charge"), (14.2, "Read the retry count")]]) | (key, browser) <- [("proof-1", True), ("proof-2", False)], side <- [Agent.Base, Agent.Head], let media ext = "https://app.monoscope.tech/p/x/reviews/r/proofs/" <> key <> "-" <> T.toLower (show side) <> (if "png" `T.isSuffixOf` ext then "-" else ".") <> ext <> "?sig=s"])
+            (Just [Impact.ProofLink key side (T.replicate 40 (if side == Agent.Base then "d" else "a")) (Just $ if side == Agent.Base then 1 else 0) (media "gif") (media "mp4") (media "cast") (Just browser) (Just [Impact.Shot label (media (show n <> ".png")) (Just width) | (n, (label, width)) <- zip [1 :: Int ..] (if browser then take (if side == Agent.Base then 1 else 2) [("Receipt card", 720), ("Retry history", 2560)] else [("Capture retried twice", 1904)])]) (Just [(t, step) | browser, (t, step) <- [(0, "Open the receipt"), (6.4, "Retry the charge"), (14.2, "Read the retry count")]]) Nothing | (key, browser) <- [("proof-1", True), ("proof-2", False)], side <- [Agent.Base, Agent.Head], let media ext = "https://app.monoscope.tech/p/x/reviews/r/proofs/" <> key <> "-" <> T.toLower (show side) <> (if "png" `T.isSuffixOf` ext then "-" else ".") <> ext <> "?sig=s"])
             Nothing
             Nothing
             (Just [Impact.Substitution Impact.Mocked "Stripe" "sandbox key; captures replayed from a fixture", Impact.Substitution Impact.NotRun "receipt mailer" "needs a Postmark token"])
@@ -3498,6 +3545,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- All-passing assessments omit the risk table completely.
     let allGood = result{Impact.assessments = Just [Impact.Assessment d Impact.Good [] | d <- universe]}
     Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) allGood `shouldNotSatisfy` T.isInfixOf "| Check | Verdict | Risk |"
+    -- Talstack #764 (Dec 2026): every check was blocked because our VM could not load Playwright, and the comment
+    -- graded the author's verification "poor". Our failures are said up front and leave verification unassessed.
+    let ourFailure = result{Impact.claims = Just [Impact.Claim "Admins can manage rating scales" Impact.Blocked "The VM could not resolve its Playwright module." []]}
+        ourComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) ourFailure
+    ourComment `shouldSatisfy` T.isInfixOf "| **Verification** | ➖ not assessed | Monoscope could not run its proofs for this repository |"
+    ourComment `shouldSatisfy` T.isInfixOf "**Monoscope could not run 1 of 1 checks** in this repository's proof environment"
     -- Unverified claims do not plaster failed-setup screenshots at the top of the PR.
     let unverifiedLead = result{Impact.claims = Just [Impact.Claim "Payroll dashboard renders" Impact.Unverified "Setup failed before tests ran." ["proof-2"]]}
         unverifiedComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) unverifiedLead
@@ -3711,7 +3764,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
               then writeIORef failProvider False $> SdkUnavailable "Interrupted after the completed guest edit"
               else (`SdkResponse` SdkTokens 7 0) <$> next replies
       withSdkProvider directory "resume-fixture" provider \models observed -> do
-        let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base = commitSha, head = commitSha, gitToken = "fixture-git-secret-must-not-be-retained", prompt = "Resume the original review.", provider = "resume-fixture", model = "fixture", thinkingLevel = Agent.Off}
+        let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base = commitSha, head = commitSha, gitToken = "fixture-git-secret-must-not-be-retained", prompt = "Resume the original review.", provider = "resume-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
             native :: Eff '[Agent.CodeReview, IOE] a -> IO a
             native action = runEff $ sdkAgent store [models, image, directory </> "worker.log"] action
             invoke root configured =
@@ -4069,7 +4122,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fst <$> runTestBgRecordingHTTP frozenTime tr (Impact.reviewPullRequest run.id) `shouldReturn` []
     map (.status) <$> runQueryEffect tr (Issues.listRoutineRuns reviewPid 12) `shouldReturn` [Issues.RunFailed]
     -- Reruns recover the app-owned comment and keep production prose out of links-only output.
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing)
     void $ Test.call tr $ CodeContextPage.impactReviewRetryH reviewPid run.id
     retryPayloads <- dbQuery tr "SELECT payload FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest' AND payload->>'contents' = ?" (Only run.id.toText) :: IO [Only (Aeson AE.Value)]
     retryPayloads `shouldBe` replicate 2 (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id)
@@ -4280,7 +4333,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Review agent called without measured evidence")
     unmapped `shouldSatisfy` T.isInfixOf "Coverage unknown"
     unmapped `shouldNotSatisfy` T.isInfixOf "test-service]("
-    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False)
+    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing)
     void $ deliver tr $ payload "synchronize" (T.replicate 40 "b") "2025-01-01T00:01:00Z"
     -- Asks-only mode queues nothing, but the push still supersedes the older head.
     runQueryEffect tr (Reviews.latestRuns reviewPid) >>= \runs -> map (\r -> (r.revision, r.latestRevision)) runs `shouldBe` [(revision, T.replicate 40 "b")]
@@ -4523,7 +4576,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       runQueryEffect tr (Usage.startAttempt otherPid (Usage.Fix fid) "fixture" "gpt-5.6-luna#high") `shouldReturn` Nothing
       attempt <- maybe (fail "Fix attempt missing from shared ledger") pure =<< runQueryEffect tr (Usage.startAttempt testPid (Usage.Fix fid) "fixture" "gpt-5.6-luna#high")
       dbExec tr "UPDATE projects.projects SET customer_id = 'cus_after_fix', billing_provider = ? WHERE id = ?" (Projects.LemonSqueezyProvider, testPid)
-      let request = Agent.Request{projectId = testPid, runId = fid, attemptId = attempt, repository = "https://github.com/impact-org/checkout.git", base = Fixes.revisionText base, head = Fixes.revisionText base, gitToken = "fixture-token", prompt = "Fix the issue", provider = "fixture", model = "gpt-5.6-luna", thinkingLevel = Agent.High}
+      let request = Agent.Request{projectId = testPid, runId = fid, attemptId = attempt, repository = "https://github.com/impact-org/checkout.git", base = Fixes.revisionText base, head = Fixes.revisionText base, gitToken = "fixture-token", prompt = "Fix the issue", provider = "fixture", model = "gpt-5.6-luna", thinkingLevel = Agent.High, shape = Workspace.Standard}
       usage <- newIORef []
       checks <- newIORef []
       let phase delivery = liftIO do
@@ -4656,7 +4709,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (uid 3)) `shouldReturn` Just fid
     for_ ["", "--reject", "--tampered", "--skip", "--check", "--post-query"] \mode -> do
       attempt <- maybe (fail "Admission attempt missing") pure =<< runQueryEffect tr (Usage.startAttempt testPid (Usage.Fix fid) "fixture" "gpt-5.6-luna#high")
-      let request = Agent.Request{projectId = testPid, runId = fid, attemptId = attempt, repository = "https://github.com/impact-org/checkout.git", base = revision, head = revision, gitToken = "fixture-token", prompt = "Issue: retain retry tokens", provider = "fixture", model = "gpt-5.6-luna", thinkingLevel = Agent.High}
+      let request = Agent.Request{projectId = testPid, runId = fid, attemptId = attempt, repository = "https://github.com/impact-org/checkout.git", base = revision, head = revision, gitToken = "fixture-token", prompt = "Issue: retain retry tokens", provider = "fixture", model = "gpt-5.6-luna", thinkingLevel = Agent.High, shape = Workspace.Standard}
       outcome <-
         runEff
           $ scripted Nothing "test/fixtures/regression-admission-agent.mjs" [mode]

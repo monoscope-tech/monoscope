@@ -3,6 +3,7 @@ module Models.Projects.ImpactReviews (
   ReviewId,
   ReviewRun (..),
   ReviewSettings (..),
+  ReviewSettingsForm (..),
   ReviewTrigger (..),
   PullRequestState (..),
   pullRequestEvent,
@@ -48,6 +49,13 @@ module Models.Projects.ImpactReviews (
   ProjectUsage (..),
   customerUsage,
   recordCheck,
+  checkShape,
+  ProofEnvironment (..),
+  proofEnvironments,
+  setCheckShape,
+  parseTestCredentials,
+  setTestCredentials,
+  testCredentials,
   RecordedCheck (..),
   latestChecks,
   KnowledgeEntry (..),
@@ -82,12 +90,13 @@ module Models.Projects.ImpactReviews (
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
-import Data.Char (isDigit, isHexDigit)
+import Data.Char (isAsciiUpper, isDigit, isHexDigit)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..))
+import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..), VmShape (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), reviewSeconds)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.UUID qualified as UUIDEff
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
@@ -96,7 +105,7 @@ import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
-import Effectful (Eff)
+import Effectful (Eff, (:>))
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
@@ -104,6 +113,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids (ProjectId)
 import Models.Projects.AgentUsage (ProjectUsage (..), UsageCost (..), UsageTotals (..), customerUsage)
 import Models.Projects.AgentUsage qualified as Usage
+import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.Git qualified as Git
 import Relude hiding (Down)
@@ -160,6 +170,13 @@ data ReviewTrigger = ReadyPullRequests | AllPullRequests | WhenAsked
 data ReviewSettings = ReviewSettings {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool}
   deriving stock (Generic, Show)
   deriving anyclass (FromForm, HI.DecodeRow)
+
+
+-- | The settings form: the settings plus the repository's test credentials, which are write-only. An empty
+-- credentials field keeps the saved ones.
+data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, credentials :: Maybe Text, removeCredentials :: Maybe Bool}
+  deriving stock (Generic, Show)
+  deriving anyclass (FromForm)
 
 
 -- | What a delivery did: queued a review, joined one already queued or running, or neither
@@ -621,15 +638,15 @@ retryRun pid rid = do
       INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{payload} FROM retried|]
 
 
--- | After a review, a repository that uses proofs but has no setup, or whose setup last failed, gets one setup-only run
--- of the same pull request, at most daily; a setup that works and has not failed since is left alone.
+-- | After a review, a repository that uses proofs but has no setup, whose setup last failed, or whose setup has not yet
+-- passed a browser proof, gets one setup-only run of the same pull request, at most daily; a setup that works is left alone.
 queueSetupRun :: DB es => ReviewRun -> Eff es ()
 queueSetupRun run =
   Hasql.interpExecute_
     [HI.sql|WITH needed AS (
       SELECT 1 WHERE (EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
-            AND (failure IS NOT NULL OR stage < 3 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
+            AND (failure IS NOT NULL OR stage < 4 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
         OR (EXISTS (SELECT 1 FROM projects.pr_review_proofs WHERE run_id = #{run.id})
           AND NOT EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo})))
         AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
@@ -681,6 +698,74 @@ recordUsage run = Usage.recordUsage run.projectId (Usage.Review run.id)
 
 recordCheck :: DB es => ReviewRun -> Agent.CheckReceipt -> Eff es Bool
 recordCheck run = Usage.recordCheck run.projectId (Usage.Review run.id)
+
+
+-- | The repository's check VM size: 'Workspace.Large' once one of its checks ran out of memory.
+checkShape :: DB es => ProjectId -> Text -> Text -> Eff es Workspace.VmShape
+checkShape pid owner repo =
+  bool Workspace.Standard Workspace.Large . maybe False HI.getOneColumn
+    <$> Hasql.interpOne [HI.sql|SELECT vm_shape = 'large' FROM projects.pr_review_environments WHERE project_id = #{pid} AND owner = lower(#{owner}) AND repo = lower(#{repo})|]
+
+
+-- | A repository's proof environment as setup runs and reviews left it: how far its learned setup got
+-- (0 failed … 4 a browser proof passed), how fast, at which revision, its last error, and whether its
+-- checks run in the large VM.
+data ProofEnvironment = ProofEnvironment {owner :: Text, repo :: Text, stage :: Maybe Int16, setupSeconds :: Maybe Int32, revision :: Maybe Text, failure :: Maybe Text, large :: Bool, credentials :: Bool}
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
+proofEnvironments :: DB es => ProjectId -> Eff es [ProofEnvironment]
+proofEnvironments pid =
+  Hasql.interp
+    [HI.sql|SELECT lower(coalesce(r.owner, e.owner)), lower(coalesce(r.repo, e.repo)), r.stage, r.setup_seconds, r.revision, r.failure, coalesce(e.vm_shape = 'large', false), e.test_credentials IS NOT NULL
+    FROM (SELECT * FROM projects.pr_review_proof_recipes WHERE project_id = #{pid}) r
+    FULL JOIN (SELECT * FROM projects.pr_review_environments WHERE project_id = #{pid}) e ON e.owner = lower(r.owner) AND e.repo = lower(r.repo)|]
+
+
+-- | Test-mode credentials a repository's proofs export to their setup (a Stripe test key, a sandbox Auth0
+-- tenant): one @KEY=value@ per line, keys as environment variable names. Values are encrypted at rest and
+-- reach only proof VMs, never the agent.
+--
+-- >>> parseTestCredentials "STRIPE_KEY=sk_test_1\n\n AUTH0_DOMAIN = dev.example.com\n"
+-- Right [("STRIPE_KEY","sk_test_1"),("AUTH0_DOMAIN","dev.example.com")]
+-- >>> map parseTestCredentials ["lower=1", "KEY", T.unlines (replicate 21 "A=1")]
+-- [Left "Line 1: use KEY=value with an upper-case variable name",Left "Line 1: use KEY=value with an upper-case variable name",Left "Enter at most 20 credentials"]
+parseTestCredentials :: Text -> Either Text [(Text, Text)]
+parseTestCredentials raw = do
+  pairs <- traverse line $ filter (not . T.null . T.strip . snd) $ zip [1 :: Int ..] $ lines raw
+  if length pairs > 20 then Left "Enter at most 20 credentials" else Right pairs
+  where
+    line (n, text) = case T.breakOn "=" text of
+      (key, value)
+        | Just v <- T.stripPrefix "=" value, let k = T.strip key, T.all (\c -> isAsciiUpper c || isDigit c || c == '_') k, maybe False (not . isDigit . fst) (T.uncons k), T.length v <= 4096 -> Right (k, T.strip v)
+      _ -> Left $ "Line " <> show n <> ": use KEY=value with an upper-case variable name"
+
+
+-- | Replaces a repository's test credentials; 'Nothing' removes them.
+setTestCredentials :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Text -> Text -> Maybe [(Text, Text)] -> Eff es (Either Text ())
+setTestCredentials key pid owner repo credentials =
+  sequence <$> traverse (encryptSecret key . toStrict . AE.encode) credentials >>= \case
+    Left err -> pure $ Left $ show err
+    Right sealed ->
+      Right
+        <$> Hasql.interpExecute_
+          [HI.sql|INSERT INTO projects.pr_review_environments (project_id, owner, repo, test_credentials) VALUES (#{pid}, lower(#{owner}), lower(#{repo}), #{sealed})
+          ON CONFLICT (project_id, owner, repo) DO UPDATE SET test_credentials = EXCLUDED.test_credentials|]
+
+
+testCredentials :: DB es => ByteString -> ProjectId -> Text -> Text -> Eff es (Either Text [(Text, Text)])
+testCredentials key pid owner repo =
+  maybe (Right []) (\(HI.OneColumn sealed) -> maybe (Right []) (\s -> first show (decryptSecret key s) >>= first toText . AE.eitherDecodeStrict) sealed)
+    <$> Hasql.interpOne [HI.sql|SELECT test_credentials FROM projects.pr_review_environments WHERE project_id = #{pid} AND owner = lower(#{owner}) AND repo = lower(#{repo})|]
+
+
+setCheckShape :: DB es => ProjectId -> Text -> Text -> Workspace.VmShape -> Eff es ()
+setCheckShape pid owner repo shape =
+  Hasql.interpExecute_
+    [HI.sql|INSERT INTO projects.pr_review_environments (project_id, owner, repo, vm_shape)
+    VALUES (#{pid}, lower(#{owner}), lower(#{repo}), CASE WHEN #{shape == Workspace.Large} THEN 'large' ELSE 'standard' END)
+    ON CONFLICT (project_id, owner, repo) DO UPDATE SET vm_shape = EXCLUDED.vm_shape|]
 
 
 usageTotals :: DB es => ProjectId -> Eff es [UsageTotals "pr_review"]
@@ -741,7 +826,7 @@ priorRepositoryKnowledge pid ref service =
 
 -- | Metadata of one recorded side; the media stays in the database until a viewer asks. Each
 -- screenshot carries its label and pixel width, read from its PNG header.
-data ProofSide = ProofSide {key :: Text, side :: Agent.RevisionSide, revision :: Text, exitCode :: Maybe Int32, browser :: Bool, chapters :: Aeson [(Double, Text)], shots :: Aeson [(Text, Maybe Int)]}
+data ProofSide = ProofSide {key :: Text, side :: Agent.RevisionSide, revision :: Text, exitCode :: Maybe Int32, fault :: Maybe Agent.ProofFault, browser :: Bool, chapters :: Aeson [(Double, Text)], shots :: Aeson [(Text, Maybe Int)]}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -796,19 +881,20 @@ data SetupReuse = NoSetup | Reused | Changed
 -- | Stores one proof's recordings, all sides or none, under the run's next unused key. Only the run
 -- holding the review lease can record, so a superseded attempt cannot add media. The setup behind a
 -- successful head recording becomes the repository's saved recipe.
-saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Agent.ProofScript -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
-saveProofs lease@(Lease run _) attempt script sides =
+saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
+saveProofs lease@(Lease run _) attempt script fault sides =
   fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
     (used :: Int64, taken :: Int64) <- Hasql.oneTx [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt}) FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
     let key = "proof-" <> show (used + 1)
-        full = taken >= fromIntegral Agent.proofBudget
+        -- One more than the budget: an attempt Monoscope's environment could not run is not charged.
+        full = taken > fromIntegral Agent.proofBudget
     stored <-
       if full
         then pure []
         else forM (toList sides) \proof ->
           Hasql.queryTx @(Maybe (HI.OneColumn Bool))
-            [HI.sql|WITH saved AS (INSERT INTO projects.pr_review_proofs (run_id, attempt_id, key, side, revision, exit_code, cast_bytes, gif, mp4, browser, chapters, script)
-        VALUES (#{run.id}, #{attempt}, #{key}, #{proof.side}, #{proof.revision}, #{fromIntegral @Int @Int32 <$> proof.exitCode}, #{proof.cast}, #{proof.gif}, #{proof.mp4}, #{proof.browser}, #{Aeson proof.chapters}, #{Aeson script})
+            [HI.sql|WITH saved AS (INSERT INTO projects.pr_review_proofs (run_id, attempt_id, key, side, revision, exit_code, fault, cast_bytes, gif, mp4, browser, chapters, script)
+        VALUES (#{run.id}, #{attempt}, #{key}, #{proof.side}, #{proof.revision}, #{fromIntegral @Int @Int32 <$> proof.exitCode}, #{fault}, #{proof.cast}, #{proof.gif}, #{proof.mp4}, #{proof.browser}, #{Aeson proof.chapters}, #{Aeson script})
         ON CONFLICT (run_id, key, side) DO NOTHING RETURNING run_id, key, side
       ), shots AS (
         INSERT INTO projects.pr_review_proof_shots (run_id, key, side, n, label, png)
@@ -818,7 +904,8 @@ saveProofs lease@(Lease run _) attempt script sides =
     let setup = script.setup
         reachOf wanted = find ((== wanted) . (.side)) (toList sides) >>= (.setup)
         -- Older guests print no stage; a head that passed still proves the setup ran.
-        headStage = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
+        reached = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
+        headStage = if reached == Agent.SessionsReady && fault == Agent.PullRequest && any (\p -> p.side == Agent.Head && p.browser && p.exitCode == Just 0) sides then Agent.BrowserReady else reached
         -- The base runs on the prepared build, so its time is the setup's own cost rather than the PR's rebuild.
         seconds = (\h -> maybe h.seconds (.seconds) (mfilter ((== h.stage) . (.stage)) (reachOf Agent.Base))) <$> reachOf Agent.Head
         stage = fromIntegral @Int @Int16 $ fromEnum headStage
@@ -897,7 +984,7 @@ recordSetupFailure lease@(Lease run _) setup failure =
 proofSides :: DB es => ReviewRun -> UUIDId "agent_attempt" -> Eff es [ProofSide]
 proofSides run attempt =
   Hasql.interp
-    [HI.sql|SELECT key, side, revision, exit_code, browser, chapters,
+    [HI.sql|SELECT key, side, revision, exit_code, fault, browser, chapters,
       coalesce((SELECT jsonb_agg(jsonb_build_array(s.label, CASE WHEN length(s.png) >= 24 THEN (get_byte(s.png, 16) << 24) + (get_byte(s.png, 17) << 16) + (get_byte(s.png, 18) << 8) + get_byte(s.png, 19) END) ORDER BY s.n) FROM projects.pr_review_proof_shots s WHERE s.run_id = p.run_id AND s.key = p.key AND s.side = p.side), '[]')
     FROM projects.pr_review_proofs p WHERE run_id = #{run.id} AND attempt_id = #{attempt} ORDER BY key, side|]
 

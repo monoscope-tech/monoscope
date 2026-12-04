@@ -47,6 +47,9 @@ The capture command now retries after the first timeout and succeeds.
 > [!WARNING]
 > **Gives up after three timeouts** — It retried a fourth time before giving up.
 
+> [!NOTE]
+> **Monoscope could not run 1 of 6 checks** in this repository's proof environment, so they say nothing about this pull request. [Proof environment](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
+
 #### 🟡 Merge risk: medium
 
 Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
