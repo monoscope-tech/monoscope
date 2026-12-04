@@ -478,7 +478,7 @@ loginH redirectToM screenHintM loginHintM connectionM = do
   let escapedUri = escapedQueryPartial $ envCfg.auth0Callback <> "?redirect_to=" <> toUriStr (safeRedirect redirectToM)
       hintParam name = maybe "" (\v -> "&" <> name <> "=" <> decodeUtf8 (urlEncode True $ encodeUtf8 v))
       redirectTo = envCfg.auth0Domain <> "/authorize?response_type=code&client_id=" <> envCfg.auth0ClientId <> "&redirect_uri=" <> escapedUri <> "&state=" <> stateVar <> "&scope=openid profile email" <> hintParam "screen_hint" screenHintM <> hintParam "login_hint" loginHintM <> hintParam "connection" connectionM
-  pure $ addHeader redirectTo $ addHeader emptySessionCookie $ addHeader (oauthStateCookie stateVar) NoContent
+  pure $ addHeader redirectTo $ addHeader emptySessionCookie $ addHeader (oauthStateCookie loginStateCookie stateVar) NoContent
 
 
 data AuthMode = LogIn | SignUp
@@ -586,12 +586,16 @@ instance ToHtml AuthPage where
 -- | The browser that starts a login carries its @state@ back to 'authCallbackH'. Unchecked, any
 -- valid code was accepted from any browser: a link to the callback with the attacker's own
 -- code silently signed the victim into the attacker's account (login CSRF). Expired once redeemed.
-oauthStateCookie :: Text -> SetCookie
-oauthStateCookie st = defaultSetCookie{setCookieName = "monoscope_oauth_state", setCookieValue = encodeUtf8 st, setCookiePath = Just "/", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
+oauthStateCookie :: ByteString -> Text -> SetCookie
+oauthStateCookie name st = defaultSetCookie{setCookieName = name, setCookieValue = encodeUtf8 st, setCookiePath = Just "/", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
 
 
-oauthStateMatches :: Maybe Text -> Maybe ByteString -> Bool
-oauthStateMatches stateM cookieM = or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup "monoscope_oauth_state" (maybe [] parseCookies cookieM))
+oauthStateMatches :: ByteString -> Maybe Text -> Maybe ByteString -> Bool
+oauthStateMatches name stateM cookieM = or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup name (maybe [] parseCookies cookieM))
+
+
+loginStateCookie :: ByteString
+loginStateCookie = "monoscope_oauth_state"
 
 
 -- authCallbackH will accept a request with code and state, and use that code to queery auth- for an auth token, and then for user info
@@ -610,7 +614,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
   pool <- asks pool
   resp <- runExceptT do
     code <- hoistEither $ note "invalid code " codeM
-    unless (oauthStateMatches stateM cookieM)
+    unless (oauthStateMatches loginStateCookie stateM cookieM)
       $ hoistEither (Left ("oauth state does not match this browser's login" :: Text))
     r <-
       ExceptT
@@ -642,7 +646,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
         Created uid -> AdConversions.recordSignup uid $ catMaybes [(hCookie,) <$> cookieM, (hUserAgent,) <$> userAgentM, ("CF-IPCountry",) <$> countryM]
   case resp of
     Left err -> Logging.logAttention "unable to process auth callback page" err >> throwError err302{errHeaders = [("Location", "/login?auth0_callback_failure")]}
-    Right (persistentSessId, signupCookieM) -> pure $ addHeader (safeRedirect redirectToM) $ addHeader (oauthStateCookie ""){setCookieMaxAge = Just 0} $ addHeader (craftSessionCookie persistentSessId True) $ maybe noHeader addHeader signupCookieM do
+    Right (persistentSessId, signupCookieM) -> pure $ addHeader (safeRedirect redirectToM) $ addHeader (oauthStateCookie loginStateCookie ""){setCookieMaxAge = Just 0} $ addHeader (craftSessionCookie persistentSessId True) $ maybe noHeader addHeader signupCookieM do
       html_ do
         head_ $ meta_ [httpEquiv_ "refresh", content_ "1;url=/"]
         body_ $ a_ [href_ $ safeRedirect redirectToM] "Continue to Monoscope"

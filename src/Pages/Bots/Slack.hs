@@ -132,6 +132,7 @@ data SlackRefusal
   | LinkRejected
   | LinkNeedsSlackSignIn
   | LinkSlackUserMismatch
+  | LinkSlackSignInFailed
   | EvidenceExchangeFailed
   | EvidenceNotStored
   | EvidenceGrantMismatch
@@ -154,6 +155,7 @@ refuse e = throwError status{errBody = body}
       LinkExpired -> (err403, "This Slack link has expired or was already used. Ask Monoscope in Slack for a new link.")
       LinkRejected -> (err403, "This link cannot be used with this account or project. Request a new link in Slack and check your project access.")
       LinkNeedsSlackSignIn -> (err403, "Open the link Monoscope sent you in Slack again and sign in with Slack to confirm it is your account.")
+      LinkSlackSignInFailed -> (err400, "Slack sign-in did not complete. Open the link Monoscope sent you in Slack and try again.")
       LinkSlackUserMismatch -> (err403, "Slack did not confirm you as the Slack user who requested this link. Sign in with that Slack account, or ask Monoscope in Slack for your own link.")
       EvidenceExchangeFailed -> (err400, "Slack search access could not be connected. Start a new connection and approve read access for your linked Slack account.")
       EvidenceNotStored -> (err503, "Slack search access could not be stored. Please try again later.")
@@ -269,7 +271,11 @@ linkIdentityVerifyGetH linkId pidM = do
   envCfg <- asks @AuthContext (.config)
   let stateId = T.intercalate "." [UUID.toText nonce, linkId.toText, pid.toText, sess.user.id.toText]
       params = [("response_type", "code"), ("scope", "openid profile"), ("client_id", envCfg.slackClientId), ("redirect_uri", redirectUri), ("state", stateId), ("team", request.teamId)]
-  pure $ addHeader (slackAuthorizeUrl "https://slack.com/openid/connect/authorize" params) $ addHeader (oauthStateCookie stateId) Servant.NoContent
+  pure $ addHeader (slackAuthorizeUrl "https://slack.com/openid/connect/authorize" params) $ addHeader (oauthStateCookie slackLinkStateCookie stateId) Servant.NoContent
+
+
+slackLinkStateCookie :: ByteString
+slackLinkStateCookie = "monoscope_slack_link_state"
 
 
 linkIdentityCallbackGetH :: Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (H.Html ()))
@@ -277,14 +283,16 @@ linkIdentityCallbackGetH codeM stateM cookieM = do
   sess <- Projects.getSession
   redirectUri <- slackSignInRedirect >>= maybe (refuse LinkNeedsSlackSignIn) pure
   (linkId, pid, code) <- maybe (refuse LinkNeedsSlackSignIn) pure do
-    guard $ oauthStateMatches stateM $ encodeUtf8 <$> cookieM
+    guard $ oauthStateMatches slackLinkStateCookie stateM $ encodeUtf8 <$> cookieM
     [_, link, project, user] <- T.splitOn "." <$> stateM
     guard $ idFromText user == Just sess.user.id
     (,,) <$> idFromText link <*> idFromText project <*> nonEmptyT codeM
   request <- Integrations.getSlackLink linkId >>= maybe (refuse LinkExpired) pure
   envCfg <- asks @AuthContext (.config)
   confirmed <- Slack.withRateLimits request.teamId $ Slack.slackSignIn envCfg.slackClientId envCfg.slackClientSecret redirectUri code
-  unless (confirmed == Just (request.teamId, request.slackUserId)) $ refuse LinkSlackUserMismatch
+  case confirmed of
+    Nothing -> Log.logAttention "Sign in with Slack failed; check the Slack app's redirect URL and openid/profile scopes" (AE.object ["link_id" AE..= linkId]) >> refuse LinkSlackSignInFailed
+    Just slackUser -> unless (slackUser == (request.teamId, request.slackUserId)) $ refuse LinkSlackUserMismatch
   completeIdentityLink linkId pid
 
 
