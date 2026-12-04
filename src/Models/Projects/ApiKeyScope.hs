@@ -12,9 +12,10 @@ import Database.PostgreSQL.Simple.ToField (ToField)
 import Hasql.Interpolate qualified as HI
 import Pkg.DeriveUtils (WrappedEnumSC (..))
 import Relude
+import Web.HttpApiData (FromHttpApiData)
 
 
 data ApiKeyScope = ScopeFull | ScopeRead | ScopeIngest
   deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
   deriving anyclass (NFData)
-  deriving (AE.FromJSON, AE.ToJSON, Display, FromField, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "Scope" ApiKeyScope
+  deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "Scope" ApiKeyScope

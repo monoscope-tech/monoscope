@@ -182,6 +182,10 @@ spec = around withTestResources do
       `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
     refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
       `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
+    -- The Settings create form carries the chosen scope through to the stored key.
+    _ <- toServantResponse tr $ Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "browser-sdk" Nothing (Just ProjectApiKeys.ScopeIngest))
+    keys <- runQueryEffect tr $ ProjectApiKeys.projectApiKeysByProjectId testPid
+    (ProjectApiKeys.keyScope <$> find ((== "browser-sdk") . (.title)) keys) `shouldBe` Just ProjectApiKeys.ScopeIngest
 
   -- demoGuestSeededAdmin: migration 0001 seeds the guest identity as the demo project's admin, so
   -- every anonymous visitor (and its public session id as a bearer) passed PEdit/PAdmin gates.
@@ -190,7 +194,7 @@ spec = around withTestResources do
     let demoPid = Projects.demoProjectId
         asGuest = tr{trSessAndHeader = guest}
     runQueryEffect tr (PM.getSessionPermission demoPid (getResponse guest).user.id) `shouldReturn` Just PM.PEdit
-    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
+    traverse (httpStatus asGuest) [void $ Settings.apiPostH demoPid (Settings.GenerateAPIKeyForm "guest" Nothing Nothing), void $ ProjectsP.manageMembersPostH demoPid Nothing (ProjectsP.ManageMembersForm ["x@example.test"] [PM.PAdmin]), void $ ProjectsP.pricingUpdateH demoPid (ProjectsP.PricingUpdateForm Nothing Nothing Nothing), void $ Onboarding.phoneEmailPostH demoPid (Onboarding.NotifChannelForm "+15550100" ["x@example.test"])] `shouldReturn` [403, 403, 403, 403]
     httpStatus asGuest (void $ Home.homeGetH demoPid) `shouldReturn` 200
     -- The demo's GitHub credential is the operator's installation: the guest neither lists, connects nor unlinks through it.
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]

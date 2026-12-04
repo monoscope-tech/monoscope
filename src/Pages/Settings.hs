@@ -279,6 +279,7 @@ instance ToHtml StorageGet where
 data GenerateAPIKeyForm = GenerateAPIKeyForm
   { title :: Text
   , from :: Maybe Text
+  , scope :: Maybe ProjectApiKeys.ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
@@ -290,7 +291,7 @@ apiPostH pid apiKeyForm = do
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
   let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
-  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title ProjectApiKeys.ScopeFull encryptedKeyB64
+  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title (fromMaybe ProjectApiKeys.ScopeFull apiKeyForm.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid
   Projects.logAuditS pid Projects.AEApiKeyCreated sess
@@ -397,6 +398,11 @@ apiKeysPage settings = do
           p_ [class_ "mt-1 text-sm text-textWeak text-pretty"] "Keys authenticate the telemetry your services send to this project."
           form_ [hxPost_ $ urls.apiPost pid, class_ "flex flex-col gap-6 pt-4", hxTarget_ settingsContentTarget] do
             formField_ FieldMd def{placeholder = "Production collector", hint = Just "Name it after the service or environment that uses it.", inputId = Just "api-key-title", extraAttrs = [maxlength_ "100", autocomplete_ "off"]} "Key title" "title" True Nothing
+            div_ [class_ "flex flex-col gap-1.5"] do
+              label_ [class_ "text-sm font-medium text-textStrong", Lucid.for_ "api-key-scope"] "Access scope"
+              select_ [id_ "api-key-scope", name_ "scope", class_ "select select-bordered select-sm w-full"]
+                $ forM_ apiKeyScopeOptions \(sc, lbl) -> option_ ([value_ $ display sc] <> [selected_ "" | sc == ProjectApiKeys.ScopeFull]) $ toHtml lbl
+              p_ [class_ "text-xs text-textWeak"] "Ingest-only keys can send telemetry but not read it — mint one for anything that ships in a browser."
             div_ [class_ "mt-3 flex justify-end gap-2"] do
               button_ [type_ "button", class_ "btn", onclick_ "this.closest('dialog').close()"] "Cancel"
               button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Create key"
@@ -431,8 +437,9 @@ makeApiKeysTable pid canEdit apiKeys elemId =
   where
     apiKeyColumns :: [Table.Column ProjectApiKeys.ProjectApiKey]
     apiKeyColumns =
-      [ Table.col "Title" \apiKey ->
+      [ Table.col "Title" \apiKey -> div_ [class_ "flex items-center gap-2 min-w-0"] do
           span_ [class_ "text-textStrong font-semibold text-sm truncate min-w-0 block max-w-48"] $ toHtml apiKey.title
+          scopeBadge_ apiKey.keyScope
       , -- Titles repeat (two "js-sdk2"); the creation date is what tells such keys apart.
         Table.col "Created" \apiKey -> span_ [class_ "text-sm text-textWeak tabular-nums whitespace-nowrap"] $ localTimeFmt_ "MMM d, yyyy" apiKey.createdAt
       , Table.col "Key" \apiKey ->
@@ -482,6 +489,25 @@ makeApiKeysTable pid canEdit apiKeys elemId =
                     <> iconCls
             else span_ [class_ "font-mono text-sm text-textWeak"] $ toHtml $ T.take 8 apiKey.keyPrefix <> "••••••••"
       ]
+
+
+-- | Create-modal dropdown options; value is the enum's wire form (`display`), so it round-trips
+-- to 'GenerateAPIKeyForm.scope' without a second encoding to drift.
+apiKeyScopeOptions :: [(ProjectApiKeys.ApiKeyScope, Text)]
+apiKeyScopeOptions =
+  [ (ProjectApiKeys.ScopeFull, "Full access — read telemetry, manage monitors, dashboards & keys")
+  , (ProjectApiKeys.ScopeRead, "Read-only — query telemetry, no writes")
+  , (ProjectApiKeys.ScopeIngest, "Ingest-only — send telemetry & replay (safe for browser SDKs)")
+  ]
+
+
+scopeBadge_ :: ProjectApiKeys.ApiKeyScope -> Html ()
+scopeBadge_ sc = span_ [class_ $ "cbadge-sm shrink-0 " <> cls] $ toHtml lbl
+  where
+    (lbl, cls) = case sc of
+      ProjectApiKeys.ScopeFull -> ("Full" :: Text, "badge-neutral")
+      ProjectApiKeys.ScopeRead -> ("Read-only", "badge-info")
+      ProjectApiKeys.ScopeIngest -> ("Ingest-only", "badge-warning")
 
 
 copyNewApiKey :: Bool -> (ProjectApiKeys.ProjectApiKey, Text) -> Html ()

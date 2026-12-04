@@ -1663,7 +1663,7 @@ mergeSpanRequests reqs = defMessage & TSF.resourceSpans .~ concatMap (^. TSF.res
 -- | Helper to create an API key for testing using handler
 createTestAPIKey :: TestResources -> Projects.ProjectId -> Text -> IO Text
 createTestAPIKey tr projectId keyName = do
-  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing)
+  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing Nothing)
   case result of
     Done (Api.ApiPost _ _ (Just (_, keyText))) -> pure keyText
     _ -> error "Failed to create API key via handler"
