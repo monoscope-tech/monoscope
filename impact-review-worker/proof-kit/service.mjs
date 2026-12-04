@@ -42,7 +42,8 @@ export const services = {
     run: (bin, data, port) => [`${bin}/postgres`, '-D', data, '-p', port, '-k', '/tmp', '-c', `listen_addresses=${host}`, '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off'],
     addons: { timescaledb: { install: (prefix, version) => overlay(prefix, `postgresql-${version.split('.')[0]}-timescaledb-${arch}-unknown-linux-gnu.tar.gz`, 'share/extension/timescaledb.control'), args: ['-c', 'shared_preload_libraries=timescaledb'] } },
     url: port => `postgres://postgres@${host}:${port}/postgres` },
-  timefusion: { tool: 'github:monoscope-tech/timefusion', version: 'latest',
+  // Our own release, published by TimeFusion's deploy: mise's 24-hour wait for new releases guards third-party tools.
+  timefusion: { tool: 'github:monoscope-tech/timefusion', version: 'latest', mise: { MISE_MINIMUM_RELEASE_AGE: '0' },
     env: async ({ prefix, data, port }) => {
       const s3 = new URL(await start('minio'));
       await createBucket(s3, 'timefusion');
@@ -103,7 +104,7 @@ export async function start(spec, { root = process.env.PROOF_SERVICES ?? join(tm
     const last = JSON.parse(readFileSync(state, 'utf8'));
     if (last.boot === bootId() && running(last.pid) && await accepts(last.port)) return last.url;
   }
-  const env = { ...process.env, MISE_YES: '1' };
+  const env = { ...process.env, MISE_YES: '1', ...service.mise };
   // An installed tool (cached in the workspace checkpoint) needs no install, which may consult the remote index.
   const where = () => execFileSync(mise, ['where', `${service.tool}@${version}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   let prefix;
