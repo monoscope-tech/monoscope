@@ -10,16 +10,18 @@ import { DEFAULT_GUEST_TMPFS, RealFSProvider, ReadonlyProvider, VM, VmCheckpoint
 // accepted risk (2026-11-19): a repository's traffic insights list the paths its visitors fetched, so
 // that code could exfiltrate source through crafted URLs; without it no git-pinned dependency builds.
 // mise installs services and toolchains on demand: its version index, GitHub release assets (where
-// release downloads redirect), and conda-forge, a package registry like the others.
+// release downloads redirect), Sigstore's trust root to verify their attestations, and conda-forge.
 const { httpHooks } = createHttpHooks({
-  allowedHosts: ['deb.debian.org', 'security.debian.org', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'index.crates.io', 'static.crates.io', 'static.rust-lang.org', 'proxy.golang.org', 'sum.golang.org', 'hackage.haskell.org', 'www.stackage.org', 'downloads.haskell.org', 'get-ghcup.haskell.org', 'nodejs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'rubygems.org', 'index.rubygems.org', 'raw.githubusercontent.com', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'mise-versions.jdx.dev', 'conda.anaconda.org', 'repo.yarnpkg.com'],
+  allowedHosts: ['deb.debian.org', 'security.debian.org', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'index.crates.io', 'static.crates.io', 'static.rust-lang.org', 'proxy.golang.org', 'sum.golang.org', 'hackage.haskell.org', 'www.stackage.org', 'downloads.haskell.org', 'get-ghcup.haskell.org', 'nodejs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'rubygems.org', 'index.rubygems.org', 'raw.githubusercontent.com', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'mise-versions.jdx.dev', 'tuf-repo-cdn.sigstore.dev', 'conda.anaconda.org', 'repo.yarnpkg.com'],
   // ghcup's release metadata is the only GitHub content a guest may read.
   isRequestAllowed: (request) => {
     const { host, pathname } = new URL(request.url);
     const read = ['GET', 'HEAD'].includes(request.method) || (request.method === 'POST' && host === 'github.com' && pathname.endsWith('/git-upload-pack'));
     return read && (host !== 'raw.githubusercontent.com' || pathname.startsWith('/haskell/ghcup-metadata/'));
   },
-  onRequest: (request) => { const headers = new Headers(request.headers); headers.set('user-agent', 'monoscope-sandbox'); return new Request(request, { headers }); },
+  // The proxy decodes gzip and br for the guest but passes zstd through without its content-encoding
+  // header, so a client offering zstd (mise) reads compressed bytes as JSON.
+  onRequest: (request) => { const headers = new Headers(request.headers); headers.set('user-agent', 'monoscope-sandbox'); headers.set('accept-encoding', 'gzip, br'); return new Request(request, { headers }); },
 });
 let vm;
 const controller = new AbortController();
