@@ -25,6 +25,9 @@ module Opentelemetry.OtlpServer (
   collectUsageReport,
   geoFields,
   nanosecondsToUTC,
+  attrPairsToJSON,
+  maxOtlpBytes,
+  validTsOr,
 ) where
 
 import Control.Concurrent (threadDelay)
@@ -54,7 +57,7 @@ import Data.ProtoLens.Encoding (decodeMessage, encodeMessage)
 import Data.ProtoLens.Field (field)
 import Data.Scientific (fromFloatDigits)
 import Data.Text qualified as T
-import Data.Time (UTCTime, diffUTCTime)
+import Data.Time (UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Clock (secondsToNominalDiffTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.UUID qualified as UUID
@@ -76,10 +79,15 @@ import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry (Context (..), OtelLogsAndSpans (..), Severity (..), generateSummary)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.GRPC.Common
+import Network.GRPC.Common.Compression qualified as Compr
 import Network.GRPC.Common.Protobuf
-import Network.GRPC.Server (RpcHandler, SomeRpcHandler, getRequestMetadata, mkRpcHandler, recvFinalInput, sendFinalOutput)
+import Network.GRPC.Server (ClientDisconnected (..), RequestHandler, RpcHandler, ServerParams (..), SomeRpcHandler, getRequestMetadata, mkRpcHandler, recvFinalInput, sendFinalOutput)
 import Network.GRPC.Server.Run hiding (runServer)
 import Network.GRPC.Server.StreamType (Methods (..), fromMethods)
+import Network.HTTP.Semantics (InpObj (..))
+import Network.HTTP.Semantics.Server (responseNoBody)
+import Network.HTTP.Semantics.Server.Internal (Request (..))
+import Network.HTTP.Types (status200)
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Trace (TracerProvider)
 import Pkg.DeriveUtils (AesonText (..), unAesonTextMaybe, unUUIDId)
@@ -116,7 +124,7 @@ import System.Logging qualified as Log
 import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
-import UnliftIO.Exception (throwIO, tryAny)
+import UnliftIO.Exception (handleJust, impureThrow, throwIO, tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -1026,10 +1034,18 @@ nanosecondsToUTC :: Word64 -> UTCTime
 nanosecondsToUTC !ns = posixSecondsToUTCTime (secondsToNominalDiffTime (MkFixed (fromIntegral ns * 1000)))
 
 
--- | Convert a nanosecond timestamp to UTC, falling back when it's unset/invalid
--- (before the Year-2000 floor or exactly zero).
-validTsOr :: UTCTime -> Word64 -> UTCTime
-validTsOr fallback ns = if ns >= minValidTimestampNanos && ns /= 0 then nanosecondsToUTC ns else fallback
+-- | Convert a sender's nanosecond timestamp to UTC, falling back when it's unset (zero or
+-- before the Year-2000 floor) or more than an hour ahead of @receipt@: a future-dated row
+-- would sit outside every usage-metering window and retention sweep until its date arrived.
+--
+-- >>> import "monoscope" Opentelemetry.OtlpServer qualified as OS
+-- >>> let ns = 1767225600000000000; t = OS.nanosecondsToUTC ns; fb = OS.nanosecondsToUTC 0
+-- >>> map (OS.validTsOr t fb) [ns - 3600 * 10 ^ 9, ns + 3600 * 10 ^ 9, ns + 3601 * 10 ^ 9, 0]
+-- [2025-12-31 23:00:00 UTC,2026-01-01 01:00:00 UTC,1970-01-01 00:00:00 UTC,1970-01-01 00:00:00 UTC]
+validTsOr :: UTCTime -> UTCTime -> Word64 -> UTCTime
+validTsOr receipt fallback ns = if ns >= minValidTimestampNanos && ts <= addUTCTime 3600 receipt then ts else fallback
+  where
+    ts = nanosecondsToUTC ns
 
 
 -- Convert ByteString to hex Text
@@ -1046,15 +1062,16 @@ hexIdMaybe bs
   | otherwise = Just (byteStringToHexText bs)
 
 
--- | Attribute pairs → JSON object: project-identity keys stay flat (they are
--- stripped afterwards by 'removeProjectId'); everything else expands dot notation.
+-- | Attribute pairs → JSON object with dot notation expanded and credentials stripped, so no
+-- stored attribute map (record, resource, scope, metric point, exemplar, event, link) keeps one.
+--
+-- >>> import qualified Data.Aeson as AE
+-- >>> import "monoscope" Opentelemetry.OtlpServer qualified as OS
+-- >>> let hdrs = AE.object ["x-api-key" AE..= ("k" :: Text), "Authorization" AE..= ("Bearer k" :: Text), "user-agent" AE..= ("sdk" :: Text)]
+-- >>> AE.encode $ OS.attrPairsToJSON [("x-api-key", "k"), ("at-project-key", "k"), ("grpc.metadata", hdrs), ("http.headers", hdrs), ("app.authorization", "kept"), ("app.nested", AE.object ["x-api-key" AE..= ("k" :: Text)])]
+-- "{\"app\":{\"authorization\":\"kept\",\"nested\":{}},\"grpc\":{\"metadata\":{\"user-agent\":\"sdk\"}},\"http\":{\"headers\":{\"user-agent\":\"sdk\"}}}"
 attrPairsToJSON :: [(Text, AE.Value)] -> AE.Value
-attrPairsToJSON pairs =
-  let (flatPairs, nestedPairs) = L.partition ((`elem` projectSecretKeys) . fst) pairs
-   in AE.Object
-        $ KEM.union
-          (KEM.fromList [(AEK.fromText k, v) | (k, v) <- flatPairs])
-          (case nestedJsonFromDotNotation nestedPairs of AE.Object o -> o; _ -> KEM.empty)
+attrPairsToJSON = removeProjectId . nestedJsonFromDotNotation
 
 
 keyValuePairs :: [PC.KeyValue] -> [(Text, AE.Value)]
@@ -1100,11 +1117,16 @@ resourceToJSON :: Maybe PR.Resource -> AE.Value
 resourceToJSON = maybe AE.Null (attrPairsToJSON . keyValuePairs . (^. PRF.attributes))
 
 
--- Remove project metadata from JSON
+-- | Drop 'projectSecretKeys' at any depth, and @authorization@ inside the @grpc.metadata@ /
+-- @http.headers@ maps 'getApiKeyAttr' reads credentials from. Keys compare case-insensitively.
 removeProjectId :: AE.Value -> AE.Value
-removeProjectId (AE.Object o) = AE.Object $ foldr (KEM.delete . AEK.fromText) o projectSecretKeys
-removeProjectId (AE.Array arr) = AE.Array $ V.map removeProjectId arr
-removeProjectId v = v
+removeProjectId = go []
+  where
+    go path = \case
+      AE.Object o -> AE.Object $ KEM.mapWithKey (\k -> go (AEK.toText k : path)) $ KEM.filterWithKey (\k _ -> T.toLower (AEK.toText k) `notElem` secretsAt path) o
+      AE.Array arr -> AE.Array $ go path <$> arr
+      v -> v
+    secretsAt path = projectSecretKeys <> ["authorization" | path `elem` [["metadata", "grpc"], ["headers", "http"]]]
 
 
 -- | Gate a project's converted records on its cache: an unknown project yields nothing, so
@@ -1166,9 +1188,9 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
       !observedTimeNano = logRecord ^. PLF.observedTimeUnixNano
       !severityText = logRecord ^. PLF.severityText
       !severityNumber = fromEnum (logRecord ^. PLF.severityNumber)
-      !validObservedTimestamp = validTsOr fallbackTime observedTimeNano
+      !validObservedTimestamp = validTsOr fallbackTime fallbackTime observedTimeNano
       -- Priority: timestamp → observed_timestamp → fallback.
-      !validTimestamp = validTsOr validObservedTimestamp timeNano
+      !validTimestamp = validTsOr fallbackTime validObservedTimestamp timeNano
 
       !parentId = hexIdMaybe (logRecord ^. PLF.spanId)
       !severity' = Telemetry.parseSeverity severityText
@@ -1196,8 +1218,8 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
                   , severity_number = severityNumber
                   }
           , body = Just $ AesonText $ anyValueToJSON $ logRecord ^. PLF.body
-          , attributes = fmap AesonText $ jsonToMap $ removeProjectId $ recordAttributesToJSON $ logRecord ^. PLF.attributes
-          , resource = fmap AesonText $ jsonToMap $ removeProjectId $ resourceToJSON resourceM
+          , attributes = fmap AesonText $ jsonToMap $ recordAttributesToJSON $ logRecord ^. PLF.attributes
+          , resource = fmap AesonText $ jsonToMap $ resourceToJSON resourceM
           , hashes = Just V.empty
           , kind = Just "log"
           , status_code = Nothing
@@ -1242,8 +1264,8 @@ convertSpanToOtelLog :: UTCTime -> Projects.ProjectId -> Maybe PR.Resource -> PT
 convertSpanToOtelLog !fallbackTime !pid resourceM pSpan =
   let !startTimeNano = pSpan ^. PTF.startTimeUnixNano
       !endTimeNano = pSpan ^. PTF.endTimeUnixNano
-      !validStartTime = validTsOr fallbackTime startTimeNano
-      !validEndTime = validTsOr validStartTime endTimeNano -- If end time is invalid, use start time
+      !validStartTime = validTsOr fallbackTime fallbackTime startTimeNano
+      !validEndTime = validTsOr fallbackTime validStartTime endTimeNano -- If end time is invalid, use start time
       !durationNanos =
         if startTimeNano > 0 && endTimeNano > startTimeNano
           then endTimeNano - startTimeNano
@@ -1271,7 +1293,7 @@ convertSpanToOtelLog !fallbackTime !pid resourceM pSpan =
             $! AE.toJSON
             $! [ AE.object
                    [ "event_name" AE..= (ev ^. PTF.name)
-                   , "event_time" AE..= validTsOr fallbackTime (ev ^. PTF.timeUnixNano)
+                   , "event_time" AE..= validTsOr fallbackTime fallbackTime (ev ^. PTF.timeUnixNano)
                    , "event_attributes" AE..= keyValueToJSON (ev ^. PTF.attributes)
                    , "event_dropped_attributes_count" AE..= (ev ^. PTF.droppedAttributesCount)
                    ]
@@ -1292,7 +1314,7 @@ convertSpanToOtelLog !fallbackTime !pid resourceM pSpan =
                    ]
                | link <- lks
                ]
-      !attributes = jsonToMap $ removeProjectId $ recordAttributesToJSON $ pSpan ^. PTF.attributes
+      !attributes = jsonToMap $ recordAttributesToJSON $ pSpan ^. PTF.attributes
       spanName' = pSpan ^. PTF.name
       -- "monoscope.http" included so re-ingested spans get consistent body/attribute processing
       isOurSdkSpan = spanName' `elem` Telemetry.sdkSpanNames
@@ -1312,7 +1334,7 @@ convertSpanToOtelLog !fallbackTime !pid resourceM pSpan =
            in Map.insert "http" (AE.Object http') <$> attributes
         _ -> attributes
       -- Prefer the request host or URL; use the local service only when neither exists.
-      !resourceAttrs = jsonToMap $ removeProjectId $ resourceToJSON resourceM
+      !resourceAttrs = jsonToMap $ resourceToJSON resourceM
       newAttributes = case newAttributes' of
         Just attrs | hasNoHost attrs ->
           case hostFromUrlFull attrs <|> serviceName of
@@ -1431,7 +1453,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
     Just (PM.Metric'Summary summary) -> mapMaybe convertSummaryPoint $ summary ^. PMF.dataPoints
     Nothing -> []
   where
-    !res = removeProjectId $ resourceToJSON resourceM
+    !res = resourceToJSON resourceM
     !mName = metric ^. PMF.name
     !mDesc = metric ^. PMF.description
     !mUnit = metric ^. PMF.unit
@@ -1446,7 +1468,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
     temporality :: PM.AggregationTemporality -> Maybe Telemetry.AggregationTemporality
     temporality = safeToEnum . fromEnum
 
-    pointTime = validTsOr fallbackTime
+    pointTime = validTsOr fallbackTime fallbackTime
     pointAttrs point = keyValueToJSON (V.toList $ point ^. PMF.vec'attributes)
     exemplarsToJSON :: V.Vector PM.Exemplar -> AE.Value
     exemplarsToJSON = AE.toJSON . fmap exemplarToJSON . V.toList
@@ -1536,7 +1558,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
 
 runServer :: Logger -> AuthContext -> TracerProvider -> IO ()
 runServer appLogger appCtx tp =
-  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers def ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
+  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers otlpServerParams ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
   where
     reportErrors = forever do
       threadDelay (60 * 1000000) -- 60 seconds
@@ -1734,9 +1756,7 @@ withFreeTierGate appCtx keyM reject req accept = do
 -- the collector logs. Kept at OK (not RESOURCE_EXHAUSTED) so clients don't buffer and retry into
 -- a burst at 00:00 UTC.
 rejectAll :: (HasField p "errorMessage" Text, HasField res "partialSuccess" p, Message p, Message res) => ASetter' p Int64 -> Int -> res
-rejectAll rejected n = defMessage & field @"partialSuccess" .~ (defMessage & rejected .~ fromIntegral n & field @"errorMessage" .~ msg)
-  where
-    msg = "Monoscope free tier daily limit (" <> show Projects.freeTierDailyMaxEvents <> " events) exceeded; data is dropped until 00:00 UTC. Upgrade to keep ingesting."
+rejectAll rejected n = defMessage & field @"partialSuccess" .~ (defMessage & rejected .~ fromIntegral n & field @"errorMessage" .~ Projects.freeTierExceededMessage)
 
 
 rejectTraces :: TS.ExportTraceServiceRequest -> TS.ExportTraceServiceResponse
@@ -1774,6 +1794,44 @@ mkOtlpRpcHandler appLogger appCtx tp label reject process = mkRpcHandler $ \call
   Proto req <- recvFinalInput call
   res <- withFreeTierGate appCtx metadata.apiKey reject req $ defMessage <$ grpcRunBackground appLogger appCtx tp label (process metadata.apiKey req)
   sendFinalOutput call (Proto res, NoMetadata)
+
+
+-- | Ceiling on one OTLP export, both as sent and as inflated, matching the bundled collector's
+-- @max_recv_msg_size_mib: 16@. Enforced before the export is decoded or its key checked.
+maxOtlpBytes :: Int64
+maxOtlpBytes = 16 * 1024 * 1024
+
+
+-- | 'def' with every call capped at 'maxOtlpBytes': the bytes read off the stream, and what a
+-- compressed message inflates to (lazily, so a decompression bomb stops at the cap). Either
+-- cap fails grapesy's inbound side, which can then no longer answer, so the refusal is sent
+-- here as a Trailers-Only RESOURCE_EXHAUSTED.
+
+{- HLINT ignore otlpServerParams "Avoid lambda" -}
+otlpServerParams :: ServerParams
+otlpServerParams =
+  defaults
+    { serverCompression = Compr.chooseFirst (capInflate <$> Compr.allSupportedCompression)
+    , -- A selector applied in a lambda: neither record dot nor (.) can carry the field's rank-2 type.
+      serverTopLevel = \h -> serverTopLevel defaults (capStream h)
+    }
+  where
+    defaults = def @ServerParams
+    oversize = GrpcException{grpcError = GrpcResourceExhausted, grpcErrorMessage = Just "OTLP export exceeds the 16 MiB limit", grpcErrorMetadata = [], grpcErrorDetails = Nothing}
+    capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
+    isOversize e = any ((== Just GrpcResourceExhausted) . fmap (.grpcError) . fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    capStream :: RequestHandler () -> RequestHandler ()
+    capStream h unmask (Request o) respond = do
+      seen <- newIORef 0
+      let body = do
+            chunk@(bytes, _) <- inpObjBody o
+            n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
+            chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
+      handleJust (guard . isOversize) (const refuse) $ h unmask (Request o{inpObjBody = body}) respond
+      where
+        refuse = do
+          Metrics.bump Metrics.otlpOversizeRejected [("transport", OA.toAttribute ("grpc" :: Text))]
+          void $ tryAny $ respond $ responseNoBody status200 [("content-type", "application/grpc"), ("grpc-status", "8"), ("grpc-message", "OTLP export exceeds the 16 MiB limit")]
 
 
 -- | Run a background task for gRPC handlers, catching exceptions to prevent server crash.

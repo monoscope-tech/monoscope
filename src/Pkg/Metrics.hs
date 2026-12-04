@@ -36,6 +36,7 @@ module Pkg.Metrics (
   ingestSpansProcessed,
   extractionBatchesDropped,
   freeTierBatchesDropped,
+  otlpOversizeRejected,
   freeTierSampledOut,
   unkeyedProjectRefused,
   inactiveProjectDropped,
@@ -327,6 +328,13 @@ extractionBatchesDropped = mkCounter "monoscope.extraction.batches.dropped" Noth
 freeTierBatchesDropped :: Counter Int64
 freeTierBatchesDropped = mkCounter "monoscope.ingest.free_tier.batches_dropped" Nothing
 {-# NOINLINE freeTierBatchesDropped #-}
+
+
+-- | OTLP exports refused for exceeding 'Opentelemetry.OtlpServer.maxOtlpBytes' as sent or as
+-- inflated, by @transport@ (grpc, http).
+otlpOversizeRejected :: Counter Int64
+otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothing
+{-# NOINLINE otlpOversizeRejected #-}
 
 
 -- | Records dropped by free-tier sampling ("Pkg.IngestBudget").

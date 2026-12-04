@@ -68,6 +68,7 @@ module Models.Projects.Projects (
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
+  freeTierExceededMessage,
   freeTierDailyLimit,
   claimFreeTierNotice,
   FreeTierNotice (..),
@@ -559,6 +560,11 @@ samplingToday pid now =
 
 freeTierDailyMaxEvents :: Int
 freeTierDailyMaxEvents = 10000
+
+
+-- | What an ingest endpoint answers a project past its free-tier hard cap.
+freeTierExceededMessage :: Text
+freeTierExceededMessage = "Monoscope free tier daily limit (" <> show freeTierDailyMaxEvents <> " events) exceeded; data is dropped until 00:00 UTC. Upgrade to keep ingesting."
 
 
 -- | Daily cap for a plan when free-tier limits are on (ENABLE_FREETIER); unpaid plans

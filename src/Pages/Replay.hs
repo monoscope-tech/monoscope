@@ -39,9 +39,11 @@ import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.HTTP.Client (Manager)
 import Network.Minio (MinioErr (..), ServiceErr (..))
 import Network.Minio qualified as Minio
+import OpenTelemetry.Attributes qualified as OA
 import Pkg.Metrics qualified as Metrics
 import Pkg.Minio qualified as Storage
 import Pkg.Queue (chunksByBytes, publishJSONToKafka, runSharedProducer)
+import ProcessMessage (fetchProjectCache, overFreeTierQuota)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Tuple (traverseToFst)
@@ -90,15 +92,19 @@ instance AE.FromJSON ReplayPost where
     pure ReplayPost{..}
 
 
+-- | A project past its free-tier hard cap is answered 200 "rejected" (like the OTLP partial
+-- success) so the SDK doesn't retry into a burst at 00:00 UTC.
 replayPostH :: Projects.ProjectId -> ReplayPost -> ATBaseCtx AE.Value
 replayPostH pid body = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
+  capped <- overFreeTierQuota <$> fetchProjectCache pid
   let messagePayload = AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
   pubResult <- case ctx.config.rrwebTopics of
-    [] -> pure $ Left "No rrweb pubsub topics configured"
-    (topicName : _) -> first ("Failed to publish replay event: " <>) <$> runSharedProducer ctx (publishJSONToKafka topicName messagePayload (HM.fromList [("eventType", "replay")]))
+    _ | capped -> Left ("rejected", Projects.freeTierExceededMessage) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
+    [] -> pure $ Left ("warning", "No rrweb pubsub topics configured")
+    (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishJSONToKafka topicName messagePayload (HM.fromList [("eventType", "replay")]))
   pure $ AE.object $ ["sessionId" AE..= body.sessionId] <> case pubResult of
-    Left errMsg -> ["status" AE..= ("warning" :: Text), "message" AE..= errMsg]
+    Left (status, errMsg) -> ["status" AE..= (status :: Text), "message" AE..= errMsg]
     Right () -> ["status" AE..= ("ok" :: Text)]
 
 

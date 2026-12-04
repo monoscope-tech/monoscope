@@ -12,6 +12,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
@@ -50,6 +51,7 @@ import Pages.LogExplorer.Log qualified as Log
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as CreateProject
+import Pages.Replay qualified as Replay
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.IngestBudget qualified as IngestBudget
@@ -866,7 +868,8 @@ spec = around withTestResources do
     -- Capped data is acked, not dead-lettered as unresolved (~10k capped messages/hour looped the
     -- DLQ tiers, 2026-10-22). An unresolved key still is, as is a payload mixing one in, and zero
     -- rows from a project that is not capped.
-    uncappedKey <- createTestProject tr "uncapped" >>= \p -> createTestAPIKey tr p "uncapped-key"
+    uncappedPid <- createTestProject tr "uncapped"
+    uncappedKey <- createTestAPIKey tr uncappedPid "uncapped-key"
     let logs k = createOtelLogAtTime k ["capped?"] frozenTime
         mixed = logs key & LSF.resourceLogs %~ (<> (logs "no-such-key" ^. LSF.resourceLogs))
     Right (acks, poison) <-
@@ -879,6 +882,12 @@ spec = around withTestResources do
     Right (res :: LS.ExportLogsServiceResponse) <- pure $ decodeMessage body
     (res ^. LSF.partialSuccess . LSF.rejectedLogRecords, "00:00 UTC" `T.isInfixOf` (res ^. LSF.partialSuccess . LSF.errorMessage)) `shouldBe` (1, True)
     logCount tr pid `shouldReturn` 5
+    -- replayPost_overFreeTierCap_isRejected: session replays used to bypass the cap entirely.
+    let replay p = toBaseServantResponse tr $ Replay.replayPostH p Replay.ReplayPost{events = AE.Array mempty, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing}
+        field k = \case AE.Object o -> AEKM.lookup k o; _ -> Nothing
+    [capped, uncapped] <- traverse @[] replay [pid, uncappedPid]
+    -- The uncapped one goes on to publish, which the test env can't: "warning", not "rejected".
+    (field "status" capped, field "message" capped, field "status" uncapped) `shouldBe` (Just "rejected", Just (AE.String Projects.freeTierExceededMessage), Just "warning")
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 
