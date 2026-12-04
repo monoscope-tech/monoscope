@@ -11,6 +11,7 @@ module Pkg.Metrics (
   gitApiErrors,
   gitWebhookRejections,
   reviewFailures,
+  proofOutcomes,
   gitSyncHist,
   workspacePrepareHist,
   bump,
@@ -170,6 +171,15 @@ reviewFailures =
   unsafePerformIO
     $ meterCreateCounterInt64 monoscopeMeter "monoscope.review.failures" Nothing (Just "Production impact reviews that failed, by cause") defaultAdvisoryParameters
 {-# NOINLINE reviewFailures #-}
+
+
+-- | Recorded proofs by @fault@ (ours, agent_error, pull_request) and @browser@: the share that is
+-- @ours@ is how often Monoscope's environment, not the pull request, decided a proof.
+proofOutcomes :: Counter Int64
+proofOutcomes =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.proof.outcome" Nothing (Just "Recorded impact-review proofs, by who owns the outcome") defaultAdvisoryParameters
+{-# NOINLINE proofOutcomes #-}
 
 
 -- | Wall-time of one dashboard sync pull, by @host@.

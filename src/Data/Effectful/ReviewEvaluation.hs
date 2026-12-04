@@ -5,6 +5,7 @@ import Control.Monad.Trans.Except (throwE)
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAscii)
+import Data.Effectful.AgentWorkspace qualified as Workspace (VmShape (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts qualified as Artifacts
 import Data.Effectful.CodeReview.Policy qualified as Policy
@@ -245,7 +246,7 @@ runEvaluationReal = interpret $ \_ -> \case
                         began <- getMonotonicTimeNSec
                         row <- newIORef $ Run mode runId attemptId startedAt [] [] [] [] [] Running
                         let change f = modifyIORef' row f >> readIORef row >>= \current -> readIORef report >>= \saved -> save saved{runs = saved.runs <> [current]}
-                            request = Agent.Request target.projectId runId attemptId (toText repository) (revisionText target.base) (revisionText target.head) "" (prompt <> case mode of BoundedPatch -> "\nPR patch:\n" <> patch; CheckoutHarness -> "") target.provider target.model Agent.High
+                            request = Agent.Request target.projectId runId attemptId (toText repository) (revisionText target.base) (revisionText target.head) "" (prompt <> case mode of BoundedPatch -> "\nPR patch:\n" <> patch; CheckoutHarness -> "") target.provider target.model Agent.High Workspace.Standard
                             started receipt = liftIO $ change $ \current -> current{calls = current.calls <> [receipt]}
                             completed receipt = liftIO $ change $ \current -> current{usage = current.usage <> [receipt]}
                             checkValue :: AE.Value -> IO (Either Text ())
@@ -276,7 +277,7 @@ runEvaluationReal = interpret $ \_ -> \case
                           SourceStudy -> Agent.reviewSource mode request started completed allocation execution (\case Agent.Structured value -> validate value; Agent.ProviderText raw -> validateText raw)
                           ImpactStudy -> case mode of
                             BoundedPatch -> Agent.reviewPatch request started completed validateText
-                            CheckoutHarness -> Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Only supplied evaluation evidence is available") (const $ pure $ Left "Project memory is excluded from this comparison") started completed allocation execution Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ -> pure $ Left "Proof recordings are excluded from this comparison", progress = const pass} validate
+                            CheckoutHarness -> Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Only supplied evaluation evidence is available") (const $ pure $ Left "Project memory is excluded from this comparison") started completed allocation execution Agent.ProofHooks{setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Proof recordings are excluded from this comparison", progress = const pass, environment = []} validate
                         ended <- getMonotonicTimeNSec
                         current <- readIORef row
                         let elapsed = (ended - began + 999999) `div` 1000000

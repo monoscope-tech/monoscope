@@ -716,6 +716,7 @@ repositoriesPageH pid selection = do
                       Agent.Invalidated -> "source changed"
                       Agent.TimedOut -> "timed out"
                       Agent.OutputLimit -> "output limit reached"
+                      Agent.OutOfMemory -> "out of memory"
                       Agent.Cancelled -> "cancelled"
                       Agent.CleanupFailed -> "cleanup failed"
                 li_ [class_ "flex flex-wrap items-baseline gap-2"] do
@@ -821,14 +822,40 @@ triggerLabel = \case
 
 
 -- | One repository's review settings as form fields; a repository without saved settings shows the defaults.
-reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> HtmlT m ()
-reviewSettingsFields_ owner repo settings = do
+reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+reviewSettingsFields_ owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
   let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
   formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
+  let saved = any (.credentials) environment
+  formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = Just (owner <> "-" <> repo <> "-credentials"), hint = Just $ if saved then "Saved and encrypted. Enter KEY=value lines to replace them." else "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
+  when saved $ formCheckbox_ FieldSm "Remove saved test credentials" "removeCredentials" [value_ "true"]
+  environmentStatus_ environment
+
+
+-- | How far a repository's proof environment has got, so a reader sees why its proofs do or do not run.
+-- Monoscope learns it from setup runs; nothing here needs configuring.
+environmentStatus_ :: Monad m => Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
+  span_ [class_ "font-medium text-textStrong"] "Proof environment"
+  uncurry (`colorChip_` "flask") $ case (.stage) =<< environment of
+    Nothing -> (NeutralBadge, "Not learned yet; the next review sets it up")
+    Just 0 -> (ErrorBadge, "Setup failing")
+    Just 1 -> (WarningBadge, "Builds, but no app answers")
+    Just 2 -> (WarningBadge, "App answers, no logins yet")
+    Just 3 -> (WarningBadge, "Logins work, browser not proven")
+    Just _ -> (SuccessBadge, "Browser proofs ready")
+  for_ environment \env -> do
+    for_ env.setupSeconds \seconds -> span_ $ toHtml @Text $ show seconds <> " s to start"
+    for_ env.revision \revision -> span_ [class_ "font-mono"] $ toHtml $ "at " <> T.take 7 revision
+    when env.large $ span_ "12 GiB checks"
+    for_ env.failure \failure -> details_ [class_ "basis-full"] do
+      summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
+      pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
+  span_ [class_ "basis-full"] "Monoscope sets this up and repairs it on its own after reviews and merges."
 
 
 -- | Asks-only reviews are quiet until someone comments, so they read as neutral, not active.
@@ -857,6 +884,7 @@ data RepositoryGet = RepositoryGet
   , dashboardSync :: Maybe GitSync.GitHubSync
   , reviewReadiness :: ReviewReadiness
   , reviewSettings :: Maybe ImpactReviews.ReviewSettings
+  , proofEnvironment :: Maybe ImpactReviews.ProofEnvironment
   , resources :: [RepositorySync.Resource]
   , conflictVersions :: [(UUIDId "repository_resource", Maybe RepositorySync.Definition)]
   , folderCandidates :: [RepositorySync.FolderCandidate]
@@ -874,6 +902,7 @@ repositoryGetH pid rid = do
   allMappings <- CodeContext.getCodeMappings pid
   syncs <- GitSync.getGitSyncs pid
   settings <- ImpactReviews.repositorySettings pid
+  proofEnvironment <- find (\e -> (e.owner, e.repo) == (T.toLower repository.owner, T.toLower repository.repo)) <$> ImpactReviews.proofEnvironments pid
   routine <- Issues.getEventRoutine pid Issues.EventPullRequest
   workerRunning <- ImpactReviews.reviewWorkerRunning =<< Time.currentTime
   cfg <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
@@ -891,7 +920,7 @@ repositoryGetH pid rid = do
   conflictVersions <- forM (filter (.conflicted) resources) $ \resource -> (resource.id,) <$> RepositorySync.localDefinition resource
   folderCandidates <- RepositorySync.folderCandidates pid
   analysis <- GitSync.getRepositoryAnalysis pid rid
-  addRespHeaders $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = repository.owner <> "/" <> repository.repo, menuItem = Just "Repositories"} RepositoryGet{repository, mappings, dashboardSync, reviewReadiness, reviewSettings, resources, conflictVersions, folderCandidates, analysis, permission}
+  addRespHeaders $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = repository.owner <> "/" <> repository.repo, menuItem = Just "Repositories"} RepositoryGet{repository, mappings, dashboardSync, reviewReadiness, reviewSettings, proofEnvironment, resources, conflictVersions, folderCandidates, analysis, permission}
 
 
 newtype ConflictForm = ConflictForm {useGit :: Bool}
@@ -1085,7 +1114,7 @@ instance ToHtml RepositoryGet where
                 ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic pull request reviews currently support GitHub.com. Source context and configuration sync remain available for this host.", True)
           readiness
           when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ post (urls.repositoryReviewsPost pid rid) [class_ "grid items-end gap-3 sm:grid-cols-2"] do
-            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings
+            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings page.proofEnvironment
             button_ [type_ "submit", class_ $ "btn btn-sm mb-1 justify-self-start sm:col-span-2 " <> bool "btn-primary" "btn-outline" blocked] "Save review settings"
             when blocked $ p_ [class_ "text-xs text-textWeak sm:col-span-2"] "Saved settings take effect once setup is complete."
           div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
@@ -1208,13 +1237,28 @@ repositorySourceEnabledPostH pid rid form = do
   repositoryGetH pid rid
 
 
-repositoryReviewsPostH :: Projects.ProjectId -> GitSync.RepositoryId -> ImpactReviews.ReviewSettings -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoryGet))))
-repositoryReviewsPostH pid rid settings = do
+repositoryReviewsPostH :: Projects.ProjectId -> GitSync.RepositoryId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoryGet))))
+repositoryReviewsPostH pid rid form = do
   requireReviewWrite pid
   repository <- GitSync.getRepository pid rid >>= maybe (throwError err404) pure
   unless (repository.host == Git.GitHub && isNothing repository.apiBase) $ throwError err403
-  ImpactReviews.updateSettings pid settings{ImpactReviews.owner = T.toLower repository.owner, ImpactReviews.repo = T.toLower repository.repo}
+  saveReviewSettings pid repository.owner repository.repo form
   done . SettingsSaved . getResponse =<< repositoryGetH pid rid
+
+
+-- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
+saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
+saveReviewSettings pid owner repo form = do
+  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, includeEvidence = form.includeEvidence}
+  key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
+  let replacement
+        | form.removeCredentials == Just True = Just Nothing
+        | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
+  for_ replacement \credentials ->
+    whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
+      $ addErrorToast "Test credentials were not saved"
+      . Just
+      . ImpactReviews.credentialsErrorText
 
 
 -- | The view re-rendered after a review change.
@@ -1265,7 +1309,9 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
   mappings <- filter (\m -> maybe True (\r -> mappingInRepository accounts r m) repositoryM) <$> CodeContext.getCodeMappings pid
   repoResult <- maybe (pure $ Right []) (credentialRepos ((\r -> (r.owner, r.repo)) <$> repositoryM)) credM
   reviewSettings <- filter (\settings -> maybe True (\r -> r.host == Git.GitHub && isNothing r.apiBase && (settings.owner, settings.repo) == (T.toLower r.owner, T.toLower r.repo)) repositoryM) <$> ImpactReviews.repositorySettings pid
+  environments <- ImpactReviews.proofEnvironments pid
   authConfig <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
+  let environmentOf settings = find (\e -> (e.owner, e.repo) == (settings.owner, settings.repo)) environments
   pure $ div_ [class_ "space-y-6"] do
     unless canEdit $ p_ [class_ "text-sm text-textWeak"] "A project editor can configure source context and pull request reviews."
     unless (null mappings) $ section_ [class_ "space-y-3 rounded-xl border border-strokeWeak p-4 sm:p-5"] do
@@ -1321,12 +1367,13 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
         if canEdit
           then form_ ([class_ "flex flex-wrap items-end gap-3 rounded-lg border border-strokeWeak p-3", hxPost_ (maybe (urls.impactReviewSettingsPost pid) (urls.repositoryReviewsPost pid . (.id)) repositoryM), hxTarget_ "#code-mappings-content"] <> scopedSwap) $ do
             span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml (settings.owner <> "/" <> settings.repo)
-            reviewSettingsFields_ settings.owner settings.repo (Just settings)
+            reviewSettingsFields_ settings.owner settings.repo (Just settings) (environmentOf settings)
             button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Save review settings"
           else div_ [class_ "space-y-1 rounded-lg border border-strokeWeak p-3"] do
             p_ [class_ "text-sm font-medium text-textStrong break-all"] $ toHtml $ settings.owner <> "/" <> settings.repo
             colorChip_ NeutralBadge "code-branch" $ triggerLabel settings.trigger
             p_ [class_ "text-xs text-textWeak"] $ if settings.includeEvidence then "Production evidence: aggregates and links" else "Production evidence: links only"
+            environmentStatus_ (environmentOf settings)
   where
     sample = fromMaybe "" sampleM
     editorUrl = maybe (urls.codeMappingsEditor pid Nothing Nothing) (\r -> urls.repositorySourceGet pid r.id Nothing Nothing) repositoryM
@@ -1751,10 +1798,10 @@ scopeLabel cm = from <> " → " <> to
     to = if T.null cm.sourceRoot then "repo root" else T.dropWhileEnd (== '/') cm.sourceRoot <> "/"
 
 
-impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettings -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
-impactReviewSettingsPostH pid settings = do
+impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
+impactReviewSettingsPostH pid form = do
   requireReviewWrite pid
-  ImpactReviews.updateSettings pid settings{ImpactReviews.owner = T.toLower settings.owner, ImpactReviews.repo = T.toLower settings.repo}
+  saveReviewSettings pid form.owner form.repo form
   done . SettingsSaved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
 
 

@@ -41,8 +41,8 @@ import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultManagerSettings, defaultRequest, newManager)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Client.Internal (Response (..))
+import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.URI (urlEncode)
 import Network.Wai qualified as Wai
@@ -393,9 +393,10 @@ spec = do
   -- GIT_SMOKE_HOST (github|gitlab|bitbucket|gitea), GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER, GIT_SMOKE_REPO,
   -- and optionally GIT_SMOKE_ORIGIN (required for Gitea) and GIT_SMOKE_BRANCH (default main).
   smoke <-
-    runIO $ newManager tlsManagerSettings >>= \mgr -> traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
-      [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn mgr h origin token))
-      _ -> Nothing
+    runIO $ newManager tlsManagerSettings >>= \mgr ->
+      traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
+        [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn mgr h origin token))
+        _ -> Nothing
   it "live git host: lists repositories, names a default branch, and round-trips a write at the sha it reported" case smoke of
     Nothing -> pendingWith "set GIT_SMOKE_HOST, GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER and GIT_SMOKE_REPO to run"
     Just (conn, ref) -> do
@@ -908,7 +909,7 @@ spec = do
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettings "foreign" "private" ImpactReviews.WhenAsked False)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing)
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.

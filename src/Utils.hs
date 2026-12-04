@@ -1,4 +1,5 @@
 module Utils (
+  shellQuote,
   safeScrapeUrl,
   internalAddress,
   scriptJson,
@@ -176,6 +177,14 @@ import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
 escapedQueryPartial :: Text -> Text
 escapedQueryPartial = toText . escapeURIString isUnescapedInURI . toString
+
+
+-- | One POSIX shell word, whatever it holds.
+--
+-- >>> putTextLn $ shellQuote "it's $HOME"
+-- 'it'\''s $HOME'
+shellQuote :: Text -> Text
+shellQuote t = "'" <> T.replace "'" "'\\''" t <> "'"
 
 
 -- | Drop empty text so \"\" and Nothing collapse to one absent case.

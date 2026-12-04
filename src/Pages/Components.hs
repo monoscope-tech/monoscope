@@ -17,7 +17,7 @@ import Pkg.ErrorFingerprint qualified as EF
 import PyF qualified
 import Relude
 import Text.Time.Pretty (prettyTimeAuto)
-import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), copyToClipboardAttr_, countNoun, deleteParam, faSprite_, fmtInt, formatUTC, htmxIndicator_, loadingIndicator_, navTabAttrs, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, uiToggle_)
+import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), copyToClipboardAttr_, countNoun, deleteParam, faSprite_, fmtInt, formatUTC, htmxIndicator_, loadingIndicator_, navTabAttrs, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, shellQuote, uiToggle_)
 import Web.Links
 
 
@@ -1175,9 +1175,7 @@ lastSeenCell_ now = \case
 --   -H 'Accept: */*' \
 --   -d '{"n":"it'\''s"}'
 curlCommand :: Text -> Text -> [(Text, Text)] -> Maybe Text -> Text
-curlCommand method url headers body = T.intercalate " \\\n  " $ ("curl -X " <> method <> " " <> q url) : ["-H " <> q (k <> ": " <> v) | (k, v) <- headers] <> ["-d " <> q b | b <- maybeToList body]
-  where
-    q t = "'" <> T.replace "'" "'\\''" t <> "'"
+curlCommand method url headers body = T.intercalate " \\\n  " $ ("curl -X " <> method <> " " <> shellQuote url) : ["-H " <> shellQuote (k <> ": " <> v) | (k, v) <- headers] <> ["-d " <> shellQuote b | b <- maybeToList body]
 
 
 -- | Type-to-filter attribute for a text input: hides each element matched by @sel@

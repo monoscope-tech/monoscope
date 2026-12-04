@@ -270,6 +270,9 @@ RUN case "$(dpkg --print-architecture)" in \
     apt-get update && apt-get install -y --no-install-recommends \
       "$qemu" qemu-utils git ffmpeg graphviz libstdc++6 && \
     rm -rf /var/lib/apt/lists/* && \
+    qemu="qemu-system-$(uname -m)" && mkdir -p /usr/local/libexec/qemu-seccomp && \
+    printf '#!/bin/sh\nexec /usr/bin/%s -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny "$@"\n' "$qemu" > "/usr/local/libexec/qemu-seccomp/$qemu" && \
+    chmod 0755 "/usr/local/libexec/qemu-seccomp/$qemu" && \
     mkdir -p /var/lib/monoscope/cache /var/lib/monoscope/usage && \
     chown -R monoscope:monoscope /var/lib/monoscope && \
     chmod 0700 /var/lib/monoscope /var/lib/monoscope/cache /var/lib/monoscope/usage
@@ -278,15 +281,19 @@ RUN printf '#!/bin/sh\nunset GHCRTS\nexec /usr/local/libexec/monoscope "$@"\n' >
     chmod 0755 /usr/local/bin/monoscope
 COPY --from=impact-sdk --chmod=755 /usr/local/bin/node /usr/local/bin/gh /usr/local/bin/
 COPY --from=impact-sdk /opt/monoscope/impact-review-worker ./impact-review-worker
+# Gondolin runs QEMU by its bare name, so the wrapper first on PATH confines every guest's QEMU with seccomp:
+# guests run pull request code, and QEMU needs no forks, privilege changes or obsolete syscalls (its devices are sockets).
 ENV IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
     IMPACT_REVIEW_NATIVE_CLI=/usr/local/bin/monoscope \
     IMPACT_REVIEW_CACHE_DIR=/var/lib/monoscope/cache \
     IMPACT_REVIEW_PREPARE_SCRIPT=/opt/monoscope/impact-review-worker/prepare.sh \
     IMPACT_REVIEW_VM_SLOTS=4,2,1 \
     IMPACT_REVIEW_USAGE_DIR=/var/lib/monoscope/usage \
-    XDG_CACHE_HOME=/var/lib/monoscope/cache
+    XDG_CACHE_HOME=/var/lib/monoscope/cache \
+    PATH=/usr/local/libexec/qemu-seccomp:$PATH
 USER 1000:1000
-RUN monoscope --version && node --version && gh pr edit --help | grep -- --attach >/dev/null && bash -n /opt/monoscope/impact-review-worker/prepare.sh
+RUN monoscope --version && node --version && gh pr edit --help | grep -- --attach >/dev/null && bash -n /opt/monoscope/impact-review-worker/prepare.sh \
+  && [ "$(command -v "qemu-system-$(uname -m)")" = "/usr/local/libexec/qemu-seccomp/qemu-system-$(uname -m)" ]
 
 FROM impact-tools AS impact-worker
 ARG GIT_HASH=dev

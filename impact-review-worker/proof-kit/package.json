@@ -1,0 +1,19 @@
+{
+  "name": "monoscope-proof-kit",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "proof-browser": "browser.mjs",
+    "proof-service": "service.mjs",
+    "proof-stub": "stub.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.65.1"
+  }
+}

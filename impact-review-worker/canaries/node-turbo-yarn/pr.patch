@@ -1,0 +1,10 @@
+diff --git a/apps/web/server.js b/apps/web/server.js
+--- a/apps/web/server.js
++++ b/apps/web/server.js
+@@ -6,5 +6,5 @@
+   const sid = /(?:^|; )sid=([^;]*)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
+   const [rows] = await db.query('select name from sessions where id = ?', [sid]);
+   if (!rows.length) return res.writeHead(302, { location: '/login' }).end();
+-  res.end(`<title>Canary</title><main style="width:600px"><h1>Orders</h1><p>Signed in as ${rows[0].name}</p></main>`);
++  res.end(`<title>Canary</title><main style="width:600px"><h1>Recent orders</h1><p>Signed in as ${rows[0].name}</p></main>`);
+ }).listen(Number(process.env.PORT), '127.0.0.1');
