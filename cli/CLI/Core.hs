@@ -241,7 +241,7 @@ data APIError = APIError {statusCode :: Int, message :: Text}
 -- - Otherwise, falls back to @HTTP N: <body>@.
 renderAPIError :: APIError -> Text
 renderAPIError e =
-  T.filter (not . isControl)
+  T.filter (\c -> c == '\n' || not (isControl c))
     $ if e.statusCode == 0
       then e.message
       else case AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 e.message) of
