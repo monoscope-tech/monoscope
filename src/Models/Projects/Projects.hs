@@ -1800,25 +1800,26 @@ sessionMaxAgeDays = 30
 
 
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
-getPersistentSession sessionId = do
-  sess <-
-    EHasql.interpOne
-      $ [HI.sql| select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
-          COALESCE(jsonb_agg(to_jsonb(p.*) ORDER BY p.updated_at DESC) FILTER (WHERE p.id is not NULL AND p.deleted_at IS NULL),'[]') as projects
-          from users.persistent_sessions as ps
-          left join users.users u on (u.id=ps.user_id)
-          left join projects.project_members pm on (ps.user_id=pm.user_id)
-          left join projects.projects p on (p.id=pm.project_id) |]
-      <> accessibleMembership
-      -- Refuse a session idle past its TTL, or whose user is deactivated or deleted.
-      <> [HI.sql|
-          where ps.id=#{sessionId}
-            AND u.active AND u.deleted_at IS NULL
-            AND ps.updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
-          GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
-  -- Record the use, at most hourly, so a busy session costs no write per request.
-  whenJust sess \_ -> EHasql.interpExecute_ [HI.sql| UPDATE users.persistent_sessions SET updated_at = now() WHERE id = #{sessionId} AND updated_at < now() - interval '1 hour' |]
-  pure sess
+getPersistentSession sessionId =
+  EHasql.interpOne
+    -- Record the use, at most hourly, in the same round trip; only a session that still resolves is touched.
+    $ [HI.sql| WITH touched AS (
+          UPDATE users.persistent_sessions SET updated_at = now()
+          WHERE id = #{sessionId} AND updated_at < now() - interval '1 hour' AND updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+            AND user_id IN (SELECT id FROM users.users WHERE active AND deleted_at IS NULL))
+        select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
+        COALESCE(jsonb_agg(to_jsonb(p.*) ORDER BY p.updated_at DESC) FILTER (WHERE p.id is not NULL AND p.deleted_at IS NULL),'[]') as projects
+        from users.persistent_sessions as ps
+        left join users.users u on (u.id=ps.user_id)
+        left join projects.project_members pm on (ps.user_id=pm.user_id)
+        left join projects.projects p on (p.id=pm.project_id) |]
+    <> accessibleMembership
+    -- Refuse a session idle past its TTL, or whose user is deactivated or deleted.
+    <> [HI.sql|
+        where ps.id=#{sessionId}
+          AND u.active AND u.deleted_at IS NULL
+          AND ps.updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+        GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
 
 
 -- | Why a session that 'getPersistentSession' refused no longer resolves, if it still exists.
