@@ -991,7 +991,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           hasqlMain
           hasqlJobs
           hasqlTf
-          False
+          (Telemetry.TfWrite False False)
           projectCache
           logsPatternCache
           hostStatsCache
