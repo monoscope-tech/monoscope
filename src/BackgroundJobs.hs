@@ -1478,6 +1478,7 @@ runHourlyJob scheduledTime hour = do
   Hasql.interpExecute [HI.sql| DELETE FROM otel_metrics_meta WHERE last_seen_at < now() - interval '3 months' |] >>= logDeleted "Cleaned up stale metrics metadata"
   -- Pacing reads today and yesterday only.
   Hasql.interpExecute [HI.sql| DELETE FROM projects.ingest_sampling WHERE hour < now() - interval '3 days' |] >>= logDeleted "Cleaned up old free-tier sampling counters"
+  tryStep "slack-event-retention" $ Integrations.redactSlackEvents (addUTCTime (-(30 * nominalDay)) scheduledTime) >>= \n -> when (n > 0) $ Log.logInfo "Redacted Slack message content past retention" ("redacted_count", AE.toJSON n)
 
   enqueueJobs ctx [Jobs.CompressReplaySessions, Jobs.DashboardsAutoProvision scheduledTime]
   tryStep "llm-signals" $ Hasql.interp @[Projects.ProjectId] [HI.sql| SELECT DISTINCT project_id FROM apis.llm_signals WHERE project_id = ANY(#{V.fromList activeProjects}) |] >>= enqueueJobs ctx . map Jobs.EvaluateLLMSignals

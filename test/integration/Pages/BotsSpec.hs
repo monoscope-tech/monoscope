@@ -533,6 +533,29 @@ spec = around withTestResources do
       historySize `shouldReturn` beforeReplay
       dbOne tr [sql|SELECT processed_at IS NOT NULL FROM apis.slack_events WHERE id = ?|] (Only receipt) `shouldReturn` True
 
+    it "retention redacts message content of old processed receipts and keeps pending, recent and routing data" \tr -> do
+      let original = [aesonQQ|{"type": "message", "user": "U_RETAIN", "channel": "D_RETAIN", "ts": "1735689600.000002", "text": "db password is hunter2", "blocks": [{"type": "rich_text"}], "files": [{"id": "F_RETAIN"}]}|]
+          message eventId = slackCallbackEnvelope "T_RETAIN" eventId original
+          edit = slackCallbackEnvelope "T_RETAIN" "EvEdit" [aesonQQ|{"type": "message", "subtype": "message_changed", "channel": "D_RETAIN", "message": {"text": "edited"}, "previous_message": {"text": "original"}}|]
+          shortcut = slackCallbackEnvelope "T_RETAIN" "EvShortcut" [aesonQQ|{"type": "monoscope_message_shortcut", "user": "U_RETAIN", "channel": "C_RETAIN", "ts": "1735689600.000003", "text": "quoted", "shortcut": {"callback_id": "monoscope-investigate-message", "message": {"ts": "1735689600.000001", "user": "U_QUOTED", "text": "quoted", "blocks": []}}}|]
+          event (receipt :: UUIDId "slack_event") = dbOne @_ @AE.Value tr [sql|SELECT payload->'event' FROM apis.slack_events WHERE id = ?|] (Only receipt)
+      [old, pending, recent, edited] <- traverse (receiveSlackEvent tr) [message "EvOld", message "EvPending", message "EvRecent", edit]
+      quoted <- dbOne tr [sql|INSERT INTO apis.slack_events (id, team_id, event_id, payload) VALUES (gen_random_uuid(), 'T_RETAIN', 'EvShortcut', ?) RETURNING id|] (Only shortcut)
+      now <- dbOne tr [sql|SELECT now()|] ()
+      dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '31 days', processed_at = now() WHERE team_id = 'T_RETAIN'|] ()
+      dbExec tr [sql|UPDATE apis.slack_events SET processed_at = NULL WHERE id = ?|] (Only pending)
+      dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '29 days' WHERE id = ?|] (Only recent)
+      let redact = runQueryEffect tr $ Slack.redactSlackEvents $ addUTCTime (-(30 * 86400)) now
+      redact `shouldReturn` 3
+      redact `shouldReturn` 0
+      event old `shouldReturn` [aesonQQ|{"type": "message", "user": "U_RETAIN", "channel": "D_RETAIN", "ts": "1735689600.000002", "text": ""}|]
+      event edited `shouldReturn` [aesonQQ|{"type": "message", "subtype": "message_changed", "channel": "D_RETAIN"}|]
+      event quoted `shouldReturn` [aesonQQ|{"type": "monoscope_message_shortcut", "user": "U_RETAIN", "channel": "C_RETAIN", "ts": "1735689600.000003", "text": "", "shortcut": {"callback_id": "monoscope-investigate-message", "message": {"ts": "1735689600.000001", "user": "U_QUOTED"}}}|]
+      traverse event [pending, recent] `shouldReturn` [original, original]
+      -- Slack's retry of a redacted event is still a duplicate.
+      receiveSlackEvent tr (message "EvOld") `shouldReturn` old
+      dbOne tr [sql|SELECT count(*)::int FROM apis.slack_events WHERE team_id = 'T_RETAIN'|] () `shouldReturn` (5 :: Int)
+
     it "non-question events: bot messages, assistant context and native navigation are recorded in order without investigations" \tr -> do
       setupSlackData tr testPid "T_BOT_EVENT"
       botReceipt <- receiveSlackEvent tr $ slackCallbackEnvelope "T_BOT_EVENT" "EvBot" $ AE.object ["type" .= ("message" :: Text), "bot_id" .= ("B_TEST" :: Text), "text" .= ("An answer" :: Text), "channel" .= ("CBOTEVENT" :: Text), "thread_ts" .= ("1735689600.000001" :: Text)]
