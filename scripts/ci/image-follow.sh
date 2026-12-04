@@ -41,8 +41,9 @@ while :; do
   if [ -z "$pid" ] && [ -n "$head" ] && [ "$head" != "$target" ]; then
     target=$head
     git fetch -q origin master
-    if docker buildx imagetools inspect "$IMAGE:tree-$(git rev-parse "$head^{tree}")" >/dev/null 2>&1; then
-      echo "image-follow: $head already has an image" # make land builds the merged tree before merging
+    # Only a builder-signed image counts: a tag alone could be planted by anyone who can push.
+    if MONOSCOPE_IMAGE=$IMAGE scripts/ci/release.sh verified "$head" >/dev/null 2>&1; then
+      echo "image-follow: $head already has a signed image" # make land builds the merged tree before merging
     else
       git checkout -q --detach "$head" && git clean -qfdx
       echo "image-follow: building $head"

@@ -295,7 +295,7 @@ Local builds resolve base tags once and include their digests in the fingerprint
 To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
 `ghcr.io/monoscope-tech/monoscope-deps@sha256:<digest>`. Mutable tags are rejected.
 CI consumes the completed commit image or its source-tree alias. It verifies
-Linux AMD64 and the source-tree label before reuse. Changes to floating base
+Linux AMD64, the source-tree label and the builder's signature before reuse. Changes to floating base
 tags do not invalidate that completed artifact during a merge.
 Use `make ci-status` for a status check instead of another signoff run.
 
@@ -338,6 +338,35 @@ Use the per-app deploy token, not the admin password: it deploys that one app an
 nothing else, and it can be rotated on its own. The password is optional on
 purpose — the credential every developer keeps is the one that cannot enumerate
 the server.
+
+### Image signing
+
+A registry tag is a pointer anyone with package write access can move, and image labels say whatever
+the pusher wrote. So the Mac builder signs every digest it pushes with cosign, naming the source tree
+(`io.monoscope.source-tree`), and every promotion verifies that signature against the committed public
+key `scripts/ci/cosign.pub` before using the digest: CI's image lookup, `:latest`, `make deploy`/`make ship`
+(rollbacks included), the CapRover deploy job, image-follow's "already built" skip, and the worker
+host's `worker-follow`. A missing key, a missing `cosign`, an unsigned digest, or a signature for a
+different tree stops the promotion. Reused images (same inputs) are verified first and rebuilt if unsigned.
+
+One-time setup (cosign v3 on the Mac, the GitHub runners via `sigstore/cosign-installer`, and the worker host):
+
+```bash
+mkdir -p ~/.config/monoscope && cd ~/.config/monoscope
+export COSIGN_PASSWORD=                         # empty: launchd builds cannot prompt; keep this exported for make deploy-image too
+cosign generate-key-pair                        # cosign.key stays here (chmod 600), never in the repo
+cp cosign.pub <repo>/scripts/ci/cosign.pub     # commit the public key only
+```
+
+| Where | What |
+|---|---|
+| Mac builder | `~/.config/monoscope/cosign.key`, or `COSIGN_KEY` (a path or `env://COSIGN_PRIVATE_KEY`); `COSIGN_PASSWORD` if the key has one, since launchd builds cannot prompt |
+| GitHub Actions | no secret: CI only verifies, with the committed public key |
+| Worker host | `cosign` on `PATH`; `make worker-follow-install` copies the public key to `/etc/monoscope/cosign.pub` |
+
+Signatures are also recorded in the public Sigstore transparency log (cosign's default), so signing and
+verifying need network access to it. Images built before the key existed are unsigned: the next build
+of their inputs rebuilds rather than reuses them, and a rollback to one is refused.
 
 ## Building the deploy image yourself
 

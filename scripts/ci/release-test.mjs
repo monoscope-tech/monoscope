@@ -16,8 +16,8 @@ const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8'
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const builds = () => calls().filter(args => args[0] === 'buildx' && args[1] === 'build');
 const registry = () => JSON.parse(readFileSync(env.REGISTRY, 'utf8'));
-const release = (args, success = true) => {
-  const result = spawnSync('bash', [script, ...args], { cwd: repo, env, encoding: 'utf8' });
+const release = (args, success = true, overrides = {}) => {
+  const result = spawnSync('bash', [script, ...args], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
   assert.ifError(result.error);
   if (success) assert.equal(result.status, 0, result.stderr);
   else assert.notEqual(result.status, 0, result.stdout);
@@ -29,11 +29,13 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(join(repo, 'scripts/ci'), { recursive: true });
   copyFileSync(script, join(repo, 'scripts/ci/release.sh'));
-  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '' };
+  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '', COSIGN_KEY: join(root, 'cosign.key') };
   git('init', '-q');
   git('config', 'user.email', 'test@example.com');
   git('config', 'user.name', 'test');
   writeFileSync(join(repo, 'source'), 'original');
+  writeFileSync(join(repo, 'scripts/ci/cosign.pub'), 'public key');
+  writeFileSync(env.COSIGN_KEY, 'private key');
   git('add', '.');
   git('commit', '-qm', 'first');
   sha = git('rev-parse', 'HEAD');
@@ -88,6 +90,17 @@ else if (is('buildx', 'imagetools', 'inspect')) {
   args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = args.at(-1).split('@')[1]; });
   fs.writeFileSync(path, JSON.stringify(state));
 } else process.exit(1);
+`, { mode: 0o755 });
+  // Signatures live in the fake registry, keyed by digest; verify matches every requested annotation.
+  writeFileSync(join(bin, 'cosign'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, ...args] = process.argv.slice(2);
+const state = fs.existsSync(process.env.REGISTRY) ? JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')) : {};
+const digest = args.at(-1).split('@')[1], annotations = args.flatMap((arg, i) => arg === '-a' ? [args[i + 1]] : []);
+if (!digest || !fs.existsSync(args[args.indexOf('--key') + 1])) process.exit(2);
+const signatures = (state.signatures ??= {})[digest] ??= [];
+if (command === 'sign') signatures.push(annotations), fs.writeFileSync(process.env.REGISTRY, JSON.stringify(state));
+else if (!signatures.some(signed => annotations.every(a => signed.includes(a)))) { console.error('no matching signatures'); process.exit(1); }
 `, { mode: 0o755 });
   env.PATH = `${bin}:${env.PATH}`;
 });
@@ -220,6 +233,43 @@ fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFil
   delete state2[`${image}:tree-${tree}`];
   writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
   assert.match(release(['build'], false).stderr, /superseded/);
+});
+
+// A tag and its labels are whatever the last pusher wrote; only the builder's signature for the
+// commit's tree may promote a digest, through CI's image lookup, latest, and a CapRover deploy.
+test('promotion refuses unsigned or other-tree digests and promotes the signed one', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`, signed = { ...registry(), [`${image}:latest`]: old }, planted = `sha256:${'e'.repeat(64)}`;
+  writeFileSync(join(repo, 'source'), 'next');
+  git('commit', '-qam', 'next master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  const next = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+  const labels = { 'io.monoscope.source-tree': tree, 'io.monoscope.build-inputs': 'f'.repeat(64) };
+  writeFileSync(join(root, 'bin/curl'), '#!/bin/sh\necho called > "$CALLS-caprover"\nexit 1\n', { mode: 0o755 });
+  const deploy = () => spawnSync('bash', [join(dirname(script), 'ci.sh'), 'deploy', next], {
+    cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
+  });
+  for (const [name, candidate] of [['unsigned', planted], ['signed for another tree', digest]]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ ...signed, [`${image}:${next}`]: candidate, [`${image}:tree-${tree}`]: candidate,
+      config: { os: 'linux', architecture: 'amd64', config: { Labels: labels } } }));
+    assert.match(release(['latest', next, candidate], false).stderr, /refusing/, name);
+    assert.match(deploy().stderr, /refusing/, name);
+    assert.ok(!existsSync(`${env.CALLS}-caprover`), name);
+    assert.match(release(['build'], false, { GITHUB_ACTIONS: 'true' }).stderr, /refusing/, name);
+    assert.equal(registry()[`${image}:latest`], old, name);
+  }
+  release(['verified', sha]);
+  release(['latest', sha, digest]);
+  assert.equal(registry()[`${image}:latest`], digest);
+});
+
+test('promotion fails closed without the committed public key', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`;
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:latest`]: old }));
+  rmSync(join(repo, 'scripts/ci/cosign.pub'));
+  assert.match(release(['latest', sha, digest], false).stderr, /cosign\.pub is missing/);
+  assert.equal(registry()[`${image}:latest`], old);
 });
 
 test('unreachable master and dirty tree fail closed', () => {

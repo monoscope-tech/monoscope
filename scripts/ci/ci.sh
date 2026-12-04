@@ -1056,8 +1056,8 @@ cmd_deploy() { # [sha] [rollback] — rollback must be explicitly requested
   git fetch -q "$REMOTE" 2>/dev/null || true
   git merge-base --is-ancestor "$sha" "$REMOTE/master" 2>/dev/null \
     || die "$sha is not on $REMOTE/master — push it before deploying"
-  digest=$(docker buildx imagetools inspect "$IMAGE:$sha" --format '{{json .Manifest}}' \
-    | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).digest.toString()')
+  # A rollback is a promotion too: only a digest the builder signed for $sha's tree deploys.
+  digest=$(scripts/ci/release.sh verified "$sha")
   if [ "${2:-}" != rollback ]; then
     scripts/ci/release.sh latest "$sha" "$digest"
     scripts/ci/release.sh current-master "$sha"
@@ -1191,7 +1191,9 @@ REMOTE
 cmd_worker_follow_install() {
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"
+  [ -f scripts/ci/cosign.pub ] || die "scripts/ci/cosign.pub is missing; worker-follow only runs builder-signed images (docs/local-ci.md)"
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'mkdir -p /etc/monoscope && cat > /etc/monoscope/cosign.pub'" < scripts/ci/cosign.pub
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s <<'REMOTE'
 set -e
 printf '[Unit]\nDescription=Keep the proof worker on the build production runs\nAfter=docker.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/monoscope-worker-follow\n' > /etc/systemd/system/monoscope-worker-follow.service
