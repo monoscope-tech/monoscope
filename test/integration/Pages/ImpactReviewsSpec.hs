@@ -811,7 +811,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                ]
         request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) imageId
-        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt Nothing) (Agent.ReviewMemory mempty [])
+        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
     plan <- newIORef steps
     replies <- newIORef ([] :: [AE.Value])
     phases <- newIORef ([] :: [Agent.PhaseReceipt])
@@ -3781,7 +3781,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             invoke root configured =
               native
                 $ Agent.reviewRepository
-                  (Agent.Retained root $ pure $ Agent.ReviewContext Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt, shape = Nothing} (Agent.ReviewMemory mempty []))
+                  (Agent.Retained root $ pure $ Agent.ReviewContext Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty []))
                   configured
                   (const $ pure $ Left "Unexpected telemetry")
                   ( \_ -> liftIO do

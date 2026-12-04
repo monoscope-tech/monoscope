@@ -61,7 +61,7 @@ data KnowledgeNote = KnowledgeNote {service :: Text, summary :: Text, evidenceKe
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data ReviewInput = ReviewInput {base :: Revision, head :: Revision, provider :: Text, model :: Text, files :: [Git.PullRequestFile], evidence :: [Evidence], coverage :: [Text], windowStart :: UTCTime, windowEnd :: UTCTime, prompt :: Text, shape :: Maybe VmShape}
+data ReviewInput = ReviewInput {base :: Revision, head :: Revision, provider :: Text, model :: Text, files :: [Git.PullRequestFile], evidence :: [Evidence], coverage :: [Text], windowStart :: UTCTime, windowEnd :: UTCTime, prompt :: Text}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
