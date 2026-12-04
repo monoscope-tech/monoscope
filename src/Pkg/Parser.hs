@@ -1,11 +1,12 @@
 -- Parser implemented with help and code from: https://markkarpov.com/tutorial/megaparsec.html
-module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape) where
+module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape) where
 
 import Control.Error (hush)
 import Data.Aeson qualified as AE
-import Data.Char (isAlphaNum)
+import Data.Char (isAlpha, isAlphaNum, isSpace)
 import Data.Default (Default (def))
 import Data.List (lookup)
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time.Calendar (fromGregorian)
@@ -1062,9 +1063,10 @@ data TemplateLang = SqlTemplate | KqlTemplate
 
 -- | Fill a dashboard query template. A @{{var-…}}@ the request did not set reads as empty, so
 -- @'{{var-x}}' = ''@ means "unfiltered". Unset variables are cleared from the template before
--- substitution, so a substituted value is never rewritten. A @var-@ value is user input that
--- templates quote (@'{{var-x}}'@ in SQL, @"{{var-x}}"@ in KQL), so it is escaped for that
--- literal here, once, at the point the text becomes a query.
+-- substitution, so a substituted value is never rewritten. A @var-@ value is user input: in KQL
+-- templates quote it (@"{{var-x}}"@) and it is escaped for that string; in SQL it is escaped for
+-- the literal it sits in (@'{{var-x}}'@), or quoted whole where it sits in code, so no value
+-- changes the statement's structure. SQL placeholders inside comments and quoted names stay unfilled.
 --
 -- >>> fillQueryTemplate SqlTemplate (Map.fromList [("var-a", "x")]) "'{{var-a}}' '{{var-b}}' {{var-"
 -- "'x' '' {{var-"
@@ -1074,17 +1076,78 @@ data TemplateLang = SqlTemplate | KqlTemplate
 -- "a = 'x'' OR ''1''=''1' AND c IN ('k')"
 -- >>> fillQueryTemplate KqlTemplate (Map.fromList [("var-a", "x\" or \"1\"==\"1")]) "a == \"{{var-a}}\""
 -- "a == \"x\\\" or \\\"1\\\"==\\\"1\""
+--
+-- unquotedVar_staysLiteral: a variable a template left unquoted was spliced into code as is. One in
+-- a comment is left alone, since a newline in its value would end the comment.
+--
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("var-n", "1 OR TRUE"), ("var-p", "%a'b")]) "n > {{var-n}} AND p LIKE '%{{var-p}}' -- {{var-n}}\n"
+-- "n > '1 OR TRUE' AND p LIKE '%%a''b' -- {{var-n}}\n"
 fillQueryTemplate :: TemplateLang -> Map.Map Text Text -> Text -> Text
-fillQueryTemplate lang mappng = replacePlaceholders (Map.mapWithKey escapeVar mappng) . clearUnset
+fillQueryTemplate lang mappng = case lang of
+  KqlTemplate -> fill False . clearUnset
+  SqlTemplate -> foldMap (\ts -> maybe id fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
   where
-    escapeVar k v
-      | "var-" `T.isPrefixOf` k = T.dropEnd 1 $ T.drop 1 $ case lang of
-          SqlTemplate -> sqlStringLit v
-          KqlTemplate -> kqlQuoted v
+    fill inLit = replacePlaceholders (Map.mapWithKey (escapeVar inLit) mappng)
+    escapeVar inLit k v
+      | "var-" `T.isPrefixOf` k = case lang of
+          SqlTemplate -> bool id (T.dropEnd 1 . T.drop 1) inLit $ sqlStringLit v
+          KqlTemplate -> T.dropEnd 1 $ T.drop 1 $ kqlQuoted v
       | otherwise = v
+    -- Whether a token takes placeholders as a literal or as code; comments and quoted names take none.
+    place = \case
+      SqlLit _ -> Just True
+      SqlOther _ -> Just False
+      SqlName _ raw -> Just False <* guard (T.all (/= '"') raw)
+      SqlComment{} -> Nothing
+    rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
     clearUnset t = case T.breakOn "{{var-" t of
       (before, rest) | (key, close) <- T.breakOn "}}" (T.drop 2 rest), not (T.null close) -> before <> bool "" ("{{" <> key <> "}}") (Map.member key mappng) <> clearUnset (T.drop 2 close)
       _ -> t
+
+
+-- | SQL as string literals, (possibly dotted, possibly quoted) names lowercased beside their
+-- source text, every other character, and comments (flagged when one nests another, as Postgres
+-- allows), so rewriting never touches a literal.
+data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlComment Bool Text
+
+
+-- | What SQL skips between tokens.
+blank :: SqlTok -> Bool
+blank = \case SqlOther c -> isSpace c; SqlComment{} -> True; _ -> False
+
+
+tokenizeSql :: Text -> [SqlTok]
+tokenizeSql t = case T.uncons t of
+  Nothing -> []
+  Just ('\'', _) -> let (lit, rest) = quoted '\'' t in SqlLit lit : tokenizeSql rest
+  _ | Just rest <- T.stripPrefix "--" t, (body, more) <- T.break (== '\n') rest -> SqlComment False ("--" <> body) : tokenizeSql more
+  _ | Just rest <- T.stripPrefix "/*" t, (body, end) <- T.breakOn "*/" rest -> SqlComment ("/*" `T.isInfixOf` body) ("/*" <> body <> T.take 2 end) : tokenizeSql (T.drop 2 end)
+  Just (c, rest)
+    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (T.take (T.length t - T.length rest') t) : tokenizeSql rest'
+    | otherwise -> SqlOther c : tokenizeSql rest
+  where
+    quoted q s = let rest = closeAt q (T.drop 1 s) in (T.take (T.length s - T.length rest) s, rest)
+    closeAt q s = case T.break (== q) s of
+      (_, r)
+        | T.null r -> ""
+        | T.replicate 2 (one q) `T.isPrefixOf` r -> closeAt q (T.drop 2 r)
+        | otherwise -> T.drop 1 r
+    part s = case T.uncons s of
+      Just ('"', _) -> let (lit, r) = quoted '"' s in Just (T.toLower $ T.dropEnd 1 $ T.drop 1 lit, r)
+      Just (c, _) | isAlpha c || c == '_' -> let (p, r) = T.span (\x -> isAlphaNum x || x `elem` ['_', '$']) s in Just (T.toLower p, r)
+      _ -> Nothing
+    dotted s = case part s of
+      Nothing -> ([], s)
+      Just (p, r) -> case T.stripPrefix "." (gap r) of
+        Just afterDot | Just _ <- part (gap afterDot) -> first (p :) (dotted (gap afterDot))
+        _ -> ([p], r)
+    -- What SQL treats as whitespace around a dot: spaces and comments alike.
+    gap s
+      | Just c <- T.stripPrefix "--" s' = gap (T.dropWhile (/= '\n') c)
+      | Just c <- T.stripPrefix "/*" s', (body, end) <- T.breakOn "*/" c, not ("/*" `T.isInfixOf` body) = gap (T.drop 2 end)
+      | otherwise = s'
+      where
+        s' = T.stripStart s
 
 
 -- | Real User Monitoring's predicates, as dashboard placeholders. Laddered, because no single
