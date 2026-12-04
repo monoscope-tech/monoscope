@@ -146,6 +146,10 @@ in that workspace. The receipt and cleanup commit together, so duplicate deliver
 or a delayed worker cannot remove a later reconnection. The same worker recovers a
 failed intake cleanup. The manifest includes the required event subscription.
 
+Stored event receipts lose their message content (text, blocks, files and edits)
+30 days after receipt once processed, or when the last project disconnects the
+workspace. Ids, timestamps and channels stay for deduplication and run history.
+
 The credential resolver refreshes rotating tokens before expiry or on their next
 use after expiry. Code exchange and refresh share one OAuth client. Concurrent
 callers share a durable claim; HTTP runs outside database transactions. A definite

@@ -406,7 +406,10 @@ spec = around withTestResources do
       void $ ProjectMembers.addSlackChannelToEveryoneTeam testPid "C_OAUTH"
     slackRows `shouldReturn` [("C_OAUTH", Just "Workspace")]
     everyone tr "slack_channels" `shouldReturn` ["C_OAUTH"]
+    -- Disconnecting the workspace's last project redacts its stored message content.
+    receipt <- receiveSlackEvent tr $ slackCallbackEnvelope "T_OAUTH" "EvDisconnect" $ AE.object ["type" AE..= ("message" :: Text), "user" AE..= ("U_OAUTH" :: Text), "channel" AE..= ("D_OAUTH" :: Text), "ts" AE..= ("1735689600.000001" :: Text), "text" AE..= ("private" :: Text)]
     void $ call tr $ Pages.slackDisconnectH testPid
+    dbOne tr [sql|SELECT payload #>> '{event,text}' FROM apis.slack_events WHERE id = ?|] (Only receipt) `shouldReturn` ("" :: Text)
     slackRows `shouldReturn` []
     everyone tr "slack_channels" `shouldReturn` []
 
