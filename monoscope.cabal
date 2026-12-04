@@ -331,6 +331,7 @@ extra-source-files:
     static/migrations/0321_api_key_last_use.sql
     static/migrations/0322_device_auth_requester.sql
     static/migrations/0323_require_bound_pubsub.sql
+    static/migrations/0324_pr_review_environments.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
