@@ -100,8 +100,9 @@ if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (port) await serve(name, Number(port));
   else {
     const free = await freePort();
-    spawn(process.execPath, [fileURLToPath(import.meta.url), name, String(free)], { detached: true, stdio: 'ignore' }).unref();
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), name, String(free)], { detached: true, stdio: 'ignore' });
+    child.unref();
     if (!await waitFor(free, { timeoutMs: 10000 })) { console.error(`proof-stub: ${name} did not start`); process.exit(1); }
-    for (const [key, value] of Object.entries(providers[name].env(`http://127.0.0.1:${free}`))) console.log(`${key}=${value}`);
+    for (const [key, value] of Object.entries({ ...providers[name].env(`http://127.0.0.1:${free}`), PROOF_STUB_PID: child.pid })) console.log(`${key}=${value}`);
   }
 }

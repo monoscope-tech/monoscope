@@ -55,5 +55,5 @@ test('the CLI starts the stub in the background and prints its env', async () =>
   const out = execFileSync(process.execPath, [fileURLToPath(new URL('../stub.mjs', import.meta.url)), 'stripe'], { encoding: 'utf8' });
   const env = Object.fromEntries(out.trim().split('\n').map(line => line.split(/=(.*)/s).slice(0, 2)));
   try { assert.equal((await (await fetch(`${env.STRIPE_API_BASE}/v1/customers`)).json()).object, 'list'); }
-  finally { execFileSync('pkill', ['-f', `stub.mjs stripe ${env.STRIPE_PORT}`]); }
+  finally { process.kill(Number(env.PROOF_STUB_PID)); }
 });

@@ -86,7 +86,7 @@ Postgres build has no extensions beyond contrib).
 set -a; eval "$(proof-stub auth0)"; set +a
 ```
 
-Starts a fake on a free port in the background and prints `KEY=value` lines. The test user is
+Starts a fake on a free port in the background and prints `KEY=value` lines, ending with `PROOF_STUB_PID` (kill it to stop the fake). The test user is
 `proof-user`, `proof@example.com`, "Proof User".
 
 - `auth0`: OIDC discovery, `/authorize` (redirects back with `code=proof-code`), `/oauth/token`,
