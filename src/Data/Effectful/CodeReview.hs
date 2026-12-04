@@ -700,42 +700,52 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     recordSides request outbox identifier proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                        in active \session -> runExceptT do
-                        (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
-                        for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
-                        -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
-                        -- run review effects, which only this thread may unlift, so it happens before the sides render.
-                        for_ proof.setup \setup -> when (any (\r -> r.side == Head && r.status `elem` [Passed, Failed]) result.receipts)
-                          $ for_ (listToMaybe [path | (logged, path, _) <- logs, logged == Workspace.Head]) \logFile -> do
-                            reach <- Media.setupReach . decodeUtf8 <$> readFileBS logFile
-                            for_ (reach >>= (.failure)) $ lift . hooks.setupFailed setup
-                        -- Both sides render at once; each is an agg and ffmpeg pass under the review lease.
-                        recorded <-
-                          ExceptT $ sequence <$> forConcurrently result.receipts \receipt -> runExceptT do
-                            let side = case receipt.side of Base -> Workspace.Base; Head -> Workspace.Head
-                            logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
-                            logBytes <- readFileBS logFile
-                            let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
-                            (cast, output) <- except $ Media.proofCast logBytes
-                            let browser = Media.browserMedia logBytes
-                            -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
-                                browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)
-                                reached = (\r -> if r.stage == SessionsReady && browserPassed then r{stage = BrowserReady} else r) <$> reach
-                                environmentFailed = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
-                            (clip, window) <- except $ Media.clipCast proof.highlight cast
-                            (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
-                            -- Screenshots are the stills; without them, a plain terminal recording is one card.
-                            let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
-                            let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
-                            pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, environmentFailed), summary)
-                        let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
-                            fault = proofFault [(receipt.status, environmentFailed) | (receipt, ((_, environmentFailed), _)) <- zip result.receipts recorded]
-                        sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
-                        key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
-                        lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
-                        pure (fault, AE.object ["key" AE..= key, "claim" AE..= proof.claim, "fault" AE..= fault, "sides" AE..= map snd recorded, "advice" AE..= contrast, "note" AE..= case fault of
-                          PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
-                          AgentError -> "The setup or command was wrong on a side (see its status); fix it and record again."
-                          Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. One such attempt per review is not charged."])
+                            (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
+                            -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
+                            -- run review effects, which only this thread may unlift, so it happens before the sides render.
+                            for_ proof.setup \setup -> when (any (\r -> r.side == Head && r.status `elem` [Passed, Failed]) result.receipts)
+                              $ for_ (listToMaybe [path | (logged, path, _) <- logs, logged == Workspace.Head]) \logFile -> do
+                                reach <- Media.setupReach . decodeUtf8 <$> readFileBS logFile
+                                for_ (reach >>= (.failure)) $ lift . hooks.setupFailed setup
+                            -- Both sides render at once; each is an agg and ffmpeg pass under the review lease.
+                            recorded <-
+                              ExceptT $ sequence <$> forConcurrently result.receipts \receipt -> runExceptT do
+                                let side = case receipt.side of Base -> Workspace.Base; Head -> Workspace.Head
+                                logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
+                                logBytes <- readFileBS logFile
+                                let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
+                                (cast, output) <- except $ Media.proofCast logBytes
+                                let browser = Media.browserMedia logBytes
+                                    -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
+                                    browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)
+                                    reached = (\r -> if r.stage == SessionsReady && browserPassed then r{stage = BrowserReady} else r) <$> reach
+                                    environmentFailed = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
+                                (clip, window) <- except $ Media.clipCast proof.highlight cast
+                                (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
+                                -- Screenshots are the stills; without them, a plain terminal recording is one card.
+                                let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
+                                let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
+                                pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, environmentFailed), summary)
+                            let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
+                                fault = proofFault [(receipt.status, environmentFailed) | (receipt, ((_, environmentFailed), _)) <- zip result.receipts recorded]
+                            sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
+                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
+                            lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
+                            pure
+                              ( fault
+                              , AE.object
+                                  [ "key" AE..= key
+                                  , "claim" AE..= proof.claim
+                                  , "fault" AE..= fault
+                                  , "sides" AE..= map snd recorded
+                                  , "advice" AE..= contrast
+                                  , "note" AE..= case fault of
+                                      PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
+                                      AgentError -> "The setup or command was wrong on a side (see its status); fix it and record again."
+                                      Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. One such attempt per review is not charged."
+                                  ]
+                              )
 
                     receive :: Maybe Checkout.Prepared -> Maybe GuestSession -> Int -> Int -> Maybe (Accepted result) -> IO (Either Text result)
                     receive supplied guestSession remaining submissions accepted = do

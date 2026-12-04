@@ -1255,8 +1255,10 @@ saveReviewSettings pid owner repo form = do
         | form.removeCredentials == Just True = Just Nothing
         | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
   for_ replacement \credentials ->
-    either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials)
-      >>= either (addErrorToast "Test credentials were not saved" . Just . ImpactReviews.credentialsErrorText) (const pass)
+    whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
+      $ addErrorToast "Test credentials were not saved"
+      . Just
+      . ImpactReviews.credentialsErrorText
 
 
 -- | The view re-rendered after a review change.

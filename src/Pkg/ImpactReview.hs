@@ -403,7 +403,7 @@ validateClaims recorded noProofNeeded claims = do
 
 -- | An issue is something a recording showed, so it cites at least one.
 --
--- >>> let recorded = [ProofLink "proof-1" Agent.Head "r" (Just 0) "" "" "" Nothing Nothing Nothing]
+-- >>> let recorded = [ProofLink "proof-1" Agent.Head "r" (Just 0) "" "" "" Nothing Nothing Nothing Nothing]
 -- >>> map (either id (const "accepted") . validateIssues recorded . pure . Issue "Total overflows its card" "It runs past the edge.") [["proof-1"], [], ["proof-9"]]
 -- ["accepted","An issue must cite the recording that shows it","An issue cites a proof that was not recorded"]
 validateIssues :: [ProofLink] -> [Issue] -> Either Text ()
@@ -569,7 +569,8 @@ prepareBaseWorkspace pid owner repo revision = do
 -- [True,True,True,False,True,True,False,True]
 setupInput :: Text -> Bool
 setupInput path =
-  name `elem` ["package.json", "Cargo.toml", "go.mod", "go.sum", "pyproject.toml", "requirements.txt", "Gemfile", "cabal.project", "stack.yaml", "Makefile", "Dockerfile", "docker-compose.yml", "compose.yaml", ".env.example", ".env.dist", ".tool-versions", ".nvmrc"]
+  name
+    `elem` ["package.json", "Cargo.toml", "go.mod", "go.sum", "pyproject.toml", "requirements.txt", "Gemfile", "cabal.project", "stack.yaml", "Makefile", "Dockerfile", "docker-compose.yml", "compose.yaml", ".env.example", ".env.dist", ".tool-versions", ".nvmrc"]
     || any (`T.isSuffixOf` name) [".cabal", ".lock", "-lock.yaml", "-lock.json"]
     || any (`T.isInfixOf` ("/" <> path)) ["/migrations/", "/.monoscope/"]
   where
@@ -616,9 +617,15 @@ mirrorSetup run attempt recipe = runExceptT do
   void $ ExceptT $ first show <$> Memory.writePage run.projectId page version (Just path) document (Memory.Agent attempt)
   where
     body =
-      "How Monoscope starts " <> run.owner <> "/" <> run.repo <> " for proofs, learned from its setup runs: "
-        <> setupProgress recipe <> ". Monoscope keeps it up to date; to override it, add `.monoscope/proof.yml` to the repository.\n\n```sh\n"
-        <> T.take 15000 recipe.setup <> "\n```"
+      "How Monoscope starts "
+        <> run.owner
+        <> "/"
+        <> run.repo
+        <> " for proofs, learned from its setup runs: "
+        <> setupProgress recipe
+        <> ". Monoscope keeps it up to date; to override it, add `.monoscope/proof.yml` to the repository.\n\n```sh\n"
+        <> T.take 15000 recipe.setup
+        <> "\n```"
 
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived.

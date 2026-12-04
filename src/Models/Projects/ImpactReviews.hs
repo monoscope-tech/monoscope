@@ -706,7 +706,8 @@ recordCheck run = Usage.recordCheck run.projectId (Usage.Review run.id)
 -- | The repository's check VM size: 'Workspace.Large' once one of its checks ran out of memory.
 checkShape :: DB es => ProjectId -> Text -> Text -> Eff es Workspace.VmShape
 checkShape pid owner repo =
-  bool Workspace.Standard Workspace.Large . maybe False HI.getOneColumn
+  bool Workspace.Standard Workspace.Large
+    . maybe False HI.getOneColumn
     <$> Hasql.interpOne [HI.sql|SELECT vm_shape = 'large' FROM projects.pr_review_environments WHERE project_id = #{pid} AND owner = lower(#{owner}) AND repo = lower(#{repo})|]
 
 
@@ -760,7 +761,7 @@ credentialsErrorText = \case
 -- | Replaces a repository's test credentials; 'Nothing' removes them.
 setTestCredentials :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Text -> Text -> Maybe [(Text, Text)] -> Eff es (Either CredentialsError ())
 setTestCredentials key pid owner repo credentials =
-  sequence <$> traverse (encryptSecret key . toStrict . AE.encode) credentials >>= \case
+  traverse (encryptSecret key . toStrict . AE.encode) credentials >>= \sealing -> case sequence sealing of
     Left err -> pure $ Left $ Unsealable err
     Right sealed ->
       Right
@@ -771,7 +772,8 @@ setTestCredentials key pid owner repo credentials =
 
 testCredentials :: DB es => ByteString -> ProjectId -> Text -> Text -> Eff es (Either CredentialsError [(Text, Text)])
 testCredentials key pid owner repo =
-  maybe (Right []) open . (>>= HI.getOneColumn)
+  maybe (Right []) open
+    . (>>= HI.getOneColumn)
     <$> Hasql.interpOne [HI.sql|SELECT test_credentials FROM projects.pr_review_environments WHERE project_id = #{pid} AND owner = lower(#{owner}) AND repo = lower(#{repo})|]
   where
     open sealed = first (Unreadable . show) (decryptSecret key sealed) >>= first (Unreadable . toText) . AE.eitherDecodeStrict
