@@ -15,24 +15,22 @@ for pin in .tool-versions mise.toml .mise.toml .config/mise.toml .nvmrc .node-ve
   [ -f "$pin" ] && has mise && { try mise install && eval "$(mise env -s bash)"; break; }
 done
 
-# Every package.json with a lockfile, at the root and up to two levels down, with the package manager
-# its lockfile names (pnpm and yarn through corepack, at the version packageManager pins; pnpm wins
-# over yarn over npm when a directory has several).
-while IFS= read -r lock; do
-  dir=$(dirname "$lock")
+# Every package.json at the root and up to two levels down, installed with the package manager its lockfile
+# names (pnpm and yarn through corepack, at the version packageManager pins; pnpm over yarn over npm). A nested
+# package.json without a lockfile is a workspace member its root already installed.
+while IFS= read -r dir; do
   (
     cd "$dir" || exit
-    case $lock in
-      */pnpm-lock.yaml) try pnpm install --frozen-lockfile; run=(pnpm run) ;;
-      */yarn.lock) [ -f pnpm-lock.yaml ] && exit
-        if [ -f .yarnrc.yml ]; then try yarn install --immutable; else try yarn install --frozen-lockfile; fi; run=(yarn run) ;;
-      *) { [ -f pnpm-lock.yaml ] || [ -f yarn.lock ]; } && exit
-        try npm ci; run=(npm run) ;;
-    esac
-    grep -q '"build":' package.json 2>/dev/null && try "${run[@]}" build
+    if [ -f pnpm-lock.yaml ]; then try pnpm install --frozen-lockfile; run=(pnpm run)
+    elif [ -f yarn.lock ]; then
+      if [ -f .yarnrc.yml ]; then try yarn install --immutable; else try yarn install --frozen-lockfile; fi; run=(yarn run)
+    elif [ -f package-lock.json ]; then try npm ci; run=(npm run)
+    elif [ "$dir" = . ] && has npm; then try npm install; run=(npm run)
+    else exit
+    fi
+    grep -q '"build":' package.json && try "${run[@]}" build
   )
-done < <(find . -maxdepth 3 \( -name pnpm-lock.yaml -o -name yarn.lock -o -name package-lock.json \) -not -path '*/node_modules/*' | sort)
-if [ -f package.json ] && [ ! -f package-lock.json ] && [ ! -f pnpm-lock.yaml ] && [ ! -f yarn.lock ] && has npm; then try npm install; fi
+done < <(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -exec dirname {} \; | sort)
 
 if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; then
   # Template Haskell often embeds built assets (Talstack hashes its Tailwind output), so build them first.

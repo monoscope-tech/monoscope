@@ -22,14 +22,15 @@ test('waitFor gives up when nothing listens or the process died', async () => {
 });
 
 // A fake mise whose "redis" is a TCP listener, so start's install, readiness and reuse run for real.
-test('start installs through mise, waits for the port and reuses the running service', async () => {
+test('start installs through mise only when missing, waits for the port and reuses the running service', async () => {
   const root = mkdtempSync(join(tmpdir(), 'proof-service-')), tool = join(root, 'tool');
   mkdirSync(join(tool, 'bin'), { recursive: true });
   writeFileSync(join(tool, 'bin', 'redis-server'), `#!${process.execPath}
 require('node:net').createServer(s => s.end()).listen(Number(process.argv[3]), '127.0.0.1');`);
   writeFileSync(join(root, 'mise'), `#!/bin/sh
 echo "$@" >> ${root}/calls
-[ "$1" = where ] && echo ${tool}
+[ "$1" = install ] && touch ${root}/installed
+[ "$1" = where ] && { [ -e ${root}/installed ] || exit 1; echo ${tool}; }
 exit 0`);
   for (const file of [join(tool, 'bin', 'redis-server'), join(root, 'mise')]) chmodSync(file, 0o755);
   const options = { root: join(root, 'services'), mise: join(root, 'mise') };
@@ -37,7 +38,7 @@ exit 0`);
     const url = await start('redis@7', options);
     assert.match(url, /^redis:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(await start('redis@7', options), url);
-    assert.deepEqual(readFileSync(join(root, 'calls'), 'utf8').trim().split('\n'), ['install conda:redis-server@7', 'where conda:redis-server@7']);
+    assert.deepEqual(readFileSync(join(root, 'calls'), 'utf8').trim().split('\n'), ['where conda:redis-server@7', 'install conda:redis-server@7', 'where conda:redis-server@7']);
   } finally {
     const { pid } = JSON.parse(readFileSync(join(root, 'services', 'redis', 'state.json'), 'utf8'));
     process.kill(pid);

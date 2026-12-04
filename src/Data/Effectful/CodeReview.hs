@@ -47,7 +47,7 @@ import Text.HTML.TagSoup qualified as TagSoup
 import UnliftIO.Async (forConcurrently)
 import UnliftIO.Exception (catch, finally, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
-import Utils (internalAddress, safeScrapeUrl)
+import Utils (internalAddress, safeScrapeUrl, shellQuote)
 
 
 -- JSON-lines protocol: queries, usage, execution receipts, validation, and result.
@@ -698,7 +698,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             whenRight_ recorded \(fault, _) -> when (fault == Ours) $ whenM (atomicModifyIORef' freeRetry (False,)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
                             snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
                     recordSides request outbox identifier proof hooks =
-                      let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "='" <> T.replace "'" "'\\''" value <> "'\n" | (key, value) <- hooks.environment]
+                      let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                        in active \session -> runExceptT do
                         (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                         for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
@@ -716,17 +716,19 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             logBytes <- readFileBS logFile
                             let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
                             (cast, output) <- except $ Media.proofCast logBytes
-                            -- `proof-browser smoke` logged in as every role in a real browser: the setup is browser ready.
-                            let reached = (\r -> if r.stage == SessionsReady && "proof-browser-smoke: ok" `T.isInfixOf` output then r{stage = BrowserReady} else r) <$> reach
                             let browser = Media.browserMedia logBytes
+                            -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
+                                browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)
+                                reached = (\r -> if r.stage == SessionsReady && browserPassed then r{stage = BrowserReady} else r) <$> reach
+                                environmentFailed = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
                             (clip, window) <- except $ Media.clipCast proof.highlight cast
                             (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
                             -- Screenshots are the stills; without them, a plain terminal recording is one card.
                             let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
                             let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
-                            pure (ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, summary)
-                        let (contrasted, contrast) = Media.contrastSides $ map fst recorded
-                            fault = proofFault [(receipt.status, receipt.exitCode, (.stage) <$> media.setup) | (receipt, (media, _)) <- zip result.receipts recorded]
+                            pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, environmentFailed), summary)
+                        let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
+                            fault = proofFault [(receipt.status, environmentFailed) | (receipt, ((_, environmentFailed), _)) <- zip result.receipts recorded]
                         sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
                         key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
                         lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key

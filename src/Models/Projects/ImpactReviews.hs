@@ -52,7 +52,7 @@ module Models.Projects.ImpactReviews (
   checkShape,
   ProofEnvironment (..),
   proofEnvironments,
-  setCheckShape,
+  enlargeChecks,
   parseTestCredentials,
   CredentialsError (..),
   credentialsErrorText,
@@ -777,12 +777,12 @@ testCredentials key pid owner repo =
     open sealed = first (Unreadable . show) (decryptSecret key sealed) >>= first (Unreadable . toText) . AE.eitherDecodeStrict
 
 
-setCheckShape :: DB es => ProjectId -> Text -> Text -> Workspace.VmShape -> Eff es ()
-setCheckShape pid owner repo shape =
+-- | What a repository's checks learned: one ran out of memory, so later ones get the large VM.
+enlargeChecks :: DB es => ProjectId -> Text -> Text -> Eff es ()
+enlargeChecks pid owner repo =
   Hasql.interpExecute_
-    [HI.sql|INSERT INTO projects.pr_review_environments (project_id, owner, repo, vm_shape)
-    VALUES (#{pid}, lower(#{owner}), lower(#{repo}), CASE WHEN #{shape == Workspace.Large} THEN 'large' ELSE 'standard' END)
-    ON CONFLICT (project_id, owner, repo) DO UPDATE SET vm_shape = EXCLUDED.vm_shape|]
+    [HI.sql|INSERT INTO projects.pr_review_environments (project_id, owner, repo, vm_shape) VALUES (#{pid}, lower(#{owner}), lower(#{repo}), 'large')
+    ON CONFLICT (project_id, owner, repo) DO UPDATE SET vm_shape = 'large'|]
 
 
 usageTotals :: DB es => ProjectId -> Eff es [UsageTotals "pr_review"]
@@ -901,10 +901,13 @@ data SetupReuse = NoSetup | Reused | Changed
 saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
 saveProofs lease@(Lease run _) attempt script fault sides =
   fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
-    (used :: Int64, taken :: Int64) <- Hasql.oneTx [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt}) FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
+    (used :: Int64, charged :: Int64, free :: Int64) <-
+      Hasql.oneTx
+        [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault IS DISTINCT FROM 'ours'),
+          count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault = 'ours') FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
     let key = "proof-" <> show (used + 1)
-        -- One more than the budget: an attempt Monoscope's environment could not run is not charged.
-        full = taken > fromIntegral Agent.proofBudget
+        -- One proof per attempt that Monoscope's environment could not run is not charged.
+        full = charged >= fromIntegral Agent.proofBudget && (fault /= Agent.Ours || free >= 1)
     stored <-
       if full
         then pure []
@@ -921,8 +924,7 @@ saveProofs lease@(Lease run _) attempt script fault sides =
     let setup = script.setup
         reachOf wanted = find ((== wanted) . (.side)) (toList sides) >>= (.setup)
         -- Older guests print no stage; a head that passed still proves the setup ran.
-        reached = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
-        headStage = if reached == Agent.SessionsReady && fault == Agent.PullRequest && any (\p -> p.side == Agent.Head && p.browser && p.exitCode == Just 0) sides then Agent.BrowserReady else reached
+        headStage = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)
         -- The base runs on the prepared build, so its time is the setup's own cost rather than the PR's rebuild.
         seconds = (\h -> maybe h.seconds (.seconds) (mfilter ((== h.stage) . (.stage)) (reachOf Agent.Base))) <$> reachOf Agent.Head
         stage = fromIntegral @Int @Int16 $ fromEnum headStage

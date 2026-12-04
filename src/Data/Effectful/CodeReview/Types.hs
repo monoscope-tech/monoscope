@@ -61,7 +61,7 @@ data KnowledgeNote = KnowledgeNote {service :: Text, summary :: Text, evidenceKe
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data ReviewInput = ReviewInput {base :: Revision, head :: Revision, provider :: Text, model :: Text, files :: [Git.PullRequestFile], evidence :: [Evidence], coverage :: [Text], windowStart :: UTCTime, windowEnd :: UTCTime, prompt :: Text}
+data ReviewInput = ReviewInput {base :: Revision, head :: Revision, provider :: Text, model :: Text, files :: [Git.PullRequestFile], evidence :: [Evidence], coverage :: [Text], windowStart :: UTCTime, windowEnd :: UTCTime, prompt :: Text, shape :: Maybe VmShape}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -163,23 +163,20 @@ data ProofFault = Ours | AgentError | PullRequest
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ProofFault
 
 
--- | A proof's owner from each side's check status, exit code and setup stage. A side whose environment
--- failed while the other ran means the pull request broke startup or login: that is the PR's.
--- @proof-browser@ exits 10 (no browser), 11 (app unreachable) or 12 (login rejected).
+-- | A proof's owner from each side's check status and whether its environment failed (its setup, or the
+-- proof kit's @monoscope-environment-failed@ marker: no browser, app unreachable, login rejected). A side
+-- whose environment failed while the other's ran means the pull request broke startup or login: the PR's.
 --
--- >>> let side s code stage = (s, Just code, stage)
--- >>> map proofFault [[side Passed 0 Nothing, side Failed 1 Nothing], [side Failed 11 Nothing, side Failed 11 Nothing], [side Failed 1 (Just SetupFailed), side Failed 1 (Just SetupFailed)]]
--- [PullRequest,Ours,Ours]
--- >>> map proofFault [[side Passed 0 Nothing, side Failed 12 Nothing], [side OutOfMemory 101 Nothing, side Passed 0 Nothing], [side Invalidated 0 Nothing, side Passed 0 Nothing], [side Blocked 127 Nothing, side Blocked 127 Nothing]]
--- [PullRequest,Ours,AgentError,AgentError]
-proofFault :: [(CheckStatus, Maybe Int, Maybe SetupStage)] -> ProofFault
+-- >>> map proofFault [[(Passed, False), (Failed, False)], [(Failed, True), (Failed, True)], [(Passed, False), (Failed, True)]]
+-- [PullRequest,Ours,PullRequest]
+-- >>> map proofFault [[(OutOfMemory, False), (Passed, False)], [(Invalidated, False), (Passed, False)], [(Blocked, False), (Blocked, False)]]
+-- [Ours,AgentError,AgentError]
+proofFault :: [(CheckStatus, Bool)] -> ProofFault
 proofFault sides
-  | any (\(status, _, _) -> status `elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) sides = Ours
-  | any (\(status, _, _) -> status `elem` [Blocked, Invalidated]) sides = AgentError
-  | all environment sides = Ours
+  | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst) sides = Ours
+  | any ((`elem` [Blocked, Invalidated]) . fst) sides = AgentError
+  | all snd sides = Ours
   | otherwise = PullRequest
-  where
-    environment (_, code, stage) = stage == Just SetupFailed || code `elem` map Just [10, 11, 12]
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.

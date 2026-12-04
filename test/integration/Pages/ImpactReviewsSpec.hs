@@ -811,7 +811,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                ]
         request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) imageId
-        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
+        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt Nothing) (Agent.ReviewMemory mempty [])
     plan <- newIORef steps
     replies <- newIORef ([] :: [AE.Value])
     phases <- newIORef ([] :: [Agent.PhaseReceipt])
@@ -3364,12 +3364,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A node admits up to its agent slots across projects; another node's reviews leave its own free.
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late)) `shouldReturn` False
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late)) `shouldReturn` True
-    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores at most six proofs
-    -- (five charged, plus one Monoscope's environment could not run).
+    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores five charged proofs,
+    -- plus one Monoscope's environment could not run.
     let attempt = UUIDId UUID.nil
-        saveProof = runQueryEffect tr $ Reviews.saveProofs middleLease attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
-    traverse (const saveProof) [1 .. 7 :: Int] `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 6 :: Int]] <> [Left "Proof budget exhausted; cite the proofs already recorded"] :: [Either Text (Text, Reviews.SetupReuse)])
+    traverse saveProof (replicate 6 Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [exhausted, Right ("proof-6", Reviews.Reused), exhausted] :: [Either Text (Text, Reviews.SetupReuse)])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
@@ -3780,7 +3781,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             invoke root configured =
               native
                 $ Agent.reviewRepository
-                  (Agent.Retained root $ pure $ Agent.ReviewContext Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty []))
+                  (Agent.Retained root $ pure $ Agent.ReviewContext Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt, shape = Nothing} (Agent.ReviewMemory mempty []))
                   configured
                   (const $ pure $ Left "Unexpected telemetry")
                   ( \_ -> liftIO do

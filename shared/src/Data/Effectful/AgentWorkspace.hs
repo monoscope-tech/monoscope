@@ -1308,12 +1308,13 @@ verifyArtifactRegression options request = do
                 after <- sourceHash "/run/monoscope-baseline-paths"
                 logBytes <- readBounded logPath (fromIntegral checkLogLimit)
                 -- Build tools report a killed compiler in their own exit codes (cargo exits 101), so the guest kernel's count says whether memory ran out.
-                oomKills <- rpc @Execution $ Execute $ GuestCommand ("/usr/bin/awk" :| ["$1 == \"oom_kill\" { print $2 }", "/proc/vmstat"]) (Just "/") False
+                outOfMemory <-
+                  if exit == 0
+                    then pure False
+                    else (`notElem` ["", "0"]) . T.strip . (.stdout) <$> rpc @Execution (Execute $ GuestCommand ("/usr/bin/awk" :| ["$1 == \"oom_kill\" { print $2 }", "/proc/vmstat"]) (Just "/") False)
                 let (status, reason)
                       | before /= after = (Invalidated, Just "Tracked source changed during the check")
-                      | exit /= 0 && T.strip oomKills.stdout `notElem` ["", "0"] = (OutOfMemory, Just $ case options.shape of
-                          Standard -> "The check VM ran out of memory at 6 GiB; this repository's checks get 12 GiB from its next review"
-                          Large -> "The check VM ran out of memory at 12 GiB, the largest size; narrow the build or test target")
+                      | outOfMemory = (OutOfMemory, Just $ "The check VM ran out of memory at " <> show ((shapeResources options.shape).memoryMiB `div` 1024) <> " GiB")
                       | exit `elem` [126, 127] = (Blocked, Just "Check command or dependency unavailable")
                       | exit == 0 = (Passed, Nothing)
                       -- A compiler quotes the source line, so a test that never ran still "emits" its literal.
@@ -1688,7 +1689,7 @@ prepareHead :: RegressionOptions -> FilePath -> ImageId -> Leased -> Revision ->
 prepareHead options script image leased revision directory
   -- A session at its base (a fix run) already has that build.
   | revision == leased.prepared.manifest.identity.base = pure $ leasedBaseline (Just leased)
-  | otherwise = withSandbox (VerifierPool Standard) options.bridge \rpc -> do
+  | otherwise = withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
       resolved <- resolvePinned rpc options.image $ Just image
       ensure $ resolved.buildId == image
       let mutable = directory </> "head-resume.qcow2"
@@ -1697,7 +1698,8 @@ prepareHead options script image leased revision directory
             unless (result.exitCode == 0) $ throwIO $ userError $ "Head build step failed: " <> toString (T.takeEnd 600 result.stdout)
           git args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
       copySnapshot (Snapshot leased.prepared.path leased.prepared.manifest.sha256) mutable
-      rpc @() $ Resume (Sandbox resolved.assetDir checkResources.cpus checkResources.memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
+      let Resources{cpus, memoryMiB} = shapeResources options.shape
+      rpc @() $ Resume (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
       for_ ["/workspace", "/checkout/.git"] \path -> run (Just "/") $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
       traverse_ (run (Just "/") . git) [["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision], ["checkout", "--quiet", "--detach", revisionText revision]]
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"

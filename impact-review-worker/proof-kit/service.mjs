@@ -66,19 +66,21 @@ export async function start(spec, { root = process.env.PROOF_SERVICES ?? join(tm
     if (last.boot === bootId() && running(last.pid) && await accepts(last.port)) return last.url;
   }
   const env = { ...process.env, MISE_YES: '1', ...service.env };
-  execFileSync(mise, ['install', `${service.tool}@${version}`], { env, stdio: ['ignore', 'ignore', 'inherit'] });
-  const bin = join(execFileSync(mise, ['where', `${service.tool}@${version}`], { env, encoding: 'utf8' }).trim(), 'bin');
+  // An installed tool (cached in the workspace checkpoint) needs no install, which may consult the remote index.
+  const where = () => execFileSync(mise, ['where', `${service.tool}@${version}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  let prefix;
+  try { prefix = where(); } catch { execFileSync(mise, ['install', `${service.tool}@${version}`], { env, stdio: ['ignore', 'ignore', 'inherit'] }); prefix = where(); }
+  const bin = join(prefix, 'bin');
   const data = join(dir, 'data'), log = join(dir, 'log');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(data, { recursive: true });
-  for (const [command, ...args] of service.init?.(bin, data) ?? []) execFileSync(command, args, { env, stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')] });
+  const out = openSync(log, 'a');
+  for (const [command, ...args] of service.init?.(bin, data) ?? []) execFileSync(command, args, { env, stdio: ['ignore', out, out] });
   const port = await freePort();
   const [command, ...args] = service.run(bin, data, String(port));
-  const child = spawn(command, args, { env, detached: true, stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')] });
+  const child = spawn(command, args, { env, detached: true, stdio: ['ignore', out, out] });
   child.unref();
-  let exited = false;
-  child.once('exit', () => { exited = true; });
-  if (!await waitFor(port, { alive: () => !exited })) {
+  if (!await waitFor(port, { alive: () => child.exitCode === null && !child.signalCode })) {
     child.kill();
     throw new Error(`${name} did not start; last log lines:\n${readFileSync(log, 'utf8').split('\n').slice(-20).join('\n')}`);
   }

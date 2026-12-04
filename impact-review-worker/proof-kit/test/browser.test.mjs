@@ -70,6 +70,7 @@ test('an unreachable or missing app exits 11', async () => {
   for (const appUrl of ['http://127.0.0.1:1/', null]) {
     const r = await proof(['run', 'SCRIPT'], { appUrl, script: 'export default async () => {};' });
     assert.equal(r.code, 11, r.stdout);
+    assert.match(r.stdout, /^monoscope-environment-failed: 11 /m);
     r.cleanup();
   }
 });
@@ -78,6 +79,7 @@ test('a missing or rejected session exits 12', async () => {
   for (const sessions of [{}, { admin: 'Cookie: sid=expired' }]) {
     const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions, script: 'export default async () => {};' });
     assert.equal(r.code, 12, r.stdout);
+    assert.match(r.stdout, /^monoscope-environment-failed: 12 /m);
     r.cleanup();
   }
 });

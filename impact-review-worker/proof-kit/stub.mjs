@@ -10,11 +10,13 @@ import { freePort, waitFor } from './service.mjs';
 
 export const user = { sub: 'proof-user', email: 'proof@example.com', name: 'Proof User' };
 const b64 = value => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)).toString('base64url');
-const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'proof', alg: 'RS256', use: 'sig' };
+// Generated on first use: the parent process only prints variables and never signs.
+let keys;
+const keyPair = () => keys ??= generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = () => ({ ...keyPair().publicKey.export({ format: 'jwk' }), kid: 'proof', alg: 'RS256', use: 'sig' });
 const jwt = (claims, alg = 'RS256') => {
   const now = Math.floor(Date.now() / 1000), body = `${b64({ alg, typ: 'JWT', ...(alg === 'none' ? {} : { kid: 'proof' }) })}.${b64({ iat: now, exp: now + 3600, ...claims })}`;
-  return `${body}.${alg === 'none' ? '' : createSign('RSA-SHA256').update(body).sign(privateKey, 'base64url')}`;
+  return `${body}.${alg === 'none' ? '' : createSign('RSA-SHA256').update(body).sign(keyPair().privateKey, 'base64url')}`;
 };
 const redirect = (query) => {
   const to = new URL(query.get('redirect_uri'));
@@ -28,12 +30,11 @@ export const providers = {
   auth0: {
     env: base => ({ AUTH0_DOMAIN: base.replace(/^https?:\/\//, ''), AUTH0_ISSUER_BASE_URL: base, AUTH0_BASE_URL: 'http://127.0.0.1:3000', AUTH0_CLIENT_ID: 'proof-client', AUTH0_CLIENT_SECRET: 'proof-secret', AUTH0_SECRET: 'proof-secret-at-least-32-characters-long' }),
     handle: (method, path, query, base) => {
-      const token = { access_token: jwt({ iss: `${base}/`, aud: 'proof-client', sub: user.sub }), id_token: jwt({ iss: `${base}/`, aud: 'proof-client', ...user }), token_type: 'Bearer', expires_in: 3600 };
       return {
         '/.well-known/openid-configuration': { issuer: `${base}/`, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/oauth/token`, userinfo_endpoint: `${base}/userinfo`, jwks_uri: `${base}/.well-known/jwks.json`, end_session_endpoint: `${base}/v2/logout`, id_token_signing_alg_values_supported: ['RS256'], response_types_supported: ['code'], subject_types_supported: ['public'] },
-        '/.well-known/jwks.json': { keys: [jwk] },
+        '/.well-known/jwks.json': () => ({ keys: [jwk()] }),
         '/authorize': () => redirect(query),
-        '/oauth/token': token,
+        '/oauth/token': () => ({ access_token: jwt({ iss: `${base}/`, aud: 'proof-client', sub: user.sub }), id_token: jwt({ iss: `${base}/`, aud: 'proof-client', ...user }), token_type: 'Bearer', expires_in: 3600 }),
         '/userinfo': user,
         '/v2/logout': () => ({ status: 302, location: query.get('returnTo') ?? '/' }),
       }[path];
@@ -45,7 +46,7 @@ export const providers = {
       const workosUser = { object: 'user', id: 'user_proof', email: user.email, first_name: 'Proof', last_name: 'User', email_verified: true };
       if (path === '/user_management/authorize' || path === '/sso/authorize') return redirect(query);
       if (path === '/user_management/authenticate') return { user: workosUser, organization_id: null, access_token: jwt({ iss: base, sub: workosUser.id, sid: 'session_proof' }), refresh_token: 'proof-refresh' };
-      if (path.startsWith('/sso/jwks/')) return { keys: [jwk] };
+      if (path.startsWith('/sso/jwks/')) return { keys: [jwk()] };
       if (path.startsWith('/user_management/users/')) return workosUser;
     },
   },

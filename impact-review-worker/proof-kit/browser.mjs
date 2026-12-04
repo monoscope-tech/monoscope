@@ -12,6 +12,8 @@ const { chromium } = await import('playwright');
 const proofDir = process.env.PROOF_DIR ?? '/tmp/proof', media = process.env.PROOF_MEDIA ?? '/tmp/monoscope-proof-media';
 const loginPath = /(^|\/)(log-?in|sign-?in|sign_in|users\/sign_in)(\/|\.|$)/i;
 class Fatal extends Error { constructor(code, message) { super(message); this.code = code; } }
+// The host reads this marker, not the exit code, to tell Monoscope's environment from the pull request.
+const environmentFailed = (error) => `monoscope-environment-failed: ${error.code} ${error.message.split('\n')[0]}`;
 
 async function appUrl() {
   let url;
@@ -85,7 +87,7 @@ async function run(script, { as, width }) {
     await (await import(pathToFileURL(resolve(script)).href)).default(kit);
   } catch (error) {
     failure = error;
-    console.log(error instanceof Fatal ? error.message : `FAIL ${error.message}`);
+    console.log(error instanceof Fatal ? environmentFailed(error) : `FAIL ${error.message}`);
     if (!(error instanceof Fatal) && page) console.log(await page.locator('body').ariaSnapshot().catch(() => ''));
   } finally {
     if (page) writeFileSync(join(media, 'page.tsv'), `${await page.title().catch(() => '')}\t${page.url().replace(/^https?:\/\//, '')}\n`);
@@ -118,6 +120,7 @@ async function smoke() {
   } catch (error) { failure = error; console.log(error.message); }
   finally { await browser?.close(); }
   const code = outcome(failure, false);
+  if (failure instanceof Fatal) console.log(environmentFailed(failure));
   console.log(code ? `proof-browser-smoke: failed ${code} ${failure.message.split('\n')[0]}` : `proof-browser-smoke: ok ${passed.join(',')}`);
   return code;
 }
