@@ -126,6 +126,7 @@ module Pkg.TestUtils (
   -- CLI test helpers
   runHTTPtoServant,
   withLiveServer,
+  connectsTo,
   testPid,
   -- OTLP mock data constructors
   createOtelLogAtTime,
@@ -224,6 +225,7 @@ import Network.HTTP.Types.Status (ok200)
 import Network.HTTP.Types.URI (parseQueryText)
 import Network.HTTP.Types.Version (http11)
 import Network.Minio qualified as Minio
+import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wreq qualified as W
 import OddJobs.Job (Job (..))
@@ -970,12 +972,15 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   let liveTail = LiveTail.Runtime{transport = LiveTail.PostgresRelay, cache = liveTailCache, hub = liveTailHub, relayBuffer = liveTailBuffer, emit = LiveTail.deliver liveTailHub}
 
   httpManager <- Tracing.newTracedManager HCTLS.tlsManagerSettings
-  (scrapeManager, probeManager) <- Config.newProbeManagers internalAddress
+  -- A project's own destinations here are loopback fixtures (MinIO, Git hosts); specs of the refusal build their own.
+  (tenantManager, _, _) <- Config.newProbeManagers Config.resolveHost (const False)
+  (_, scrapeManager, probeManager) <- Config.newProbeManagers Config.resolveHost internalAddress
   -- MaxMind's published test database: 81.2.69.142 is London, 89.160.20.112 Linköping.
   geoDb <- GeoIP2.openGeoDB "test/fixtures/GeoIP2-City-Test.mmdb"
   let atAuthCtx =
         AuthContext
           httpManager
+          tenantManager
           scrapeManager
           probeManager
           pool
@@ -1910,6 +1915,15 @@ runHTTPtoServant tr = interpret $ \_ -> \case
 -- @send-event@, which ships OTLP/HTTP outside the 'HTTP' effect.
 withLiveServer :: TestResources -> (Int -> IO a) -> IO a
 withLiveServer tr = Warp.testWithApplication (pure $ Server.hashedAssetMiddleware $ Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+
+
+-- | Whether @k@, given a loopback listener's port, opened a TCP connection to it. The listener
+-- answers 200 to any HTTP request; what @k@ throws (a failed TLS handshake, a refusal) is ignored.
+connectsTo :: (Int -> IO a) -> IO Bool
+connectsTo k = do
+  opened <- newIORef False
+  Warp.testWithApplicationSettings (Warp.setOnOpen (\_ -> True <$ writeIORef opened True) Warp.defaultSettings) (pure \_ respond -> respond $ Wai.responseLBS ok200 [] "") (void . Safe.tryAny . k)
+  readIORef opened
 
 
 extractPath :: String -> Text

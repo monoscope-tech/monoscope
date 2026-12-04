@@ -45,7 +45,7 @@ import Pkg.Queue (chunksByBytes, publishJSONToKafka, runSharedProducer)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Tuple (traverseToFst)
-import System.Config (AuthContext (config, httpManager, jobsPool), EnvConfig (..))
+import System.Config (AuthContext (config, httpManager, jobsPool, tenantManager), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB, RespHeaders, addRespHeaders)
 import UnliftIO.Exception (finally, tryAny, withException)
@@ -323,22 +323,21 @@ processReplayEvents :: [(Text, ByteString)] -> HashMap Text Text -> ATBackground
 processReplayEvents [] _ = pure (Right ([], []))
 processReplayEvents msgs _attrs = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
-  let envCfg = ctx.config
-      (oversized, valid) = partition (\(_, b) -> BS.length b > maxReplayMessageBytes) msgs
+  let (oversized, valid) = partition (\(_, b) -> BS.length b > maxReplayMessageBytes) msgs
       oversizePoison = [(ackId, body, "replay:oversize_message") | (ackId, body) <- oversized]
   replicateM_ (length oversized) $ Metrics.bumpErrorCounter "replay:oversize_message"
-  (acks, decodePoison) <- foldMapM (handleChunk ctx.httpManager envCfg ctx.jobsPool) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
+  (acks, decodePoison) <- foldMapM (handleChunk ctx) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
   pure $ Right (acks, oversizePoison <> decodePoison)
   where
     -- Returns @(acks, poison)@ for one chunk so the caller can DLQ poison and
     -- ack only the successfully-saved + DLQ'd ackIds.
-    handleChunk manager envCfg jobsPool = foldMapM \(!ackId, !body) ->
+    handleChunk ctx = foldMapM \(!ackId, !body) ->
       case splitReplayPayload (stripJsonNullEscapes body) of
         Left err -> do
           Metrics.bumpErrorCounter "replay:decode_error"
           pure ([], [(ackId, body, "replay:decode_error: " <> toText err)])
         Right payload ->
-          saveReplayMinio manager envCfg jobsPool ackId payload <&> (,[]) . maybeToList
+          saveReplayMinio ctx ackId payload <&> (,[]) . maybeToList
 
 
 -- | True if the Minio error represents a missing object (safe to treat as empty).
@@ -481,18 +480,20 @@ concatRawJsonArrays bss = case mapMaybe trim bss of
       | otherwise = Nothing
 
 
--- | Resolve per-project or default S3 credentials into a connection + bucket.
-projectMinioConn :: EnvConfig -> Projects.Project -> (Minio.ConnectInfo, Minio.Bucket)
-projectMinioConn envCfg p =
-  let (acc, sec, region, bucket, endpoint) =
+-- | Resolve per-project or default S3 credentials into a transport, connection and bucket. A
+-- project's own bucket names a tenant-chosen endpoint, so it goes through 'tenantManager'.
+projectMinioConn :: AuthContext -> Projects.Project -> (Manager, Minio.ConnectInfo, Minio.Bucket)
+projectMinioConn ctx p =
+  let envCfg = ctx.config
+      (manager, (acc, sec, region, bucket, endpoint)) =
         maybe
-          (envCfg.s3AccessKey, envCfg.s3SecretKey, envCfg.s3Region, envCfg.s3Bucket, envCfg.s3Endpoint)
-          (\x -> (x.accessKey, x.secretKey, x.region, x.bucket, x.endpointUrl))
+          (ctx.httpManager, (envCfg.s3AccessKey, envCfg.s3SecretKey, envCfg.s3Region, envCfg.s3Bucket, envCfg.s3Endpoint))
+          (\x -> (ctx.tenantManager, (x.accessKey, x.secretKey, x.region, x.bucket, x.endpointUrl)))
           p.s3Bucket
       creds = Minio.CredentialValue (fromString $ toString acc) (fromString $ toString sec) Nothing
       info = if T.null endpoint then Minio.awsCI else fromString $ toString endpoint
       conn = Minio.setCreds creds (Minio.setRegion region info)
-   in (conn, bucket)
+   in (manager, conn, bucket)
 
 
 -- | Root segment owning every replay object, so a bucket listing separates
@@ -742,8 +743,8 @@ maxFilesPerMerge = 25
 -- | Upload the events for one replay message. Takes the events sub-tree as
 -- raw JSON bytes (already validated as a JSON value by the splitter) and
 -- streams them straight into MinIO with no AE.encode round-trip.
-saveReplayMinio :: (DB es, IOE :> es, Log :> es, Time :> es) => Manager -> EnvConfig -> Pool Connection -> Text -> ReplayPayload -> Eff es (Maybe Text)
-saveReplayMinio manager envCfg jobsPool ackId payload =
+saveReplayMinio :: (DB es, IOE :> es, Log :> es, Time :> es) => AuthContext -> Text -> ReplayPayload -> Eff es (Maybe Text)
+saveReplayMinio ctx ackId payload =
   Projects.projectById payload.projectId >>= \case
     Nothing -> pure $ Just ackId
     Just p
@@ -751,7 +752,7 @@ saveReplayMinio manager envCfg jobsPool ackId payload =
       | otherwise -> do
           now <- Time.currentTime
           let session = UUID.toText payload.sessionId
-              (conn, bucket) = projectMinioConn envCfg p
+              (manager, conn, bucket) = projectMinioConn ctx p
               timeStr = toText $ formatTime defaultTimeLocale "%Y%m%dT%H%M%S%q" now
               objKeyText = replayObjectPrefix payload.projectId now payload.sessionId <> timeStr <> ".json"
               body = payload.eventsBytes
@@ -795,7 +796,7 @@ saveReplayMinio manager envCfg jobsPool ackId payload =
               -- threshold-window, rather than one per save (which under high
               -- event rates piled up dozens of duplicate merges per session).
               when (fileCount >= mergeFileCountThreshold && fileCount `mod` mergeFileCountThreshold == 0)
-                $ enqueueBgJob jobsPool "MergeReplaySession" [AE.toJSON payload.projectId, AE.toJSON payload.sessionId]
+                $ enqueueBgJob ctx.jobsPool "MergeReplaySession" [AE.toJSON payload.projectId, AE.toJSON payload.sessionId]
               pure $ Just ackId
             Left err -> do
               Log.logAttention "Failed to save replay events to MinIO" (Log.withError err $ HM.fromList [("session", session), ("projectId", payload.projectId.toText)])
@@ -819,12 +820,12 @@ fetchReplaySession
 fetchReplaySession p sessionId = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
   let pid = p.id
-      (conn, bucket) = projectMinioConn ctx.config p
+      (manager, conn, bucket) = projectMinioConn ctx p
       sessionStr = UUID.toText sessionId
       summaryCtx = HM.fromList [("session", sessionStr), ("projectId", pid.toText)]
   meta <- sessionMetadata pid sessionId summaryCtx
   let emptyResp userMsg = ReplaySessionResp{events = RawJson "[]", partial = Nothing, errorMsg = Just userMsg, meta}
-  tryAny (getSessionEvents ctx.httpManager conn pid bucket sessionId) >>= \case
+  tryAny (getSessionEvents manager conn pid bucket sessionId) >>= \case
     Right (Right (replayEvents, partial)) -> do
       Log.logInfo
         "Replay session served"
@@ -897,7 +898,7 @@ fetchReplayShard
   => Projects.Project -> UUID.UUID -> Maybe Text -> Eff es RawJson
 fetchReplayShard p sessionId mkey = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
-  let (conn, bucket) = projectMinioConn ctx.config p
+  let (manager, conn, bucket) = projectMinioConn ctx p
       sid = UUID.toText sessionId
   scoped <- case mkey of
     Just k | replayKeyScoped p.id.toText sid k -> pure $ Just k
@@ -905,7 +906,7 @@ fetchReplayShard p sessionId mkey = do
     _ -> pure Nothing
   case scoped of
     Just k -> do
-      liftIO (Storage.runMinio ctx.httpManager conn $ fetchRawObject bucket k (".gz" `T.isSuffixOf` k)) >>= \case
+      liftIO (Storage.runMinio manager conn $ fetchRawObject bucket k (".gz" `T.isSuffixOf` k)) >>= \case
         Right raw -> pure $ RawJson raw
         -- NoSuchKey = a concurrent seal/merge already removed this source; tolerate
         -- as empty (the sealed shard carries its events). Any other error
@@ -970,7 +971,7 @@ mergeOneSessionByKeys pid sessionId logSuffix afterMerge =
     logCtx = sessionLogCtx pid sessionId
     mergeUnderLease p = do
       ctx <- Effectful.Reader.Static.ask @AuthContext
-      let (s3Conn, bucket) = projectMinioConn ctx.config p
+      let (manager, s3Conn, bucket) = projectMinioConn ctx p
       (existingShards, allFileKeys) <- fold <$> sessionKeys pid sessionId
       let fileKeys = take maxFilesPerMerge allFileKeys
       if null fileKeys
@@ -1002,7 +1003,7 @@ mergeOneSessionByKeys pid sessionId logSuffix afterMerge =
           let startIdx = 1 + foldl' max 0 (mapMaybe (fmap fst . parseShardKey) existingShards)
           nowForKey <- Time.currentTime
           let shardPrefix = replayObjectPrefix pid nowForKey sessionId
-          liftIO (try @MergeError $ mergeOneSession ctx.httpManager s3Conn bucket shardPrefix startIdx fileKeys) >>= \case
+          liftIO (try @MergeError $ mergeOneSession manager s3Conn bucket shardPrefix startIdx fileKeys) >>= \case
             Left merr -> do
               let ctxWithErr = Log.withError merr logCtx
               case merr of
@@ -1176,7 +1177,7 @@ expireOldReplayData = do
   Log.logInfo "Expiring old replay sessions" ("count", length rows)
   forM_ rows $ \(sid, pid, fileKeys, shardKeys) -> do
     whenJustM (Projects.projectById pid) \p -> do
-      let (conn, bucket) = projectMinioConn ctx.config p
+      let (manager, conn, bucket) = projectMinioConn ctx p
           -- shard_keys covers sealed shards + the legacy monolith; the merged key is kept
           -- as a belt-and-suspenders for any session not yet reflected in shard_keys.
           keyObjs = (UUID.toText sid <> "/merged.json.gz") : V.toList shardKeys <> V.toList fileKeys
@@ -1184,7 +1185,7 @@ expireOldReplayData = do
       -- Separate `runMinio` per key so one transport error doesn't abort siblings;
       -- mirrors the `fetchIndividuals` pattern elsewhere in this module.
       perKey <- liftIO $ forM keyObjs $ \o ->
-        (o,) <$> Storage.runMinio ctx.httpManager conn (Minio.removeObject bucket o)
+        (o,) <$> Storage.runMinio manager conn (Minio.removeObject bucket o)
       let fatal = [(o, e) | (o, Left e) <- perKey, not (isNoSuchKey e)]
       if null fatal
         then do

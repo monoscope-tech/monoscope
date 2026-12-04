@@ -124,6 +124,7 @@ import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail (NotificationAlerts (..), sampleAlertByIssueTypeText, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendWhatsAppAlert)
+import Pkg.Minio qualified as Storage
 import Pkg.Prometheus qualified as Prom
 import Relude hiding (ask, asks)
 import Servant (FromHttpApiData (..), Header, Headers, addHeader, err400, err503, errBody)
@@ -182,18 +183,27 @@ storagePage pid = do
 
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
-brings3PostH pid s3Form = do
-  -- ...AtLeastMember: probes a tenant S3 endpoint (no SSRF guard) and stores creds; keep the demo guest out.
+brings3PostH pid submitted = do
+  -- ...AtLeastMember: probes a tenant S3 endpoint and stores creds; keep the demo guest out.
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  ctx <- ask @AuthContext
   page <- storagePage pid
-  let connectInfo =
+  -- The page never shows the saved secret: left blank, it is kept for the same key and endpoint.
+  let s3Form = case page.content.savedBucket of
+        Just saved | T.null submitted.secretKey && (saved.accessKey, saved.endpointUrl) == (submitted.accessKey, submitted.endpointUrl) -> submitted{Projects.secretKey = saved.secretKey}
+        _ -> submitted
+      endpoint = s3Form.endpointUrl
+      connectInfo =
         Minio.setCreds (Minio.CredentialValue (Minio.AccessKey s3Form.accessKey) (fromString $ toString s3Form.secretKey) Nothing)
           $ Minio.setRegion s3Form.region
-          $ bool (fromString $ toString s3Form.endpointUrl) Minio.awsCI (T.null s3Form.endpointUrl)
-  res <- liftIO $ Minio.runMinio connectInfo $ Minio.bucketExists s3Form.bucket
-  let validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+          $ bool (fromString $ toString endpoint) Minio.awsCI (T.null endpoint)
+      validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+  res <-
+    if T.null endpoint || ctx.config.environment == Dev || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
+      then first humanizeMinioErr <$> liftIO (Storage.runMinio ctx.tenantManager connectInfo $ Minio.bucketExists s3Form.bucket)
+      else pure $ Left "The custom endpoint must be a public https:// URL."
   case res of
-    Left err -> validationFailed $ humanizeMinioErr err
+    Left msg -> validationFailed msg
     Right False -> validationFailed "Bucket does not exist"
     Right True -> do
       void $ Projects.updateProjectS3Bucket pid $ Just s3Form
@@ -213,7 +223,7 @@ brings3RemoveH pid = do
 
 
 bringS3GetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx StorageGet))
-bringS3GetH pid = addRespHeaders =<< storagePage pid
+bringS3GetH pid = ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid *> (addRespHeaders =<< storagePage pid)
 
 
 instance ToHtml StorageGet where
@@ -236,7 +246,7 @@ instance ToHtml StorageGet where
         form_ [class_ "space-y-4", hxPost_ (urls.bringS3Post pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content", hxIndicator_ "#indicator"] do
           div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] do
             formField_ FieldSm def{value = form.accessKey, placeholder = "Access Key ID"} "Access Key ID" "accessKey" True Nothing
-            formField_ FieldSm def{inputType = "password", value = form.secretKey, placeholder = "Secret Access Key"} "Secret Access Key" "secretKey" True Nothing
+            formField_ FieldSm def{inputType = "password", placeholder = "Secret Access Key", hint = "Leave blank to keep the saved key." <$ page.savedBucket} "Secret Access Key" "secretKey" (isNothing page.savedBucket) Nothing
             formField_ FieldSm def{value = form.region, placeholder = "us-east-1", extraAttrs = [term "list" "aws-regions"]} "Region" "region" True Nothing
             formField_ FieldSm def{value = form.bucket, placeholder = "Bucket Name"} "Bucket Name" "bucket" True Nothing
           datalist_ [id_ "aws-regions"] $ options_ Nothing awsRegions

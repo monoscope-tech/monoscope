@@ -7,7 +7,7 @@ import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
 import Data.Effectful.Hasql qualified as Hasql
-import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPWreq, withGoldenCache)
+import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
 import Data.List qualified as List
 import Data.Map qualified as Map
 import Data.OpenApi (OpenApi, info, title, version)
@@ -275,6 +275,14 @@ spec = describe "API v1" do
       status docs `shouldBe` 200
       filter ((== H.hContentType) . fst) (WT.simpleHeaders docs) `shouldBe` [(H.hContentType, "text/html;charset=utf-8")]
       decodeUtf8 @Text (WT.simpleBody docs) `shouldContainAll` ["<article id=\"mainArticle\">", "<h1>ExpressJS integration</h1>", "href=\"https://monoscopehq.com/docs/sdks/\""]
+      -- proxyAnyPath: any marketing-site path (a query smuggled in as %3F too) was fetched and served unsanitized.
+      fetched <- newIORef []
+      let proxied path = request (topAppWithHTTP (runHTTPRecordWith (const "<article id=\"mainArticle\"><script>alert(1)</script><a href=\"/docs\" onclick=\"x()\">Docs</a></article>") fetched) tr) H.methodGet path [] ""
+      traverse (fmap status . proxied) ["/proxy/x%3Fq%3D1", "/proxy/docs/sdks/nodejs/unknown"] `shouldReturn` [404, 404]
+      guide <- decodeUtf8 @Text . WT.simpleBody <$> proxied "/proxy/docs/sdks/nodejs/expressjs"
+      guide `shouldContainAll` ["<article id=\"mainArticle\">", "<a href=\"https://monoscopehq.com/docs\">Docs</a>"]
+      map (`T.isInfixOf` guide) ["<script", "onclick"] `shouldBe` [False, False]
+      map fst <$> readIORef fetched `shouldReturn` ["https://monoscopehq.com/docs/sdks/nodejs/expressjs"]
 
     it "monitors: CRUD, persisted active/scope/compiled SQL, notification fields, bulk results and 404" \tr -> do
       let runB :: ATBaseCtx a -> IO a

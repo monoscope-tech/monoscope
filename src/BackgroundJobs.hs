@@ -349,7 +349,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     UsageReport -> UsageTelemetry.reportUsage
     PublishFix pid fid -> do
       github <- liftIO $ findExecutable "gh"
-      Publication.runGitPublicationReal (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
+      Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
     RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
@@ -468,7 +468,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         account <- ExceptT $ maybeToRight "Reconnect the repository account." <$> GitSync.getGitHubCredential (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid cid
         credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.credentialCreds account
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn account token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
         metadata <- ExceptT $ Git.fetchRepository conn (Git.RepoRef repository.owner repository.repo "HEAD")
         -- Visibility can change on the host; review evidence defaults follow it.
         lift $ Hasql.interpExecute_ [HI.sql| UPDATE projects.repositories SET private = #{metadata.private} WHERE id = #{rid} AND private IS DISTINCT FROM #{metadata.private} |]
@@ -4661,7 +4661,7 @@ withGitSync pid sidM operation k = do
           Just creds ->
             GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds >>= \case
               Left err -> failWith "Failed to get git host token" err
-              Right token -> case GitSync.syncConn sync token of
+              Right token -> case GitSync.syncConn ctx.tenantManager sync token of
                 Left err -> failWith "Git sync row does not describe a reachable host" (Git.gitConnErrorMessage err)
                 Right conn -> k conn sync
       where

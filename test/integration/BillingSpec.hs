@@ -69,6 +69,8 @@ import System.Types (Done (..), RespHeaders)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
+import Web.Auth qualified as Auth
+import Web.I18n qualified as I18n
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
@@ -390,6 +392,15 @@ spec = around withTestResources do
     rejected <- call tr $ Settings.brings3PostH pid saved{Projects.bucket = "INVALID_bucket", Projects.secretKey = "replacement-secret"}
     (rejected.savedBucket <&> (.bucket), rejected.rejected <&> (.secretKey) . fst) `shouldBe` (Just "fixture-bucket", Just "replacement-secret")
     bucketOf `shouldReturn` Just "fixture-bucket"
+    -- storagePageEchoedS3Secret: the editor's form carried the saved secret back in its HTML.
+    renderT <$> call tr (Settings.bringS3GetH pid) >>= (`shouldNotSatisfy` T.isInfixOf "fixture-secret")
+    -- byoS3EndpointUnvetted: a custom endpoint was probed (and stored) wherever it pointed.
+    let prod = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.environment = Config.Prod}}}
+    connectsTo (\port -> call prod $ Settings.brings3PostH pid saved{Projects.endpointUrl = "http://127.0.0.1:" <> show port}) `shouldReturn` False
+    fmap (.endpointUrl) . (.s3Bucket) <$> projectOf tr pid `shouldReturn` Just ""
+    -- The anonymous demo guest edits the demo project, but never sees its storage settings.
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    httpStatus tr{trSessAndHeader = guest} (void $ Settings.bringS3GetH Projects.demoProjectId) `shouldReturn` 403
     removed <- call tr $ Settings.brings3RemoveH pid
     for_ @[] ["fixture-access", "fixture-secret", "fixture-bucket"] \stale -> renderT removed `shouldNotSatisfy` T.isInfixOf stale
     bucketOf `shouldReturn` Nothing

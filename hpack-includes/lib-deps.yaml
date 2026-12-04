@@ -37,6 +37,7 @@
 - annotated-exception
 - cryptonite
 - jose-jwt
+- crypton-connection
 - crypton-x509
 - crypton-x509-store
 - temporary

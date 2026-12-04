@@ -224,7 +224,7 @@ resolveGitConn encKey pid repositoryId repoFullName branch = do
   let toConn cred owner repo = runExceptT do
         credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.credentialCreds cred
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn cred token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager cred token
         pure (conn, Git.RepoRef owner repo branch)
   repos <- GitSync.getRepositories pid
   let matchedRepo = (repositoryId >>= \rid -> find ((== rid) . (.id)) repos) <|> find (\r -> r.owner <> "/" <> r.repo == repoFullName) repos

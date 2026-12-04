@@ -581,6 +581,7 @@ library
     , containers
     , cookie
     , cryptohash-md5
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite
@@ -1206,6 +1207,7 @@ test-suite test-dev
     , containers
     , cookie
     , cryptohash-md5
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite

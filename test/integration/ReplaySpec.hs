@@ -193,9 +193,9 @@ spec = around withTestResources do
     sid <- nextRandom
     let blob = "[{\"type\":4,\"timestamp\":1}]"
         legacyKey = UUID.toText sid <> ".json"
-        (conn, bucket) = projectMinioConn tr.trATCtx.config owner
+        (manager, conn, bucket) = projectMinioConn tr.trATCtx owner
         frozen = UTCTime (fromGregorian 2026 5 8) 0
-    Storage.runMinio tr.trATCtx.httpManager conn (Minio.putObject bucket legacyKey (CC.sourceLazy blob) (Just $ BL.length blob) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
+    Storage.runMinio manager conn (Minio.putObject bucket legacyKey (CC.sourceLazy blob) (Just $ BL.length blob) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
     dbExec tr [sql| INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at) VALUES (?, ?, now()) |] (sid, testPid)
     let shard p = runTestBg frozen tr (fetchReplayShard p sid (Just legacyKey)) <&> \(RawJson raw) -> raw
         events p = runTestBg frozen tr (fetchReplaySession p sid) <&> \resp -> AE.decode @AE.Object (AE.encode resp) >>= AEKM.lookup "events"

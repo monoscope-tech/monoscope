@@ -2841,7 +2841,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           modifyIORef' stages (stage :)
           current <- runQueryEffect tr $ Fixes.publicationForUser testPid result.runId user
           pure $ if isJust current then Right () else Left Publication.AccessRevoked
-        runPublisher auth accept = runEff $ HTTP.runHTTPRecord httpRequests $ withHTTPResponses fixture $ Publication.runGitPublicationReal (Just store) (Just github) $ Publication.publishFix publication credential (liftIO . auth) (liftIO . accept)
+        runPublisher auth accept = runEff $ HTTP.runHTTPRecord httpRequests $ withHTTPResponses fixture $ Publication.runGitPublicationReal tr.trATCtx.tenantManager (Just store) (Just github) $ Publication.publishFix publication credential (liftIO . auth) (liftIO . accept)
         validate receipt = modifyIORef' accepted (receipt :) $> Right ()
         writes = readState >>= parse (field "writes")
         setMode mode = readState >>= writeFileLBS stateFile . AE.encode . withKey "mode" (AE.String mode)
@@ -2910,7 +2910,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readState >>= writeFileLBS stateFile . AE.encode . withKey "token" (AE.String "ghs_fixture")
     setMode "denied"
     writeIORef stages []
-    installed <- runEff $ HTTP.runHTTPRecord httpRequests $ withHTTPResponses fixture $ Publication.runGitPublicationReal (Just store) (Just github) $ Publication.publishFix publication (Publication.Installation "ghs_fixture") (liftIO . authorize) (liftIO . validate)
+    installed <- runEff $ HTTP.runHTTPRecord httpRequests $ withHTTPResponses fixture $ Publication.runGitPublicationReal tr.trATCtx.tenantManager (Just store) (Just github) $ Publication.publishFix publication (Publication.Installation "ghs_fixture") (liftIO . authorize) (liftIO . validate)
     isRight installed `shouldBe` True
     writes `shouldReturn` (["create"] :: [Text])
     reverse <$> readIORef stages `shouldReturn` [Publication.Prepare, Publication.Discover, Publication.Branch, Publication.Create, Publication.Complete]
@@ -5156,7 +5156,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     deniedFake <- publish receipt (const $ pure $ Left Publication.AccessRevoked)
     leftToMaybe deniedFake `shouldBe` Just Publication.AccessRevoked
     disabledRequests <- newIORef []
-    disabled <- runEff $ HTTP.runHTTPRecord disabledRequests $ Publication.runGitPublicationReal Nothing Nothing $ Publication.publishFix publicationRequest credential authorizePublication checkPublication
+    disabled <- runEff $ HTTP.runHTTPRecord disabledRequests $ Publication.runGitPublicationReal tr.trATCtx.tenantManager Nothing Nothing $ Publication.publishFix publicationRequest credential authorizePublication checkPublication
     leftToMaybe disabled `shouldBe` Just Publication.NotConfigured
     active True
     dbOne tr "SELECT to_jsonb(j)->>'media_retained_at' IS NOT NULL FROM projects.issue_fix_jobs j WHERE run_id = ?" (Only fid) `shouldReturn` True

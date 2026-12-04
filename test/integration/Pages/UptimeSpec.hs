@@ -13,7 +13,7 @@ import Models.Apis.Uptime qualified as UptimeM
 import Models.Projects.DashboardTemplates qualified as DashboardTemplates
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Network.HTTP.Client qualified as HC
-import Network.HTTP.Types (status200)
+import Network.HTTP.Types (status200, status302, statusCode)
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Pages.Charts.Charts qualified as Charts
@@ -137,13 +137,24 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     (edited.httpMethod, edited.requestHeaders, edited.requestBody, edited.teams) `shouldBe` (PromCfg.MGet, PromCfg.RequestHeaders [("X-Probe", "yes"), ("Accept", "*/*")], Nothing, [])
 
   it "a probe reads at most 1 MB of an answer, however large" \_ -> do
-    (_, probe) <- Config.newProbeManagers (const False)
-    (_, prodProbe) <- Config.newProbeManagers internalAddress
+    (_, _, probe) <- Config.newProbeManagers Config.resolveHost (const False)
+    (_, _, prodProbe) <- Config.newProbeManagers Config.resolveHost internalAddress
     Warp.testWithApplication (pure \_ respond -> respond $ Wai.responseLBS status200 [] (LBS.replicate 3_000_000 120)) \port -> do
       request <- HC.parseRequest $ "http://127.0.0.1:" <> show port
       HC.httpLbs request probe >>= (`shouldBe` 1_048_576) . LBS.length . HC.responseBody
       -- A saved name can resolve to loopback (127.0.0.1.nip.io, DNS rebinding): refused at connect.
       HC.httpLbs request prodProbe `shouldThrow` \case HC.HttpExceptionRequest _ (HC.ConnectionFailure _) -> True; _ -> False
+
+  -- publicOnly vetted one lookup, then the TLS connector (and http-client, when the answer had no
+  -- A record) resolved the name again, so a rebinding answer could reach an internal address.
+  it "userDestinations_dialTheVettedAddress_followNoRedirect_andCapTheScrapeBody" \_ -> do
+    (tenant, scrape, _) <- Config.newProbeManagers (const $ Config.resolveHost "127.0.0.1") (const False)
+    -- rebinding.test resolves only through the vetted lookup; resolving it again would fail.
+    connectsTo (\port -> HC.parseRequest ("https://rebinding.test:" <> show port) >>= (`HC.httpLbs` tenant)) `shouldReturn` True
+    Warp.testWithApplication (pure \req respond -> respond $ if Wai.rawPathInfo req == "/big" then Wai.responseLBS status200 [] (LBS.replicate 12_000_000 120) else Wai.responseLBS status302 [("Location", "/big")] "") \port -> do
+      let at path = HC.parseRequest $ "http://127.0.0.1:" <> show port <> path
+      statusCode . HC.responseStatus <$> (at "/" >>= (`HC.httpLbs` tenant)) `shouldReturn` 302
+      (at "/big" >>= (`HC.httpLbs` scrape)) `shouldThrow` anyException
 
   it "probes are uptime.probe spans: the embedded dashboard reads daily bars, percentiles, regions and the map from them" \tr -> do
     pid <- createTestProject tr "Probes"

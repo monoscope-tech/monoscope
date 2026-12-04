@@ -123,12 +123,13 @@ import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Exception (try)
 import Hasql.Interpolate qualified as HI
-import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), responseStatus)
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), Manager, responseStatus)
 import Network.HTTP.Types.Header (HeaderName)
 import Network.HTTP.Types.Status (statusCode)
 import Network.HTTP.Types.URI (urlEncode)
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Network.Wreq (FormParam (..))
+import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (WrappedEnumSC (..), enumFromField, refineText)
 import Relude
 import Relude.Extra.Bifunctor (firstF)
@@ -259,6 +260,8 @@ data GitConn = GitConn
   { host :: GitHost
   , apiBase :: BaseUrl
   , token :: Sensitive Text
+  , manager :: Manager
+  -- ^ Every request goes through it: the tenant manager refuses internal addresses and redirects.
   }
   deriving stock (Generic)
 
@@ -378,34 +381,36 @@ normalizeOrigin raw
 -- The one place the "Gitea has no SaaS" and "Bitbucket has no self-hosted" rules are enforced,
 -- so no operation downstream needs an arm for a host with nowhere to talk to.
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub Nothing "t"
+-- >>> import Network.HTTP.Client (defaultManagerSettings, newManager)
+-- >>> m <- newManager defaultManagerSettings
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub Nothing "t"
 -- Right "https://api.github.com"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitLab Nothing "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitLab Nothing "t"
 -- Right "https://gitlab.com/api/v4"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitLab (Just "https://git.acme.dev/") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitLab (Just "https://git.acme.dev/") "t"
 -- Right "https://git.acme.dev/api/v4"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Gitea (Just "code.acme.dev") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Gitea (Just "code.acme.dev") "t"
 -- Right "https://code.acme.dev/api/v1"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub (Just "https://gh.acme.dev") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub (Just "https://gh.acme.dev") "t"
 -- Right "https://gh.acme.dev/api/v3"
 --
 -- The two host-shaped errors:
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Gitea Nothing "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Gitea Nothing "t"
 -- Left (BadEndpoint (SelfHostedOnly Gitea))
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Bitbucket (Just "https://bb.acme.dev") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Bitbucket (Just "https://bb.acme.dev") "t"
 -- Left (BadEndpoint (CloudOnly Bitbucket))
 --
 -- A blank token cannot authenticate anything, and failing here beats a 401 from four
 -- different hosts in four different shapes:
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub Nothing "  "
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub Nothing "  "
 -- Left TokenMissing
-mkGitConn :: GitHost -> Maybe Text -> Text -> Either GitConnError GitConn
-mkGitConn h originM tok = do
+mkGitConn :: Manager -> GitHost -> Maybe Text -> Text -> Either GitConnError GitConn
+mkGitConn mgr h originM tok = do
   when (T.null $ T.strip tok) $ Left TokenMissing
   base <- first BadEndpoint $ validateOrigin h originM
-  pure $ GitConn h base (Sensitive tok)
+  pure $ GitConn h base (Sensitive tok) mgr
 
 
 -- | Where a host and origin say the API lives — the half of 'mkGitConn' that has nothing to
@@ -545,7 +550,7 @@ gitOpts :: GitConn -> W.Options
 gitOpts conn =
   foldl'
     (\o (k, v) -> o & W.header k .~ [v])
-    W.defaults
+    (W.defaults & Wreq.manager .~ Right conn.manager)
     [(authName, encodeUtf8 authValue :: ByteString), ("Accept", "application/json"), ("User-Agent", "Monoscope")]
   where
     tok = conn.token.reveal
