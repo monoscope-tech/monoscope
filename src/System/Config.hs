@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem)
@@ -567,6 +567,11 @@ instance Default DeploymentEnv where
   def = Staging
 
 
+-- | Writes stamp @ingested_at@ only once TimeFusion has the column; until then an INSERT naming it fails.
+storeHasReceiptColumn :: Pool Connection -> IO Bool
+storeHasReceiptColumn p = either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource p \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
+
+
 -- | Managers for user-supplied destinations, refusing every address @refused@ matches:
 -- (tenant, scrape, probe). The tenant one (Git origins, a project's own S3) follows no redirect,
 -- since a redirect would carry its credentials elsewhere. Scrape and probe time out after 10s;
@@ -736,9 +741,7 @@ configToEnv config = do
   -- during partial migration falls back to 'flattenedOtelAttributesBuiltin'
   -- so the server still boots.
   liftIO $ introspectAndCacheOtelColumns pool
-  -- Writes stamp `ingested_at` only once TimeFusion has the column; until then an INSERT naming it fails.
-  stampsReceipt <-
-    liftIO $ either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource timefusionPgPool \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
+  stampsReceipt <- liftIO $ storeHasReceiptColumn timefusionPgPool
   -- A missing or corrupt GeoIP file must not stop the server booting; errors just go unplaced.
   geoDb <-
     liftIO $ join <$> forM (guarded (not . T.null) config.geoipDbPath) \path ->
