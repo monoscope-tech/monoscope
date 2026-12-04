@@ -362,7 +362,15 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
     -- Demo project: world-readable, mirrors the web UI bypass in `sessionByID`.
     (Just pid, _) | pid == Projects.demoProjectId, (fst <$> authed) /= Just pid -> pure $ DemoReader pid
     (_, Just resolved) -> member resolved
-    _ -> T.throwError $ refusal $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
+    -- A lapsed login session says why and how to recover; anything else stays generic.
+    _ ->
+      T.throwError . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
+        Nothing -> pure $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
+        Just sid ->
+          runEffs (Projects.sessionLapse $ Projects.PersistentSessionId sid) <&> \case
+            Nothing -> InvalidCredentials
+            Just Projects.SessionIdle -> SessionExpired
+            Just Projects.SessionUserInactive -> AccountDeactivated
   maybe (pure principal) (T.throwError . refusal) (principalRefusal principal req)
 
 

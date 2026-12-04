@@ -47,6 +47,7 @@ import System.Config qualified as Config
 import System.Server qualified as Server
 import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..))
 import Web.Auth qualified as Auth
+import Web.ApiTypes (ApiProblem (..), ApiProblemBody (..), ProblemCode (..))
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
 import Web.I18n qualified as I18n
@@ -336,7 +337,7 @@ spec = around withTestResources do
   it "demoGuestSession_outlivesSessionTtl: an aged-out demo guest session is renewed, not refused" \tr -> do
     let guest = runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
     Right _ <- guest
-    dbExec tr "UPDATE users.persistent_sessions SET created_at = created_at - interval '31 days' WHERE id = ?" (Only Auth.demoGuestSessionId.getPersistentSessionId)
+    dbExec tr "UPDATE users.persistent_sessions SET created_at = created_at - interval '31 days', updated_at = updated_at - interval '31 days' WHERE id = ?" (Only Auth.demoGuestSessionId.getPersistentSessionId)
     isRight <$> guest `shouldReturn` True
 
   -- 2026-11 audit: session pages carried no cache policy, so an edge caching by extension could
@@ -419,18 +420,38 @@ spec = around withTestResources do
     offline <- runQueryEffect tr $ Hasql.interp [HI.sql| SELECT order_id, gclid, right(conversion_time, 5) FROM users.google_ads_offline_conversions WHERE gclid = 'G2' ORDER BY order_id |]
     offline `shouldBe` ([("activated-" <> testPid.toText, "G2", "+0000"), ("signup-" <> owner.toText, "G2", "+0000")] :: [(Text, Text, Text)])
 
-  it "sessions: an over-TTL session and a deactivated user's session stop resolving" \tr -> do
-    uid <- dbOne @_ @UUID.UUID tr [sql| SELECT user_id FROM projects.project_members WHERE project_id = ? LIMIT 1 |] (Only testPid)
+  -- sessionExpiry_isIdleNotAbsolute_andSaysHowToFix: sessions expired 30 days after creation however
+  -- often they were used, and a CLI/MCP bearer that lapsed got the same 401 as a garbage key.
+  it "sessionExpiry_isIdleNotAbsolute_andSaysHowToFix: sessions lapse after 30 idle days, and a lapsed bearer is told why" \tr -> do
+    pid <- createTestProject tr "session-expiry"
+    uid <- dbOne @_ @UUID.UUID tr [sql| SELECT user_id FROM projects.project_members WHERE project_id = ? LIMIT 1 |] (Only pid)
     sid <- dbOne @_ @UUID.UUID tr [sql| INSERT INTO users.persistent_sessions (id, user_id, session_data) VALUES (gen_random_uuid(), ?, '{}') RETURNING id |] (Only uid)
     let stored = runQueryEffect tr $ Projects.getPersistentSession (Projects.PersistentSessionId sid)
-    -- fresh, active user → resolves
+        age created used = dbExec tr [sql| UPDATE users.persistent_sessions SET created_at = now() - ?::interval, updated_at = now() - ?::interval WHERE id = ? |] (created :: Text, used :: Text, sid)
+        lastUse = dbOne @_ @Bool tr [sql| SELECT updated_at > now() - interval '1 minute' FROM users.persistent_sessions WHERE id = ? |] (Only sid)
+        bearer tok (m, p) = fmap (first \e -> (errHTTPCode e, AE.decode @ApiProblemBody e.errBody <&> \(ApiProblemBody b) -> (b.code, b.message))) . Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> tok), ("X-Project-Id", encodeUtf8 pid.toText)]}
+        refusedWith tok = traverse (fmap leftToMaybe . bearer tok) [("GET", "/api/v1/events"), ("POST", "/api/v1/mcp")]
+        expired = "Your Monoscope login has expired (sessions expire after 30 days of inactivity). Run `monoscope auth login` to sign in again, or use a project API key for long-running agents and MCP clients."
+    -- created 40 days ago but used yesterday → still valid, and the use is recorded
+    age "40 days" "1 day"
     stored >>= (`shouldSatisfy` isJust)
-    -- past the absolute TTL → refused
-    dbExec tr [sql| UPDATE users.persistent_sessions SET created_at = now() - interval '31 days' WHERE id = ? |] (Only sid)
+    lastUse `shouldReturn` True
+    -- used half an hour ago → resolves without another write
+    age "40 days" "30 minutes"
+    stored >>= (`shouldSatisfy` isJust)
+    lastUse `shouldReturn` False
+    isRight <$> bearer (UUID.toASCIIBytes sid) ("GET", "/api/v1/events") `shouldReturn` True
+    -- idle 31 days → refused, and the bearer (REST and MCP alike) is told how to recover
+    age "40 days" "31 days"
     stored >>= (`shouldSatisfy` isNothing)
-    -- within TTL again but the user is deactivated → refused
-    dbExec tr [sql| UPDATE users.persistent_sessions SET created_at = now() WHERE id = ? |] (Only sid)
+    refusedWith (UUID.toASCIIBytes sid) `shouldReturn` replicate 2 (Just (401, Just (PSessionExpired, expired)))
+    -- a deactivated user's live session → refused with its own reason
+    age "1 day" "1 minute"
     dbExec tr [sql| UPDATE users.users SET active = false WHERE id = ? |] (Only uid)
     stored >>= (`shouldSatisfy` isNothing)
+    refusedWith (UUID.toASCIIBytes sid) `shouldReturn` replicate 2 (Just (401, Just (PAccountDeactivated, "This account is deactivated; ask a project admin to restore access.")))
     dbExec tr [sql| UPDATE users.users SET active = true WHERE id = ? |] (Only uid)
     stored >>= (`shouldSatisfy` isJust)
+    -- an unknown session id or garbage key keeps the generic answer
+    unknown <- UUID.toASCIIBytes <$> UUIDV4.nextRandom
+    traverse (fmap leftToMaybe . (`bearer` ("GET", "/api/v1/events"))) [unknown, "not-a-key"] `shouldReturn` replicate 2 (Just (401, Just (PUnauthorized, "Invalid API key, session, or project access")))

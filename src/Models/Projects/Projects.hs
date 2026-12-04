@@ -155,6 +155,8 @@ module Models.Projects.Projects (
   getSession,
   insertSession,
   getPersistentSession,
+  SessionLapse (..),
+  sessionLapse,
   newPersistentSessionId,
   -- Audit Log
   AuditEvent (..),
@@ -1794,11 +1796,11 @@ insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es
 -- loser would 500 a page that is meant to need no account. That fixed row is re-inserted only
 -- once it stops resolving, so the conflict restarts its 'sessionMaxAgeDays' clock instead of
 -- leaving the demo locked out. For generated ids it cannot fire.
-insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO UPDATE SET created_at = now() |]
+insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO UPDATE SET created_at = now(), updated_at = now() |]
 
 
--- | Absolute lifetime of a persistent session (web cookie and CLI bearer alike).
--- Past this, the session stops resolving and the principal must re-authenticate.
+-- | Idle lifetime of a persistent session (web cookie and CLI bearer alike): @updated_at@ is
+-- its last use, and once it is older than this the session stops resolving.
 -- NOTE: tunable policy — changing it is a product decision; a shorter value logs out
 -- older sessions (including CLI device-flow bearers) on the next request.
 sessionMaxAgeDays :: Int
@@ -1808,21 +1810,37 @@ sessionMaxAgeDays = 30
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
 getPersistentSession sessionId =
   EHasql.interpOne
-    $ [HI.sql| select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
+    -- Record the use, at most hourly, in the same round trip; only a session that still resolves is touched.
+    $ [HI.sql| WITH touched AS (
+          UPDATE users.persistent_sessions SET updated_at = now()
+          WHERE id = #{sessionId} AND updated_at < now() - interval '1 hour' AND updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+            AND user_id IN (SELECT id FROM users.users WHERE active AND deleted_at IS NULL))
+        select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
         COALESCE(jsonb_agg(to_jsonb(p.*) ORDER BY p.updated_at DESC) FILTER (WHERE p.id is not NULL AND p.deleted_at IS NULL),'[]') as projects
         from users.persistent_sessions as ps
         left join users.users u on (u.id=ps.user_id)
         left join projects.project_members pm on (ps.user_id=pm.user_id)
         left join projects.projects p on (p.id=pm.project_id) |]
     <> accessibleMembership
-    -- Refuse a session that has outlived its absolute TTL, or whose user is deactivated or
-    -- deleted: previously a session never expired and a deactivated/removed user kept access
-    -- until they happened to log out.
+    -- Refuse a session idle past its TTL, or whose user is deactivated or deleted.
     <> [HI.sql|
         where ps.id=#{sessionId}
           AND u.active AND u.deleted_at IS NULL
-          AND ps.created_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+          AND ps.updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
+
+
+-- | Why a session that 'getPersistentSession' refused no longer resolves, if it still exists.
+data SessionLapse = SessionIdle | SessionUserInactive
+  deriving stock (Eq, Show)
+
+
+sessionLapse :: DB es => PersistentSessionId -> Eff es (Maybe SessionLapse)
+sessionLapse sessionId =
+  fmap (\(HI.OneColumn inactive) -> bool SessionIdle SessionUserInactive inactive)
+    <$> EHasql.interpOne
+      [HI.sql| SELECT NOT u.active OR u.deleted_at IS NOT NULL FROM users.persistent_sessions ps JOIN users.users u ON u.id = ps.user_id
+        WHERE ps.id = #{sessionId} AND (NOT u.active OR u.deleted_at IS NOT NULL OR ps.updated_at <= now() - make_interval(days => #{sessionMaxAgeDays}::int)) |]
 
 
 getSession :: EffReader.Reader (Headers '[Header "Set-Cookie" SetCookie] Session) :> es => Eff es Session
