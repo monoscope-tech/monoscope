@@ -59,7 +59,7 @@ spec = around withTestResources do
   it "projects: listed, updated (the demo only by sudo), role-gated, members-only, deleted - stopping ingest and alerts" \tr -> do
     let ownPid = UUIDId $ UUID.fromWords 0x12345678 0x9abcdef0 0x12345678 0x9abcdef0 -- the session's own project (testSessionHeader)
         listed = call tr Pages.listProjectsGetH <&> \pg -> let (ps, _, _) = pg.unwrap.content in V.toList ps
-        form t = Pages.CreateProjectForm{title = t, description = "Test Description2", emails = ["test@monoscope.tech"], permissions = [PAdmin], timeZone = "Africa/Accra", endpointAlerts = Nothing, errorAlerts = Nothing}
+        form t = Pages.CreateProjectForm{title = t, description = "Test Description2", emails = ["test@monoscope.tech"], permissions = [PAdmin], timeZone = "Africa/Accra", endpointAlerts = Nothing, errorAlerts = Nothing, requireBoundPubsub = Nothing}
         nonSudo = tr{trSessAndHeader = tr.trSessAndHeader <&> field @"user" . field @"isSudo" .~ False}
         title = (.title) <$> projectOf tr testPid
     map (.id) <$> listed >>= (`shouldMatchList` [testPid, ownPid])
@@ -75,6 +75,15 @@ spec = around withTestResources do
     (updated.unwrapCreateProjectResp <&> \r -> (r.form.title, r.form.description)) `shouldBe` Just ("Test Project CI2", "Test Description2")
     ps <- listed
     [(p.title, p.description, p.paymentPlan, p.timeZone) | p <- ps, p.id == testPid] `shouldBe` [("Test Project CI2", "Test Description2", "GraduatedPricing", "Africa/Accra")]
+    -- projectSettings_editorSave_keepsPubsubKeyBinding: the toggle is admin-only, so an editor's
+    -- save (whose form never carries it) must not clear it.
+    let requiresKey = (.requireBoundPubsub) <$> projectOf tr testPid
+    call tr (Pages.createProjectPostH testPid $ form "Test Project CI2" & field @"requireBoundPubsub" .~ Just "on") >>= (`shouldSatisfy` T.isInfixOf "requireBoundPubsub" . renderT)
+    requiresKey `shouldReturn` True
+    setRole tr testPid PEdit
+    call tr (Pages.createProjectPostH testPid $ form "Test Project CI2") >>= (`shouldNotSatisfy` T.isInfixOf "requireBoundPubsub" . renderT)
+    requiresKey `shouldReturn` True
+    setRole tr testPid PAdmin
 
     -- Viewers change nothing; editors cannot delete; deletion is admin-only, and an explicit
     -- role binds sudo users too (sudo only stands in for a missing membership).

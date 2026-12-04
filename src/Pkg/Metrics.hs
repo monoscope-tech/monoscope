@@ -40,6 +40,8 @@ module Pkg.Metrics (
   freeTierSampledOut,
   unkeyedProjectRefused,
   inactiveProjectDropped,
+  pubsubCredentialMismatch,
+  pubsubUnbound,
   deadIdentityDropped,
   apiKeyMalformedRefused,
   apiKeyMissNotCached,
@@ -358,6 +360,18 @@ unkeyedProjectRefused = mkCounter "monoscope.ingest.unkeyed_project.refused" Not
 inactiveProjectDropped :: Counter Int64
 inactiveProjectDropped = mkCounter "monoscope.ingest.inactive_project.dropped" Nothing
 {-# NOINLINE inactiveProjectDropped #-}
+
+
+-- | Pub/Sub messages dropped because their x-api-key attribute does not resolve to the project their body names.
+pubsubCredentialMismatch :: Counter Int64
+pubsubCredentialMismatch = mkCounter "monoscope.ingest.pubsub.credential_mismatch" Nothing
+{-# NOINLINE pubsubCredentialMismatch #-}
+
+
+-- | Pub/Sub messages with no x-api-key attribute; @refused@ marks those whose project requires one.
+pubsubUnbound :: Counter Int64
+pubsubUnbound = mkCounter "monoscope.ingest.pubsub.unbound" Nothing
+{-# NOINLINE pubsubUnbound #-}
 
 
 -- | DLQ messages whose every API key re-read as unknown, revoked, or on a deleted project on

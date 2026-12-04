@@ -381,7 +381,7 @@ spec = around withTestResources do
         yes = Just "on"
     (title, description, timeZone, toggles) <- settings
     (title /= "", description, timeZone, toggles) `shouldBe` (True, "", "", (yes, yes))
-    _ <- testServant tr $ CreateProject.createProjectPostH pid CreateProject.CreateProjectForm{title = "ACME Corp", description = "", emails = [], permissions = [], timeZone = "America/New_York", errorAlerts = yes, endpointAlerts = yes}
+    _ <- testServant tr $ CreateProject.createProjectPostH pid CreateProject.CreateProjectForm{title = "ACME Corp", description = "", emails = [], permissions = [], timeZone = "America/New_York", errorAlerts = yes, endpointAlerts = yes, requireBoundPubsub = Nothing}
     settings `shouldReturn` ("ACME Corp", "", "America/New_York", (yes, yes))
     CreateProject.ManageMembersGet (PageCtx _ (_, members, _, _, _)) <- call tr $ CreateProject.manageMembersGetH pid
     V.length members `shouldBe` 1

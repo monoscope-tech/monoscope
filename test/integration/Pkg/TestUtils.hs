@@ -1629,7 +1629,7 @@ drainExtractionWorker TestResources{..} = do
 
 processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString)] -> IO ()
 processMessagesAndBackgroundJobs tr@TestResources{..} msgs = do
-  _ <- runTestBg frozenTime tr $ ProcessMessage.processMessages msgs HM.empty
+  _ <- runTestBg frozenTime tr $ ProcessMessage.processMessages [(a, m, Nothing) | (a, m) <- msgs] HM.empty
   drainExtractionWorker tr
   void $ runAllBackgroundJobs frozenTime trATCtx
 

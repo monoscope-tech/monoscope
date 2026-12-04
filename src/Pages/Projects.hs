@@ -249,6 +249,7 @@ data CreateProjectForm = CreateProjectForm
   , timeZone :: Text
   , errorAlerts :: Maybe Text
   , endpointAlerts :: Maybe Text
+  , requireBoundPubsub :: Maybe Text
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (Default, FromForm)
@@ -1447,6 +1448,7 @@ data CreateProjectResp = CreateProjectResp
   , form :: CreateProjectForm
   , formError :: CreateProjectFormError
   , pro :: Projects.Project
+  , isAdmin :: Bool
   }
   deriving stock (Generic, Show)
 
@@ -1463,8 +1465,8 @@ instance HasField "unwrapCreateProjectResp" CreateProject (Maybe CreateProjectRe
 
 
 instance ToHtml CreateProject where
-  toHtml (CreateProject (PageCtx bwconf (_, pid, _, _, _, prf, _, _))) = toHtml $ PageCtx bwconf $ createProjectBody pid prf
-  toHtml (ProjectPost cpr) = toHtml $ createProjectBody cpr.pid cpr.form
+  toHtml (CreateProject (PageCtx bwconf (_, pid, _, _, isAdmin, prf, _, _))) = toHtml $ PageCtx bwconf $ createProjectBody pid isAdmin prf
+  toHtml (ProjectPost cpr) = toHtml $ createProjectBody cpr.pid cpr.isAdmin cpr.form
   toHtmlRaw = toHtml
 
 
@@ -1482,10 +1484,12 @@ projectSettingsGetH pid = do
           , timeZone = project.timeZone
           , errorAlerts = onFlag project.errorAlerts
           , endpointAlerts = onFlag project.endpointAlerts
+          , requireBoundPubsub = onFlag project.requireBoundPubsub
           }
 
   let bwconf = bw{pageTitle = "Project", isSettingsPage = True}
-  addRespHeaders $ CreateProject $ PageCtx bwconf (sess.persistentSession, pid, appCtx.config, project.paymentPlan, True, createProj, def @CreateProjectFormError, project)
+  isAdmin <- (== Just ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
+  addRespHeaders $ CreateProject $ PageCtx bwconf (sess.persistentSession, pid, appCtx.config, project.paymentPlan, isAdmin, createProj, def @CreateProjectFormError, project)
 
 
 data ProjectDeleted = ProjectDeleted
@@ -1524,9 +1528,11 @@ createProjectPostH pid createP = do
   (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
   validationRes <- validateM createProjectFormV createP
+  -- Only an admin sees the key-binding toggle, so only an admin's save may change it.
+  isAdmin <- (== Just ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
   case validationRes of
-    Right cpe -> addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid appCtx.config "" createP cpe project)
-    Left cp -> processProjectPostForm cp pid
+    Right cpe -> addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid appCtx.config "" createP cpe project isAdmin)
+    Left cp -> processProjectPostForm isAdmin cp pid
 
 
 data SubAttributes = SubAttributes
@@ -1642,8 +1648,8 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
       else PricingSaved <$ addTriggerEvent "closeModal" ""
 
 
-processProjectPostForm :: Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
-processProjectPostForm cpRaw pid = do
+processProjectPostForm :: Bool -> Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
+processProjectPostForm isAdmin cpRaw pid = do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
   (sess, project) <- Projects.sessionAndProject pid
@@ -1653,13 +1659,14 @@ processProjectPostForm cpRaw pid = do
     then addErrorToast "Can't perform this action on the demo project" Nothing
     else do
       _ <- Projects.updateProject (createProjectFormToModel pid project.subId project.firstSubItemId project.orderId project.paymentPlan cp)
+      when isAdmin $ Projects.setRequireBoundPubsub pid (isJust cp.requireBoundPubsub)
       Projects.logAuditS pid Projects.AEProjectUpdated sess Nothing
       addSuccessToast "Updated Project successfully" Nothing
-  addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid envCfg "" cp (def @CreateProjectFormError) project)
+  addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid envCfg "" cp (def @CreateProjectFormError) project isAdmin)
 
 
-createProjectBody :: Projects.ProjectId -> CreateProjectForm -> Html ()
-createProjectBody pid cp = do
+createProjectBody :: Projects.ProjectId -> Bool -> CreateProjectForm -> Html ()
+createProjectBody pid isAdmin cp = do
   settingsSection_ do
     settingsH2_ "Project Settings"
 
@@ -1682,6 +1689,12 @@ createProjectBody pid cp = do
         -- Alert configuration
         div_ [class_ "border-t border-strokeWeak pt-1"]
           $ alertConfiguration pid cp
+
+        when isAdmin
+          $ div_ [class_ "border-t border-strokeWeak pt-4"]
+          $ toggleRow_ "requireBoundPubsub" "Require API key on Pub/Sub messages" "Accept request logs published through Pub/Sub only when the message carries this project's API key. Turn on once every SDK sending to this project is updated."
+          $ name_ "requireBoundPubsub"
+          : [checked_ | isJust cp.requireBoundPubsub]
 
         -- Save button: muted until form is dirty
         div_ [class_ "flex justify-end pt-2"] do
