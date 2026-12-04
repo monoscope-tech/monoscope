@@ -20,7 +20,7 @@ pick for that change:
 | A static visual (label, icon, badge, menu entry, modal field) | Stills only, no video, cropped to the part that changed |
 | Layout or responsive behaviour | One still per width, plus a printed dump of the measured boxes (`boundingBox()` of each column or card) |
 | An HTTP endpoint, redirect, auth or header | `run 'curl -si …'` steps, a `# comment` on each saying what it sends |
-| Stored data or a migration | `run "psql -h /tmp -U postgres -d monoscope -c 'select …'"` before and after, on rows that existed before the change |
+| Stored data or a migration | `run "psql \"$DATABASE_URL\" -c 'select …'"` before and after, on rows that existed before the change |
 | A background job, worker or engine | A scenario script printing `== 1. case` headings and each resulting state |
 | Telemetry | The emitted span or log, printed with only the attributes the claim is about |
 
@@ -37,111 +37,77 @@ run at all is blocked, one you chose not to test is skipped, each with the reaso
 
 ## Haskell changes
 
-A cold build of this repository takes over an hour, so never build it from scratch in a proof. The
-review starts from a prepared workspace, whose `dist-newstyle` already holds the base's build, so
-one focused test, a doctest or `monoscope-app --server` compiles only what changed. If the workspace
-was not prepared (`dist-newstyle` is missing), mark the claim unverified and say which test would
-prove it.
+This repository takes the same path as every other: the prepared workspace ran `prepare.sh`, which
+installed Node 22 from `.nvmrc`, ran `npm ci` (and `npm run build` in `web-components/`), `make css`,
+and `cabal build all` with tests, so `dist-newstyle` holds the base's build and one focused test
+recompiles only what changed. A cold build takes over an hour; if `dist-newstyle` is missing, mark
+the claim unverified and say which test would prove it.
 
-Prove a server-side behaviour with the integration test the pull request adds, as the command (no
-setup): `monoscope-app --test 'supersededReview_'`. It builds the frontend the server's Template
-Haskell reads, copies in the git-pinned dependency sources, and runs the matching tests offline
-from the workspace's warm build. A match with no tests fails, so the base, which lacks the new test,
-fails. A bare `cabal build` or `cabal test` skips the first two steps and fails before any test runs
-(on #1021: a missing Vite manifest, then a missing `hasql-interpolate` source).
+Prove a pure behaviour with the doctest or unit test the pull request adds, as the command (no setup):
+`run "cabal test unit-tests --test-options='--match \"splitReplayPayload\" --fail-on=empty'"`;
+`--fail-on=empty` makes the base, which lacks the new test, fail.
+
+Integration tests and the running server need TimescaleDB with `timescaledb_toolkit` (migration 0001)
+and TimeFusion (`TIMEFUSION_PG_URL`), which `proof-service` does not provide yet. Report claims that
+need them as blocked, naming the test that would prove them.
 
 ## UI changes
 
-Setup (unrecorded; it links and writes gitignored paths only), once per VM:
+Setup (unrecorded; it writes only under /tmp and the agent's home), once the services above exist:
 
 ```bash
-monoscope-app            # frontend only (web-components/, static/): about ten seconds
-monoscope-app --server   # also src/ (Lucid pages, handlers, migrations): about two minutes
+db=$(proof-service start postgres)
+psql "$db" -c 'create database monoscope'
+server=$(cabal list-bin exe:monoscope-server | tail -n 1)
+(DATABASE_URL="${db%/postgres}/monoscope" TIMEFUSION_PG_URL="${db%/postgres}/monoscope" PORT=8080 ENVIRONMENT=DEV \
+  MIGRATE_AND_INITIALIZE_ON_START=True SHOW_DEMO_PROJECT=True ENABLE_BACKGROUND_JOBS=False ENABLE_KAFKA_SERVICE=False \
+  ENABLE_PUBSUB_SERVICE=False ENABLE_OTLP_GRPC_SERVICE=False API_KEY_ENCRYPTION_SECRET_KEY=monoscope123456monoscope12345678 \
+  "$server" > /tmp/monoscope.log 2>&1 &)
+curl -sf -o /dev/null --retry 300 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/ping
+mkdir -p /tmp/proof/sessions && echo http://127.0.0.1:8080 > /tmp/proof/app-url
 ```
 
-Plain `monoscope-app` swaps this checkout's frontend into a recent production build of the server.
-`--server` builds this checkout's server too, starting from the workspace's build of the base, so
-it compiles only what the pull request changed, and applies the pull request's new migrations. Use
-it whenever the change touches `src/`, in record_proof's setup: building the server needs the check
-VM's memory, not the agent's. Both start the app on `http://127.0.0.1:8080` against a
-migrated Postgres and return once sample traffic is flowing: an hour of history from four services,
-then a few requests a second, so Live Tail streams. The demo project at
-`/p/00000000-0000-0000-0000-000000000000/` needs no login.
+`cabal build exe:monoscope-server` first when the change touches `src/`; it starts from the
+workspace's build. For roles, insert a user and a `users.persistent_sessions` row the way the
+integration tests' helpers do and write the cookie line to `/tmp/proof/sessions/<role>`; the demo
+project at `/p/00000000-0000-0000-0000-000000000000/` needs no login. Finish with `proof-browser smoke`.
 
-Chromium and Playwright are preinstalled; never run `playwright install` (its browser cache is
-read-only, so it fails the setup).
-
-Command: write the Playwright script into `web-components/` (so `playwright` resolves; the file is
-untracked) with a quoted heredoc, so nothing in it needs escaping, then run it. Record the whole
-window, sidebar included, at 1280x800, with `deviceScaleFactor: 2` so stills are sharp. The host
-draws a browser window around the recording from `page.tsv` (title and URL), and the dot below shows
-where each click lands:
+Command: write the proof script to /tmp with a quoted heredoc, so nothing in it needs escaping, and
+run it with `proof-browser`. It records the whole window at 1280x800 and `deviceScaleFactor` 2, and
+writes the stills, video, chapters and page title the review shows; see
+`impact-review-worker/proof-kit/README.md` for what it writes and its exit codes.
 
 ```bash
-cd web-components && cat > proof.mjs <<'JS'
-import { chromium } from 'playwright';
-import { writeFileSync } from 'node:fs';
-const out = process.env.PROOF_MEDIA, t0 = Date.now(), chapters = [];
-const step = (label) => { chapters.push(((Date.now() - t0) / 1000).toFixed(1) + '\t' + label); console.log('== ' + label); };
-const browser = await chromium.launch();
-const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
-await context.addInitScript(() => addEventListener('DOMContentLoaded', () => {
-  const dot = document.documentElement.appendChild(document.createElement('div'));
-  dot.style.cssText = 'position:fixed;z-index:2147483647;left:-40px;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:#2f6fedaa;border:2px solid #fff;pointer-events:none;transition:scale .1s';
-  addEventListener('mousemove', (e) => { dot.style.left = e.clientX + 'px'; dot.style.top = e.clientY + 'px'; }, true);
-  addEventListener('mousedown', () => { dot.style.scale = '.6'; }, true);
-  addEventListener('mouseup', () => { dot.style.scale = ''; }, true);
-}));
-const page = await context.newPage();
-await page.goto('http://127.0.0.1:8080/p/00000000-0000-0000-0000-000000000000/log_explorer');
-writeFileSync(`${out}/page.tsv`, `${await page.title()}\t${page.url().replace(/^https?:\/\//, '')}\n`);
-step('Open Live Tail');
-await page.getByRole('link', { name: 'Live Tail' }).click();
-await page.waitForTimeout(2000);
-await page.getByRole('button', { name: 'Clear' }).locator('..').screenshot({ path: `${out}/Live Tail toolbar.png` });
-// …the steps that show the change, each behind step('…'), then an assertion that exits 1 on the base.
-await context.close(); await browser.close();
-writeFileSync(`${out}/chapters.tsv`, chapters.join('\n') + '\n');
+cat > /tmp/proof.mjs <<'JS'
+export default async ({ page, shot, chapter, check }) => {
+  await page.goto('/p/00000000-0000-0000-0000-000000000000/log_explorer');
+  chapter('Open Live Tail');
+  await page.getByRole('link', { name: 'Live Tail' }).click();
+  await page.waitForTimeout(2000);
+  await shot('Live Tail toolbar', page.getByRole('button', { name: 'Clear' }).locator('..'));
+  const clear = await page.getByRole('button', { name: 'Clear' }).boundingBox();
+  const pause = await page.getByRole('button', { name: /Pause|Resume/ }).boundingBox();
+  check('Clear sits on the toolbar row', Math.abs(clear.y - pause.y) <= 4);
+};
 JS
-node proof.mjs
+proof-browser run /tmp/proof.mjs          # --as admin to sign in first
 ```
 
-Locate controls by role and wait for them before asserting, and assert on what the user sees, so
-the base recording fails and the head passes. Set `page.setDefaultTimeout(5000)` so a wrong locator
-fails in seconds, and on failure print `await page.locator('body').ariaSnapshot()` before exiting:
-the next attempt then sees the controls the page has. Fields inside a collapsed section, tab or modal
-are hidden until you open it, and the sidebar repeats many links, so scope a locator to its region
-(`page.getByRole('main').getByRole('link', { name: 'Topics' })`).
+Locate controls by role and assert on what the user sees, so the base fails and the head passes. A
+thrown error prints the page's ARIA snapshot, so the next attempt sees the controls the page has.
+Fields inside a collapsed section, tab or modal are hidden until you open it, and the sidebar repeats
+many links, so scope a locator to its region (`page.getByRole('main').getByRole('link', …)`).
 
-```js
-const clear = page.getByRole('button', { name: 'Clear' }), pause = page.getByRole('button', { name: /Pause|Resume/ });
-await clear.waitFor();
-const [c, p] = [await clear.boundingBox(), await pause.boundingBox()];
-if (Math.abs(c.y - p.y) > 4) { console.log('Clear wrapped onto its own row'); process.exit(1); }
-```
+Pace the recording like a demo: hold about two seconds on each state worth seeing, and chapter only
+the steps a user would take. Aim for 10 to 30 seconds. The comment's preview plays about six seconds
+from the last chapter, so make the last chapter the step whose result proves the claim.
 
-The recording is the first thing a reviewer sees, so pace it like a demo: hold about two seconds on
-each state worth seeing (`await page.waitForTimeout(2000)`), and chapter only the steps a user would
-take, never setup or teardown. Aim for 10 to 30 seconds. Each chapter is captioned in the video as it
-plays, so word it as the step ("End the survey"). The comment's preview plays about six seconds from
-the last chapter, so make the last chapter the step whose result proves the claim, and hold on that
-result.
+Name stills for what they frame (`Survey menu`), never for the outcome you expect, and take each with
+the same locator on both sides: the comment pairs base and head stills by name. Frame the component
+that changed with enough around it to place it: for a label, its toolbar or form row; for a menu item,
+the open menu. `shot` refuses a frame under 240 CSS pixels wide.
 
-Skip the video when nothing moves: for a static visual change, take the stills and close the context
-without `recordVideo`.
-
-Write `chapters.tsv` and close the context before any `process.exit`, or the video is lost. The same
-script records both sides, and the comment pairs the merge-base and pull-request stills by file name,
-so name screenshots for what they frame (`Survey menu.png`), never for the outcome you expect, and take
-each with the same locator on both sides (`locator.screenshot()`; a `clip` rectangle drifts when the
-change moves things). Frame the component that changed with enough around it to place it, never the
-changed element alone: for a label, the toolbar or form row it sits in; for a menu item, the open menu
-and its row; for a badge, the card. Locate that container (`page.getByRole('button', { name: 'Clear'
-}).locator('..')`, or the nearest landmark) and screenshot it. A still under 240 pixels wide (480 at
-device pixel ratio 2) shows a word, not where it sits, and record_proof asks you to retake it. Show the
-whole page only when the claim is about the page.
-
-For a state the sample traffic cannot produce, `web-components/bench/` mounts one component on
-synthetic data without the server (`cd web-components && npx vite --config
-bench/live-tail.vite.config.ts --port 3098`). It has no sidebar, so subtract the app's sidebar from
-the viewport to match a window width.
+For a state the app cannot produce, `web-components/bench/` mounts one component on synthetic data
+without the server (`cd web-components && npx vite --config bench/live-tail.vite.config.ts --port
+3098`, then that URL in `/tmp/proof/app-url`). It has no sidebar, so subtract the app's sidebar from
+`--width` to match a window width.

@@ -112,6 +112,8 @@ Every queued review also queues `PrepareReviewWorkspace` in `background_jobs_lon
 
 `record_proof` takes an optional `setup` script. It runs before the recording and is not recorded: build and start the app, migrate, seed, and wait for it. The proof fails if the setup moves the commit or changes a tracked file, so the recording always shows the revision under review. When a proof's head recording succeeds, the host stores that setup as the repository's recipe (`projects.pr_review_proof_recipes`). The next review's prompt carries it verbatim, and the agent passes it back unchanged. Each proof logs whether its setup was reused, changed or absent, which measures how deterministic proofs are.
 
+Setups use the guest's [proof kit](../impact-review-worker/proof-kit/README.md), the same for every repository: `proof-service start postgres` and other services installed on demand through mise, `proof-stub` for Auth0, WorkOS, Stripe and Firebase, and `proof-browser` for UI proofs and for `proof-browser smoke`, which checks each saved login in a real browser.
+
 ## Prepare a project workspace
 
 Use a private request containing `projectId`, a credential-free `repository` and its exact `base` revision.
@@ -125,7 +127,7 @@ monoscope workspace prepare \
   --cache /private/agent-cache --bridge /path/to/impact-review-worker/sandbox.mjs
 ```
 
-Set `IMPACT_REVIEW_PREPARE_SCRIPT` and `IMPACT_REVIEW_CACHE_DIR` to those same inputs on the worker. The worker image sets both: `impact-review-worker/prepare.sh` detects the stack (Monoscope's frontend and server, other cabal projects, Cargo, Go) and builds what it can offline, so a stack it cannot build simply starts cold. Workspace builds and checks run in 4-CPU, 6 GB VMs, so the worker image sets `IMPACT_REVIEW_VM_SLOTS=4,2,1` (about 22 GB of VMs) and its container gets 32 GB.
+Set `IMPACT_REVIEW_PREPARE_SCRIPT` and `IMPACT_REVIEW_CACHE_DIR` to those same inputs on the worker. The worker image sets both: `impact-review-worker/prepare.sh` builds every repository the same way, Monoscope's included: the toolchains it pins through mise, every lockfile's packages, cabal, Cargo, Go and Python, so a stack it cannot build simply starts cold. Workspace builds and checks run in 4-CPU, 6 GB VMs, so the worker image sets `IMPACT_REVIEW_VM_SLOTS=4,2,1` (about 22 GB of VMs) and its container gets 32 GB.
 For explicit dependencies, add `--dependencies /private/dependencies.tar` and set `IMPACT_REVIEW_DEPENDENCY_ARCHIVE`.
 A configured archive requires a matching prepared workspace; a miss stops before inference.
 Checkpoint identity binds the project, repository, base, image, script and dependency bytes.
@@ -244,6 +246,6 @@ Production runs the worker as the `monoscope-impact-worker` systemd unit on the 
 
 Run regular server mode because `CONSUMER_ONLY=True` skips odd-jobs. Dedicated job routing remains a follow-up. The runtime receives no Docker socket. Guest creation is a trusted operator build step; repository agents use the offline VM and approved tools.
 
-**Refreshing the guest.** `make deploy-worker` fingerprints the files that define the browser guest's toolchains and dependencies (`GUEST_INPUTS` in `scripts/ci/ci.sh`: lockfiles, cabal files, `Dockerfile.browser`, `build-guest.mjs`, `monoscope-app.sh`). When that differs from `/srv/monoscope/guest.inputs`, the worker rebuilds the guest in the transient unit `monoscope-guest-rebuild` against the deployed server image, swaps it in as `/srv/monoscope/guest`, keeps the old one as `guest.prev` (mounted at `/guest.prev`, so runs pinned to the old build still resolve it), and restarts once no review runs. `guest.inputs` is written only after a swap, so a failed build retries on every deploy: read `journalctl -u monoscope-guest-rebuild`. Checkpoints are keyed by guest build, so each repository's next workspace build after a swap is cold. A bare minimal guest supports shell investigation; repositories needing GHC, Node or the Monoscope CLI need a prepared dependency profile.
+**Refreshing the guest.** `make deploy-worker` fingerprints the files that define the browser guest's toolchains and dependencies (`GUEST_INPUTS` in `scripts/ci/ci.sh`: the cabal files behind its seed store, `Dockerfile.browser`, `build-guest.mjs`, `proof-kit/`). When that differs from `/srv/monoscope/guest.inputs`, the worker rebuilds the guest in the transient unit `monoscope-guest-rebuild`, swaps it in as `/srv/monoscope/guest`, keeps the old one as `guest.prev` (mounted at `/guest.prev`, so runs pinned to the old build still resolve it), and restarts once no review runs. `guest.inputs` is written only after a swap, so a failed build retries on every deploy: read `journalctl -u monoscope-guest-rebuild`. Checkpoints are keyed by guest build, so each repository's next workspace build after a swap is cold. A bare minimal guest supports shell investigation; repositories needing GHC, Node or the Monoscope CLI need a prepared dependency profile.
 
 Current verification and limits are recorded in the [consolidated review](reviews/2026-11-01-agent-cross-module-review.md). Building this target does not deploy it.
