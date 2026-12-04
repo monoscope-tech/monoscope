@@ -54,6 +54,8 @@ module Models.Projects.ImpactReviews (
   proofEnvironments,
   setCheckShape,
   parseTestCredentials,
+  CredentialsError (..),
+  credentialsErrorText,
   setTestCredentials,
   testCredentials,
   RecordedCheck (..),
@@ -113,7 +115,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids (ProjectId)
 import Models.Projects.AgentUsage (ProjectUsage (..), UsageCost (..), UsageTotals (..), customerUsage)
 import Models.Projects.AgentUsage qualified as Usage
-import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
+import Models.Projects.ProjectApiKeys (SecretError, decryptSecret, encryptSecret)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.Git qualified as Git
 import Relude hiding (Down)
@@ -730,24 +732,36 @@ proofEnvironments pid =
 --
 -- >>> parseTestCredentials "STRIPE_KEY=sk_test_1\n\n AUTH0_DOMAIN = dev.example.com\n"
 -- Right [("STRIPE_KEY","sk_test_1"),("AUTH0_DOMAIN","dev.example.com")]
--- >>> map parseTestCredentials ["lower=1", "KEY", T.unlines (replicate 21 "A=1")]
+-- >>> map (first credentialsErrorText . parseTestCredentials) ["lower=1", "KEY", T.unlines (replicate 21 "A=1")]
 -- [Left "Line 1: use KEY=value with an upper-case variable name",Left "Line 1: use KEY=value with an upper-case variable name",Left "Enter at most 20 credentials"]
-parseTestCredentials :: Text -> Either Text [(Text, Text)]
+parseTestCredentials :: Text -> Either CredentialsError [(Text, Text)]
 parseTestCredentials raw = do
-  pairs <- traverse line $ filter (not . T.null . T.strip . snd) $ zip [1 :: Int ..] $ lines raw
-  if length pairs > 20 then Left "Enter at most 20 credentials" else Right pairs
+  pairs <- traverse line $ filter (not . T.null . T.strip . snd) $ zip [1 ..] $ lines raw
+  if length pairs > 20 then Left TooManyCredentials else Right pairs
   where
     line (n, text) = case T.breakOn "=" text of
       (key, value)
         | Just v <- T.stripPrefix "=" value, let k = T.strip key, T.all (\c -> isAsciiUpper c || isDigit c || c == '_') k, maybe False (not . isDigit . fst) (T.uncons k), T.length v <= 4096 -> Right (k, T.strip v)
-      _ -> Left $ "Line " <> show n <> ": use KEY=value with an upper-case variable name"
+      _ -> Left $ MalformedLine n
+
+
+data CredentialsError = MalformedLine Int | TooManyCredentials | Unsealable SecretError | Unreadable Text
+  deriving stock (Eq, Show)
+
+
+credentialsErrorText :: CredentialsError -> Text
+credentialsErrorText = \case
+  MalformedLine n -> "Line " <> show n <> ": use KEY=value with an upper-case variable name"
+  TooManyCredentials -> "Enter at most 20 credentials"
+  Unsealable err -> "Credentials could not be encrypted: " <> show err
+  Unreadable err -> "Saved credentials could not be decrypted: " <> err
 
 
 -- | Replaces a repository's test credentials; 'Nothing' removes them.
-setTestCredentials :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Text -> Text -> Maybe [(Text, Text)] -> Eff es (Either Text ())
+setTestCredentials :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Text -> Text -> Maybe [(Text, Text)] -> Eff es (Either CredentialsError ())
 setTestCredentials key pid owner repo credentials =
   sequence <$> traverse (encryptSecret key . toStrict . AE.encode) credentials >>= \case
-    Left err -> pure $ Left $ show err
+    Left err -> pure $ Left $ Unsealable err
     Right sealed ->
       Right
         <$> Hasql.interpExecute_
@@ -755,10 +769,12 @@ setTestCredentials key pid owner repo credentials =
           ON CONFLICT (project_id, owner, repo) DO UPDATE SET test_credentials = EXCLUDED.test_credentials|]
 
 
-testCredentials :: DB es => ByteString -> ProjectId -> Text -> Text -> Eff es (Either Text [(Text, Text)])
+testCredentials :: DB es => ByteString -> ProjectId -> Text -> Text -> Eff es (Either CredentialsError [(Text, Text)])
 testCredentials key pid owner repo =
-  maybe (Right []) (\(HI.OneColumn sealed) -> maybe (Right []) (\s -> first show (decryptSecret key s) >>= first toText . AE.eitherDecodeStrict) sealed)
+  maybe (Right []) open . (>>= HI.getOneColumn)
     <$> Hasql.interpOne [HI.sql|SELECT test_credentials FROM projects.pr_review_environments WHERE project_id = #{pid} AND owner = lower(#{owner}) AND repo = lower(#{repo})|]
+  where
+    open sealed = first (Unreadable . show) (decryptSecret key sealed) >>= first (Unreadable . toText) . AE.eitherDecodeStrict
 
 
 setCheckShape :: DB es => ProjectId -> Text -> Text -> Workspace.VmShape -> Eff es ()

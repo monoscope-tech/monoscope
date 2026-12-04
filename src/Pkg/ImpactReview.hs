@@ -848,7 +848,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
             shape <- Reviews.checkShape run.projectId run.owner run.repo
             credentials <-
               Reviews.testCredentials (encodeUtf8 cfg.apiKeyEncryptionSecretKey) run.projectId run.owner run.repo
-                >>= either (\err -> [] <$ Log.logAttention "Repository test credentials could not be decrypted; proofs run without them" (run.id, err)) pure
+                >>= either (\err -> [] <$ Log.logAttention "Repository test credentials could not be read; proofs run without them" (run.id, Reviews.credentialsErrorText err)) pure
             let recordedProofs :: DB es' => Eff es' [ProofLink]
                 recordedProofs = map (proofLink ctx run) <$> Reviews.proofSides run attemptId
             (answer, memory) <-
