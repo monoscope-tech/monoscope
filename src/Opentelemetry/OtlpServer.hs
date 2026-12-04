@@ -269,7 +269,7 @@ ingestOtelRecords appCtx caches records = do
   -- (Kafka, Pub/Sub, direct OTLP gRPC/HTTP) goes through here: when the direct path lacked
   -- this hook, Live Tail was silently dead in queue-less deployments.
   fanOutToLiveTail appCtx $ Telemetry.redactOtelSpan <$> minted
-  Telemetry.insertAndHandOff appCtx.hasqlTimefusionUsesPgTypes appCtx.extractionWorker caches minted
+  Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker caches minted
 
 
 -- | Hand each project's records to its active Live Tail subscriptions.
@@ -403,7 +403,7 @@ processList msgs !attrs =
             )
             ( \caches perMsg ->
                 checkpoint "processList:metrics:bulkInsert"
-                  $ Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.hasqlTimefusionUsesPgTypes
+                  $ Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes
                   . Telemetry.mintMetricIds
                   =<< sampleMetrics caches (concatRecs perMsg)
             )
@@ -1496,7 +1496,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
         , metricName = mName
         , metricDescription = mDesc
         , metricUnit = mUnit
-        , timestamp = validTime
+        , timestamp = fallbackTime
         , metricTime = validTime
         , startTimestamp = startTime
         , resource = res
@@ -1727,7 +1727,7 @@ processMetricsRequest metadataApiKey req = do
 
       unless (null metricRecords) do
         records <- Telemetry.mintMetricIds <$> sampleMetrics projectCaches (V.fromList metricRecords)
-        Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.hasqlTimefusionUsesPgTypes records >>= throwOnWriteFailure
+        Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes records >>= throwOnWriteFailure
         Log.logTrace
           "Metrics: Successfully inserted metrics into database"
           (AE.object ["inserted_count" AE..= V.length records])

@@ -158,7 +158,7 @@ processMessages msgs attrs =
       Nothing -> pure (Right ())
       Just (projectCaches, paired) ->
         Metrics.timed Metrics.ingestWriteHist []
-          . Telemetry.insertAndHandOff appCtx.hasqlTimefusionUsesPgTypes appCtx.extractionWorker projectCaches
+          . Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker projectCaches
           . stampHashesAtIngest projectCaches
           =<< sampleSpans projectCaches (V.map (\(_, _, s) -> s) paired)
 

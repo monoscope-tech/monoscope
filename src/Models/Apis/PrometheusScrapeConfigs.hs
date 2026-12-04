@@ -316,7 +316,7 @@ ingestScrapedBody cfg now body = do
   let (finite, nonFinite) = partition Prom.isFiniteSample (Prom.parsePrometheus (decodeUtf8 body))
       records = V.fromList (sampleToMetricRecord cfg now <$> finite)
   unless (null nonFinite) $ Log.logInfo "Prometheus scrape dropped non-finite samples" (AE.object ["config_id" AE..= cfg.id.toText, "dropped" AE..= length nonFinite])
-  Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.hasqlTimefusionUsesPgTypes records >>= \case
+  Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes records >>= \case
     Left failure -> throwIO failure
     Right () -> pure (V.length records)
 

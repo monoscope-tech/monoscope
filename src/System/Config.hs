@@ -499,7 +499,7 @@ data AuthContext = AuthContext
   , hasqlPool :: OHasql.TracedPool
   , hasqlJobsPool :: OHasql.TracedPool
   , hasqlTimefusionPool :: OHasql.TracedPool
-  , hasqlTimefusionUsesPgTypes :: Bool
+  , timefusionWrite :: Telemetry.TfWrite
   -- ^ Whether the "timefusion" pool actually points at a plain Postgres (tests),
   -- which — like the pg leg — needs id/JSON cast to native uuid/jsonb. Real
   -- TimeFusion rejects those OIDs and coerces bare text→Variant, so prod is False.
@@ -736,6 +736,9 @@ configToEnv config = do
   -- during partial migration falls back to 'flattenedOtelAttributesBuiltin'
   -- so the server still boots.
   liftIO $ introspectAndCacheOtelColumns pool
+  -- Writes stamp `ingested_at` only once TimeFusion has the column; until then an INSERT naming it fails.
+  stampsReceipt <-
+    liftIO $ either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource timefusionPgPool \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
   -- A missing or corrupt GeoIP file must not stop the server booting; errors just go unplaced.
   geoDb <-
     liftIO $ join <$> forM (guarded (not . T.null) config.geoipDbPath) \path ->
@@ -750,7 +753,7 @@ configToEnv config = do
       , hasqlPool
       , hasqlJobsPool
       , hasqlTimefusionPool
-      , hasqlTimefusionUsesPgTypes = False -- prod TF is a real TimeFusion: bare text→Variant
+      , timefusionWrite = Telemetry.TfWrite{pgTypes = False, stampsReceipt} -- prod TF is a real TimeFusion: bare text→Variant
       , httpManager
       , tenantManager
       , scrapeManager
