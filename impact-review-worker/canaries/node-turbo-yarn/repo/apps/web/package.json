@@ -1,0 +1,12 @@
+{
+  "name": "web",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "build": "node --check server.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "mysql2": "3.26.1"
+  }
+}

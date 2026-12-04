@@ -1,0 +1,12 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5,7 +5,7 @@
+ async fn home(State(db): State<Arc<tokio_postgres::Client>>, jar: CookieJar) -> Response {
+     let sid = jar.get("sid").map(|c| c.value().to_owned()).unwrap_or_default();
+     match db.query_opt("select name from sessions where id = $1", &[&sid]).await {
+-        Ok(Some(row)) => Html(format!("<title>Canary</title><main style=\"width:600px\"><h1>Orders</h1><p>Signed in as {}</p></main>", row.get::<_, String>(0))).into_response(),
++        Ok(Some(row)) => Html(format!("<title>Canary</title><main style=\"width:600px\"><h1>Recent orders</h1><p>Signed in as {}</p></main>", row.get::<_, String>(0))).into_response(),
+         _ => Redirect::to("/login").into_response(),
+     }
+ }
