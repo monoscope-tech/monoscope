@@ -1,0 +1,108 @@
+# Proof kit
+
+Installed in the review guest at `/opt/proof-kit`, with `proof-browser`, `proof-service` and
+`proof-stub` linked into `/usr/local/bin`. It runs on its own Node and `node_modules`, so nothing
+resolves from the checkout under review. Guest commands run with a reset environment; the kit sets
+what it needs itself (its Chromium lives at `/opt/proof-kit/browsers`).
+
+## proof-browser
+
+```sh
+proof-browser run proof.mjs [--as admin] [--width 1280]
+proof-browser smoke
+```
+
+`run` imports `proof.mjs`, whose default export receives the kit and imports nothing:
+
+```js
+export default async ({ page, as, shot, chapter, check }) => {
+  await as('member');                         // also: --as member
+  chapter('Open the survey menu');
+  await page.getByRole('button', { name: 'Survey' }).click();
+  await shot('Survey menu', page.getByRole('menu'));
+  check('menu offers End survey', await page.getByRole('menuitem', { name: 'End survey' }).isVisible());
+};
+```
+
+- Headless Chromium, `--font-render-hinting=none`, `deviceScaleFactor` 2, viewport `width`x800,
+  `baseURL` from `/tmp/proof/app-url`, 5 s action timeout, a dot that follows the pointer, and always
+  a video.
+- `as(role)` reads `/tmp/proof/sessions/<role>`: one `Cookie: a=1; b=2` or `Authorization: Bearer …`
+  line, or a bare `name=value` cookie. It applies it to the app's origin only and opens the app URL.
+- `shot(name, locator)` writes `<name>.png` (`locator.screenshot()`); a frame under 240 CSS px wide
+  is not written and counts as a failed check.
+- `chapter(text)` marks a step at the current second of the video.
+- `check(name, ok)` prints `PASS`/`FAIL name`. A thrown error prints the page's ARIA snapshot and
+  counts as a failure.
+
+## Media contract
+
+Written to `$PROOF_MEDIA` (default `/tmp/monoscope-proof-media`), which the host's `proof.sh` reads:
+
+| File | Content |
+| --- | --- |
+| `<name>.png` | Stills; the host keeps the first four (glob order), each up to 2 MiB |
+| `walkthrough.webm` | The video, saved when the context closes (host limit 12 MiB) |
+| `chapters.tsv` | `seconds<TAB>step` per chapter, from the start of the video (host keeps 12) |
+| `page.tsv` | `title<TAB>url` of the last page, URL without its scheme, for the browser frame |
+
+Exit codes, decided after every still and the video are saved: `0` every check passed, `1` a check
+failed or the script threw, `10` Chromium did not launch, `11` `/tmp/proof/app-url` is missing or not
+answering, `12` a session file is missing or the app answered 401 or landed on a login page.
+
+`smoke` opens the app URL as each role in `/tmp/proof/sessions`, saves `/tmp/proof/smoke/<role>.png`
+(outside `$PROOF_MEDIA`, so a setup's smoke never becomes a proof still) and ends with one line:
+`proof-browser-smoke: ok admin,member` or `proof-browser-smoke: failed <code> <reason>`, with the exit
+codes above. No sessions is `12`.
+
+`PROOF_DIR` (default `/tmp/proof`) moves the app URL and sessions, for tests.
+
+## proof-service
+
+```sh
+DATABASE_URL=$(proof-service start postgres)      # postgres://postgres@127.0.0.1:PORT/postgres
+proof-service start postgres@17
+```
+
+Installs through mise, starts on a free port with durability off, waits until the port accepts and
+prints the URL; a second call prints the running service's URL. Run it as the agent account. Data
+lives under `$TMPDIR/proof-services/<name>`, mise's installs under `~/.local/share/mise`, which a
+workspace checkpoint keeps, so a service started during preparation is installed for every proof.
+
+| Service | mise tool | URL |
+| --- | --- | --- |
+| `postgres` (18) | `github:theseus-rs/postgresql-binaries`; trust auth, socket in `/tmp`, fsync off | `postgres://postgres@127.0.0.1:PORT/postgres` |
+| `mysql` (8) | `conda:mysql-server`; insecure root, no binlog | `mysql://root@127.0.0.1:PORT/mysql` |
+| `redis` (8) | `conda:redis-server`; no persistence | `redis://127.0.0.1:PORT` |
+| `minio` | `conda:minio-server`; minioadmin/minioadmin | `http://minioadmin:minioadmin@127.0.0.1:PORT` |
+| `mongodb` (8) | `conda:mongodb` | `mongodb://127.0.0.1:PORT` |
+
+Not available: Redpanda (no standalone broker on GitHub or conda-forge) and TimescaleDB (the
+Postgres build has no extensions beyond contrib).
+
+## proof-stub
+
+```sh
+set -a; eval "$(proof-stub auth0)"; set +a
+```
+
+Starts a fake on a free port in the background and prints `KEY=value` lines. The test user is
+`proof-user`, `proof@example.com`, "Proof User".
+
+- `auth0`: OIDC discovery, `/authorize` (redirects back with `code=proof-code`), `/oauth/token`,
+  `/userinfo`, JWKS; RS256 tokens. Env: `AUTH0_DOMAIN`, `AUTH0_ISSUER_BASE_URL`, client id/secret.
+- `workos`: `/user_management/authorize`, `/user_management/authenticate` (user + RS256 access token),
+  `/sso/jwks/<client>`, `/user_management/users/<id>`. Env: `WORKOS_API_HOSTNAME`/`_PORT`/`_HTTPS`,
+  `WORKOS_API_URL`, keys; SDKs that take the host only in code need it passed there.
+- `stripe`: any `/v1/...`: a list for collection GETs, otherwise an object with a fresh id, the posted
+  fields and a plausible status (`payment_intent` succeeded with a `client_secret`, checkout session
+  open with a `url`). Env: `STRIPE_API_BASE`, `STRIPE_HOST`/`_PORT`/`_PROTOCOL`, test keys.
+- `firebase`: Auth emulator subset, `accounts:signIn*`/`signUp`, `accounts:lookup`, token refresh,
+  with unsigned tokens the Admin SDK accepts in emulator mode. Env: `FIREBASE_AUTH_EMULATOR_HOST`,
+  `GCLOUD_PROJECT`.
+
+## Tests
+
+```sh
+npm ci && npx playwright install chromium && npm test
+```

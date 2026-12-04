@@ -1,0 +1,95 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('../browser.mjs', import.meta.url));
+const page = `<title>Board</title><main><div id="card" style="width:400px;height:80px">Hello</div><span id="tiny">x</span></main>`;
+const app = createServer((req, res) => {
+  const signedIn = /sid=good/.test(req.headers.cookie ?? '') || req.headers.authorization === 'Bearer good';
+  if (req.url === '/login') return res.end('<title>Login</title><form>Sign in</form>');
+  if (!signedIn && req.url === '/') return res.writeHead(302, { location: '/login' }).end();
+  res.setHeader('content-type', 'text/html').end(page);
+});
+let url;
+before(() => new Promise(done => app.listen(0, '127.0.0.1', () => { url = `http://127.0.0.1:${app.address().port}/`; done(); })));
+after(() => app.close());
+
+// Runs the CLI against fresh proof and media directories; `sessions` maps role to file contents.
+async function proof(args, { script, sessions = {}, appUrl = url } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'proof-browser-')), dir = join(root, 'proof'), media = join(root, 'media');
+  mkdirSync(join(dir, 'sessions'), { recursive: true });
+  if (appUrl) writeFileSync(join(dir, 'app-url'), appUrl + '\n');
+  for (const [role, line] of Object.entries(sessions)) writeFileSync(join(dir, 'sessions', role), line + '\n');
+  if (script) writeFileSync(join(root, 'proof.mjs'), script);
+  const result = await new Promise(done => execFile(process.execPath, [cli, ...args.map(a => a === 'SCRIPT' ? join(root, 'proof.mjs') : a)],
+    { env: { ...process.env, PROOF_DIR: dir, PROOF_MEDIA: media }, timeout: 60000 }, (error, stdout) => done({ code: error?.code ?? 0, stdout })));
+  const files = existsSync(media) ? readdirSync(media).sort() : [];
+  const read = (name) => readFileSync(join(media, name), 'utf8');
+  return { ...result, files, read, dir, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+test('a passing proof saves the still, video, chapters and page', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: 'Cookie: sid=good' }, script: `export default async ({ page, shot, chapter, check }) => {
+    chapter('Open the board');
+    await shot('Card', page.locator('#card'));
+    check('greets the user', await page.locator('#card').textContent() === 'Hello');
+  };` });
+  assert.equal(r.code, 0, r.stdout);
+  assert.deepEqual(r.files, ['Card.png', 'chapters.tsv', 'page.tsv', 'walkthrough.webm']);
+  assert.match(r.read('chapters.tsv'), /^\d+\.\d\tOpen the board\n$/);
+  assert.equal(r.read('page.tsv'), `Board\t${url.replace('http://', '')}\n`);
+  assert.match(r.stdout, /PASS greets the user/);
+  r.cleanup();
+});
+
+test('a failed check exits 1 after saving every still', async () => {
+  const r = await proof(['run', 'SCRIPT'], { sessions: { member: 'Authorization: Bearer good' }, script: `export default async ({ page, as, shot, check }) => {
+    await as('member');
+    check('shows a menu', false);
+    await shot('Card', page.locator('#card'));
+  };` });
+  assert.equal(r.code, 1, r.stdout);
+  assert.ok(r.files.includes('Card.png') && r.files.includes('walkthrough.webm'));
+  r.cleanup();
+});
+
+test('a still narrower than 240 CSS px is refused and fails the proof', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: 'sid=good' }, script: `export default async ({ page, shot }) => { await shot('Tiny', page.locator('#tiny')); };` });
+  assert.equal(r.code, 1, r.stdout);
+  assert.ok(!r.files.includes('Tiny.png'));
+  assert.match(r.stdout, /at least 240/);
+  r.cleanup();
+});
+
+test('an unreachable or missing app exits 11', async () => {
+  for (const appUrl of ['http://127.0.0.1:1/', null]) {
+    const r = await proof(['run', 'SCRIPT'], { appUrl, script: 'export default async () => {};' });
+    assert.equal(r.code, 11, r.stdout);
+    r.cleanup();
+  }
+});
+
+test('a missing or rejected session exits 12', async () => {
+  for (const sessions of [{}, { admin: 'Cookie: sid=expired' }]) {
+    const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions, script: 'export default async () => {};' });
+    assert.equal(r.code, 12, r.stdout);
+    r.cleanup();
+  }
+});
+
+test('smoke saves a still per role and reports the first rejected login', async () => {
+  const ok = await proof(['smoke'], { sessions: { admin: 'Cookie: sid=good', member: 'Authorization: Bearer good' } });
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.match(ok.stdout, /^proof-browser-smoke: ok admin,member$/m);
+  assert.deepEqual(readdirSync(join(ok.dir, 'smoke')).sort(), ['admin.png', 'member.png']);
+  ok.cleanup();
+  const bad = await proof(['smoke'], { sessions: { admin: 'Cookie: sid=good', member: 'Cookie: sid=bad' } });
+  assert.equal(bad.code, 12, bad.stdout);
+  assert.match(bad.stdout, /^proof-browser-smoke: failed 12 member's session was rejected/m);
+  bad.cleanup();
+});
