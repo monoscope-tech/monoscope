@@ -429,6 +429,25 @@ spec = do
       runJob tr provider job `shouldReturn` []
       outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
 
+    it "onboardingPublication_writesPlainNewPathsOnTheDefaultBranchOnly" \tr -> do
+      void $ grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+      let provider = gitHost [("/pulls?", "[]"), ("/matching-refs/", "[]"), ("/commits/", "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"), ("/pulls", "{\"number\":17,\"html_url\":\"https://github.com/team/dashboards/pull/17\"}")] "{\"sha\":\"revision\",\"default_branch\":\"trunk\"}"
+          publish branch files = do
+            run <- runQueryEffect tr (OI.createRun testPid Nothing "team/dashboards" branch "backend" "") >>= either (fail . show) pure
+            runQueryEffect tr do
+              OI.updateRunProgress run.id OI.RunVerifying "stack" (OI.initialPhases "team/dashboards") "preview" []
+              OI.queuePublication run.id (OI.PatchPlan "stack" "summary" [OI.PatchFile path "on: push" | path <- files]) (OI.initialPhases "team/dashboards") "preview" [] frozenTime
+            requests <- runJob tr provider (BackgroundJobs.PublishOnboardingInstrument testPid run.id (OI.PatchPlan "stack" "summary" [OI.PatchFile path "on: push" | path <- files]))
+            status <- dbOne tr "SELECT status FROM projects.onboarding_instrument_runs WHERE id = ?" (Only run.id)
+            pure (map fst requests, status :: Text)
+      -- A caller-chosen base ref is ignored: the PR builds on the repository's default branch.
+      (based, opened) <- publish "attacker-chosen-ref" ["otel.yaml"]
+      (opened, any ("/commits/trunk" `T.isInfixOf`) based, any ("attacker-chosen-ref" `T.isInfixOf`) based) `shouldBe` ("completed", True, False)
+      -- Workflow files, dotfiles and traversal never reach GitHub's write APIs.
+      for_ [[".github/workflows/ci.yml"], ["../package.json"], ["otel.yaml", ".gitlab-ci.yml"]] \files -> do
+        (refused, failed) <- publish "main" files
+        (failed, filter ("/git/" `T.isInfixOf`) refused) `shouldBe` ("failed", [])
+
     describe "Repository connections" do
       it "githubAppInstall_bindsOnlyAVerifiedSessionAttemptForTheAccountOwner" \tr -> do
         let configured = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppId = "123", githubClientId = "fixture-client", githubClientSecret = "fixture-secret"}}}

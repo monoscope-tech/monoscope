@@ -106,6 +106,8 @@ module Models.Projects.Projects (
   AIUsageSource (..),
   recordAIUsage,
   getAIUsageTotals,
+  aiDailyTokenCap,
+  withinAIBudget,
   -- Usage report submissions (chunked provider submissions)
   UsageSubmission (..),
   UsageSubmissionId,
@@ -182,7 +184,7 @@ import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display
-import Data.Time (Day, UTCTime (..), ZonedTime)
+import Data.Time (Day, UTCTime (..), ZonedTime, addUTCTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types
@@ -1170,6 +1172,27 @@ recordAIUsage pid model source usage = do
       INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
       VALUES (#{pid}, #{model}, #{source}, #{usage.inputTokens}, #{usage.outputTokens}, #{usage.costMicrousd}, #{at})
     |]
+
+
+-- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
+-- nothing bills the public demo or an unpaid plan, so they are capped.
+--
+-- >>> let other = UUIDId (UUID.fromWords 0 0 0 1)
+-- >>> [aiDailyTokenCap pid plan | (pid, plan) <- [(demoProjectId, Paid), (other, Free), (other, Onboarding), (other, Paid)]]
+-- [Just 10000000,Just 10000000,Just 10000000,Nothing]
+aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
+aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
+
+
+-- | Whether @pid@ may make another operator-key LLM call: checked before the call, as 'recordAIUsage' meters after it.
+withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
+withinAIBudget pid = do
+  since <- addUTCTime (-nominalDay) <$> currentTime
+  usage <-
+    EHasql.interpOne
+      [HI.sql| SELECT p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
+        FROM projects.projects p WHERE p.id = #{pid} |]
+  pure $ any (\(plan, used) -> all (used <) $ aiDailyTokenCap pid $ parsePlan plan) usage
 
 
 getAIUsageTotals :: DB es => ProjectId -> UTCTime -> UTCTime -> Eff es AIUsageTotals

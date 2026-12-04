@@ -1794,12 +1794,31 @@ spec = around withTestResources do
       chatOnly `shouldSatisfy` all (\message -> all (`T.isInfixOf` message) ["Checkout errors rose 4.8x", "*Checkout 5xx up 4.8x*", "image_url", "Open the report"])
       -- A run keeps only the versions it wrote: three runs of one dated report keep each distinct version once.
       dbOne @_ @Bool tr [sql|SELECT count(*) = count(DISTINCT md5(kept.content)) AND count(*) < 3 FROM apis.ai_routine_run_artifacts kept JOIN apis.ai_routine_runs run ON run.id = kept.run_id WHERE run.conversation_id = ? AND kept.key LIKE 'weekly-report-%'|] (Only reportConv) `shouldReturn` True
+      -- reportDelivery_restrictedEvidence_staysInConversation: a report that read its owner's private Slack is
+      -- neither mailed to members, posted to team chat, nor highlighted on everyone's Home.
+      void $ runQueryEffect tr $ Investigations.retainEvidenceAudience pid reportConv (Investigations.PersonalAudience $ uid tr)
+      dbExec tr [sql|DELETE FROM apis.home_highlights WHERE project_id = ?|] (Only pid)
+      deliver Issues.DestinationEmail (addUTCTime 10800 frozenTime) `shouldReturn` (0, [])
+      dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.home_highlights WHERE project_id = ?|] (Only pid) `shouldReturn` 0
 
     it "answers recorded agent queries" \tr -> do
       let askAgent query apiKey = runTestBg frozenTime tr $ Bot.processAIQuery Nothing AI.ServiceAccess testPid query Nothing tr.trATCtx.config.openaiModel apiKey
       for_ ([("plot error trend over time", "agentic/error_trend_response.json"), ("show warning and error counts grouped by service", "agentic/service_breakdown_response.json"), ("what services have the most errors?", "agentic/explanation_only_response.json")] :: [(Text, FilePath)]) \(query, golden) ->
         askAgent query tr.trATCtx.config.openaiApiKey >>= either (fail . toString) (goldenJson golden . AE.toJSON . \r -> (r :: AI.LLMResponse){AI.toolCalls = Nothing})
       askAgent "show errors" "" >>= either (`shouldSatisfy` \err -> T.isInfixOf "unavailable" err || T.isInfixOf "error" (T.toLower err)) (const pass)
+
+    it "aiBudget_unbilledProjectsAreRefusedBeforeTheModelIsCalled" \tr -> do
+      freePid <- createTestProject tr "Free AI allowance"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only freePid)
+      paidPid <- createTestProject tr "Paid AI usage"
+      calls <- newIORef (0 :: Int)
+      let askIn pid = runTestBg frozenTime tr $ agent (\_ _ -> modifyIORef' calls (+ 1) $> said "Nothing failed.") $ Bot.processAIQuery Nothing AI.ServiceAccess pid "What failed?" Nothing "model" "api-key"
+          spend pid = dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 9000000, 1000000, 0, ?)|] (pid, frozenTime)
+      for_ [testPid, freePid, paidPid] \pid -> askIn pid >>= (`shouldSatisfy` isRight)
+      traverse_ spend [testPid, freePid, paidPid]
+      -- The public demo and unpaid plans are not billed, so a spent allowance refuses the turn; a paid plan is billed for it.
+      traverse (fmap (either (T.isInfixOf "AI allowance") (const False)) . askIn) [testPid, freePid, paidPid] `shouldReturn` [True, True, False]
+      readIORef calls `shouldReturn` 4
 
   describe "Agent capabilities" do
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
@@ -3075,6 +3094,24 @@ spec = around withTestResources do
       dockRun tr model abandoned
       settledStatus tr abandoned `shouldReturn` Just Issues.RunSucceeded
       readIORef prompts >>= (`shouldSatisfy` \ps -> any (T.isInfixOf "[r1] button \"Save\"") ps && not (any (T.isInfixOf "duplicate-browser-answer") ps) && any (T.isInfixOf "No browser tab answered") ps && any (T.isInfixOf "may have completed") ps)
+
+    it "dock_concurrentTurnsPerMember_areBounded" \tr -> do
+      let request n = UUIDId $ UUID.fromWords 0 0 94 n :: UUIDId "ai_routine_run"
+      for_ [11 .. 13] \n -> void $ dockAsk tr (\_ _ -> pass) (request n) ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/dashboards")
+      -- Two turns run on this server, each job only a deferred fallback; the third is queued to run now.
+      for_ [11 .. 13] \n -> dbOne tr [sql|SELECT job.run_at >= run.started_at + interval '10 minutes' FROM background_jobs job JOIN apis.ai_routine_runs run ON run.id::text = job.payload->'contents'->>1 WHERE job.payload->>'tag' = 'RunConversation' AND run.id = ?|] (Only $ request n) `shouldReturn` (n < 13)
+
+    it "observeTurn_unofferedClick_isNotDispatchedToBrowser" \tr -> do
+      prompts <- newIORef []
+      let request = UUIDId $ UUID.fromWords 0 0 94 9
+          model :: Stub
+          model = agent (\h _ -> modifyIORef' prompts (toolResults h <>) $> nextStep (toolResults h) [fn "click" [("ref", "r1")]] "Looked only.") . titled "Look only"
+      void $ dockAsk tr (\_ _ -> pass) request ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/monitors")
+      dockRun tr model request
+      settledStatus tr request `shouldReturn` Just Issues.RunSucceeded
+      Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid request
+      dockView tr run.conversationId Nothing Nothing >>= (`shouldNotSatisfy` T.isInfixOf "data-tool=\"click\"")
+      readIORef prompts >>= (`shouldSatisfy` any (T.isInfixOf "not offered for this turn"))
 
     it "dock: a late browser answer cannot settle a later call with the same provider id" \tr -> do
       prompts <- newIORef []

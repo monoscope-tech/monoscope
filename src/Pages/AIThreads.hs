@@ -962,7 +962,9 @@ submitTurn projectTools origin requestId allowActions runner pid convId prompt =
     Issues.ConflictingRequest -> throwError Servant.err409{Servant.errBody = "Request ID already belongs to another request"}
     Issues.AcceptedRequest scheduled -> when browserOnly $ for_ scheduled $ \routine -> BackgroundJobs.enqueueAIRoutine appCtx routine.id routine.scheduledAt
   case runner of
-    DockTurn _ runNow | not browserOnly -> resumeNow runNow pid requestId
+    -- Each inline turn holds a pooled connection for its whole run, so a member's third concurrent
+    -- turn takes the bounded job queue instead (pulling its deferred fallback forward).
+    DockTurn _ runNow | not browserOnly -> ifM ((<= 2) <$> Issues.runningConversationRuns sess.user.id) (resumeNow runNow pid requestId) (Jobs.scheduleJob Jobs.WakeNow $ Jobs.RunConversation pid requestId)
     (QueuedTurn; DockTurn{}) -> pass
   when browserOnly do
     mode <- fmap AI.DurableRun $ AI.requireRunContext pid $ Issues.InteractiveClaim sess.user.id convId requestId

@@ -1049,9 +1049,9 @@ reportPreviewH :: Maybe AI.ProjectTools -> Projects.ProjectId -> Maybe Text -> A
 reportPreviewH tools pid templateM = do
   guardDevOnly
   ctx <- ask @AuthContext
-  -- This route is public, and ENVIRONMENT defaults to Dev: anyone could run the report agent
-  -- over any project's telemetry on the operator's LLM key. Off a developer's own machine it
-  -- previews only the demo project.
+  -- This route is public whenever ENVIRONMENT=DEV: anyone could run the report agent over any
+  -- project's telemetry on the operator's LLM key. Off a developer's own machine it previews only
+  -- the demo project.
   let onLoopback = any (`T.isInfixOf` ctx.config.hostUrl) ["://localhost", "://127.0.0.1", "://[::1]"]
   unless (onLoopback || pid == Projects.demoProjectId) $ Error.throwError err404
   now <- Time.currentTime

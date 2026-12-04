@@ -988,7 +988,7 @@ evaluateSignals pid = do
                 , "For each conversation below, decide whether the signal applies. Answer with JSON only: an array of {\"key\": string, \"match\": boolean, \"reason\": one short sentence}."
                 ]
               <> ["<conversation key=\"" <> c.key <> "\">\n" <> M.findWithDefault "" c.key texts <> "\n</conversation>" | c <- todo]
-      reply <- ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey
+      reply <- ifM (ProjectsM.withinAIBudget pid) (ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey) (pure $ Left "the project's daily AI allowance is spent")
       -- Meter the operator-key spend: the signal judge ran the LLM with no recordAIUsage, so
       -- it was unbilled even on paid plans and uncapped per project. (estimate mirrors Pkg.AI.)
       whenRight_ reply $ \replyText -> do
@@ -1029,7 +1029,7 @@ data SignalForm = SignalForm {name :: Text, description :: Text}
   deriving anyclass (FromForm)
 
 
-data SignalRejection = SignalIncomplete | SignalNameTaken Text
+data SignalRejection = SignalIncomplete | SignalNameTaken Text | SignalLimitReached
   deriving stock (Eq, Show)
 
 
@@ -1037,6 +1037,12 @@ instance Refusal SignalRejection where
   refusalMessage = \case
     SignalIncomplete -> "A signal needs a name (up to 80 characters) and a description (up to 2,000)"
     SignalNameTaken name -> "A signal named “" <> name <> "” already exists"
+    SignalLimitReached -> "A project can have up to " <> show maxSignals <> " signals; delete one to add another"
+
+
+-- | Each signal costs one judge call per evaluation, so a project's signals are bounded.
+maxSignals :: Int
+maxSignals = 20
 
 
 -- | Queued for judging: a new signal reloads the Signals view to list it; a re-run only says so.
@@ -1053,18 +1059,21 @@ instance Outcome SignalQueued where
 
 llmSignalPostH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
 llmSignalPostH pid form = act do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
-  taken <- (map signalLabel universe <>) . map (.name) <$> selectSignals pid
+  -- ...AtLeastMember: every signal spends the operator's LLM key, which the demo guest never gets.
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  existing <- map (.name) <$> selectSignals pid
   let (name, description) = (T.strip form.name, T.strip form.description)
   if
     | T.null name || T.null description || T.length name > 80 || T.length description > 2000 -> pure $ Left SignalIncomplete
-    | any ((== T.toLower name) . T.toLower) taken -> pure $ Left $ SignalNameTaken name
+    | any ((== T.toLower name) . T.toLower) (map signalLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
+    | length existing >= maxSignals -> pure $ Left SignalLimitReached
     | otherwise -> do
         sid <- Hasql.interpScalar [HI.sql| INSERT INTO apis.llm_signals (project_id, name, description) VALUES (#{pid}, #{name}, #{description}) RETURNING id |]
-        Right (SignalCreated pid sid) <$ Jobs.insertJob (Jobs.EvaluateLLMSignals pid)
+        Right (SignalCreated pid sid) <$ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid)
 
 
+-- | Repeated runs coalesce into the one queued evaluation.
 llmSignalRunPostH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done SignalQueued))
 llmSignalRunPostH pid = do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
-  Jobs.insertJob (Jobs.EvaluateLLMSignals pid) >> done SignalsRequeued
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid) >> done SignalsRequeued

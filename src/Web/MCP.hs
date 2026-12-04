@@ -184,7 +184,7 @@ allTools spec nlSearch =
                   $issueJson
                   </issue>
                   |]
-          ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey >>= \case
+          ifM (ProjectsM.withinAIBudget pid) (ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey) (pure $ Left "this project has used today's AI allowance") >>= \case
             Left err -> pure $ toolError ("LLM call failed: " <> err)
             Right analysis -> do
               -- Attribute the operator-key spend to the project. Mirrors Pkg.AI.pricedUsage
