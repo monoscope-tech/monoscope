@@ -10,24 +10,32 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -
 registry_digest() {
   docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'
 }
-# Tags are mutable and labels are whatever the pusher wrote, so promotion trusts only a digest the
-# Mac builder's cosign key signed, with the signature naming the source tree it was built from.
+# Tags are mutable and labels are whatever the pusher wrote, so promotion trusts only a digest signed,
+# naming the source tree it was built from, by the Mac builder's cosign key or keylessly by master's
+# production-image workflow (a reusable workflow's certificate names its own file and ref).
 PUBKEY=${COSIGN_PUBLIC_KEY:-scripts/ci/cosign.pub}
+GH_SIGNER=https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master
 need_cosign() {
   command -v cosign >/dev/null || die "cosign is not installed; images are signed and verified with it (docs/local-ci.md)"
   [ -f "$PUBKEY" ] || die "$PUBKEY is missing; commit the builder's cosign public key before promoting images (docs/local-ci.md)"
 }
 verify() { # image digest [tree] — any builder signature when tree is omitted
   need_cosign
-  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
+  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null 2>&1 ||
+    cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity "$GH_SIGNER" \
+      ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
 }
 COSIGN_KEY=${COSIGN_KEY:-$HOME/.config/monoscope/cosign.key}
+export COSIGN_PASSWORD=${COSIGN_PASSWORD-} # the builder key has no password and launchd builds have no TTY to prompt on
 need_signing_key() {
   need_cosign
-  case "$COSIGN_KEY" in env://*) ;; *) [ -f "$COSIGN_KEY" ] || die "no cosign signing key at $COSIGN_KEY (set COSIGN_KEY; docs/local-ci.md)" ;; esac
+  [ -n "${GITHUB_ACTIONS:-}" ] || case "$COSIGN_KEY" in env://*) ;; *) [ -f "$COSIGN_KEY" ] || die "no cosign signing key at $COSIGN_KEY (set COSIGN_KEY; docs/local-ci.md)" ;; esac
 }
-sign() { cosign sign --yes --key "$COSIGN_KEY" -a "io.monoscope.source-tree=$3" "$1@$2" >&2; } # image digest tree
+sign() { # image digest tree; keyless on GitHub Actions, where the job's OIDC token is the identity
+  [ -n "${GITHUB_ACTIONS:-}" ] || set -- "$@" --key "$COSIGN_KEY"
+  cosign sign --yes "${@:4}" -a "io.monoscope.source-tree=$3" "$1@$2" >&2
+}
 # The digest (given, or behind the commit or tree tag) the builder signed for the commit's tree.
 verified_digest() { # sha [digest]
   local tree digest
@@ -43,10 +51,10 @@ newer_trees() {
   git fetch -q "$REMOTE" master 2>/dev/null && git merge-base --is-ancestor "$1" FETCH_HEAD || return 1
   git log --format=%T "$1..FETCH_HEAD"
 }
-# CI never compiles the image; the Mac does (~70 min cold), one build at a time, skipping the heads
-# that land meanwhile. Poll the registry for up to IMAGE_WAIT_MINUTES, and hand off only once a newer
-# master commit has an image, since its run then deploys. Handing off to any newer push starved
-# production: the commit being built was superseded before its image landed, every time.
+# The Mac usually builds the image first (one build at a time, skipping the heads that land meanwhile).
+# Poll the registry for up to IMAGE_WAIT_MINUTES (return 1 on timeout), and hand off only once a newer
+# master commit has an image (return 2), since its run then deploys. Handing off to any newer push
+# starved production: the commit being built was superseded before its image landed, every time.
 await_image() { # sha tree
   local deadline=$((SECONDS + ${IMAGE_WAIT_MINUTES:-0} * 60)) digest trees t
   while :; do
@@ -56,7 +64,7 @@ await_image() { # sha tree
       for t in $trees; do
         registry_digest "$IMAGE:tree-$t" >/dev/null 2>&1 || continue
         echo "release: $1 is superseded by a newer master commit with an image; its run deploys" >&2
-        return 1
+        return 2
       done
     fi
     echo "release: waiting for $IMAGE:$1 to be built on the Mac" >&2
@@ -94,68 +102,89 @@ require_local_builder() {
   [ "$endpoints" = orbstack ] || die "the local builder must have exactly one node using the orbstack endpoint"
 }
 
+result() { output digest "$digest"; output fingerprint "$fingerprint"; printf '%s@%s\n' "$IMAGE" "$digest"; }
+# CI's lookup of the Mac's image, retagged for the commit, into the caller's digest. Leaves digest
+# empty, rather than failing, only when the runner may build the image instead.
+resolve() { # sha tree
+  local waited=0 fingerprint
+  digest=$(await_image "$1" "$2") || waited=$?
+  [ "$waited" != 2 ] || die "not building $1: a newer master commit's image deploys instead"
+  if [ "$waited" != 0 ]; then
+    [ "${IMAGE_BUILD_FALLBACK:-}" = true ] ||
+      die "production image is missing; generate it locally on the Mac (make deploy-image, or leave make image-follow running)"
+    digest=
+    return
+  fi
+  fingerprint=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image}}' | node -e '
+    let input = "";
+    process.stdin.on("data", chunk => input += chunk);
+    process.stdin.on("end", () => {
+      const image = JSON.parse(input), labels = image.config?.Labels ?? {};
+      if (image.os !== "linux" || image.architecture !== "amd64") throw Error("image platform must be linux/amd64");
+      if (labels["io.monoscope.source-tree"] !== process.argv[1]) throw Error("image source tree does not match checkout");
+      const fingerprint = labels["io.monoscope.build-inputs"];
+      if (!/^[a-f0-9]{64}$/.test(fingerprint ?? "")) throw Error("image build provenance is missing");
+      console.log(fingerprint);
+    });
+  ' "$2") || die "cannot verify production image"
+  verify "$IMAGE" "$digest" "$2" || die "refusing unsigned production image $IMAGE@$digest"
+  docker buildx imagetools create --prefer-index=false -t "$IMAGE:$1" "$IMAGE@$digest"
+  result
+}
+
 build() {
-  local sha tree deps runtime fingerprint digest metadata
+  local sha tree deps runtime fingerprint digest='' metadata
   sha=$(git rev-parse "${1:-HEAD}^{commit}")
   [ "$sha" = "$(git rev-parse HEAD)" ] || die "requested revision does not match checkout"
   [ -z "$(git status --porcelain)" ] || die "working tree is dirty"
   tree=$(git rev-parse 'HEAD^{tree}')
   if [ -n "${GITHUB_ACTIONS:-}" ]; then
-    digest=$(await_image "$sha" "$tree") ||
-      die "production image is missing; generate it locally on the Mac (make deploy-image, or leave make image-follow running)"
-    fingerprint=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image}}' | node -e '
-      let input = "";
-      process.stdin.on("data", chunk => input += chunk);
-      process.stdin.on("end", () => {
-        const image = JSON.parse(input), labels = image.config?.Labels ?? {};
-        if (image.os !== "linux" || image.architecture !== "amd64") throw Error("image platform must be linux/amd64");
-        if (labels["io.monoscope.source-tree"] !== process.argv[1]) throw Error("image source tree does not match checkout");
-        const fingerprint = labels["io.monoscope.build-inputs"];
-        if (!/^[a-f0-9]{64}$/.test(fingerprint ?? "")) throw Error("image build provenance is missing");
-        console.log(fingerprint);
-      });
-    ' "$tree") || die "cannot verify production image"
-    verify "$IMAGE" "$digest" "$tree" || die "refusing unsigned production image $IMAGE@$digest"
-    docker buildx imagetools create --prefer-index=false -t "$IMAGE:$sha" "$IMAGE@$digest"
+    resolve "$sha" "$tree"
+    [ -z "$digest" ] || return 0
+  fi
+  deps=${MONOSCOPE_DEPS_IMAGE:-"ghcr.io/monoscope-tech/monoscope-deps@$(registry_digest ghcr.io/monoscope-tech/monoscope-deps:latest)"}
+  [[ "$deps" =~ ^ghcr\.io/monoscope-tech/monoscope-deps@sha256:[a-f0-9]{64}$ ]] || die "MONOSCOPE_DEPS_IMAGE must name an immutable monoscope-deps digest"
+  runtime="debian@$(registry_digest debian:12-slim)"
+  fingerprint=$(printf 'monoscope-image-v1\nlinux/amd64\n%s\n%s\n%s\n' "$tree" "$deps" "$runtime" | sha256)
+  need_signing_key
+  if digest=$(registry_digest "$IMAGE:inputs-$fingerprint") && verify "$IMAGE" "$digest" "$tree"; then
+    echo "Reusing $IMAGE@$digest for tree $tree" >&2
+    # Alias the merge SHA without modifying the image's build revision/provenance.
+    docker buildx imagetools create --prefer-index=false -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" "$IMAGE@$digest"
   else
-    deps=${MONOSCOPE_DEPS_IMAGE:-"ghcr.io/monoscope-tech/monoscope-deps@$(registry_digest ghcr.io/monoscope-tech/monoscope-deps:latest)"}
-    [[ "$deps" =~ ^ghcr\.io/monoscope-tech/monoscope-deps@sha256:[a-f0-9]{64}$ ]] || die "MONOSCOPE_DEPS_IMAGE must name an immutable monoscope-deps digest"
-    runtime="debian@$(registry_digest debian:12-slim)"
-    fingerprint=$(printf 'monoscope-image-v1\nlinux/amd64\n%s\n%s\n%s\n' "$tree" "$deps" "$runtime" | sha256)
-    need_signing_key
-    if digest=$(registry_digest "$IMAGE:inputs-$fingerprint") && verify "$IMAGE" "$digest" "$tree"; then
-      echo "Reusing $IMAGE@$digest for tree $tree" >&2
-      # Alias the merge SHA without modifying the image's build revision/provenance.
-      docker buildx imagetools create --prefer-index=false -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" "$IMAGE@$digest"
+    # A runner's builder starts empty, so it also exports its layers to the registry cache.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "release: no image for $sha after the wait; building on the runner" >&2
+      set -- --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max"
     else
       require_local_builder
-      metadata=$(mktemp -t monoscope-image.XXXXXX)
-      trap 'rm -f "$metadata"' EXIT
       set -- --builder "$MONOSCOPE_BUILDER"
-      # Only a build containing master may overwrite the shared compile cache; a stale base
-      # regresses it, and the next build then recompiles everything the base lacked.
-      writeback=false
-      ! git merge-base --is-ancestor "$(git ls-remote "$REMOTE" refs/heads/master | cut -f1)" "$sha" 2>/dev/null || writeback=true
-      git archive "$sha" | docker buildx build "$@" --platform linux/amd64 -f Dockerfile \
-        --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" \
-        --build-arg "GIT_HASH=$sha" --build-arg "GIT_COMMIT_DATE=$(git show -s --format=%cI HEAD)" \
-        --build-arg "CACHE_WRITE_BACK=$writeback" \
-        --label "org.opencontainers.image.revision=$sha" \
-        --label "org.opencontainers.image.source=https://github.com/monoscope-tech/monoscope" \
-        --label "io.monoscope.builder=${GITHUB_ACTOR:-$(git config user.name)}" \
-        --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
-        --cache-from "type=registry,ref=$IMAGE:buildcache" \
-        --metadata-file "$metadata" --provenance=false --push \
-        -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
-      digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
-      rm -f "$metadata"
-      trap - EXIT
-      sign "$IMAGE" "$digest" "$tree"
     fi
+    metadata=$(mktemp -t monoscope-image.XXXXXX)
+    trap 'rm -f "$metadata"' EXIT
+    # Only a build containing master may overwrite the shared compile cache; a stale base
+    # regresses it, and the next build then recompiles everything the base lacked.
+    # CI builds only master commits, and its shallow checkout cannot show their ancestry.
+    writeback=false
+    if [ "${GITHUB_REF:-}" = refs/heads/master ] ||
+      git merge-base --is-ancestor "$(git ls-remote "$REMOTE" refs/heads/master | cut -f1)" "$sha" 2>/dev/null; then writeback=true; fi
+    git archive "$sha" | docker buildx build "$@" --platform linux/amd64 -f Dockerfile \
+      --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" \
+      --build-arg "GIT_HASH=$sha" --build-arg "GIT_COMMIT_DATE=$(git show -s --format=%cI HEAD)" \
+      --build-arg "CACHE_WRITE_BACK=$writeback" \
+      --label "org.opencontainers.image.revision=$sha" \
+      --label "org.opencontainers.image.source=https://github.com/monoscope-tech/monoscope" \
+      --label "io.monoscope.builder=${GITHUB_ACTOR:-$(git config user.name)}" \
+      --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
+      --cache-from "type=registry,ref=$IMAGE:buildcache" \
+      --metadata-file "$metadata" --provenance=false --push \
+      -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
+    digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
+    rm -f "$metadata"
+    trap - EXIT
+    sign "$IMAGE" "$digest" "$tree"
   fi
-  output digest "$digest"
-  output fingerprint "$fingerprint"
-  printf '%s@%s\n' "$IMAGE" "$digest"
+  result
 }
 
 # What the proof worker runs: the server's code and the worker's own layers. The frontend, static
@@ -202,6 +231,7 @@ worker() {
 
 case "${1:-}" in
   build) shift; build "$@" ;;
+  await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
@@ -213,5 +243,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | worker sha | local-context | local-builder | current-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | await | worker sha | local-context | local-builder | current-master sha | verified sha [digest] | latest sha digest" ;;
 esac
