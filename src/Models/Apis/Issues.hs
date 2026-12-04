@@ -3300,11 +3300,15 @@ getRoutineInstructions pid convId =
   (HI.getOneColumn =<<) <$> Hasql.interpOne [HI.sql|SELECT COALESCE(instructions, (SELECT content FROM apis.ai_chat_messages WHERE project_id = #{pid} AND conversation_id = #{convId} AND role = 'user' ORDER BY created_at, id LIMIT 1)) FROM apis.ai_routines WHERE project_id = #{pid} AND conversation_id = #{convId}|]
 
 
-setRoutineInstructions :: DB es => Projects.ProjectId -> UUIDId "conversation" -> Text -> Eff es ()
-setRoutineInstructions pid convId instructions =
-  Hasql.interpExecute_
-    [HI.sql|UPDATE apis.ai_routines SET instructions = #{instructions}
-    WHERE project_id = #{pid} AND conversation_id = #{convId}|]
+-- | The editor becomes the owner, like 'setRoutinePolicy': new instructions never run on a previous owner's authority.
+setRoutineInstructions :: DB es => Projects.UserId -> Projects.ProjectId -> UUIDId "conversation" -> Text -> Eff es ()
+setRoutineInstructions user pid convId instructions =
+  let owner = routineOwnerSql pid user [HI.sql|routine.requested_by|]
+   in Hasql.interpExecute_
+        [HI.sql|UPDATE apis.ai_routines routine SET
+      authority_version = authority_version + CASE WHEN requested_by IS DISTINCT FROM ^{owner} THEN 1 ELSE 0 END,
+      requested_by = ^{owner}, instructions = #{instructions}
+      WHERE project_id = #{pid} AND conversation_id = #{convId}|]
 
 
 saveRunResult :: DB es => RunContext -> Text -> Text -> Eff es ()

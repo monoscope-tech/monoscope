@@ -1944,11 +1944,13 @@ data ActivityEntry = ActivityEntry
   deriving (ToSchema) via SnakeSchema ActivityEntry
 
 
--- | A blank actor filter is no filter.
-projectActivity :: DB es => ProjectId -> Maybe ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> Eff es [ActivityEntry]
-projectActivity pid sourceM actorM before limit =
+-- | A blank actor filter is no filter. Agent operations on a conversation outside @visible@
+-- keep their row but not the conversation's title or id.
+projectActivity :: DB es => ProjectId -> [UUIDId "conversation"] -> Maybe ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> Eff es [ActivityEntry]
+projectActivity pid visible sourceM actorM before limit =
   EHasql.interp
-    [HI.sql| SELECT at, source, actor_kind, actor, event, target_kind, target_title, target_id FROM projects.activity
+    [HI.sql| SELECT at, source, actor_kind, actor, event, target_kind, CASE WHEN shown THEN target_title END, CASE WHEN shown THEN target_id END
+             FROM projects.activity, LATERAL (SELECT source <> 'agent' OR target_id = ANY(#{map (.toText) visible}::text[]) AS shown) v
              WHERE project_id = #{pid}
                AND (#{sourceM}::text IS NULL OR source = #{sourceM})
                AND (NULLIF(btrim(#{actorM}), '') IS NULL OR strpos(lower(actor), lower(btrim(#{actorM}))) > 0)

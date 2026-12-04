@@ -98,6 +98,16 @@ spec = around withTestResources do
     routesOf pid `shouldReturn` ["GET /v1/ship/status", "GET /v1/ship/{param}"]
     openIssues `shouldReturn` sort [(shipHash "status", True), (shipHash "{param}", False)]
 
+    -- endpointDiscovery_crossProjectHashCollision_leavesOtherProjectIntact: hashes are only
+    -- unique per project, and the canonical UPDATE matched on hash alone, so one project's
+    -- merge re-pointed (and its cleanup then deleted) another project's endpoint.
+    merging <- seeded (viaGet $ map ("/v1/ship/" <>) ship)
+    other <- createTestProject tr "collision"
+    insertEndpoints tr [endpoint other "GET" host "/v1/own"]
+    dbExec tr [sql| UPDATE apis.endpoints SET hash = ? WHERE project_id = ? |] (Endpoints.hashEndpoint merging.toText host "GET" "/v1/ship/SB-D5AC39C066E5", other)
+    discover merging >> discover other
+    routesOf other `shouldReturn` ["GET /v1/own"]
+
   -- A "param" verdict deletes issues if wrong and nothing downstream checks it.
   it "merge evidence needs agreement across passes, a real population, and no route-word majority" \_ -> do
     let metrics = ["app.cart.get_cart.latency", "aspnetcore.routing.match_attempts", "k8s.container.cpu_limit", "app_recommendations_counter"]

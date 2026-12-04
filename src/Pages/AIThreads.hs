@@ -1181,8 +1181,8 @@ routineRunGetH pid runId originM = do
 routineInstructionsPostH :: Projects.ProjectId -> UUIDId "conversation" -> RoutineInstructionsForm -> ATAuthCtx (ActionResult PromptError AIPage)
 routineInstructionsPostH pid convId form = act do
   authorizeConversation pid convId
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
-  forM (normalizeQuery form.instructions) \instructions -> ThreadPage pid convId <$ Issues.setRoutineInstructions pid convId instructions
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  forM (normalizeQuery form.instructions) \instructions -> ThreadPage pid convId <$ Issues.setRoutineInstructions sess.user.id pid convId instructions
 
 
 canEditRoutines :: Projects.ProjectId -> ATAuthCtx Bool

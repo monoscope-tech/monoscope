@@ -1175,7 +1175,7 @@ spec = do
             stored pid = dbQuery tr "SELECT r.instructions, r.template_version, r.report_when, (SELECT m.content FROM apis.ai_chat_messages m WHERE m.project_id = r.project_id AND m.conversation_id = r.conversation_id ORDER BY m.created_at LIMIT 1) FROM apis.ai_routines r WHERE r.project_id = ? AND r.template_key = 'issue-triage'" (Only pid)
         [unedited, edited] <- forM ["upgrade", "edited"] (createTestProject tr)
         convs <- forM [unedited, edited] \pid -> runTestBg frozenTime tr (Issues.ensureRoutineTemplate user pid "UTC" older) >>= either (fail . show) (pure . fst)
-        for_ (drop 1 convs) \conv -> runQueryEffect tr $ Issues.setRoutineInstructions edited conv "Our own triage instructions"
+        for_ (drop 1 convs) \conv -> runQueryEffect tr $ Issues.setRoutineInstructions user edited conv "Our own triage instructions"
         runQueryEffect tr Issues.upgradeRoutineTemplates `shouldReturn` 1
         stored unedited `shouldReturn` [(Issues.issueTriageTemplate.prompt, Issues.issueTriageTemplate.version, "writes", Issues.issueTriageTemplate.prompt)]
         stored edited `shouldReturn` [("Our own triage instructions" :: Text, 1 :: Int, "findings" :: Text, "Older triage instructions" :: Text)]

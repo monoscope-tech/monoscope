@@ -87,7 +87,7 @@ spec = around withTestResources $ describe "Home screen" do
     void $ call tr $ Dashboards.dashboardsPostH pid Dashboards.DashboardForm{file = "", teams = [], title = "Checkout health", fileDir = Nothing, copyWidgetId = Nothing, sourceDashboardId = Nothing, widgetJson = Nothing}
     did <- UUIDId <$> dbOne @_ @UUID.UUID tr [sql|SELECT id FROM projects.dashboards WHERE project_id = ? AND title = 'Checkout health'|] (Only pid)
     -- The change is in the audit trail with its actor and target; the visit is in this person's recents.
-    entries <- runQueryEffect tr $ Projects.projectActivity pid Nothing Nothing Nothing 10
+    entries <- runQueryEffect tr $ Projects.projectActivity pid [] Nothing Nothing Nothing 10
     [(e.event, e.targetTitle, e.targetId, e.actorKind) | e <- entries, e.source == Projects.ASAudit] `shouldBe` [("dashboard_created", Just "Checkout health", Just did.toText, Projects.AKUser)]
     void $ testServant tr $ Dashboards.dashboardGetH pid did Nothing Nothing Nothing Nothing Nothing []
     owner <- UUIDId <$> dbOne @_ @UUID.UUID tr [sql|SELECT '00000000-0000-0000-0000-000000000001'::uuid|] ()

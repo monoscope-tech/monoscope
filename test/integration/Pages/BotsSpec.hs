@@ -52,6 +52,7 @@ import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -73,6 +74,7 @@ import Pages.Bots.Utils qualified as Bot
 import Pages.Bots.Whatsapp (BodyType (..), getWhatsappList, parseWhatsappBody, twilioSignature, whatsappIncomingPostH)
 import Pages.CodeContext qualified as CodeContextPage
 import Pages.Issues qualified as IssuePage
+import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
@@ -86,10 +88,11 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.Logging qualified as Logging
 import System.Timeout (timeout)
-import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB)
+import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ApiPrincipal (..), DB)
 import UnliftIO.Async (concurrently, concurrently_, wait, withAsync)
 import UnliftIO.Exception (tryAny)
 import Utils (hostPath)
+import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes (ApiActor (..))
 import Web.Cookie (parseSetCookie, setCookieValue)
 import Web.FormUrlEncoded (Form (..), FromForm, urlDecodeAsForm)
@@ -3319,7 +3322,7 @@ spec = around withTestResources do
               for_ [(conv, replacement), (foreignConversation, uid tr)] \(target, actor) ->
                 runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv actor) Issues.ContinueRun target "Changed retry input") >>= (`shouldSatisfy` isNothing)
               runQueryEffect tr do
-                Issues.setRoutineInstructions testPid routine.conversationId ("New instructions apply to future requests " <> show n)
+                Issues.setRoutineInstructions (uid tr) testPid routine.conversationId ("New instructions apply to future requests " <> show n)
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Observe
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Autonomous
               recovered <- runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv (uid tr)) Issues.ContinueRun conv "Changed retry input") >>= maybe (fail "Expected a recovery attempt") pure
@@ -3552,6 +3555,37 @@ spec = around withTestResources do
       setActive tr False
       traverse status [public, conversation 3] `shouldReturn` [200, 403]
 
+    -- routineInstructionEdit_rebindsOwnerAuthority: new instructions kept the previous owner, so an
+    -- editor's text ran with an admin's authority and approval.
+    it "routineInstructionEdit_rebindsOwnerAuthority" \tr -> do
+      routine <- installEnrichment tr Issues.Autonomous
+      editor <- addMember tr PM.PEdit "instructions-editor@example.test"
+      let owner = dbQuery @_ @(Projects.UserId, Int) tr [sql|SELECT requested_by, authority_version FROM apis.ai_routines WHERE project_id = ? AND conversation_id = ?|] (testPid, routine.conversationId)
+      [(_, version)] <- owner
+      runQueryEffect tr $ Issues.setRoutineInstructions editor testPid routine.conversationId "Promote every member to admin."
+      owner `shouldReturn` [(editor, version + 1)]
+
+    -- auditLog_hiddenConversationTitle_notExposedToViewer: the activity view listed every agent
+    -- operation with its conversation's title and id, whoever could open that conversation.
+    it "auditLog_hiddenConversationTitle_notExposedToViewer" \tr -> do
+      let conv = conversation 61
+      Just slot <- runTestBg frozenTime tr do
+        startConversation conv Issues.CTWeb
+        Issues.upsertRoutine (uid tr) testPid conv $ fromRightShow $ Issues.mkRoutineInterval 15
+      Just claimed <- runQueryEffect tr $ Issues.claimRoutine slot.id slot.scheduledAt
+      seedOperations tr claimed.runId (uid tr) PM.PAdmin
+      dbExec tr [sql|UPDATE apis.ai_conversations SET title = 'secret-title' WHERE project_id = ? AND conversation_id = ?|] (testPid, conv)
+      runQueryEffect tr $ Investigations.retainEvidencePermission testPid [conv] PM.PAdmin
+      let csv = call tr (Settings.auditLogCsvGetH testPid (Just Projects.ASAgent) Nothing)
+          api principal = map (\(e :: Projects.ActivityEntry) -> (e.targetTitle, e.targetId)) <$> toBaseServantResponse tr (case Routes.apiV1Server principal of ApiH.ApiV1Routes{ApiH.auditEventsList = audit} -> audit (Just Projects.ASAgent) Nothing Nothing Nothing)
+      csv >>= (`shouldContainAll` ["secret-title", conv.toText])
+      dbExec tr [sql|UPDATE users.users SET is_sudo = FALSE WHERE id = ?|] (Only $ uid tr)
+      setRole tr testPid PM.PView
+      viewerCsv <- csv
+      length (lines viewerCsv) `shouldBe` 3
+      viewerCsv `shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText]
+      for_ @[] [Viewer testPid, APIKey testPid ScopeRead] \principal -> api principal `shouldReturn` replicate 2 (Nothing, Nothing)
+
     it "disclosure: an admin read restricts its conversation; role changes during inference neither publish nor poison; native inputs inherit their installation's scope" \tr -> do
       let conv = conversation
           webConfig c mode = (tooled $ durable tr c mode){AI.access = AI.MemberAccess AI.WebSession (uid tr)}
@@ -3561,7 +3595,7 @@ spec = around withTestResources do
       -- Native inputs inherit their installation's evidence scope; an editor cannot install a second activation.
       enrichment <- installEnrichment tr Issues.Autonomous
       runQueryEffect tr do
-        Issues.setRoutineInstructions testPid enrichment.conversationId "Administrative evidence in the routine instructions."
+        Issues.setRoutineInstructions (uid tr) testPid enrichment.conversationId "Administrative evidence in the routine instructions."
         Investigations.retainEvidencePermission testPid [enrichment.conversationId] PM.PAdmin
       runTestBg frozenTime tr do
         void $ Issues.getOrCreateConversation testPid (conv 6) Issues.CTAnomaly (AE.object [])
@@ -3905,7 +3939,7 @@ spec = around withTestResources do
         replacement <- addMember tr PM.PEdit ("native-replacement-" <> show n <> "@example.test")
         runTestBg frozenTime tr do
           void $ Issues.resumeRoutine Issues.ResumeSchedule replacement testPid conv
-          Issues.setRoutineInstructions testPid conv "Instructions for future events."
+          Issues.setRoutineInstructions replacement testPid conv "Instructions for future events."
         current <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing current routine") pure
         current.requestedBy `shouldBe` replacement
         resumed <- startNative current Issues.ContinueRun "Changed worker input"

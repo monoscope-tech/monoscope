@@ -127,6 +127,7 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations (foreignDiscordChannels)
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorToInput)
@@ -464,7 +465,10 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , issuesBulk = apiIssuesBulk actor pid
     , incidentsList = apiIncidentsList pid
     , incidentGet = apiIncidentGet pid
-    , auditEventsList = \source actorM before limit -> Projects.projectActivity pid source actorM before (maybe 100 (max 1 . min 500) limit)
+    , auditEventsList = \source actorM before limit -> do
+        let role = case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
+        visible <- Investigations.visibleConversationIds pid role $ maybe Investigations.ProjectViewer Investigations.MemberViewer (principalUser actor)
+        Projects.projectActivity pid visible source actorM before (maybe 100 (max 1 . min 500) limit)
     , -- Teams + Members
       teamsList = apiTeamsList pid
     , teamGet = apiTeamGet pid

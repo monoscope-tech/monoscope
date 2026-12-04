@@ -37,6 +37,8 @@ import System.Config qualified as Config
 import System.Types (ATBackgroundCtx, Done (..))
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
+import Web.Auth qualified as Auth
+import Web.I18n qualified as I18n
 
 
 -- | Set one text[] column of the project's @everyone team.
@@ -309,6 +311,18 @@ spec = around withTestResources do
     -- testServantWithNotifications_handlerError_propagates: a rejected send (here the rate limit)
     -- returned no notifications instead of failing, so assertions on them passed vacuously.
     isLeft <$> try @SomeException (testServantWithNotifications tr (Settings.notificationsTestPostH testPid (TestForm "runtime_exception" TCEmail Nothing))) `shouldReturn` True
+
+    -- notificationsTest_viewerAndDemoGuest_areRefused: the send was gated on membership alone,
+    -- after a rate-limit probe that answered non-members too.
+    viewerPid <- createTestProject tr "Notify viewer"
+    let testSends = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.notification_test_history WHERE project_id = ?|] (Only viewerPid)
+    setRole tr viewerPid PView
+    httpStatus tr (Settings.notificationsTestPostH viewerPid (TestForm "runtime_exception" TCAll Nothing)) `shouldReturn` 403
+    testSends `shouldReturn` 0
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    httpStatus tr{trSessAndHeader = guest} (Settings.notificationsTestPostH Projects.demoProjectId (TestForm "runtime_exception" TCAll Nothing)) `shouldReturn` 403
+    dbExec tr [sql|INSERT INTO apis.notification_test_history (project_id, issue_type, channel, target, status) VALUES (?, 'runtime_exception', 'email', '', 'sent')|] (Only viewerPid)
+    assertNonMemberDenied tr viewerPid $ Settings.notificationsTestPostH viewerPid (TestForm "runtime_exception" TCAll Nothing)
 
     -- The endpoint template takes {{1}} project and {{2}} the issue path (also its button URL):
     -- the third variable it was sent failed every alert with Twilio 21656 (prod 2026-11-22).
