@@ -9,8 +9,10 @@ import { DEFAULT_GUEST_TMPFS, RealFSProvider, ReadonlyProvider, VM, VmCheckpoint
 // and HEAD with a fixed User-Agent, plus git's upload-pack POST so git dependencies fetch. GitHub is an
 // accepted risk (2026-11-19): a repository's traffic insights list the paths its visitors fetched, so
 // that code could exfiltrate source through crafted URLs; without it no git-pinned dependency builds.
+// mise installs services and toolchains on demand: its version index, GitHub release assets (where
+// release downloads redirect), and conda-forge, a package registry like the others.
 const { httpHooks } = createHttpHooks({
-  allowedHosts: ['deb.debian.org', 'security.debian.org', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'index.crates.io', 'static.crates.io', 'static.rust-lang.org', 'proxy.golang.org', 'sum.golang.org', 'hackage.haskell.org', 'www.stackage.org', 'downloads.haskell.org', 'get-ghcup.haskell.org', 'nodejs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'rubygems.org', 'index.rubygems.org', 'raw.githubusercontent.com', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com'],
+  allowedHosts: ['deb.debian.org', 'security.debian.org', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'index.crates.io', 'static.crates.io', 'static.rust-lang.org', 'proxy.golang.org', 'sum.golang.org', 'hackage.haskell.org', 'www.stackage.org', 'downloads.haskell.org', 'get-ghcup.haskell.org', 'nodejs.org', 'repo.maven.apache.org', 'repo1.maven.org', 'rubygems.org', 'index.rubygems.org', 'raw.githubusercontent.com', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'mise-versions.jdx.dev', 'conda.anaconda.org', 'repo.yarnpkg.com'],
   // ghcup's release metadata is the only GitHub content a guest may read.
   isRequestAllowed: (request) => {
     const { host, pathname } = new URL(request.url);
