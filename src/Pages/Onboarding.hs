@@ -60,6 +60,7 @@ import Database.PostgreSQL.Simple.Newtypes (getAeson)
 import Effectful (Eff, (:>))
 import Effectful.Concurrent.Async (concurrently)
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Exception (trySync)
 import Effectful.Reader.Static (ask)
 import Effectful.State.Static.Local qualified as State
 import Effectful.Time qualified as Time
@@ -87,7 +88,7 @@ import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
-import Servant (ServerError, err404)
+import Servant (ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
@@ -2015,6 +2016,7 @@ stepIndicatorOf total step title prevUrl = do
 proxyLandingH :: (Error ServerError :> es, HTTP :> es, State.State HXRedirectDest :> es, State.State HXReswap :> es, State.State TriggerEvents :> es, State.State XWidgetJSON :> es) => [Text] -> Eff es (RespHeaders ProxiedPage)
 proxyLandingH = \case
   path@("docs" : "sdks" : guide) | T.intercalate "/" guide `elem` [fw.docsPath | g <- integrationGroups, l <- g.languages, fw <- l.frameworks] -> do
-    response <- W.getWith (W.defaults & Wreq.redirects L..~ 0) $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path
-    addRespHeaders $ ProxiedPage $ decodeUtf8 $ fromMaybe "" $ response L.^? W.responseBody
+    -- The trailing slash is the docs site's canonical form; without it the site answers 308 and redirects aren't followed.
+    response <- trySync $ W.getWith (W.defaults & Wreq.redirects L..~ 0) $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path <> "/"
+    either (const $ throwError err502) (addRespHeaders . ProxiedPage . decodeUtf8 . L.view W.responseBody) response
   _ -> throwError err404
