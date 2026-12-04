@@ -4,6 +4,7 @@ import BackgroundJobs qualified
 import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (..))
 import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
+import Data.Cache qualified as Cache
 import Data.ByteString.Base64 qualified as B64
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List qualified as L
@@ -14,6 +15,7 @@ import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
@@ -35,10 +37,11 @@ import Servant.API (Header, Headers, ResponseHeader (..), getHeaders, getRespons
 import Servant.Server (ServerError (..))
 import Servant.Server qualified as Servant
 import Servant.Server.Experimental.Auth (unAuthHandler)
+import System.Clock (Clock (Monotonic), TimeSpec (..), getTime)
 import System.Config (AuthContext (hasqlPool))
 import System.Config qualified as Config
 import System.Server qualified as Server
-import System.Types (ATBaseCtx, ApiPrincipal (..))
+import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..))
 import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
@@ -96,21 +99,25 @@ spec = around withTestResources do
     (T.isInfixOf "/authorize?" plain, T.isInfixOf "screen_hint" plain, T.isInfixOf "login_hint" plain, T.isInfixOf "connection" plain) `shouldBe` (True, False, False, False)
 
     -- GET /device?action=approve approved, so any link could bind an attacker's CLI code to the clicker.
-    code <- T.take 8 . UUID.toText <$> UUIDV4.nextRandom
+    code <- T.toUpper . T.take 8 . UUID.toText <$> UUIDV4.nextRandom
     let bound = dbOne @_ @Bool tr [sql| SELECT session_id IS NOT NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only code)
     dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), gen_random_uuid()::text, ?, now() + interval '5 minutes') |] (Only code)
-    prompt <- call tr $ Auth.deviceApproveH False (Just code)
+    prompt <- call tr $ Auth.deviceApproveH Nothing
     renderT prompt `shouldSatisfy` T.isInfixOf "method=\"POST\""
     bound `shouldReturn` False
-    _ <- testServant tr $ Auth.deviceApproveH True (Just code)
+    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm code)
     bound `shouldReturn` True
+    -- devicePrefilledCode_oneClickApproval: the CLI's link carried its code, so a phishing link
+    -- approved in one click; the approver now types the code shown in their own terminal.
+    Right issued <- base Auth.deviceCodeH
+    issued.userCode `shouldNotSatisfy` (`T.isInfixOf` issued.verificationUri)
 
     -- Device token is single-use: an approved code redeems once, a replay is refused, and a
     -- pending (unapproved) poll must not consume the row.
     dcode <- UUID.toText <$> UUIDV4.nextRandom
-    ucode <- T.take 8 . UUID.toText <$> UUIDV4.nextRandom
+    ucode <- T.toUpper . T.take 8 . UUID.toText <$> UUIDV4.nextRandom
     dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), ?, ?, now() + interval '5 minutes') |] (dcode, ucode)
-    _ <- testServant tr $ Auth.deviceApproveH True (Just ucode)
+    _ <- testServant tr $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm ucode)
     Right firstExchange <- base $ Auth.deviceTokenH (Just dcode)
     firstExchange.sessionId `shouldSatisfy` isJust
     Right replay <- base $ Auth.deviceTokenH (Just dcode)
@@ -126,10 +133,10 @@ spec = around withTestResources do
     key <- createTestAPIKey tr testPid "metadata"
     Right meta <- base $ Auth.clientMetadataH (Just key)
     (meta.projectId, meta.topicId, meta.pubsubProjectId) `shouldBe` (testPid, "monoscope-prod-default", "past-3")
-    -- backward compatibility: a token minted with the former AES-CTR format still authenticates
-    -- (the key is matched by key_prefix and decrypted via the legacy fallback in clientMetadataH).
+    -- backward compatibility: a stored token minted in the former AES-CTR format still authenticates by key_prefix.
     legacyUuid <- UUIDV4.nextRandom
-    let legacyTok = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyUuid)
+    let legacyFormat u = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText u)
+        legacyTok = legacyFormat legacyUuid
     dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyUuid, testPid, legacyTok)
     Right legacyMeta <- base $ Auth.clientMetadataH (Just legacyTok)
     legacyMeta.projectId `shouldBe` testPid
@@ -137,6 +144,13 @@ spec = around withTestResources do
     deletedKey <- createTestAPIKey tr victim "metadata"
     dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only victim)
     for_ [Just "invalid-api-key", Just (T.drop 1 key), Just deletedKey, Nothing] \k -> base (Auth.clientMetadataH k) >>= (`shouldBe` Just 401) . leftToMaybe . first errHTTPCode
+    -- clientMetadata_readKeyOrForgedToken_isRefused: a read-only key collected the publisher credential, and
+    -- the old fixed-IV encryption of any key's id was accepted as that key without matching key_prefix.
+    keyId <- dbOne @_ @UUID.UUID tr [sql| SELECT id FROM projects.project_api_keys WHERE key_prefix = ? |] (Only key)
+    readKey <- toServantResponse tr (Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "metadata-read" Nothing (Just ScopeRead))) <&> snd >>= \case
+      Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
+      _ -> fail "read key not created"
+    for_ [Just readKey, Just (legacyFormat keyId)] \k -> base (Auth.clientMetadataH k) >>= (`shouldBe` Just 401) . leftToMaybe . first errHTTPCode
 
   it "roles: demo and viewer bearers only read, editors cannot administer, cross-site basic-auth writes and logged-out sessions are refused" \tr -> do
     let sid = UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
@@ -165,6 +179,23 @@ spec = around withTestResources do
     alive `shouldReturn` True
     void $ toBaseServantResponse tr $ Auth.logoutH (Just $ "monoscope_session=" <> sid)
     alive `shouldReturn` False
+    -- cliLogout_bearerSession_isRevoked: the CLI holds no cookie, so its logout deleted only a local file.
+    cliSid <- UUIDV4.nextRandom
+    runQueryEffect tr $ Projects.insertSession (Projects.PersistentSessionId cliSid) (getResponse tr.trSessAndHeader).user.id (Projects.SessionData mempty)
+    let cliAlive = dbOne @_ @Bool tr [sql| SELECT EXISTS (SELECT 1 FROM users.persistent_sessions WHERE id = ?) |] (Only cliSid)
+    cliAlive `shouldReturn` True
+    void $ toBaseServantResponse tr $ Auth.deviceLogoutH (Just $ "Bearer " <> UUID.toText cliSid)
+    cliAlive `shouldReturn` False
+
+  -- apiKeyCache_liveEntry_expiresWithin30s: a revocation clears only the revoking process's cache, so every
+  -- other process kept accepting the key for the full five-minute TTL.
+  it "apiKeyCache_liveEntry_expiresWithin30s" \tr -> do
+    key <- createTestAPIKey tr testPid "cache-ttl"
+    Cache.delete tr.trATCtx.projectKeyCache key
+    void $ runQueryEffect tr $ ProjectApiKeys.resolveApiKey UsedForApi key
+    now <- getTime Monotonic
+    entries <- Cache.toList tr.trATCtx.projectKeyCache
+    [subtract now <$> expiry | (k, Just _, expiry) <- entries, k == key] `shouldSatisfy` \ttls -> not (null ttls) && all (maybe False (<= TimeSpec 30 0)) ttls
 
   -- 2026-11 audit: a key bearer authenticated as the unrestricted `Authenticated` principal, so an
   -- editor who read the ingestion key could add members, mint keys and patch the project.
@@ -226,7 +257,23 @@ spec = around withTestResources do
     run <- runQueryEffect tr (Issues.runContextFor demoPid (Issues.ConversationClaim runId)) >>= maybe (fail "guest run missing") pure
     fmap (.policy) <$> runQueryEffect tr (Issues.runContextAuthority run) `shouldReturn` Just Issues.Observe
     let guestBearer (m, p) = Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> UUID.toASCIIBytes Auth.demoGuestSessionId.getPersistentSessionId), ("X-Project-Id", encodeUtf8 demoPid.toText)]}
-    traverse (fmap (bimap errHTTPCode \case Editor _ -> True; _ -> False) . guestBearer) [("GET", "/api/v1/events"), ("POST", "/api/v1/api_keys")] `shouldReturn` ([Right True, Left 403] :: [Either Int Bool])
+    -- demoGuest_publicSessionIdBearer_isDemoReader: the guest's published session id as a bearer was an
+    -- Editor, which fetched the demo's ingestion key and saved widget SQL; it now reads like any anonymous demo caller.
+    traverse (fmap (bimap errHTTPCode \case DemoReader _ -> True; _ -> False) . guestBearer) [("GET", "/api/v1/events"), ("GET", "/api/v1/ingestion-key"), ("POST", "/api/v1/api_keys"), ("PUT", "/api/v1/dashboards/" <> UUID.toASCIIBytes UUID.nil <> "/widgets"), ("POST", "/api/v1/dashboards")] `shouldReturn` ([Right True, Right True, Left 401, Left 401, Left 401] :: [Either Int Bool])
+    -- demoGuest_apiKeysPage_hidesKeyValues: the guest's edit role revealed the demo's full keys.
+    demoKey <- createTestAPIKey tr demoPid "demo-full"
+    keysPage <- call asGuest (Settings.apiGetH demoPid)
+    (renderT keysPage `shouldNotSatisfy` T.isInfixOf demoKey) >> (renderT keysPage `shouldSatisfy` T.isInfixOf (T.take 8 demoKey))
+    -- demoGuest_deviceApproval_mintsNoSession: approving a CLI code gave the guest a private session
+    -- that the demo checks keyed on the shared session id never recognised.
+    gcode <- T.toUpper . T.take 8 . UUID.toText <$> UUIDV4.nextRandom
+    dbExec tr [sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (gen_random_uuid(), gen_random_uuid()::text, ?, now() + interval '5 minutes') |] (Only gcode)
+    _ <- testServant asGuest $ Auth.deviceApproveH (Just $ Auth.DeviceCodeForm gcode)
+    dbOne @_ @Bool tr [sql| SELECT session_id IS NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only gcode) `shouldReturn` True
+    otherSid <- Projects.PersistentSessionId <$> UUIDV4.nextRandom
+    runQueryEffect tr $ Projects.insertSession otherSid (getResponse guest).user.id (Projects.SessionData mempty)
+    Right otherGuest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID (Just otherSid) "requestID" False "light" I18n.En Nothing Nothing Nothing Auth.ChallengeRedirect
+    httpStatus tr{trSessAndHeader = otherGuest} (void $ CodeContext.memoryGetH demoPid Nothing) `shouldReturn` 404
 
   -- demoGuestSession_outlivesSessionTtl: the fixed guest row aged out under the 30-day session TTL, and
   -- its re-insert was a no-op on the same id, so every anonymous demo request went to login.

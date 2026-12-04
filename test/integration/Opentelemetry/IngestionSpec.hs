@@ -688,6 +688,17 @@ spec = do
       endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
       sort (V.toList $ (.urlPath) <$> endpoints) `shouldBe` ["/", "/api/v1/user/login"]
 
+    -- pubsubMessage_inactiveProject_isDropped: the body names the project, and an unknown or deleted id
+    -- was written as a tenant of its own.
+    it "pubsubMessage_inactiveProject_isDropped" \tr -> do
+      gone <- createTestProject tr "sdk-request-deleted"
+      dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only gone)
+      unknown <- UUIDId <$> UUIDV4.nextRandom
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let msg pid = toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid
+      runTestBg frozenTime tr (processMessages [("gone", msg gone), ("unknown", msg unknown)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["gone", "unknown"]) . fst)
+      for_ [gone, unknown] \pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
+
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
       -- Its own project: TimeFusion is shared, so a testPid read could see an earlier run's rows.
       pid <- createTestProject tr "extraction-worker"

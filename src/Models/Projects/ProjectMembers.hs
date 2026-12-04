@@ -285,7 +285,7 @@ sessionAndProjectAtLeastMember
   -> Eff es (Projects.Session, Projects.Project)
 sessionAndProjectAtLeastMember perm pid = do
   sp@(sess, _) <- sessionAndProjectAtLeast perm pid
-  when (CI.original sess.user.email == Projects.demoGuestEmail) $ EffError.throwError err403
+  when (Projects.isDemoGuest sess.user) $ EffError.throwError err403
   pure sp
 
 

@@ -17,7 +17,6 @@ import Data.Aeson.Types qualified as AET
 import Data.Algorithm.Diff qualified as Diff
 import Data.ByteString.Lazy qualified as LBS
 import Data.Cache qualified as Cache
-import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.CodeReview qualified as Agent
@@ -72,7 +71,6 @@ import System.Types (ATAuthCtx, ActionResult, DB, Done, Outcome (..), Refusal (.
 import Text.Slugify (slugify)
 import Utils (LoadingSize (..), TabStrip (..), countNoun, faSprite_, htmxIndicator_, navTabStrip_, nonEmptyT, renderMarkdown, sanitizeMarkdownHtml, textOnlyHtml)
 import Web.ApiTypes (readOnlyMessage)
-import Web.Auth (demoGuestSessionId)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), RepositoryTab (..), urls)
@@ -81,7 +79,7 @@ import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), RepositoryTab 
 issueFixForViewer :: (DB es, Error ServerError :> es) => Projects.ProjectId -> IssueFixes.FixId -> Projects.Session -> Eff es (Agent.FixResult, Agent.Explanation)
 issueFixForViewer pid fid session = do
   let missing = err404{errHeaders = [(Header.hCacheControl, "private, no-store")]}
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError missing
+  when (Projects.isDemoGuest session.user) $ throwError missing
   maybe (throwError missing) pure =<< IssueFixes.mediaFor pid fid session.user.id
 
 
@@ -105,7 +103,7 @@ issueFixGetH pid fid = do
 issueFixEvidenceH :: Projects.ProjectId -> IssueFixes.FixId -> ATAuthCtx (Html ())
 issueFixEvidenceH pid fid = do
   session <- Projects.getSession
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError err404
+  when (Projects.isDemoGuest session.user) $ throwError err404
   media <- IssueFixes.mediaFor pid fid session.user.id
   pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid) media
 
@@ -333,7 +331,7 @@ data WikiGet = WikiGet
 memoryPageH :: Projects.ProjectId -> WikiSelection -> Maybe Memory.PagePath -> Maybe Text -> Bool -> Maybe (MemoryForm, Text) -> ATAuthCtx (RespHeaders (PageCtx WikiGet))
 memoryPageH pid selection after search editRequested draft = do
   (session, _, bw) <- mkPageCtx pid
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError err404
+  when (Projects.isDemoGuest session.user) $ throwError err404
   canEdit <- maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
   -- @newPath@ is the path a new page starts at; an editor following a link to a missing page gets one there.
   (selected, newPath) <- case selection of
@@ -560,7 +558,7 @@ repositoriesPageH pid selection = do
         ReviewsPage -> (PullRequests, Nothing)
         FixesPage -> (Fixes, Nothing)
         UsagePage -> (Usage, Nothing)
-      canReadWiki = session.persistentSession.id /= demoGuestSessionId
+      canReadWiki = not $ Projects.isDemoGuest session.user
   content <- case selection of
     OverviewPage sampleM _ -> do
       mappings <- CodeContext.getCodeMappings pid
@@ -746,7 +744,7 @@ repositoriesPageH pid selection = do
             form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Close"
             when (canEdit && run.revision == run.latestRevision && run.state /= ImpactReviews.Reviewing) $ button_ ([type_ "button", class_ "btn btn-sm btn-primary", hxPost_ (urls.impactReviewRetry pid run.id), [__|on click call (closest <dialog/>).close()|]] <> morphTarget_ "repository-content") "Rerun review"
     FixesPage -> do
-      runs <- if session.persistentSession.id == demoGuestSessionId then pure [] else IssueFixes.latestMediaForUser pid session.user.id
+      runs <- if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id
       pure $ section_ [class_ "space-y-4"] do
         h2_ [class_ "text-base font-semibold text-textStrong"] "Issue fixes"
         p_ [class_ "text-sm text-textWeak"] "Completed fixes and their verification evidence. Available to project administrators."
@@ -1258,7 +1256,7 @@ codeMappingsContent :: Projects.ProjectId -> Maybe Text -> Maybe GitSync.GitHubC
 codeMappingsContent pid sampleM credentialM repositoryM = do
   session <- Projects.getSession
   -- The demo guest edits the demo, but its GitHub credential reaches operator repositories.
-  canEdit <- (CI.original session.user.email /= Projects.demoGuestEmail &&) . maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
+  canEdit <- (not (Projects.isDemoGuest session.user) &&) . maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
   allAccounts <- if canEdit then codeContextCredentials pid else GitSync.getGitHubCredentials pid
   let accounts = filter (\c -> maybe True (\r -> (r.host, r.apiBase) == (c.host, c.apiBase)) repositoryM) allAccounts
       requested = credentialM <|> (repositoryM >>= (.credentialId))

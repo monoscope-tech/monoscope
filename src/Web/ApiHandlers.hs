@@ -939,11 +939,8 @@ apiIngestionKey :: ApiPrincipal -> ATBaseCtx (Headers '[Header "Cache-Control" T
 apiIngestionKey = \case
   DemoReader _ -> refuse AuthenticationRequired
   Viewer _ -> refuse InsufficientRole
-  -- A read-only key must not obtain a key that writes; an ingest-only key never gets this far
-  -- ('principalRefusal'). A full key, like a user, could already mint any key.
-  APIKey _ ScopeRead -> refuse InsufficientRole
-  APIKey _ ScopeIngest -> refuse InsufficientRole
-  APIKey pid ScopeFull -> ingestionKey pid
+  -- A key already is a credential: handing it a sibling key let it outlive its own revocation.
+  APIKey _ _ -> refuse InsufficientRole
   Authenticated pid -> ingestionKey pid
   -- Settings already shows editors the project's keys.
   Editor pid -> ingestionKey pid

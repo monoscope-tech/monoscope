@@ -23,6 +23,7 @@ module Models.Projects.Projects (
   projectIdFromText,
   demoProjectId,
   demoGuestEmail,
+  isDemoGuest,
   usersByProjectId,
   projectEmailRecipients,
   projectPhoneRecipients,
@@ -322,6 +323,11 @@ demoProjectId = UUIDId UUID.nil
 -- migration 0001; 'Models.Projects.ProjectMembers.memberPermissionsSql' caps it at view.
 demoGuestEmail :: Text
 demoGuestEmail = "hello@monoscope.tech"
+
+
+-- | Keyed on the account, not the shared session id: any other session the guest mints is the guest too.
+isDemoGuest :: User -> Bool
+isDemoGuest = (== demoGuestEmail) . CI.original . (.email)
 
 
 data Project = Project

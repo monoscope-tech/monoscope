@@ -127,8 +127,11 @@ processMessages msgs attrs =
       if null rMsgs
         then pure ([], poison, Nothing)
         else do
+          -- The body names the project, so only live projects take it: unknown, deleted and
+          -- deactivated ids are dropped here rather than written as a tenant of their own.
           projectCaches <-
-            fetchIngestCaches (ordNub $ (\(_, _, m) -> UUIDId m.projectId) <$> rMsgs)
+            fetchIngestCaches =<< filterM (fmap isJust . Projects.activeProjectById) (ordNub $ (\(_, _, m) -> UUIDId m.projectId) <$> rMsgs)
+          Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projectCaches]) []
 
           -- Track (ackId, raw) alongside each emitted span so we can map any
           -- per-row write poison back to the source message for DLQ routing.

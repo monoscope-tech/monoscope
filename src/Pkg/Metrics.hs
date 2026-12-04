@@ -38,6 +38,7 @@ module Pkg.Metrics (
   freeTierBatchesDropped,
   freeTierSampledOut,
   unkeyedProjectRefused,
+  inactiveProjectDropped,
   deadIdentityDropped,
   drainFlushesCompleted,
   drainSpansFlushed,
@@ -339,6 +340,12 @@ freeTierSampledOut = mkCounter "monoscope.ingest.free_tier.sampled_out" Nothing
 unkeyedProjectRefused :: Counter Int64
 unkeyedProjectRefused = mkCounter "monoscope.ingest.unkeyed_project.refused" Nothing
 {-# NOINLINE unkeyedProjectRefused #-}
+
+
+-- | Pub/Sub messages whose body named a project that is unknown, deleted or deactivated.
+inactiveProjectDropped :: Counter Int64
+inactiveProjectDropped = mkCounter "monoscope.ingest.inactive_project.dropped" Nothing
+{-# NOINLINE inactiveProjectDropped #-}
 
 
 -- | DLQ messages whose every API key re-read as unknown, revoked, or on a deleted project on
