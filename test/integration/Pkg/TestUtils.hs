@@ -932,6 +932,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   hasqlJobs <- mkHasqlPool 2 cstr
   hasqlTf <- mkHasqlPool 2 tfPgUrl
   tfChartPool <- newPool $ setNumStripes (Just 1) $ defaultPoolConfig (connectPostgreSQL tfPgUrl) close 60 2
+  stampsReceipt <- Config.storeHasReceiptColumn tfChartPool
   sessAndHeader <- testSessionHeader pool hasqlMain
 
   -- Load .env file for tests (to get OPENAI_API_KEY and other non-database configs)
@@ -991,7 +992,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           hasqlMain
           hasqlJobs
           hasqlTf
-          False
+          (Telemetry.TfWrite False stampsReceipt)
           projectCache
           logsPatternCache
           hostStatsCache

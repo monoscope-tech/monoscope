@@ -427,6 +427,7 @@ spec = do
         replicateM_ 2 $ send >> ((V.head <$> countOf name) `shouldReturn` 1)
 
     it "usageTotals_backDatedRows_billedByReceiveTime: rows claiming an earlier time count in the window they arrive in, not the one they claim" \tr -> do
+      unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
       pid <- createTestProject tr "usage-back-dated"
       key <- createTestAPIKey tr pid "usage-back-dated-key"
       now <- getCurrentTime
