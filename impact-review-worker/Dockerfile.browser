@@ -41,8 +41,11 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/proof/browsers
 COPY package.json package-lock.json /opt/proof/
 COPY web-components/package.json web-components/package-lock.json /opt/proof/web-components/
-RUN cd /opt/proof && npm ci --no-audit --no-fund && cd web-components && npm ci --no-audit --no-fund && npm install --no-save --no-audit --no-fund playwright@1.58.2 \
-  && npx playwright install --with-deps chromium && rm -rf /root/.npm /var/lib/apt/lists/* && chmod -R a+rX /opt/proof \
+# Browsers match the lockfile's Playwright, which /node_modules exposes to scripts in any repository or /tmp:
+# Node's resolution walks up to /, and only monoscope checkouts link /opt/proof/node_modules themselves.
+RUN cd /opt/proof && npm ci --no-audit --no-fund && npx playwright install --with-deps chromium \
+  && mkdir /node_modules && ln -s /opt/proof/node_modules/playwright /opt/proof/node_modules/playwright-core /opt/proof/node_modules/@playwright /node_modules/ \
+  && cd web-components && npm ci --no-audit --no-fund && rm -rf /root/.npm /var/lib/apt/lists/* && chmod -R a+rX /opt/proof \
   && mkdir -p /opt/proof/web-components/node_modules/.vite && chmod 1777 /opt/proof/web-components/node_modules/.vite
 # Headless Chromium hints fonts in full by default, which spaces glyphs unevenly ("Surve ys") in every
 # screenshot; agents launch the browser themselves, so the flag lives in a wrapper around each binary.
