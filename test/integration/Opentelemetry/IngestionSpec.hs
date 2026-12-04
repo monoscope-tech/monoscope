@@ -7,7 +7,7 @@ module Opentelemetry.IngestionSpec (spec) where
 import BackgroundJobs qualified
 import Control.Concurrent.STM (check, stateTVar)
 import Control.Exception (ErrorCall (..), evaluate)
-import Control.Lens ((%~), (.~))
+import Control.Lens ((%~), (.~), (?~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AEL
@@ -759,7 +759,7 @@ spec = do
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
       dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = true WHERE id = ? |] (Only b)
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
-      let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.key "msg_id" .~ AE.toJSON mid
+      let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
           rows pid = telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid)
           process msgs = do
             batch <- forM msgs \(ackId, pid, key) -> (ackId,,key) <$> msg pid
