@@ -14,6 +14,7 @@ import Data.Time (UTCTime (..), addUTCTime, fromGregorian, getCurrentTime, nomin
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
+import Ki qualified
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
@@ -34,6 +35,7 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as ProjectsP
 import Pages.Settings qualified as Settings
 import Pkg.AdConversions qualified as AdConversions
+import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.TestUtils
 import Servant.API (Header, Headers, ResponseHeader (..), getHeaders, getResponse, lookupResponseHeader)
 import Servant.Server (ServerError (..))
@@ -209,6 +211,45 @@ spec = around withTestResources do
     now <- getTime Monotonic
     entries <- Cache.toList tr.trATCtx.projectKeyCache
     [subtract now <$> expiry | (k, Just _, expiry) <- entries, k == key] `shouldSatisfy` \ttls -> not (null ttls) && all (maybe False (<= TimeSpec 30 0)) ttls
+
+  -- apiKey_malformed_isRefusedBeforeLookup: every presented string, garbage included, cost a key
+  -- lookup and a cache entry that was never purged, so distinct junk keys grew the cache without bound.
+  it "apiKey_malformed_isRefusedBeforeLookup_andMissesStayBounded" \tr -> do
+    deadPool <- mkHasqlPool 1 "host=127.0.0.1 port=1 connect_timeout=1"
+    cache <- Cache.newCache Nothing
+    let resolve pool ks = runQueryEffect tr{trATCtx = tr.trATCtx{Config.projectKeyCache = cache, hasqlPool = pool}} $ traverse (ProjectApiKeys.resolveApiKey UsedForApi) ks
+        wellFormed = T.take 48 . (<> T.replicate 48 "k") . T.filter (/= '-') . UUID.toText <$> UUIDV4.nextRandom
+    resolve deadPool ["", "invalid-key", T.replicate 4096 "k", UUID.toText UUID.nil, "v1:" <> T.replicate 48 "k"] `shouldReturn` replicate 5 Nothing
+    Cache.size cache `shouldReturn` 0
+    -- The dead pool is reached only by a key that could exist.
+    (resolve deadPool . pure =<< wellFormed) `shouldThrow` anyException
+    for_ [1 .. ProjectApiKeys.maxCachedKeys] \(i :: Int) -> Cache.insert cache (show i) Nothing
+    unknown <- replicateM 50 wellFormed
+    resolve tr.trATCtx.hasqlPool unknown `shouldReturn` (Nothing <$ unknown)
+    Cache.size cache `shouldReturn` ProjectApiKeys.maxCachedKeys
+    -- Expired entries make room again.
+    Cache.purge cache
+    for_ [1 .. ProjectApiKeys.maxCachedKeys] \(i :: Int) -> Cache.insert' cache (Just 0) (show i) Nothing
+    resolve tr.trATCtx.hasqlPool (take 1 unknown) `shouldReturn` [Nothing]
+    Cache.size cache `shouldReturn` 1
+
+  -- apiKeyRevocation_reachesOtherProcesses: a revocation cleared only the revoking process's cache,
+  -- so every other process kept accepting the key until its entry expired.
+  it "apiKeyRevocation_reachesOtherProcesses" \tr -> do
+    pid <- createTestProject tr "key-revocation"
+    key <- createTestAPIKey tr pid "revoke-me"
+    other <- Cache.newCache Nothing
+    let resolveInOther = fmap fst <$> runQueryEffect tr{trATCtx = tr.trATCtx{Config.projectKeyCache = other}} (ProjectApiKeys.resolveApiKey UsedForApi key)
+    Cache.insert other "before-listening" Nothing
+    Ki.scoped \scope -> do
+      void $ Ki.fork scope $ ProjectApiKeys.listenKeyInvalidations tr.trConnStr other
+      -- It empties the cache once listening, since announcements made before then are lost.
+      eventually (Cache.size other) (== 0) `shouldReturn` 0
+      resolveInOther `shouldReturn` Just pid
+      Just k <- find ((== key) . (.keyPrefix)) <$> runQueryEffect tr (ProjectApiKeys.projectApiKeysByProjectId pid)
+      runQueryEffect tr (ProjectApiKeys.revokeApiKey k.id) `shouldReturn` 1
+      eventually (Cache.lookup other key) isNothing `shouldReturn` Nothing
+      resolveInOther `shouldReturn` Nothing
 
   -- 2026-11 audit: a key bearer authenticated as the unrestricted `Authenticated` principal, so an
   -- editor who read the ingestion key could add members, mint keys and patch the project.

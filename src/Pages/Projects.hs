@@ -1513,7 +1513,7 @@ deleteProjectGetH pid = act do
       -- keeps charging the customer, and their next signup opens a second one.
       whenJustM (Projects.projectById pid) $ Settings.cancelProjectSubscription appCtx.config
       apiKeys <- ProjectApiKeys.projectApiKeysByProjectId pid
-      _ <- Projects.deleteProject pid
+      Projects.deleteProject pid
       liftIO $ forM_ apiKeys \key -> Cache.insert appCtx.projectKeyCache key.keyPrefix Nothing
       BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.DeletedProject pid]
       Right ProjectDeleted <$ Projects.logAuditS pid Projects.AEProjectDeleted sess Nothing

@@ -687,7 +687,6 @@ configToEnv config = do
   hasqlJobsPool <- liftIO $ DeriveUtils.mkHasqlPool 10 mainHasqlSettings
   hasqlTimefusionPool <- liftIO $ DeriveUtils.mkHasqlPoolWithIdleTimeout (fromIntegral timefusionIdleSeconds) 30 tfHasqlSettings
   projectCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
-  -- Revocation clears only this process's entry; other replicas keep a revoked key until it expires.
   projectKeyCache <- liftIO $ newCache (Just $ TimeSpec (5 * 60) 0)
   keyUseStamps <- liftIO $ newCache (Just $ TimeSpec (60 * 60) 0)
   logsPatternCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)

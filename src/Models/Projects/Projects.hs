@@ -203,6 +203,7 @@ import Hasql.Statement (Statement)
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Ids (ProjectId, UserId, pattern UserId)
+import Models.Projects.ApiKeyScope (announceKeys)
 import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), idFromText, selectFrom)
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Parser.Stats (Section)
@@ -955,10 +956,15 @@ updateProjectBilling pid paymentPlan subId firstSubItemId orderId =
   EHasql.interpExecute [HI.sql| UPDATE projects.projects SET payment_plan=#{paymentPlan}, sub_id=#{subId}, first_sub_item_id=#{firstSubItemId}, order_id=#{orderId}, billing_provider=#{LemonSqueezyProvider}, active=TRUE WHERE id=#{pid} AND (first_sub_item_id IS NULL OR first_sub_item_id = '');|]
 
 
-deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es Int64
+-- | Its keys stop resolving, so they are announced for every process to drop from its key cache.
+deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es ()
 deleteProject pid = do
   now <- currentTime
-  EHasql.interpExecute [HI.sql| UPDATE projects.projects SET deleted_at=#{now}, active=False where id=#{pid};|]
+  void
+    $ EHasql.interpScalar @Int64
+    $ announceKeys
+      [HI.sql| p AS (UPDATE projects.projects SET deleted_at=#{now}, active=False WHERE id=#{pid} RETURNING id),
+               k AS (SELECT key_prefix FROM projects.project_api_keys WHERE project_id IN (SELECT id FROM p)) |]
 
 
 updateProjectS3Bucket :: DB es => ProjectId -> Maybe ProjectS3Bucket -> Eff es Int64

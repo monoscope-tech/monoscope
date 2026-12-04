@@ -1624,7 +1624,10 @@ processSignalRequest label signal receivedMsg noun countKey metadataApiKey proje
   appCtx <- ask @AuthContext
 
   -- Combine API key from metadata with keys from resource attributes
-  let !allApiKeys = maybe projectKeys (`V.cons` projectKeys) metadataApiKey
+  let !allApiKeys = V.fromList $ hashNub $ maybe identity (:) metadataApiKey (V.toList projectKeys)
+  when (V.length allApiKeys > maxKeysPerRequest) do
+    Metrics.bump Metrics.apiKeysOverRequestLimit [("otlp.signal", OA.toAttribute signal)]
+    throwGrpc GrpcInvalidArgument $ "An export may carry at most " <> show maxKeysPerRequest <> " distinct project API keys"
 
   projectIdsAndKeys <-
     checkpoint (toAnnotation $ "processList:" <> signal <> ":getProjectIds")
@@ -1653,6 +1656,11 @@ processSignalRequest label signal receivedMsg noun countKey metadataApiKey proje
     Log.logTrace
       (label <> ": Successfully inserted " <> noun <> " into database")
       (AE.object ["inserted_count" AE..= V.length records])
+
+
+-- | Each distinct key in an export may cost a lookup, so one export can name only this many.
+maxKeysPerRequest :: Int
+maxKeysPerRequest = 64
 
 
 -- | OTLP/HTTP (application/x-protobuf) ingestion — same processing pipeline

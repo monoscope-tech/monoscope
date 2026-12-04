@@ -7,6 +7,9 @@ module Models.Projects.ProjectApiKeys (
   encodeApiKeyB64,
   getProjectIdByApiKey,
   resolveApiKey,
+  wellFormedApiKey,
+  maxCachedKeys,
+  listenKeyInvalidations,
   activateApiKey,
   restrictToIngest,
   decryptAPIKey,
@@ -24,10 +27,12 @@ module Models.Projects.ProjectApiKeys (
 where
 
 import Control.Exception (throwIO)
+import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64T
 import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
+import Data.Char (isAlphaNum, isAscii)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
 import Data.Text qualified as T
@@ -36,6 +41,9 @@ import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types (CamelToSnake, Entity, FieldModifiers, GenericEntity (..), PrimaryKey, Schema, TableName)
 import Database.PostgreSQL.Simple (FromRow, ToRow)
+import Database.PostgreSQL.Simple qualified as PG
+import Database.PostgreSQL.Simple.Notification qualified as PG
+import Database.PostgreSQL.Simple.Types (Query (..))
 import Effectful (Eff, IOE, type (:>))
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as Effectful
@@ -45,9 +53,10 @@ import Hasql.Interpolate qualified as HI
 import Hasql.Session qualified as Session
 import Hasql.Statement (Statement)
 import Models.Ids qualified as Projects
-import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..), announceKeys, keyInvalidationChannel)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils (UUIDId (..), selectFrom)
+import Pkg.Metrics qualified as Metrics
 import Relude hiding (ask, id)
 import System.Clock (TimeSpec (..))
 import System.Config qualified as Config
@@ -110,20 +119,20 @@ projectApiKeysByProjectId projectId =
 revokeApiKey :: (DB es, Time :> es) => ProjectApiKeyId -> Eff es Int64
 revokeApiKey kid = do
   now <- Time.currentTime
-  Hasql.interpExecute [HI.sql| UPDATE projects.project_api_keys SET deleted_at = #{now}, active = false WHERE id = #{kid} |]
+  Hasql.interpScalar $ announceKeys [HI.sql| k AS (UPDATE projects.project_api_keys SET deleted_at = #{now}, active = false WHERE id = #{kid} RETURNING key_prefix) |]
 
 
 -- | Narrows a full key to ingest only; any other key is left alone.
 restrictToIngest :: DB es => ProjectApiKeyId -> Eff es Int64
 restrictToIngest kid =
-  Hasql.interpExecute
-    [HI.sql| UPDATE projects.project_api_keys SET key_scope = #{ScopeIngest} WHERE id = #{kid} AND key_scope = #{ScopeFull} AND active |]
+  Hasql.interpScalar
+    $ announceKeys [HI.sql| k AS (UPDATE projects.project_api_keys SET key_scope = #{ScopeIngest} WHERE id = #{kid} AND key_scope = #{ScopeFull} AND active RETURNING key_prefix) |]
 
 
 activateApiKey :: DB es => ProjectApiKeyId -> Eff es Int64
 activateApiKey kid =
-  Hasql.interpExecute
-    [HI.sql| UPDATE projects.project_api_keys SET deleted_at = null, active = true WHERE id = #{kid} |]
+  Hasql.interpScalar
+    $ announceKeys [HI.sql| k AS (UPDATE projects.project_api_keys SET deleted_at = null, active = true WHERE id = #{kid} RETURNING key_prefix) |]
 
 
 getProjectApiKey :: DB es => ProjectApiKeyId -> Eff es (Maybe ProjectApiKey)
@@ -145,7 +154,7 @@ getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE
 resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKey use projectKey = do
   appCtx <- Effectful.ask @Config.AuthContext
-  resolved <- lookupKey appCtx
+  resolved <- if wellFormedApiKey projectKey then lookupKey appCtx else Nothing <$ Metrics.bump Metrics.apiKeyMalformedRefused []
   when (isJust resolved) $ whenNothingM_ (liftIO $ Cache.lookup appCtx.keyUseStamps (use, projectKey)) do
     liftIO $ Cache.insert appCtx.keyUseStamps (use, projectKey) ()
     let stamp = case use of
@@ -179,9 +188,46 @@ resolveApiKey use projectKey = do
           whenJust (mfilter (\(_, _, ok) -> not ok) row) \(pid, _, _) ->
             Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
           let resolved = (\(pid, scope, _) -> (pid, scope)) <$> mfilter (\(_, _, ok) -> ok) row
-          -- Revocation clears only this process's entry; other processes see it when a live entry expires.
-          liftIO $ if isJust resolved then Cache.insert' appCtx.projectKeyCache (Just $ TimeSpec 30 0) projectKey resolved else Cache.insert appCtx.projectKeyCache projectKey resolved
+          -- Other processes' changes arrive via 'listenKeyInvalidations'; the TTL covers a lost listener.
+          -- Misses are bounded: only real keys can make a live entry, anyone can make a miss.
+          let cache = appCtx.projectKeyCache
+              full = (>= maxCachedKeys) <$> Cache.size cache
+          liftIO
+            $ if isJust resolved
+              then Cache.insert' cache (Just $ TimeSpec 30 0) projectKey resolved
+              else do
+                whenM full $ Cache.purgeExpired cache
+                ifM full (Metrics.bump Metrics.apiKeyMissNotCached []) (Cache.insert cache projectKey Nothing)
           pure resolved
+
+
+-- | An unknown key is cached only while 'Config.projectKeyCache' holds fewer entries than this.
+maxCachedKeys :: Int
+maxCachedKeys = 10_000
+
+
+-- | Whether @key@ has the shape of a token 'encodeApiKeyB64' mints (@v1:@ and 92 base64 characters)
+-- or minted before it (48). Anything else cannot match a @key_prefix@, so it is refused before it
+-- costs a lookup or a cache entry.
+--
+-- >>> map wellFormedApiKey ["z6YeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu+7ugOpZ9jtR94qV", "", "invalid-key", "v1:AAAA", T.replicate 47 "a", T.replicate 49 "a", "00000000-0000-0000-0000-000000000000", "v1:" <> T.replicate 48 "a", T.replicate 48 "-"]
+-- [True,False,False,False,False,False,False,False,False]
+wellFormedApiKey :: Text -> Bool
+wellFormedApiKey key = T.length b64 == (if versioned then 92 else 48) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['+', '/', '='])) b64
+  where
+    (versioned, b64) = maybe (False, key) (True,) $ T.stripPrefix secretVersion key
+
+
+-- | Drop from @cache@ every key another process announced ('announceKeys'), until the connection
+-- fails; the caller restarts it. Announcements sent while disconnected are lost, so each
+-- (re)connect starts from an empty cache.
+listenKeyInvalidations :: ByteString -> Cache.Cache Text v -> IO ()
+listenKeyInvalidations connStr cache =
+  Safe.handleAny (\e -> Metrics.bump Metrics.apiKeyInvalidationListenerFailed [] >> Safe.throwIO e)
+    $ Safe.bracket (PG.connectPostgreSQL connStr) PG.close \conn -> do
+      void $ PG.execute_ conn $ Query $ "LISTEN " <> encodeUtf8 keyInvalidationChannel
+      Cache.purge cache
+      forever $ Cache.delete cache . decodeUtf8 . PG.notificationData =<< PG.getNotification conn
 
 
 -- | Project-only resolution for the telemetry-ingest paths (OTLP, Pub/Sub, Kafka), which
@@ -296,6 +342,8 @@ secretCipher key iv = do
 -- >>> let key = decodeUtf8 (BS.replicate 32 7) :: Text; u = UUID.nil
 -- >>> tok <- Eff.runEff . UUIDEff.runStaticUUID [UUID.nil] $ encodeApiKeyB64 key u
 -- >>> (decryptSecret (encodeUtf8 key) tok >>= maybeToRight InvalidSecretEnvelope . UUID.fromASCIIBytes) == Right u
+-- True
+-- >>> wellFormedApiKey tok
 -- True
 encodeApiKeyB64 :: UUIDEff.UUIDEff :> es => Text -> UUID.UUID -> Eff es Text
 encodeApiKeyB64 secret keyUUID =
