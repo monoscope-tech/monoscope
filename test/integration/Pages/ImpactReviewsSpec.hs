@@ -3414,7 +3414,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let setupJobs = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest middle.id)
         finished = dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), request = NULL WHERE id = ?" (Only middle.id)
         command = dbOne tr "SELECT request->>'command' FROM projects.pr_review_runs WHERE id = ?" (Only middle.id)
-        queue = finished >> runQueryEffect tr (Reviews.queueSetupRun middle)
+        queue = finished >> runQueryEffect tr (Reviews.queueSetupRun False middle)
         recipeAt stage = dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = ?, updated_at = now() WHERE project_id = ?" (stage :: Int16, testPid)
     before <- setupJobs
     recipeAt 4 >> queue
@@ -3435,8 +3435,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     command `shouldReturn` Just "setup"
     -- The setup run finished minutes ago, so the next review does not queue another.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() WHERE id = ?" (Only middle.id)
-    runQueryEffect tr (Reviews.queueSetupRun middle)
+    runQueryEffect tr (Reviews.queueSetupRun False middle)
     setupJobs `shouldReturn` before + 3
+    -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
+    runQueryEffect tr (Reviews.queueSetupRun True middle)
+    setupJobs `shouldReturn` before + 4
+    finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4
     builds `shouldReturn` 1 -- the first base's build finished above; this base queues its own
     -- askOnReviewedHead_answersInANewComment: an ask on a head that already has a progress comment answers below itself.

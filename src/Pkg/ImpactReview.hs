@@ -551,7 +551,29 @@ prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> prepareRevis
 -- | The merge commit a merged pull request left on its base branch, built before the next pull request
 -- reviewed against it asks for it, so that review starts warm instead of waiting for the build.
 prepareBaseWorkspace :: Projects.ProjectId -> Text -> Text -> Text -> ATBackgroundCtx ()
-prepareBaseWorkspace pid owner repo revision = prepareRevision (pid, owner, repo) (const $ pure revision)
+prepareBaseWorkspace pid owner repo revision = do
+  prepareRevision (pid, owner, repo) (const $ pure revision)
+  -- A merge that changed what the learned setup builds on gets the setup rerun now, not after the next review.
+  whenRightM_ (reviewConnection (pid, owner, repo)) \(_, _, _, conn) -> do
+    latest <- find (\r -> (r.owner, r.repo, r.state) == (owner, repo, Reviews.Completed) && not (Reviews.setupOnly r)) <$> Reviews.latestRuns pid
+    for_ latest \run -> whenJustM (Reviews.proofRecipe run) \recipe ->
+      Git.filesBetween conn (Git.RepoRef owner repo revision) recipe.revision revision >>= \case
+        Left err -> Log.logAttention "Merged changes could not be compared with the proof setup" (run.id, err)
+        Right changed -> when (any setupInput changed) $ Reviews.queueSetupRun True run
+
+
+-- | Files whose change can break a learned proof setup: dependency manifests and lockfiles, build and
+-- container files, migrations, environment templates, tool versions and the repository's proof overrides.
+--
+-- >>> map setupInput ["package-lock.json", "web/pnpm-lock.yaml", "db/migrations/0003_add.sql", "src/App.hs", "Makefile", ".monoscope/proof.yml", "README.md", "app/app.cabal"]
+-- [True,True,True,False,True,True,False,True]
+setupInput :: Text -> Bool
+setupInput path =
+  name `elem` ["package.json", "Cargo.toml", "go.mod", "go.sum", "pyproject.toml", "requirements.txt", "Gemfile", "cabal.project", "stack.yaml", "Makefile", "Dockerfile", "docker-compose.yml", "compose.yaml", ".env.example", ".env.dist", ".tool-versions", ".nvmrc"]
+    || any (`T.isSuffixOf` name) [".cabal", ".lock", "-lock.yaml", "-lock.json"]
+    || any (`T.isInfixOf` ("/" <> path)) ["/migrations/", "/.monoscope/"]
+  where
+    name = T.takeWhileEnd (/= '/') path
 
 
 prepareRevision :: (Projects.ProjectId, Text, Text) -> (Git.GitConn -> Eff (Error Text ': ATBackgroundEffects) Text) -> ATBackgroundCtx ()
@@ -753,7 +775,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               widgets = [w | r <- toList result, e <- sortOn (\e -> not $ any (elem e.key . (.evidenceKeys)) r.findings) r.evidence, Just w <- [evidenceWidget r.windowStart r.windowEnd e]]
           pure $ Issues.CompletedResult findings Issues.PublishAnswer $ (Issues.reportAnswer body completed.result){Issues.widgets = viaNonEmpty AE.toJSON (take 4 widgets)}
       void $ Issues.completeRun context completion
-      unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun completed
+      unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun False completed
 
     execute :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> ReviewCtx ()
     execute lease@(Reviews.leasedRun -> run) execution context = do

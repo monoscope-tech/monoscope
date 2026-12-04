@@ -640,18 +640,19 @@ retryRun pid rid = do
 
 -- | After a review, a repository that uses proofs but has no setup, whose setup last failed, or whose setup has not yet
 -- passed a browser proof, gets one setup-only run of the same pull request, at most daily; a setup that works is left alone.
-queueSetupRun :: DB es => ReviewRun -> Eff es ()
-queueSetupRun run =
+-- @revalidate@ (a merge changed what the setup builds on) queues one whatever the setup's state, unless one is running.
+queueSetupRun :: DB es => Bool -> ReviewRun -> Eff es ()
+queueSetupRun revalidate run =
   Hasql.interpExecute_
     [HI.sql|WITH needed AS (
-      SELECT 1 WHERE (EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
+      SELECT 1 WHERE (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
             AND (failure IS NOT NULL OR stage < 4 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
         OR (EXISTS (SELECT 1 FROM projects.pr_review_proofs WHERE run_id = #{run.id})
           AND NOT EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo})))
         AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
-            AND (r.state IN (#{Queued}, #{Reviewing}) OR r.finished_at > now() - interval '24 hours'))
+            AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
     ), queued AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
       WHERE id = #{run.id} AND state = #{Completed} AND EXISTS (SELECT 1 FROM needed) RETURNING id

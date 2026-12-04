@@ -855,6 +855,7 @@ environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-c
     for_ env.failure \failure -> details_ [class_ "basis-full"] do
       summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
       pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
+  span_ [class_ "basis-full"] "Monoscope sets this up and repairs it on its own after reviews and merges."
 
 
 -- | Asks-only reviews are quiet until someone comments, so they read as neutral, not active.
