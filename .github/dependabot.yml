@@ -69,3 +69,35 @@ updates:
           - "*"
     commit-message:
       prefix: "chore(ci)"
+
+  # The proof canaries are frozen fixture apps; upgrading them changes what the canaries test.
+  - package-ecosystem: "gomod"
+    directories: ["/impact-review-worker/canaries/**"]
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "*"
+  - package-ecosystem: "npm"
+    directories: ["/impact-review-worker/canaries/**"]
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "*"
+  - package-ecosystem: "uv"
+    directories: ["/impact-review-worker/canaries/**"]
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "*"
+  - package-ecosystem: "bundler"
+    directories: ["/impact-review-worker/canaries/**"]
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "*"
+  - package-ecosystem: "cargo"
+    directories: ["/impact-review-worker/canaries/**"]
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "*"
