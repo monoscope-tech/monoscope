@@ -926,7 +926,10 @@ saveProofs lease@(Lease run _) attempt script fault sides =
           ON CONFLICT (project_id, owner, repo) DO UPDATE SET setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, stage = EXCLUDED.stage, setup_seconds = EXCLUDED.setup_seconds, failure = NULL, updated_at = now()
           -- A setup that got further wins; once both start the app, the faster one does. Below that, a trivial
           -- terminal setup must not displace a full app recipe, and a browser proof's setup carries the app.
+          -- A saved setup that last failed yields to any that works: it may reach further on paper (Monoscope's
+          -- prebuilt-server recipe once the guest stopped shipping that server) but no longer runs.
           WHERE EXCLUDED.stage > projects.pr_review_proof_recipes.stage
+            OR (projects.pr_review_proof_recipes.failure IS NOT NULL AND EXCLUDED.setup <> projects.pr_review_proof_recipes.setup)
             OR (EXCLUDED.stage = projects.pr_review_proof_recipes.stage AND CASE WHEN EXCLUDED.stage >= 2
               THEN EXCLUDED.setup_seconds < coalesce(projects.pr_review_proof_recipes.setup_seconds, 2147483647)
               ELSE #{any (.browser) sides} OR length(EXCLUDED.setup) >= length(projects.pr_review_proof_recipes.setup) END)

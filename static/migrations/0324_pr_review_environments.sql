@@ -12,3 +12,4 @@ CREATE TABLE IF NOT EXISTS projects.pr_review_environments (
 
 -- Who owns each proof's outcome (ours, agent_error, pull_request); NULL for proofs recorded before.
 ALTER TABLE projects.pr_review_proofs ADD COLUMN IF NOT EXISTS fault TEXT CHECK (fault IN ('ours', 'agent_error', 'pull_request'));
+

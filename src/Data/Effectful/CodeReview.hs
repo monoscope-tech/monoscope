@@ -716,13 +716,15 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             logBytes <- readFileBS logFile
                             let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
                             (cast, output) <- except $ Media.proofCast logBytes
+                            -- `proof-browser smoke` logged in as every role in a real browser: the setup is browser ready.
+                            let reached = (\r -> if r.stage == SessionsReady && "proof-browser-smoke: ok" `T.isInfixOf` output then r{stage = BrowserReady} else r) <$> reach
                             let browser = Media.browserMedia logBytes
                             (clip, window) <- except $ Media.clipCast proof.highlight cast
                             (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
                             -- Screenshots are the stills; without them, a plain terminal recording is one card.
                             let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
-                            let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reach, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
-                            pure (ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reach}, summary)
+                            let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
+                            pure (ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, summary)
                         let (contrasted, contrast) = Media.contrastSides $ map fst recorded
                             fault = proofFault [(receipt.status, receipt.exitCode, (.stage) <$> media.setup) | (receipt, (media, _)) <- zip result.receipts recorded]
                         sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted

@@ -505,6 +505,9 @@ run_integration() {
   (cd impact-review-worker && npm test)
   prepare_web_deps
   prepare_browser
+  # The proof kit runs in review guests; its suite drives a real Chromium at the kit's own Playwright version.
+  npm_ci_if_stale impact-review-worker/proof-kit --no-audit
+  (cd impact-review-worker/proof-kit && npx playwright install chromium && npm test)
   # The checkout is bind-mounted from the host: building to ./chart-cli here would
   # replace the developer's native binary with a Linux one and break their PNG tests.
   export CHART_CLI_PATH=/tmp/ci-chart-cli

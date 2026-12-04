@@ -3408,6 +3408,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     progress `shouldReturn` Just ("third try", 1, Just 30, Nothing)
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "fourth try" "port in use"
     progress `shouldReturn` Just ("third try", 1, Just 30, Nothing)
+    -- recipe_brokenSetupYieldsToAWorkingOne: once the saved setup itself fails, a working one that reaches less replaces it
+    -- (Monoscope's prebuilt-server recipe after the guest stopped shipping that server).
+    saveReached 7 "prebuilt server" Agent.SessionsReady 20 20
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "prebuilt server" "monoscope-app: not found"
+    saveReached 8 "built from source" Agent.AppAnswers 90 90
+    progress `shouldReturn` Just ("built from source", 2, Just 90, Nothing)
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.
     -- setupSession_healsPartialSetup: a setup short of a passing browser proof is retried once per version of it.
