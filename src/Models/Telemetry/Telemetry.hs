@@ -1252,7 +1252,7 @@ metricExemplars pid scope (lo, hi) limit = do
 -- anything older than 'usageCountableDays'.
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
-  stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ Hasql.interpExecute_ [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
+  stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
   pure \s e ->
     let lo = addUTCTime (negate . fromInteger $ usageCountableDays * 86400) s
         hi = addUTCTime 3600 e

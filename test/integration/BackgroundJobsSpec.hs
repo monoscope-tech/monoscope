@@ -328,7 +328,7 @@ spec = around withTestResources do
     db <-
       dbOne @_ @Text
         tr
-        [sql|CREATE SCHEMA audit_tf; CREATE TABLE audit_tf.otel_logs_and_spans (project_id text, timestamp timestamptz); CREATE TABLE audit_tf.otel_metrics (LIKE audit_tf.otel_logs_and_spans);
+        [sql|CREATE SCHEMA audit_tf; CREATE TABLE audit_tf.otel_logs_and_spans (project_id text, timestamp timestamptz, message_size_bytes bigint); CREATE TABLE audit_tf.otel_metrics (LIKE audit_tf.otel_logs_and_spans);
                                  INSERT INTO audit_tf.otel_logs_and_spans SELECT ?, ? FROM generate_series(1, 1000); SELECT current_database()|]
         (pid.toText, addUTCTime (-3600) frozenTime)
     host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
