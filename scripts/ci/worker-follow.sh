@@ -23,11 +23,10 @@ if ! docker pull -q "$want" >/dev/null 2>&1; then
 fi
 # The tag is only a pointer anyone with registry write could move; run the digest the builder signed for this tree.
 command -v cosign >/dev/null && [ -f /etc/monoscope/cosign.pub ] || { say "cosign or /etc/monoscope/cosign.pub is missing; refusing unverified worker images"; exit 1; }
-digest=$(cosign verify --key /etc/monoscope/cosign.pub -a "io.monoscope.source-tree=$tree" "$want" 2>/dev/null \
-  | grep -o '"docker-manifest-digest":"sha256:[a-f0-9]\{64\}"' | head -1 | cut -d'"' -f4) || true
-[ -n "$digest" ] || { say "$want carries no builder signature for tree $tree; keeping the current worker"; exit 1; }
-want=$W@$digest
-docker pull -q "$want" >/dev/null
+pulled=$(docker image inspect --format '{{index .RepoDigests 0}}' "$want")
+cosign verify --key /etc/monoscope/cosign.pub -a "io.monoscope.source-tree=$tree" "$pulled" >/dev/null ||
+  { say "$pulled carries no builder signature for tree $tree; keeping the current worker"; exit 1; }
+want=$pulled
 new=$(label "$want" io.monoscope.worker-inputs || true)
 running=$(docker inspect --format '{{.Image}}' monoscope-impact-worker 2>/dev/null || true)
 [ -z "$running" ] || [ "$new" != "$(label "$running" io.monoscope.worker-inputs || true)" ] || exit 0

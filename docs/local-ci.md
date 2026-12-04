@@ -353,7 +353,8 @@ One-time setup (cosign v3 on the Mac, the GitHub runners via `sigstore/cosign-in
 
 ```bash
 mkdir -p ~/.config/monoscope && cd ~/.config/monoscope
-COSIGN_PASSWORD= cosign generate-key-pair      # cosign.key stays here (chmod 600), never in the repo
+export COSIGN_PASSWORD=                         # empty: launchd builds cannot prompt; keep this exported for make deploy-image too
+cosign generate-key-pair                        # cosign.key stays here (chmod 600), never in the repo
 cp cosign.pub <repo>/scripts/ci/cosign.pub     # commit the public key only
 ```
 
