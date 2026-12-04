@@ -779,6 +779,37 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (md.error :: Maybe Text) `shouldBe` Nothing
     md.dataText `shouldBe` [["a' OR 'x'='x", testPid.toText]]
 
+  -- postgresSqlScope_otherProject_neverReturned: every shape a statement can read a tenant table
+  -- through returns only the scoping project's rows. evalFunction_refused: eval(text) ran a table
+  -- named in a literal unscoped. projectIdFilter_inQuotedName_doesNotCount: a substring check took a
+  -- quoted column name for the filter. signedSql_requestValues_stayData: a variable left unquoted
+  -- was spliced into signed SQL as code.
+  it "user SQL binds to its project: every read shape, the filter check, and signed request values" \tr -> do
+    a <- createTestProject tr "Scope A"
+    b <- createTestProject tr "Scope B"
+    for_ [a, b] \p -> dbExec tr "INSERT INTO apis.endpoints (project_id, url_path) VALUES (?, ?)" (p, p.toText)
+    let own = "project_id='" <> a.toText <> "'"
+        run q = fmap (\rs -> ordNub [v | row <- V.toList rs, AE.String v <- V.toList row]) <$> runQueryEffect tr (LogQueries.executeSecuredQuery a (LogQueries.SecuredSql LogQueries.SqlPostgres q) 100)
+    for_
+      [ "SELECT url_path FROM apis.endpoints WHERE " <> own <> " OR TRUE"
+      , "SELECT url_path FROM \"APIS\".\"Endpoints\" WHERE " <> own <> " OR TRUE"
+      , "SELECT url_path FROM apis.endpoints WHERE url_path IN (SELECT url_path FROM apis . endpoints) AND (" <> own <> " OR TRUE)"
+      , "WITH e AS (SELECT * FROM apis.endpoints) SELECT url_path FROM e WHERE " <> own <> " OR TRUE"
+      , "SELECT e.url_path FROM generate_series(1, 2) g JOIN apis.endpoints e ON TRUE WHERE e." <> own <> " OR TRUE"
+      , "SELECT e.url_path FROM generate_series(1, 2) g, LATERAL (SELECT url_path FROM apis.endpoints WHERE " <> own <> " OR TRUE) e"
+      ]
+      \q -> run q `shouldReturn` Right [a.toText]
+    traverse (fmap isLeft . run) ["SELECT eval('SELECT count(*)::int FROM apis.endpoints')::text FROM apis.endpoints WHERE " <> own, "SELECT url_path AS \"" <> own <> "\" FROM apis.endpoints" :: Text]
+      `shouldReturn` [True, True]
+
+    let tmpl = "SELECT url_path FROM apis.endpoints WHERE project_id='{{project_id}}' AND {{const-f}} AND url_path = {{var-p}} AND url_path <> {{table_search}}"
+        sign = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey a [("const-f", Just "TRUE")] def{Widget.sql = Just tmpl, Widget.dbSource = Just Hasql.SqlPostgres})]
+        chart ps = map V.toList . V.toList . (.dataText) <$> toBaseServantResponse tr (atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just a) Nothing (Just tmpl) (Just "24H") Nothing Nothing Nothing Nothing (sign <> ps))
+        values p = [("const-f", Just "TRUE"), ("var-p", Just p), ("table-search", Just "x' OR TRUE --"), ("custom", Just "FALSE")]
+    setRole tr a ProjectMembers.PView
+    traverse (chart . values) ([a.toText, "url_path"] :: [Text]) `shouldReturn` [[[a.toText]], []]
+    E.try @E.SomeException (chart [("const-f", Just "TRUE OR TRUE"), ("var-p", Just a.toText)]) >>= (`shouldSatisfy` isLeft)
+
   -- signedTable_defaultSort_isSigned: tableQuery splices a widget's default_sort into its signed SQL,
   -- and a viewer could send any. storedWidgetSql_needsMember: the demo guest (PEdit) could store SQL
   -- that the next render signed for it. widgetEditor_storedId_notScript: the editor's save handler

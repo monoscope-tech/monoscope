@@ -265,9 +265,6 @@ tenantTables :: [Text]
 tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.endpoint_dependency_edges", "apis.error_hourly_stats", "apis.log_pattern_hourly_stats", "apis.prometheus_scrape_configs", "apis.check_results", "projects.replay_sessions"]
 
 
-data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComment
-
-
 -- | Scope a user statement to its project at every tenant table it reads: a CTE filtering the
 -- table by @project_id@ goes ahead of the statement's own (spliced into its WITH, so its
 -- ORDER BY still holds). A bare name is shadowed by a CTE of the same name, which both
@@ -307,6 +304,12 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 -- >>> isLeft (scopeUserSql False pid "SELECT 1 FROM pg_sleep(600)")
 -- True
 --
+-- evalFunction_refused: the schema ships @eval(text)@, which runs its argument as SQL, so any table
+-- named inside that literal was read unscoped.
+--
+-- >>> isLeft (scopeUserSql True pid "SELECT eval('select count(*)::int from apis.endpoints') FROM otel_metrics")
+-- True
+--
 -- Postgres nests block comments, so one holding @/*@ ran on past where this lexer ended it, and a
 -- quote read here as opening a literal was code there. Tablefunc's crosstab/connectby, text
 -- search's ts_stat/ts_rewrite and TimescaleDB's job and chunk functions run SQL text from a
@@ -343,7 +346,7 @@ scopeUserSql postgres pid sql = do
       names = [ps | SqlName ps _ <- toks]
       singleNames = [n | SqlName [n] _ <- toks]
   Relude.when (any isSemicolon toks) $ Left "Only one statement is allowed"
-  Relude.when (any (\case SqlNestedComment -> True; _ -> False) toks) $ Left "Nested comments are not supported"
+  Relude.when (any (\case SqlComment nested _ -> nested; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
   -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
@@ -357,7 +360,7 @@ scopeUserSql postgres pid sql = do
       render = foldMap \case
         SqlLit l -> l
         SqlOther c -> one c
-        SqlNestedComment -> " "
+        SqlComment{} -> " "
         SqlName ps raw -> let t = T.intercalate "." ps in if length ps > 1 && t `elem` tenantTables then alias t else raw
       (lead, rest) = break isName toks
       isName = \case SqlName{} -> True; _ -> False
@@ -369,7 +372,7 @@ scopeUserSql postgres pid sql = do
       | otherwise -> "WITH " <> ctes <> " " <> render toks
   where
     isSemicolon = \case SqlOther ';' -> True; _ -> False
-    dropTrailingSemicolon ts = case dropWhile (\case SqlOther c -> isSpace c; _ -> False) (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
+    dropTrailingSemicolon ts = case dropWhile blank (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
     unlexable a b = case (a, b) of
       (SqlName ["e"] _, SqlLit _) -> True
       (SqlName ["u"] _, SqlOther '&') -> True
@@ -380,48 +383,12 @@ scopeUserSql postgres pid sql = do
     disallowed = \case
       [n] ->
         n
-          `elem` ["background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
+          `elem` ["eval", "background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
           || ("otel_" `T.isPrefixOf` n && n `notElem` tenantTables)
           || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb", "timefusion_"]
           || (any (`T.isPrefixOf` n) ["add_", "remove_"] && "_policy" `T.isSuffixOf` n)
       [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb", "timefusion"]) && (q <> "." <> n) `notElem` tenantTables
       _ -> True
-
-
--- | Split SQL into string literals, (possibly dotted, possibly quoted) names lowercased, and
--- every other character, so rewriting never touches a literal. Comments become a space.
-tokenizeSql :: Text -> [SqlTok]
-tokenizeSql t = case T.uncons t of
-  Nothing -> []
-  Just ('\'', _) -> let (lit, rest) = quoted '\'' t in SqlLit lit : tokenizeSql rest
-  _ | Just rest <- T.stripPrefix "--" t -> SqlOther ' ' : tokenizeSql (T.dropWhile (/= '\n') rest)
-  _ | Just rest <- T.stripPrefix "/*" t, (body, end) <- T.breakOn "*/" rest -> bool (SqlOther ' ') SqlNestedComment ("/*" `T.isInfixOf` body) : tokenizeSql (T.drop 2 end)
-  Just (c, rest)
-    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (T.take (T.length t - T.length rest') t) : tokenizeSql rest'
-    | otherwise -> SqlOther c : tokenizeSql rest
-  where
-    quoted q s = let rest = closeAt q (T.drop 1 s) in (T.take (T.length s - T.length rest) s, rest)
-    closeAt q s = case T.break (== q) s of
-      (_, r)
-        | T.null r -> ""
-        | T.replicate 2 (one q) `T.isPrefixOf` r -> closeAt q (T.drop 2 r)
-        | otherwise -> T.drop 1 r
-    part s = case T.uncons s of
-      Just ('"', _) -> let (lit, r) = quoted '"' s in Just (T.toLower $ T.dropEnd 1 $ T.drop 1 lit, r)
-      Just (c, _) | isAlpha c || c == '_' -> let (p, r) = T.span (\x -> isAlphaNum x || x `elem` ['_', '$']) s in Just (T.toLower p, r)
-      _ -> Nothing
-    dotted s = case part s of
-      Nothing -> ([], s)
-      Just (p, r) -> case T.stripPrefix "." (gap r) of
-        Just afterDot | Just _ <- part (gap afterDot) -> first (p :) (dotted (gap afterDot))
-        _ -> ([p], r)
-    -- What SQL treats as whitespace around a dot: spaces and comments alike.
-    gap s
-      | Just c <- T.stripPrefix "--" s' = gap (T.dropWhile (/= '\n') c)
-      | Just c <- T.stripPrefix "/*" s', (body, end) <- T.breakOn "*/" c, not ("/*" `T.isInfixOf` body) = gap (T.drop 2 end)
-      | otherwise = s'
-      where
-        s' = T.stripStart s
 
 
 -- | Each query path projects a single jsonb-array column per row (via
@@ -431,10 +398,25 @@ jsonArrayRows :: [AE.Value] -> V.Vector (V.Vector AE.Value)
 jsonArrayRows rows = V.fromList [arr | AE.Array arr <- rows]
 
 
--- | Check that query contains a project_id filter with the correct project ID
--- This validates that the query has been properly prepared with the project_id substituted
+-- | Whether the statement's own code compares @project_id@ with this project's id.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> import Pkg.DeriveUtils (UUIDId (..))
+-- >>> let pid = UUIDId UUID.nil; nil = "'00000000-0000-0000-0000-000000000000'"
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t WHERE project_id=" <> nil, "SELECT 1 FROM t e WHERE e.project_id = " <> nil <> " AND x"]
+-- [True,True]
+--
+-- projectIdFilter_inLiteralOrComment_doesNotCount: a substring check counted the id wherever the
+-- text held it, in a comment or a quoted column name too.
+--
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t -- project_id=" <> nil, "SELECT 1 AS \"project_id=" <> nil <> "\" FROM t", "SELECT 'project_id = ''00000000-0000-0000-0000-000000000000''' FROM t"]
+-- [False,False,False]
 hasProjectIdFilter :: Text -> Projects.ProjectId -> Bool
-hasProjectIdFilter query pid = any (`T.isInfixOf` query) ["project_id='" <> pid.toText <> "'", "project_id = '" <> pid.toText <> "'"]
+hasProjectIdFilter query pid = any isFilter $ tails $ filter (not . blank) $ tokenizeSql query
+  where
+    isFilter = \case
+      SqlName ps _ : SqlOther '=' : SqlLit l : _ -> viaNonEmpty last ps == Just "project_id" && l == "'" <> pid.toText <> "'"
+      _ -> False
 
 
 -- | Validate SQL query: must be a SELECT and must not contain any statement
