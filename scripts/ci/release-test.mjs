@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('release.sh', import.meta.url));
 const digest = `sha256:${'c'.repeat(64)}`;
 const image = 'ghcr.io/monoscope-tech/monoscope';
+const masterSigner = 'https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master';
 let root, repo, env, sha;
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -91,16 +92,22 @@ else if (is('buildx', 'imagetools', 'inspect')) {
   fs.writeFileSync(path, JSON.stringify(state));
 } else process.exit(1);
 `, { mode: 0o755 });
-  // Signatures live in the fake registry, keyed by digest; verify matches every requested annotation.
+  // Signatures live in the fake registry, keyed by digest, as [signer, ...annotations]. The signer is the
+  // key, or keylessly the job's OIDC identity (TEST_OIDC_IDENTITY, else master's production-image
+  // workflow); verify matches the requested signer and every requested annotation.
   writeFileSync(join(bin, 'cosign'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const [command, ...args] = process.argv.slice(2);
 const state = fs.existsSync(process.env.REGISTRY) ? JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')) : {};
+const opt = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined, key = opt('--key');
 const digest = args.at(-1).split('@')[1], annotations = args.flatMap((arg, i) => arg === '-a' ? [args[i + 1]] : []);
-if (!digest || !fs.existsSync(args[args.indexOf('--key') + 1])) process.exit(2);
+const signer = key ? fs.existsSync(key) && 'key'
+  : command === 'sign' ? process.env.ACTIONS_ID_TOKEN_REQUEST_URL && 'keyless:' + (process.env.TEST_OIDC_IDENTITY ?? '${masterSigner}')
+  : opt('--certificate-oidc-issuer') === 'https://token.actions.githubusercontent.com' && 'keyless:' + opt('--certificate-identity');
+if (!digest || !signer) process.exit(2);
 const signatures = (state.signatures ??= {})[digest] ??= [];
-if (command === 'sign') signatures.push(annotations), fs.writeFileSync(process.env.REGISTRY, JSON.stringify(state));
-else if (!signatures.some(signed => annotations.every(a => signed.includes(a)))) { console.error('no matching signatures'); process.exit(1); }
+if (command === 'sign') signatures.push([signer, ...annotations]), fs.writeFileSync(process.env.REGISTRY, JSON.stringify(state));
+else if (!signatures.some(([by, ...signed]) => by === signer && annotations.every(a => signed.includes(a)))) { console.error('no matching signatures'); process.exit(1); }
 `, { mode: 0o755 });
   env.PATH = `${bin}:${env.PATH}`;
 });
@@ -232,7 +239,49 @@ fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFil
   delete state2[`${image}:${sha}`];
   delete state2[`${image}:tree-${tree}`];
   writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
-  assert.match(release(['build'], false).stderr, /superseded/);
+  // Even where the runner may build, a commit that will never deploy gets no build.
+  assert.match(release(['build'], false, { IMAGE_BUILD_FALLBACK: 'true' }).stderr, /superseded/);
+  assert.equal(builds().length, 1);
+});
+
+test('GitHub builds and keylessly signs the image once the Mac misses the wait', () => {
+  // Master moved on during the wait; a shallow checkout could not see the ancestry either way.
+  git('commit', '--allow-empty', '-qm', 'newer master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  git('checkout', '-q', '--detach', sha);
+  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '0', IMAGE_BUILD_FALLBACK: 'true', TEST_PLATFORM: 'Linux',
+    DOCKER_CONTEXT: 'default', MONOSCOPE_BUILDER: '', COSIGN_KEY: join(root, 'absent.key'), ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
+  // The workflow's first step only resolves, leaving the build (and its compile cache) to the next.
+  release(['await'], true, gh);
+  assert.equal(builds().length, 0);
+  assert.ok(!existsSync(env.GITHUB_OUTPUT));
+  release(['build'], true, gh);
+  const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
+  assert.ok(!build.includes('--builder'));
+  assert.ok(build.includes(`type=registry,ref=${image}:buildcache,mode=max`));
+  assert.ok(build.includes('CACHE_WRITE_BACK=true'));
+  assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
+  assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`]]);
+  release(['verified', sha]);
+  release(['build'], true, gh);
+  assert.equal(builds().length, 1);
+});
+
+test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {
+  const tree = git('rev-parse', 'HEAD^{tree}'), candidate = `sha256:${'e'.repeat(64)}`;
+  const keyless = (signer, signedTree = tree) => [[`keyless:${signer}`, `io.monoscope.source-tree=${signedTree}`]];
+  for (const [name, signatures, ok] of [
+    ['master workflow', keyless(masterSigner), true],
+    ['pull request', keyless(masterSigner.replace('refs/heads/master', 'refs/pull/1/merge')), false],
+    ['other branch', keyless(masterSigner.replace('master', 'feature')), false],
+    ['other workflow', keyless(masterSigner.replace('production-image', 'pullrequest')), false],
+    ['other tree', keyless(masterSigner, 'f'.repeat(40)), false],
+    ['unsigned', [], false],
+  ]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ signatures: { [candidate]: signatures } }));
+    const result = release(['verified', sha, candidate], ok);
+    if (!ok) assert.match(result.stderr, /no image signed/, name);
+  }
 });
 
 // A tag and its labels are whatever the last pusher wrote; only the builder's signature for the
@@ -320,7 +369,7 @@ for (const [name, overrides] of [
   ['remote Docker socket', { TEST_DOCKER_ENDPOINT: 'ssh://production.example' }],
   ['remote builder node', { TEST_BUILDER_ENDPOINT: 'ssh://production.example' }],
   ['extra remote node', { TEST_BUILDER_ENDPOINT: 'orbstack,ssh://production.example' }],
-  ['GitHub runner', { GITHUB_ACTIONS: 'true' }],
+  ['GitHub runner without build enabled', { GITHUB_ACTIONS: 'true' }],
   ['Linux host', { TEST_PLATFORM: 'Linux' }],
 ]) {
   test(`image generation rejects ${name} without falling back`, () => {

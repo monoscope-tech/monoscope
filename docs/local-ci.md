@@ -5,7 +5,8 @@ The final status output shows which checks still need a remote run.
 
 GitHub runs checks without matching attestations on standard GitHub-hosted runners.
 For work from this Mac, generate production images locally with OrbStack before a push.
-Do not use production servers or GitHub runners for image generation.
+GitHub Actions builds a master commit's image itself when the Mac has not pushed it within 45 minutes;
+the Mac only gets there first. Do not use production servers for image generation.
 
 A signoff records passing checks for specific file contents. It does not bypass failed checks or approve different contents.
 Repository push access identifies who can publish these records. A Git `Signed-off-by` trailer does not replace CI results.
@@ -251,8 +252,8 @@ before adding a file. Later build steps must retain both files. It avoids global
 
 Production uses `linux/amd64`. This Mac uses Apple Silicon.
 [OrbStack uses Rosetta](https://docs.orbstack.dev/docker/#intel-x86-emulation)
-to run AMD64 containers locally. The image build must execute on this Mac.
-Do not use a production host, an SSH builder, or a GitHub runner for this build.
+to run AMD64 containers locally. A local image build must execute on this Mac.
+Do not use a production host or an SSH builder for this build.
 
 Create the local builder once:
 
@@ -281,8 +282,9 @@ DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make deploy-imag
 
 `release.sh` checks the Mac host, explicit context, Unix socket, builder name,
 and sole `orbstack` node before image generation. Missing builders fail instead
-of falling back. CI can reuse and alias a completed registry image; a cache miss
-fails with instructions to build locally. CI does not compile a production image.
+of falling back. CI can reuse and alias a completed registry image. On a miss, a pull
+request fails with instructions to build locally; master's Deploy workflow waits 45 minutes for
+the Mac, then builds on the runner, carrying the compile cache in the Actions cache.
 
 `make builder-setup` now creates only the local OrbStack builder. It rejects
 `BUILD_HOST` before any SSH or Docker operation. The default builder name is
@@ -342,11 +344,14 @@ the server.
 ### Image signing
 
 A registry tag is a pointer anyone with package write access can move, and image labels say whatever
-the pusher wrote. So the Mac builder signs every digest it pushes with cosign, naming the source tree
-(`io.monoscope.source-tree`), and every promotion verifies that signature against the committed public
-key `scripts/ci/cosign.pub` before using the digest: CI's image lookup, `:latest`, `make deploy`/`make ship`
+the pusher wrote. So every digest is signed with cosign, naming the source tree (`io.monoscope.source-tree`),
+by one of two trusted signers: the Mac builder's key, or keylessly by GitHub Actions running
+`production-image.yml` on master (certificate identity
+`https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master`;
+pull requests and other branches never match). Every promotion verifies the signature, against the committed
+public key `scripts/ci/cosign.pub` or that identity, before using the digest: CI's image lookup, `:latest`, `make deploy`/`make ship`
 (rollbacks included), the CapRover deploy job, image-follow's "already built" skip, and the worker
-host's `worker-follow`. A missing key, a missing `cosign`, an unsigned digest, or a signature for a
+host's `worker-follow` (worker images are Mac-built and key-signed only). A missing key, a missing `cosign`, an unsigned digest, or a signature for a
 different tree stops the promotion. Reused images (same inputs) are verified first and rebuilt if unsigned.
 
 One-time setup (cosign v3 on the Mac, the GitHub runners via `sigstore/cosign-installer`, and the worker host):
@@ -361,7 +366,7 @@ cp cosign.pub <repo>/scripts/ci/cosign.pub     # commit the public key only
 | Where | What |
 |---|---|
 | Mac builder | `~/.config/monoscope/cosign.key`, or `COSIGN_KEY` (a path or `env://COSIGN_PRIVATE_KEY`); `COSIGN_PASSWORD` if the key has one, since launchd builds cannot prompt |
-| GitHub Actions | no secret: CI only verifies, with the committed public key |
+| GitHub Actions | no secret: master's build signs keylessly with the job's OIDC token (`id-token: write`) |
 | Worker host | `cosign` on `PATH`; `make worker-follow-install` copies the public key to `/etc/monoscope/cosign.pub` |
 
 Signatures are also recorded in the public Sigstore transparency log (cosign's default), so signing and
