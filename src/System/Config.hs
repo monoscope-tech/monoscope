@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations, timefusionHasIngestedAt) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem)
@@ -734,9 +734,7 @@ configToEnv config = do
   -- during partial migration falls back to 'flattenedOtelAttributesBuiltin'
   -- so the server still boots.
   liftIO $ introspectAndCacheOtelColumns pool
-  -- Writes stamp `ingested_at` only once TimeFusion has the column; until then an INSERT naming it fails.
-  stampsReceipt <-
-    liftIO $ either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource timefusionPgPool \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
+  stampsReceipt <- liftIO $ timefusionHasIngestedAt timefusionPgPool
   -- A missing or corrupt GeoIP file must not stop the server booting; errors just go unplaced.
   geoDb <-
     liftIO $ join <$> forM (guarded (not . T.null) config.geoipDbPath) \path ->
@@ -800,6 +798,14 @@ getAppContext = do
   config <- liftIO (decodeWithDefaults defConfig)
   when (T.null $ T.strip config.timefusionPgUrl) $ fail "TIMEFUSION_PG_URL is required: telemetry is stored in TimeFusion (see docs/configuration.md)"
   configToEnv config
+
+
+-- | Whether TimeFusion's @otel_logs_and_spans@ has @ingested_at@. Writes stamp it
+-- only then: until TimeFusion is upgraded, an INSERT naming it fails.
+timefusionHasIngestedAt :: Pool.Pool Connection -> IO Bool
+timefusionHasIngestedAt tf =
+  either (\(_ :: SomeException) -> False) (const True)
+    <$> Safe.try (Pool.withResource tf \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
 
 
 -- | Query 'information_schema.columns' for each queryable telemetry table once
