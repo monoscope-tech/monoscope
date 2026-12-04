@@ -53,7 +53,6 @@ module Models.Telemetry.Telemetry (
   getTraceDetailsForView,
   defaultTraceSpanPage,
   getEndpointTraceId,
-  countRowsSince,
   getMetricData,
   MetricExemplar (..),
   ExemplarPoint (..),
@@ -179,7 +178,7 @@ import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow)
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow, usageCountableDays)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -1244,11 +1243,22 @@ metricExemplars pid scope (lo, hi) limit = do
       ]
 
 
--- | Rows written to @tbl@ since @lastReported@. One function for both telemetry
--- tables so the two report counters can't drift in window or routing.
-countRowsSince :: Labeled "timefusion" Hasql :> es => HI.Sql -> Projects.ProjectId -> UTCTime -> Eff es Int
-countRowsSince tbl pid lastReported =
-  Hasql.withHasqlTimefusion $ Hasql.interpScalar [HI.sql| SELECT count(*)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{lastReported}|]
+-- | The predicate for rows of @tbl@ RECEIVED in @(s, e]@. Usage is metered on
+-- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
+-- outside every window. Rows stored before TimeFusion stamped the column fall
+-- back to `timestamp`, as does a store that lacks the column, so this is safe to
+-- deploy first. The `timestamp` bounds only prune: an event is at most an hour
+-- past receipt ('Opentelemetry.OtlpServer.validTsOr') and retention deletes
+-- anything older than 'usageCountableDays'.
+receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
+receivedIn tbl = do
+  stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ Hasql.interpExecute_ [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
+  pure \s e ->
+    let lo = addUTCTime (negate . fromInteger $ usageCountableDays * 86400) s
+        hi = addUTCTime 3600 e
+     in if stamped
+          then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e})) AND timestamp > #{lo} AND timestamp <= #{hi}|]
+          else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
@@ -1297,9 +1307,10 @@ getUsageTotals pid wStart wEnd = do
   -- `wEnd` is the same instant the caller records as the window end. Without it
   -- the count ran to query time, so rows landing between the two were billed in
   -- this window and again in the next one, which starts at `wEnd`.
-  let tally tbl =
+  let tally tbl = do
+        received <- receivedIn tbl
         bimapF getSum getSum $ flip foldMapM (dayWindows wStart wEnd) \(s, e) ->
-          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{s} AND timestamp <= #{e}|])
+          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND ^{received s e}|])
   (eC, eB) <- tally [HI.sql|otel_logs_and_spans|]
   (mC, mB) <- tally [HI.sql|otel_metrics|]
   -- Replays are Postgres-only — projects.replay_sessions is the session index;

@@ -102,6 +102,7 @@ module Utils (
   renderSummaryElements,
   summaryForDetailView,
   calculateCycleStartDate,
+  usageCountableDays,
   usageSettleTime,
   usageWindowStart,
   -- NUL-byte scrubbing for PG `jsonb` ingest paths.

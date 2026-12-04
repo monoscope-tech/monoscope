@@ -825,7 +825,7 @@ runUsageAuditReport authCtx = do
            AND p.deleted_at IS NULL
       |]
   rows <- forM paid \(pid, title, plan, reported) -> do
-    ingested <- sum <$> traverse (\tbl -> Telemetry.countRowsSince tbl pid since) [[HI.sql|otel_logs_and_spans|], [HI.sql|otel_metrics|]]
+    ingested <- (\t -> t.events + t.metrics) <$> Telemetry.getUsageTotals pid since now
     pure (pid, title, plan, reported, fromIntegral ingested)
   let mismatches =
         [ (pid, title, plan, reported, ingested, reported - ingested, pct)

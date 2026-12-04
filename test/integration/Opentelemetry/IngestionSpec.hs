@@ -363,8 +363,6 @@ spec = do
       dataPoints `shouldContainAll` ["&amp;expand=cpu.usage", "tab=datapoints", "Last hour"]
       points <- runTestBg frozenTime tr $ Telemetry.getDataPointsData (Telemetry.CatalogWithCounts (addUTCTime (-1) frozenTime, addUTCTime 1 frozenTime)) mpid
       find ((== "cpu.usage") . (.metricName)) points `shouldSatisfy` isJust
-      totals <- runTestBg frozenTime tr $ Telemetry.getUsageTotals mpid (addUTCTime (-1) frozenTime) (addUTCTime 1 frozenTime)
-      totals.metrics `shouldSatisfy` (>= 4)
       let export resourceMetrics = void $ OtlpServer.metricsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ defMessage & MSF.resourceMetrics .~ [resourceMetrics])
           resourceWith metric = defMessage & PMF.resource .~ mkResource key [] & PMF.scopeMetrics .~ [defMessage & PMF.metrics .~ [metric]]
           countOf :: Text -> IO (V.Vector Int)
@@ -423,6 +421,18 @@ spec = do
       for_ ([("wt.live", Nothing), ("wt.replay", Just "tf-failed")] :: [(Text, Maybe Text)]) \(name, failure) -> do
         let send = processMetrics [("wt-ack", encodeMessage (createGaugeMetricAtTime key [] [] name 7 frozenTime))] (maybe id (HM.insert "monoscope-write-failure") failure metricsCeType)
         replicateM_ 2 $ send >> ((V.head <$> countOf name) `shouldReturn` 1)
+
+    it "usageTotals_backDatedRows_billedByReceiveTime: rows claiming an earlier time count in the window they arrive in, not the one they claim" \tr -> do
+      pid <- createTestProject tr "usage-back-dated"
+      key <- createTestAPIKey tr pid "usage-back-dated-key"
+      now <- getCurrentTime
+      let backDated = addUTCTime (-2 * 86400) now
+          totalsIn t = runTestBg frozenTime tr $ Telemetry.getUsageTotals pid (addUTCTime (-60) t) (addUTCTime 600 t)
+      ingestLog tr key "back-dated log" backDated
+      ingestMetric tr key [] [] "back.dated" 1 backDated
+      received <- totalsIn now
+      claimed <- totalsIn backDated
+      (received.events, received.metrics, claimed.events, claimed.metrics) `shouldBe` (1, 1, 0, 0)
 
     it "sessions: aggregated by session and user identity with a reconciled summary, sorted, filtered, expanded, replay-flagged, isolated per project" \tr -> do
       -- Sessions derive from user identity, so project-wide totals are only meaningful over a

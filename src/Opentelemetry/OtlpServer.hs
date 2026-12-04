@@ -1496,7 +1496,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
         , metricName = mName
         , metricDescription = mDesc
         , metricUnit = mUnit
-        , timestamp = validTime
+        , timestamp = fallbackTime
         , metricTime = validTime
         , startTimestamp = startTime
         , resource = res
