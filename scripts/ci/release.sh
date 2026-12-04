@@ -23,6 +23,7 @@ verify() { # image digest [tree] — any builder signature when tree is omitted
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
 }
 COSIGN_KEY=${COSIGN_KEY:-$HOME/.config/monoscope/cosign.key}
+export COSIGN_PASSWORD=${COSIGN_PASSWORD-} # the builder key has no password and launchd builds have no TTY to prompt on
 need_signing_key() {
   need_cosign
   case "$COSIGN_KEY" in env://*) ;; *) [ -f "$COSIGN_KEY" ] || die "no cosign signing key at $COSIGN_KEY (set COSIGN_KEY; docs/local-ci.md)" ;; esac
