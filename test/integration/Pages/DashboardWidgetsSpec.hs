@@ -4,6 +4,7 @@
 module Pages.DashboardWidgetsSpec (spec) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (newQSem)
 import Control.Exception qualified as E
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
@@ -76,6 +77,7 @@ import Web.ApiTypes qualified as ApiTypes
 import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (fromForm, urlDecodeAsForm)
+import Web.I18n qualified as I18n
 import Web.Routes qualified as Routes
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -761,12 +763,14 @@ spec = around withTestResources $ describe "Dashboard widgets" do
         userId = (Servant.getResponse tr.trSessAndHeader).user.id
         setPermission p = dbExec tr "UPDATE projects.project_members SET permission = ? WHERE project_id = ? AND user_id = ?" (p, testPid, userId)
         chart source ps = toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just source) (Just Charts.DTText) (Just testPid) Nothing (Just clientSql) (Just "24H") Nothing Nothing Nothing Nothing ps
-        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] (Just clientSql) Nothing)]
+        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] def{Widget.sql = Just clientSql, Widget.dbSource = Just Hasql.SqlTimefusion})]
     original <- dbOne tr "SELECT permission FROM projects.project_members WHERE project_id = ? AND user_id = ?" (testPid, userId)
     (.error) <$> chart Hasql.SqlTimefusion [] `shouldReturn` Nothing
     E.bracket_ (setPermission ProjectMembers.PView) (setPermission (original :: ProjectMembers.Permissions)) do
       E.try @E.SomeException (chart Hasql.SqlTimefusion []) >>= (`shouldSatisfy` isLeft)
       (.error) <$> chart Hasql.SqlTimefusion signed `shouldReturn` Nothing
+      -- signedSql_otherStore_refused: the store was not signed, so a viewer could move signed SQL onto the other pool.
+      E.try @E.SomeException (chart Hasql.SqlPostgres signed) >>= (`shouldSatisfy` isLeft)
 
     -- Dashboard variables reached widget SQL verbatim, so a quote ended the literal and the rest ran
     -- as SQL; and request params merged after the server presets could re-point `project_id`.
@@ -774,6 +778,44 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     md <- runQueryEffect tr $ runConcurrent $ Dashboards.widgetMetrics testPid (Just "24h", Nothing, Nothing) [("var-service", Just "a' OR 'x'='x"), ("project_id", Just "11111111-1111-1111-1111-111111111111")] injected
     (md.error :: Maybe Text) `shouldBe` Nothing
     md.dataText `shouldBe` [["a' OR 'x'='x", testPid.toText]]
+
+  -- signedTable_defaultSort_isSigned: tableQuery splices a widget's default_sort into its signed SQL,
+  -- and a viewer could send any. storedWidgetSql_needsMember: the demo guest (PEdit) could store SQL
+  -- that the next render signed for it. widgetEditor_storedId_notScript: the editor's save handler
+  -- spliced a stored widget id into JS. widgetPng_sessionLink_expires: a member's PNG link ran live
+  -- queries forever. demoChartReads_bounded: the demo's charts could hold every TimeFusion connection.
+  it "widget authority: signatures cover order and store, stored SQL needs a member, ids stay data, links lapse, demo reads are bounded" \tr -> do
+    let signed = Widget.signWidgetSql tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] tableWidget
+        widgetGet w = Routes.widgetGetH testPid (Just $ decodeUtf8 $ AE.encode w) Nothing Nothing Nothing Nothing []
+    setRole tr testPid ProjectMembers.PView
+    traverse (httpStatus tr . widgetGet) [signed, signed{Widget.defaultSort = Widget.mkSqlOrder "(SELECT 1)"}, signed{Widget.dbSource = Just Hasql.SqlTimefusion}] `shouldReturn` [200, 403, 403]
+    setRole tr testPid ProjectMembers.PAdmin
+
+    dashId <- newDashboard tr "overview.yaml" "Widget authority"
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    let asGuest = tr{trSessAndHeader = guest}
+        yaml = Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm
+    traverse (httpStatus asGuest . Dashboards.dashboardWidgetPutH testPid dashId Nothing Nothing) [widgetOf Widget.WTStat "KQL", (widgetOf Widget.WTStat "SQL"){Widget.query = Nothing, Widget.sql = Just "SELECT 1"}] `shouldReturn` [200, 403]
+    httpStatus asGuest (yaml "widgets:\n  - {type: stat, title: SQL, sql: SELECT 1}\n") `shouldReturn` 403
+
+    let hostile = "a'),window.__x=1,('"
+    _ <- testServant tr $ yaml $ "widgets:\n  - {id: \"" <> hostile <> "\", type: stat, title: Id, query: name != null}\n"
+    editor <- renderT <$> call tr (Dashboards.dashboardWidgetExpandGetH testPid dashId hostile Nothing)
+    filter (`T.isInfixOf` editor) ["(&#39;a&#39;)", "&#39;ida&#39;)"] `shouldBe` []
+
+    posted <- call tr $ Widget.widgetPostH testPid Nothing Nothing Nothing (widgetOf Widget.WTStat "Png")
+    stamped <- maybe (pure Nothing) (Widget.decodeWidgetZ . decodeUtf8 . urlDecode True . encodeUtf8 . T.takeWhile (/= '&') . snd . T.breakOnEnd "widgetZ=") posted.pngUrl
+    (stamped >>= AE.decodeStrict @Widget.Widget . encodeUtf8 >>= (.pngExpiresAt)) `shouldSatisfy` isJust
+    let lapsed = decodeUtf8 $ AE.encode (widgetOf Widget.WTStat "Png"){Widget.pngExpiresAt = Just $ addUTCTime (-60) frozenTime}
+        png = Routes.widgetPngGetH testPid (Just lapsed) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid lapsed) []
+    toBaseServantResponse tr (catchError @Servant.ServerError (png $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)) `shouldReturn` 403
+
+    none <- newQSem 0
+    other <- createTestProject tr "Not the demo"
+    let starved = tr{trATCtx = tr.trATCtx{Config.demoChartSlots = none}}
+        chartOn pid = runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
+    timeout 1_000_000 (chartOn testPid) >>= (`shouldSatisfy` isNothing)
+    (.error) <$> chartOn other `shouldReturn` Nothing
 
   -- The probe counts real executions (each run advances the sequence), so a hit repeats a value.
   it "chart cache: refreshing a live range never sends a query narrower than one bucket" \tr -> do

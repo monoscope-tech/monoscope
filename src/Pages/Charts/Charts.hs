@@ -3,6 +3,7 @@
 module Pages.Charts.Charts (queryMetrics, queryProjectMetrics, queryMetricsStream, queryMetricsWithCacheUsing, ChartStream, streamQuery_, StreamDesynced (..), MetricsData (..), MetricsStats (..), DataType (..), convertTimestampsToMs) where
 
 import Control.Concurrent (threadWaitRead)
+import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as E
 import Control.Exception.Annotated (checkpoint, try)
@@ -40,6 +41,7 @@ import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTimeNSec)
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Ids qualified as Projects
+import Models.Projects.Projects qualified as ProjectsM
 import OpenTelemetry.Attributes qualified as OA
 import Pages.Charts.Types (DataType (..), MetricsData (..), MetricsStats (..))
 import Pkg.Components.TimePicker qualified as Components
@@ -195,7 +197,7 @@ runRawQuery authCtx dbSource decoder cfg ast kql template mapping liveRange prog
     Right scoped -> do
       -- User SQL on Postgres returns at most 100k rows, which the decoders hold in memory at once.
       let sql = bool scoped ("SELECT * FROM (" <> scoped <> ") capped LIMIT 100000") postgres
-      let fetch = liftIO $ fetchMetricsDataWithProgress ("30s" <$ guard postgres) progress decoder sql cfg.currentTime from to authCtx dbSource >>= either throwIO pure
+      let fetch = liftIO $ fetchMetricsDataWithProgress ("30s" <$ guard postgres) progress decoder sql cfg.currentTime from to authCtx cfg.pid dbSource >>= either throwIO pure
       case (endpoint, from, to) of
         (Just endpointHash, Just start, Just end) ->
           QC.cachedRawQuery
@@ -310,7 +312,7 @@ queryMetricsWithCache authCtx dbSource respDataType pid source queryAST sqlQuery
         )
         sqlQuery
         (emptyMetricsFor now fromD toD)
-        (runFetchMetrics respDataType sqlQuery now fromD toD authCtx dbSource)
+        (runFetchMetrics respDataType sqlQuery now fromD toD authCtx pid dbSource)
     (fromD, toD) = sqlQueryCfg.dateRange
 
 
@@ -418,9 +420,9 @@ queryMetricsWithCacheUsing fetch progress respDataType pid source queryAST sqlQu
 -- The outer 'withChartSpan' catches and produces a user-visible error payload.
 runFetchMetrics
   :: IOE :> es
-  => DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Maybe SqlSource -> Eff es MetricsData
-runFetchMetrics respDataType sqlQuery now fromD toD authCtx dbSource = liftIO do
-  fetchMetricsData respDataType sqlQuery now fromD toD authCtx dbSource >>= either throwIO pure
+  => DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Projects.ProjectId -> Maybe SqlSource -> Eff es MetricsData
+runFetchMetrics respDataType sqlQuery now fromD toD authCtx pid dbSource = liftIO do
+  fetchMetricsData respDataType sqlQuery now fromD toD authCtx pid dbSource >>= either throwIO pure
 
 
 -- | Six attributes every chart span carries. Each call-site appends its own
@@ -477,7 +479,7 @@ withChartSpan tbl attrs sqlQuery fallback action =
       pure fallback{error = Just userMsg}
 
 
-fetchMetricsData :: DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Maybe SqlSource -> IO (Either SomePostgreSqlException MetricsData)
+fetchMetricsData :: DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Projects.ProjectId -> Maybe SqlSource -> IO (Either SomePostgreSqlException MetricsData)
 fetchMetricsData = fetchMetricsDataWithProgress Nothing Nothing
 
 
@@ -512,8 +514,8 @@ metricsPool :: AuthContext -> Maybe SqlSource -> Pool Connection
 metricsPool authCtx dbSource = bool authCtx.pool authCtx.timefusionPgPool $ usesTimefusionBackend dbSource
 
 
-fetchMetricsDataWithProgress :: Maybe Text -> Maybe (MetricsData -> IO ()) -> DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Maybe SqlSource -> IO (Either SomePostgreSqlException MetricsData)
-fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD toD authCtx dbSource =
+fetchMetricsDataWithProgress :: Maybe Text -> Maybe (MetricsData -> IO ()) -> DataType -> Text -> UTCTime -> Maybe UTCTime -> Maybe UTCTime -> AuthContext -> Projects.ProjectId -> Maybe SqlSource -> IO (Either SomePostgreSqlException MetricsData)
+fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD toD authCtx pid dbSource =
   -- A connection that died idle, or a stream out of step with its query, fails at once; drop the
   -- idle connections and retry once. Queries still checked out and the query cache are unaffected.
   attempt >>= \case
@@ -522,11 +524,17 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
   where
     pool = metricsPool authCtx dbSource
     baseMetricsData = emptyMetricsFor now fromD toD
+    -- The public demo project, read anonymously, holds at most 'demoChartSlots' of the
+    -- TimeFusion connections every tenant's charts draw from.
+    demoSlot :: IO b -> IO b
+    demoSlot
+      | pid == ProjectsM.demoProjectId && usesTimefusionBackend dbSource = E.bracket_ (waitQSem authCtx.demoChartSlots) (signalQSem authCtx.demoChartSlots)
+      | otherwise = Relude.id
     -- @deadline@ cuts user SQL on the shared Postgres pool off, so one statement cannot hold a
     -- connection every tenant shares (TimeFusion takes no session settings). A failed read
     -- discards its connection, so the reset only has to follow a success.
     withConn :: (Connection -> IO a) -> IO a
-    withConn act = withResource pool \conn -> case deadline of
+    withConn act = demoSlot $ withResource pool \conn -> case deadline of
       Nothing -> act conn
       Just d -> execute conn "SET statement_timeout = ?" (Only d) *> act conn <* execute_ conn "RESET statement_timeout"
     runQ :: FromRow r => IO [r]
@@ -735,7 +743,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
                     (start, end) = cfg'.dateRange
                     key = QC.generateCacheKey pid source ast' cfg'
                     fixed = QC.rewriteBinAutoToFixed key.binInterval ast'
-                    readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx dbSource
+                    readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx pid dbSource
                     runChunk chunkCfg = do
                       let (_, chunkParts) = queryASTToComponents chunkCfg fixed
                           (chunkFrom, chunkTo) = chunkCfg.dateRange

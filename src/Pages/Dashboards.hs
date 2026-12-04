@@ -84,6 +84,7 @@ module Pages.Dashboards (
 
 import Control.Lens
 import Data.Aeson qualified as AE
+import Data.Char (isAlphaNum)
 import Data.Default
 import Data.Effectful.Hasql qualified
 import Data.Effectful.UUID qualified as UUID
@@ -574,7 +575,7 @@ processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
       variable = variable'{Dashboards.value = maybe variable'.value nonEmptyT $ Map.lookup ("var-" <> variable'.key) paramsMap}
       template = (.statement) <$> variableBase.sql
-      withTemplateStatement v = v & #sql .~ variableBase.sql & #query .~ variableBase.query & #sqlSig .~ (Widget.sqlSignature secret pid allParams template Nothing <$ template)
+      withTemplateStatement v = v & #sql .~ variableBase.sql & #query .~ variableBase.query & #sqlSig .~ (Widget.sqlSignature secret pid allParams def{Widget.sql = template, Widget.dbSource = (.source) <$> variableBase.sql} <$ template)
 
   -- Prefer the precomputed facet catalog (a single indexed jsonb read) over a
   -- live DISTINCT scan of the day partition — the latter blocks page render for
@@ -756,13 +757,13 @@ prefillFor hxRequest = if isJust hxRequest then WidgetsFetchThemselves else Pref
 -- verbatim placeholder values @params@ now carry, or for an editor previewing their own:
 -- otherwise a viewer, or the anonymous demo guest, could hand the executor any statement (or a
 -- signed one with their own @const-*@) and only a @project_id@ substring check stood in the way.
-authorizeClientSql :: Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx ()
-authorizeClientSql pid params sql rollup sig = when (isJust $ nonEmptyT sql <|> nonEmptyT rollup) do
+authorizeClientSql :: Projects.ProjectId -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx ()
+authorizeClientSql pid params w = when (isJust $ nonEmptyT w.sql <|> nonEmptyT w.rollupSql) do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   -- ...AtLeastMember, not ...AtLeast: the anonymous demo guest holds PEdit on the demo
   -- project, so the plain PEdit fallback let it hand the executor any statement. The Member
   -- variant 403s the shared guest, keeping unsigned raw SQL to real editors.
-  unless (Widget.verifySqlSignature secret pid params sql rollup sig) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  unless (Widget.verifySqlSignature secret pid params w) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
 
 
 -- | A client-sent widget, once 'authorizeClientSql' passes it and every widget nested in it.
@@ -771,8 +772,19 @@ authorizeClientSql pid params sql rollup sig = when (isJust $ nonEmptyT sql <|> 
 -- are dropped at every depth.
 authorizeClientWidget :: Projects.ProjectId -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
 authorizeClientWidget pid params w = do
-  traverse_ (\c -> authorizeClientSql pid params c.sql c.rollupSql c.sqlSig) $ universeOf (#children . _Just . folded) w
+  traverse_ (authorizeClientSql pid params) $ universeOf (#children . _Just . folded) w
   pure $ transformOf (#children . _Just . traverse) ((#html .~ Nothing) . (#dataset .~ Nothing)) w
+
+
+-- | Stored SQL is signed for every reader on render ('processWidget', 'processVariable'), so a
+-- write that carries any needs the principal 'authorizeClientSql' asks of unsigned SQL: not
+-- the demo guest, whose PEdit would otherwise let it store a statement for the server to sign.
+authorizeStoredSql :: Projects.ProjectId -> [Maybe Text] -> ATAuthCtx ()
+authorizeStoredSql pid sqls = unless (all (isNothing . nonEmptyT) sqls) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+
+
+widgetSqls :: Widget.Widget -> [Maybe Text]
+widgetSqls w = [s | c <- universeOf (#children . _Just . folded) w, s <- [c.sql, c.rollupSql]]
 
 
 processWidget :: Prefill -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
@@ -911,6 +923,7 @@ instance Outcome WidgetSaved where
 dashboardWidgetPutH :: Projects.ProjectId -> Dashboards.DashboardId -> Maybe Text -> Maybe Text -> Widget.Widget -> ATAuthCtx (ActionResult WidgetMonitorRejection WidgetSaved)
 dashboardWidgetPutH pid dashId widgetIdM tabSlugM widget = act do
   _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  authorizeStoredSql pid $ widgetSqls widget
   (access, dashVM, dash) <- getDashWithAccess pid dashId Nothing
   uid <- UUID.genUUID <&> UUID.toText
   let normalizedWidgetIdM = normalizeWidgetId <$> widgetIdM
@@ -1255,7 +1268,9 @@ instance ToHtml WidgetEditor where
         -- Element ids are derived from the widget id to prevent conflicts
         wid = maybeToMonoid widgetToUse.id
         sourceWid = normalizeWidgetId wid
-        widPrefix = "id" <> T.take 8 wid
+        sourceWidJson = scriptJson sourceWid
+        -- Spliced into the JS and hyperscript strings below, so only identifier characters.
+        widPrefix = "id" <> T.take 8 (T.filter (\c -> isAlphaNum c || c `elem` ['_', '-']) wid)
         widgetFormId = widPrefix <> "-widget-form"
         monitorToggleId = widPrefix <> "-monitor-toggle"
         monitorSectionId = widPrefix <> "-monitor-settings"
@@ -1313,7 +1328,7 @@ instance ToHtml WidgetEditor where
           [text|
           if (event.detail.ctx.response.status >= 400) return;
           event.preventDefault();
-          window.adoptDashboardWidget(event.detail.ctx.text, this.dataset.formMode === 'new' ? null : document.getElementById('${sourceWid}_widgetEl'));
+          window.adoptDashboardWidget(event.detail.ctx.text, this.dataset.formMode === 'new' ? null : document.getElementById(${sourceWidJson} + '_widgetEl'));
         |]
       ]
       ""
@@ -1622,6 +1637,7 @@ instance Outcome WidgetMonitorSaved where
 widgetAlertUpsertH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> WidgetAlertForm -> ATAuthCtx (ActionResult WidgetMonitorRejection WidgetMonitorSaved)
 widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
   (session, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  authorizeStoredSql pid $ foldMap widgetSqls $ rightToMaybe . AE.eitherDecodeStrict @Widget.Widget . encodeUtf8 =<< form.widgetJson
   now <- Time.currentTime
   let creatingWidget = isJust form.widgetJson
   newWid <- UUID.genUUID <&> UUID.toText
@@ -2946,6 +2962,7 @@ dashboardYamlPutH pid dashId form = do
     (Left ReadOnly, _) -> pure YamlReadOnly
     (_, Left err) -> pure $ YamlRejected err
     (Right ed, Right dashboard) -> do
+      authorizeStoredSql pid $ foldMap (\w -> [w.sql, w.rollupSql]) (Dashboards.allWidgets dashboard) <> [(.statement) <$> v.sql | v <- fold dashboard.variables] <> [(.statement) <$> c.sql | c <- fold dashboard.constants]
       now <- Time.currentTime
       _ <- updateSchema ed dashboard (Just now)
       whenJust dashboard.title $ void . updateTitle ed

@@ -228,6 +228,14 @@ spec = around withTestResources do
     let guestBearer (m, p) = Servant.runHandler $ unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx) (WT.setPath Wai.defaultRequest p){Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Bearer " <> UUID.toASCIIBytes Auth.demoGuestSessionId.getPersistentSessionId), ("X-Project-Id", encodeUtf8 demoPid.toText)]}
     traverse (fmap (bimap errHTTPCode \case Editor _ -> True; _ -> False) . guestBearer) [("GET", "/api/v1/events"), ("POST", "/api/v1/api_keys")] `shouldReturn` ([Right True, Left 403] :: [Either Int Bool])
 
+  -- demoGuestSession_outlivesSessionTtl: the fixed guest row aged out under the 30-day session TTL, and
+  -- its re-insert was a no-op on the same id, so every anonymous demo request went to login.
+  it "demoGuestSession_outlivesSessionTtl: an aged-out demo guest session is renewed, not refused" \tr -> do
+    let guest = runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    Right _ <- guest
+    dbExec tr "UPDATE users.persistent_sessions SET created_at = created_at - interval '31 days' WHERE id = ?" (Only Auth.demoGuestSessionId.getPersistentSessionId)
+    isRight <$> guest `shouldReturn` True
+
   -- 2026-11 audit: session pages carried no cache policy, so an edge caching by extension could
   -- store a member's page fetched as /p/<pid>/repositories/services/x.css and serve it to anyone.
   it "privatePages_assetLikePath_carryNoStore: pages default to private, no-store; static assets keep their own policy" \tr -> do
