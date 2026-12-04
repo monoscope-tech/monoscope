@@ -85,6 +85,7 @@ test('guest builds use one available or explicitly selected engine through asset
   for (const { engines, preferred, profile = 'minimal', selected } of [
     { engines: ['podman'], selected: 'podman', profile: 'monoscope' },
     { engines: ['docker', 'podman'], selected: 'docker', profile: 'monoscope' },
+    { engines: ['docker'], selected: 'docker', profile: 'browser' },
     { engines: ['docker', 'podman'], preferred: 'podman', selected: 'podman' },
     { engines: ['docker'], preferred: 'podman' },
     { engines: [] },
@@ -125,7 +126,7 @@ registerHooks({ resolve(specifier, context, next) {
       await build();
       const commands = (await readFile(env.ENGINE_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
       assert.ok(commands.every(([engine]) => engine === selected));
-      assert.deepEqual(commands.map(([, command]) => command), profile === 'monoscope' ? ['--version', 'image', 'tag', 'build'] : ['--version', 'build']);
+      assert.deepEqual(commands.map(([, command]) => command), profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
       const config = JSON.parse(await readFile(env.ASSET_CONFIG, 'utf8'));
       assert.deepEqual(config.oci, { image: 'sha256:built', pullPolicy: 'never', runtime: selected });
     } finally { await rm(root, { recursive: true, force: true }); }

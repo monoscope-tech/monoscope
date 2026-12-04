@@ -25,14 +25,9 @@ try {
     execFileSync(engine, ['tag', imageId, pinned]);
     args.push('--build-arg', `${arg}=${pinned}`);
   };
-  if (profile === 'browser') {
-    for (const path of ['package.json', 'package-lock.json', 'web-components/package.json', 'web-components/package-lock.json', 'proto', 'monoscope.cabal', 'cabal.project', 'cabal.project.freeze', 'shared', 'cli']) await cp(resolve(cwd, '..', path), join(context, path), { recursive: true });
-    for (const path of ['monoscope-app.sh', 'monoscope-traffic.mjs']) await cp(join(cwd, path), join(context, path));
-    pin(process.env.IMPACT_REVIEW_SERVER_IMAGE ?? 'ghcr.io/monoscope-tech/monoscope:latest', 'server', 'SERVER_IMAGE');
-    pin(process.env.IMPACT_REVIEW_DEPS_IMAGE ?? 'ghcr.io/monoscope-tech/monoscope-deps:latest', 'deps', 'DEPS_IMAGE');
-  }
+  if (profile !== 'minimal') pin(process.env.IMPACT_REVIEW_DEPS_IMAGE ?? 'ghcr.io/monoscope-tech/monoscope-deps:latest', 'deps', 'DEPS_IMAGE');
+  if (profile === 'browser') await cp(join(cwd, 'proof-kit'), join(context, 'proof-kit'), { recursive: true, filter: (path) => !path.includes('node_modules') });
   if (profile === 'monoscope') {
-    pin(process.env.IMPACT_REVIEW_DEPS_IMAGE ?? 'ghcr.io/monoscope-tech/monoscope-deps:latest', 'deps', 'DEPS_IMAGE');
     // Send only CLI build inputs, never local credentials, artifacts, or caches.
     for (const path of ['monoscope.cabal', 'cabal.project', 'cabal.project.freeze', 'Makefile', 'shared/monoscope-shared.cabal', 'shared/src', 'cli/monoscope-cli.cabal', 'cli/CLI', 'cli/exe', 'cli/test']) {
       await cp(resolve(cwd, '..', path), join(context, path), { recursive: true });
@@ -40,7 +35,7 @@ try {
   }
   execFileSync(engine, [...args, context], { stdio: 'inherit' });
   const config = getDefaultBuildConfig();
-  // The browser profile carries GHC and its dependency store, Rust, Go, the production server and Postgres.
+  // The browser profile carries GHC and its seed store, Rust, Go, Node, Python and Chromium.
   if (profile === 'browser') config.rootfs = { ...config.rootfs, sizeMb: 24576 };
   config.oci = { image: (await readFile(join(context, 'image-id'), 'utf8')).trim(), pullPolicy: 'never', runtime: engine };
   config.init = { rootfsInitExtra: join(cwd, 'guest-init.sh') };

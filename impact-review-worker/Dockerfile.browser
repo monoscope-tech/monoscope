@@ -1,103 +1,68 @@
-# The review guest: everything a proof or a warm workspace build needs offline. Node, the root
-# (Tailwind) and web-components dependencies at the base lockfiles, and Playwright's Chromium; GHC with
-# the server's compiled Haskell dependencies; Rust and Go toolchains. A proof links
-# /opt/proof/node_modules and /opt/proof/web-components/node_modules into its checkout; both are
-# gitignored, so tracked files stay untouched.
-ARG SERVER_IMAGE=ghcr.io/monoscope-tech/monoscope:latest
+# The review guest: the same stack-neutral toolchains for every repository, Monoscope's included.
+# GHC/cabal, Rust, Go, Node 24 with corepack, Python with uv and poetry, the native libraries common
+# packages build against, mise for whatever else a repository pins, and the proof kit at /opt/proof-kit.
+# Nothing here knows a repository: services (Postgres, MySQL, …) install on demand through
+# `proof-service`, and prepare.sh builds each checkout from its own lockfiles.
 ARG DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps:latest
-FROM ${SERVER_IMAGE} AS server
+FROM ${DEPS_IMAGE} AS cabal-store
 FROM node:24-bookworm-slim AS node
 FROM golang:1.24-bookworm AS go
 
-# This checkout's Haskell dependencies, compiled with network here, so a VM builds the server offline.
-FROM ${DEPS_IMAGE} AS haskell
-WORKDIR /build
-RUN rm -f cabal.project.local
-COPY monoscope.cabal cabal.project cabal.project.freeze ./
-# cabal resolves the project only with its local shared, CLI and proto packages present. Test suites'
-# dependencies too: a fix proves itself with a regression test, and Hackage mirrors are outside the sandbox.
-# `all` makes every local package a target, so only external dependencies build here.
-COPY shared shared
-COPY cli cli
-COPY proto proto
-RUN cabal update && cabal build --only-dependencies --enable-tests all -j && mkdir -p /opt/haskell && cp -R dist-newstyle/src /opt/haskell/dist-src
-
 FROM haskell:9.12.2
-RUN apt-get update && apt-get install -y --no-install-recommends bash git ripgrep ca-certificates asciinema curl udhcpc fonts-liberation fonts-noto-color-emoji \
-    libssl-dev librdkafka-dev libsnappy-dev libgrpc-dev libpq-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev pkg-config protobuf-compiler \
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends bash git ripgrep ca-certificates asciinema curl udhcpc xz-utils unzip fonts-liberation fonts-noto-color-emoji \
+    build-essential pkg-config protobuf-compiler python3 python3-dev python3-venv python3-pip \
+    libssl-dev libffi-dev libpq-dev default-libmysqlclient-dev libsqlite3-dev libxml2-dev libxslt1-dev libyaml-dev libreadline-dev zlib1g-dev \
+    libvips-dev libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
+    librdkafka-dev libsnappy-dev libgrpc-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev \
   && rm -rf /var/lib/apt/lists/*
-COPY --from=haskell /root/.cabal /root/.cabal
-COPY --from=haskell /opt/haskell /opt/haskell
+# A seed cabal store: GHC 9.12.2's compiled Hackage packages from CI's dependency image. Store entries
+# are keyed by package, version and flags, so any repository on this compiler reuses each one its plan
+# picks and builds the rest from Hackage; nothing in the guest refers to the project it came from.
+COPY --from=cabal-store /root/.cabal /root/.cabal
 COPY --from=go /usr/local/go /usr/local/go
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
-# Commands run with a reset environment, so the toolchains go on its default PATH.
+# Commands run with a reset environment (PATH=/usr/local/bin:/bin:/usr/bin), so toolchains link there.
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
   && ln -s /opt/ghc/*/bin/* /opt/cabal/*/bin/* /usr/local/go/bin/* /opt/rustup/toolchains/*/bin/* /usr/local/bin/ 2>/dev/null; ls /usr/local/bin/ghc /usr/local/bin/cabal /usr/local/bin/cargo /usr/local/bin/go
 # Rust repositories commonly test with nextest; agents reach for `cargo nextest` first.
 RUN curl -fsSL https://get.nexte.st/latest/linux | tar -xz -C /usr/local/bin cargo-nextest && cargo nextest --version
 COPY --from=node /usr/local/bin/node /usr/local/bin/
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/proof/browsers
-COPY package.json package-lock.json /opt/proof/
-COPY web-components/package.json web-components/package-lock.json /opt/proof/web-components/
-# Browsers match the lockfile's Playwright, which /node_modules exposes to scripts in any repository or /tmp:
-# Node's resolution walks up to /, and only monoscope checkouts link /opt/proof/node_modules themselves.
-RUN cd /opt/proof && npm ci --no-audit --no-fund && npx playwright install --with-deps chromium \
-  && mkdir /node_modules && ln -s /opt/proof/node_modules/playwright /opt/proof/node_modules/playwright-core /opt/proof/node_modules/@playwright /node_modules/ \
-  && cd web-components && npm ci --no-audit --no-fund && rm -rf /root/.npm /var/lib/apt/lists/* && chmod -R a+rX /opt/proof \
-  && mkdir -p /opt/proof/web-components/node_modules/.vite && chmod 1777 /opt/proof/web-components/node_modules/.vite
-# Headless Chromium hints fonts in full by default, which spaces glyphs unevenly ("Surve ys") in every
-# screenshot; agents launch the browser themselves, so the flag lives in a wrapper around each binary.
-RUN for b in /opt/proof/browsers/chromium-*/chrome-linux64/chrome /opt/proof/browsers/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do \
-  mv "$b" "$b.real" && printf '#!/bin/sh\nexec "$0.real" --font-render-hinting=none "$@"\n' > "$b" && chmod 755 "$b"; done
-# Proofs run as the agent account and Vite writes its dependency cache under node_modules; each VM has
-# its own copy-on-write disk, so a shared writable cache directory leaks nothing between runs.
+# pnpm and yarn come from corepack at the version a repository's packageManager names; without a
+# terminal, corepack's download prompt would wait forever.
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+  && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+  && for tool in pnpm pnpx yarn yarnpkg; do printf '#!/bin/sh\nCOREPACK_ENABLE_DOWNLOAD_PROMPT=0 exec corepack %s "$@"\n' "$tool" > /usr/local/bin/$tool && chmod 755 /usr/local/bin/$tool; done
+RUN pip install --no-cache-dir --break-system-packages uv==0.13.12 poetry==2.5.2 && uv --version && poetry --version
+# mise installs what a repository pins (.tool-versions, mise.toml, .nvmrc, .python-version, …) and the
+# services proof-service starts, into the agent's home, which workspace checkpoints keep.
+RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.12.2 MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+  && mkdir -p /etc/mise && printf '%s\n' '[settings]' 'yes = true' 'trusted_config_paths = ["/workspace"]' \
+    'idiomatic_version_file_enable_tools = ["node", "python", "ruby", "go", "java"]' > /etc/mise/config.toml && mise --version
 
-# Proof commands run with a reset environment, so Playwright finds its browsers at its default path.
-# The agent owns the package index: `cabal update` rewrites it, and other repositories' dependencies
-# come from Hackage (a root-owned index failed the update, and downloads fell back to a dead mirror).
+# The proof kit runs on the guest's Node by absolute path, with its own node_modules and Chromium, so a
+# repository's pinned Node or packages never reach it.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/proof-kit/browsers
+COPY proof-kit /opt/proof-kit
+RUN cd /opt/proof-kit && npm ci --omit=dev --no-audit --no-fund && npx playwright install --with-deps chromium \
+  && for bin in browser service stub; do printf '#!/bin/sh\nexec /usr/local/bin/node /opt/proof-kit/%s.mjs "$@"\n' $bin > /usr/local/bin/proof-$bin && chmod 755 /usr/local/bin/proof-$bin; done \
+  && rm -rf /opt/proof-kit/test /root/.npm /var/lib/apt/lists/* && chmod -R a+rX /opt/proof-kit
+# Setups saved before the kit import playwright from the checkout or /tmp; Node's resolution walks up
+# to /node_modules, which exposes the kit's Playwright and so matches its browsers.
+RUN mkdir /node_modules && ln -s /opt/proof-kit/node_modules/playwright /opt/proof-kit/node_modules/playwright-core /node_modules/
+# Headless Chromium hints fonts in full by default, which spaces glyphs unevenly ("Surve ys") in every
+# screenshot; old setups launch the browser themselves, so the flag lives in a wrapper around each binary.
+RUN for b in /opt/proof-kit/browsers/chromium-*/chrome-linux64/chrome /opt/proof-kit/browsers/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do \
+  mv "$b" "$b.real" && printf '#!/bin/sh\nexec "$0.real" --font-render-hinting=none "$@"\n' > "$b" && chmod 755 "$b"; done
+
+# The agent owns the package index: `cabal update` rewrites it, and dependencies outside the seed
+# store come from Hackage (a root-owned index failed the update, and downloads fell back to a dead mirror).
 RUN useradd --create-home --uid 1000 --user-group --shell /bin/bash review-agent \
-  && install -d -o review-agent -g review-agent /home/review-agent/.cache && ln -s /opt/proof/browsers /home/review-agent/.cache/ms-playwright \
+  && install -d -o review-agent -g review-agent /home/review-agent/.cache && ln -s /opt/proof-kit/browsers /home/review-agent/.cache/ms-playwright \
   && chmod o+x /root && find /root/.cabal -type d -exec chown review-agent:review-agent {} + \
   && find /root/.cabal/store -path '*/package.db/*' -type f -exec chown review-agent:review-agent {} + && ln -s /root/.cabal /home/review-agent/.cabal \
   && mkdir -p /root/.cabal/logs && chown -R review-agent:review-agent /root/.cabal/logs /root/.cabal/packages \
   && printf '\nprogram-default-options\n  ghc-options: -j\n' >> /root/.cabal/config
 # Proof setups rebuild the PR's changed modules; GHC compiles a package's modules one at a time unless told
 # otherwise. -j is left out of cabal's build hash, so prepared workspaces stay warm (Talstack: 344 s → 194 s).
-
-# The production server for app proofs (monoscope-app.sh): its runtime libraries, Postgres with
-# TimescaleDB migrated here once so a proof boots in seconds, and an OTLP traffic generator.
-RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/keyrings/pgdg.asc \
-  && curl -fsSL https://packagecloud.io/timescale/timescaledb/gpgkey -o /usr/share/keyrings/timescale.asc \
-  && echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
-  && echo "deb [signed-by=/usr/share/keyrings/timescale.asc] https://packagecloud.io/timescale/timescaledb/debian/ bookworm main" > /etc/apt/sources.list.d/timescale.list \
-  && mkdir -p /etc/postgresql-common && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf \
-  && apt-get update && apt-get install -y --no-install-recommends postgresql-18 timescaledb-2-postgresql-18 timescaledb-toolkit-postgresql-18 \
-    libgmp10 librdkafka1 libpq5 libsnappy1v5 liblz4-1 libzstd1 libsasl2-2 libldap-2.5-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg62-turbo libgif7 fontconfig fonts-dejavu-core \
-  && rm -rf /var/lib/apt/lists/* \
-  && ln -s /usr/lib/postgresql/18/bin/* /usr/local/bin/ && command -v initdb pg_ctl
-COPY proto/opentelemetry /opt/traffic/proto/opentelemetry
-RUN cd /opt/traffic && npm install --no-save --no-audit --no-fund protobufjs@7.6.6 && rm -rf /root/.npm
-# Build steps see ENV; VM commands get the default PATH, so the binaries are also linked above.
-ENV PATH=/usr/lib/postgresql/18/bin:$PATH
-COPY --from=server --chown=review-agent:review-agent /opt/monoscope /opt/monoscope
-WORKDIR /opt/monoscope
-USER review-agent
-RUN printf '%s\n' "DATABASE_URL='host=/tmp user=postgres dbname=monoscope'" PORT=8080 GRPC_PORT=4317 ENVIRONMENT=DEV LOGGING_DESTINATION=StdOut GHCRTS= \
-    MIGRATIONS_DIR=/opt/monoscope/static/migrations/ MIGRATE_AND_INITIALIZE_ON_START=False SHOW_DEMO_PROJECT=True REQUEST_PUBSUB_TOPICS=x \
-    ENABLE_BACKGROUND_JOBS=False ENABLE_KAFKA_SERVICE=False ENABLE_PUBSUB_SERVICE=False ENABLE_OTLP_GRPC_SERVICE=False \
-    API_KEY_ENCRYPTION_SECRET_KEY=monoscope123456monoscope12345678 > app.env \
-  && node -p "require('./static/public/assets/web-components/dist/manifest.json')['index.html'].file" > entry \
-  && initdb -A trust -U postgres -D pgdata >/dev/null \
-  && printf '%s\n' "shared_preload_libraries='timescaledb'" "unix_socket_directories='/tmp'" "listen_addresses=''" fsync=off synchronous_commit=off full_page_writes=off "timescaledb.telemetry_level=off" >> pgdata/postgresql.conf \
-  && pg_ctl -D pgdata -l /tmp/postgres.log -w start && createdb -h /tmp -U postgres monoscope \
-  && (set -a && . ./app.env && MIGRATE_AND_INITIALIZE_ON_START=True exec ./monoscope-server >/tmp/migrate.log 2>&1 & echo $! > /tmp/server.pid) \
-  && for _ in $(seq 1 1800); do curl -sf -o /dev/null http://127.0.0.1:8080/ping || ! kill -0 $(cat /tmp/server.pid) && break; sleep 1; done \
-  && { curl -sf -o /dev/null http://127.0.0.1:8080/p/00000000-0000-0000-0000-000000000000/log_explorer || { tail -n 40 /tmp/migrate.log; exit 1; }; } \
-  && psql -qh /tmp -U postgres -d monoscope -c "INSERT INTO projects.project_api_keys (project_id, title, key_prefix) VALUES ('00000000-0000-0000-0000-000000000000', 'Proof traffic', 'proof')" \
-  && kill $(cat /tmp/server.pid) && pg_ctl -D pgdata -w stop
-USER root
-WORKDIR /
-COPY monoscope-traffic.mjs /opt/traffic/
-COPY --chmod=755 monoscope-app.sh /usr/local/bin/monoscope-app
