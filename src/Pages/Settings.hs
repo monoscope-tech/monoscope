@@ -1072,7 +1072,13 @@ notificationsTestPostH pid TestForm{..} = do
             )
         TCSlack -> Just (Just ProjectMembers.Slack, \t -> forM_ t.slack_channels (sendSlackAlert Nothing alert pid project.title . Just) $> V.length t.slack_channels)
         TCDiscord -> Just (Just ProjectMembers.Discord, \t -> forM_ t.discord_channels (sendDiscordAlert Nothing alert pid project.title . Just) $> V.length t.discord_channels)
-        TCWhatsapp -> Just (Just ProjectMembers.Phone, \t -> if V.null t.phone_numbers then pure 0 else sendWhatsAppAlert alert pid project.title t.phone_numbers $> V.length t.phone_numbers)
+        TCWhatsapp ->
+          Just
+            ( Just ProjectMembers.Phone
+            , \t -> do
+                phones <- Projects.projectPhoneRecipients pid (V.toList t.phone_numbers)
+                if null phones then pure 0 else sendWhatsAppAlert alert pid project.title (V.fromList phones) $> length phones
+            )
         TCPagerduty -> Just (Just ProjectMembers.Pagerduty, \t -> forM_ t.pagerduty_services (\k -> sendPagerdutyAlertToService k alert project.title projectUrl) $> V.length t.pagerduty_services)
 
   (attempts, skipReason) <- case senderFor channel of

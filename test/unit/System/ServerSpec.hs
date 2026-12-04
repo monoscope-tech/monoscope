@@ -3,13 +3,15 @@ module System.ServerSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, race, wait)
 import Control.Exception (catch, finally)
+import Data.Default (def)
 import Data.Text qualified as T
 import Network.HTTP.Types (status200, status404)
 import Network.Wai (Request (..), defaultRequest, responseLBS, responseStatus)
 import Network.Wai.Internal (ResponseReceived (..))
 import Pkg.DeriveUtils (assetUrl)
 import Relude
-import System.Server (cancelAllConcurrently, hashedAssetMiddleware)
+import System.Config (EnvConfig (..))
+import System.Server (cancelAllConcurrently, hashedAssetMiddleware, publishedDefaults)
 import Test.Hspec
 
 
@@ -17,6 +19,11 @@ spec :: Spec
 spec = describe "System.Server" do
   hashedAssetSpec
   cancelSpec
+  -- startup_publishedDefaultSecrets_areDetected: outside Dev the server refuses to start on these.
+  it "flags the secrets the quick-start compose publishes" do
+    publishedDefaults def{apiKeyEncryptionSecretKey = "monoscope123456monoscope12345678", basicAuthEnabled = True, basicAuthPassword = "changeme"}
+      `shouldBe` ["API_KEY_ENCRYPTION_SECRET_KEY", "BASIC_AUTH_PASSWORD"]
+    publishedDefaults def{apiKeyEncryptionSecretKey = "a-secret-of-our-own", basicAuthEnabled = True, basicAuthPassword = "hunter22"} `shouldBe` []
 
 
 -- | Regression for the 2026-08-11 "every page loads unstyled" bug: the hash in the URL
