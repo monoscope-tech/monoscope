@@ -756,8 +756,8 @@ spec = do
     it "pubsubMessage_keyOfOtherProject_isDropped" \tr -> do
       (a, b) <- (,) <$> createTestProject tr "pubsub-bound-a" <*> createTestProject tr "pubsub-bound-b"
       -- Keys must be well-formed (48 base64 chars), or they are refused before any lookup.
-      let key = T.justifyLeft 48 '0'
-      for_ @[] [(a, key "pubsubA"), (b, key "pubsubB")] \(pid, apiKey) ->
+      let apiKeyOf = T.justifyLeft 48 '0'
+      for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
       dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = true WHERE id = ? |] (Only b)
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
@@ -766,10 +766,10 @@ spec = do
           process msgs = do
             batch <- forM msgs \(ackId, pid, key) -> (ackId,,key) <$> msg pid
             runTestBg frozenTime tr (processMessages batch HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
-      process [("own", a, Just (key "pubsubA")), ("forged", b, Just (key "pubsubA")), ("unknown", a, Just (key "nosuchkey")), ("unbound-a", a, Nothing), ("unbound-b", b, Nothing)]
+      process [("own", a, Just (apiKeyOf "pubsubA")), ("forged", b, Just (apiKeyOf "pubsubA")), ("unknown", a, Just (apiKeyOf "nosuchkey")), ("unbound-a", a, Nothing), ("unbound-b", b, Nothing)]
         `shouldReturn` ["own", "forged", "unknown", "unbound-a", "unbound-b"]
       (,) <$> rows a <*> rows b `shouldReturn` (2 :: Int, 0 :: Int)
-      process [("own-b", b, Just (key "pubsubB"))] `shouldReturn` ["own-b"]
+      process [("own-b", b, Just (apiKeyOf "pubsubB"))] `shouldReturn` ["own-b"]
       rows b `shouldReturn` 1
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
