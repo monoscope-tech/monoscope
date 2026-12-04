@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE PackageImports #-}
 
-module Pages.Bots.Slack (slackFormPostH, linkIdentityGetH, linkIdentityPostH, SlackLinkForm (..), startInstallGetH, startEvidenceGetH, disconnectEvidencePostH, processSlackEvent, processSlackEventWithTools, runCommandWithTools, refreshSlackProgress, resetSlackSession, reconcileIncidentDeliveries, linkProjectGetH, slackActionsH, SlackEventPayload, slackEventsPostH, getSlackChannels, getSlackChannelInfo, SlackChannelsResponse (..), SlackActionForm (..), externalOptionsH, slackInteractionsH, slackInteractionsHWithTools, SlackInteraction (..), sendSlackWelcomeMessage, sendSlackWelcomeViaWebhook, logWelcomeMessageFailure, sendRecoveryNotice) where
+module Pages.Bots.Slack (slackFormPostH, linkIdentityGetH, linkIdentityPostH, linkIdentityVerifyGetH, linkIdentityCallbackGetH, SlackLinkForm (..), startInstallGetH, startEvidenceGetH, disconnectEvidencePostH, processSlackEvent, processSlackEventWithTools, runCommandWithTools, refreshSlackProgress, resetSlackSession, reconcileIncidentDeliveries, linkProjectGetH, slackActionsH, SlackEventPayload, slackEventsPostH, getSlackChannels, getSlackChannelInfo, SlackChannelsResponse (..), SlackActionForm (..), externalOptionsH, slackInteractionsH, slackInteractionsHWithTools, SlackInteraction (..), sendSlackWelcomeMessage, sendSlackWelcomeViaWebhook, logWelcomeMessageFailure, sendRecoveryNotice) where
 
 import BackgroundJobs.Types qualified as BgJobs
 import Control.Lens (failing, (%~), (.~), (^.), (^..), (^?))
@@ -77,7 +77,9 @@ import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB, ProjectToolCtx, RespHeaders, addRespHeaders)
 import UnliftIO (withRunInIO)
 import UnliftIO.Exception (Handler (..), bracket, catch, catches, finally, throwIO, tryAny)
-import Utils (encodeText, freshWebhookTimestamp, hmacSha256, hostPath)
+import Utils (encodeText, freshWebhookTimestamp, hmacSha256, hostPath, nonEmptyT)
+import Web.Auth (oauthStateCookie, oauthStateMatches)
+import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (FromForm, urlDecodeAsForm)
 import Web.Links (CookieProtectedRoutes (..), ProjectsRoutes' (..), urls)
 
@@ -128,6 +130,8 @@ data SlackRefusal
   = EvidenceNeedsLinkedAccount
   | LinkExpired
   | LinkRejected
+  | LinkNeedsSlackSignIn
+  | LinkSlackUserMismatch
   | EvidenceExchangeFailed
   | EvidenceNotStored
   | EvidenceGrantMismatch
@@ -149,6 +153,8 @@ refuse e = throwError status{errBody = body}
       EvidenceNeedsLinkedAccount -> (err403, "Link this Slack account to your Monoscope account before connecting Slack search.")
       LinkExpired -> (err403, "This Slack link has expired or was already used. Ask Monoscope in Slack for a new link.")
       LinkRejected -> (err403, "This link cannot be used with this account or project. Request a new link in Slack and check your project access.")
+      LinkNeedsSlackSignIn -> (err403, "Open the link Monoscope sent you in Slack again and sign in with Slack to confirm it is your account.")
+      LinkSlackUserMismatch -> (err403, "Slack did not confirm you as the Slack user who requested this link. Sign in with that Slack account, or ask Monoscope in Slack for your own link.")
       EvidenceExchangeFailed -> (err400, "Slack search access could not be connected. Start a new connection and approve read access for your linked Slack account.")
       EvidenceNotStored -> (err503, "Slack search access could not be stored. Please try again later.")
       EvidenceGrantMismatch -> (err403, "This Slack connection no longer matches your account, project, or workspace. Start a new connection.")
@@ -178,8 +184,7 @@ startInstallGetH pid onboarding = do
         , ("redirect_uri", envCfg.slackRedirectUri)
         , ("state", stateId.toText)
         ]
-      url = "https://slack.com/oauth/v2/authorize" <> decodeUtf8 (renderSimpleQuery True $ map (bimap encodeUtf8 encodeUtf8) params)
-  pure $ addHeader url Servant.NoContent
+  pure $ addHeader (slackAuthorizeUrl "https://slack.com/oauth/v2/authorize" params) Servant.NoContent
 
 
 startEvidenceGetH :: Projects.ProjectId -> Text -> ATAuthCtx (Headers '[Header "Location" Text] Servant.NoContent)
@@ -198,7 +203,11 @@ startEvidenceGetH pid slackUser = do
         , ("code_challenge", Integrations.slackPKCEChallenge verifier)
         , ("code_challenge_method", "S256")
         ]
-  pure $ addHeader ("https://slack.com/oauth/v2_user/authorize" <> decodeUtf8 (renderSimpleQuery True $ map (bimap encodeUtf8 encodeUtf8) params)) Servant.NoContent
+  pure $ addHeader (slackAuthorizeUrl "https://slack.com/oauth/v2_user/authorize" params) Servant.NoContent
+
+
+slackAuthorizeUrl :: Text -> [(Text, Text)] -> Text
+slackAuthorizeUrl endpoint params = endpoint <> decodeUtf8 (renderSimpleQuery True $ map (bimap encodeUtf8 encodeUtf8) params)
 
 
 disconnectEvidencePostH :: Projects.ProjectId -> ATAuthCtx (Headers '[Header "Location" Text] Servant.NoContent)
@@ -213,31 +222,76 @@ newtype SlackLinkForm = SlackLinkForm {projectId :: Projects.ProjectId}
   deriving anyclass (FromForm)
 
 
+-- | Set only when the Slack app has the Sign in with Slack redirect and openid/profile scopes.
+slackSignInRedirect :: ATAuthCtx (Maybe Text)
+slackSignInRedirect = asks @AuthContext (nonEmptyT . (.config.slackOidcRedirectUri))
+
+
 linkIdentityGetH :: UUIDId "slack_link" -> ATAuthCtx (RespHeaders (H.Html ()))
 linkIdentityGetH linkId = do
   sess <- Projects.getSession
   request <- Integrations.getSlackLink linkId >>= maybe (refuse LinkExpired) pure
   projects <- Integrations.slackLinkProjects request.teamId sess.user.id
+  signIn <- isJust <$> slackSignInRedirect
   addRespHeaders
     $ bodyWrapper def{sessM = Just sess, pageTitle = "Link Slack account"}
     $ H.main_ [H.class_ "mx-auto max-w-lg p-6 space-y-4"] do
       H.h1_ [H.class_ "text-xl font-semibold text-textStrong"] "Link your Slack account"
       H.p_ [H.class_ "text-sm text-textWeak"] $ H.toHtml $ "Connect Slack user " <> request.slackUserId <> " in workspace " <> request.teamId <> " to your Monoscope account."
-      -- The link is a bearer: whoever opens it binds that Slack user, so the opener must know it is theirs.
-      H.p_ [H.class_ "text-sm text-textError"] "Only continue if you asked the Monoscope bot for this link from your own Slack account. The Slack user above will act as you in Slack."
+      if signIn
+        then H.p_ [H.class_ "text-sm text-textWeak"] "You will sign in with Slack to confirm you are this Slack user."
+        else -- Without Sign in with Slack the link is a bearer: whoever opens it binds that Slack user.
+          H.p_ [H.class_ "text-sm text-textError"] "Only continue if you asked the Monoscope bot for this link from your own Slack account. The Slack user above will act as you in Slack."
       if null projects
         then H.p_ [H.class_ "text-sm text-textWeak"] "You need access to a project connected to this Slack workspace. Ask a project admin to invite you, then request a new link in Slack."
-        else H.form_ [H.method_ "post", H.action_ ("/slack/link/" <> linkId.toText), H.class_ "space-y-4"] do
+        else H.form_ (H.class_ "space-y-4" : if signIn then [H.method_ "get", H.action_ (urls.slackIdentityVerifyGet linkId Nothing)] else [H.method_ "post", H.action_ ("/slack/link/" <> linkId.toText)]) do
           H.label_ [H.for_ "slack-project", H.class_ "block text-sm font-medium"] "Project to investigate"
           H.select_ [H.id_ "slack-project", H.name_ "projectId", H.required_ "", H.class_ "select select-bordered w-full"]
             $ for_ projects \project -> H.option_ [H.value_ project.projectId.toText] $ H.toHtml project.title
-          H.button_ [H.type_ "submit", H.class_ "btn btn-primary"] "Link Slack account"
+          H.button_ [H.type_ "submit", H.class_ "btn btn-primary"] $ if signIn then "Sign in with Slack" else "Link Slack account"
 
 
 linkIdentityPostH :: UUIDId "slack_link" -> SlackLinkForm -> ATAuthCtx (RespHeaders (H.Html ()))
 linkIdentityPostH linkId form = do
+  whenJustM slackSignInRedirect $ const $ refuse LinkNeedsSlackSignIn
+  Log.logWarn "Linking a Slack identity without Sign in with Slack; SLACK_OIDC_REDIRECT_URI is unset" $ AE.object ["link_id" AE..= linkId]
+  completeIdentityLink linkId form.projectId
+
+
+-- | The state carries the link and project through Slack; the HttpOnly cookie binds it to this browser and member.
+linkIdentityVerifyGetH :: UUIDId "slack_link" -> Maybe Projects.ProjectId -> ATAuthCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] Servant.NoContent)
+linkIdentityVerifyGetH linkId pidM = do
   sess <- Projects.getSession
-  linked <- Integrations.completeSlackLink linkId sess.user.id form.projectId
+  redirectUri <- slackSignInRedirect >>= maybe (refuse LinkNeedsSlackSignIn) pure
+  pid <- maybe (throwError err400) pure pidM
+  request <- Integrations.getSlackLink linkId >>= maybe (refuse LinkExpired) pure
+  nonce <- UUID.genUUID
+  envCfg <- asks @AuthContext (.config)
+  let stateId = T.intercalate "." [UUID.toText nonce, linkId.toText, pid.toText, sess.user.id.toText]
+      params = [("response_type", "code"), ("scope", "openid profile"), ("client_id", envCfg.slackClientId), ("redirect_uri", redirectUri), ("state", stateId), ("team", request.teamId)]
+  pure $ addHeader (slackAuthorizeUrl "https://slack.com/openid/connect/authorize" params) $ addHeader (oauthStateCookie stateId) Servant.NoContent
+
+
+linkIdentityCallbackGetH :: Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (H.Html ()))
+linkIdentityCallbackGetH codeM stateM cookieM = do
+  sess <- Projects.getSession
+  redirectUri <- slackSignInRedirect >>= maybe (refuse LinkNeedsSlackSignIn) pure
+  (linkId, pid, code) <- maybe (refuse LinkNeedsSlackSignIn) pure do
+    guard $ oauthStateMatches stateM $ encodeUtf8 <$> cookieM
+    [_, link, project, user] <- T.splitOn "." <$> stateM
+    guard $ idFromText user == Just sess.user.id
+    (,,) <$> idFromText link <*> idFromText project <*> nonEmptyT codeM
+  request <- Integrations.getSlackLink linkId >>= maybe (refuse LinkExpired) pure
+  envCfg <- asks @AuthContext (.config)
+  confirmed <- Slack.withRateLimits request.teamId $ Slack.slackSignIn envCfg.slackClientId envCfg.slackClientSecret redirectUri code
+  unless (confirmed == Just (request.teamId, request.slackUserId)) $ refuse LinkSlackUserMismatch
+  completeIdentityLink linkId pid
+
+
+completeIdentityLink :: UUIDId "slack_link" -> Projects.ProjectId -> ATAuthCtx (RespHeaders (H.Html ()))
+completeIdentityLink linkId pid = do
+  sess <- Projects.getSession
+  linked <- Integrations.completeSlackLink linkId sess.user.id pid
   unless linked $ refuse LinkRejected
   addRespHeaders
     $ bodyWrapper def{sessM = Just sess, pageTitle = "Slack account linked"}

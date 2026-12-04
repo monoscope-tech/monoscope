@@ -371,6 +371,38 @@ spec = around withTestResources do
         readIORef queriesAfterRevocation >>= (`shouldBe` 1)
       resolve >>= (`shouldSatisfy` isNothing)
 
+    -- slackLink_forwardedLink_bindsOnlyTheRequester: the link bound whichever member opened it, so a
+    -- forwarded link let another Slack user act as that member. Slack must now confirm the requester.
+    it "slackLink_forwardedLink_bindsOnlyTheRequester" \tr -> do
+      pid <- createTestProject tr "Slack sign-in"
+      setupSlackData tr pid "T_SIGNIN"
+      let linkId = UUIDId $ UUID.fromWords 0 0 7 1
+          tr' = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.slackOidcRedirectUri = Just "https://qa.monoscope.test/slack/identity/callback"}}}
+          resolve = toBaseServantResponse tr $ Slack.resolveSlackPrincipal "T_SIGNIN" "U0123ABCDEF" Nothing
+          slackSays user = AE.encode $ AE.object ["ok" .= True, "access_token" .= ("oidc-token" :: Text), "https://slack.com/team_id" .= ("T_SIGNIN" :: Text), "https://slack.com/user_id" .= (user :: Text)]
+          callback user linkState cookie = first (map fst) <$> runAsBaseRecordingHTTP tr' (withHTTPResponses (\_ _ -> pure $ Just $ slackSays user) $ statusOf $ atAuthToBase tr.trSessAndHeader $ SlackPage.linkIdentityCallbackGetH (Just "code") linkState cookie)
+          slackCalls = ["https://slack.com/api/openid.connect.token", "https://slack.com/api/openid.connect.userInfo"]
+      receipt <- receiveSlackEvent tr $ threadEvent "T_SIGNIN" "CSIGNIN" "investigate" "1735689602.000001" "1735689601.000001" & key "event_id" . _String .~ "EvSignIn"
+      toBaseServantResponse tr (Slack.createSlackLink linkId receipt) >>= (`shouldSatisfy` isJust)
+      linkPage <- call tr' $ SlackPage.linkIdentityGetH linkId
+      renderT linkPage `shouldSatisfy` T.isInfixOf ("/slack/link/" <> linkId.toText <> "/verify")
+      first (map fst) <$> runAsBaseRecordingHTTP tr' (statusOf $ atAuthToBase tr.trSessAndHeader $ SlackPage.linkIdentityPostH linkId $ SlackPage.SlackLinkForm pid) `shouldReturn` ([], 403)
+      headers <- getHeaders <$> runAuthHandler tr' (SlackPage.linkIdentityVerifyGetH linkId $ Just pid)
+      let (endpoint, query) = T.breakOn "?" $ maybe "" decodeUtf8 $ lookup "Location" headers
+          params = parseSimpleQuery $ encodeUtf8 query
+          linkState = decodeUtf8 <$> lookup "state" params
+          cookie = ("monoscope_oauth_state=" <>) . decodeUtf8 . setCookieValue . parseSetCookie <$> lookup "Set-Cookie" headers
+      (endpoint, lookup "scope" params, lookup "team" params, lookup "redirect_uri" params) `shouldBe` ("https://slack.com/openid/connect/authorize", Just "openid profile", Just "T_SIGNIN", Just "https://qa.monoscope.test/slack/identity/callback")
+      (encodeUtf8 <$> linkState, isJust cookie) `shouldBe` (setCookieValue . parseSetCookie <$> lookup "Set-Cookie" headers, True)
+      -- A missing or foreign state never reaches Slack.
+      callback "U0123ABCDEF" linkState Nothing `shouldReturn` ([], 403)
+      callback "U0123ABCDEF" (Just "forged") cookie `shouldReturn` ([], 403)
+      -- Someone else signing in to Slack with the forwarded link is refused, and the link stays usable.
+      callback "U_OTHER" linkState cookie `shouldReturn` (slackCalls, 403)
+      resolve >>= (`shouldSatisfy` isNothing)
+      callback "U0123ABCDEF" linkState cookie `shouldReturn` (slackCalls, 200)
+      fmap (\p -> (p.userId, p.projectId)) <$> resolve `shouldReturn` Just (uid tr, pid)
+
     it "rejects cross-workspace linking and keeps a thread on its original project after selection changes" \tr -> do
       setupSlackData tr testPid "T_IDENTITY"
       otherPid <- createTestProject tr "Another project"

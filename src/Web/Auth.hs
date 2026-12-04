@@ -6,6 +6,8 @@ module Web.Auth (
   AuthPage (..),
   AuthMode (..),
   authCallbackH,
+  oauthStateCookie,
+  oauthStateMatches,
   setLanguageH,
   sessionByID,
   AuthChallenge (..),
@@ -588,6 +590,10 @@ oauthStateCookie :: Text -> SetCookie
 oauthStateCookie st = defaultSetCookie{setCookieName = "monoscope_oauth_state", setCookieValue = encodeUtf8 st, setCookiePath = Just "/", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
 
 
+oauthStateMatches :: Maybe Text -> Maybe ByteString -> Bool
+oauthStateMatches stateM cookieM = or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup "monoscope_oauth_state" (maybe [] parseCookies cookieM))
+
+
 -- authCallbackH will accept a request with code and state, and use that code to queery auth- for an auth token, and then for user info
 -- it then uses this user info to check if we already have that user in our db. And if we have that user in the db,
 -- would simply create a new session. If we dont have the user (by that email), then create the user and still create a session with that user.
@@ -604,7 +610,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
   pool <- asks pool
   resp <- runExceptT do
     code <- hoistEither $ note "invalid code " codeM
-    unless (or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup "monoscope_oauth_state" (maybe [] parseCookies cookieM)))
+    unless (oauthStateMatches stateM cookieM)
       $ hoistEither (Left ("oauth state does not match this browser's login" :: Text))
     r <-
       ExceptT
