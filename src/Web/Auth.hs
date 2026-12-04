@@ -51,7 +51,7 @@ import Data.Effectful.Wreq qualified as W
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi qualified as UUIDQ
 import Data.Vector qualified as V
@@ -740,9 +740,10 @@ clientMetadataH (Just authTextB64) = do
       }
 
 
--- | Device Authorization Flow (CLI login).
-deviceCodeH :: ATBaseCtx DeviceCodeResponse
-deviceCodeH = do
+-- | Device Authorization Flow (CLI login). Records who asked (client IP, user agent) so the
+-- approver can tell their own terminal's request from a code someone else sent them.
+deviceCodeH :: Maybe Text -> Maybe Text -> ATBaseCtx DeviceCodeResponse
+deviceCodeH requesterIp userAgent = do
   envCfg <- asks @AuthContext (.config)
   deviceCode <- UUID.toText <$> genUUID
   (w1, w2, w3, w4) <- UUID.toWords <$> genUUID
@@ -754,7 +755,8 @@ deviceCodeH = do
       verificationUri = hostPath envCfg.hostUrl "device"
   void
     $ EHasql.interpExecute
-      [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (#{rowId}, #{deviceCode}, #{userCode}, #{expiresAt}) |]
+      [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at, created_at, requester_ip, requester_agent)
+               VALUES (#{rowId}, #{deviceCode}, #{userCode}, #{expiresAt}, #{now}, #{T.take 64 <$> requesterIp}, #{T.take 200 <$> userAgent}) |]
   pure DeviceCodeResponse{expiresIn = 300, ..}
 
 
@@ -805,33 +807,41 @@ deviceTokenH mCode = do
               | otherwise -> errResp "invalid_device_code"
 
 
-newtype DeviceCodeForm = DeviceCodeForm {code :: Text}
+data DeviceCodeForm = DeviceCodeForm {code :: Text, confirm :: Maybe Bool}
   deriving stock (Generic)
   deriving anyclass (FromForm)
 
 
 -- | GET asks for the code; only the POST approves. A GET that approved let any link bind an
 -- attacker's CLI device code to whoever clicked it, and a link carrying the code still made
--- approval one click, so the approver now types the code their own terminal shows.
+-- approval one click, so the approver now types the code their own terminal shows. The first
+-- POST only shows who requested the code; the approver confirms with a second.
 deviceApproveH :: Maybe DeviceCodeForm -> ATAuthCtx (RespHeaders (Html ()))
 deviceApproveH formM = do
   sess <- Projects.getSession
   result <- runExceptT $ forM formM \form -> do
     let userCode = T.toUpper $ T.strip form.code
+        gone = hoistEither $ Left "Invalid, expired, or already used code."
     -- The shared demo guest is anyone on the internet; a session minted from it is no one's.
     when (Projects.isDemoGuest sess.user) $ hoistEither $ Left "Sign in to authorize the CLI."
     -- Check before minting: each failed guess used to leave a live, orphaned session row.
-    pending <- lift $ EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-    when (isNothing pending) $ hoistEither $ Left "Invalid, expired, or already used code."
-    persistentSessId <- lift Projects.newPersistentSessionId
-    lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
-    let sessUuid = persistentSessId.getPersistentSessionId
-    updated <-
+    pending <-
       lift
-        $ EHasql.interpExecute
-          [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
-            WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-    when (updated == 0) $ hoistEither $ Left "Invalid, expired, or already used code."
+        $ EHasql.interpOne @(Maybe Text, Maybe Text, Maybe UTCTime)
+          [HI.sql| SELECT requester_ip, requester_agent, created_at FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
+    requester <- maybe gone pure pending
+    if form.confirm /= Just True
+      then pure $ Just (userCode, requester)
+      else do
+        persistentSessId <- lift Projects.newPersistentSessionId
+        lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
+        let sessUuid = persistentSessId.getPersistentSessionId
+        updated <-
+          lift
+            $ EHasql.interpExecute
+              [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
+                WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
+        Nothing <$ when (updated == 0) gone
   addRespHeaders $ html_ do
     head_ do
       title_ "Monoscope - Device Authorization"
@@ -841,7 +851,23 @@ deviceApproveH formM = do
       h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
       case result of
         Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
-        Right (Just ()) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+        Right (Just Nothing) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+        Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
+          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "?"
+          dl_ [style_ "display:grid;grid-template-columns:auto 1fr;gap:4px 12px;text-align:left;margin:16px 0"] do
+            let row k v = dt_ [style_ "color:#6b7280"] k >> dd_ [style_ "margin:0;word-break:break-all"] (toHtml $ fromMaybe "unknown" v)
+            row "Requested from" ip
+            row "Program" agent
+            row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
+          p_ [style_ "color:#b45309"] do
+            "Approve only if you just ran "
+            code_ "monoscope auth login"
+            " from this device and location. Anyone you approve gets access to your account."
+          form_ [method_ "POST", action_ "/device"] do
+            input_ [type_ "hidden", name_ "code", value_ userCode]
+            input_ [type_ "hidden", name_ "confirm", value_ "true"]
+            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+          a_ [href_ "/", style_ "display:inline-block;margin-top:12px"] "Cancel"
         Right Nothing -> do
           p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
           p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
@@ -849,4 +875,4 @@ deviceApproveH formM = do
             label_ [style_ "display:block;margin:16px 0"] do
               "Code shown in your terminal"
               input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
-            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Continue"
