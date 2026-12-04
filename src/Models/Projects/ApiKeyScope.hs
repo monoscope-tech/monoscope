@@ -2,7 +2,7 @@
 -- 'APIKey' principal and is enforced in 'Web.Auth.principalRefusal'. Existing keys are
 -- 'ScopeFull' (today's behaviour); new projects' default keys and keys made in Settings start
 -- 'ScopeIngest', so a leaked SDK key can neither read telemetry nor write monitors/dashboards.
-module Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..)) where
+module Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..), keyInvalidationChannel, announceKeys) where
 
 import Data.Aeson qualified as AE
 import Data.OpenApi (ToSchema)
@@ -25,3 +25,16 @@ data ApiKeyScope = ScopeFull | ScopeRead | ScopeIngest
   deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
   deriving anyclass (NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "Scope" ApiKeyScope
+
+
+-- | Where a changed key's @key_prefix@ is announced, so every process drops its cached resolution
+-- ('Models.Projects.ProjectApiKeys.listenKeyInvalidations').
+keyInvalidationChannel :: Text
+keyInvalidationChannel = "api_key_invalidate"
+
+
+-- | Complete @WITH \<ctes\>@, whose last CTE is @k(key_prefix)@, by announcing each key on
+-- 'keyInvalidationChannel'. One statement, so the announcement is delivered only if it commits.
+-- Yields the number of keys.
+announceKeys :: HI.Sql -> HI.Sql
+announceKeys ctes = [HI.sql| WITH |] <> ctes <> [HI.sql| SELECT count(*) FROM (SELECT pg_notify(#{keyInvalidationChannel}, key_prefix) FROM k) n |]

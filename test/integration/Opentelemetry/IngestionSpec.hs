@@ -220,6 +220,10 @@ spec = do
       OtlpServer.traceServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto traceReq) `shouldThrow` unauthenticated
       OtlpServer.metricsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ createGaugeMetricAtTime "definitely-not-a-valid-key" [] [] "rejected.metric" 99.9 frozenTime) `shouldThrow` unauthenticated
       runTestBg frozenTime tr (OtlpServer.processLogsRequest (Just "invalid-header-key") (createOtelLogAtTime "" ["Should not be stored"] frozenTime)) `shouldThrow` unauthenticated
+      -- otlpExport_manyDistinctKeys_isRefused: every distinct key in one export cost a lookup.
+      let manyKeys = createOtelLogAtTime k1 ["many keys"] frozenTime & LSF.resourceLogs %~ \rls -> [rl & PLF.resource . PRF.attributes .~ [mkAttr "at-project-key" (T.justifyLeft 48 'k' (show i))] | i <- [1 .. 64 :: Int], rl <- rls] <> rls
+          invalidArgument = \case GrpcException{grpcError = GrpcInvalidArgument} -> True; _ -> False
+      OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto manyKeys) `shouldThrow` invalidArgument
       -- An at-project-id alone wrote into any project whose UUID was known; only OTLP_KEYLESS_PROJECT_IDS keep it.
       legacy <- createTestProject tr "legacy sender"
       let keylessCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.otlpKeylessProjectIds = [legacy]}}

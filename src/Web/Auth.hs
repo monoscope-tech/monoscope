@@ -321,7 +321,8 @@ type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 -- when the bearer is /not/ a session (see 'apiKeyAuthHandler').
 resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKeyProject bearerToken pidM =
-  runMaybeT $ MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token) <|> do
+  -- A session id is never a key; trying it as one would count every CLI request as a malformed key.
+  runMaybeT $ (guard (isNothing $ UUID.fromText token) *> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token)) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId

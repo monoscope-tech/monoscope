@@ -28,6 +28,7 @@ import Kafka.Types qualified as KT
 import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Network.HTTP.Types (methodGet, methodHead, status200, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
@@ -45,7 +46,7 @@ import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (frontendBuild)
 import Pages.Replay (processReplayEvents)
 import Pkg.AdConversions qualified as AdConversions
-import Pkg.DeriveUtils (staticAssetHashes, stripAssetHash)
+import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
@@ -56,7 +57,7 @@ import Servant (FromHttpApiData (..))
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (
-  AuthContext (backgroundScope, config, extractionWorker, jobsPool, liveTail, pool, timefusionPgPool),
+  AuthContext (backgroundScope, config, extractionWorker, jobsPool, liveTail, pool, projectKeyCache, timefusionPgPool),
   DeploymentEnv (Dev),
   EnvConfig (..),
   getAppContext,
@@ -520,6 +521,8 @@ runServer appLogger env tp = do
             , -- Matching happens wherever telemetry lands, and every process is a place telemetry
               -- can land — OTLP/HTTP needs no ingest flag at all. Unconditional beats guessing.
               Just $ fiber "live-tail-cache" (liveTailCacheRefresher appLogger env tp)
+            , -- Every process resolves keys, so every process hears of another's revocation.
+              Just $ fiber "api-key-invalidation" (ProjectApiKeys.listenKeyInvalidations (addKeepaliveParams $ encodeUtf8 env.config.databaseUrl) env.projectKeyCache)
             , -- Relay writer follows ingest, reader follows HTTP; both are no-ops on the Kafka
               -- transport, which carries the rows itself. Neither is gated on a role: the writer
               -- flushes an empty buffer for free, and the reader skips its query outright while

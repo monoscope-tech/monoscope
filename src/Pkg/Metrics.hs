@@ -41,6 +41,10 @@ module Pkg.Metrics (
   unkeyedProjectRefused,
   inactiveProjectDropped,
   deadIdentityDropped,
+  apiKeyMalformedRefused,
+  apiKeyMissNotCached,
+  apiKeysOverRequestLimit,
+  apiKeyInvalidationListenerFailed,
   drainFlushesCompleted,
   drainSpansFlushed,
   drainPatternsPersisted,
@@ -361,6 +365,31 @@ inactiveProjectDropped = mkCounter "monoscope.ingest.inactive_project.dropped" N
 deadIdentityDropped :: Counter Int64
 deadIdentityDropped = mkCounter "monoscope.ingest.dead_identity.dropped" Nothing
 {-# NOINLINE deadIdentityDropped #-}
+
+
+-- | Presented API keys refused for not having the shape of any issued key, before any lookup.
+apiKeyMalformedRefused :: Counter Int64
+apiKeyMalformedRefused = mkCounter "monoscope.api_key.malformed.refused" Nothing
+{-# NOINLINE apiKeyMalformedRefused #-}
+
+
+-- | Unknown keys not negatively cached because the key cache was at its cap.
+apiKeyMissNotCached :: Counter Int64
+apiKeyMissNotCached = mkCounter "monoscope.api_key.cache.miss_not_cached" Nothing
+{-# NOINLINE apiKeyMissNotCached #-}
+
+
+-- | OTLP exports refused for carrying more distinct API keys than one request may resolve.
+apiKeysOverRequestLimit :: Counter Int64
+apiKeysOverRequestLimit = mkCounter "monoscope.ingest.api_keys.over_request_limit" Nothing
+{-# NOINLINE apiKeysOverRequestLimit #-}
+
+
+-- | The API key invalidation listener lost its connection; until it reconnects, other
+-- processes' revocations reach this one only when cached entries expire.
+apiKeyInvalidationListenerFailed :: Counter Int64
+apiKeyInvalidationListenerFailed = mkCounter "monoscope.api_key.invalidation_listener.failed" Nothing
+{-# NOINLINE apiKeyInvalidationListenerFailed #-}
 
 
 drainFlushesCompleted :: Counter Int64
