@@ -1554,7 +1554,7 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
             <$ Log.logAttention "Free tier ceiling reached; ingestion is being dropped" ("project_id", pid.toText, "kept", kept, "limit", limit)
         Projects.NoticeSampling -> pure (SLWarn, "system.free_tier.sampling", "Events are now sampled to fit the daily budget (" <> show kept <> " of " <> show seen <> " kept so far today).")
       let attrs = Map.fromList [("seen", AE.toJSON seen), ("kept", AE.toJSON kept), ("limit", AE.toJSON limit), ("payment_plan", AE.String project.paymentPlan)]
-      insertSystemLog ctx.hasqlTimefusionUsesPgTypes $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
+      insertSystemLog ctx.timefusionWrite $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
       users <- Projects.usersByProjectId pid
       let mail = ET.freeTierUsageEmail project.title (hostPath ctx.config.hostUrl $ urls.manageBillingGet pid) seen kept limit n
       forM_ users \user -> renderAndSend (CI.original user.email) mail
@@ -4894,7 +4894,7 @@ scrapePrometheusTarget cid = whenJustM (PromCfg.getConfig cid) \cfg -> when cfg.
 emitProbeSpan :: PromCfg.PrometheusScrapeConfig -> Text -> (Text, Text) -> UTCTime -> UTCTime -> Maybe Int -> Maybe Uptime.ProbeFailure -> ATBackgroundCtx ()
 emitProbeSpan cfg region (trId, spanId) t0 t1 status failure = do
   ctx <- ask @Config.AuthContext
-  insertSystemLog ctx.hasqlTimefusionUsesPgTypes probe{Telemetry.summary = generateSummary probe}
+  insertSystemLog ctx.timefusionWrite probe{Telemetry.summary = generateSummary probe}
   where
     probe =
       (mkSystemLog cfg.projectId "uptime.probe" SLInfo reason Map.empty (Just durationNs) t0)
@@ -5316,7 +5316,7 @@ evaluateWithResults monitor startWall title total durationNs = do
       else Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
   when committed
     $ tryStep "monitor-evaluation-telemetry"
-    $ insertSystemLog ctx.hasqlTimefusionUsesPgTypes otelLog{Telemetry.summary = generateSummary otelLog}
+    $ insertSystemLog ctx.timefusionWrite otelLog{Telemetry.summary = generateSummary otelLog}
   unless committed $ whenJustM (Monitors.queryMonitorById monId) \current ->
     if current.evaluationGeneration /= monitor.evaluationGeneration
       then Log.logAttention "Monitor reading discarded after reset" (monitor.id, monitor.evaluationGeneration, current.evaluationGeneration)

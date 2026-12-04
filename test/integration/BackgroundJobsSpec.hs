@@ -36,6 +36,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Containers qualified as Containers
+import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.HTTP.Types.URI (parseQueryText, urlDecode)
 import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (pgEventName)
@@ -426,7 +427,7 @@ spec = around withTestResources do
            END $$|]
       ()
     -- The drain is simulated in Postgres, so the TimeFusion pool is the Postgres pool.
-    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
+    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.timefusionWrite = Telemetry.TfWrite True False}
     void $ runTestBg frozenTime tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_drain_target SET n = tf_drain_probe()|]
     dbOne @() @Int tr [sql|SELECT n FROM tf_drain_target|] () `shouldReturn` 1
 
@@ -441,7 +442,7 @@ spec = around withTestResources do
              RETURN 1;
            END $$|]
       ()
-    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.hasqlTimefusionUsesPgTypes = True}
+    let pgAsTf = tr.trATCtx{Config.hasqlTimefusionPool = tr.trATCtx.hasqlPool, Config.timefusionWrite = Telemetry.TfWrite True False}
         runAt seconds = void $ runTestBg (addUTCTime seconds frozenTime) tr{trATCtx = pgAsTf} $ BackgroundJobs.tfExec pgAsTf [HI.sql|UPDATE tf_circuit_target SET n = tf_circuit_probe()|]
         attempts = dbOne @() @Int tr [sql|SELECT last_value::int FROM tf_circuit_calls|] ()
     replicateM_ 5 (runAt 0)

@@ -63,6 +63,7 @@ module Models.Telemetry.Telemetry (
   mintMetricIds,
   metricSeriesId,
   bulkInsertOtelLogsAndSpansTF,
+  TfWrite (..),
   insertAndHandOff,
   redactJSON,
   redactOtelSpan,
@@ -161,6 +162,7 @@ import Effectful.Exception (throwIO, trySync)
 import Effectful.Labeled (Labeled, labeled)
 import Effectful.Log (Log)
 import Effectful.Log qualified as LogContext
+import Effectful.Time qualified as Time
 import Hasql.Decoders qualified as D
 import Hasql.DynamicStatements.Snippet (Snippet, encoderAndParam, toPreparableStatement)
 import Hasql.Encoders qualified as E
@@ -1749,16 +1751,23 @@ readBudgetMicros = 2_000_000
 -- upfront NUL-scrubbing + id validation a single-row failure can't occur, and if
 -- one ever did it's a systemic bug to surface loudly, not silently drop one row for.
 bulkInsertOtelLogsAndSpansTF
-  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
-  => Bool
-  -- ^ @tfPgTypes@: cast id/JSON to native uuid/jsonb (a Postgres-backed
-  -- TF, e.g. tests). Prod's real TimeFusion passes 'False' (bare text → Variant).
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> V.Vector OtelLogsAndSpans
   -> Eff es (Either WriteFailure ())
-bulkInsertOtelLogsAndSpansTF tfPgTypes records =
+bulkInsertOtelLogsAndSpansTF tf records = do
+  now <- Time.currentTime
   withWriteBatch "otel_logs_and_spans" ((\r -> (r.project_id, r.timestamp, r.id)) <$> records)
     $ fst
-    <$> persist (V.length records) (labeled @"timefusion" @Hasql $ bulkInsertOtelLogsAndSpans tfPgTypes records)
+    <$> persist (V.length records) (labeled @"timefusion" @Hasql $ bulkInsertOtelLogsAndSpans tf.pgTypes (now <$ guard tf.stampsReceipt) records)
+
+
+-- | How rows are written to TimeFusion. @pgTypes@: cast id/JSON to native
+-- uuid/jsonb (a Postgres-backed TF); prod's real TimeFusion takes bare text →
+-- Variant. @stampsReceipt@: the store has @otel_logs_and_spans.ingested_at@, so
+-- writes carry the receive time usage is metered on (TimeFusion fills it when
+-- absent, on its own clock).
+data TfWrite = TfWrite {pgTypes :: Bool, stampsReceipt :: Bool}
 
 
 -- | Run a TimeFusion write and cross-check persistence: a store that reported
@@ -1789,20 +1798,19 @@ persist submitted write = do
 -- gRPC) routes through this helper so the eager-track derivation pipeline kicks
 -- off as soon as the rows land in storage.
 insertAndHandOff
-  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
-  => Bool
-  -- ^ @tfPgTypes@ (see 'bulkInsertOtelLogsAndSpansTF')
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> EW.WorkerState OtelLogsAndSpans
   -- ^ NB: returns 'Left WriteFailure' if the write failed. Hand-off to the
   -- extraction worker only happens on success; a failed batch goes to DLQ.
   -> HM.HashMap Projects.ProjectId Projects.ProjectCache
   -> V.Vector OtelLogsAndSpans
   -> Eff es (Either WriteFailure ())
-insertAndHandOff tfPgTypes worker caches records
+insertAndHandOff tf worker caches records
   | V.null records = pure (Right ())
   | otherwise = do
       let cleanRecords = V.map redactOtelSpan records
-      res <- bulkInsertOtelLogsAndSpansTF tfPgTypes cleanRecords
+      res <- bulkInsertOtelLogsAndSpansTF tf cleanRecords
       when (isRight res) $ handOffBatches worker caches cleanRecords
       pure res
 
@@ -1903,12 +1911,12 @@ handOffBatches worker caches records = do
 -- 0x1F-joined and are rebuilt with @string_to_array(_, chr(31))@.
 -- @usePgTypes@: 'True' for PostgreSQL/TimescaleDB (cast id/JSON to
 -- uuid/jsonb), 'False' for TimeFusion (bare text→Variant). See 'insertUnnestStmt'.
-bulkInsertOtelLogsAndSpans :: (DB es, Log :> es) => Bool -> V.Vector OtelLogsAndSpans -> Eff es BulkInsertResult
-bulkInsertOtelLogsAndSpans usePgTypes records
+bulkInsertOtelLogsAndSpans :: (DB es, Log :> es) => Bool -> Maybe UTCTime -> V.Vector OtelLogsAndSpans -> Eff es BulkInsertResult
+bulkInsertOtelLogsAndSpans usePgTypes receipt records
   | V.null records = pure mempty
   | otherwise = do
       rows <- V.mapM mkOtelRow records
-      n <- Hasql.use $ HSession.statement () (insertUnnestStmt usePgTypes rows)
+      n <- Hasql.use $ HSession.statement () (insertUnnestStmt usePgTypes receipt rows)
       pure (BulkInsertResult n)
 
 
@@ -1921,8 +1929,8 @@ bulkInsertOtelLogsAndSpans usePgTypes records
 -- SELECT — pass 'True'. TimeFusion rejects those OIDs and instead coerces bare
 -- text→Variant (VariantInsertRewriter) — pass 'False'. The array bind params are
 -- identical either way; only these columns' SELECT projection differs.
-insertUnnestStmt :: Bool -> V.Vector OtelRow -> Statement () Int64
-insertUnnestStmt = unnestInsert "otel_logs_and_spans" otelColumns " ON CONFLICT DO NOTHING"
+insertUnnestStmt :: Bool -> Maybe UTCTime -> V.Vector OtelRow -> Statement () Int64
+insertUnnestStmt usePgTypes receipt = unnestInsert "otel_logs_and_spans" (otelColumns <> [tsColumn "ingested_at" (const receipt) | isJust receipt]) " ON CONFLICT DO NOTHING" usePgTypes
 
 
 -- | The single INSERT…SELECT…unnest statement for a table, built from its
@@ -2568,17 +2576,16 @@ mkSystemLog (UUIDId pid) eventName sev bodyMsg attrs duration ts =
 
 
 insertSystemLog
-  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
-  => Bool
-  -- ^ @tfPgTypes@ (see 'bulkInsertOtelLogsAndSpansTF')
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> OtelLogsAndSpans
   -> Eff es ()
-insertSystemLog tfPgTypes otelLog = do
+insertSystemLog tf otelLog = do
   let minted = mintOtelLogIds (V.singleton otelLog)
   -- System logs are best-effort. The inner write logs its own failure via
   -- logAttention; surface a higher-level "system log dropped" so an incident
   -- triager investigating the original event can see that its trail was lost.
-  whenLeftM_ (bulkInsertOtelLogsAndSpansTF tfPgTypes minted) \wf ->
+  whenLeftM_ (bulkInsertOtelLogsAndSpansTF tf minted) \wf ->
     Log.logAttention "SYSTEM_LOG_DROPPED" (AE.object ["reason" AE..= writeFailureSummary wf])
 
 

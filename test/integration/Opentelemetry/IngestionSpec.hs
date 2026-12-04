@@ -1232,7 +1232,7 @@ pgTelemetryTable tr = do
 withPgBackedTf :: TestResources -> ByteString -> (TestResources -> IO a) -> IO a
 withPgBackedTf tr options action = bracket (mkHasqlPool 1 $ tr.trConnStr <> options) OHasql.release \pool ->
   let ctx = tr.trATCtx
-   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, hasqlTimefusionUsesPgTypes = True}}
+   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, timefusionWrite = Telemetry.TfWrite True False}}
 
 
 silentTfDDL :: [Query]

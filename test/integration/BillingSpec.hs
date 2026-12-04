@@ -850,8 +850,8 @@ spec = around withTestResources do
     pid <- createTestProject tr "free"
     key <- createTestAPIKey tr pid "free-tier-key"
     -- frozenTime is 00:00 UTC, where a free window floored at the day is empty: run an hour in.
-    for_ @[] ["usage line 1", "usage line 2", "usage line 3"] \b -> ingestLog tr0 key b (addUTCTime 1800 frozenTime)
-    ingestLog tr0 key "three days ago" (addUTCTime (-86400 * 3) frozenTime)
+    for_ @[] ["usage line 1", "usage line 2", "usage line 3"] \b -> receiveLog tr0 key b (addUTCTime 1800 frozenTime)
+    receiveLog tr0 key "three days ago" (addUTCTime (-86400 * 3) frozenTime)
     setBilling tr pid "Free" (Just "sub_item_free") stripeSub (addUTCTime (-86400 * 5) frozenTime)
     report tr0 pid (addUTCTime 3600 frozenTime) `shouldReturn` []
     -- Recorded (the cap and billing page read it), never submitted, and weeks of backlog never land in one window.
@@ -1094,10 +1094,15 @@ stripeSub = Just "sub_test_reportusage"
 seedUsage :: TestResources -> Projects.ProjectId -> UTCTime -> Int -> Int -> Int -> IO ()
 seedUsage tr pid at logs metrics replays = do
   key <- createTestAPIKey tr pid "report-usage-key"
-  for_ @[] [1 .. logs] \i -> ingestLog tr key ("usage line " <> show i) at
-  for_ @[] [1 .. metrics] \i -> ingestMetric tr key [] [] ("usage.metric." <> show i) (fromIntegral i) at
+  for_ @[] [1 .. logs] \i -> receiveLog tr key ("usage line " <> show i) at
+  for_ @[] [1 .. metrics] \i -> runTestBg at tr $ OtlpServer.processMetricsRequest (Just key) (createGaugeMetricAtTime "" [] [] ("usage.metric." <> show i) (fromIntegral i) at)
   for_ @[] [1 .. replays] \i ->
     dbExec tr [sql|INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at, merged, created_at, updated_at) VALUES (gen_random_uuid(), ?, ?, FALSE, ?, ?)|] (pid, addUTCTime (-3600) at, addUTCTime (fromIntegral i - 3600) at, at)
+
+
+-- | A log dated and received at @at@ on the test clock: usage is metered on receive time.
+receiveLog :: TestResources -> Text -> Text -> UTCTime -> IO ()
+receiveLog tr key body at = runTestBg at tr $ OtlpServer.processLogsRequest (Just key) (createOtelLogAtTime "" [body] at)
 
 
 -- | Run ReportUsage at @t@ with provider calls recorded, never sent.
