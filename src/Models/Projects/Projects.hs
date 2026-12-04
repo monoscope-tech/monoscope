@@ -78,6 +78,7 @@ module Models.Projects.Projects (
   updateProjectS3Bucket,
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
+  setRequireBoundPubsub,
   QueryLibItemId,
   QueryLibType (..),
   QueryLibItem (..),
@@ -359,9 +360,10 @@ data Project = Project
   , errorAlerts :: Bool
   , customerId :: Maybe Text
   , -- Positional decode follows the trailing project settings: billing provider
-    -- (migration 0106), then alert identity privacy (migration 0185).
+    -- (migration 0106), alert identity privacy (migration 0185), Pub/Sub key binding (migration 0323).
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
+  , requireBoundPubsub :: Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData)
@@ -403,6 +405,7 @@ data ProjectListItem = ProjectListItem
     -- settings, before the joined columns below.
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
+  , requireBoundPubsub :: Bool
   , usersDisplayImages :: V.Vector Text
   }
   deriving stock (Generic, Show)
@@ -625,6 +628,11 @@ includeAlertUserIdentity pid =
 setIncludeAlertUserIdentity :: DB es => ProjectId -> Bool -> Eff es ()
 setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
+
+
+setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
+setRequireBoundPubsub pid required =
+  EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
 
 
 -- | Whether a live project other than @pid@ is already billed to this subscription item, or the

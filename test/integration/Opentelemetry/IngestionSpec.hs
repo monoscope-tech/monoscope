@@ -711,7 +711,7 @@ spec = do
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let scoped value = value & AEL.key "project_id" .~ AE.toJSON pid
           encoded = toStrict . AE.encode . Unsafe.fromJust . convert
-          process msgs = runTestBg frozenTime tr (processMessages msgs HM.empty)
+          process msgs = runTestBg frozenTime tr (processMessages [(a, m, Nothing) | (a, m) <- msgs] HM.empty)
           acks msgs = process msgs >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
       -- Hashes once arrived only via the extraction worker's UPDATE, minting a duplicate row
       -- version per span in TimeFusion's merge-on-read store; rows carry them before any job runs.
@@ -743,8 +743,28 @@ spec = do
       unknown <- UUIDId <$> UUIDV4.nextRandom
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid
-      runTestBg frozenTime tr (processMessages [("gone", msg gone), ("unknown", msg unknown)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["gone", "unknown"]) . fst)
+      runTestBg frozenTime tr (processMessages [("gone", msg gone, Nothing), ("unknown", msg unknown, Nothing)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["gone", "unknown"]) . fst)
       for_ [gone, unknown] \pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
+
+    -- pubsubMessage_keyOfOtherProject_isDropped: the body names the project, so any key holder could
+    -- publish into another tenant. A message's x-api-key attribute must resolve to the project it names;
+    -- a message without one is still taken unless that project requires it.
+    it "pubsubMessage_keyOfOtherProject_isDropped" \tr -> do
+      (a, b) <- (,) <$> createTestProject tr "pubsub-bound-a" <*> createTestProject tr "pubsub-bound-b"
+      for_ @[] [(a, "pubsub-key-a" :: Text), (b, "pubsub-key-b")] \(pid, apiKey) ->
+        dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
+      dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = true WHERE id = ? |] (Only b)
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.key "msg_id" .~ AE.toJSON mid
+          rows pid = telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid)
+          process msgs = do
+            batch <- forM msgs \(ackId, pid, key) -> (ackId,,key) <$> msg pid
+            runTestBg frozenTime tr (processMessages batch HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
+      process [("own", a, Just "pubsub-key-a"), ("forged", b, Just "pubsub-key-a"), ("unknown", a, Just "no-such-key"), ("unbound-a", a, Nothing), ("unbound-b", b, Nothing)]
+        `shouldReturn` ["own", "forged", "unknown", "unbound-a", "unbound-b"]
+      (,) <$> rows a <*> rows b `shouldReturn` (2 :: Int, 0 :: Int)
+      process [("own-b", b, Just "pubsub-key-b")] `shouldReturn` ["own-b"]
+      rows b `shouldReturn` 1
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
       -- Its own project: TimeFusion is shared, so a testPid read could see an earlier run's rows.

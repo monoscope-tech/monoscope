@@ -179,7 +179,7 @@ spec = describe "Monitoring" do
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg f = toStrict $ AE.encode $ Unsafe.fromJust $ convert $ f nowTxt
           (m1, m2) = (msg testRequestMsgs.reqMsg1, msg testRequestMsgs.reqMsg2)
-      runTestBg frozenTime tr (processMessages [("m1", m1), ("m2", m1), ("m4", m1), ("m5", m1), ("m5", m2)] HashMap.empty) >>= \case
+      runTestBg frozenTime tr (processMessages [("m1", m1, Nothing), ("m2", m1, Nothing), ("m4", m1, Nothing), ("m5", m1, Nothing), ("m5", m2, Nothing)] HashMap.empty) >>= \case
         Right (ids, _) -> ids `shouldBe` ["m1", "m2", "m4", "m5", "m5"]
         Left _ -> expectationFailure "processMessages returned Left WriteFailure"
       void $ runAllBackgroundJobs frozenTime tr.trATCtx

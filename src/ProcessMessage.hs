@@ -83,18 +83,20 @@ import Effectful.Time (Time, currentTime)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.LogQueries qualified as LogQueries
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.DeterministicId qualified as DeterministicId
 import Models.Telemetry.ServiceGraph qualified as ServiceGraph
 import Models.Telemetry.Telemetry (Context (trace_state), OtelLogsAndSpans (..), generateSummary, hostFromRawUrl, ingestionRedactionPaths, redactJSON)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.URI (parseURI, uriAuthority, uriRegName)
+import OpenTelemetry.Attributes qualified as OA
 import Pkg.DeriveUtils (AesonText (..), UUIDId (..), unAesonTextMaybe)
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Metrics qualified as Metrics
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude hiding (ask)
-import Relude.Extra.Tuple (toSnd, traverseToSnd)
+import Relude.Extra.Tuple (fmapToFst, toSnd, traverseToSnd)
 import System.Clock (TimeSpec (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
@@ -108,7 +110,8 @@ import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, replaceAllFormats
 
 processMessages
   :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time :> es, Tracing :> es)
-  => [(Text, ByteString)]
+  => [(Text, ByteString, Maybe Text)]
+  -- ^ (ack id, body, the message's @x-api-key@ attribute)
   -> HM.HashMap Text Text
   -> Eff es (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
 processMessages [] _ = pure (Right ([], []))
@@ -117,11 +120,11 @@ processMessages msgs attrs =
     appCtx <- Eff.ask @AuthContext
     (rAckIds, poison, mWrite) <- Metrics.timed Metrics.ingestDecodeHist [] do
       let decoded =
-            [ (ackId, msg, AE.eitherDecodeStrict (BS.filter (/= 0) msg))
-            | (ackId, msg) <- msgs
+            [ (ackId, msg, apiKey, AE.eitherDecodeStrict (BS.filter (/= 0) msg))
+            | (ackId, msg, apiKey) <- msgs
             ]
-          rMsgs = [(ackId, msg, m) | (ackId, msg, Right m) <- decoded]
-          poison = [(ackId, msg, toText err) | (ackId, msg, Left err) <- decoded]
+          rMsgs = [(ackId, msg, apiKey, m) | (ackId, msg, apiKey, Right m) <- decoded]
+          poison = [(ackId, msg, toText err) | (ackId, msg, _, Left err) <- decoded]
       forM_ poison \(ackId, msg, err) ->
         Log.logAttention "Error parsing json msgs" (AE.object ["AckId" AE..= ackId, "Error" AE..= err, "OriginalMsg" AE..= decodeUtf8 @Text msg])
       if null rMsgs
@@ -129,20 +132,27 @@ processMessages msgs attrs =
         else do
           -- The body names the project, so only live projects take it: unknown, deleted and
           -- deactivated ids are dropped here rather than written as a tenant of their own.
-          projectCaches <-
-            fetchIngestCaches =<< filterM (fmap isJust . Projects.activeProjectById) (ordNub $ (\(_, _, m) -> UUIDId m.projectId) <$> rMsgs)
-          Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projectCaches]) []
+          projects <- HM.fromList . fmapToFst (.id) <$> mapMaybeM Projects.activeProjectById (ordNub $ (\(_, _, _, m) -> UUIDId m.projectId) <$> rMsgs)
+          Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projects]) []
+          -- ...and only with that project's key when the message carries one, or when the project requires one.
+          keyPids <- HM.fromList <$> traverse (traverseToSnd ProjectApiKeys.getProjectIdByApiKey) (ordNub [k | (_, _, Just k, _) <- rMsgs])
+          let live = [(ackId, raw, apiKey, pid, m) | (ackId, raw, apiKey, m) <- rMsgs, let pid = UUIDId m.projectId, HM.member pid projects]
+              keyOf k pid = HM.lookup k keyPids == Just (Just pid)
+              requiresKey pid = any (.requireBoundPubsub) (HM.lookup pid projects)
+              mismatched = [pid | (_, _, Just k, pid, _) <- live, not (keyOf k pid)]
+              (refused, unbound) = L.partition requiresKey [pid | (_, _, Nothing, pid, _) <- live]
+              accepted = [(ackId, raw, pid, m) | (ackId, raw, apiKey, pid, m) <- live, maybe (not $ requiresKey pid) (`keyOf` pid) apiKey]
+          Metrics.count Metrics.pubsubCredentialMismatch (length mismatched) []
+          for_ [(False, unbound), (True, refused)] \(r, ps) -> Metrics.count Metrics.pubsubUnbound (length ps) [("refused", OA.toAttribute r)]
+          unless (null mismatched && null refused)
+            $ Log.logAttention "Pub/Sub messages dropped: missing or foreign API key" (AE.object ["mismatched_projects" AE..= ordNub mismatched, "unbound_refused_projects" AE..= ordNub refused])
+          projectCaches <- fetchIngestCaches (ordNub [pid | (_, _, pid, _) <- accepted])
 
           -- Track (ackId, raw) alongside each emitted span so we can map any
           -- per-row write poison back to the source message for DLQ routing.
-          paired <- forM rMsgs \(ackId, raw, msg) -> runMaybeT do
-            let pid = UUIDId msg.projectId
-                !msgSize = fromIntegral (BS.length raw)
-            guard $ HM.member pid projectCaches
-            let (spanId, trId) = requestEventIds msg
-            pure $! (ackId, raw, convertRequestMessageToSpan msg msgSize (spanId, trId))
+          let paired = [(ackId, raw, convertRequestMessageToSpan m (fromIntegral (BS.length raw)) (requestEventIds m)) | (ackId, raw, _, m) <- accepted]
 
-          pure (map (\(a, _, _) -> a) rMsgs, poison, Just (projectCaches, V.fromList (catMaybes paired)))
+          pure (map (\(a, _, _, _) -> a) rMsgs, poison, Just (projectCaches, V.fromList paired))
 
     writeRes <- case mWrite of
       Nothing -> pure (Right ())
