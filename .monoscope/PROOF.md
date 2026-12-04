@@ -48,18 +48,20 @@ Prove a pure behaviour with the doctest or unit test the pull request adds, as t
 `--fail-on=empty` makes the base, which lacks the new test, fail.
 
 Integration tests and the running server need TimescaleDB with `timescaledb_toolkit` (migration 0001)
-and TimeFusion (`TIMEFUSION_PG_URL`), which `proof-service` does not provide yet. Report claims that
-need them as blocked, naming the test that would prove them.
+and TimeFusion; `proof-service start postgres@16+timescaledb` and `proof-service start timefusion` provide
+both (TimeFusion brings its own MinIO). For an integration test, export `USE_EXTERNAL_DB=true`, the
+database's host and port, and `TIMEFUSION_PG_TEST_URL` from them before `cabal test integration-tests`.
 
 ## UI changes
 
-Setup (unrecorded; it writes only under /tmp and the agent's home), once the services above exist:
+Setup (unrecorded; it writes only under /tmp and the agent's home):
 
 ```bash
-db=$(proof-service start postgres)
+db=$(proof-service start postgres@16+timescaledb)
+tf=$(proof-service start timefusion)
 psql "$db" -c 'create database monoscope'
 server=$(cabal list-bin exe:monoscope-server | tail -n 1)
-(DATABASE_URL="${db%/postgres}/monoscope" TIMEFUSION_PG_URL="${db%/postgres}/monoscope" PORT=8080 ENVIRONMENT=DEV \
+(DATABASE_URL="${db%/postgres}/monoscope" TIMEFUSION_PG_URL="$tf" PORT=8080 ENVIRONMENT=DEV \
   MIGRATE_AND_INITIALIZE_ON_START=True SHOW_DEMO_PROJECT=True ENABLE_BACKGROUND_JOBS=False ENABLE_KAFKA_SERVICE=False \
   ENABLE_PUBSUB_SERVICE=False ENABLE_OTLP_GRPC_SERVICE=False API_KEY_ENCRYPTION_SECRET_KEY=monoscope123456monoscope12345678 \
   "$server" > /tmp/monoscope.log 2>&1 &)

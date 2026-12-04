@@ -4,13 +4,27 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freePort, parse, start, waitFor } from '../service.mjs';
+import { accepts, createBucket, freePort, parse, start, waitFor } from '../service.mjs';
+
+test('parse takes add-ons, keyed apart from the plain service', () => {
+  assert.deepEqual([parse('postgres@16+timescaledb').key, parse('postgres@16+timescaledb').version, parse('postgres@16+timescaledb').addons.length], ['postgres+timescaledb', '16', 1]);
+  assert.equal(parse('postgres+timescaledb').version, '18');
+  assert.throws(() => parse('redis+timescaledb'), /redis has no add-on "timescaledb"/);
+});
+
+// A signature only proves itself against a real S3: MinIO on :9000 (`make timefusion-start`), skipped without it.
+test('createBucket signs a CreateBucket MinIO accepts, and is idempotent', { skip: !await accepts(9000) && 'no MinIO on :9000' }, async () => {
+  const bucket = `proof-kit-${Date.now()}`;
+  await createBucket('http://minioadmin:minioadmin@127.0.0.1:9000', bucket);
+  await createBucket('http://minioadmin:minioadmin@127.0.0.1:9000', bucket);
+  await assert.rejects(createBucket('http://minioadmin:wrong@127.0.0.1:9000', `${bucket}-x`), /HTTP 403/);
+});
 
 test('parse takes name@version and rejects unknown services', () => {
   assert.equal(parse('postgres').version, '18');
   assert.deepEqual([parse('postgres@17').name, parse('postgres@17').version], ['postgres', '17']);
   assert.equal(parse('redis').service.tool, 'conda:redis-server');
-  assert.throws(() => parse('redpanda'), /unknown service "redpanda"; known: postgres, mysql, redis, minio, mongodb/);
+  assert.throws(() => parse('redpanda'), /unknown service "redpanda"; known: postgres, timefusion, mysql, redis, minio, mongodb/);
 });
 
 test('waitFor gives up when nothing listens or the process died', async () => {

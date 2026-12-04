@@ -1,0 +1,39 @@
+name: Proof extensions
+
+# TimescaleDB and its toolkit, built against the Postgres binaries proof-service installs, as overlays
+# attached to the proof-extensions release. Rerun when impact-review-worker/proof-kit/extensions changes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [impact-review-worker/proof-kit/extensions/**]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # The guest's own Debian, so the extensions link against the glibc they will run on.
+    container: debian:bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git build-essential cmake pkg-config libssl-dev clang libclang-dev gh
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - uses: actions/checkout@v4
+      - name: Build
+        run: . "$HOME/.cargo/env" && impact-review-worker/proof-kit/extensions/build.sh 16.16.0 ${{ matrix.arch }} out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          gh release view proof-extensions >/dev/null 2>&1 || gh release create proof-extensions --title "Proof extensions" --notes "Overlays proof-service installs over its Postgres (impact-review-worker/proof-kit/extensions)." --latest=false
+          gh release upload proof-extensions out/*.tar.gz --clobber

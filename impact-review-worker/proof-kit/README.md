@@ -62,7 +62,13 @@ codes above. No sessions is `12`.
 ```sh
 DATABASE_URL=$(proof-service start postgres)      # postgres://postgres@127.0.0.1:PORT/postgres
 proof-service start postgres@17
+proof-service start postgres@16+timescaledb          # TimescaleDB and its toolkit, preloaded
+proof-service start timefusion                       # postgres://postgres:postgres@127.0.0.1:PORT/postgres
 ```
+
+An add-on (`+timescaledb`) unpacks a prebuilt overlay of the same install from the `proof-extensions`
+release (built by `extensions/build.sh`). `timefusion` installs the binary each TimeFusion deploy
+publishes, and starts its own MinIO with a `timefusion` bucket.
 
 Installs through mise, starts on a free port with durability off, waits until the port accepts and
 prints the URL; a second call prints the running service's URL. Run it as the agent account. Data
