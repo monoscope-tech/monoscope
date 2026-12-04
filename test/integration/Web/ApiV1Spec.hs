@@ -18,6 +18,8 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
+import Effectful.Dispatch.Dynamic (interpret)
+import Effectful.Exception (throwIO)
 import Hasql.Interpolate qualified as HI
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Monitors qualified as Monitors
@@ -51,6 +53,7 @@ import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Environment (setEnv, unsetEnv)
+import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
@@ -284,7 +287,9 @@ spec = describe "API v1" do
       guide <- decodeUtf8 @Text . WT.simpleBody <$> proxied "/proxy/docs/sdks/nodejs/expressjs"
       guide `shouldContainAll` ["<article id=\"mainArticle\">", "<a href=\"https://monoscopehq.com/docs\">Docs</a>"]
       map (`T.isInfixOf` guide) ["<script", "onclick"] `shouldBe` [False, False]
-      map fst <$> readIORef fetched `shouldReturn` ["https://monoscopehq.com/docs/sdks/nodejs/expressjs"]
+      -- proxyLandingH_slashlessGuide_isNot500: the site 308s slashless guides, which unfollowed surfaced as a 500.
+      map fst <$> readIORef fetched `shouldReturn` ["https://monoscopehq.com/docs/sdks/nodejs/expressjs/"]
+      status <$> request (topAppWithHTTP (interpret \_ _ -> throwIO $ userError "upstream 308") tr) H.methodGet "/proxy/docs/sdks/nodejs/expressjs" [] "" `shouldReturn` 502
 
     it "monitors: CRUD, persisted active/scope/compiled SQL, notification fields, bulk results and 404" \tr -> do
       let runB :: ATBaseCtx a -> IO a
