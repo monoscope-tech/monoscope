@@ -361,6 +361,7 @@ extra-source-files:
     static/public/dashboards/heroku.yaml
     static/public/dashboards/host-prometheus.yaml
     static/public/dashboards/http-stats.yaml
+    static/public/dashboards/impact-reviews.yaml
     static/public/dashboards/kitchensink.yaml
     static/public/dashboards/kubernetes.yaml
     static/public/dashboards/llm-observability.yaml

@@ -27,7 +27,7 @@ stripPlaceholders t = case T.splitOn "{{" $ Map.foldrWithKey (\k v -> T.replace 
 
 -- | Templates whose integration is detected from ingested metric names.
 autoProvisionable :: [Text]
-autoProvisionable = ["postgresql.yaml", "mysql.yaml", "redis.yaml", "docker.yaml", "kubernetes.yaml", "host-prometheus.yaml", "timefusion.yaml"]
+autoProvisionable = ["postgresql.yaml", "mysql.yaml", "redis.yaml", "docker.yaml", "kubernetes.yaml", "host-prometheus.yaml", "timefusion.yaml", "impact-reviews.yaml"]
 
 
 spec :: Spec
