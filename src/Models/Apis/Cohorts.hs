@@ -1,11 +1,11 @@
-module Models.Apis.Cohorts (Cohort (..), cohortsByProject, upsertCohort, deleteCohort, memberCap, membersSql, cohortRefs, substituteCohorts, resolve) where
+module Models.Apis.Cohorts (Cohort (..), builtinCohorts, isBuiltinName, cohortsByProject, upsertCohort, deleteCohort, memberCap, membersSql, cohortRefs, substituteCohorts, resolve) where
 
 import Control.Exception.Safe (tryAny)
 import Control.Monad.Trans.Except (except, throwE)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Map.Strict qualified as Map
-import Data.Time (UTCTime, addUTCTime)
+import Data.Time (Day (..), UTCTime (..), addUTCTime)
 import Data.UUID qualified as UUID
 import Effectful (Eff, (:>))
 import Effectful.Labeled (Labeled)
@@ -22,6 +22,27 @@ import Relude
 data Cohort = Cohort {id :: UUID.UUID, name :: Text, query :: Text, lookbackDays :: Int, createdAt :: UTCTime}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
+
+
+-- | Cohorts every project has, defined over fields any OpenTelemetry app sends, with what each is for.
+-- They are not stored: a better definition reaches every project at once. Their names are reserved.
+-- (@id@ and @createdAt@ are placeholders; built-ins are never looked up by id.)
+--
+-- >>> map ((.name) . fst) builtinCohorts
+-- ["active-7d","active-30d","hit-errors","slow-requests"]
+builtinCohorts :: [(Cohort, Text)]
+builtinCohorts =
+  [ (builtin "active-7d" "isnotempty(attributes.user.id)" 7, "Everyone active in the last 7 days")
+  , (builtin "active-30d" "isnotempty(attributes.user.id)" 30, "Everyone active in the last 30 days")
+  , (builtin "hit-errors" "status_code == \"ERROR\"" 7, "People who hit an error in the last 7 days")
+  , (builtin "slow-requests" "duration > 2000000000" 7, "People who waited over 2 seconds on a request in the last 7 days")
+  ]
+  where
+    builtin n q d = Cohort{id = UUID.nil, name = n, query = q, lookbackDays = d, createdAt = UTCTime (ModifiedJulianDay 0) 0}
+
+
+isBuiltinName :: Text -> Bool
+isBuiltinName n = any ((== n) . (.name) . fst) builtinCohorts
 
 
 cohortsByProject :: DB es => Projects.ProjectId -> Eff es [Cohort]
@@ -95,12 +116,13 @@ resolve :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> UT
 resolve pid now ast = case cohortRefs ast of
   [] -> pure $ Right ast
   refs -> do
-    saved <- cohortsByProject pid
+    -- Built-ins first, so a built-in name always means the built-in.
+    known <- (map fst builtinCohorts <>) <$> cohortsByProject pid
     runExceptT do
       out <-
         (`substituteCohorts` ast) . Map.fromList <$> forM refs \n -> do
           let named msg = msg <> " \"" <> n <> "\""
-          c <- maybe (throwE $ named "Unknown cohort") pure $ find ((== n) . (.name)) saved
+          c <- maybe (throwE $ named "Unknown cohort") pure $ find ((== n) . (.name)) known
           q <- except $ membersSql pid now c
           ids <- either (const $ throwE $ named "Could not read cohort") (pure . map HI.getOneColumn) =<< lift (tryAny $ Hasql.withHasqlTimefusion $ Hasql.interpUser (rawSql q))
           when (length ids > memberCap) $ throwE $ named ("More than " <> show memberCap <> " people are in cohort")

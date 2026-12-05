@@ -81,6 +81,11 @@ spec = around withTestResources $ describe "Product analytics" do
     rows <- call tr $ Log.logExplorerDataH pid def{Log.query = Just "attributes.user.id in cohort(\"checkout\")", Log.since = Just "7D"}
     (rows.error, V.length rows.logsData) `shouldBe` (Nothing, 7)
     (.error) <$> chart "attributes.user.id in cohort(\"nope\") | funnel steps (name == \"GET /pricing\")" `shouldReturn` Just "Unknown cohort \"nope\""
+    -- Every project has built-in cohorts: u1's checkout failed three days ago, so only u1 hit errors this week.
+    cols ["persons"] <$> run ("attributes.user.id in cohort(\"hit-errors\") | funnel by attributes.user.id " <> steps) `shouldReturn` [["1"], ["1"], ["1"]]
+    call tr (Cohorts.cohortsGetH pid) >>= (`shouldContainAll` ["Built-in", "active-7d", "active-30d", "hit-errors", "slow-requests"]) . renderT
+    -- Their names are reserved, so cohort("hit-errors") means the same thing in every project.
+    Left _ <- call tr $ Cohorts.cohortPostH pid (Cohorts.CohortForm "hit-errors" "name == \"x\"" 7)
     -- Bots, the AI's kql tool and impact review read through selectLogTable, which resolves cohorts itself.
     Right cohortAst <- pure $ parseQueryToAST "attributes.user.id in cohort(\"checkout\")"
     fmap (\(t, _, _) -> V.length t) <$> runQueryEffect tr (LogQueries.selectLogTable pid cohortAst "" Nothing (Just (addUTCTime (-(7 * 86400)) now), Just now) [] Nothing Nothing Nothing Nothing) `shouldReturn` Right 7

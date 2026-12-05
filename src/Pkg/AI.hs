@@ -546,7 +546,7 @@ kqlGuide =
   - Retention → `retention`: `retention [by <field>] start (<pred>) return (<pred>) [period 1w] [count 8]`
   - User flows → `sankey`: `paths [by <field>] node <field> [from (<pred>)] [depth 5] [top 10]`. Example: `paths by attributes.user.id node attributes.url.path from (attributes.url.path == "/")`
   - Unique users over time is a plain trend: `summarize dcount(attributes.user.id) by bin(timestamp, 1d)`.
-  - A saved cohort filters any query except monitors and live tail: `attributes.user.id in cohort("trialists")`.
+  - A cohort filters any query except monitors and live tail: `attributes.user.id in cohort("trialists")`. Every project has the built-ins `active-7d`, `active-30d`, `hit-errors` and `slow-requests`.
 
   ### Time Binning Rules
   - DEFAULT: `bin_auto(timestamp)` — the system picks the bin size from the time range.
