@@ -1210,23 +1210,23 @@ browserExpr :: Maybe Expr
 browserExpr = filterExpr =<< hush (parseQueryToAST browserKql)
 
 
--- | The request values a SQL template splices in verbatim: every placeholder that is neither a
--- server preset nor an escaped @var-@ value, the dashboard's resolved @const-*@ filters above
--- all. A signature over the template covers these too, or anyone holding it replays the
--- statement with their own SQL in their place.
+-- | The request values a SQL template splices in verbatim: its @const-*@ placeholders (the
+-- dashboard's server-resolved filters) and @table-search@. A signature over the template covers
+-- these too, or anyone holding it replays the statement with their own SQL in their place.
 --
--- >>> templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}"
--- [("const-f","TRUE"),("custom","")]
+-- widgetSql_requestPlaceholder_notSpliced: any other placeholder was filled from, and signed over,
+-- the page URL, so a viewer's @?table_sort=@ became code; 'variablePresets' leaves those unfilled.
+--
+-- >>> templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x"), ("custom", Just "FALSE")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}"
+-- [("const-f","TRUE")]
 templateBindings :: [(Text, Maybe Text)] -> Text -> [(Text, Text)]
 templateBindings params template =
   [ (k, maybeToMonoid $ join $ Map.lookup k given)
   | k <- sortNub [k | chunk <- drop 1 (T.splitOn "{{" template), let (k, close) = T.breakOn "}}" chunk, not (T.null close)]
-  , not ("var-" `T.isPrefixOf` k)
-  , k `Map.notMember` presets
+  , any (`T.isPrefixOf` k) ["const-", "table-search"]
   ]
   where
     given = Map.fromList params
-    presets = Map.insert "query_ast_filters" "" $ variablePresets def "" Nothing Nothing [] fixedUTCTime
 
 
 -- | A request param with braces in its key or value is dropped. A key spanning @{{a}} … {{b}}@
@@ -1261,7 +1261,7 @@ variablePresets density pid mf mt allParams currentTime =
    in Map.fromList
         -- Request params first: fromList keeps the last duplicate, so a request can never
         -- re-point a server preset such as @project_id@ or @time_filter@.
-        $ (params <&> second maybeToMonoid)
+        $ [(k, maybeToMonoid v) | (k, v) <- params, any (`T.isPrefixOf` k) ["var-", "const-", "table-search"]]
         <> Map.toList kqlConstants
         <> [ ("project_id", pid)
            , ("from", andPrefix $ fmtUTC mf)
