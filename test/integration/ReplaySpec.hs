@@ -194,23 +194,34 @@ spec = around withTestResources do
   -- another tenant's session id read its recording from the shared bucket.
   -- ssrf_tenantManagerUncappedBody: a project's own S3 endpoint is tenant-operated, yet its object reads had
   -- no size or time cap, so one answer made a replica shared by every tenant buffer and gunzip it whole.
+  -- ssrf_tenantManagerUncappedBody (run 8): the cap was per object, and a session view buffered every
+  -- tracked object, so a session with many 64 MiB files held their sum. One view now reads at most 256 MiB, then stops.
   it "ssrf_tenantManagerUncappedBody: an oversized or inflating object from a tenant's endpoint is refused" \tr -> do
     pid <- createTestProject tr "replay-tenant-endpoint"
     sid <- nextRandom
+    getCount <- newIORef (0 :: Int)
     let bomb = GZip.compress (BL.replicate (200 * 1024 * 1024) 0)
         headers = [("ETag", "\"x\""), ("Last-Modified", "Fri, 08 May 2026 00:00:00 GMT"), ("Content-Type", "application/octet-stream")]
-        serve req respond =
+        serve req respond = do
           let body = case BS.takeWhileEnd (/= 47) (Wai.rawPathInfo req) of
                 "small.json" -> "[]"
+                name | "big-" `BS.isPrefixOf` name -> "[{\"timestamp\":1}" <> BL.replicate (64 * 1024 * 1024) 0x20 <> "]"
                 name | ".gz" `BS.isSuffixOf` name -> bomb
                 _ -> BL.replicate (150 * 1024 * 1024) 0x20
-           in respond $ Wai.responseLBS status200 (("Content-Length", show $ BL.length body) : headers) body
+          when (Wai.requestMethod req == "GET") $ modifyIORef' getCount (+ 1)
+          respond $ Wai.responseLBS status200 (("Content-Length", show $ BL.length body) : headers) body
+        key name = "rrweb/" <> pid.toText <> "/2026-05-08/" <> UUID.toText sid <> "/" <> name
     Warp.testWithApplication (pure serve) \port -> do
       _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
       tenant <- projectOf tr pid
-      let shard name = runTestBg frozenTime tr (fetchReplayShard tenant sid (Just $ "rrweb/" <> pid.toText <> "/2026-05-08/" <> UUID.toText sid <> "/" <> name)) <&> \(RawJson raw) -> raw
+      let shard name = runTestBg frozenTime tr (fetchReplayShard tenant sid (Just $ key name)) <&> \(RawJson raw) -> raw
       shard "small.json" `shouldReturn` "[]"
       for_ @[] ["shard-000000-1.json.gz", "events.json"] \name -> shard name `shouldThrow` anyException
+      dbExec tr [sql| INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at, file_keys) VALUES (?, ?, now(), ?) |] (sid, pid, V.fromList [key ("big-" <> show i <> ".json") | i <- [1 .. 6 :: Int]])
+      writeIORef getCount 0
+      ReplaySessionResp{errorMsg, events = RawJson events} <- runTestBg frozenTime tr $ fetchReplaySession tenant sid
+      (isJust errorMsg, BL.length events) `shouldBe` (True, 2)
+      readIORef getCount `shouldReturn` 4
 
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid

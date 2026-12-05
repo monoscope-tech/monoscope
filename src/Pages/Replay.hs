@@ -46,7 +46,7 @@ import Pkg.Queue (chunksByBytes, publishRawToKafka, runSharedProducer)
 import ProcessMessage (fetchProjectCache, overFreeTierQuota)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
-import Relude.Extra.Tuple (traverseToFst)
+import Relude.Extra.Tuple (traverseToFst, traverseToSnd)
 import System.Config (AuthContext (config, httpManager, jobsPool, tenantManager), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB, RespHeaders, addRespHeaders)
@@ -419,18 +419,19 @@ data MergeError
 -- | Stream one object to raw (optionally gzip-decompressed) bytes. Shared
 -- transport primitive for both the viewer decode path and the byte-level merge
 -- path so fetch/decompress behaviour can't drift between them. A project's own
--- bucket is tenant-operated, so inflating past the largest shard a merge seals
--- (one budget plus one message) fails instead of filling the heap.
-fetchRawObject :: Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio BL.ByteString
-fetchRawObject bucket objKey gzipped = do
+-- bucket is tenant-operated, so reading or inflating past @limit@ stops and fails
+-- instead of filling the heap.
+fetchRawObject :: Int64 -> Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio BL.ByteString
+fetchRawObject limit bucket objKey gzipped = do
   src <- Minio.getObject bucket objKey Minio.defaultGetObjectOptions
-  bs <- runConduit $ Minio.gorObjectStream src .| CC.sinkLazy
-  let limit = shardSealBytes + fromIntegral maxReplayMessageBytes
-      inflated = BL.take (limit + 1) (GZip.decompress bs)
-  if
-    | not gzipped -> pure bs
-    | BL.length inflated > limit -> liftIO $ throwIO $ MergeDecodeFailed [(objKey, "inflates past " <> show limit <> " bytes")]
-    | otherwise -> pure inflated
+  bs <- runConduit $ Minio.gorObjectStream src .| CC.takeE (fromIntegral limit + 1) .| CC.sinkLazy
+  let out = if gzipped then BL.take (limit + 1) (GZip.decompress bs) else bs
+  if BL.length out > limit then liftIO $ throwIO $ MergeDecodeFailed [(objKey, "past " <> show limit <> " bytes")] else pure out
+
+
+-- | The largest object a merge seals: one shard budget plus one message.
+replayObjectBytes :: Int64
+replayObjectBytes = shardSealBytes + fromIntegral maxReplayMessageBytes
 
 
 -- | Fetch one S3 object as raw decompressed bytes plus the first event's
@@ -439,9 +440,9 @@ fetchRawObject bucket objKey gzipped = do
 -- single largest heap term during a merge (~515MB in prod census). We only need
 -- the first event's timestamp for sorting; `firstEventTimestampRaw` parses that
 -- prefix and leaves the rest as raw bytes bound for the output.
-fetchRawForMerge :: Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio (Either String (Double, BL.ByteString))
-fetchRawForMerge bucket objKey gzipped =
-  traverseToFst firstEventTimestampRaw <$> fetchRawObject bucket objKey gzipped
+fetchRawForMerge :: Int64 -> Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio (Either String (Double, BL.ByteString))
+fetchRawForMerge limit bucket objKey gzipped =
+  traverseToFst firstEventTimestampRaw <$> fetchRawObject limit bucket objKey gzipped
 
 
 -- | Read the first event's `timestamp` from a raw JSON-array blob WITHOUT
@@ -591,14 +592,12 @@ classifyFetches rs =
 -- that is `True` if any key was lost to a non-NoSuchKey error.
 fetchIndividualsRaw
   :: (IOE :> es, Log :> es)
-  => Manager
-  -> Minio.ConnectInfo
-  -> Minio.Bucket
+  => (Bool -> Text -> IO (Either Minio.MinioErr (Either String (Double, BL.ByteString))))
   -> [Text]
   -> HashMap Text Text
   -> Eff es ([(Double, BL.ByteString)], Bool, Int)
-fetchIndividualsRaw manager conn bucket fileKeys logCtx = do
-  split <- classifyFetches <$> liftIO (forM fileKeys \k -> (k,) <$> Storage.runMinio manager conn (fetchRawForMerge bucket k False))
+fetchIndividualsRaw fetch fileKeys logCtx = do
+  split <- classifyFetches <$> liftIO (forM fileKeys (traverseToSnd (fetch False)))
   unless (null split.decodeErrs)
     $ Log.logAttention "Decode errors while reading replay event files" (HM.insert "errors" (toText $ show split.decodeErrs) logCtx)
   unless (null split.transportErrs)
@@ -616,7 +615,12 @@ fetchIndividualsRaw manager conn bucket fileKeys logCtx = do
 -- unrecoverable failure, `Right` on success (including empty or partial results).
 getSessionEvents :: (DB es, IOE :> es, Log :> es) => Manager -> Minio.ConnectInfo -> Projects.ProjectId -> Minio.Bucket -> UUID.UUID -> Eff es (Either Text (BL.ByteString, Bool))
 getSessionEvents manager conn pid bucket sessionId = do
-  let sessionStr = UUID.toText sessionId
+  -- Every object read below shares one 256 MiB budget: a tenant endpoint can serve each tracked key near the cap.
+  budget <- newIORef (256 * 1024 * 1024)
+  let fetch gzipped k = do
+        r <- readIORef budget >>= \left -> Storage.runMinio manager conn (fetchRawForMerge (min replayObjectBytes left) bucket k gzipped)
+        r <$ for_ r (traverse_ (modifyIORef' budget . subtract . BL.length . snd))
+      sessionStr = UUID.toText sessionId
       logCtx = HM.fromList [("session", sessionStr), ("projectId", pid.toText)]
       transientMsg = "Storage is temporarily unreachable. Retry in a moment — your recording is safe." :: Text
       notFoundErr = "No recorded events found for this session. The SDK may not have uploaded any events, or storage retention has expired. Session ID is below — share with support if this is unexpected." :: Text
@@ -628,7 +632,7 @@ getSessionEvents manager conn pid bucket sessionId = do
       -- Ancient single-object sessions (pre file_keys migration): fetch raw.
       legacy reason = do
         Log.logInfo "Falling back to legacy replay blob" (HM.insert "reason" reason logCtx)
-        liftIO (Storage.runMinio manager conn $ fetchRawForMerge bucket (sessionStr <> ".json") False) >>= \case
+        liftIO (fetch False (sessionStr <> ".json")) >>= \case
           Left err
             | isNoSuchKey err -> noEvents "legacy_blob_missing"
             | otherwise -> legacyFailed (toText $ displayException err)
@@ -641,14 +645,14 @@ getSessionEvents manager conn pid bucket sessionId = do
   -- list R2). Fetch each key by getObject, gzip-decoding by suffix.
   tracked <- sessionKeys pid sessionId
   let (shardKeys, fileKeys) = fold tracked
-  shards <- classifyFetches <$> liftIO (forM shardKeys \sk -> (sk,) <$> Storage.runMinio manager conn (fetchRawForMerge bucket sk (".gz" `T.isSuffixOf` sk)))
+  shards <- classifyFetches <$> liftIO (forM shardKeys \sk -> traverseToSnd (fetch (".gz" `T.isSuffixOf` sk)) sk)
   -- A corrupt shard is surfaced (not silently dropped); a transient fetch failure
   -- flags the recording partial, same contract as a missing individual file.
   let shardCorrupt = not (null shards.decodeErrs) -- data-integrity event
   unless (null shards.decodeErrs) $ Log.logAttention "Corrupt replay shard" (HM.insert "errors" (toText $ show shards.decodeErrs) logCtx)
   unless (null shards.transportErrs) $ Log.logAttention "Transient shard fetch failure; serving partial recording" (HM.insert "errors" (toText $ show shards.transportErrs) logCtx)
   (individuals, indivPartial, missingCount) <-
-    if null fileKeys then pure ([], False, 0) else fetchIndividualsRaw manager conn bucket fileKeys logCtx
+    if null fileKeys then pure ([], False, 0) else fetchIndividualsRaw fetch fileKeys logCtx
   let partial = indivPartial || not (null shards.transportErrs)
       -- Individuals collapse (sorted by first event) into one blob, ordered against
       -- the shards by first event. concatRawJsonArrays drops empty arrays.
@@ -925,7 +929,7 @@ fetchReplayShard p sessionId mkey = do
     _ -> pure Nothing
   case scoped of
     Just k -> do
-      liftIO (Storage.runMinio manager conn $ fetchRawObject bucket k (".gz" `T.isSuffixOf` k)) >>= \case
+      liftIO (Storage.runMinio manager conn $ fetchRawObject replayObjectBytes bucket k (".gz" `T.isSuffixOf` k)) >>= \case
         Right raw -> pure $ RawJson raw
         -- NoSuchKey = a concurrent seal/merge already removed this source; tolerate
         -- as empty (the sealed shard carries its events). Any other error
@@ -1137,7 +1141,7 @@ mergeOneSession manager conn bucket keyPrefix startIdx fileKeys = reverse <$> go
     -- buf :: [(firstTs, raw, sourceKey)] for the current shard; sealed :: sealed keys (newest first)
     go idx [] buf _ sealed = seal idx buf sealed
     go idx (k : ks) buf !bufBytes sealed =
-      Storage.runMinio manager conn (fetchRawForMerge bucket k False) >>= \case
+      Storage.runMinio manager conn (fetchRawForMerge replayObjectBytes bucket k False) >>= \case
         Left me | isNoSuchKey me -> go idx ks buf bufBytes sealed
         Left me -> throwIO (MergeFetchFailed me)
         Right (Left de) -> throwIO (MergeDecodeFailed [(k, de)])

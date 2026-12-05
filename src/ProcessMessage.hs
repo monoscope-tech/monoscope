@@ -144,6 +144,7 @@ processMessages msgs attrs =
               accepted = [(ackId, raw, pid, m) | (ackId, raw, apiKey, pid, m) <- live, maybe (not $ requiresKey pid) (`keyOf` pid) apiKey]
           Metrics.count Metrics.pubsubCredentialMismatch (length mismatched) []
           for_ [(False, unbound), (True, refused)] \(r, ps) -> Metrics.count Metrics.pubsubUnbound (length ps) [("refused", OA.toAttribute r)]
+          unless (null unbound) $ Projects.markPubsubUnkeyed (ordNub unbound)
           unless (null mismatched && null refused)
             $ Log.logAttention "Pub/Sub messages dropped: missing or foreign API key" (AE.object ["mismatched_projects" AE..= ordNub mismatched, "unbound_refused_projects" AE..= ordNub refused])
           projectCaches <- fetchIngestCaches (ordNub [pid | (_, _, pid, _) <- accepted])

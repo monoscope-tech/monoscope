@@ -226,12 +226,14 @@ data Routes mode = Routes
   deriving stock (Generic)
 
 
-server :: OtlpHttpHandler -> OtlpHttpHandler -> (Maybe Text -> UsageTelemetry.Report -> ATBaseCtx NoContent) -> AIThreads.RunNow -> Routes (AsServerT ATBaseCtx)
-server otlpTraces otlpLogs collectUsage runNow =
+server :: [IP.IPRange] -> OtlpHttpHandler -> OtlpHttpHandler -> (Maybe Text -> UsageTelemetry.Report -> ATBaseCtx NoContent) -> AIThreads.RunNow -> Routes (AsServerT ATBaseCtx)
+server trustedProxies otlpTraces otlpLogs collectUsage runNow =
   let projectTools = Just mcpProjectTools
-      -- X-Real-IP only from a proxy on an internal address: a client reaching the app directly
-      -- could otherwise name any address, e.g. the victim's own on a device approval page.
-      sender realIp peer = let addr = fst <$> IP.fromSockAddr peer in (guard (any Utils.internalAddress addr) *> realIp) <|> show <$> addr
+      -- X-Real-IP only from a configured proxy: any other peer, internal ones included, could
+      -- name any address, e.g. the victim's own on a device approval page.
+      sender realIp peer =
+        let addr = fst <$> IP.fromSockAddr peer
+         in (guard (any (Utils.addressIn trustedProxies) addr) *> (realIp >>= readMaybe @IP.IP . toString) <|> addr) <&> show
    in Routes
         { public = Servant.serveDirectoryWebApp "./static/public"
         , ping = pure "pong"

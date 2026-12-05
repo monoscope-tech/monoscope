@@ -74,6 +74,7 @@ import Pages.Bots.Slack qualified as SlackPage
 import Pages.Bots.Utils qualified as Bot
 import Pages.Bots.Whatsapp (BodyType (..), getWhatsappList, parseWhatsappBody, twilioSignature, whatsappIncomingPostH)
 import Pages.CodeContext qualified as CodeContextPage
+import Pages.Projects qualified as ProjectPages
 import Pages.Issues qualified as IssuePage
 import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
@@ -5655,8 +5656,18 @@ spec = around withTestResources do
         claim p nums = dbExec tr [sql|UPDATE projects.teams SET phone_numbers = ? WHERE project_id = ? AND is_everyone = TRUE AND deleted_at IS NULL|] (V.fromList nums :: V.Vector Text, p)
     other <- createTestProject tr "wa-claimant"
     dbExec tr [sql|INSERT INTO projects.dashboards (project_id, created_by, title) VALUES (?, ?, 'claimant-dash')|] (other, uid tr)
-    for_ [testPid, other] (`claim` [shared])
-    whatsapp shared "/dashboard" >>= (`shouldBe` []) . twilio . fst
+    -- whatsapp_unverifiedClaim_silencesOwner: that fix ignored a number several projects list, so any editor
+    -- listing someone's number on their own project silenced the owner's bot. The sender is now told how to
+    -- choose, and the project the number's owner links (Twilio-signed, from that number) answers.
+    claim testPid [shared]
+    void $ call tr $ ProjectPages.updateNotificationsChannel other $ ProjectPages.NotifListForm [] [shared] [] [] Nothing
+    let replies body = map (toStrict . snd) . twilio . fst <$> whatsapp shared body
+        dashboardsShown rs = (any ("several" `BS.isInfixOf`) rs, any ("wa-dash-" `BS.isInfixOf`) rs, any ("claimant-dash" `BS.isInfixOf`) rs)
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (True, False, False)
+    replies "link 3f1e9c2a-5b7d-4e8f-9a01-2c3d4e5f6a7b" >>= (`shouldSatisfy` any ("does%20not%20list" `BS.isInfixOf`))
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (True, False, False)
+    replies ("link " <> testPid.toText) >>= (`shouldSatisfy` any ("Linked" `BS.isInfixOf`))
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (False, True, False)
     claim other []
     whatsapp shared "/dashboard" >>= (`shouldSatisfy` \rs -> not (null rs) && not (any (("claimant-dash" `BS.isInfixOf`) . toStrict . snd) rs)) . twilio . fst
 

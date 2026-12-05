@@ -787,7 +787,9 @@ spec = do
       let apiKeyOf = T.justifyLeft 48 '0'
       for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
-      dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? |] (Only a)
+      let legacy pid = dbExec tr [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
+                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |] (Only pid)
+      legacy a
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
           rows pid = telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid)
@@ -799,6 +801,14 @@ spec = do
       (,) <$> rows a <*> rows b `shouldReturn` (2 :: Int, 0 :: Int)
       process [("own-b", b, Just (apiKeyOf "pubsubB"))] `shouldReturn` ["own-b"]
       rows b `shouldReturn` 1
+      -- pubsub_legacyProjectIdUnboundToCredential_quietLegacyProjectIsBound: 0327 left every older project
+      -- taking unkeyed messages. One that has sent none for 30 days now requires its key; one still
+      -- sending them (a, last stamped 31 days ago, then by the batch above) keeps taking them.
+      c <- createTestProject tr "pubsub-legacy-quiet"
+      legacy c
+      runTestBg frozenTime tr $ BackgroundJobs.runHourlyJob frozenTime 0
+      process [("unbound-a2", a, Nothing), ("unbound-c", c, Nothing)] `shouldReturn` ["unbound-a2", "unbound-c"]
+      (,) <$> rows a <*> rows c `shouldReturn` (3, 0)
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
       -- Its own project: TimeFusion is shared, so a testPid read could see an earlier run's rows.
