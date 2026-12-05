@@ -908,8 +908,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             Agent.ProjectMemory Memory.Write{} -> Catalog.localPolicy Catalog.WriteProjectMemory
                             (Agent.Recall{}; Agent.OpenIssues; Agent.ServiceMonitors) -> Catalog.ReadOnly ProjectMembers.PView
                             Agent.Remember{} -> Catalog.ConversationWrite
-                      if forked && capability == Catalog.ProjectMemoryWrite
-                        then pure $ Left "Reviews of pull requests from forks cannot change the project wiki"
+                      if forked && capability `elem` [Catalog.ProjectMemoryWrite, Catalog.ConversationWrite]
+                        then pure $ Left "Reviews of pull requests from forks cannot change the project wiki or repository knowledge"
                         else
                           AI.authorizeRunOperation context capability >>= \case
                             Left denial -> pure $ Left $ AI.toolDenialMessage denial

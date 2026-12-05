@@ -1889,6 +1889,14 @@ spec = around withTestResources do
       for_ unpaid \pid -> dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 3400000, 0, 0, ?)|] (pid, frozenTime)
       -- Each unpaid project spent a third of the allowance; together they spent it all, so no new unpaid project starts afresh.
       traverse (\pid -> runQueryEffect tr $ Projects.withinAIBudget pid) (unpaid <> [paidPid, stranger]) `shouldReturn` [False, False, False, True, True]
+      -- aiBudget_softDeletedProjectUsage_stillCountsTowardPool: deleting a spent project, or leaving its
+      -- admin seat, and starting a new one does not hand back the spend.
+      deleted : left : _ <- pure unpaid
+      runQueryEffect tr $ Projects.deleteProject deleted
+      dbExec tr [sql|UPDATE projects.project_members SET deleted_at = now() WHERE project_id = ?|] (Only left)
+      recreated <- createTestProject tr "Recreated onboarding"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?|] (Only recreated)
+      runQueryEffect tr (Projects.withinAIBudget recreated) `shouldReturn` False
 
     it "mcpLlmTimeout_escapesAiBudget_cancelledCallStillCounts" \tr -> do
       let unanswered = interpose @ELLM.LLM \_ -> \case
@@ -2809,7 +2817,10 @@ spec = around withTestResources do
         (waiting.status, waiting.error) `shouldBe` (Issues.RunRunning, Nothing)
         [entry] <- operationsOf tr waiting.id
         AE.toJSON entry.outcome ^? key "tag" . _String `shouldBe` Just "OperationUnstarted"
-        renderT <$> call tr (AIThreads.routineRunGetH testPid waiting.id Nothing) >>= (`shouldContainAll` ["Approve action", "Decline action", "/ai/operations/" <> entry.id.toText <> "/review"])
+        reviewPage <- renderT <$> call tr (AIThreads.routineRunGetH testPid waiting.id Nothing)
+        reviewPage `shouldContainAll` ["Approve action", "Decline action", "/ai/operations/" <> entry.id.toText <> "/review"]
+        -- humanReviewGateControls_lackHumanOnlyMarker: the dock's tab gives the decision no ref.
+        tagsWith ["/ai/operations/" <> entry.id.toText <> "/review"] reviewPage `shouldSatisfy` any (T.isInfixOf "data-human-confirm")
         when (scenario == ApproveReview) do
           setRole tr testPid PM.PView
           runAuthHandler tr (statusOf $ AIThreads.operationReviewPostH testPid entry.id $ AIThreads.OperationReviewForm Investigations.ReviewApproved) `shouldReturn` 403
@@ -3989,7 +4000,9 @@ spec = around withTestResources do
       future2 <- runQueryEffect tr (Issues.claimRoutine next2.id next2.scheduledAt) >>= maybe (fail "Expected a future run") pure
       future2.policy `shouldBe` Issues.Autonomous
       policyFor future2.runId (conversation 2) `shouldReturn` Just Issues.Autonomous
-      renderT <$> call tr (AIThreads.threadGetH testPid (conversation 2) Nothing Nothing) >>= (`shouldContainAll` ["Execution policy", "Greater authority applies to future runs."])
+      policyPage <- renderT <$> call tr (AIThreads.threadGetH testPid (conversation 2) Nothing Nothing)
+      policyPage `shouldContainAll` ["Execution policy", "Greater authority applies to future runs."]
+      tagsWith ["/routine/policy"] policyPage `shouldSatisfy` any (T.isInfixOf "data-human-confirm")
       -- An Observe installation keeps Observe on its active run even after a Slack destination and an Autonomous grant.
       runQueryEffect tr $ Issues.deleteRoutine testPid (conversation 2)
       Just slot3 <- runTestBg frozenTime tr $ startConversation (conversation 3) Issues.CTWeb >> Issues.installRoutineTemplate (uid tr) testPid (conversation 3) "Europe/Berlin" briefing

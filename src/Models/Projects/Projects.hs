@@ -1248,7 +1248,7 @@ aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isP
 
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
--- other unpaid project its admins administer, so creating more of them does not multiply it.
+-- other unpaid project its admins administer or did, deleted or not, so creating more does not multiply it.
 withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
 withinAIBudget pid = do
   since <- addUTCTime (-nominalDay) <$> currentTime
@@ -1256,9 +1256,9 @@ withinAIBudget pid = do
     EHasql.interp
       [HI.sql| SELECT p.id, p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
         FROM projects.projects p
-        WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.deleted_at IS NULL AND p.id IN (
+        WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.id IN (
           SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
-          WHERE own.project_id = #{pid} AND own.permission = 'admin' AND sibling.permission = 'admin' AND own.deleted_at IS NULL AND sibling.deleted_at IS NULL)) |]
+          WHERE own.project_id = #{pid} AND own.permission = 'admin' AND sibling.permission = 'admin')) |]
   let used = sum [spent | (p, plan, spent) <- projects, p == pid || not (isPaidPlan $ parsePlan plan)]
   pure $ any (\(p, plan, _) -> p == pid && all (used <) (aiDailyTokenCap pid $ parsePlan plan)) projects
 

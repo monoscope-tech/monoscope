@@ -235,7 +235,8 @@ data LocalOperation
 -- [ReadOnly PView,ProjectMemoryWrite,ConversationWrite,ExternalPublication,ProjectWrite]
 --
 -- Click and Fill act in the requester's tab with their session, offered only when the turn permits
--- changes; the tab gives deletions and human confirmations no ref (ai-browser-call.ts), so those stay theirs.
+-- changes. They only read and stage input: the server refuses changes from the requests they start
+-- (agentChangesRefused), so a change goes through a catalogued operation and confirmations stay the person's.
 localPolicy :: LocalOperation -> AgentPolicy
 localPolicy = \case
   SendToSlack -> ExternalPublication

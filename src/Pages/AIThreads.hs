@@ -571,6 +571,7 @@ threadPageGetH pid convId docM runM hxTarget = do
                     when (any (>= max required (Catalog.approverPermission request.approver)) reviewer)
                       $ form_
                         [ hxPost_ $ urls.aiOperationReviewPost pid operation.id
+                        , data_ "human-confirm" ""
                         , hxTarget_ "closest #routine-run"
                         , hxSelect_ "#routine-run"
                         , hxSwap_ "outerMorph"
@@ -682,7 +683,7 @@ threadPageGetH pid convId docM runM hxTarget = do
                 for_ (conversationM >>= (.routinePolicy)) \policy -> do
                   let selection = case policy of Issues.ReviewSelected selected -> Just selected; (Issues.Observe; Issues.Autonomous) -> Nothing
                   if canEdit
-                    then form_ [hxPost_ $ foldMap (urls.aiRoutinePolicyPost projectId) activeConversationIdM, hxSwap_ "none", class_ "group/policy space-y-2"] do
+                    then form_ [hxPost_ $ foldMap (urls.aiRoutinePolicyPost projectId) activeConversationIdM, data_ "human-confirm" "", hxSwap_ "none", class_ "group/policy space-y-2"] do
                       label_ [Lucid.for_ "routine-policy", class_ "block text-sm font-medium text-textStrong"] "Execution policy"
                       select_ [id_ "routine-policy", name_ "policy", class_ "select select-sm w-full text-base sm:text-xs"] do
                         option_ ([value_ "observe"] <> [selected_ "selected" | policy == Issues.Observe]) "Read-only"
