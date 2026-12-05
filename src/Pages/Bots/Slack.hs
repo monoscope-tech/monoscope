@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE PackageImports #-}
 
-module Pages.Bots.Slack (slackFormPostH, linkIdentityGetH, linkIdentityPostH, linkIdentityVerifyGetH, linkIdentityCallbackGetH, SlackLinkForm (..), startInstallGetH, startEvidenceGetH, disconnectEvidencePostH, processSlackEvent, processSlackEventWithTools, runCommandWithTools, refreshSlackProgress, resetSlackSession, reconcileIncidentDeliveries, linkProjectGetH, slackActionsH, SlackEventPayload, slackEventsPostH, getSlackChannels, getSlackChannelInfo, SlackChannelsResponse (..), SlackActionForm (..), externalOptionsH, slackInteractionsH, slackInteractionsHWithTools, SlackInteraction (..), sendSlackWelcomeMessage, sendSlackWelcomeViaWebhook, logWelcomeMessageFailure, sendRecoveryNotice) where
+module Pages.Bots.Slack (slackFormPostH, linkIdentityGetH, linkIdentityVerifyGetH, linkIdentityCallbackGetH, startInstallGetH, startEvidenceGetH, disconnectEvidencePostH, processSlackEvent, processSlackEventWithTools, runCommandWithTools, refreshSlackProgress, resetSlackSession, reconcileIncidentDeliveries, linkProjectGetH, slackActionsH, SlackEventPayload, slackEventsPostH, getSlackChannels, getSlackChannelInfo, SlackChannelsResponse (..), SlackActionForm (..), externalOptionsH, slackInteractionsH, slackInteractionsHWithTools, SlackInteraction (..), sendSlackWelcomeMessage, sendSlackWelcomeViaWebhook, logWelcomeMessageFailure, sendRecoveryNotice) where
 
 import BackgroundJobs.Types qualified as BgJobs
 import Control.Lens (failing, (%~), (.~), (^.), (^..), (^?))
@@ -47,7 +47,7 @@ import Effectful.Reader.Static (ask, asks)
 import Effectful.Time qualified as Time
 import Effectful.Writer.Static.Local qualified as Writer
 import Models.Apis.Incidents qualified as Incidents
-import Models.Apis.Integrations (SlackData (..), getDashboardsForSlack, getProjectSlackData, getSlackDataByTeamId, insertAccessToken, updateSlackDefaultChannel)
+import Models.Apis.Integrations (SlackData (..), getProjectDashboards, getProjectSlackData, getSlackDataByTeamId, insertAccessToken, updateSlackDefaultChannel)
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
@@ -219,11 +219,6 @@ disconnectEvidencePostH pid = do
   pure $ addHeader (urls.projects.integrationGet pid) Servant.NoContent
 
 
-newtype SlackLinkForm = SlackLinkForm {projectId :: Projects.ProjectId}
-  deriving stock (Generic, Show)
-  deriving anyclass (FromForm)
-
-
 -- | Set only when the Slack app has the Sign in with Slack redirect and openid/profile scopes.
 slackSignInRedirect :: ATAuthCtx (Maybe Text)
 slackSignInRedirect = asks @AuthContext (nonEmptyT . (.config.slackOidcRedirectUri))
@@ -240,24 +235,15 @@ linkIdentityGetH linkId = do
     $ H.main_ [H.class_ "mx-auto max-w-lg p-6 space-y-4"] do
       H.h1_ [H.class_ "text-xl font-semibold text-textStrong"] "Link your Slack account"
       H.p_ [H.class_ "text-sm text-textWeak"] $ H.toHtml $ "Connect Slack user " <> request.slackUserId <> " in workspace " <> request.teamId <> " to your Monoscope account."
-      if signIn
-        then H.p_ [H.class_ "text-sm text-textWeak"] "You will sign in with Slack to confirm you are this Slack user."
-        else -- Without Sign in with Slack the link is a bearer: whoever opens it binds that Slack user.
-          H.p_ [H.class_ "text-sm text-textError"] "Only continue if you asked the Monoscope bot for this link from your own Slack account. The Slack user above will act as you in Slack."
-      if null projects
-        then H.p_ [H.class_ "text-sm text-textWeak"] "You need access to a project connected to this Slack workspace. Ask a project admin to invite you, then request a new link in Slack."
-        else H.form_ (H.class_ "space-y-4" : if signIn then [H.method_ "get", H.action_ (urls.slackIdentityVerifyGet linkId Nothing)] else [H.method_ "post", H.action_ ("/slack/link/" <> linkId.toText)]) do
-          H.label_ [H.for_ "slack-project", H.class_ "block text-sm font-medium"] "Project to investigate"
-          H.select_ [H.id_ "slack-project", H.name_ "projectId", H.required_ "", H.class_ "select select-bordered w-full"]
-            $ for_ projects \project -> H.option_ [H.value_ project.projectId.toText] $ H.toHtml project.title
-          H.button_ [H.type_ "submit", H.class_ "btn btn-primary"] $ if signIn then "Sign in with Slack" else "Link Slack account"
-
-
-linkIdentityPostH :: UUIDId "slack_link" -> SlackLinkForm -> ATAuthCtx (RespHeaders (H.Html ()))
-linkIdentityPostH linkId form = do
-  whenJustM slackSignInRedirect $ const $ refuse LinkNeedsSlackSignIn
-  Log.logWarn "Linking a Slack identity without Sign in with Slack; SLACK_OIDC_REDIRECT_URI is unset" $ AE.object ["link_id" AE..= linkId]
-  completeIdentityLink linkId form.projectId
+      if
+        | not signIn -> H.p_ [H.class_ "text-sm text-textError"] "Linking needs Sign in with Slack, which this Monoscope deployment has not enabled. Ask its administrator to set SLACK_OIDC_REDIRECT_URI."
+        | null projects -> H.p_ [H.class_ "text-sm text-textWeak"] "You need access to a project connected to this Slack workspace. Ask a project admin to invite you, then request a new link in Slack."
+        | otherwise -> H.form_ [H.class_ "space-y-4", H.method_ "get", H.action_ (urls.slackIdentityVerifyGet linkId Nothing)] do
+            H.p_ [H.class_ "text-sm text-textWeak"] "You will sign in with Slack to confirm you are this Slack user."
+            H.label_ [H.for_ "slack-project", H.class_ "block text-sm font-medium"] "Project to investigate"
+            H.select_ [H.id_ "slack-project", H.name_ "projectId", H.required_ "", H.class_ "select select-bordered w-full"]
+              $ for_ projects \project -> H.option_ [H.value_ project.projectId.toText] $ H.toHtml project.title
+            H.button_ [H.type_ "submit", H.class_ "btn btn-primary"] "Sign in with Slack"
 
 
 -- | The state carries the link and project through Slack; the HttpOnly cookie binds it to this browser and member.
@@ -397,7 +383,7 @@ slackInteractionsHWithTools projectTools interaction = do
           AI.requireAgentAccess access principal.projectId
           runMonoscopeHere interaction slackData >>= traceResp
         "/dashboard" -> do
-          dashboards <- V.fromList <$> getDashboardsForSlack principal.projectId
+          dashboards <- V.fromList <$> getProjectDashboards principal.projectId
           when (V.null dashboards) $ refuse NoDashboards
           AI.requireAgentAccess access principal.projectId
           triggerSlackModal slackData.botToken "open" $ AE.object ["trigger_id" AE..= interaction.trigger_id, "view" AE..= dashboardView (SlackDashboardContext principal.projectId interaction.user_id interaction.channel_id Nothing) (V.fromList [dashboardSelectBlock "dashboard-select" "*Select dashboard*" dashboards])]

@@ -59,7 +59,7 @@ import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandle
 import UnliftIO.Exception (bracket_)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
-import Web.Auth (resolveApiKeyProject)
+import Web.Auth (resolveApiPrincipal)
 import Web.MCP qualified as MCP
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
@@ -176,7 +176,7 @@ spec = describe "API v1" do
       (attrs ^? key "monoscope" . key "usage_report", "203.0.113.7" `T.isInfixOf` decodeUtf8 (AE.encode attrs)) `shouldBe` (Just (AE.toJSON report), False)
     it "HTTP auth: API keys gate /api/v1 and MCP, the demo project is open, secrets are never echoed or cached" \tr -> do
       apiKey <- createTestAPIKey tr testPid "ingestion-key-auth"
-      map (fmap fst) <$> runQueryEffect tr (traverse (`resolveApiKeyProject` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
+      map (fmap (.projectId)) <$> runQueryEffect tr (traverse (`resolveApiPrincipal` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
       let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
           widgetBody extra = AE.encode $ case AE.toJSON ((def :: Widget.Widget){Widget.warningThreshold = Just 7}) of
             AE.Object fields -> AE.Object $ fields <> foldMap (\field -> AEKM.singleton field (AE.toJSON (7 :: Double))) extra
@@ -213,7 +213,7 @@ spec = describe "API v1" do
       status accepted `shouldBe` 200
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
-      fmap fst <$> runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
+      fmap (.projectId) <$> runQueryEffect tr (resolveApiPrincipal returned.key Nothing) `shouldReturn` Just testPid
       -- A member is handed an ingest-only key first; no API key gets one.
       let scoped scope name =
             call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = name, from = Nothing, scope = Just scope}) >>= \case

@@ -284,7 +284,6 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , slackEvidenceGet :: mode :- "p" :> ProjectId :> "slack" :> "evidence" :> Capture "slackUser" Text :> LocationRedirect NoContent
   , slackEvidenceDisconnectPost :: mode :- "p" :> ProjectId :> "slack" :> "evidence" :> "disconnect" :> Verb 'POST 303 '[HTML] (Headers '[Header "Location" Text] NoContent)
   , slackIdentityGet :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> Get '[HTML] (RespHeaders (Html ()))
-  , slackIdentityPost :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> ReqBody '[FormUrlEncoded] (Opaque "Slack.SlackLinkForm") :> Post '[HTML] (RespHeaders (Html ()))
   , slackIdentityVerifyGet :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> "verify" :> QueryParam "projectId" Projects.ProjectId :> SessionRedirect NoContent
   , slackIdentityCallbackGet :: mode :- "slack" :> "identity" :> "callback" :> QPT "code" :> QPT "state" :> Header "Cookie" Text :> Get '[HTML] (RespHeaders (Html ()))
   , slackLinkProjectGet :: mode :- "slack" :> "oauth" :> "callback" :> QPT "code" :> QPT "state" :> LocationRedirect (Opaque "BotUtils.BotResponse")

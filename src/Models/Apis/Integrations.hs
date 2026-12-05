@@ -16,8 +16,7 @@ module Models.Apis.Integrations (
   getProjectSlackData,
   updateSlackDefaultChannel,
   getDashboardsForDiscord,
-  getDashboardsForSlack,
-  getDashboardsForWhatsapp,
+  getProjectDashboards,
   getDiscordData,
   deleteSlackData,
   redactSlackEvents,
@@ -948,16 +947,8 @@ dashboardsByProjectJoin :: DB es => HI.Sql -> Eff es [(Text, Text)]
 dashboardsByProjectJoin joinWhere = Hasql.interp ([HI.sql|SELECT d.title, d.id::text FROM projects.dashboards d |] <> joinWhere)
 
 
-getDashboardsForSlack :: DB es => Projects.ProjectId -> Eff es [(Text, Text)]
-getDashboardsForSlack pid = dashboardsByProjectJoin [HI.sql|WHERE d.project_id = #{pid}|]
-
-
-getDashboardsForWhatsapp :: DB es => Text -> Eff es [(Text, Text)]
-getDashboardsForWhatsapp number =
-  dashboardsByProjectJoin
-    [HI.sql|JOIN projects.teams t ON t.project_id = d.project_id
-            WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL
-              AND #{number} = ANY(t.phone_numbers) AND ^{liveProjectSql "d.project_id"}|]
+getProjectDashboards :: DB es => Projects.ProjectId -> Eff es [(Text, Text)]
+getProjectDashboards pid = dashboardsByProjectJoin [HI.sql|WHERE d.project_id = #{pid}|]
 
 
 getDashboardsForDiscord :: DB es => Text -> Eff es [(Text, Text)]

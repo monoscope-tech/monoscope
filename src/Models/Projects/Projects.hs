@@ -32,7 +32,7 @@ module Models.Projects.Projects (
   usersByIds,
   selectProjectsForUser,
   restrictedFreeProjectTitles,
-  getProjectByPhoneNumber,
+  getProjectsByPhoneNumber,
   activeProjects,
   activeNonOnboardingProjectIds,
   recentlyActiveProjectIds,
@@ -703,14 +703,14 @@ updateSubItemIdBySubId :: DB es => Text -> Text -> Eff es Int64
 updateSubItemIdBySubId newItemId subId = EHasql.interpExecute [HI.sql| update projects.projects set first_sub_item_id=#{newItemId} where sub_id=#{subId}|]
 
 
-getProjectByPhoneNumber :: DB es => Text -> Eff es (Maybe Project)
-getProjectByPhoneNumber number =
-  EHasql.interpOne
+-- | Every live project listing @number@: numbers are unverified, so one claimed by several is ambiguous.
+getProjectsByPhoneNumber :: DB es => Text -> Eff es [Project]
+getProjectsByPhoneNumber number =
+  EHasql.interp
     [HI.sql| SELECT p.* FROM projects.projects p
              JOIN projects.teams t ON t.project_id = p.id
              WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
-               AND #{number} = ANY(t.phone_numbers)
-             LIMIT 1 |]
+               AND #{number} = ANY(t.phone_numbers) |]
 
 
 activeProjects :: DB es => Eff es [Project]

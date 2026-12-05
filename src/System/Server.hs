@@ -660,14 +660,17 @@ mkServer logger env tp =
 -- | A response that names no cache policy is private: a session page reached under an asset-like
 -- path (@…/services/x.css@) must never land in an edge cache keyed by extension. Static assets
 -- and handlers that set their own Cache-Control keep it.
+--
+-- Pages may be framed only by Monoscope itself, or another site could overlay a signed-in (or
+-- basic-auth) page and steer its clicks. Public share links and status pages stay embeddable.
 privateByDefault :: Middleware
-privateByDefault app req respond =
-  app req
-    $ respond
-    . if take 1 req.pathInfo == ["public"]
-      then id
-      else mapResponseHeaders \hs ->
-        if any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
+privateByDefault app req respond = app req $ respond . mapResponseHeaders policy
+  where
+    section = take 1 req.pathInfo
+    policy hs =
+      (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
+        $ if section == ["public"] || any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
+    setIfAbsent k v hs = if any ((== k) . fst) hs then hs else (k, v) : hs
 
 
 -- | Called while extraction workers and their pools are still alive.

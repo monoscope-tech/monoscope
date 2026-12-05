@@ -12,7 +12,7 @@ import Data.Vector qualified as V
 import Effectful.Error.Static (throwError)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
-import Models.Apis.Integrations (getDashboardsForWhatsapp)
+import Models.Apis.Integrations (getProjectDashboards)
 import Models.Projects.Dashboards (Dashboard (..))
 import Models.Projects.Projects qualified as Projects
 import Network.Wreq
@@ -69,11 +69,15 @@ whatsappIncomingPostH projectTools sigM form = do
     send = \case
       ReplyText v -> sendWhatsappResponse (AE.object []) val.from envCfg.whatsappBotText (v ^? AEL.key "body" . AEL._String)
       ReplyChart v -> sendWhatsappResponse v val.from envCfg.whatsappBotChart Nothing
-  projectM <- Projects.getProjectByPhoneNumber fromN
+  projectM <-
+    Projects.getProjectsByPhoneNumber fromN >>= \case
+      [p] -> pure $ Just p
+      [] -> pure Nothing
+      ps -> Nothing <$ Log.logAttention "WhatsApp sender ignored: their number is listed by several projects" (AE.object ["projects" AE..= map (.id) ps])
   Log.logTrace ("WhatsApp project lookup" :: Text) $ AE.object ["fromN" AE..= fromN, "found" AE..= isJust projectM]
   whenJust projectM $ \p -> case parseWhatsappBody val.body of
     DashboardLoad skip -> do
-      dashboards <- V.fromList . map (second (("dash" <> joiner) <>)) <$> getDashboardsForWhatsapp fromN
+      dashboards <- V.fromList . map (second (("dash" <> joiner) <>)) <$> getProjectDashboards p.id
       sendWhatsappResponse (getWhatsappList "dashboard" "Please select a dashboard" dashboards skip) val.from envCfg.whatsappDashboardList Nothing
     WidgetsLoad dashboardId skip -> withDashboardTemplate p.id dashboardId \dashboard -> do
       let widgets = V.fromList $ (\w -> let t = fromMaybe "Untitled-" w.title in (t, "widg" <> joiner <> t <> joiner <> dashboardId)) <$> dashboard.widgets

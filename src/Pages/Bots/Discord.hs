@@ -94,7 +94,8 @@ linkDiscordGetH pidM' codeM guildIdM cookieM = do
             ]
       res <- postWith (defaults & contentTypeHeader "application/x-www-form-urlencoded") "https://discord.com/api/oauth2/token" body
       let grantedGuild = res ^? Wreq.responseBody . AEL.key "guild" . AEL.key "id" . AEL._String
-      if not (statusIsSuccessful (res ^. Wreq.responseStatus)) || any (/= guildId) grantedGuild
+      -- A code minted without the bot scope carries no guild; the query's guild_id alone proves nothing.
+      if not (statusIsSuccessful (res ^. Wreq.responseStatus)) || grantedGuild /= Just guildId
         then pure discordErr
         else do
           _ <- insertDiscordData pid guildId
