@@ -113,12 +113,14 @@ then trigger loadDashboards on #dashboards-modal-content
 then call (the closest &lt;[popover]/&gt;).hidePopover()">Add to dashboard</a>
 </li>
 <li>
-<a class="p-2 w-full text-left block cursor-pointer" data-tippy-content="Copy generated SQL to clipboard" _="on click
+<a class="p-2 w-full text-left block cursor-pointer" data-tippy-content="Copy generated SQL to clipboard" data-dashboard-id _="on click
 set widgetEl to the closest &lt;[data-widget]/&gt;
 set widgetData to JSON.parse(widgetEl.dataset.widget)
 set txt to widgetData.sql
 if not txt and widgetData.query then
-  fetch (&#39;/p//widget/sql-text?query=&#39; + encodeURIComponent(widgetData.query) + &#39;&#39;) as text
+  set url to &#39;/p//widget/sql-text?query=&#39; + encodeURIComponent(widgetData.query)
+  if my.dataset.dashboardId then set url to url + &#39;&amp;dashboard_id=&#39; + encodeURIComponent(my.dataset.dashboardId) end
+  fetch (url) as text
   set txt to it
 end
 if not txt then set txt to &#39;No SQL available&#39; end

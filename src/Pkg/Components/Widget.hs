@@ -1294,7 +1294,6 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
         let onDashboard = isJust widget._dashboardId
             dashId = maybeToMonoid widget._dashboardId
             pid = projectIdText widget
-            dashboardScope = foldMap ("&dashboard_id=" <>) widget._dashboardId
             modalTitle = bool @Text "Add to dashboard" "Copy to dashboard" onDashboard
         menuItem_
           (bool "Add this widget to a dashboard" "Copy this widget to another dashboard" onDashboard)
@@ -1322,7 +1321,8 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
           (toHtml modalTitle)
         menuItem_
           "Copy generated SQL to clipboard"
-          [ term
+          [ data_ "dashboard-id" dashId
+          , term
               "_"
               [text|
               on click
@@ -1330,7 +1330,9 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
               set widgetData to JSON.parse(widgetEl.dataset.widget)
               set txt to widgetData.sql
               if not txt and widgetData.query then
-                fetch ('/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query) + '${dashboardScope}') as text
+                set url to '/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query)
+                if my.dataset.dashboardId then set url to url + '&dashboard_id=' + encodeURIComponent(my.dataset.dashboardId) end
+                fetch (url) as text
                 set txt to it
               end
               if not txt then set txt to 'No SQL available' end

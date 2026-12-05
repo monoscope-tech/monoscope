@@ -1193,8 +1193,8 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
 
       -- A remote ?file= dashboard is rendered (and its SQL signed and run) as if the server wrote
       -- it, so loading one is an editor's preview, not a viewer's: a viewer, or the anonymous
-      -- demo guest, could otherwise run any SQL through it.
-      whenJust fileM \_ -> void $ ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+      -- demo guest (PEdit on the demo, hence ...AtLeastMember), could otherwise run any SQL through it.
+      whenJust fileM \_ -> void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
       (dashVM, dash) <- getDashAndVM pid dashId fileM
       Projects.recordView session.user.id pid Projects.VKDashboard dashId.toText dashVM.title (dashboardUrl pid dashId Nothing [])
 
@@ -2700,7 +2700,8 @@ resolveDashboardParams pid now timeParams allParams dash = do
             _ -> (hashSql, hashKql)
       pure [("const-endpointFilter", Just sqlFilter), ("const-endpointFilter-kql", Just kqlFilter)]
     _ -> pure []
-  let paramsWithEndpoint = endpointParams <> filter (\(key, _) -> key `notElem` map fst endpointParams) allParams
+  -- const-* values are the server's: one the page URL carried would be signed as if it resolved it.
+  let paramsWithEndpoint = endpointParams <> filter (not . ("const-" `T.isPrefixOf`) . fst) allParams
   (constants, params) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
   dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently (processVariable pid now timeParams params)
   pure (dash', params)
@@ -2755,7 +2756,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
       let (_fromD, _toD, currentRange) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
           scopedParams = dashboardScopedParams session.environment allParams
 
-      whenJust fileM \_ -> void $ ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+      whenJust fileM \_ -> void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
       (dashVM, dash) <- getDashAndVM pid dashId fileM
 
       -- Find the active tab by slug

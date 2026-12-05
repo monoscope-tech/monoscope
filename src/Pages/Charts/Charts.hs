@@ -26,11 +26,12 @@ import Data.Tuple.Extra (fst3, snd3, thd3)
 import Data.Vector qualified as V
 import Data.Vector.Algorithms.Intro qualified as VA
 import Database.PostgreSQL.LibPQ qualified as PQ
-import Database.PostgreSQL.Simple (Connection, FromRow, SomePostgreSqlException, SqlError (..), execute, execute_, query_)
+import Database.PostgreSQL.Simple (Connection, FromRow, SomePostgreSqlException, SqlError (..), execute, query_)
 import Database.PostgreSQL.Simple.FromField (FromField (..), ResultError (..), typeOid)
 import Database.PostgreSQL.Simple.FromRow (fromRow)
 import Database.PostgreSQL.Simple.Internal qualified as PGI
 import Database.PostgreSQL.Simple.Ok (ManyErrors (..), Ok (..))
+import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), ReadWriteMode (ReadOnly), TransactionMode (..), withTransactionMode)
 import Database.PostgreSQL.Simple.TypeInfo.Static (numeric, timestamptz, typoid)
 import Database.PostgreSQL.Simple.Types (Only (..), Query (Query), fromOnly)
 import Effectful (Eff, IOE, runEff, (:>))
@@ -188,7 +189,7 @@ runRawQuery authCtx dbSource decoder cfg ast kql template mapping liveRange prog
       (from, to) = bounds
       canonical =
         M.fromList [("query_ast_filters", scopedWhere cacheCfg (buildDateRange cacheCfg) (fromMaybe "TRUE" components.whereClause))]
-          <> variablePresets cfg.binDensity cfg.pid.toText from to [(key, Just value) | (key, value) <- M.toList mapping, "var-" `T.isPrefixOf` key || key == "table-search"] cfg.currentTime
+          <> variablePresets cfg.binDensity cfg.pid.toText from to (M.toList (Just <$> mapping)) cfg.currentTime
           <> mapping
   -- The template names tenant tables; scoping makes each the project's slice before it runs.
   let postgres = not $ usesTimefusionBackend dbSource
@@ -530,13 +531,13 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
     demoSlot
       | pid == ProjectsM.demoProjectId && usesTimefusionBackend dbSource = E.bracket_ (waitQSem authCtx.demoChartSlots) (signalQSem authCtx.demoChartSlots)
       | otherwise = Relude.id
-    -- @deadline@ cuts user SQL on the shared Postgres pool off, so one statement cannot hold a
-    -- connection every tenant shares (TimeFusion takes no session settings). A failed read
-    -- discards its connection, so the reset only has to follow a success.
+    -- @deadline@ marks user SQL on the shared Postgres pool: it runs read-only, so a SELECT calling
+    -- setval cannot move a sequence every tenant shares, and is cut off, so one statement cannot
+    -- hold a connection they share (TimeFusion takes no session settings).
     withConn :: (Connection -> IO a) -> IO a
     withConn act = demoSlot $ withResource pool \conn -> case deadline of
       Nothing -> act conn
-      Just d -> execute conn "SET statement_timeout = ?" (Only d) *> act conn <* execute_ conn "RESET statement_timeout"
+      Just d -> withTransactionMode (TransactionMode ReadCommitted ReadOnly) conn $ execute conn "SET LOCAL statement_timeout = ?" (Only d) *> act conn
     runQ :: FromRow r => IO [r]
     runQ = withConn \conn -> let q = Query (encodeUtf8 sqlQuery) in pgSpan conn q (query_ conn q)
     attempt = retryOnPoolExhaustion $ try @SomePostgreSqlException $ checkpoint (toAnnotation (respDataType, sqlQuery)) $ E.handleJust libpqConnectionLoss E.throwIO $ case respDataType of

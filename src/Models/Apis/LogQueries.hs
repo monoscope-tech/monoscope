@@ -270,7 +270,7 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- ORDER BY still holds). A bare name is shadowed by a CTE of the same name, which both
 -- Postgres and DataFusion resolve ahead of the table, in subqueries too; a qualified name is
 -- renamed to its CTE. String literals are left alone and comments are dropped, so neither
--- can hide a name. Refused rather than run: WITH RECURSIVE, names with three or more parts, any other schema-qualified name (a prefix
+-- can hide a name; a literal where a table name goes is refused. Refused rather than run: WITH RECURSIVE, names with three or more parts, any other schema-qualified name (a prefix
 -- reaches past the shadow) and public tables that are not tenant data. On Postgres the CTE is
 -- NOT MATERIALIZED: one read twice would otherwise be materialized as a full-project scan
 -- instead of inlining the statement's own time filter into each read.
@@ -298,6 +298,14 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- [True,True,True,True,True,True,True]
 -- >>> isRight (scopeUserSql False pid "SELECT 'it''s; fine' AS e FROM otel_metrics;")
 -- True
+--
+-- sqlScope_stringLiteralTableName_isRefused: DataFusion reads a quoted string wherever a name goes,
+-- so @FROM 'otel_logs_and_spans'@ read the table past its shadow. A literal anywhere else is a value.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 FROM 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics JOIN ('otel_logs_and_spans') ON TRUE", "SELECT 1 FROM public.'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 2 FROM 'otel_metrics') s"] :: [Text])
+-- [True,True,True,True,True]
+-- >>> map (isRight . scopeUserSql False pid) (["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)"] :: [Text])
+-- [True,True,True]
 --
 -- Sleeping only holds a connection every tenant shares.
 --
@@ -349,6 +357,7 @@ scopeUserSql postgres pid sql = do
   Relude.when (any (\case SqlComment nested _ -> nested; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
+  Relude.when (literalTable (one (False, False)) Nothing $ filter (not . blank) toks) $ Left "A table name cannot be a string literal"
   -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
   -- TimeFusion simple-protocol path is refused), and no data-modifying verb anywhere (catches
   -- WITH x AS (…) DELETE and SELECT … INTO). Leading-only rejection keeps GROUP BY ROLLUP legal.
@@ -378,6 +387,24 @@ scopeUserSql postgres pid sql = do
       (SqlName ["u"] _, SqlOther '&') -> True
       (SqlOther '$', _) -> True
       _ -> False
+    -- Scopes nest by parenthesis as (opened by a SELECT, inside a FROM list).
+    literalTable scopes@((query, inFrom) :| outer) prev = \case
+      [] -> False
+      t : rest ->
+        let lead = case prev of
+              Just (SqlName [k] _) -> (k == "from" && query) || k `elem` ["join", "lateral", "only", "table"]
+              Just (SqlOther c) -> c == '.' || (c `elem` [',', '('] && inFrom)
+              _ -> False
+            next s = literalTable s (Just t) rest
+         in case t of
+              SqlLit _ -> lead || next scopes
+              SqlOther '(' -> next ((False, lead) :| toList scopes)
+              SqlOther ')' -> next (fromMaybe scopes (nonEmpty outer))
+              SqlName [k] _
+                | k == "select" -> next ((True, False) :| outer)
+                | k `elem` ["from", "join"] -> next ((query, query || k == "join") :| outer)
+                | k `elem` ["where", "group", "having", "order", "limit", "offset", "window", "union", "intersect", "except", "values", "qualify", "fetch"] -> next ((query, False) :| outer)
+              _ -> next scopes
     alias t = bool t ("tenant_" <> T.replace "." "_" t) ("." `T.isInfixOf` t)
     schemas = ["apis", "monitors", "projects", "telemetry", "tests", "users", "public", "information_schema"]
     disallowed = \case

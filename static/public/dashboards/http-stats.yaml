@@ -45,7 +45,7 @@ widgets:
         FROM otel_logs_and_spans
         WHERE project_id='{{project_id}}'
           AND attributes___http___response___status_code IS NOT NULL AND kind = 'server'
-          {{time_filter_sql}}
+          {{time_filter}}
         GROUP BY timeB
       )
       SELECT b.timeB,
