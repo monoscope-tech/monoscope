@@ -911,8 +911,7 @@ threadPostHWithTools projectTools pid convId form = act do
 
 threadTitlePostH :: Projects.ProjectId -> UUIDId "conversation" -> TitleForm -> ATAuthCtx (ActionResult EmptyTitle AIPage)
 threadTitlePostH pid convId form = act do
-  authorizeConversation pid convId
-  authorizeProject pid
+  void $ authorizeThread pid convId
   let title = T.strip form.conversationTitle
   if T.null title
     then pure $ Left EmptyTitle
@@ -920,7 +919,18 @@ threadTitlePostH pid convId form = act do
 
 
 threadDeleteH :: Projects.ProjectId -> UUIDId "conversation" -> ATAuthCtx (RespHeaders (Done AIPage))
-threadDeleteH pid convId = authorizeConversation pid convId >> authorizeProject pid >> Issues.deleteConversation pid convId >> done (ThreadsPage pid)
+threadDeleteH pid convId = do
+  whenM (authorizeThread pid convId) $ void $ routineDeleteH pid convId
+  Issues.deleteConversation pid convId >> done (ThreadsPage pid)
+
+
+-- | Members manage their chats; a conversation carrying a routine only as that routine (Editor and up),
+-- since deleting the conversation cascades to the routine. True when it carries one.
+authorizeThread :: Projects.ProjectId -> UUIDId "conversation" -> ATAuthCtx Bool
+authorizeThread pid convId = do
+  authorizeConversation pid convId >> authorizeProject pid
+  routine <- any (isJust . (.routineKind)) <$> Issues.getConversation pid convId
+  routine <$ when routine (void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid)
 
 
 -- | A new conversation's id derives from its first request, so a resubmitted request finds it again.
@@ -932,10 +942,15 @@ requestConversation requestId = UUIDId $ UUID5.generateNamed requestId.unUUIDId 
 type RunNow = Projects.ProjectId -> UUIDId "ai_routine_run" -> IO ()
 
 
-resumeNow :: RunNow -> Projects.ProjectId -> UUIDId "ai_routine_run" -> ATAuthCtx ()
-resumeNow runNow pid run = do
+-- | Each inline run holds a pooled connection for its whole run, so a member's third concurrent
+-- run takes the bounded job queue instead (pulling its deferred fallback forward).
+resumeNow :: RunNow -> Projects.UserId -> Projects.ProjectId -> UUIDId "ai_routine_run" -> ATAuthCtx ()
+resumeNow runNow user pid run = do
   appCtx <- ask @AuthContext
-  forkBackgroundFor (20 * 60 * 1_000_000) appCtx.backgroundScope "Dock request" $ liftIO $ runNow pid run
+  ifM
+    ((<= 2) <$> Issues.runningConversationRuns user)
+    (forkBackgroundFor (20 * 60 * 1_000_000) appCtx.backgroundScope "Dock request" $ liftIO $ runNow pid run)
+    (Jobs.scheduleJob Jobs.WakeNow $ Jobs.RunConversation pid run)
 
 
 -- | Where a member's turn runs: the shared job queue, or (from the dock) this server right away,
@@ -962,9 +977,7 @@ submitTurn projectTools origin requestId allowActions runner pid convId prompt =
     Issues.ConflictingRequest -> throwError Servant.err409{Servant.errBody = "Request ID already belongs to another request"}
     Issues.AcceptedRequest scheduled -> when browserOnly $ for_ scheduled $ \routine -> BackgroundJobs.enqueueAIRoutine appCtx routine.id routine.scheduledAt
   case runner of
-    -- Each inline turn holds a pooled connection for its whole run, so a member's third concurrent
-    -- turn takes the bounded job queue instead (pulling its deferred fallback forward).
-    DockTurn _ runNow | not browserOnly -> ifM ((<= 2) <$> Issues.runningConversationRuns sess.user.id) (resumeNow runNow pid requestId) (Jobs.scheduleJob Jobs.WakeNow $ Jobs.RunConversation pid requestId)
+    DockTurn _ runNow | not browserOnly -> resumeNow runNow sess.user.id pid requestId
     (QueuedTurn; DockTurn{}) -> pass
   when browserOnly do
     mode <- fmap AI.DurableRun $ AI.requireRunContext pid $ Issues.InteractiveClaim sess.user.id convId requestId
@@ -1266,7 +1279,7 @@ copilotBrowserPostH :: RunNow -> Projects.ProjectId -> UUIDId "ai_routine_run" -
 copilotBrowserPostH runNow pid runId revision answer = do
   (sess, _) <- Projects.sessionAndProject pid
   run <- Issues.getRoutineRun pid runId >>= maybe (throwError Servant.err404) pure
-  whenM (Investigations.answerBrowserCall (Investigations.RunTurn pid run.conversationId sess.user.id runId) revision answer.call (T.take 20000 answer.result)) $ resumeNow runNow pid runId
+  whenM (Investigations.answerBrowserCall (Investigations.RunTurn pid run.conversationId sess.user.id runId) revision answer.call (T.take 20000 answer.result)) $ resumeNow runNow sess.user.id pid runId
   addRespHeaders Servant.NoContent
 
 

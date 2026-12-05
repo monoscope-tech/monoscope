@@ -3890,7 +3890,7 @@ embedAndMergeErrors pid ctx =
       { label = "error"
       , normalizeEmb = Drain.normalizeErrorForEmbedding
       , canMerge = Drain.errorCanMerge
-      , judgeFn = mkJudge Drain.buildErrorJudgePrompt
+      , judgeFn = mkJudge pid Drain.buildErrorJudgePrompt
       , verifyMerge = Nothing
       }
 
@@ -3904,16 +3904,21 @@ embedAndMergeLogPatterns pid ctx =
       { label = "log"
       , normalizeEmb = Drain.normalizePlaceholders
       , canMerge = Drain.logCanMerge
-      , judgeFn = mkJudge Drain.buildLogClusterJudgePrompt
+      , judgeFn = mkJudge pid Drain.buildLogClusterJudgePrompt
       , verifyMerge = Just PatternMergeDB.fetchLogSamples
       }
 
 
 -- | Build a judge from a prompt builder. Calls LLM and parses the response.
-mkJudge :: ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
-mkJudge buildPrompt pairs = do
+mkJudge :: Projects.ProjectId -> ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
+mkJudge pid buildPrompt pairs = fmap Drain.parseJudgeResponse <$> backgroundLLM pid (buildPrompt pairs)
+
+
+-- | The small model on the operator key for @pid@'s housekeeping: metered against its AI cap, unbilled.
+backgroundLLM :: Projects.ProjectId -> Text -> ATBackgroundCtx (Either Text Text)
+backgroundLLM pid prompt = do
   ctx <- ask @Config.AuthContext
-  ELLM.callLLM ctx.config.openaiSmallModel (buildPrompt pairs) ctx.config.openaiApiKey <&> fmap Drain.parseJudgeResponse
+  AI.meteredLLM Nothing pid Projects.UsageBackground ctx.config.openaiSmallModel ctx.config.openaiApiKey prompt
 
 
 data MergeConfig k = MergeConfig
@@ -4308,9 +4313,8 @@ reportUnwrittenIdRules = do
 
 -- | Ask the small model for group verdicts, logging and failing closed on error.
 askGroupVerdicts :: Projects.ProjectId -> Text -> Text -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
-askGroupVerdicts pid failMsg prompt = do
-  ctx <- ask @Config.AuthContext
-  ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey >>= \case
+askGroupVerdicts pid failMsg prompt =
+  backgroundLLM pid prompt >>= \case
     Left err -> Log.logAttention failMsg (pid, err) $> Nothing
     Right txt -> pure $ Just $ HM.fromList [(k, (v, sh)) | (k, v, sh) <- Drain.parseGroupReview txt]
 

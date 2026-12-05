@@ -774,7 +774,7 @@ spec = around withTestResources do
     (replayPid, replayPosts) <- paid \pid -> seedUsage tr pid frozenTime 0 0 2
     replayPosts `shouldBe` [("session_replays_usage", "2")]
     (,) <$> dailyUsage tr replayPid <*> metered tr replayPid `shouldReturn` ([(0, 0, 2)], [("session_replays", 2, "submitted")])
-    (aiPid, aiPosts) <- paid \pid -> runTestBg frozenTime tr $ Projects.recordAIUsage pid "test-model" Projects.UsageRoutine $ Projects.AIUsageTotals 1200 300 37
+    (aiPid, aiPosts) <- paid \pid -> void $ runTestBg frozenTime tr $ Projects.recordAIUsage pid "test-model" Projects.UsageRoutine $ Projects.AIUsageTotals 1200 300 37
     aiPosts `shouldBe` [("ai_usage_microusd", "37")]
     dbQuery tr [sql|SELECT total_ai_input_tokens::INT, total_ai_output_tokens::INT, total_ai_cost_microusd::INT FROM apis.daily_usage WHERE project_id = ?|] (Only aiPid)
       `shouldReturn` [(1200 :: Int, 300 :: Int, 37 :: Int)]

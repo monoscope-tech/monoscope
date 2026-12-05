@@ -65,6 +65,7 @@ import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), 
 import Pages.Containers (mkWindow, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
 import Pages.LogExplorer.LogItem qualified as LogItem
+import Pkg.AI qualified as AI
 import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
@@ -73,7 +74,7 @@ import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
-import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
+import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
@@ -988,19 +989,7 @@ evaluateSignals pid = do
                 , "For each conversation below, decide whether the signal applies. Answer with JSON only: an array of {\"key\": string, \"match\": boolean, \"reason\": one short sentence}."
                 ]
               <> ["<conversation key=\"" <> c.key <> "\">\n" <> M.findWithDefault "" c.key texts <> "\n</conversation>" | c <- todo]
-      reply <- ifM (ProjectsM.withinAIBudget pid) (ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey) (pure $ Left "the project's daily AI allowance is spent")
-      -- Meter the operator-key spend: the signal judge ran the LLM with no recordAIUsage, so
-      -- it was unbilled even on paid plans and uncapped per project. (estimate mirrors Pkg.AI.)
-      whenRight_ reply $ \replyText -> do
-        let estTokens t = (T.length t + 3) `div` 4
-            cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
-            inTok = estTokens prompt
-            outTok = estTokens replyText
-        ProjectsM.recordAIUsage
-          pid
-          ctx.config.openaiSmallModel
-          ProjectsM.UsageSignal
-          ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok ctx.config.aiInputMicrousdPerMillionTokens + cost outTok ctx.config.aiOutputMicrousdPerMillionTokens}
+      reply <- AI.meteredLLM (Just ctx.config) pid ProjectsM.UsageSignal ctx.config.openaiSmallModel ctx.config.openaiApiKey prompt
       case first JudgeCallFailed reply >>= first JudgeUnparseable . parseVerdicts of
         Left err -> Log.logAttention "LLM signal evaluation failed" (AE.object ["signal" AE..= sig.id, "error" AE..= show @Text err])
         Right verdicts -> do

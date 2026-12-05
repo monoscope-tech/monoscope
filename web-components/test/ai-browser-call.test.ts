@@ -121,3 +121,18 @@ test('a stale page reference cannot click a replacement control', async () => {
   expect(clicks).toBe(0);
   expect(result(vi.mocked(fetch).mock.calls[0]).get('result')).toContain('No control');
 });
+
+test('clickFillReadonlyPolicy_destructiveControls_getNoRef', async () => {
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+  vi.stubGlobal('confirm', () => { throw new Error('a native confirm() must not be the only guard'); });
+  document.body.innerHTML = `<dialog open>
+    <button hx-delete="/p/1/repositories/1">Remove repository</button>
+    <button data-hx-delete="/p/1/code_mappings/1">Unlink</button>
+    <button data-human-confirm data-hx-post="/p/1/uptime/1/delete">Delete check</button>
+    <form hx-delete="/p/1/s3"><button>Remove bucket</button></form>
+    <button>Cancel</button>
+  </dialog>`;
+  const page = snapshot();
+  expect([...document.querySelectorAll<HTMLElement>('[data-ai-ref]')].map(el => el.textContent)).toEqual(['Cancel']);
+  for (const control of ['Remove repository', 'Unlink', 'Delete check', 'Remove bucket']) expect(page).not.toContain(control);
+});

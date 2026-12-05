@@ -74,9 +74,7 @@ module Pkg.AI (
   ReportDigest (..),
   ReportHighlight (..),
   parseReportDigest,
-  aiBudgetSpent,
-  estimatedTokens,
-  pricedUsage,
+  meteredLLM,
   reportRunAnswer,
   reportItems,
   reportComparison,
@@ -320,9 +318,8 @@ ensureConversationTitle config userQuery model apiKey answer = do
                 <> encodeText (AE.object ["user" AE..= userQuery, "assistant" AE..= (T.take 1000 . (.response) <$> answer)])
             titleModel = maybe model (.openaiSmallModel) config.sourceConfig
             clean = T.take 100 . T.dropAround (`elem` ("\"' " :: String)) . T.takeWhile (/= '\n')
-        response <- ifM (Projects.withinAIBudget config.projectId) (ELLM.callLLM titleModel prompt apiKey) (pure $ Left aiBudgetSpent)
+        response <- meteredLLM config.sourceConfig config.projectId Projects.UsageConversationTitle titleModel apiKey prompt
         for_ response $ \title -> do
-          Projects.recordAIUsage config.projectId titleModel Projects.UsageConversationTitle $ pricedUsage config.sourceConfig (estimatedTokens prompt) (estimatedTokens title)
           void $ requireConfigAccess config
           unless (T.null $ clean title) $ Issues.setConversationTitle config.projectId conversation $ clean title
         Issues.getConversationTitle config.projectId conversation
@@ -1473,7 +1470,17 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
           let finalRound = step.iteration >= config.maxIterations
               request = if finalRound then step.request{OpenAIV1.tools = mfilter (not . V.null) $ V.filter ((== Just (toText $ encodeEnumSC @"" SaveArtifact)) . toolName) <$> step.request.tools <* guard (step.iteration == config.maxIterations)} else step.request
           Log.logTrace "AI agentic loop iteration" (AE.object ["iteration" AE..= step.iteration, "historySize" AE..= length step.history, "finalRound" AE..= finalRound])
-          response <- ifM (Projects.withinAIBudget config.projectId) (Just <$> ELLM.callAgenticChat step.history request apiKey) (pure Nothing)
+          let interactive = case config.access of
+                SlackInvestigationAccess{} -> Projects.UsageSlackInvestigation
+                (ServiceAccess; MemberAccess{}; SlackAccess{}; SlackCommandAccess{}) -> Projects.UsageInteractive
+              source = case config.invocationMode of
+                InteractiveReadOnly -> interactive
+                DurableRun context -> case context.source of
+                  (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
+                  (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
+              estimate = estimatedTokens (step.history, request)
+              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (estimatedTokens message) (round . (.output)) tokens)
+          response <- Projects.meteredAI config.projectId (show request.model) source estimate usage $ ELLM.callAgenticChat step.history request apiKey
           void $ requireConfigAccess config
           case response of
             Nothing -> do
@@ -1484,16 +1491,7 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
               record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
               Log.logAttention "LLM API error" (AE.object ["error" AE..= show @Text err])
               pure $ Left "LLM service temporarily unavailable"
-            Just (Right (ELLM.Reply message usage)) -> do
-              let interactive = case config.access of
-                    SlackInvestigationAccess{} -> Projects.UsageSlackInvestigation
-                    (ServiceAccess; MemberAccess{}; SlackAccess{}; SlackCommandAccess{}) -> Projects.UsageInteractive
-                  source = case config.invocationMode of
-                    InteractiveReadOnly -> interactive
-                    DurableRun context -> case context.source of
-                      (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
-                      (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
-              Projects.recordAIUsage config.projectId (show request.model) source $ pricedUsage config.sourceConfig (maybe (estimatedTokens (step.history, request)) (round . (.input)) usage) (maybe (estimatedTokens message) (round . (.output)) usage)
+            Just (Right (ELLM.Reply message _)) -> do
               -- Calls the round did not offer are dropped from the message too: a call left without a result is rejected by the provider.
               let requested = fromMaybe [] $ LLM.toolCalls $ LLM.messageData message
                   offered t = not finalRound || offeredBy request t
@@ -1621,10 +1619,17 @@ callRoutineLLM config model context task = do
     then pure $ Left "Routine paused, stopped, or requester access revoked"
     else do
       let prompt = foldMap (<> "\n\n") context.instructions <> task
-      response <- ifM (Projects.withinAIBudget context.projectId) (ELLM.callLLM model prompt config.openaiApiKey) (pure $ Left aiBudgetSpent)
-      for_ response $ \answer -> Projects.recordAIUsage context.projectId model Projects.UsageRoutine $ pricedUsage (Just config) (estimatedTokens prompt) (estimatedTokens answer)
+      response <- meteredLLM (Just config) context.projectId Projects.UsageRoutine model config.openaiApiKey prompt
       stillActive <- isJust <$> Issues.runContextPolicy context
       pure $ if stillActive then response else Left "Routine paused, stopped, or requester access revoked"
+
+
+-- | 'Projects.meteredAI' for one prompt, priced by @config@ (unpriced without one); a spent allowance is a 'Left'.
+meteredLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Maybe Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Text -> Text -> Text -> Eff es (Either Text Text)
+meteredLLM config pid source model apiKey prompt =
+  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . estimatedTokens) (ELLM.callLLM model prompt apiKey)
+  where
+    estimate = estimatedTokens prompt
 
 
 estimatedTokens :: AE.ToJSON a => a -> Int

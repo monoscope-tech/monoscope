@@ -369,8 +369,8 @@ spec = around withTestResources do
                 Hasql.UseLabeledSession label attributes session -> send $ Hasql.UseLabeledSession label attributes session
         runTestBg frozenTime tr (database $ provider $ AI.runAgenticQuery config "revocation check" "model" "key")
           `shouldThrow` (\AI.AgentAccessDenied -> True)
-        -- Only the denying access query runs after revocation, never the requested tool's query.
-        readIORef queriesAfterRevocation >>= (`shouldBe` 1)
+        -- After revocation only the sent call's usage is settled and access denied, never the requested tool's query.
+        readIORef queriesAfterRevocation >>= (`shouldBe` 2)
       resolve >>= (`shouldSatisfy` isNothing)
 
     -- slackLink_forwardedLink_bindsOnlyTheRequester: the link bound whichever member opened it, so a
@@ -1878,6 +1878,26 @@ spec = around withTestResources do
       traverse (fmap (either (T.isInfixOf "AI allowance") (const False)) . askIn) [testPid, freePid, paidPid] `shouldReturn` [True, True, False]
       readIORef calls `shouldReturn` 4
 
+    it "aiBudget_perProjectFreeProjectsUnbounded_sharesOneAllowancePerAdmin" \tr -> do
+      unpaid <- forM ["Free A", "Free B", "Onboarding C"] (createTestProject tr)
+      zipWithM_ (\pid plan -> dbExec tr [sql|UPDATE projects.projects SET payment_plan = ? WHERE id = ?|] (plan :: Text, pid)) unpaid ["Free", "Free", "ONBOARDING"]
+      paidPid <- createTestProject tr "Paid D"
+      stranger <- createTestProject tr "Another admin's Free project"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only stranger)
+      dbExec tr [sql|UPDATE projects.project_members SET user_id = '00000000-0000-0000-0000-000000000000' WHERE project_id = ?|] (Only stranger)
+      for_ unpaid \pid -> dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 3400000, 0, 0, ?)|] (pid, frozenTime)
+      -- Each unpaid project spent a third of the allowance; together they spent it all, so no new unpaid project starts afresh.
+      traverse (\pid -> runQueryEffect tr $ Projects.withinAIBudget pid) (unpaid <> [paidPid, stranger]) `shouldReturn` [False, False, False, True, True]
+
+    it "mcpLlmTimeout_escapesAiBudget_cancelledCallStillCounts" \tr -> do
+      let unanswered = interpose @ELLM.LLM \_ -> \case
+            ELLM.CallAgenticChat{} -> liftIO (threadDelay 20_000_000) $> Left "late"
+            ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
+            ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+      -- MCP cancels a composite tool at its timeout, after the request was sent: the call must still count.
+      timeout 3_000_000 (runTestBg frozenTime tr $ unanswered $ AI.runNlSearch testPid tr.trATCtx.config Nothing "show slow checkouts") >>= (`shouldSatisfy` isNothing)
+      dbOne @_ @Int tr [sql|SELECT COALESCE(sum(input_tokens), 0)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) >>= (`shouldSatisfy` (> 0))
+
   describe "Agent capabilities" do
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
@@ -3158,6 +3178,37 @@ spec = around withTestResources do
       for_ [11 .. 13] \n -> void $ dockAsk tr (\_ _ -> pass) (request n) ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/dashboards")
       -- Two turns run on this server, each job only a deferred fallback; the third is queued to run now.
       for_ [11 .. 13] \n -> dbOne tr [sql|SELECT job.run_at >= run.started_at + interval '10 minutes' FROM background_jobs job JOIN apis.ai_routine_runs run ON run.id::text = job.payload->'contents'->>1 WHERE job.payload->>'tag' = 'RunConversation' AND run.id = ?|] (Only $ request n) `shouldReturn` (n < 13)
+
+    it "viewerThreadDelete_cascadesRoutine_isRefused" \tr -> do
+      void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm "weekly-report")
+      convId <- dbOne tr [sql|SELECT conversation_id FROM apis.ai_routines WHERE project_id = ? AND template_key = 'weekly-report'|] (Only testPid)
+      let plain = UUIDId $ UUID.fromWords 0 0 95 1 :: UUIDId "conversation"
+          status = runAuthHandler tr . statusOf
+          stored = dbQuery @_ @(Int, Text, Int) tr [sql|SELECT (SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND conversation_id = ?), COALESCE((SELECT title FROM apis.ai_conversations WHERE project_id = ? AND conversation_id = ?), ''), (SELECT count(*)::int FROM projects.audit_log WHERE project_id = ? AND event = 'routine_deleted')|] (testPid, convId, testPid, convId, testPid)
+      dbExec tr [sql|INSERT INTO apis.ai_conversations (project_id, conversation_id, conversation_type) VALUES (?, ?, 'web')|] (testPid, plain)
+      before <- stored
+      setRole tr testPid PM.PView
+      -- A reader manages plain chats, but a routine's conversation only as its routine.
+      traverse status [void $ AIThreads.threadDeleteH testPid convId, void $ AIThreads.threadTitlePostH testPid convId $ AIThreads.TitleForm "Renamed", void $ AIThreads.threadDeleteH testPid plain] `shouldReturn` [403, 403, 200]
+      stored `shouldReturn` before
+      setRole tr testPid PM.PEdit
+      status (void $ AIThreads.threadDeleteH testPid convId) `shouldReturn` 200
+      map (\(routines, _, audits) -> (routines, audits)) <$> stored `shouldReturn` [(0, 1)]
+
+    it "dockResumeNow_unboundedFibers_browserAnswersShareTheTurnBound" \tr -> do
+      resumed <- newIORef (0 :: Int)
+      let request n = UUIDId $ UUID.fromWords 0 0 94 n :: UUIDId "ai_routine_run"
+          model :: Stub
+          model = agent (\h _ -> pure $ nextStep (toolResults h) [fn "read_page" []] "Read it.") . titled "Read page"
+      for_ [21 .. 23] \n -> dockAsk tr (\_ _ -> pass) (request n) ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/dashboards") >> dockRun tr model (request n)
+      for_ [21 .. 23] \n -> do
+        Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid (request n)
+        Just saved <- runQueryEffect tr $ Investigations.loadCheckpointFor $ Investigations.RunCheckpoint $ Investigations.RunTurn testPid run.conversationId (uid tr) (request n)
+        void $ call tr $ AIThreads.copilotBrowserPostH (\_ _ -> modifyIORef' resumed (+ 1)) testPid (request n) saved.revision $ formOf @AIThreads.BrowserAnswer "call=0&result=page"
+      threadDelay 300_000
+      -- Three parked runs already count as running, so each answer resumes through the job queue, now.
+      readIORef resumed `shouldReturn` 0
+      for_ [21 .. 23] \n -> dbOne tr [sql|SELECT min(job.run_at) < run.started_at + interval '60 seconds' FROM background_jobs job JOIN apis.ai_routine_runs run ON run.id::text = job.payload->'contents'->>1 WHERE job.payload->>'tag' = 'RunConversation' AND run.id = ? GROUP BY run.started_at|] (Only $ request n) `shouldReturn` True
 
     it "observeTurn_unofferedClick_isNotDispatchedToBrowser" \tr -> do
       prompts <- newIORef []
