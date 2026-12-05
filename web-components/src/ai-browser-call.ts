@@ -5,6 +5,8 @@
 const CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=switch]';
 // The assistant's own chrome is not part of the page it is asked about.
 const OUTSIDE = '#ai-dock, #cmd-palette-backdrop';
+// Deletions and confirmations a person must give stay theirs: such controls get no ref to click or fill.
+const HUMAN_ONLY = '[hx-delete], [data-hx-delete], [data-human-confirm]';
 const LIMIT = 8000;
 
 const visible = (el: Element) => !el.closest(OUTSIDE) && el.getClientRects().length > 0;
@@ -19,7 +21,7 @@ export function snapshot(): string {
   const lines = [`URL: ${location.pathname}${location.search}`, `Title: ${document.title}`];
   document.querySelectorAll<HTMLElement>('h1, h2, h3').forEach(h => visible(h) && label(h) && lines.push(`${h.tagName.toLowerCase()} ${label(h)}`));
   document.querySelectorAll<HTMLElement>(CONTROLS).forEach(el => {
-    if (!visible(el) || (el as HTMLButtonElement).disabled) return;
+    if (!visible(el) || (el as HTMLButtonElement).disabled || el.closest(HUMAN_ONLY)) return;
     const ref = `r${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
     el.dataset.aiRef = ref;
     const input = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? el : null;

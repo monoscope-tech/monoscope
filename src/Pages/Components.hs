@@ -979,7 +979,7 @@ dangerAction_ dialogId icon label title description confirmAttrs confirmText = d
       p_ [class_ "text-sm text-textWeak"] $ toHtml description
     div_ [class_ "flex justify-end gap-2 mt-6"] do
       button_ [type_ "button", class_ "btn btn-sm btn-ghost", [__|on click call (closest <dialog/>).close()|]] "Cancel"
-      button_ ([type_ "button", class_ "btn btn-sm bg-fillError-strong text-white hover:opacity-90"] <> confirmAttrs) $ toHtml confirmText
+      button_ ([type_ "button", data_ "human-confirm" "", class_ "btn btn-sm bg-fillError-strong text-white hover:opacity-90"] <> confirmAttrs) $ toHtml confirmText
 
 
 -- | Error-bordered settings row with title, description, and trailing destructive control.

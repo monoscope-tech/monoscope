@@ -106,6 +106,7 @@ module Models.Projects.Projects (
   AIUsageTotals (..),
   AIUsageSource (..),
   recordAIUsage,
+  meteredAI,
   getAIUsageTotals,
   aiDailyTokenCap,
   withinAIBudget,
@@ -1175,19 +1176,33 @@ data AIUsageTotals = AIUsageTotals
   deriving anyclass (HI.DecodeRow)
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
 
-recordAIUsage :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> AIUsageTotals -> Eff es ()
+recordAIUsage :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> AIUsageTotals -> Eff es Int64
 recordAIUsage pid model source usage = do
   at <- currentTime
-  EHasql.interpExecute_
+  EHasql.interpScalar
     [HI.sql|
       INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
       VALUES (#{pid}, #{model}, #{source}, #{usage.inputTokens}, #{usage.outputTokens}, #{usage.costMicrousd}, #{at})
+      RETURNING id
     |]
+
+
+-- | An operator-key LLM call for @pid@, or Nothing when 'withinAIBudget' refuses it. The @estimate@d
+-- input tokens are recorded, unpriced, before the call, so a call cancelled or failed once sent still
+-- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
+meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
+meteredAI pid model source estimate usage call =
+  withinAIBudget pid >>= bool (pure Nothing) do
+    reserved <- recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+    result <- call
+    for_ (usage <$> result) \u ->
+      EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
+    pure $ Just result
 
 
 -- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
@@ -1200,15 +1215,20 @@ aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
 aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
 
 
--- | Whether @pid@ may make another operator-key LLM call: checked before the call, as 'recordAIUsage' meters after it.
+-- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
+-- other unpaid project its admins administer, so creating more of them does not multiply it.
 withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
 withinAIBudget pid = do
   since <- addUTCTime (-nominalDay) <$> currentTime
-  usage <-
-    EHasql.interpOne
-      [HI.sql| SELECT p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
-        FROM projects.projects p WHERE p.id = #{pid} |]
-  pure $ any (\(plan, used) -> all (used <) $ aiDailyTokenCap pid $ parsePlan plan) usage
+  projects <-
+    EHasql.interp
+      [HI.sql| SELECT p.id, p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
+        FROM projects.projects p
+        WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.deleted_at IS NULL AND p.id IN (
+          SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
+          WHERE own.project_id = #{pid} AND own.permission = 'admin' AND sibling.permission = 'admin' AND own.deleted_at IS NULL AND sibling.deleted_at IS NULL)) |]
+  let used = sum [spent | (p, plan, spent) <- projects, p == pid || not (isPaidPlan $ parsePlan plan)]
+  pure $ any (\(p, plan, _) -> p == pid && all (used <) (aiDailyTokenCap pid $ parsePlan plan)) projects
 
 
 getAIUsageTotals :: DB es => ProjectId -> UTCTime -> UTCTime -> Eff es AIUsageTotals
