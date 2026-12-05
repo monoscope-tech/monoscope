@@ -25,7 +25,7 @@ import Deriving.Aeson qualified as DAE
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
-import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Clock (getMonotonicTime, getMonotonicTimeNSec)
 import GHC.Conc (getNumProcessors)
 import GHC.TypeLits (Symbol)
 import Network.HTTP.Client.TLS qualified as TLS
@@ -236,7 +236,8 @@ data Request = Request {projectId :: ProjectId, repository :: Repository, base :
 data Options = Options {cacheDir :: FilePath, image :: Text, bridge :: FilePath, script :: FilePath, dependencyArchive :: Maybe FilePath, remote :: Maybe FilePath}
 
 
-data Operation = Lookup | Prepare FilePath | Archive | Restore
+-- | 'Prepare' builds within its budget in seconds, slot wait included.
+data Operation = Lookup | Prepare FilePath Int | Archive | Restore
 
 
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
@@ -391,8 +392,10 @@ data Prepared = Prepared {manifest :: Manifest, path :: FilePath, outcome :: Out
 
 
 -- | How a checkpoint reached this host: already here, restored from object storage, or built here.
--- A build carries why a configured restore did not supply it.
-data Outcome = Cached | Restored | Built Start (Maybe Text)
+-- A build carries why a configured restore did not supply it. An unfinished build ran out of time:
+-- its progress becomes the repository's latest build, which the next build resumes from, and it
+-- counts how many builds in a row ran out.
+data Outcome = Cached | Restored | Built Start (Maybe Text) | Unfinished Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
@@ -798,16 +801,18 @@ runWorkspaceReal = interpret $ \env -> \case
       withOwner request.ownerPid $ prune RetainUnarchived options request
     pure $ case outcome of Right (Just result) -> Right result; _ -> Left "Checkpoint pruning could not complete"
   RunWorkspace options operation requestFile -> liftIO do
-    let budget = case operation of Prepare{} -> buildSeconds; (Lookup; Archive; Restore) -> 420
+    let budget = case operation of Prepare _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
     outcome <- tryAny $ Timeout.timeout (budget * 1000000) do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ case operation of
         Lookup -> do
           root <- canonicalizePath options.cacheDir
           withProjectLock root request.projectId $ lookupWorkspace options operation request
-        Prepare{} ->
-          lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) ->
-            fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored) -> prepared) <$> lookupWorkspace options operation request
+        Prepare checkout seconds -> do
+          started <- getMonotonicTime
+          lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) -> do
+            left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
+            fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare checkout left) request
         (Archive; Restore) -> lookupWorkspace options operation request
     pure $ case outcome of
       Right (Just prepared) -> Right prepared
@@ -1406,6 +1411,7 @@ lineagePointer identity = projectPrefix identity.projectId <> "latest-" <> linea
 
 lookupWorkspace :: Options -> Operation -> Request -> IO (Maybe Prepared)
 lookupWorkspace options operation request = do
+  begun <- getMonotonicTime
   scriptBytes <- readBounded options.script (4 * 65536)
   scriptText <- either (const invalid) pure $ decodeUtf8' scriptBytes
   ensure $ T.length scriptText <= 65536 && not (T.null $ T.strip scriptText)
@@ -1427,6 +1433,8 @@ lookupWorkspace options operation request = do
         locked :: IO a -> IO a
         locked = withProjectLock root request.projectId
         latestPointer = parent </> ("latest-" <> toString (lineage identity) <> ".json")
+        -- The lineage's one unfinished build, until a build of it finishes; it is not any base's workspace.
+        partial = parent </> ("partial-" <> toString (lineage identity))
         -- The lineage's latest build at another base. Missing, evicted or mismatched means a cold
         -- start; restoring verifies the copied disk's hash.
         ancestorSnapshot =
@@ -1489,7 +1497,7 @@ lookupWorkspace options operation request = do
       Restore -> locked load >>= maybe (restoreFrom identity request.expectedCheckpoint =<< remoteFile) (pure . Just)
       -- The build runs outside the project lock, so this tenant's other reviews keep looking up and
       -- leasing while it compiles; only publication is locked, and a build that lost the race is discarded.
-      Prepare checkout -> do
+      Prepare checkout seconds -> do
         ensure $ isAbsolute checkout
         cleanCheckout <- canonicalizePath checkout
         saved <- locked load
@@ -1543,7 +1551,11 @@ lookupWorkspace options operation request = do
                   ensure $ actual == expected.sha256
                 writeFileBS (source </> "prepare.sh") scriptBytes
                 copy (source </> "prepare.sh") "/run/monoscope-prepare.sh"
-                void $ execute (Just "/workspace") True $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
+                -- The script stops with a fifth of the budget left, enough to checkpoint and publish what it built.
+                remaining <- (\now -> max 30 $ seconds - ceiling (now - begun) - seconds `div` 5) <$> getMonotonicTime
+                ran <- rpc @Execution $ Execute $ GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") True
+                let unfinished = ran.exitCode `elem` [124, 137]
+                unless (ran.exitCode == 0 || unfinished) $ throwIO $ userError $ "prepare.sh exited " <> show ran.exitCode <> ": " <> toString (T.takeEnd 2000 ran.stdout)
                 revision <- guestGit ["rev-parse", "HEAD"]
                 after <- sourceHash
                 ensure $ revision == baseText && before == after
@@ -1554,21 +1566,31 @@ lookupWorkspace options operation request = do
                 let manifest = Manifest 1 identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
                 Posix.setFileMode (temporary </> "manifest.json") 0o600
+                resumes <- if unfinished then maybe 1 (+ 1) . rightToMaybe <$> tryAny (decode @Int =<< readBounded (partial </> "resumes") 64) else pure 0
+                when unfinished $ writeFileLBS (temporary </> "resumes") $ AE.encode resumes
                 traverse_ sync [temporary </> "baseline.qcow2", temporary </> "manifest.json", temporary]
                 result <- locked do
                   published <- load
                   case published of
                     Just _ -> pure published
-                    Nothing -> do
-                      renameDirectory temporary directory
-                      sync parent
-                      publish latestPointer $ takeFileName directory
-                      let miss = restored >>= either (Just . toText . displayException) (const Nothing)
-                      fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
+                    Nothing
+                      | unfinished -> do
+                          removePathForcibly partial
+                          renameDirectory temporary partial
+                          sync parent
+                          publish latestPointer $ takeFileName partial
+                          pure $ Just $ Prepared manifest (partial </> "baseline.qcow2") (Unfinished resumes)
+                      | otherwise -> do
+                          renameDirectory temporary directory
+                          removePathForcibly partial
+                          sync parent
+                          publish latestPointer $ takeFileName directory
+                          let miss = restored >>= either (Just . toText . displayException) (const Nothing)
+                          fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
                 -- A fresh build is archived where storage is configured, so another node restores it or starts warm from it.
                 for_ ((,) <$> options.remote <*> result) \(remote', prepared) -> case prepared.outcome of
                   Built{} -> void $ locked $ transfer root identity Upload remote' \remote prefix connection -> uploadCheckpoint remote prefix connection prepared
-                  (Cached; Restored) -> pass
+                  (Cached; Restored; Unfinished _) -> pass
                 pure result
   where
     loadWorkspace :: Identity -> Image -> FilePath -> (FilePath -> IO CheckpointData) -> IO (Maybe Prepared)
