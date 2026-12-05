@@ -150,7 +150,7 @@ import System.Logging qualified as Log
 import System.Posix.Process (getProcessID)
 import System.Posix.Unistd (SystemID (nodeName), getSystemID)
 import System.Random (randomRIO)
-import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
+import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, cronCheckin, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
@@ -256,7 +256,7 @@ processBackgroundJobWithTools :: Maybe AI.ProjectTools -> Config.AuthContext -> 
 processBackgroundJobWithTools projectTools authCtx bgJob =
   case bgJob of
     GenerateOtelFacetsBatch pids timestamp -> generateOtelFacetsBatch pids timestamp
-    DashboardsAutoProvision scheduledTime -> autoProvisionDashboards scheduledTime
+    DashboardsAutoProvision scheduledTime -> cronCheckin "dashboards-auto-provision" $ autoProvisionDashboards scheduledTime
     NewAnomaly{projectId, anomalyType, targetHashes} -> newAnomalyJob projectId anomalyType (V.fromList targetHashes)
     InviteUserToProject userId projectId reciever projectTitle' ->
       whenJustM (Projects.userById userId) \user -> do
@@ -312,8 +312,8 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           Log.logInfo
             "ErrorAssigned: skipped, project/error/assignee no longer exists"
             (AE.object ["project_id" AE..= pid.toText, "error_id" AE..= show @Text errId.unErrorPatternId, "has_project" AE..= isJust projectM, "has_error" AE..= isJust errM, "has_user" AE..= isJust userM])
-    DailyJob -> runDailyJobScheduling authCtx
-    HourlyJob scheduledTime hour -> unlessStale scheduledTime (2 * 3600) $ runHourlyJob scheduledTime hour
+    DailyJob -> cronCheckin "daily-job" $ runDailyJobScheduling authCtx
+    HourlyJob scheduledTime hour -> unlessStale scheduledTime (2 * 3600) $ cronCheckin "hourly-job" $ runHourlyJob scheduledTime hour
     -- Hourly and daily ticks both enqueue this at 00:00; two concurrent runs would read the same
     -- watermark and record (and bill) the window twice, so one run per project at a time.
     ReportUsage pid ->
@@ -2702,7 +2702,7 @@ runSchemaFlusherFiber logger ctx tp
 
 runWorkspaceMaintenanceTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspaceMaintenance \config -> forever do
-  inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" do
+  inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" $ cronCheckin "workspace-maintenance" do
     Workspace.maintainWorkspaces config >>= \case
       Left message -> Log.logAttention "Workspace maintenance failed" message
       Right report ->
@@ -2716,7 +2716,7 @@ runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspa
 runReviewWorkerHeartbeat :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runReviewWorkerHeartbeat logger ctx tp =
   Workspace.hostSlots >>= \slots -> when (slots.agents > 0) $ forever do
-    inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
+    inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ cronCheckin "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
     threadDelay 60_000_000
 
 
@@ -2726,7 +2726,7 @@ runReviewWorkerHeartbeat logger ctx tp =
 runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runErrorDecayFiber logger ctx tp = forever $ do
   threadDelay 60_000_000
-  inRootSpan tp "error-decay" $ runBackground logger ctx tp $ do
+  inRootSpan tp "error-decay" $ runBackground logger ctx tp $ cronCheckin "error-decay" do
     now <- Time.currentTime
     projects <- Projects.activeNonOnboardingProjectIds
     tryStep "propagateMergedCountsBatch" $ void $ ErrorPatterns.propagateMergedCountsBatch projects
