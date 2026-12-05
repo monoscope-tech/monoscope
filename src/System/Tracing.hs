@@ -7,6 +7,7 @@ module System.Tracing (
   withSpan_,
   addEvent,
   addAttribute,
+  cronCheckin,
   setStatus,
   SpanStatus (..),
   SpanKind (..),
@@ -121,6 +122,14 @@ forkWithCtx scope action = do
       (liftIO $ Context.attachContext ctx)
       (liftIO . Context.detachContext)
       (const action)
+
+
+-- | Run @action@ as a check-in for the Monoscope cron monitor with @slug@: a @cron.checkin@ span
+-- whose @monitor.status@ is error when @action@ throws, so a stopped fiber or a failing job opens a cron issue.
+cronCheckin :: (IOE :> es, Tracing :> es) => Text -> Eff es a -> Eff es a
+cronCheckin slug action = withSpan "cron.checkin" [("monitor.slug", OA.toAttribute slug)] \sp -> do
+  let status = addAttribute sp "monitor.status" . OA.toAttribute @Text
+  (action `withException` \(_ :: SomeException) -> status "error") <* status "ok"
 
 
 -- | Run @act@ as the root span of a new trace. Long-lived fibers are themselves
