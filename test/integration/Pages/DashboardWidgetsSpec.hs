@@ -870,8 +870,14 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     ingestTrace tr theirs "GET /literal-table" frozenTime
     let literal = "SELECT count(*)::double precision FROM 'otel_logs_and_spans' WHERE project_id = '" <> other.toText <> "'"
     (\md -> (isJust md.error, md.dataFloat)) <$> sqlChart tr (Just Hasql.SqlTimefusion) Charts.DTFloat literal [] `shouldReturn` (True, Nothing)
-    map (isLeft . LogQueries.scopeUserSql False testPid) ["SELECT 1 FROM otel_metrics m, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics JOIN ('otel_logs_and_spans') ON TRUE", "SELECT 1 FROM public.'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 2 FROM 'otel_metrics') s"] `shouldBe` replicate 4 True
-    map (isRight . LogQueries.scopeUserSql False testPid) ["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)"] `shouldBe` replicate 3 True
+    -- sqlScope_quotedKeywordAlias_keepsFromListOpen: a quoted alias spelled like a clause keyword
+    -- ended the FROM list, so the literal after its comma read the other project's rows.
+    mine <- createTestAPIKey tr testPid "literal-table-own"
+    ingestMetric tr mine [] [] "literal.table.alias" 1 frozenTime
+    let aliased = "SELECT count(*)::double precision FROM otel_metrics \"where\", 'otel_logs_and_spans' s WHERE s.project_id = '" <> other.toText <> "'"
+    (\md -> (isJust md.error, md.dataFloat)) <$> sqlChart tr (Just Hasql.SqlTimefusion) Charts.DTFloat aliased [] `shouldReturn` (True, Nothing)
+    map (isLeft . LogQueries.scopeUserSql False testPid) ["SELECT 1 FROM otel_metrics m, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics JOIN ('otel_logs_and_spans') ON TRUE", "SELECT 1 FROM public.'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 2 FROM 'otel_metrics') s", "SELECT 1 FROM otel_metrics \"select\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, otel_logs_and_spans \"Group\", 'otel_metrics'", "SELECT 1 FROM otel_metrics AS where, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics values, 'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 1) \"order\" JOIN otel_metrics ON TRUE, 'otel_logs_and_spans'"] `shouldBe` replicate 9 True
+    map (isRight . LogQueries.scopeUserSql False testPid) ["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)", "SELECT \"where\".name, 'x' FROM otel_metrics \"where\" WHERE \"where\".name = 'y' ORDER BY 1", "SELECT \"order\", 'a' FROM otel_metrics GROUP BY 1, 2"] `shouldBe` replicate 5 True
 
     dbExec tr "CREATE SEQUENCE spec_readonly_probe" ()
     isJust . (.error) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat "SELECT setval('spec_readonly_probe', 42)::double precision" [] `shouldReturn` True

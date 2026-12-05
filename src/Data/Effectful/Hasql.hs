@@ -16,6 +16,7 @@ module Data.Effectful.Hasql (
   isLockTimeout,
   isUniqueViolation,
   runHasqlPool,
+  slotTimefusion,
   use,
   statement,
   transaction,
@@ -48,7 +49,8 @@ module Data.Effectful.Hasql (
   runHasqlPoolSynced,
 ) where
 
-import Control.Exception (ErrorCall (..))
+import Control.Concurrent.QSem (QSem, signalQSem, waitQSem)
+import Control.Exception (ErrorCall (..), bracket_)
 import Control.Exception.Annotated qualified as Ann
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
@@ -61,9 +63,9 @@ import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
-import Effectful.Dispatch.Dynamic (interpret, send)
+import Effectful.Dispatch.Dynamic (interpose, interpret, send)
 import Effectful.Exception qualified as EE
-import Effectful.Labeled (Labeled, labeled)
+import Effectful.Labeled (Labeled (..), labeled)
 import Effectful.Log (Log)
 import Effectful.Time (Time (..))
 import GHC.Clock (getMonotonicTime)
@@ -299,12 +301,22 @@ isUniqueViolation = (== Just "23505") . serverErrorCode
 -- pool checkout, so a 20 ms lookup that waited 1.5 s for a connection read as a 1.5 s slow
 -- query (#803) with nothing to tell the two apart.
 runHasqlPool :: IOE :> es => TracedPool -> Eff (Hasql ': es) a -> Eff es a
-runHasqlPool pool = interpret \_ -> \case
+runHasqlPool pool = interpret \_ -> liftIO . onPool pool
+
+
+-- | Every TimeFusion statement of @act@ holds a permit of @slots@ while it runs on @pool@. It runs
+-- here rather than passing on to an enclosing handler, so a nested call never takes a second permit.
+slotTimefusion :: (IOE :> es, Labeled "timefusion" Hasql :> es) => QSem -> TracedPool -> Eff es a -> Eff es a
+slotTimefusion slots pool = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> liftIO $ bracket_ (waitQSem slots) (signalQSem slots) (onPool pool op)
+
+
+onPool :: TracedPool -> Hasql m a -> IO a
+onPool pool = \case
   UseSession s -> waited \pre -> OHasql.use pool (pre *> s)
   UseStatement xs p st -> waited \pre -> uncurry (OHasql.useSession pool) ((<> xs) <$> statementSpan pool st) (pre *> Session.statement p st)
   UseLabeledSession n xs s -> waited \pre -> OHasql.useSession pool n xs (pre *> s)
   where
-    waited run = liftIO do
+    waited run = do
       start <- getMonotonicTime
       run $ liftIO do
         acquired <- getMonotonicTime

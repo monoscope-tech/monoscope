@@ -308,6 +308,14 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- >>> map (isRight . scopeUserSql False pid) (["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)"] :: [Text])
 -- [True,True,True]
 --
+-- A quoted keyword, or one after AS, is an alias and keeps the FROM list open; VALUES is a
+-- clause only straight after a parenthesis:
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 FROM otel_metrics \"where\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics \"select\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, otel_logs_and_spans \"Group\", 'otel_metrics'", "SELECT 1 FROM otel_metrics AS where, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics values, 'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 1) \"order\" JOIN otel_metrics ON TRUE, 'otel_logs_and_spans'"] :: [Text])
+-- [True,True,True,True,True,True]
+-- >>> map (isRight . scopeUserSql False pid) (["SELECT \"where\".name, 'x' FROM otel_metrics \"where\" WHERE \"where\".name = 'y' ORDER BY 1", "SELECT \"order\", 'a' FROM otel_metrics GROUP BY 1, 2"] :: [Text])
+-- [True,True]
+--
 -- Sleeping only holds a connection every tenant shares.
 --
 -- >>> isLeft (scopeUserSql False pid "SELECT 1 FROM pg_sleep(600)")
@@ -358,7 +366,8 @@ scopeUserSql postgres pid sql = do
   Relude.when (any (\case SqlComment nested _ -> nested; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
-  Relude.when (literalTable (one (False, False)) Nothing $ filter (not . blank) toks) $ Left "A table name cannot be a string literal"
+  let code = filter (not . blank) toks
+  Relude.when (literalTable (one (False, False)) Nothing $ zip (zipWith keyword (Nothing : map Just code) code) code) $ Left "A table name cannot be a string literal"
   -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
   -- TimeFusion simple-protocol path is refused), and no data-modifying verb anywhere (catches
   -- WITH x AS (…) DELETE and SELECT … INTO). Leading-only rejection keeps GROUP BY ROLLUP legal.
@@ -388,23 +397,29 @@ scopeUserSql postgres pid sql = do
       (SqlName ["u"] _, SqlOther '&') -> True
       (SqlOther '$', _) -> True
       _ -> False
+    bare = \case SqlName [k] raw | T.all (/= '"') raw -> Just k; _ -> Nothing
+    -- A quoted word, or any word straight after AS, is a name: as a keyword, the alias in
+    -- @FROM t "where", 'x'@ ended the FROM list and let @'x'@ through as a value.
+    keyword prev t = bare t <* guard ((bare =<< prev) /= Just "as")
     -- Scopes nest by parenthesis as (opened by a SELECT, inside a FROM list).
     literalTable scopes@((query, inFrom) :| outer) prev = \case
       [] -> False
-      t : rest ->
+      t@(k, tok) : rest ->
         let lead = case prev of
-              Just (SqlName [k] _) -> (k == "from" && query) || k `elem` ["join", "lateral", "only", "table"]
-              Just (SqlOther c) -> c == '.' || (c `elem` [',', '('] && inFrom)
+              Just (Just p, _) -> (p == "from" && query) || p `elem` ["join", "lateral", "only", "table"]
+              Just (_, SqlOther c) -> c == '.' || (c `elem` [',', '('] && inFrom)
               _ -> False
             next s = literalTable s (Just t) rest
-         in case t of
-              SqlLit _ -> lead || next scopes
-              SqlOther '(' -> next ((False, lead) :| toList scopes)
-              SqlOther ')' -> next (fromMaybe scopes (nonEmpty outer))
-              SqlName [k] _
-                | k == "select" -> next ((True, False) :| outer)
-                | k `elem` ["from", "join"] -> next ((query, query || k == "join") :| outer)
-                | k `elem` ["where", "group", "having", "order", "limit", "offset", "window", "union", "intersect", "except", "values", "qualify", "fetch"] -> next ((query, False) :| outer)
+         in case (k, tok) of
+              (_, SqlLit _) -> lead || next scopes
+              (_, SqlOther '(') -> next ((False, lead) :| toList scopes)
+              (_, SqlOther ')') -> next (fromMaybe scopes (nonEmpty outer))
+              (Just "select", _) -> next ((True, False) :| outer)
+              (Just w, _)
+                | w `elem` ["from", "join"] -> next ((query, query || w == "join") :| outer)
+                | w `elem` ["where", "group", "having", "order", "limit", "offset", "window", "union", "intersect", "except", "qualify", "fetch"] -> next ((query, False) :| outer)
+                -- VALUES is no reserved word, so elsewhere it can be a table alias.
+                | w == "values", Just (_, SqlOther '(') <- prev -> next ((query, False) :| outer)
               _ -> next scopes
     alias t = bool t ("tenant_" <> T.replace "." "_" t) ("." `T.isInfixOf` t)
     schemas = ["apis", "monitors", "projects", "telemetry", "tests", "users", "public", "information_schema"]

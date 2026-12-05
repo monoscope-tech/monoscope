@@ -1908,7 +1908,7 @@ spec = around withTestResources do
           bot t = runTestBg frozenTime t $ agent (\_ _ -> pure $ said widgets) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) t.trATCtx.config AI.ServiceAccess testPid "Show logs" (pure Nothing)
       void $ tool tr "run_query" "name != null"
       bot tr >>= (`shouldSatisfy` isRight)
-      sequence [void <$> timeout 1_000_000 (tool starved "run_query" "name != null"), void <$> timeout 1_000_000 (tool starved "run_sql_query" "SELECT 1"), void <$> timeout 1_000_000 (bot starved)] `shouldReturn` [Nothing, Nothing, Nothing]
+      sequence [void <$> timeout 1_000_000 (tool starved "run_query" "name != null"), void <$> timeout 1_000_000 (tool starved "run_sql_query" ("SELECT count(*) FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "'")), void <$> timeout 1_000_000 (bot starved)] `shouldReturn` [Nothing, Nothing, Nothing]
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
       let setup config = Eff.runEff (Time.runTime $ AI.agenticSetup config "any query" "model") <&> \(system, _, params) -> (system.content, toolNames params)

@@ -5,12 +5,18 @@ import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
+import Data.Text.Display (display)
 import Data.Time (addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Effectful.Error.Static (catchError)
 import Models.Apis.Uptime qualified as UptimeM
+import Models.Projects.Projects qualified as Projects
+import Network.HTTP.Types (hCookie)
+import Network.HTTP.Types qualified as H
+import Network.Wai qualified as Wai
+import Network.Wai.Test qualified as WT
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.AIThreads qualified as AIThreads
 import Pages.Charts.Charts qualified as Charts
@@ -22,12 +28,14 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
-import Pkg.Parser.Expr (Expr (And, FreeText), ToQueryText (toQText), pExpr)
+import Pkg.Parser.Expr (Expr (And, FreeText), Subject (..), ToQueryText (toQText), pExpr)
+import Pkg.Parser.Stats (AggFunction (Count), ArithOp (Add), ScalarExpr (SAgg, SArith))
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Servant qualified
 import System.Config qualified as Config
+import System.Server qualified as Server
 import System.Timeout (timeout)
 import Text.Megaparsec (parse)
 import Web.Auth qualified as Auth
@@ -103,6 +111,24 @@ spec = around withTestResources $ describe "Shared demo guest" do
     void $ events other
     (.error) <$> pgChart other `shouldReturn` Nothing
 
+  -- demoReads_takeTheDemoSlot_atEveryEntry: the slot wrapped chosen call sites, so the datapoint
+  -- counts, metric exemplars and the facets fallback ran caller-windowed aggregates on the shared
+  -- TimeFusion pool without one, for the anonymous guest and signed-in visitors alike.
+  it "demoReads_takeTheDemoSlot_atEveryEntry" \tr -> do
+    none <- newQSem 0
+    let app = Server.mkServer tr.trLogger tr.trATCtx{Config.demoReadSlots = none} tr.trTracerProvider
+        fetch hs path = timeout 1_000_000 $ H.statusCode . WT.simpleStatus <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestHeaders = hs} path)) app
+        demo = "/p/" <> UUID.toASCIIBytes testPid.unUUIDId
+        epoch = "?from=1970-01-01T00:00:00Z"
+    sequence
+      [ fetch [] (demo <> "/metrics/datapoints/counts" <> epoch)
+      , fetch [] (demo <> "/metrics/details/http.server.duration/exemplars" <> epoch)
+      , fetch [("X-Project-Id", UUID.toASCIIBytes testPid.unUUIDId)] ("/api/v1/facets" <> epoch <> "&field=name")
+      ]
+      `shouldReturn` [Nothing, Nothing, Nothing]
+    let member = [(hCookie, "monoscope_session=" <> UUID.toASCIIBytes (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId)]
+    traverse (fetch member . (demo <>) . (<> epoch)) ["/metrics/datapoints/counts", "/metrics/details/http.server.duration/exemplars"] `shouldReturn` [Nothing, Nothing]
+
   it "eventsQuery_kqlTake_staysWithinTheDemoRowCap" \tr -> do
     apiKey <- createTestAPIKey tr testPid "take-cap"
     service <- ("take-cap-" <>) . UUID.toText <$> UUIDV4.nextRandom
@@ -115,6 +141,12 @@ spec = around withTestResources $ describe "Shared demo guest" do
     let roundTrip q = toQText <$> parse pExpr "" q
     roundTrip "a == 1 AND (b != \"x\" OR c > 2)" `shouldBe` Right "a == 1 AND (b != \"x\" OR c > 2)"
     timeout 5_000_000 (evaluateWHNF $ T.length $ toQText $ foldl' And (FreeText "a") (replicate 199_999 (FreeText "a"))) `shouldReturn` Just (200_000 * 3 + 199_999 * 5)
+    -- summarizeArithmetic_longChain_rendersInLinearTime: summarize arithmetic kept the strict-Text pattern.
+    let chain n = foldl' (\l r -> SArith l Add r) count (replicate (n - 1) count)
+        count = SAgg (Count (Subject "*" "*" []) Nothing)
+        lengths n = (T.length (display (chain n)), T.length (toQText (chain n)))
+        linear f = f (lengths 1) + (f (lengths 2) - f (lengths 1)) * 199_999
+    timeout 5_000_000 (evaluateNF (lengths 200_000)) `shouldReturn` Just (linear fst, linear snd)
 
   it "eventsQuery_oversizedKql_isRefusedBeforeParse" \tr -> do
     refusal <- toBaseServantResponse tr $ catchError @Servant.ServerError (Log.queryEvents testPid (Just $ unwords $ replicate 50000 "a") (Just "1h") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing $> Nothing) (\_ err -> pure $ Just err)

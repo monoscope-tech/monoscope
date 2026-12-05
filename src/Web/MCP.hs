@@ -51,6 +51,7 @@ import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.LiveTail (RegisterError (QueryTooLong), maxQueryLength, registerErrorMessage)
 import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
@@ -320,6 +321,11 @@ callOpenApi _ b _
       -- Defensive: the registry filters /mcp out, but if a future change accidentally
       -- adds an OpenApiBinding pointing at it, fail fast instead of recursing.
       pure $ toolError "MCP endpoint cannot be invoked as a tool"
+-- The internal request skips Warp's request-line limit, so a tool's KQL is bounded here.
+callOpenApi _ _ args
+  | Just (AE.String q) <- KM.lookup "query" args
+  , T.length q > maxQueryLength =
+      pure $ toolError $ registerErrorMessage (QueryTooLong (T.length q))
 callOpenApi app b args = do
   let look k = KM.lookup (AK.fromText k) args
       p = foldl' (\acc k -> maybe acc (\v -> T.replace ("{" <> k <> "}") (toUriStr (jsonToText v)) acc) (look k)) b.path b.pathParams

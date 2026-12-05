@@ -74,6 +74,7 @@ import Data.Generics.Product (typed)
 import Data.List (lookup, partition)
 import Data.Set qualified as S
 import Data.Text qualified as T
+import Data.Text.Builder.Linear (fromText, runBuilder)
 import Data.Text.Display (Display, display, displayBuilder, displayPrec)
 import Pkg.Deriving (WrappedEnumSC (..))
 import Pkg.Parser.Expr (CmpOp (..), Expr (..), FieldKey (..), Parser, Subject (..), ToQueryText (..), Values (..), arrayColumns, defaultBinWidth, flattenedMetricsAttributes, knownFieldRoot, kqlTimespanToTimeBucket, metricsFieldUniverse, otelFieldUniverse, pExpr, pSubject, pValues, searchExpr, suggestFieldRoot, unsupportedTimespan)
@@ -142,17 +143,22 @@ arithOpText :: ArithOp -> Text
 arithOpText = \case Mul -> " * "; Div -> " / "; Add -> " + "; Sub -> " - "
 
 
+-- | Both renderers build once: appending strict 'Text' down a left-nested chain of N terms
+-- (@count() + count() + …@) copied its prefix at every level, O(N²).
 instance Display ScalarExpr where
   displayPrec p (SVal v) = displayPrec p v
   displayPrec _ (SAgg agg) = displayBuilder $ aggToSqlNoAlias agg
-  displayPrec _ (SArith l Div r) = displayBuilder $ "(" <> display l <> " / NULLIF(" <> display r <> ", 0))"
-  displayPrec _ (SArith l op r) = displayBuilder $ "(" <> display l <> arithOpText op <> display r <> ")"
+  displayPrec _ (SArith l Div r) = "(" <> displayPrec 0 l <> " / NULLIF(" <> displayPrec 0 r <> ", 0))"
+  displayPrec _ (SArith l op r) = "(" <> displayPrec 0 l <> fromText (arithOpText op) <> displayPrec 0 r <> ")"
 
 
 instance ToQueryText ScalarExpr where
-  toQText (SVal v) = toQText v
-  toQText (SAgg agg) = toQText agg
-  toQText (SArith l op r) = toQText l <> arithOpText op <> toQText r
+  toQText = runBuilder . go
+    where
+      go = \case
+        SVal v -> fromText (toQText v)
+        SAgg agg -> fromText (toQText agg)
+        SArith l op r -> go l <> fromText (arithOpText op) <> go r
 
 
 -- | SQL pattern for simple aggregations: fn((subject)::float)

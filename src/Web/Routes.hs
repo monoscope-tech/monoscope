@@ -87,7 +87,7 @@ import Servant.HTML.Lucid (HTML)
 import Servant.QueryParam.Server.Record ()
 import Servant.Server.Generic (AsServerT, genericServeTWithContext)
 import Servant.Server.Internal.ServerError (responseServerError)
-import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..))
+import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..), withDemoSlotEff)
 import System.Exit (ExitCode (..))
 import System.Logging qualified as Log
 import System.Process.Typed (byteStringInput, proc, readProcess, setEnv, setStdin)
@@ -297,7 +297,8 @@ server otlpTraces otlpLogs collectUsage runNow =
             Servant.hoistServerWithContext
               (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
               (Proxy @'[APItoolkitAuthContext])
-              (atAuthToBase sessionWithCookies)
+              -- The anonymous guest's reads take the demo slot wherever they are made.
+              (bool id (withDemoSlotEff Projects.demoProjectId) (Projects.isDemoGuest (getResponse sessionWithCookies).user) . atAuthToBase sessionWithCookies)
               (cookieProtectedServer projectTools runNow)
         }
 
@@ -308,8 +309,9 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
-apiV1ServerAs actor principal = ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
-  withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
+apiV1ServerAs actor principal =
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
+    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
 
 
 apiV1App :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> Servant.Application
@@ -510,11 +512,15 @@ cookieProtectedServer projectTools runNow =
     , deviceApprovePost = Auth.deviceApproveH . Just
     , -- Sub-route handlers
       projects = projectsServer
-    , logExplorer = logExplorerServer
+    , logExplorer = slotted (Proxy @LogExplorerRoutes) logExplorerServer
     , issues = issuesServer projectTools
     , monitors = monitorsServer
-    , traces = telemetryServer
+    , traces = slotted (Proxy @TelemetryRoutes) telemetryServer
     }
+  where
+    -- Signed-in visitors read the demo too, and only the guest's whole session is slotted.
+    slotted :: HasServer api '[APItoolkitAuthContext] => Proxy api -> (Projects.ProjectId -> ServerT api ATAuthCtx) -> Projects.ProjectId -> ServerT api ATAuthCtx
+    slotted api srv pid = hoistServerWithContext @_ @_ @ATAuthCtx @ATAuthCtx api (Proxy @'[APItoolkitAuthContext]) (withDemoSlotEff pid) (srv pid)
 
 
 logExplorerServer :: Projects.ProjectId -> Servant.ServerT LogExplorerRoutes ATAuthCtx

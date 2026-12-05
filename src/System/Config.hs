@@ -8,6 +8,7 @@ import Data.ByteString qualified as BS
 import Data.Cache (Cache, newCache)
 import Data.Char (isHexDigit)
 import Data.Default (Default (..))
+import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM (GenAIContentCapture)
 import Data.GeoIP2 qualified as GeoIP2
 import Data.IP qualified as IP
@@ -27,6 +28,7 @@ import Database.PostgreSQL.Simple.Migration qualified as Migrations
 import Effectful
 import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
+import Effectful.Labeled (Labeled)
 import Effectful.Reader.Static qualified as Reader
 import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
@@ -582,8 +584,12 @@ withDemoSlot ctx pid
   | otherwise = id
 
 
-withDemoSlotEff :: (IOE :> es, Reader.Reader AuthContext :> es) => Projects.ProjectId -> Eff es a -> Eff es a
-withDemoSlotEff pid act = Reader.ask >>= \ctx -> withDemoSlot ctx pid act
+-- | The demo's TimeFusion reads in @act@ take the demo slot one statement at a time, so a stream
+-- that reads after its handler returns is still bounded and nesting is free.
+withDemoSlotEff :: (IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Reader.Reader AuthContext :> es) => Projects.ProjectId -> Eff es a -> Eff es a
+withDemoSlotEff pid act
+  | pid == Projects.demoProjectId = Reader.ask @AuthContext >>= \ctx -> Hasql.slotTimefusion ctx.demoReadSlots ctx.hasqlTimefusionPool act
+  | otherwise = act
 
 
 -- | Managers for user-supplied destinations, refusing every address @refused@ matches:
