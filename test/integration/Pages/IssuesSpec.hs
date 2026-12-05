@@ -40,7 +40,7 @@ import Web.ApiTypes qualified as ApiT
 spec :: Spec
 spec = around withTestResources $ describe "Issues" do
   it "api change: discovered, acked, drifts, evidence degrades, groups by host, deep-links by hash and range" \tr -> do
-    processMessagesAndBackgroundJobs tr [(k, encMsg $ testRequestMsgs.reqMsg1 isoNow) | k <- ["m1", "m2", "m3", "m4"]]
+    processMessagesAndBackgroundJobs tr [(k, encMsg $ testRequestMsgs.reqMsg1 isoNow, Nothing) | k <- ["m1", "m2", "m3", "m4"]]
     runAnomalyJobs tr
     dbOne tr [sql| SELECT count(*)::int FROM apis.endpoints WHERE project_id=? |] (Only testPid) `shouldReturn` (1 :: Int)
     [iid] <- apiChangeIds tr
@@ -54,7 +54,7 @@ spec = around withTestResources $ describe "Issues" do
     map issueIdOf <$> listRows tr "Acknowledged" [] `shouldReturn` [iid]
 
     -- Field drift reaches the open issue: new fields, then type changes, never critical.
-    let drift path body = processMessagesAndBackgroundJobs tr [("drift", encMsg $ apiMsg path body)] >> runAnomalyJobs tr
+    let drift path body = processMessagesAndBackgroundJobs tr [("drift", encMsg $ apiMsg path body, Nothing)] >> runAnomalyJobs tr
         driftIssue = do
           h <- dbOne tr [sql| SELECT hash FROM apis.endpoints WHERE project_id=? AND url_path='/v1/drift' |] (Only testPid)
           i <- runTestBg frozenTime tr (Issues.selectIssueByHash testPid h (Issues.OpenOfType Issues.ApiChange)) >>= maybe (fail "no open drift issue") pure

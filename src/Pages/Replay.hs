@@ -97,10 +97,16 @@ instance AE.FromJSON ReplayPost where
 replayPostH :: Projects.ProjectId -> ReplayPost -> ATBaseCtx AE.Value
 replayPostH pid body = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
-  capped <- overFreeTierQuota <$> fetchProjectCache pid
+  cache <- fetchProjectCache pid
+  now <- Time.currentTime
   let messagePayload = AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
+  refusal <-
+    if
+      | overFreeTierQuota cache -> pure $ Just Projects.freeTierExceededMessage
+      | isJust cache.dailyLimit -> (\admitted -> Projects.freeTierReplayExceededMessage <$ guard (not admitted)) <$> Projects.admitFreeTierReplay now pid (BL.length $ AE.encode messagePayload)
+      | otherwise -> pure Nothing
   pubResult <- case ctx.config.rrwebTopics of
-    _ | capped -> Left ("rejected", Projects.freeTierExceededMessage) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
+    _ | Just msg <- refusal -> Left ("rejected", msg) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
     [] -> pure $ Left ("warning", "No rrweb pubsub topics configured")
     (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishJSONToKafka topicName messagePayload (HM.fromList [("eventType", "replay")]))
   pure $ AE.object $ ["sessionId" AE..= body.sessionId] <> case pubResult of
@@ -412,12 +418,19 @@ data MergeError
 
 -- | Stream one object to raw (optionally gzip-decompressed) bytes. Shared
 -- transport primitive for both the viewer decode path and the byte-level merge
--- path so fetch/decompress behaviour can't drift between them.
+-- path so fetch/decompress behaviour can't drift between them. A project's own
+-- bucket is tenant-operated, so inflating past the largest shard a merge seals
+-- (one budget plus one message) fails instead of filling the heap.
 fetchRawObject :: Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio BL.ByteString
 fetchRawObject bucket objKey gzipped = do
   src <- Minio.getObject bucket objKey Minio.defaultGetObjectOptions
   bs <- runConduit $ Minio.gorObjectStream src .| CC.sinkLazy
-  pure $ if gzipped then GZip.decompress bs else bs
+  let limit = shardSealBytes + fromIntegral maxReplayMessageBytes
+      inflated = BL.take (limit + 1) (GZip.decompress bs)
+  if
+    | not gzipped -> pure bs
+    | BL.length inflated > limit -> liftIO $ throwIO $ MergeDecodeFailed [(objKey, "inflates past " <> show limit <> " bytes")]
+    | otherwise -> pure inflated
 
 
 -- | Fetch one S3 object as raw decompressed bytes plus the first event's

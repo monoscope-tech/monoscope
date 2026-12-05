@@ -7,7 +7,7 @@ module Opentelemetry.IngestionSpec (spec) where
 import BackgroundJobs qualified
 import Control.Concurrent.STM (check, stateTVar)
 import Control.Exception (ErrorCall (..), evaluate)
-import Control.Lens ((%~), (.~), (?~))
+import Control.Lens ((%~), (.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AEL
@@ -439,6 +439,21 @@ spec = do
       claimed <- totalsIn backDated
       (received.events, received.metrics, claimed.events, claimed.metrics) `shouldBe` (1, 1, 0, 0)
 
+    -- usageMeter_eventTimestampOutsideReceiptBand_isBilled: the meter prunes on the sender's timestamp, so
+    -- an OTLP log dated past the band and a Pub/Sub message dated a year ahead were stored but never billed.
+    it "usageMeter_eventTimestampOutsideReceiptBand_isBilled" \tr -> do
+      unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
+      pid <- createTestProject tr "usage-out-of-band"
+      key <- createTestAPIKey tr pid "usage-out-of-band-key"
+      now <- getCurrentTime
+      ingestLog tr key "ancient log" (addUTCTime (-9 * 86400) now)
+      let future = toText $ formatTime defaultTimeLocale "%FT%T%QZ" $ addUTCTime (365 * 86400) frozenTime
+          msg = toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 future & AEL.key "project_id" .~ AE.toJSON pid
+      runTestBg frozenTime tr (processMessages [("future", msg, Just key)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["future"]) . fst)
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+      let eventsAround t = (.events) <$> runTestBg frozenTime tr (Telemetry.getUsageTotals pid (addUTCTime (-3600) t) (addUTCTime 3600 t))
+      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (1, 1)
+
     it "sessions: aggregated by session and user identity with a reconciled summary, sorted, filtered, expanded, replay-flagged, isolated per project" \tr -> do
       -- Sessions derive from user identity, so project-wide totals are only meaningful over a
       -- project of this example's own (TimeFusion is shared).
@@ -723,10 +738,11 @@ spec = do
 
     it "SDK request messages: acked, secrets redacted before storage, hashes and routes stamped at ingest, endpoints minted" \tr -> do
       pid <- createTestProject tr "sdk-request-messages"
+      key <- createTestAPIKey tr pid "sdk-request-messages-key"
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let scoped value = value & AEL.key "project_id" .~ AE.toJSON pid
           encoded = toStrict . AE.encode . Unsafe.fromJust . convert
-          process msgs = runTestBg frozenTime tr (processMessages [(a, m, Nothing) | (a, m) <- msgs] HM.empty)
+          process msgs = runTestBg frozenTime tr (processMessages [(a, m, Just key) | (a, m) <- msgs] HM.empty)
           acks msgs = process msgs >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
       -- Hashes once arrived only via the extraction worker's UPDATE, minting a duplicate row
       -- version per span in TimeFusion's merge-on-read store; rows carry them before any job runs.
@@ -763,14 +779,15 @@ spec = do
 
     -- pubsubMessage_keyOfOtherProject_isDropped: the body names the project, so any key holder could
     -- publish into another tenant. A message's x-api-key attribute must resolve to the project it names;
-    -- a message without one is still taken unless that project requires it.
+    -- a message without one is taken only by a project that opted out (pre-existing projects).
+    -- pubsub_legacyProjectIdUnboundToCredential_isRefused: new projects required no key by default.
     it "pubsubMessage_keyOfOtherProject_isDropped" \tr -> do
       (a, b) <- (,) <$> createTestProject tr "pubsub-bound-a" <*> createTestProject tr "pubsub-bound-b"
       -- Keys must be well-formed (48 base64 chars), or they are refused before any lookup.
       let apiKeyOf = T.justifyLeft 48 '0'
       for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
-      dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = true WHERE id = ? |] (Only b)
+      dbExec tr [sql| UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? |] (Only a)
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
           rows pid = telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid)
@@ -965,6 +982,20 @@ spec = do
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
 
+    -- kafka_oneUnresolvedKeyParksCobatchedTenantRecords: the public collector batches every sender into one
+    -- Kafka record, so a junk or read-only key beside a valid one withheld and parked the valid tenant's rows.
+    it "kafka_oneUnresolvedKeyParksCobatchedTenantRecords" \tr -> do
+      pid <- createTestProject tr "kafka-cobatched"
+      key <- createTestAPIKey tr pid "kafka-cobatched-key"
+      let readKey = T.justifyLeft 48 '0' "kafkaCobatchedRead"
+      dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix, key_scope) VALUES (gen_random_uuid(), ?, 'read', ?, 'read') |] (pid, readKey)
+      let resourcesOf other k = createOtelLogAtTime k ["cobatched beside " <> other] frozenTime ^. LSF.resourceLogs
+          cobatched other = encodeMessage $ createOtelLogAtTime key [] frozenTime & LSF.resourceLogs .~ resourcesOf other key <> resourcesOf other other
+      runTestBg frozenTime tr (OtlpServer.processList [("ack-junk", cobatched "no-such-project-key-cobatched"), ("ack-read", cobatched readKey)] logsAttrs)
+        >>= either (const $ fail "processList returned Left WriteFailure") (pure . second (map (\(a, _, r) -> (a, r))))
+        >>= (`shouldBe` (["ack-junk", "ack-read"], []))
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])
       let props =
@@ -1061,13 +1092,16 @@ spec = do
       let messages = [("source-ack", "poison bytes")]
           poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
           unavailable = K.KafkaBadSpecification "delivery unavailable"
-          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
-            $ runErrorNoCallStack @K.KafkaError
-            $ runMockProducer broker
-            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
-                FlushProducer | failFlush -> throwError unavailable
-                other -> passthrough handlerEnv other)
-            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          settle failFlush attrs outcome =
+            runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+              $ runErrorNoCallStack @K.KafkaError
+              $ runMockProducer broker
+              $ interpose @KafkaProducer
+                ( \handlerEnv operation -> case operation of
+                    FlushProducer | failFlush -> throwError unavailable
+                    other -> passthrough handlerEnv other
+                )
+              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)

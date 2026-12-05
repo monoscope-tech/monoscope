@@ -172,7 +172,14 @@ spec = around withTestResources do
     -- The signed subscription_created webhook already bound order 44's subscription to `other`.
     dbExec tr [sql|INSERT INTO apis.subscriptions (project_id, subscription_id, order_id, first_sub_id, product_name, user_email) VALUES (?, 74, 44, 7004, 'Pro', 'o@example.com') ON CONFLICT (subscription_id) DO UPDATE SET project_id = EXCLUDED.project_id|] (Only other.toText)
     pricing "44" `shouldReturn` Left CreateProject.SubscriptionBilledElsewhere
+    -- billing_pricingUpdateHUnboundOrderId_isRefused: a live order no project held yet was taken by
+    -- whichever admin posted its id first. It now needs this project's checkout or the buyer's email.
+    pricing "45" `shouldReturn` Left CreateProject.SubscriptionNotBound
     (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    dbExec tr [sql|INSERT INTO apis.subscriptions (project_id, subscription_id, order_id, first_sub_id, product_name, user_email) VALUES (?, 75, 45, 7005, 'Pro', 'buyer@example.com')|] (Only pid.toText)
+    pricing "45" >>= (`shouldSatisfy` isRight)
+    pricing "46" >>= (`shouldSatisfy` isRight)
+    (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
   it "redesigned quick-start onboarding saves name/region, creates verified uptime checks, and queues durable repo instrumentation" \tr0 -> do
@@ -866,8 +873,8 @@ spec = around withTestResources do
     ingestLog tr key "over the cap" frozenTime
     logCount tr pid `shouldReturn` 5
     -- Capped data is acked, not dead-lettered as unresolved (~10k capped messages/hour looped the
-    -- DLQ tiers, 2026-10-22). An unresolved key still is, as is a payload mixing one in, and zero
-    -- rows from a project that is not capped.
+    -- DLQ tiers, 2026-10-22). An unresolved key still is, as are zero rows from a project that is
+    -- not capped; a dead key mixed in beside a live one is dropped without holding the rest back.
     uncappedPid <- createTestProject tr "uncapped"
     uncappedKey <- createTestAPIKey tr uncappedPid "uncapped-key"
     let logs k = createOtelLogAtTime k ["capped?"] frozenTime
@@ -877,7 +884,7 @@ spec = around withTestResources do
         $ OtlpServer.processList
           [("capped-ack", encodeMessage $ logs key), ("unknown-ack", encodeMessage $ logs "no-such-key"), ("mixed-ack", encodeMessage mixed), ("empty-ack", encodeMessage $ createOtelLogAtTime uncappedKey [] frozenTime)]
           (HM.singleton "ce-type" "org.opentelemetry.otlp.logs.v1")
-    (acks, map (^. _1) poison) `shouldBe` (["capped-ack"], ["unknown-ack", "mixed-ack", "empty-ack"])
+    (acks, map (^. _1) poison) `shouldBe` (["capped-ack", "mixed-ack"], ["unknown-ack", "empty-ack"])
     Right body <- OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["rejected"] frozenTime)
     Right (res :: LS.ExportLogsServiceResponse) <- pure $ decodeMessage body
     (res ^. LSF.partialSuccess . LSF.rejectedLogRecords, "00:00 UTC" `T.isInfixOf` (res ^. LSF.partialSuccess . LSF.errorMessage)) `shouldBe` (1, True)
@@ -888,6 +895,13 @@ spec = around withTestResources do
     [capped, uncapped] <- traverse @[] replay [pid, uncappedPid]
     -- The uncapped one goes on to publish, which the test env can't: "warning", not "rejected".
     (field "status" capped, field "message" capped, field "status" uncapped) `shouldBe` (Just "rejected", Just (AE.String Projects.freeTierExceededMessage), Just "warning")
+    -- ingestBudget_replayIngestOutsideFreeTierBudget: the cap counted only events and metrics, so a free
+    -- project sending few events stored unbounded replays. Its replay bytes now have a daily cap of their own.
+    replayPid <- createTestProject tr "free-replays"
+    setBilling tr replayPid "Free" Nothing Nothing frozenTime
+    let large = AE.toJSON @[Text] [T.replicate (Projects.freeTierDailyReplayBytes `div` 2 + 1) "x"]
+    statuses <- replicateM 3 $ field "status" <$> toBaseServantResponse tr (Replay.replayPostH replayPid Replay.ReplayPost{events = large, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing})
+    statuses `shouldBe` [Just "warning", Just "warning", Just "rejected"]
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 

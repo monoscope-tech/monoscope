@@ -1628,9 +1628,10 @@ drainExtractionWorker TestResources{..} = do
       unless drained $ ExtractionWorker.withNextWork queue process >> drainQueue queue process
 
 
-processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString)] -> IO ()
+-- | Pub/Sub messages as (ack id, body, x-api-key attribute); a new project takes none without its key.
+processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString, Maybe Text)] -> IO ()
 processMessagesAndBackgroundJobs tr@TestResources{..} msgs = do
-  _ <- runTestBg frozenTime tr $ ProcessMessage.processMessages [(a, m, Nothing) | (a, m) <- msgs] HM.empty
+  _ <- runTestBg frozenTime tr $ ProcessMessage.processMessages msgs HM.empty
   drainExtractionWorker tr
   void $ runAllBackgroundJobs frozenTime trATCtx
 

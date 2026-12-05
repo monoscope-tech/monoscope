@@ -313,7 +313,8 @@ spec = around withTestResources do
     let stamp i = toText $ formatTime defaultTimeLocale "%FT%T%QZ" $ addUTCTime (negate $ fromIntegral i) now
         withPid = \case AE.Object o -> AE.Object $ KM.insert "project_id" (AE.String pid.toText) o; v -> v
         encoded mk i = toStrict $ AE.encode $ Unsafe.fromJust $ convert $ withPid $ mk (stamp i)
-    processMessagesAndBackgroundJobs tr $ concat [[("m1", encoded testRequestMsgs.reqMsg1 i), ("m2", encoded testRequestMsgs.reqMsg2 i)] | i <- [1 .. 100 :: Int]]
+    apiKey <- createTestAPIKey tr pid "api-catalog-key"
+    processMessagesAndBackgroundJobs tr $ concat [[("m1", encoded testRequestMsgs.reqMsg1 i, Just apiKey), ("m2", encoded testRequestMsgs.reqMsg2 i, Just apiKey)] | i <- [1 .. 100 :: Int]]
     dbQuery tr [sql| SELECT method, host, url_path, hash, outgoing FROM apis.endpoints WHERE project_id = ? ORDER BY url_path |] (Only pid)
       `shouldReturn` [("GET" :: Text, "172.31.29.11" :: Text, "/" :: Text, hashOf "172.31.29.11" "GET" "/", False), ("POST", "api.test.com", "/api/v1/user/login", hashOf "api.test.com" "POST" "/api/v1/user/login", False)]
     anomalyCounts tr pid `shouldReturn` (2, 2, 96, 96)

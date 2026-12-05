@@ -469,29 +469,41 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         !checked = [(ackId, raw, req, keys, allowed, invalidReason req) | (ackId, raw, req, keys, (allowed, _)) <- msgMeta]
         !invalidPoison = [(ackId, raw, err) | (ackId, raw, _, _, _, Just err) <- checked]
         !converted = [(ackId, raw, keys, allowed, convert fallbackTime projectCachesMap keyToIdMap req) | (ackId, raw, req, keys, allowed, Nothing) <- checked]
+        -- 'all capped []' holds, so a payload naming nothing is accounted for either way.
+        accounted recs pids = all (`HM.member` projectCachesMap) pids && (not (V.null recs) || all capped pids)
+        capped p = any overFreeTierQuota (HM.lookup p projectCachesMap)
         -- DLQ, never ack, a payload naming an unresolved project, or one converting to zero rows
         -- unless every project it names is capped (2026-07-27: an ack lost ~200k rows). A mixed
         -- payload goes whole, resolved rows included, so the unresolved part survives.
         !unresolved =
-          [ (ackId, raw, keys, allowed)
+          [ (ackId, raw, keys, allowed, recs)
           | (ackId, raw, keys, allowed, recs) <- converted
-          , let resolved = (<> allowed) <$> traverse (`HM.lookup` keyToIdMap) (V.toList keys)
-                -- 'all capped []' holds, so a payload naming nothing is accounted for either way.
-                accounted pids = all (`HM.member` projectCachesMap) pids && (not (V.null recs) || all capped pids)
-                capped p = any overFreeTierQuota (HM.lookup p projectCachesMap)
-          , maybe True (not . accounted) resolved
+          , maybe True (not . accounted recs . (<> allowed)) (traverse (`HM.lookup` keyToIdMap) (V.toList keys))
           ]
     -- Unresolved keys are re-read past 'projectKeyCache' (it caches misses): only a payload whose
     -- every identity is dead there gets the reason Pkg.Queue drops once the retry tiers run out.
     -- A failed read leaves it "unresolved project", so it still parks.
-    dead <- case hashNub [k | (_, _, keys, _) <- unresolved, k <- V.toList keys, not (HM.member k keyToIdMap)] of
+    dead <- case hashNub [k | (_, _, keys, _, _) <- unresolved, k <- V.toList keys, not (HM.member k keyToIdMap)] of
       [] -> pure HS.empty
       ks ->
         try @SomeException (ProjectApiKeys.deadApiKeys ks)
           >>= either (\e -> HS.empty <$ Log.logWarn "processList: dead api key lookup failed" (AE.object ["label" AE..= label, "error" AE..= show @Text e])) (pure . HS.fromList)
+    -- The public collector batches every sender into one record, so a dead key beside a live one
+    -- must not withhold the live tenant's rows: the converter already skips the dead resources.
+    let (!deadSkipped, !stillUnresolved) =
+          L.partition
+            ( \(_, _, keys, allowed, recs) ->
+                let live = mapMaybe (`HM.lookup` keyToIdMap) (V.toList keys) <> allowed
+                 in not (null live) && all (\k -> HM.member k keyToIdMap || HS.member k dead) keys && accounted recs live
+            )
+            unresolved
+    unless (null deadSkipped)
+      $ Log.logAttention
+        "processList: resources under a dead api key dropped from records written for their live co-tenants"
+        (AE.object ["label" AE..= label, "dropped_resources" AE..= sum [V.length (V.filter (`HS.member` dead) keys) | (_, _, keys, _, _) <- deadSkipped], "ack_ids" AE..= [a | (a, _, _, _, _) <- deadSkipped]])
     let !dropPoison =
           [ (ackId, raw, reason)
-          | (ackId, raw, keys, allowed) <- unresolved
+          | (ackId, raw, keys, allowed, _) <- stillUnresolved
           , let reason
                   | null allowed && not (V.null keys) && all (`HS.member` dead) keys = Telemetry.deadIdentityReason <> ": " <> T.intercalate ", " (V.toList keys)
                   | otherwise = "unresolved project: payload carried telemetry but did not resolve or convert"

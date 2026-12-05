@@ -3,6 +3,7 @@
 -- → the player's read path.
 module ReplaySpec (spec) where
 
+import Codec.Compression.GZip qualified as GZip
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteString qualified as BS
@@ -15,7 +16,11 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
+import Models.Projects.Projects qualified as Projects
+import Network.HTTP.Types (status200)
 import Network.Minio qualified as Minio
+import Network.Wai qualified as Wai
+import Network.Wai.Handler.Warp qualified as Warp
 import Pages.Replay (RawJson (..), ReplayManifest (..), ReplayPayload (..), ReplayPost (..), ReplaySegment (..), ReplaySessionResp (..), buildReplayManifest, claimMergeLease, compressAndMergeReplaySessions, concatRawJsonArrays, fetchReplaySession, fetchReplayShard, firstEventTimestampRaw, mergeReplaySession, migratedReplayKey, processReplayEvents, projectMinioConn, releaseMergeLease, replayObjectPrefix, replayPostH, replaySessionGetH, sessionFileKeys, splitReplayPayload)
 import Pkg.Metrics (wireTypeErrorsRef)
 import Pkg.Minio qualified as Storage
@@ -187,6 +192,26 @@ spec = around withTestResources do
 
   -- 2026-11 audit: legacy flat keys ("<sid>.json", "<sid>/…") carry no project segment, so naming
   -- another tenant's session id read its recording from the shared bucket.
+  -- ssrf_tenantManagerUncappedBody: a project's own S3 endpoint is tenant-operated, yet its object reads had
+  -- no size or time cap, so one answer made a replica shared by every tenant buffer and gunzip it whole.
+  it "ssrf_tenantManagerUncappedBody: an oversized or inflating object from a tenant's endpoint is refused" \tr -> do
+    pid <- createTestProject tr "replay-tenant-endpoint"
+    sid <- nextRandom
+    let bomb = GZip.compress (BL.replicate (200 * 1024 * 1024) 0)
+        headers = [("ETag", "\"x\""), ("Last-Modified", "Fri, 08 May 2026 00:00:00 GMT"), ("Content-Type", "application/octet-stream")]
+        serve req respond =
+          let body = case BS.takeWhileEnd (/= 47) (Wai.rawPathInfo req) of
+                "small.json" -> "[]"
+                name | ".gz" `BS.isSuffixOf` name -> bomb
+                _ -> BL.replicate (150 * 1024 * 1024) 0x20
+           in respond $ Wai.responseLBS status200 (("Content-Length", show $ BL.length body) : headers) body
+    Warp.testWithApplication (pure serve) \port -> do
+      _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
+      tenant <- projectOf tr pid
+      let shard name = runTestBg frozenTime tr (fetchReplayShard tenant sid (Just $ "rrweb/" <> pid.toText <> "/2026-05-08/" <> UUID.toText sid <> "/" <> name)) <&> \(RawJson raw) -> raw
+      shard "small.json" `shouldReturn` "[]"
+      for_ @[] ["shard-000000-1.json.gz", "events.json"] \name -> shard name `shouldThrow` anyException
+
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid
     other <- projectOf tr =<< createTestProject tr "replay-legacy-other"
