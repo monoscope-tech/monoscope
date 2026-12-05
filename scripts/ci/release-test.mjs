@@ -38,7 +38,7 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(join(repo, 'scripts/ci'), { recursive: true });
   copyFileSync(script, join(repo, 'scripts/ci/release.sh'));
-  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '', COSIGN_KEY: join(root, 'cosign.key') };
+  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', GITHUB_REF: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '', COSIGN_KEY: join(root, 'cosign.key') };
   git('init', '-q');
   git('config', 'user.email', 'test@example.com');
   git('config', 'user.name', 'test');
