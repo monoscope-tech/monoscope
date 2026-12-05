@@ -771,9 +771,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       Right (Just (Right ())) -> do
                         current <- Reviews.getRun run.id
                         case current of
-                          Just completed | completed.state == Reviews.Completed -> do
-                            Reviews.queueJoinedAsk run
-                            completeReview completed{Reviews.request = run.request} execution.id execution.startedAt
+                          -- Closing the routine run needs the run completed, so a joined ask requeues it afterwards.
+                          Just completed | completed.state == Reviews.Completed -> completeReview completed{Reviews.request = run.request} execution.id execution.startedAt >> Reviews.queueJoinedAsk run
                           _ -> whenM (Reviews.ownsRun lease) do
                             finish $ Issues.CancelledResult $ Just "The PR changed or review authorization was withdrawn before publication."
                             stopProgress run "The pull request changed or review authorization was withdrawn before publication."

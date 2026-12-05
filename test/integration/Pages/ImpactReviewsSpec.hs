@@ -3262,6 +3262,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
     (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
+    runQueryEffect tr $ Reviews.queueSetupRun True running
     replicateM_ 2 $ runQueryEffect tr $ Reviews.queueJoinedAsk running
     queued `shouldReturn` 3
     dbOne tr "SELECT state || coalesce(progress_comment_id::text, '') FROM projects.pr_review_runs WHERE id = ?" (Only asked.id) `shouldReturn` ("queued" :: Text)
@@ -3521,10 +3522,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     command `shouldReturn` Just "setup"
     -- The setup run finished minutes ago, so the next review does not queue another.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() WHERE id = ?" (Only middle.id)
-    runQueryEffect tr (Reviews.queueSetupRun False middle)
+    Just current <- runQueryEffect tr $ Reviews.getRun middle.id
+    runQueryEffect tr (Reviews.queueSetupRun False current)
     setupJobs `shouldReturn` before + 3
     -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
-    runQueryEffect tr (Reviews.queueSetupRun True middle)
+    runQueryEffect tr (Reviews.queueSetupRun True current)
     setupJobs `shouldReturn` before + 4
     finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4

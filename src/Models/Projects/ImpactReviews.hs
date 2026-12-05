@@ -667,12 +667,13 @@ queueSetupRun revalidate run =
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
     ), queued AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
-      WHERE id = #{run.id} AND state = #{Completed} AND EXISTS (SELECT 1 FROM needed) RETURNING id
+      -- A request that changed since @run@ was read is a joined ask, which queueJoinedAsk answers instead.
+      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT DISTINCT FROM #{run.request}::jsonb AND EXISTS (SELECT 1 FROM needed) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 
 -- | A run whose request changed while it was reviewing (@run@ is its claim-time copy) was asked for
--- again: it is queued to answer that ask below it, ahead of any setup follow-up.
+-- again: it is queued to answer that ask below it; queueSetupRun leaves such a run alone.
 queueJoinedAsk :: DB es => ReviewRun -> Eff es ()
 queueJoinedAsk run =
   Hasql.interpExecute_
