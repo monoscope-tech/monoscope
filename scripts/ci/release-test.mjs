@@ -96,8 +96,14 @@ else if (is('buildx', 'imagetools', 'inspect')) {
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('--metadata-file')) fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify({ 'containerimage.digest': digest }));
 } else if (is('buildx', 'imagetools', 'create')) {
-  args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = args.at(-1).split('@')[1]; });
+  // More than one source makes an index over those digests.
+  const opt = flag => args.flatMap((arg, i) => arg === flag ? [args[i + 1]] : []);
+  const sources = args.slice(3).filter((arg, i, xs) => !arg.startsWith('-') && !xs[i - 1]?.startsWith('-'));
+  const digest = sources.length === 1 ? sources[0].split('@')[1] : 'sha256:' + require('node:crypto').createHash('sha256').update(sources.join()).digest('hex');
+  if (sources.length > 1) (state.indexes ??= {})[digest] = sources;
+  for (const tag of opt('-t')) state[tag] = digest;
   fs.writeFileSync(path, JSON.stringify(state));
+  for (const file of opt('--metadata-file')) fs.writeFileSync(file, JSON.stringify({ 'containerimage.descriptor': { digest } }));
 } else process.exit(1);
 `, { mode: 0o755 });
   // Signatures live in the fake registry, keyed by digest, as [signer, ...annotations]. The signer is the
@@ -270,7 +276,8 @@ test('GitHub builds and keylessly signs the image once the Mac misses the wait',
   release(['build'], true, gh);
   const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
   assert.ok(!build.includes('--builder'));
-  assert.ok(build.includes(`type=registry,ref=${image}:buildcache,mode=max`));
+  // signedBuild_importsRegistryWritableCache: any GH_TOKEN holder, PR code included, can write a registry cache.
+  assert.ok(!build.some(arg => arg.startsWith('--cache-') || arg.startsWith('type=registry')), build.join(' '));
   assert.ok(build.includes('CACHE_WRITE_BACK=true'));
   assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
   assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`, ...claims()]]);
@@ -440,6 +447,30 @@ test('the Mac builds only on a dependency image master signed, and imports no re
   release(['build']);
   assert.ok(builds()[0].includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${planted}`));
   assert.ok(!builds()[0].includes('--cache-from'));
+});
+
+// depsImage_signsDigestResolvedFromMutableTags: between the arch builds and the merge, a GH_TOKEN holder
+// could move :<sha>-<arch> or :<sha>, and master's run signed whatever those tags named by then.
+test('deps-image signs the index over its own builds, never what its tags name later, and imports no registry cache', () => {
+  const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/deps-image.yml', import.meta.url)), 'utf8');
+  assert.doesNotMatch(workflow, /type=registry/);
+  const merge = workflow.slice(workflow.indexOf('merge-manifest:'));
+  const run = [...merge.matchAll(/^ +run: (.+)$/gm)].map(m => m[1]).join('\n');
+  const deps = 'ghcr.io/monoscope-tech/monoscope-deps', planted = `sha256:${'d'.repeat(64)}`;
+  const built = { amd64: `sha256:${'1'.repeat(64)}`, arm64: `sha256:${'2'.repeat(64)}` }, temp = join(root, 'runner');
+  mkdirSync(join(temp, 'deps-digests'), { recursive: true });
+  for (const [arch, d] of Object.entries(built)) writeFileSync(join(temp, 'deps-digests', arch), d);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${deps}:${sha}-amd64`]: planted, [`${deps}:${sha}-arm64`]: built.arm64 }));
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', run.replaceAll('${{ github.sha }}', sha)], { cwd: repo, encoding: 'utf8',
+    env: { ...env, GITHUB_ACTIONS: 'true', RUNNER_TEMP: temp, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: depsSigner } });
+  assert.equal(result.status, 0, result.stderr);
+  const { indexes, signatures, [`${deps}:latest`]: latest } = registry();
+  assert.deepEqual(indexes[latest], [`${deps}@${built.amd64}`, `${deps}@${built.arm64}`]);
+  assert.deepEqual(Object.keys(signatures).filter(d => d in indexes), [latest]);
+  // What master signed is what the Mac builds on.
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: latest }));
+  release(['build']);
+  assert.ok(builds().at(-1).includes(`DEPS_IMAGE=${deps}@${latest}`));
 });
 
 test('a worker is reused only under the Mac key for the same inputs', () => {

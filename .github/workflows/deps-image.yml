@@ -25,8 +25,10 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
+            arch: amd64
             runner: ubuntu-24.04
           - platform: linux/arm64
+            arch: arm64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
@@ -49,17 +51,27 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GH_TOKEN }}
 
+      # Not a registry cache, which any GH_TOKEN holder (PR code included) can write: the Actions cache
+      # is scoped by ref, so only runs on master fill the scope master reads.
       - name: Build and push platform image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile.deps
           push: true
-          tags: ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          tags: ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-${{ matrix.arch }}
           platforms: ${{ matrix.platform }}
-          cache-from: type=registry,ref=ghcr.io/monoscope-tech/monoscope-deps:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
-          cache-to: type=registry,ref=ghcr.io/monoscope-tech/monoscope-deps:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }},mode=max
+          cache-from: type=gha,scope=deps-${{ matrix.arch }}
+          cache-to: type=gha,scope=deps-${{ matrix.arch }}
           provenance: false
+
+      # The merge signs exactly this digest; the arch tag stays writable until then.
+      - run: mkdir -p "$RUNNER_TEMP/deps-digests" && echo '${{ steps.build.outputs.digest }}' > "$RUNNER_TEMP/deps-digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deps-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/deps-digests/${{ matrix.arch }}
 
   merge-manifest:
     name: Merge Multi-Arch Manifest
@@ -70,6 +82,8 @@ jobs:
       packages: write
       id-token: write # release.sh builds only on a deps digest this master run signed
     steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Login to Container Registry
         uses: docker/login-action@v4
@@ -77,12 +91,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GH_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deps-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/deps-digests
 
-      - name: Create and push multi-arch manifest
-        run: |
-          docker buildx imagetools create \
-            --tag ghcr.io/monoscope-tech/monoscope-deps:latest \
-            --tag ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }} \
-            ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-amd64 \
-            ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-arm64
-          cosign sign --yes "ghcr.io/monoscope-tech/monoscope-deps@$(docker buildx imagetools inspect ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }} --format '{{.Manifest.Digest}}')"
+      - name: Create, push and sign multi-arch manifest
+        run: scripts/ci/release.sh deps-manifest ${{ github.sha }} "$(cat "$RUNNER_TEMP/deps-digests/amd64")" "$(cat "$RUNNER_TEMP/deps-digests/arm64")"

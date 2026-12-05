@@ -28,11 +28,27 @@ verify() { # image digest [tree] [workflow] — any builder signature when tree 
       ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
 }
+# What a --metadata-file says was pushed: buildx build writes the digest, imagetools create the descriptor.
+pushed_digest() {
+  node -p 'const m = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); m["containerimage.digest"] ?? m["containerimage.descriptor"].digest' "$1"
+}
+DEPS=ghcr.io/monoscope-tech/monoscope-deps
 # The build base: an explicit operator pin, else monoscope-deps:latest only if master's deps-image run signed it.
 deps_image() {
-  local deps=ghcr.io/monoscope-tech/monoscope-deps digest
+  local digest
   [ -z "${MONOSCOPE_DEPS_IMAGE:-}" ] || { echo "$MONOSCOPE_DEPS_IMAGE"; return; }
-  digest=$(registry_digest "$deps:latest") && verify "$deps" "$digest" "" deps-image && echo "$deps@$digest"
+  digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
+}
+# deps-image.yml's index over the digests its own arch builds pushed; their tags stay writable until this signs.
+deps_manifest() { # sha amd64-digest arm64-digest
+  local metadata
+  [[ "$2 $3" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "deps-manifest needs both arch build digests"
+  metadata=$(mktemp -t monoscope-deps.XXXXXX)
+  trap 'rm -f "$metadata"' EXIT
+  docker buildx imagetools create --metadata-file "$metadata" -t "$DEPS:latest" -t "$DEPS:$1" "$DEPS@$2" "$DEPS@$3"
+  sign "$DEPS" "$(pushed_digest "$metadata")" "$(git rev-parse "$1^{tree}")"
+  rm -f "$metadata"
+  trap - EXIT
 }
 COSIGN_KEY=${COSIGN_KEY:-$HOME/.config/monoscope/cosign.key}
 export COSIGN_PASSWORD=${COSIGN_PASSWORD-} # the builder key has no password and launchd builds have no TTY to prompt on
@@ -160,11 +176,10 @@ build() {
     # Alias the merge SHA without modifying the image's build revision/provenance.
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" "$IMAGE@$digest"
   else
-    # A runner's builder starts empty, so it shares layers through the registry cache. Any GH_TOKEN
-    # holder can write that cache, so the Mac, whose key outranks a runner's signature, never imports it.
+    # No build imports a registry layer cache: any GH_TOKEN holder, PR code included, can write one.
+    set --
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
       echo "release: no image for $sha after the wait; building on the runner" >&2
-      set -- --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max" --cache-from "type=registry,ref=$IMAGE:buildcache"
     else
       require_local_builder
       set -- --builder "$MONOSCOPE_BUILDER"
@@ -187,7 +202,7 @@ build() {
       --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
       --metadata-file "$metadata" --provenance=false --push \
       -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
-    digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
+    digest=$(pushed_digest "$metadata")
     rm -f "$metadata"
     trap - EXIT
     sign "$IMAGE" "$digest" "$tree"
@@ -230,7 +245,7 @@ worker() {
       --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" --build-arg "GIT_HASH=$sha" \
       --label "org.opencontainers.image.revision=$sha" --label "io.monoscope.source-tree=$tree" --label "io.monoscope.worker-inputs=$fingerprint" \
       --metadata-file "$metadata" --provenance=false --push -t "$WORKER:inputs-$fingerprint" -t "$WORKER:$sha" -t "$WORKER:tree-$tree" -
-    digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
+    digest=$(pushed_digest "$metadata")
     rm -f "$metadata"
     trap - EXIT
   fi
@@ -242,6 +257,7 @@ case "${1:-}" in
   build) shift; build "$@" ;;
   await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
+  deps-manifest) deps_manifest "$2" "$3" "$4" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
   local-builder) require_local_builder ;;
@@ -252,5 +268,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | await | worker sha | local-context | local-builder | current-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | await | worker sha | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | verified sha [digest] | latest sha digest" ;;
 esac

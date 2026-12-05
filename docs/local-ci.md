@@ -297,7 +297,8 @@ Local builds resolve base tags once and include their digests in the fingerprint
 To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
 `ghcr.io/monoscope-tech/monoscope-deps@sha256:<digest>`. Mutable tags are rejected.
 Without that pin, `monoscope-deps:latest` is used only if master's `deps-image.yml` signed it
-(or the Mac key did); the Mac never imports the registry build cache, which any GH_TOKEN holder can write.
+(or the Mac key did); that run signs the index over the digests its own arch builds pushed, never a tag lookup.
+No image build imports a registry layer cache, which any GH_TOKEN holder can write.
 CI consumes the completed commit image or its source-tree alias. It verifies
 Linux AMD64, the source-tree label and the builder's signature before reuse. Changes to floating base
 tags do not invalidate that completed artifact during a merge.
