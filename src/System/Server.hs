@@ -29,7 +29,7 @@ import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
-import Network.HTTP.Types (methodGet, methodHead, status200, status404, status413, status500)
+import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
 import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
@@ -649,6 +649,7 @@ instance FromHttpApiData ByteString where
 mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Application
 mkServer logger env tp =
   privateByDefault
+    . agentChangesRefused
     $ genericServeTWithContext
       (effToServantHandler env logger tp)
       -- OTLP/HTTP handlers injected here: Routes can't import OtlpServer
@@ -671,6 +672,15 @@ privateByDefault app req respond = app req $ respond . mapResponseHeaders policy
       (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
         $ if section == ["public"] || any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
     setIfAbsent k v hs = if any ((== k) . fst) hs then hs else (k, v) : hs
+
+
+-- | The tab marks requests its assistant's click or fill starts (ai-browser-call.ts). They may only read:
+-- a page control has no review class, so changes go through catalogued operations, which authorize each.
+agentChangesRefused :: Middleware
+agentChangesRefused app req respond
+  | req.requestMethod `notElem` [methodGet, methodHead] && any ((== "X-Monoscope-Agent") . fst) req.requestHeaders =
+      respond $ responseLBS status403 [] "Changes made through the page need the person's own click."
+  | otherwise = app req respond
 
 
 -- | Called while extraction workers and their pools are still alive.

@@ -378,6 +378,18 @@ spec = around withTestResources do
     framing <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/settings") `shouldReturn` (Just "frame-ancestors 'self'", Just "SAMEORIGIN")
     framing <$> fetch "/status/no-such-page" `shouldReturn` (Nothing, Nothing)
 
+  -- clickFillReadonlyPolicy_reachesUncataloguedUiMutations / humanReviewGateControls_lackHumanOnlyMarker:
+  -- the dock's click and fill reached unconfirmed hx-post changes (monitor bulk delete, PagerDuty, the
+  -- review Approve button, the routine policy) through the member's session. Requests the tab marks as
+  -- the assistant's may only read.
+  it "agentDrivenRequest_mutatingRoute_isRefused" \tr -> do
+    let cookie = (hCookie, "monoscope_session=" <> UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId)
+        send method agent path = statusCode . (.simpleStatus) <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest $ "/p/" <> encodeUtf8 testPid.toText <> path){Wai.requestMethod = method, Wai.requestHeaders = cookie : [("X-Monoscope-Agent", "1") | agent]}) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+        anyId = UUID.toASCIIBytes UUID.nil
+    traverse (send "POST" True) ["/monitors/alerts/bulk_action/delete", "/settings/integrations/pagerduty", "/settings/integrations/pagerduty/disconnect", "/ai/operations/" <> anyId <> "/review", "/ai/" <> anyId <> "/routine/policy"]
+      `shouldReturn` [403, 403, 403, 403, 403]
+    sequence [send "GET" True "/settings", send "POST" False "/settings/integrations/pagerduty/disconnect"] `shouldReturn` [200, 200]
+
   it "auth0 callback: a refused code exchange sends the user back to login, not a 500 page" \tr -> do
     -- Prod 2026-11-20 (24c4fdfc): Auth0 answered 403 invalid_grant and wreq's exception escaped the handler.
     let ctx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0-denied.test"}}
