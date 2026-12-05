@@ -83,6 +83,9 @@ data EnvConfig = EnvConfig
   , auth0Domain :: Text
   , auth0LogoutRedirect :: Text
   , auth0Callback :: Text
+  , auth0TrustMissingEmailVerified :: Bool
+  -- ^ For an IdP connection that sends no @email_verified@: sign-in then trusts its email unproven,
+  -- so any user of any enabled connection could claim that address's account. Off by default.
   , testEmail :: Maybe Text
   , testPhoneNumber :: Maybe Text
   , apiKeyEncryptionSecretKey :: Text

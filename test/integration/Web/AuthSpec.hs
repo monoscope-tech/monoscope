@@ -24,6 +24,7 @@ import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
 import Network.Wai qualified as Wai
+import Network.Socket (SockAddr (..), tupleToHostAddress)
 import Network.Wai.Test qualified as WT
 import Pages.AIThreads qualified as AIThreads
 import Pages.BodyWrapper qualified as BodyWrapper
@@ -127,6 +128,12 @@ spec = around withTestResources do
     shown `shouldContainAll` ["203.0.113.9", "monoscope-cli/&lt;b&gt;1&lt;/b&gt;", "monoscope auth login", "value=\"" <> issued.userCode <> "\""]
     shown `shouldNotSatisfy` T.isInfixOf "<b>1</b>"
     dbOne @_ @Bool tr [sql| SELECT session_id IS NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only issued.userCode) `shouldReturn` True
+    -- deviceRequester_spoofedRealIp_showsPeer: a client-sent X-Real-IP was shown as the requester, so a
+    -- phisher could display the victim's own IP. Only a proxy on an internal address is believed.
+    spoofResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.remoteHost = SockAddrInet 0 (tupleToHostAddress (198, 51, 100, 1)), Wai.requestHeaders = [("X-Real-IP", "203.0.113.77")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+    spoofed <- either fail pure $ AE.eitherDecode @Auth.DeviceCodeResponse spoofResp.simpleBody
+    spoofShown <- renderT <$> call tr (Auth.deviceApproveH (Just $ Auth.DeviceCodeForm spoofed.userCode Nothing))
+    (T.isInfixOf "198.51.100.1" spoofShown, T.isInfixOf "203.0.113.77" spoofShown) `shouldBe` (True, False)
 
     -- Device token is single-use: an approved code redeems once, a replay is refused, and a
     -- pending (unapproved) poll must not consume the row.
@@ -273,7 +280,14 @@ spec = around withTestResources do
         ]
           :: [(Method, BS.ByteString)]
       )
-      `shouldReturn` [Nothing, Nothing, Nothing, Nothing, Nothing, Just 403, Just 403, Just 403]
+      `shouldReturn` [Nothing, Nothing, Nothing, Nothing, Just 403, Just 403, Just 403, Just 403]
+    -- legacyCtrKey_cannotDeriveSiblingBearer: a legacy token is one deployment-wide keystream XOR its
+    -- key's id, so a legacy full key that could list key ids could compute every sibling's token.
+    legacyId <- UUIDV4.nextRandom
+    let legacyTok = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) (encodeUtf8 $ UUID.toText legacyId)
+    dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyId, testPid, legacyTok)
+    traverse (fmap refused . Servant.runHandler . unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger tr.trATCtx)) [(WT.setPath Wai.defaultRequest p){Wai.requestHeaders = [(hAuthorization, "Bearer " <> encodeUtf8 legacyTok)], Wai.pathInfo = []} | p <- ["/api/v1/events", "/api/v1/api_keys"]]
+      `shouldReturn` [Nothing, Just 403]
 
   -- 2026-12 audit: a browser-published SDK key was full-access, so a leaked key could read all
   -- telemetry and mint more keys. A ScopeIngest key may only POST session-replay (rrweb); a
@@ -294,6 +308,16 @@ spec = around withTestResources do
       `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
     refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
       `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
+
+  -- apiKeyAuth_sessionDeletedMidRequest_isNotFullKey: a session bearer resolved as a full-key placeholder,
+  -- and the role was read again; a session deleted between the reads made a viewer a full API key.
+  it "apiKeyAuth_sessionDeletedMidRequest_isNotFullKey" \tr -> do
+    setRole tr testPid PM.PView
+    let bearer = "Bearer " <> UUID.toText (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+        resolve = runQueryEffect tr $ Auth.resolveApiPrincipal bearer (Just testPid)
+    resolve `shouldReturn` Just (Viewer testPid)
+    void $ toBaseServantResponse tr $ Auth.deviceLogoutH (Just bearer)
+    resolve `shouldReturn` Nothing
 
   -- demoGuestSeededAdmin: migration 0001 seeds the guest identity as the demo project's admin, so
   -- every anonymous visitor (and its public session id as a bearer) passed PEdit/PAdmin gates.
@@ -348,12 +372,31 @@ spec = around withTestResources do
         policy r = (statusCode r.simpleStatus, L.lookup hCacheControl r.simpleHeaders, L.lookup hVary r.simpleHeaders)
     policy <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/repositories/services/x.css") `shouldReturn` (200, Just "private, no-store", Just "Cookie, Authorization")
     (\(_, cache, _) -> cache /= Just "private, no-store") . policy <$> fetch "/public/favicon.ico" `shouldReturn` True
+    -- pages_refuseCrossSiteFraming: no page set a framing policy, so another site could overlay a
+    -- signed-in (or basic-auth) page and steer clicks. Public share and status pages stay embeddable.
+    let framing r = (L.lookup "Content-Security-Policy" r.simpleHeaders, L.lookup "X-Frame-Options" r.simpleHeaders)
+    framing <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/settings") `shouldReturn` (Just "frame-ancestors 'self'", Just "SAMEORIGIN")
+    framing <$> fetch "/status/no-such-page" `shouldReturn` (Nothing, Nothing)
 
   it "auth0 callback: a refused code exchange sends the user back to login, not a 500 page" \tr -> do
     -- Prod 2026-11-20 (24c4fdfc): Auth0 answered 403 invalid_grant and wreq's exception escaped the handler.
     let ctx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0-denied.test"}}
     toBaseServantResponse tr{trATCtx = ctx} (Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing)
       `shouldThrow` \(e :: SomeException) -> "auth0_callback_failure" `T.isInfixOf` show e
+
+  -- auth0Callback_missingEmailVerified_cannotClaimAccount: accounts are keyed by email, and a userinfo
+  -- without email_verified (or with it as the string "false") signed in as whoever holds that address.
+  it "auth0Callback_missingEmailVerified_cannotClaimAccount" \tr -> do
+    let ctx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0.test"}}
+        victim = (getResponse tr.trSessAndHeader).user.id
+        sessions = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions WHERE user_id = ? |] (Only victim)
+    email <- dbOne @_ @Text tr [sql| SELECT email::text FROM users.users WHERE id = ? |] (Only victim)
+    before <- sessions
+    for_ [AE.object ["email" AE..= email], AE.object ["email" AE..= email, "email_verified" AE..= ("false" :: Text)]] \info -> do
+      let idp _ url = pure $ AE.encode info <$ guard ("/userinfo" `T.isSuffixOf` toText url)
+      toBaseServantResponse tr{trATCtx = ctx} (withHTTPResponses idp $ Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing)
+        `shouldThrow` \(e :: SomeException) -> "auth0_callback_failure" `T.isInfixOf` show e
+    sessions `shouldReturn` before
 
   it "ad attribution: a consenting landing becomes one signup conversion, tags wait for consent, a first ingest is reported once" \tr -> do
     let adCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0.test", Config.metaCapiAccessToken = Just "capi-token", Config.metaCapiPixelId = Just "123", Config.redditConversionsToken = Just "rdt-token", Config.redditPixelId = Just "t2_px"}}

@@ -229,8 +229,9 @@ data Routes mode = Routes
 server :: OtlpHttpHandler -> OtlpHttpHandler -> (Maybe Text -> UsageTelemetry.Report -> ATBaseCtx NoContent) -> AIThreads.RunNow -> Routes (AsServerT ATBaseCtx)
 server otlpTraces otlpLogs collectUsage runNow =
   let projectTools = Just mcpProjectTools
-      -- The proxy's X-Real-IP (nginx overwrites whatever a client sent), else the connecting socket.
-      sender realIp peer = realIp <|> show . fst <$> IP.fromSockAddr peer
+      -- X-Real-IP only from a proxy on an internal address: a client reaching the app directly
+      -- could otherwise name any address, e.g. the victim's own on a device approval page.
+      sender realIp peer = let addr = fst <$> IP.fromSockAddr peer in (guard (any Utils.internalAddress addr) *> realIp) <|> show <$> addr
    in Routes
         { public = Servant.serveDirectoryWebApp "./static/public"
         , ping = pure "pong"
@@ -361,7 +362,6 @@ cookieProtectedServer projectTools runNow =
     , slackEvidenceGet = Slack.startEvidenceGetH
     , slackEvidenceDisconnectPost = Slack.disconnectEvidencePostH
     , slackIdentityGet = Slack.linkIdentityGetH
-    , slackIdentityPost = Slack.linkIdentityPostH
     , slackIdentityVerifyGet = Slack.linkIdentityVerifyGetH
     , slackIdentityCallbackGet = Slack.linkIdentityCallbackGetH
     , slackLinkProjectGet = Slack.linkProjectGetH
@@ -1309,7 +1309,6 @@ type instance Opaque "Settings.StorageGet" = Settings.StorageGet
 type instance Opaque "Settings.TestForm" = Settings.TestForm
 type instance Opaque "Settings.TestOutcome" = Settings.TestOutcome
 type instance Opaque "Share.ShareLinkPost" = Share.ShareLinkPost
-type instance Opaque "Slack.SlackLinkForm" = Slack.SlackLinkForm
 type instance Opaque1 "Table.Table" = Table.Table
 type instance Opaque1 "Table.TableResponse" = Table.TableResponse
 type instance Opaque1 "Table.TableRows" = Table.TableRows

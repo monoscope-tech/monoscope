@@ -213,7 +213,7 @@ spec = around withTestResources do
       runQueryEffect tr $ Bot.withDashboardTemplate testPid bare \(d :: Dashboards.Dashboard) -> writeIORef template (Just d.file)
       readIORef template `shouldReturn` Just (Just "_overview.yaml")
       setActive tr False
-      map fst <$> toBaseServantResponse tr (Slack.getDashboardsForSlack testPid) `shouldReturn` [testPid.toText]
+      map fst <$> toBaseServantResponse tr (Slack.getProjectDashboards testPid) `shouldReturn` [testPid.toText]
       responseType here{SlackPage.channel_id = "CDENIED"} `shouldReturn` Just "ephemeral"
       readChannel testPid `shouldReturn` Just ("C0123ABCDEF", Nothing)
 
@@ -333,10 +333,12 @@ spec = around withTestResources do
       (sent >>= (^? key "channel" . _String)) `shouldBe` Just "CIDENTITY"
       (sent >>= (^? key "text" . _String)) `shouldSatisfy` maybe False (T.isInfixOf $ "<https://qa.monoscope.test/slack/link/" <> linkId.toText <> "|Link account>")
       resolve >>= (`shouldSatisfy` isNothing)
-      -- slackLink_forwardedLink_warnsOpener: the link binds whoever opens it, so the page says so before submit.
+      -- slackLink_withoutSignIn_isRefused: without Sign in with Slack the link was a bearer that bound its
+      -- Slack user to whichever member submitted it, so a forwarded link let that user act as the member.
       linkPage <- call tr $ SlackPage.linkIdentityGetH linkId
-      renderT linkPage `shouldSatisfy` T.isInfixOf "from your own Slack account"
-      void $ toServantResponse tr $ SlackPage.linkIdentityPostH linkId $ SlackPage.SlackLinkForm testPid
+      renderT linkPage `shouldSatisfy` T.isInfixOf "SLACK_OIDC_REDIRECT_URI"
+      renderT linkPage `shouldNotSatisfy` T.isInfixOf "Project to investigate"
+      toBaseServantResponse tr (Slack.completeSlackLink linkId userId testPid) >>= (`shouldBe` True)
       principal <- resolve
       fmap (\p -> (p.userId, p.projectId)) principal `shouldBe` Just (userId, testPid)
       toBaseServantResponse tr (Slack.completeSlackLink linkId userId testPid) >>= (`shouldBe` False)
@@ -386,7 +388,6 @@ spec = around withTestResources do
       toBaseServantResponse tr (Slack.createSlackLink linkId receipt) >>= (`shouldSatisfy` isJust)
       linkPage <- call tr' $ SlackPage.linkIdentityGetH linkId
       renderT linkPage `shouldSatisfy` T.isInfixOf ("/slack/link/" <> linkId.toText <> "/verify")
-      first (map fst) <$> runAsBaseRecordingHTTP tr' (statusOf $ atAuthToBase tr.trSessAndHeader $ SlackPage.linkIdentityPostH linkId $ SlackPage.SlackLinkForm pid) `shouldReturn` ([], 403)
       headers <- getHeaders <$> runAuthHandler tr' (SlackPage.linkIdentityVerifyGetH linkId $ Just pid)
       let (endpoint, query) = T.breakOn "?" $ maybe "" decodeUtf8 $ lookup "Location" headers
           params = parseSimpleQuery $ encodeUtf8 query
@@ -5497,6 +5498,10 @@ spec = around withTestResources do
     -- The editor's session alone, or with a oauthState cookie from another install, redeems no code.
     for_ @[] [session, session <> "; monoscope_discord_state=" <> pid.toText <> "__other"] \cookie -> callback (encodeUtf8 cookie) `shouldReturn` []
     linked `shouldReturn` Nothing
+    -- discordInstall_noGrantedGuild_isRefused: a token response without a guild (a code minted without the
+    -- bot scope) let the query-string guild_id through, binding a guild the installer never added the bot to.
+    void $ runAsBaseRecordingHTTP tr $ withHTTPResponses (\_ url -> pure $ "{\"access_token\":\"x\",\"scope\":\"identify\"}" <$ guard ("oauth2/token" `T.isInfixOf` toText url)) $ linkDiscordGetH (Just oauthState) (Just "code") (Just "G_VICTIM") (Just $ encodeUtf8 $ session <> "; monoscope_discord_state=" <> oauthState)
+    linked `shouldReturn` Nothing
     void $ callback $ encodeUtf8 $ session <> "; monoscope_discord_state=" <> oauthState
     linked `shouldReturn` Just "G_ATTACKER"
 
@@ -5570,6 +5575,16 @@ spec = around withTestResources do
       whatsapp phone body >>= (`shouldSatisfy` any ((next `BS.isInfixOf`) . toStrict . snd)) . twilio . fst
     -- Prompts are answered off the request thread, so its Twilio reply may land after this returns; the stub keeps that fork off the network.
     snd <$> runAsBaseRecordingHTTP tr (agent (\_ _ -> pure $ said "ok") $ signed phone "what's my error rate?") `shouldReturn` AE.object []
+    -- whatsapp_claimedNumber_noCrossProjectAnswer: any editor could list someone's number on their own
+    -- project; the sender then saw both projects' dashboards and prompts reached whichever row came first.
+    let shared = "+15550001234"
+        claim p nums = dbExec tr [sql|UPDATE projects.teams SET phone_numbers = ? WHERE project_id = ? AND is_everyone = TRUE AND deleted_at IS NULL|] (V.fromList nums :: V.Vector Text, p)
+    other <- createTestProject tr "wa-claimant"
+    dbExec tr [sql|INSERT INTO projects.dashboards (project_id, created_by, title) VALUES (?, ?, 'claimant-dash')|] (other, uid tr)
+    for_ [testPid, other] (`claim` [shared])
+    whatsapp shared "/dashboard" >>= (`shouldBe` []) . twilio . fst
+    claim other []
+    whatsapp shared "/dashboard" >>= (`shouldSatisfy` \rs -> not (null rs) && not (any (("claimant-dash" `BS.isInfixOf`) . toStrict . snd) rs)) . twilio . fst
 
 
 uid :: TestResources -> Projects.UserId

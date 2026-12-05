@@ -15,7 +15,7 @@ module Web.Auth (
   authHandler,
   apiKeyAuthHandler,
   ApiKeyAuthContext,
-  resolveApiKeyProject,
+  resolveApiPrincipal,
   APItoolkitAuthContext,
   authorizeUserAndPersist,
   demoGuestSessionId,
@@ -40,7 +40,7 @@ import Control.Error (note)
 import Control.Lens qualified as L
 import Control.Monad.Except qualified as T
 import Data.Aeson qualified as AE
-import Data.Aeson.Lens (key, _Bool, _String)
+import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (ToJSON)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString qualified as BS
@@ -318,19 +318,23 @@ demoGuestSession =
 type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 
 
--- | The project behind a bearer, with the key's scope. The session-token fallback carries a
--- 'ScopeFull' placeholder: it is discarded, since 'member' only builds an 'APIKey' principal
--- when the bearer is /not/ a session (see 'apiKeyAuthHandler').
-resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
-resolveApiKeyProject bearerToken pidM =
+-- | The principal behind a bearer: an API key with its scope, or a session token with its
+-- member's role, read from the one session row that proved it (a second read could miss a
+-- session deleted in between and fall back to a full key).
+resolveApiPrincipal :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe ApiPrincipal)
+resolveApiPrincipal bearerToken pidM =
   -- A session id is never a key; trying it as one would count every CLI request as a malformed key.
-  runMaybeT $ (guard (isNothing $ UUID.fromText token) *> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token)) <|> do
+  runMaybeT $ (guard (isNothing $ UUID.fromText token) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId
     -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
     guard $ not $ Projects.isDemoGuest sess.user.getUser
-    (pid, ScopeFull) <$ guard (V.any ((== pid) . (.id)) sess.projects.getProjects)
+    guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
+    fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
+      ProjectMembers.PAdmin -> Authenticated pid
+      ProjectMembers.PEdit -> Editor pid
+      ProjectMembers.PView -> Viewer pid
   where
     token = stripBearer bearerToken
 
@@ -347,21 +351,11 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
           & EHasql.runHasqlPool env.hasqlPool
           & Effectful.Reader.Static.runReader env
           & runEff
-  authed <- join <$> traverse (runEffs . (`resolveApiKeyProject` mbHeaderPid)) mbAuth
-  let member (pid, scope) =
-        runEffs do
-          role <- sessionBearerRole (fromMaybe "" mbAuth) pid
-          pure $ case role of
-            Just r | r < ProjectMembers.PEdit -> Viewer pid
-            Just r | r < ProjectMembers.PAdmin -> Editor pid
-            Just _ -> Authenticated pid
-            -- No session row behind this bearer, so it is an API key: a project credential,
-            -- not an administrator, scoped to what it may do.
-            Nothing -> APIKey pid scope
+  authed <- join <$> traverse (runEffs . (`resolveApiPrincipal` mbHeaderPid)) mbAuth
   principal <- case (mbHeaderPid, authed) of
     -- Demo project: world-readable, mirrors the web UI bypass in `sessionByID`.
-    (Just pid, _) | pid == Projects.demoProjectId, (fst <$> authed) /= Just pid -> pure $ DemoReader pid
-    (_, Just resolved) -> member resolved
+    (Just pid, _) | pid == Projects.demoProjectId, ((.projectId) <$> authed) /= Just pid -> pure $ DemoReader pid
+    (_, Just resolved) -> pure resolved
     -- A lapsed login session says why and how to recover; anything else stays generic.
     _ ->
       T.throwError . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
@@ -372,14 +366,6 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
             Just Projects.SessionIdle -> SessionExpired
             Just Projects.SessionUserInactive -> AccountDeactivated
   maybe (pure principal) (T.throwError . refusal) (principalRefusal principal req)
-
-
--- | The role behind a session-token bearer on @pid@; 'Nothing' for an API key.
-sessionBearerRole :: DB es => Text -> Projects.ProjectId -> Eff es (Maybe ProjectMembers.Permissions)
-sessionBearerRole bearer pid = runMaybeT do
-  sid <- hoistMaybe $ UUID.fromText $ stripBearer bearer
-  sess <- MaybeT $ Projects.getPersistentSession $ Projects.PersistentSessionId sid
-  fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId)
 
 
 -- | Why @principal@ may not make this request, if it may not. A session token carries its
@@ -399,13 +385,14 @@ sessionBearerRole bearer pid = runMaybeT do
 -- >>> map (principalRefusal (Viewer Projects.demoProjectId)) [req "GET" "/api/v1/api_keys", req "GET" "/api_keys/x", req "GET" "/api/v1/events", req "GET" "/api_keys/", req "GET" "/api/v1/api%5Fkeys"]
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole,Just InsufficientRole]
 --
--- A 'ScopeFull' key behaves as a key always has; 'ScopeRead' may only read (like a viewer, so
+-- A 'ScopeFull' key writes but never reads keys: a legacy token is one deployment-wide keystream
+-- XOR its key id, so a listed id is that key's token. 'ScopeRead' may only read (like a viewer, so
 -- it also cannot enumerate keys); 'ScopeIngest' may only POST session-replay to @rrweb@ — a
 -- browser-published SDK key that leaks can neither read telemetry nor write anything else.
 -- (Telemetry ingest — OTLP @\/v1\/traces@ etc. — is a separate route that never reaches here.)
 --
 -- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeFull)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/api_keys", req "GET" "/api/v1/api_keys"]
--- [Nothing,Nothing,Nothing,Nothing,Just InsufficientRole,Nothing]
+-- [Nothing,Nothing,Nothing,Nothing,Just InsufficientRole,Just InsufficientRole]
 -- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeRead)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "GET" "/api/v1/api_keys"]
 -- [Nothing,Nothing,Just InsufficientRole,Just InsufficientRole,Just InsufficientRole]
 -- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeIngest)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/monitors"]
@@ -413,7 +400,7 @@ sessionBearerRole bearer pid = runMaybeT do
 principalRefusal :: ApiPrincipal -> Request -> Maybe ApiError
 principalRefusal principal req = case principal of
   Authenticated _ -> Nothing
-  APIKey _ ScopeFull -> InsufficientRole <$ guard (write && adminTarget)
+  APIKey _ ScopeFull -> InsufficientRole <$ guard (write && adminTarget || target == Just "api_keys")
   APIKey _ ScopeRead -> InsufficientRole <$ guard (not readOnly || target == Just "api_keys")
   APIKey _ ScopeIngest -> InsufficientRole <$ guard (target /= Just "rrweb")
   Editor _ -> InsufficientRole <$ guard (write && adminTarget)
@@ -642,11 +629,11 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
     let opts = defaults & header "Authorization" L..~ ["Bearer " <> encodeUtf8 @Text @ByteString accessToken]
     resp <- ExceptT $ tryHttp $ W.getWith opts (toString $ envCfg.config.auth0Domain <> "/userinfo")
     let field k = fromMaybe "" $ resp L.^? responseBody . key k . _String
-    -- Accounts are keyed by email, so an IdP login whose email is explicitly unverified could
-    -- claim whoever holds that address (or an invite pre-created for it), or create the account
-    -- its real owner later signs into while the creator keeps a session. A missing claim (some
-    -- enterprise IdPs omit it) is accepted.
-    when (resp L.^? responseBody . key "email_verified" . _Bool == Just False)
+    -- Accounts are keyed by email, so an IdP login whose email is not proven verified could
+    -- claim whoever holds that address (sudo users and invites included), or create the account
+    -- its real owner later signs into while the creator keeps a session.
+    let verified = resp L.^? responseBody . key "email_verified"
+    unless (verified == Just (AE.Bool True) || isNothing verified && envCfg.config.auth0TrustMissingEmailVerified)
       $ hoistEither (Left ("unverified email" :: Text))
     lift do
       (sessId, signin) <- authorizeUserAndPersist (Just envCfg.config.convertkitApiKey) False (field "given_name") (field "family_name") (field "picture") (field "email")
