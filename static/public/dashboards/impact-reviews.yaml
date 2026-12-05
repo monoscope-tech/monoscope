@@ -1,0 +1,188 @@
+title: Impact reviews
+tags: [impact-reviews, proofs, monoscope]
+icon: shield-check
+preview: /public/assets/svgs/screens/http-stats.svg
+description: System-wide health of production impact reviews and proofs across every customer repository — backlog, unanswered asks, lost workers, outcomes and the repositories whose reviews end without a reply
+refresh_interval: 60s
+time_range:
+  since: 24h
+  from: now-24h
+  to: now
+# Offered only to projects that ingest Monoscope's own review metrics (our own project).
+discovery_metrics:
+  - 'monoscope.impact_review.'
+# Backlog gauges come from Postgres each minute on every node with job fibers (Pkg.Metrics.reviewBacklog),
+# so they read last/max, never sum. Counters are cumulative: read them with increase().
+# Per-repository tables read the "Production impact review finished" log line (attributes.data.*).
+
+widgets: []
+
+tabs:
+  - name: Overview
+    icon: grid
+    widgets:
+      - type: group
+        title: Needs attention now
+        layout: { w: 12, h: 4 }
+        children:
+          - type: timeseries_stat
+            title: Asks waiting
+            description: '@monoscope asks on a pull request head that have not been answered yet (queued, running or stopped). An ask that stays here is a customer waiting.'
+            icon: comment
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "asks_pending" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            alert_threshold: 3
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Oldest queued wait
+            description: Minutes the longest-waiting queued review has waited since it was (re)queued.
+            icon: clock
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "oldest_wait_seconds" | summarize max(value) / 60 by bin_auto(timestamp)
+            unit: min
+            warning_threshold: 15
+            alert_threshold: 30
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Reviews without a worker
+            description: Runs marked reviewing that hold no live lease — their worker died or lost the claim. They finish only when a retry picks them up.
+            icon: alert-triangle
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "reviewing_unleased" | summarize max(value) by bin_auto(timestamp)
+            alert_threshold: 1
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Ended without a reply
+            description: Reviews of a pull request's current head, started this week, that stopped incomplete and were not retried.
+            icon: circle-xmark
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "runs_incomplete" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            alert_threshold: 5
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Worker last seen
+            description: Seconds since a review worker last checked in. Above 180 no node is taking reviews.
+            icon: activity
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "worker_stale_seconds" | summarize max(value) by bin_auto(timestamp)
+            unit: s
+            alert_threshold: 180
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Review slots in use
+            icon: microchip
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "slots_leased" | summarize max(value) by bin_auto(timestamp)
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Workspace builds pending
+            description: Review and base workspace builds queued or running. Reviews on a base wait for its build.
+            icon: cube
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "workspace_builds_pending" | summarize max(value) by bin_auto(timestamp)
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Failing proof setups
+            description: Repositories whose saved proof setup last failed.
+            icon: gear
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "setups_failing" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            layout: { w: 3, h: 2 }
+
+      - type: timeseries
+        title: Review backlog
+        description: Open runs on pull request heads by state, and the asks among them.
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("runs_queued", "runs_reviewing", "runs_incomplete", "asks_pending", "reviewing_unleased") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Review capacity
+        description: Agent slots on live workers against slots leased by running reviews. Leased at capacity means reviews queue.
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("slots_capacity", "slots_leased", "workspace_builds_pending") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+
+      - type: timeseries
+        title: Reviews finished by outcome
+        description: Reviews that ended for good. Published answered the pull request; stopped, refused and withdrawn did not.
+        query: metrics | where metric_name == "monoscope.impact_review.finished" | summarize increase(value) by bin_auto(timestamp), attributes.outcome
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Stopped reviews by cause
+        query: metrics | where metric_name == "monoscope.impact_review.finished" and attributes.outcome in ("stopped", "refused", "withdrawn") | summarize increase(value) by bin_auto(timestamp), attributes.cause
+        layout: { w: 6, h: 4 }
+
+      - type: timeseries
+        title: Asks by reception
+        description: How each @monoscope ask was taken. joined_run waits for the running review and reruns after it; not_reviewable and no_write_access are not answered.
+        query: metrics | where metric_name == "monoscope.impact_review.asks" | summarize increase(value) by bin_auto(timestamp), attributes.reception
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Retried review failures by cause
+        description: Every failed attempt, including ones a retry recovered.
+        query: metrics | where metric_name == "monoscope.review.failures" | summarize increase(value) by bin_auto(timestamp), attributes.cause
+        layout: { w: 6, h: 4 }
+
+      - type: timeseries
+        title: Proof outcomes by fault
+        description: ours means Monoscope's environment, not the pull request, decided the proof.
+        query: metrics | where metric_name == "monoscope.impact_review.proof.outcome" | summarize increase(value) by bin_auto(timestamp), attributes.fault
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Proof setups by stage
+        description: Repositories by how far their best saved setup gets (0 failed … 4 browser proof passed).
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("setups_stage_0", "setups_stage_1", "setups_stage_2", "setups_stage_3", "setups_stage_4") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+
+      - type: table
+        title: Repositories whose reviews ended without a reply
+        description: Per customer repository, reviews in this window that stopped, were refused or were withdrawn, with the latest cause.
+        layout: { w: 12, h: 5 }
+        columns:
+          - field: repository
+            title: Repository
+          - field: project_id
+            title: Project
+          - field: ended
+            title: Ended without reply
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: published
+            title: Published
+            column_type: number
+          - field: last_cause
+            title: Latest cause
+          - field: last_at
+            title: Latest
+        sql: |
+          SELECT attributes->'data'->>'repository' AS repository, MIN(attributes->'data'->>'project_id') AS project_id,
+            SUM(CASE WHEN attributes->'data'->>'outcome' IN ('stopped', 'refused', 'withdrawn') THEN 1 ELSE 0 END) AS ended,
+            SUM(CASE WHEN attributes->'data'->>'outcome' = 'published' THEN 1 ELSE 0 END) AS published,
+            MAX(attributes->'data'->>'cause') AS last_cause, MAX(timestamp)::text AS last_at
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"Production impact review finished"' {{time_filter}}
+          GROUP BY attributes->'data'->>'repository'
+          HAVING SUM(CASE WHEN attributes->'data'->>'outcome' IN ('stopped', 'refused', 'withdrawn') THEN 1 ELSE 0 END) > 0
+          ORDER BY ended DESC
+          LIMIT 50
+
+      - type: table
+        title: Time to answer by kind
+        description: Seconds from a run's creation to its published review. A rerun for a later ask counts from the run's creation, so ask times read high.
+        layout: { w: 12, h: 3 }
+        columns:
+          - field: kind
+            title: Kind
+          - field: published
+            title: Published
+            column_type: number
+          - field: avg_minutes
+            title: Avg minutes
+            column_type: number
+          - field: max_minutes
+            title: Max minutes
+            column_type: number
+            progress: column_percent
+        sql: |
+          SELECT attributes->'data'->>'kind' AS kind, COUNT(*) AS published,
+            ROUND(AVG((attributes->'data'->>'since_created_seconds')::double precision) / 60) AS avg_minutes,
+            ROUND(MAX((attributes->'data'->>'since_created_seconds')::double precision) / 60) AS max_minutes
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"Production impact review finished"'
+            AND attributes->'data'->>'outcome' = 'published' {{time_filter}}
+          GROUP BY attributes->'data'->>'kind'
+          ORDER BY published DESC

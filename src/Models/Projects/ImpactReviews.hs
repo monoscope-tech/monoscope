@@ -39,6 +39,7 @@ module Models.Projects.ImpactReviews (
   retryRun,
   queueSetupRun,
   queueJoinedAsk,
+  reviewBacklog,
   markSetupTried,
   setupOnly,
   supersedeRun,
@@ -102,6 +103,7 @@ import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), revi
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
 import Data.Text qualified as T
+import Data.Text.Display (Display)
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.FromField (FromField)
@@ -187,7 +189,7 @@ data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigg
 -- (closed, not linked to any project, or a mode that waits to be asked).
 data Reception = RunQueued | JoinedRun | NotReviewable
   deriving stock (Eq, Generic, Read, Show)
-  deriving (HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" Reception
+  deriving (Display, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" Reception
 
 
 data PullRequestState = Open | Draft | Closed
@@ -216,7 +218,7 @@ data PullRequestEvent = PullRequestEvent
 -- Dismiss and Restore set the latest finished review's proof aside, or take it back, without a new run.
 data Command = Review | Prove | Setup | Dismiss | Restore
   deriving stock (Eq, Generic, Read, Show)
-  deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Command
+  deriving (AE.FromJSON, AE.ToJSON, Display) via WrappedEnumSC 'Nothing "" Command
 
 
 -- | A request for a review: a member's @\@monoscope@ comment, or Monoscope's own for the fix pull requests
@@ -683,6 +685,34 @@ queueJoinedAsk run =
         progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
       WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT NULL AND request IS DISTINCT FROM #{run.request}::jsonb RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
+
+
+-- | Each 'Pkg.Metrics.reviewBacklog' signal across all projects, zero when nothing matches so a
+-- drained queue reads 0 rather than its last value. Open runs are on their pull request's head and
+-- were (re)queued this week; a requeue keeps finished_at, so a run's wait counts from the later of
+-- its creation and its last finish. A reviewing run that holds no live lease has lost its worker.
+reviewBacklog :: DB es => Eff es [(Text, Int64)]
+reviewBacklog =
+  Hasql.interp
+    [HI.sql|WITH open AS (
+      SELECT r.state, r.request, now() - greatest(r.created_at, r.finished_at) AS waited, t.lease_owner = r.id AND t.lease_until > now() AS leased
+      FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+      WHERE r.revision = t.latest_revision AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}) AND greatest(r.created_at, r.finished_at) > now() - interval '7 days'
+    ), workers AS (SELECT max(seen_at) AS seen, sum(agents) FILTER (WHERE seen_at > now() - interval '3 minutes') AS agents FROM projects.review_workers)
+    SELECT signal, coalesce(value, 0)::bigint FROM (VALUES
+      ('runs_queued', (SELECT count(*) FROM open WHERE state = #{Queued})::numeric),
+      ('runs_reviewing', (SELECT count(*) FROM open WHERE state = #{Reviewing})),
+      ('runs_incomplete', (SELECT count(*) FROM open WHERE state = #{Incomplete})),
+      ('reviewing_unleased', (SELECT count(*) FROM open WHERE state = #{Reviewing} AND leased IS NOT TRUE)),
+      ('asks_pending', (SELECT count(*) FROM open WHERE request IS NOT NULL AND request->>'command' <> 'setup')),
+      ('oldest_wait_seconds', (SELECT extract(epoch FROM max(waited)) FROM open WHERE state = #{Queued})),
+      ('slots_capacity', (SELECT agents FROM workers)),
+      ('slots_leased', (SELECT count(*) FROM projects.pr_review_threads WHERE lease_until > now())),
+      ('worker_stale_seconds', (SELECT extract(epoch FROM now() - seen) FROM workers)),
+      ('workspace_builds_pending', (SELECT count(*) FROM background_jobs_long WHERE payload->>'tag' IN ('PrepareReviewWorkspace', 'PrepareBaseWorkspace') AND status IN ('queued', 'retry', 'locked'))),
+      ('setups_failing', (SELECT count(*) FROM projects.pr_review_proof_recipes WHERE failure IS NOT NULL))
+    ) v (signal, value)
+    UNION ALL SELECT 'setups_stage_' || s, (SELECT count(*) FROM projects.pr_review_proof_recipes WHERE stage = s) FROM generate_series(0, 4) s|]
 
 
 markSetupTried :: DB es => Lease -> Eff es ()

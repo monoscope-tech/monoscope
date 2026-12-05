@@ -3261,6 +3261,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     queued `shouldReturn` 2
     joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
     (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
+    -- reviewBacklog: the pending ask and the running review show system-wide, and a review whose
+    -- worker lost its lease shows as unleased; absent signals read 0, not their last value.
+    let backlog = runQueryEffect tr Reviews.reviewBacklog
+        signals names = (\rows -> map (`lookup` rows) names) <$> backlog
+        watched = ["runs_queued", "runs_reviewing", "asks_pending", "reviewing_unleased", "slots_leased", "setups_stage_0"]
+    length <$> backlog `shouldReturn` 16
+    signals watched `shouldReturn` map Just [0, 1, 1, 0, 1, 0]
+    dbExec tr "UPDATE projects.pr_review_threads SET lease_until = now() - interval '1 second' WHERE id = ?" (Only asked.threadId)
+    signals watched `shouldReturn` map Just [0, 1, 1, 1, 0, 0]
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
     runQueryEffect tr $ Reviews.queueSetupRun True running
     replicateM_ 2 $ runQueryEffect tr $ Reviews.queueJoinedAsk running

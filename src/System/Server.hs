@@ -460,6 +460,7 @@ runServer appLogger env tp = do
   let jobFibers =
         [ fiber "error-decay" $ BackgroundJobs.runErrorDecayFiber appLogger env tp
         , fiber "session-backfill" $ BackgroundJobs.runSessionBackfillTimer appLogger env tp
+        , fiber "review-backlog" $ BackgroundJobs.runReviewBacklogGauges appLogger env tp
         ]
   let consumerOnly = env.config.consumerOnly -- CONSUMER_ONLY: queue consumers + schema-learning workers; skip Warp/gRPC/odd-jobs/global-timers
   -- Live Tail splits across two roles, and one process can hold both. Matching needs the
