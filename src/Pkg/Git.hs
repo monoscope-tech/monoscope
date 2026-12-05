@@ -702,6 +702,7 @@ data PullRequestComment = PullRequestComment
   , performedViaGithubApp :: Maybe GitHubObjectId
   , user :: Maybe CommentAuthor
   , path :: Maybe Text
+  , authorAssociation :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequestComment

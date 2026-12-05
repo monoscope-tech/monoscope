@@ -699,6 +699,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
                     recordSides request outbox identifier proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
+                          -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
+                          -- short enough to be flags or ports are no secret, and replacing them would garble the log.
+                          redact text = foldl' (\logged (_, value) -> T.replace value "[redacted]" logged) text (filter ((>= 8) . T.length . snd) hooks.environment)
                        in active \session -> runExceptT do
                             (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
@@ -706,7 +709,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             -- run review effects, which only this thread may unlift, so it happens before the sides render.
                             for_ proof.setup \setup -> when (any (\r -> r.side == Head && r.status `elem` [Passed, Failed]) result.receipts)
                               $ for_ (listToMaybe [path | (logged, path, _) <- logs, logged == Workspace.Head]) \logFile -> do
-                                reach <- Media.setupReach . decodeUtf8 <$> readFileBS logFile
+                                reach <- Media.setupReach . redact . decodeUtf8 <$> readFileBS logFile
                                 for_ (reach >>= (.failure)) $ lift . hooks.setupFailed setup
                             -- Both sides render at once; each is an agg and ffmpeg pass under the review lease.
                             recorded <-
@@ -714,8 +717,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 let side = case receipt.side of Base -> Workspace.Base; Head -> Workspace.Head
                                 logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
                                 logBytes <- readFileBS logFile
-                                let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
-                                (cast, output) <- except $ Media.proofCast logBytes
+                                let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (redact $ decodeUtf8 logBytes)
+                                (cast, output) <- except $ bimap redact (fmap redact) $ Media.proofCast logBytes
                                 let browser = Media.browserMedia logBytes
                                     -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
                                     browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)

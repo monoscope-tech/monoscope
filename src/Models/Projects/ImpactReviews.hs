@@ -74,6 +74,7 @@ module Models.Projects.ImpactReviews (
   rateRun,
   setDismissal,
   saveProofs,
+  trustedAssociations,
   ProofRecipe (..),
   SetupReuse (..),
   proofRecipe,
@@ -324,9 +325,14 @@ decodeComment body = do
   unless (event.issue.number > 0) $ Left InvalidPayload
   unless (event.action == "created") $ Left UnsupportedAction
   unless (isJust event.issue.pullRequest) $ Left NotAnAsk
-  unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` ["OWNER", "MEMBER", "COLLABORATOR"]) $ Left UntrustedAuthor
+  unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` trustedAssociations) $ Left UntrustedAuthor
   (command, focus) <- maybeToRight NotAnAsk $ parseAsk comment.body
   pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, commentId = comment.id, ask = Ask{login = comment.user.login, command, focus}}
+
+
+-- | GitHub's @author_association@ values of people who can push to the repository.
+trustedAssociations :: [Text]
+trustedAssociations = ["OWNER", "MEMBER", "COLLABORATOR"]
 
 
 -- | The first @\@monoscope@ command in a comment, and any focus written after it.
@@ -728,8 +734,8 @@ proofEnvironments pid =
 
 
 -- | Test-mode credentials a repository's proofs export to their setup (a Stripe test key, a sandbox Auth0
--- tenant): one @KEY=value@ per line, keys as environment variable names. Values are encrypted at rest and
--- reach only proof VMs, never the agent.
+-- tenant): one @KEY=value@ per line, keys as environment variable names. Values are encrypted at rest, reach
+-- only the proof VMs of pull requests from the repository itself, and are redacted from the setup logs the agent reads.
 --
 -- >>> parseTestCredentials "STRIPE_KEY=sk_test_1\n\n AUTH0_DOMAIN = dev.example.com\n"
 -- Right [("STRIPE_KEY","sk_test_1"),("AUTH0_DOMAIN","dev.example.com")]
@@ -898,10 +904,10 @@ data SetupReuse = NoSetup | Reused | Changed
 
 
 -- | Stores one proof's recordings, all sides or none, under the run's next unused key. Only the run
--- holding the review lease can record, so a superseded attempt cannot add media. The setup behind a
--- successful head recording becomes the repository's saved recipe.
-saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
-saveProofs lease@(Lease run _) attempt script fault sides =
+-- holding the review lease can record, so a superseded attempt cannot add media. When @learns@, the setup
+-- behind a successful head recording becomes the repository's saved recipe.
+saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Bool -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
+saveProofs lease@(Lease run _) attempt learns script fault sides =
   fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
     (used :: Int64, charged :: Int64, free :: Int64) <-
       Hasql.oneTx
@@ -923,7 +929,7 @@ saveProofs lease@(Lease run _) attempt script fault sides =
         SELECT saved.run_id, saved.key, saved.side, shot.n, shot.label, shot.png
         FROM saved, unnest(#{V.fromList (map fst proof.shots)}::text[], #{V.fromList (map snd proof.shots)}::bytea[]) WITH ORDINALITY AS shot(label, png, n)
       ) SELECT true FROM saved|]
-    let setup = script.setup
+    let setup = guard learns *> script.setup
         reachOf wanted = find ((== wanted) . (.side)) (toList sides) >>= (.setup)
         -- Older guests print no stage; a head that passed still proves the setup ran.
         headStage = maybe (bool Agent.SetupFailed Agent.SetupRan $ any (\p -> p.side == Agent.Head && p.exitCode == Just 0) sides) (.stage) (reachOf Agent.Head)

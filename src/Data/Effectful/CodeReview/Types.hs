@@ -187,7 +187,7 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, setup :: Maybe T
 
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
--- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only.
+-- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
 data ProofHooks m = ProofHooks {save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 

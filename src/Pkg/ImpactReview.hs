@@ -867,12 +867,18 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       baseRevision <- require $ first show $ Agent.mkRevision pr.base.revision
       headRevision <- require $ first show $ Agent.mkRevision pr.head.revision
       let mapped = any (isJust . (.service)) mappings
+          -- Only collaborators can push branches to the base repository, so a fork's head may be an outsider's code,
+          -- text and instructions: it gets no test credentials, and none of it may become project knowledge.
+          forked = pr.head.repo /= pr.base.repo
       saved <- if mapped then require =<< Agent.readSessionContext (Agent.ReviewSubject run.id) context.rootId else pure Nothing
       -- A chain's first execution has nothing to resume: earlier calls belong to a finished review of this head.
       when (mapped && context.id /= context.rootId) $ requireRetainedSession run.projectId (Usage.Review run.id) saved
       credentials <-
-        Reviews.testCredentials (encodeUtf8 cfg.apiKeyEncryptionSecretKey) run.projectId run.owner run.repo
-          >>= either (\err -> [] <$ Log.logAttention "Repository test credentials could not be read; proofs run without them" (run.id, Reviews.credentialsErrorText err)) pure
+        if forked
+          then pure []
+          else
+            Reviews.testCredentials (encodeUtf8 cfg.apiKeyEncryptionSecretKey) run.projectId run.owner run.repo
+              >>= either (\err -> [] <$ Log.logAttention "Repository test credentials could not be read; proofs run without them" (run.id, Reviews.credentialsErrorText err)) pure
       initial <- maybe (freshInput cfg baseRevision headRevision (map fst credentials)) (pure . (.input)) saved
       unless (initial.base == baseRevision && initial.head == headRevision) $ throwError $ ReviewFailure "Review source changed while awaiting continuation"
       let evidence = initial.evidence
@@ -902,9 +908,6 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             Agent.ProjectMemory Memory.Write{} -> Catalog.localPolicy Catalog.WriteProjectMemory
                             (Agent.Recall{}; Agent.OpenIssues; Agent.ServiceMonitors) -> Catalog.ReadOnly ProjectMembers.PView
                             Agent.Remember{} -> Catalog.ConversationWrite
-                          -- Only collaborators can push branches to the base repository, so a fork's head may be an
-                          -- outsider's, and the run reads its text and instructions: none of it may become project knowledge.
-                          forked = pr.head.repo /= pr.base.repo
                       if forked && capability == Catalog.ProjectMemoryWrite
                         then pure $ Left "Reviews of pull requests from forks cannot change the project wiki"
                         else
@@ -941,10 +944,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                         -- A setup becomes browser-ready only once a second model confirms it starts the repository's own app.
                         learned <- Reviews.proofRecipe run
                         let browserReady = any ((== Just Agent.BrowserReady) . fmap (.stage) . (.setup)) sides
-                            keep = Reviews.saveProofs lease attemptId script fault sides
+                            keep = Reviews.saveProofs lease attemptId (not forked) script fault sides
                         stored <- case script.setup of
                           Just setup
                             | browserReady
+                            , not forked
                             , maybe True (\r -> r.stage < 4 || r.setup /= setup) learned ->
                                 approveSetup run setup >>= maybe keep \reason ->
                                   Left ("Monoscope's setup check rejected this setup. " <> reason <> " Record it again once it starts the repository's own app with logins it created.") <$ Reviews.recordSetupFailure lease setup reason
@@ -954,7 +958,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           when (Just recipe.setup == script.setup) $ whenLeftM_ (mirrorSetup run attemptId recipe) (Log.logAttention "Proof setup was not mirrored to the wiki" . (run.id,))
                         Metrics.count Metrics.proofOutcomes 1 [("fault", OA.toAttribute $ T.toLower $ show @Text fault), ("browser", OA.toAttribute $ any (.browser) sides)]
                         pure $ fst <$> stored
-                    , setupFailed = \setup failure -> whenM (Reviews.currentRun lease) $ Reviews.recordSetupFailure lease setup failure
+                    , setupFailed = \setup failure -> unless forked $ whenM (Reviews.currentRun lease) $ Reviews.recordSetupFailure lease setup failure
                     , progress = \event -> whenM (Reviews.currentRun lease) do
                         -- Bookkeeping: a failure is logged and the proof goes on.
                         updated <- tryAny $ Reviews.recordProgress lease event >>= traverse_ (\claims -> unless (Reviews.setupOnly run) $ raise . publishProgress lease context conn pr claims =<< recordedProofs)
@@ -1001,7 +1005,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           for_ (lefts threads) $ Log.logAttention "Pull request discussion could not be read" . (run.id,)
           -- Another proof bot's reports are its findings, not asks; feeding them in would copy its verdicts.
           -- An @monoscope command is this review's request, not a reviewer's ask; its focus already reaches the prompt.
-          let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user
+          -- Only members and the repository's installed bots may steer a run that can write the project wiki.
+          let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || maybe False (("[bot]" `T.isSuffixOf`) . (.login)) c.user)
               -- Asks arrive late, so the newest of each thread are kept.
               discussion = take 20 [AE.object ["author" AE..= fmap (.login) c.user, "path" AE..= c.path, "comment" AE..= T.take 800 c.body] | c <- concatMap (reverse . filter (not . skipped)) (rights threads)]
           until <- Time.currentTime
@@ -1794,8 +1799,8 @@ publishIssueFix pid fid = do
   let cfg = ctx.config
   outcome <- runExceptT do
     published <- mapExceptT raise $ fixPublication pid fid
-    -- The routine's policy applies immediately, so a fix verified before it turned read-only stays unpublished.
-    whenJustM (lift $ Issues.getEventRoutine pid Issues.EventIssueFix) \routine -> unless (publishesFixes routine.policy) $ throwE PolicyHeld
+    -- The routine's policy applies immediately, so a fix verified before it turned read-only, paused or deleted stays unpublished.
+    unlessM (lift $ any (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix) $ throwE PolicyHeld
     accounts <- lift $ GitSync.getGitHubCredentials pid
     personal <-
       lift $ catMaybes <$> forM [c | c <- accounts, c.host == Git.GitHub, isNothing c.apiBase, isNothing c.installationId] \c ->
@@ -1901,7 +1906,7 @@ askForProof pid fid published number = do
 
 
 -- | Why a verified fix has no pull request yet. 'NotPublishable': no longer an approved fix its owner can see;
--- 'PolicyHeld': the autofix routine's policy does not allow publication.
+-- 'PolicyHeld': the autofix routine is paused or deleted, or its policy does not allow publication.
 data PublishSkip = NotPublishable | MappingRemoved | DuplicatePullRequest Word64 | PolicyHeld | TokenUnavailable Text | RepositoryUnreadable Text | PublicationFailed Publication.Failure
   deriving stock (Show)
 

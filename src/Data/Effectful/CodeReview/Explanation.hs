@@ -1,5 +1,6 @@
 module Data.Effectful.CodeReview.Explanation (renderExplanation, readExplanationMedia, proofScript, proofCast, proofFailure, Window (..), clipCast, proofAdvice, setupReach, contrastSides, contrastPair, renderProof, BrowserMedia (..), browserMedia, renderVideo) where
 
+import Codec.Compression.Zlib.Internal qualified as Zlib
 import Codec.Picture (Image (..), PixelRGBA8 (..), convertRGBA8, decodePng, encodePng, generateImage, pixelAt)
 import Conduit (runConduit, (.|))
 import Data.Aeson qualified as AE
@@ -305,7 +306,7 @@ clipCast highlight cast = case BS8.lines cast of
 -- 1
 proofAdvice :: [(Text, ByteString)] -> Maybe ByteString -> Text -> [Text]
 proofAdvice shots card output =
-  ["Screenshot \"" <> label <> "\" is too tight to place the change; retake it framing the row, card or panel around it, with the same locator on both sides." | (label, png) <- shots, BS.length png >= 24, foldl' (\n b -> n * 256 + fromIntegral b) (0 :: Int) (BS.unpack $ BS.take 4 $ BS.drop 16 png) < 480]
+  ["Screenshot \"" <> label <> "\" is too tight to place the change; retake it framing the row, card or panel around it, with the same locator on both sides." | (label, png) <- shots, maybe False ((< 480) . fst) (pngSize png)]
     <> ["The terminal card shows no command; show each step with run 'cmd' (curl, psql, the script) so the card prints the command beside its output." | null shots, isJust card, not (any (T.isPrefixOf "$ " . stripSgr) (lines output))]
     <> ["The locator matched a hidden element, which sits in a closed dialog, menu, tab or drawer: click the control that opens it first, then wait for it; retrying the same locator fails the same way." | "resolved to hidden" `T.isInfixOf` output]
     <> ["The locator matched several elements (a hidden modal often repeats the text): use the scoped locator Playwright printed for the one you mean, such as locator('#form').getByText(...)." | "strict mode violation" `T.isInfixOf` output]
@@ -385,14 +386,19 @@ changedRegions a b = clusters $ S.fromList [(cx, cy) | cy <- [0 .. (h - 1) `div`
 -- Just (SetupReach {stage = SessionsReady, seconds = 41, roles = ["admin","member"], failure = Nothing})
 -- >>> setupReach "monoscope-setup-reached: 9 1\n"
 -- Nothing
+--
+-- Code the setup starts can write to proof.sh's stdout too, so proof.sh's own line, the last, counts.
+--
+-- >>> (.stage) <$> setupReach "monoscope-setup-reached: 4 1 admin\nmonoscope-setup-reached: 1 0\n"
+-- Just SetupRan
 setupReach :: Text -> Maybe SetupReach
-setupReach output = case T.breakOn marker output of
-  (_, "") -> Nothing
-  (before, rest) -> case words $ T.takeWhile (/= '\n') $ T.drop (T.length marker) rest of
+setupReach output = case T.breakOnEnd marker output of
+  ("", _) -> Nothing
+  (through, rest) -> case words $ T.takeWhile (/= '\n') rest of
     level : took : more
       | Just stage <- find ((== readMaybe (toString level)) . Just . fromEnum) [minBound .. maxBound]
       , Just seconds <- readMaybe (toString took) ->
-          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 2000 before)}
+          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 2000 $ T.dropEnd (T.length marker) through)}
     _ -> Nothing
   where
     marker = "monoscope-setup-reached: "
@@ -587,22 +593,42 @@ data BrowserMedia = BrowserMedia {video :: Maybe ByteString, shots :: [(Text, By
 
 -- |
 -- >>> let section name param bytes = "\n::monoscope-" <> name <> "::" <> param <> "\n" <> extractBase64 (Base64.encodeBase64' bytes) <> "\n::monoscope-" <> name <> "-end::\n"
--- >>> let logged = "noise" <> section "shot" "Menu open" "\137PNG1" <> section "shot" "Not an image" "GIF89a" <> section "video" "webm" "webm-bytes" <> section "chapters" "" "0\tOpen the menu\n7.5\tEnd the survey\nbad\tline\n" <> section "page" "" "Explorer\t127.0.0.1:8080/p/x\n"
--- >>> browserMedia logged
--- BrowserMedia {video = Just "webm-bytes", shots = [("Menu open","\137PNG1")], chapters = [(0.0,"Open the menu"),(7.5,"End the survey")], page = Just ("Explorer","127.0.0.1:8080/p/x")}
+-- >>> let png = toStrict $ encodePng $ generateImage (\_ _ -> PixelRGBA8 0 0 0 255) 2 2
+-- >>> let logged = "noise" <> section "shot" "Menu open" png <> section "shot" "Not an image" "GIF89a" <> section "shot" "No header" "\137PNG1" <> section "video" "webm" "webm-bytes" <> section "chapters" "" "0\tOpen the menu\n7.5\tEnd the survey\nbad\tline\n" <> section "page" "" "Explorer\t127.0.0.1:8080/p/x\n"
+-- >>> let media = browserMedia logged
+-- >>> (media.video, map fst media.shots, media.chapters, media.page)
+-- (Just "webm-bytes",["Menu open"],[(0.0,"Open the menu"),(7.5,"End the survey")],Just ("Explorer","127.0.0.1:8080/p/x"))
 -- >>> browserMedia "a terminal proof's log"
 -- BrowserMedia {video = Nothing, shots = [], chapters = [], page = Nothing}
 browserMedia :: ByteString -> BrowserMedia
 browserMedia logBytes =
   BrowserMedia
     { video = snd <$> listToMaybe (sections "video")
-    , shots = take 4 [(T.strip label, png) | (label, png) <- sections "shot", "\137PNG" `BS.isPrefixOf` png]
+    , shots = take 4 [(T.strip label, png) | (label, png) <- sections "shot", decodable png]
     , -- Chapters only point into a video.
       chapters = take 12 [(at, T.take 80 label) | (_, tsv) <- take 1 (sections "chapters" <* sections "video"), line <- lines (decodeUtf8 tsv), let (at', label') = T.breakOn "\t" line, Just at <- [readMaybe @Double (toString at')], at >= 0, let label = T.strip (T.drop 1 label'), not (T.null label)]
     , page = listToMaybe [bimap (T.take 34 . T.strip) (T.take 140 . T.strip . T.drop 1) (T.breakOn "\t" line) | (_, tsv) <- sections "page", line <- take 1 (lines (decodeUtf8 tsv))]
     }
   where
     sections name = [(param, decoded) | (param, encoded) <- logSections name logBytes, Right decoded <- [Base64.decodeBase64Untyped encoded]]
+    -- Guest PNGs are decoded in the server's shared heap, and JuicyPixels allocates the declared width x height
+    -- and inflates all image data before checking either, so both are bounded first, the data lazily.
+    decodable png =
+      BS.length png <= 2097152 && case pngSize png of
+        Just (w, h) | w <= 32768, h <= 32768, w * h <= 16777216 -> Zlib.foldDecompressStreamWithInput (\chunk k n -> let m = n + BS.length chunk in m <= h * (8 * w + 16) && k m) (\_ _ -> True) (\_ _ -> False) (Zlib.decompressST Zlib.zlibFormat Zlib.defaultDecompressParams) (toLazy $ BS.concat $ imageData $ BS.drop 8 png) 0
+        _ -> False
+    imageData chunks
+      | BS.length chunks < 8 = []
+      | otherwise = let n = word32 0 chunks in [BS.take n (BS.drop 8 chunks) | BS.take 4 (BS.drop 4 chunks) == "IDAT"] <> imageData (BS.drop (n + 12) chunks)
+
+
+-- | A PNG's IHDR width and height.
+pngSize :: ByteString -> Maybe (Int, Int)
+pngSize png = guard (BS.take 8 png == "\137PNG\r\n\SUB\n" && BS.take 4 (BS.drop 12 png) == "IHDR" && BS.length png >= 24) $> (word32 16 png, word32 20 png)
+
+
+word32 :: Int -> ByteString -> Int
+word32 at = foldl' (\n b -> n * 256 + fromIntegral b) 0 . BS.unpack . BS.take 4 . BS.drop at
 
 
 -- | The sections @proof.sh@ prints as @::monoscope-NAME::PARAM@, a base64 payload line and
