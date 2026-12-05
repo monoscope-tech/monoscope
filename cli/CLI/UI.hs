@@ -1,5 +1,6 @@
 module CLI.UI (
   selectFromList,
+  drawList,
   Picker,
   pickerAvailable,
   pickItem,
@@ -22,6 +23,7 @@ import Data.Vector qualified as V
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Graphics.Vty qualified as Vty
+import Pkg.CLIFormat (escapeControls)
 import System.IO (hIsTerminalDevice)
 import UnliftIO.Async (withAsync)
 import UnliftIO.Concurrent (threadDelay)
@@ -68,9 +70,9 @@ selectFromList interactive title items
 
 selectFallback :: Text -> [(Text, Text)] -> IO (Maybe Text)
 selectFallback title items = do
-  putTextLn $ "\n" <> title <> ":"
+  putTextLn $ "\n" <> escapeControls title <> ":"
   forM_ (zip [1 :: Int ..] items) $ \(i, (_, label)) ->
-    putTextLn $ "  " <> show i <> ". " <> label
+    putTextLn $ "  " <> show i <> ". " <> escapeControls label
   putStr ("Select [1]: " :: String)
   hFlush stdout
   input <- toText <$> getLine
@@ -93,13 +95,13 @@ listApp title =
     }
 
 
-drawList :: Text -> BL.List ListName (Text, Text) -> [B.Widget ListName]
+drawList :: (Ord n, Show n) => Text -> BL.List n (Text, Text) -> [B.Widget n]
 drawList title l =
   [ BC.center
-      $ BB.borderWithLabel (B.txt $ " " <> title <> " ")
+      $ BB.borderWithLabel (B.txt $ " " <> escapeControls title <> " ")
       $ B.hLimit 60
       $ B.vLimit (min 20 (V.length (BL.listElements l) + 2))
-      $ BL.renderList (\sel (_, label) -> B.txt $ (if sel then "▸ " else "  ") <> label) True l
+      $ BL.renderList (\sel (_, label) -> B.txt $ (if sel then "▸ " else "  ") <> escapeControls label) True l
   ]
 
 
