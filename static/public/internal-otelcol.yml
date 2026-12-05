@@ -38,13 +38,22 @@ receivers:
           static_configs:
             - targets: ['0.0.0.0:8888']
 
-  # Postgres server metrics (postgresql.* feeds the PostgreSQL dashboard), as the readonly role.
-  # Credentials come from the service env only: this file is served publicly.
+  # Postgres server metrics (postgresql.* feeds the PostgreSQL dashboard) as the otel_monitor role
+  # (pg_monitor plus SELECT on the review tables). This file is served publicly, so the password comes
+  # from the service env only; without it these receivers log scrape errors and the collector still runs.
   postgresql:
-    endpoint: ${env:PG_MONITOR_ENDPOINT}
-    username: ${env:PG_MONITOR_USER}
-    password: ${env:PG_MONITOR_PASSWORD}
-    collection_interval: 60s
+    endpoint: ${env:PG_MONITOR_ENDPOINT:-srv-captain--timescaledb:5432}
+    username: otel_monitor
+    password: ${env:PG_MONITOR_PASSWORD:-unset}
+    databases: [monoscope-prod-eu-pg]
+    # Per-table and per-index series cover every TimescaleDB chunk (~350 tables, ~800 indexes), so
+    # scrape every 5 minutes and drop the per-object sizes the PostgreSQL dashboard does not read.
+    collection_interval: 300s
+    metrics:
+      postgresql.index.size:
+        enabled: false
+      postgresql.table.size:
+        enabled: false
     tls:
       insecure: true
 
@@ -53,7 +62,7 @@ receivers:
   # Feeds the Impact reviews dashboard and its monitors in past3.
   sqlquery/reviews:
     driver: postgres
-    datasource: ${env:PG_MONITOR_DATABASE_URL}
+    datasource: postgres://otel_monitor:${env:PG_MONITOR_PASSWORD:-unset}@${env:PG_MONITOR_ENDPOINT:-srv-captain--timescaledb:5432}/monoscope-prod-eu-pg?sslmode=disable
     collection_interval: 60s
     queries:
       # Every signal on each scrape, zero when nothing matches, so a drained queue reads 0.
