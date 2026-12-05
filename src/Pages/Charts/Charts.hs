@@ -3,7 +3,6 @@
 module Pages.Charts.Charts (queryMetrics, queryProjectMetrics, queryMetricsStream, queryMetricsWithCacheUsing, ChartStream, streamQuery_, StreamDesynced (..), MetricsData (..), MetricsStats (..), DataType (..), convertTimestampsToMs) where
 
 import Control.Concurrent (threadWaitRead)
-import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as E
 import Control.Exception.Annotated (checkpoint, try)
@@ -42,7 +41,6 @@ import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTimeNSec)
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Ids qualified as Projects
-import Models.Projects.Projects qualified as ProjectsM
 import OpenTelemetry.Attributes qualified as OA
 import Pages.Charts.Types (DataType (..), MetricsData (..), MetricsStats (..))
 import Pkg.Components.TimePicker qualified as Components
@@ -56,7 +54,7 @@ import Relude
 import Servant qualified
 import Servant.Server (ServerError (errBody), err400)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..))
+import System.Config (AuthContext (..), withDemoSlot)
 import System.IO.Error (ioeGetLocation)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
@@ -525,17 +523,11 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
   where
     pool = metricsPool authCtx dbSource
     baseMetricsData = emptyMetricsFor now fromD toD
-    -- The public demo project, read anonymously, holds at most 'demoChartSlots' of the
-    -- TimeFusion connections every tenant's charts draw from.
-    demoSlot :: IO b -> IO b
-    demoSlot
-      | pid == ProjectsM.demoProjectId && usesTimefusionBackend dbSource = E.bracket_ (waitQSem authCtx.demoChartSlots) (signalQSem authCtx.demoChartSlots)
-      | otherwise = Relude.id
     -- @deadline@ marks user SQL on the shared Postgres pool: it runs read-only, so a SELECT calling
     -- setval cannot move a sequence every tenant shares, and is cut off, so one statement cannot
     -- hold a connection they share (TimeFusion takes no session settings).
     withConn :: (Connection -> IO a) -> IO a
-    withConn act = demoSlot $ withResource pool \conn -> case deadline of
+    withConn act = withDemoSlot authCtx pid $ withResource pool \conn -> case deadline of
       Nothing -> act conn
       Just d -> withTransactionMode (TransactionMode ReadCommitted ReadOnly) conn $ execute conn "SET LOCAL statement_timeout = ?" (Only d) *> act conn
     runQ :: FromRow r => IO [r]

@@ -191,7 +191,7 @@ minsToInterval = \case
 
 alertUpsertPostH :: Projects.ProjectId -> AlertUpsertForm -> ATAuthCtx (RespHeaders Alert)
 alertUpsertPostH pid form = do
-  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   everyoneM <- ManageMembers.getEveryoneTeam pid
   let alertId = form.alertId >>= UUID.fromText
       emailAll = null form.teams || maybe False (\team -> team.id `elem` form.teams) everyoneM

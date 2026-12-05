@@ -864,7 +864,7 @@ threadPageGetH pid convId docM runM hxTarget = do
 routineInstallPostH :: Projects.ProjectId -> RoutineTemplateForm -> ATAuthCtx (ActionResult UnknownTemplate AIPage)
 routineInstallPostH pid form = act do
   (_, project, _) <- mkAIPageCtx pid
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- requireRoutineEdit pid
   forM (maybeToRight UnknownTemplate $ Issues.routineTemplate form.templateKey) \template ->
     ThreadPage pid <$> do
       Issues.ensureRoutineTemplate sess.user.id pid project.timeZone template >>= \case
@@ -878,7 +878,7 @@ startThreadPostHWithTools projectTools pid form = act do
   forM newThread \request -> do
     origin <- case request of
       NewChat _ -> pure Issues.WebConversation
-      NewRoutine _ interval -> Issues.WebRoutine interval <$ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+      NewRoutine _ interval -> Issues.WebRoutine interval <$ requireRoutineEdit pid
     requestId <- maybe (UUIDId <$> UUID.genUUID) pure form.requestId
     let convId = requestConversation requestId
     ThreadPage pid convId <$ submitTurn projectTools origin requestId (form.allowActions == Just True) QueuedTurn pid convId (case request of NewChat p -> p; NewRoutine p _ -> p)
@@ -962,7 +962,8 @@ submitTurn :: Maybe AI.ProjectTools -> Issues.InteractiveOrigin -> UUIDId "ai_ro
 submitTurn projectTools origin requestId allowActions runner pid convId prompt = do
   appCtx <- ask @AuthContext
   (sess, _) <- Projects.sessionAndProject pid
-  let policy = if allowActions then Issues.Autonomous else Issues.Observe
+  -- The shared demo guest is anyone on the internet: its turns may read, never act.
+  let policy = if allowActions && not (Projects.isDemoGuest sess.user) then Issues.Autonomous else Issues.Observe
   retained <- Issues.getRoutineRun pid requestId
   member <- ProjectMembers.getUserPermission pid sess.user.id
   let browserOnly = case (.source) <$> retained of
@@ -1030,8 +1031,7 @@ enqueue write = do
 routinePostH :: Projects.ProjectId -> UUIDId "conversation" -> RoutineForm -> ATAuthCtx (RespHeaders (Done AIPage))
 routinePostH pid convId form = do
   authorizeConversation pid convId
-  void (ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid)
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- requireRoutineEdit pid
   whenJustM (Issues.getConversation pid convId) \conversation ->
     when (conversation.conversationType == Issues.CTWeb) do
       enqueue (Issues.upsertRoutine sess.user.id pid convId form.intervalMinutes)
@@ -1040,26 +1040,25 @@ routinePostH pid convId form = do
 
 
 routinePausePostH :: Projects.ProjectId -> UUIDId "conversation" -> ATAuthCtx (RespHeaders (Done AIPage))
-routinePausePostH pid convId = authorizeConversation pid convId >> void (ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid) >> Issues.pauseRoutine pid convId >> Jobs.wakeStoppedReviews (Issues.StopRoutine pid convId) >> done (ThreadPage pid convId)
+routinePausePostH pid convId = authorizeConversation pid convId >> void (requireRoutineEdit pid) >> Issues.pauseRoutine pid convId >> Jobs.wakeStoppedReviews (Issues.StopRoutine pid convId) >> done (ThreadPage pid convId)
 
 
 routineCancelPostH, routineDeleteH :: Projects.ProjectId -> UUIDId "conversation" -> ATAuthCtx (RespHeaders (Done AIPage))
-routineCancelPostH pid convId = authorizeConversation pid convId >> void (ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid) >> Issues.cancelRoutineRun pid convId >> Jobs.wakeStoppedReviews (Issues.StopRoutine pid convId) >> done (RoutinesPage pid)
+routineCancelPostH pid convId = authorizeConversation pid convId >> void (requireRoutineEdit pid) >> Issues.cancelRoutineRun pid convId >> Jobs.wakeStoppedReviews (Issues.StopRoutine pid convId) >> done (RoutinesPage pid)
 
 
 -- | Resume a paused routine on its schedule, or (@now@) start an active one immediately.
 routineResumePostH :: Projects.ProjectId -> UUIDId "conversation" -> Bool -> ATAuthCtx (RespHeaders (Done AIPage))
 routineResumePostH pid convId now = do
   authorizeConversation pid convId
-  void (ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid)
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- requireRoutineEdit pid
   enqueue (Issues.resumeRoutine (bool Issues.ResumeSchedule Issues.RunNow now) sess.user.id pid convId)
   done $ ThreadPage pid convId
 
 
 routineDeleteH pid convId = do
   authorizeConversation pid convId
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- requireRoutineEdit pid
   titleM <- fmap (.title) <$> Issues.getConversation pid convId
   Issues.pauseRoutine pid convId >> Jobs.wakeStoppedReviews (Issues.StopRoutine pid convId) >> Issues.deleteRoutine pid convId
   Projects.logAudit pid Projects.AERoutineDeleted sess (Projects.AuditTarget Projects.ATRoutine convId.toText <$> titleM) Nothing
@@ -1069,7 +1068,7 @@ routineDeleteH pid convId = do
 routineDestinationPostH :: Projects.ProjectId -> UUIDId "conversation" -> RoutineDestinationForm -> ATAuthCtx (ActionResult EmailOnlyForReports AIPage)
 routineDestinationPostH pid convId form = act do
   authorizeConversation pid convId
-  void (ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid)
+  void (requireRoutineEdit pid)
   applied <- Issues.setRoutineDestination pid convId form.destination
   pure $ if not applied && form.destination == Issues.DestinationEmail then Left EmailOnlyForReports else Right (RoutinesPage pid)
 
@@ -1077,7 +1076,7 @@ routineDestinationPostH pid convId form = act do
 routinePolicyPostH :: Projects.ProjectId -> UUIDId "conversation" -> RoutinePolicyForm -> ATAuthCtx (ActionResult NoReviewClasses PolicySaved)
 routinePolicyPostH pid conversation form = act do
   authorizeConversation pid conversation
-  (session, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (session, _) <- requireRoutineEdit pid
   case form of
     MissingReviewClasses -> pure $ Left NoReviewClasses
     RoutinePolicyForm policy -> Right PolicySaved <$ Issues.setRoutinePolicy session.user.id pid conversation policy
@@ -1114,7 +1113,7 @@ instance Outcome OperationReviewed where
 
 operationReviewPostH :: Projects.ProjectId -> UUIDId "agent_operation" -> OperationReviewForm -> ATAuthCtx (RespHeaders (Done OperationReviewed))
 operationReviewPostH pid identifier form = do
-  (session, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (session, _) <- requireRoutineEdit pid
   response <- Jobs.reviewOperation pid session.user.id identifier form.decision
   when (response == Investigations.ReviewUnavailable) $ throwError Servant.err403
   when (response == Investigations.ReviewExpired) $ addErrorToast "This action's review deadline has passed." Nothing
@@ -1196,14 +1195,19 @@ routineRunGetH pid runId originM = do
 routineInstructionsPostH :: Projects.ProjectId -> UUIDId "conversation" -> RoutineInstructionsForm -> ATAuthCtx (ActionResult PromptError AIPage)
 routineInstructionsPostH pid convId form = act do
   authorizeConversation pid convId
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- requireRoutineEdit pid
   forM (normalizeQuery form.instructions) \instructions -> ThreadPage pid convId <$ Issues.setRoutineInstructions sess.user.id pid convId instructions
+
+
+-- | Routines and action reviews act through the project's accounts, so never for the shared demo guest.
+requireRoutineEdit :: Projects.ProjectId -> ATAuthCtx (Projects.Session, Projects.Project)
+requireRoutineEdit = ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit
 
 
 canEditRoutines :: Projects.ProjectId -> ATAuthCtx Bool
 canEditRoutines pid = do
   (sess, _) <- Projects.sessionAndProject pid
-  maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getUserPermission pid sess.user.id
+  if Projects.isDemoGuest sess.user then pure False else maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getUserPermission pid sess.user.id
 
 
 currentViewerPermission :: Projects.ProjectId -> ATAuthCtx ProjectMembers.Permissions

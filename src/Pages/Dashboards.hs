@@ -1636,7 +1636,7 @@ instance Outcome WidgetMonitorSaved where
 
 widgetAlertUpsertH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> WidgetAlertForm -> ATAuthCtx (ActionResult WidgetMonitorRejection WidgetMonitorSaved)
 widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
-  (session, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (session, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   authorizeStoredSql pid $ foldMap widgetSqls $ rightToMaybe . AE.eitherDecodeStrict @Widget.Widget . encodeUtf8 =<< form.widgetJson
   now <- Time.currentTime
   let creatingWidget = isJust form.widgetJson

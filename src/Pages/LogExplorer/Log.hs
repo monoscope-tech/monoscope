@@ -82,15 +82,15 @@ import Pkg.Components.TimePicker qualified as Components
 import Pkg.Components.Widget (WidgetAxis (..), WidgetType (WTTimeseries, WTTimeseriesLine))
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (CamelSchema (..))
-import Pkg.LiveTail (capRowValue)
-import Pkg.Parser (PageCursor (..), PageDirection (..), ResultShape (..), defaultQueryLimit, pSource, parseQueryToAST, resultShape, toQText)
+import Pkg.LiveTail (boundedQuery, capRowValue, registerErrorMessage)
+import Pkg.Parser (PageCursor (..), PageDirection (..), ResultShape (..), defaultQueryLimit, pSource, resultShape, toQText)
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.Parser.Stats (QueryError (..), Section (TakeCommand), pSortSection, parseQueryDiagnosed)
 import Pkg.SchemaLearning (FacetData (..), FacetSummary (..), FacetValue (..))
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Servant qualified
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
 import System.Types
@@ -618,11 +618,11 @@ buildLogResult withChildren' shape pid now sinceM addCols removeCols (requestVec
 -- | Standalone query function for the v1 API events endpoint. Returns a
 -- JSON-shaped 400 (@{"error": {code, message, field?, suggestion?, details?}}@)
 -- for parse/query errors instead of raw Hasql/SQL.
-queryEvents :: (DB es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log.Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
+queryEvents :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log.Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
 queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttributesM environmentM serviceM = do
   now <- Time.currentTime
   let queryInput = fromMaybe "" queryM
-  queryAST <- either (refuse . KqlInvalid) pure $ parseQueryToAST queryInput
+  queryAST <- either (refuse . KqlInvalid) pure $ parseBoundedKql queryInput
   let (fromD, toD, _) = Components.parseTimeRange now (Components.TimePicker sinceM fromM toM)
       -- Apply the API `limit` as the query row-limit (when KQL has none) so selectLogTable
       -- returns exactly the page; a post-hoc `V.take` would miscount hasMore since
@@ -630,8 +630,13 @@ queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttr
       hasKqlLimit = any (\case TakeCommand{} -> True; _ -> False) queryAST
       queryAST' = if hasKqlLimit then queryAST else queryAST <> [TakeCommand (min defaultQueryLimit (fromMaybe 100 limitM))]
   -- Default to exact-match (no trace expansion); UI passes True via apiLogH.
+  authCtx <- Effectful.Reader.Static.ask @AuthContext
   either (refuse . translateQueryError) (buildLogResult (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
-    =<< LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM
+    =<< withDemoSlot authCtx pid (LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM)
+
+
+parseBoundedKql :: Text -> Either Text [Section]
+parseBoundedKql = first registerErrorMessage . boundedQuery
 
 
 -- | Every refusal the explorer's JSON endpoints answer with, as a 400 'ApiProblem' (which the CLI's
@@ -693,7 +698,7 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
   (sess, project, bw) <- mkPageCtx pid
   let queryInput = maybeToMonoid queryM'
       parseError msg = addTriggerEvent "showParseError" (AE.toJSON msg) >> addErrorToast "Error parsing query" (Just msg) $> ([], Just msg)
-  (queryAST, parseErrorMsg) <- case parseQueryToAST queryInput of
+  (queryAST, parseErrorMsg) <- case parseBoundedKql queryInput of
     Left err -> parseError err
     Right ast
       | not (T.null (T.strip queryInput)) && null ast -> parseError "Invalid query syntax"
@@ -871,7 +876,7 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       emptyTable = (V.empty, ["timestamp", "summary", "duration"], 0)
   -- Carry a sanitized failure message alongside the (empty) table so the client
   -- can show an error state instead of a misleading "no events" list.
-  let parsed = parseQueryToAST (maybeToMonoid q.query)
+  let parsed = parseBoundedKql (maybeToMonoid q.query)
   (errM, tableData) <- case parsed of
     Left err ->
       Log.logInfo
@@ -887,7 +892,7 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
         Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText ast) ast Nothing
       resultE <-
-        LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
+        withDemoSlot authCtx pid $ LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
         Left err -> Log.logAttention "log-explorer.data query failed" (AE.object ["project_id" AE..= pid.toText, "source" AE..= fromMaybe "spans" q.source, "error" AE..= err]) $> (Just (sanitizeBackendError err), emptyTable)
         Right t -> pure (Nothing, t)
@@ -997,7 +1002,7 @@ logPatternsH pid queryM' sinceM fromM toM sourceM pTargetM skipM = do
   -- Start (epoch seconds) of the earliest of the 24 hourly volume slots, so the
   -- client can map bar i to the clock hour @baseHourEpoch + i*3600@ (see buildHourlyBuckets).
   let baseHourEpoch = (floor (utcTimeToPOSIXSeconds now) `div` 3600 - 23) * 3600 :: Int
-  case parseQueryToAST (maybeToMonoid queryM') of
+  case parseBoundedKql (maybeToMonoid queryM') of
     Left err -> Log.logInfo "Log explorer patterns: rejected invalid KQL query" err >> addRespHeaders (PatternsView 0 V.empty False 0)
     Right queryAST -> do
       (total, rows) <- LogQueries.fetchLogPatterns pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
@@ -1008,7 +1013,7 @@ logPatternsH pid queryM' sinceM fromM toM sourceM pTargetM skipM = do
 logSessionsH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders SessionsView)
 logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
   (authCtx, _, fromD, toD, envM, serviceM) <- logDataEnv pid sinceM fromM toM
-  case parseQueryToAST (maybeToMonoid queryM') of
+  case parseBoundedKql (maybeToMonoid queryM') of
     Left err -> Log.logInfo "Log explorer sessions: rejected invalid KQL query" err >> addRespHeaders (SessionsView 0 V.empty Nothing)
     Right queryAST -> do
       let skip = fromMaybe 0 skipM
@@ -1613,7 +1618,7 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
     Just "pattern" -> pure (LogQueries.ExpandPattern key, 20)
     _ -> refuse ExpandUnknownKind
 
-  queryAST <- either (refuse . KqlInvalid) pure (parseQueryToAST (maybeToMonoid queryM))
+  queryAST <- either (refuse . KqlInvalid) pure (parseBoundedKql (maybeToMonoid queryM))
 
   (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 

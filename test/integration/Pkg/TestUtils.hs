@@ -964,7 +964,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   atomically $ writeTVar extractionWorker.lifecycle ExtractionWorker.Accepting
   traceSessionCache <- QueryCache.newTraceSessionCache
   tfCircuit <- ExtractionWorker.newCircuitBreaker
-  demoChartSlots <- newQSem 4
+  demoReadSlots <- newQSem 4
   ingestBudget <- IngestBudget.newIngestBudget
   metricCatalogBuffer <- Telemetry.newMetricCatalogBuffer
   -- Tests are a single process, so the local hub is the honest transport: a test that
@@ -1006,7 +1006,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           extractionWorker
           traceSessionCache
           tfCircuit
-          demoChartSlots
+          demoReadSlots
           ingestBudget
           metricCatalogBuffer
           liveTail

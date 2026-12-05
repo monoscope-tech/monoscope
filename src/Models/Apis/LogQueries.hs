@@ -70,12 +70,13 @@ import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Ids qualified as Projects
+import Models.Projects.Projects (demoProjectId)
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.DeriveUtils (DB, WrappedEnumSC (..), WrappedEnumShow (..), rawSql)
 import Pkg.Drain qualified as Drain
 import Pkg.Parser hiding (scopedWhere)
 import Pkg.Parser.Expr (flattenedOtelAttributes, isErrorSql, transformFlattenedAttribute)
-import Pkg.Parser.Stats (Section, Sources (..))
+import Pkg.Parser.Stats (Section (TakeCommand), Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
@@ -456,9 +457,11 @@ validateSqlQuery query = "select" `T.isInfixOf` q && not (any (`T.isInfixOf` q) 
 
 
 selectLogTable :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> [Section] -> Text -> Maybe PageCursor -> (Maybe UTCTime, Maybe UTCTime) -> [Text] -> Maybe Sources -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es (Either Text (V.Vector (V.Vector AE.Value), [Text], Int))
-selectLogTable pid queryAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
+selectLogTable pid requested queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
   now <- Time.currentTime
-  let scope = mkScopedQuery pid dateRange environment service
+  -- The public demo, read anonymously, returns at most a page whatever its KQL asks for.
+  let queryAST = if pid == demoProjectId then requested <> [TakeCommand $ foldr min defaultQueryLimit [n | TakeCommand n <- requested]] else requested
+      scope = mkScopedQuery pid dateRange environment service
       cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser}
       (q, queryComponents) = queryASTToComponents cfg queryAST
       canonicalOrder = case cursorM of Just (PageCursor PageNewer _) -> V.reverse; _ -> identity

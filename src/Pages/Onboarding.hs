@@ -263,7 +263,7 @@ onboardingDiscoverUrlsPostH pid form = do
 
 onboardingCreateUptimesPostH :: Projects.ProjectId -> CreateUptimesForm -> ATAuthCtx (RespHeaders CreatedUptimesHtml)
 onboardingCreateUptimesPostH pid form = do
-  (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
   now <- Time.currentTime
   let region = appCtx.config.uptimeProbeRegion
