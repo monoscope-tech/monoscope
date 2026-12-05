@@ -29,8 +29,8 @@ jobs:
     name: Production image
     runs-on: ubuntu-24.04
     timeout-minutes: 180 # covers the longest wait_minutes; expressions cannot do arithmetic
-    # Permissions are the caller's: master's deploy grants id-token for keyless signing, a PR does not,
-    # and a called job requesting more than its caller grants fails the caller's whole run.
+    # Permissions are the caller's, and any branch can grant id-token while calling this file @master,
+    # so release.sh verify trusts a keyless signature only from a master run of this repository.
     outputs:
       digest: ${{ steps.resolve.outputs.digest || steps.build.outputs.digest }}
     steps:

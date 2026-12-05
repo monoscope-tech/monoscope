@@ -369,8 +369,8 @@ data ReportHighlight = ReportHighlight {title :: Text, detail :: Text, widget ::
 -- >>> fmap (\d -> (d.headline, map (\h -> (h.title, isJust h.widget, h.link)) d.highlights)) (parseReportDigest Projects.demoProjectId raw)
 -- Just ("Checkout errors up 4.8x",[("Checkout 5xx",True,Just "/p/00000000-0000-0000-0000-000000000000/issues"),("Bad chart",False,Nothing)])
 -- >>> let linked l = (.link) <$> (listToMaybe . (.highlights) =<< parseReportDigest Projects.demoProjectId ("{\"headline\":\"h\",\"highlights\":[{\"title\":\"t\",\"link\":\"" <> l <> "\"}]}"))
--- >>> map linked ["/issues/42", "//evil.example/x", "/p/11111111-1111-1111-1111-111111111111/issues"]
--- [Just (Just "/p/00000000-0000-0000-0000-000000000000/issues/42"),Just Nothing,Just Nothing]
+-- >>> map linked ["/issues/42", "//evil.example/x", "/p/11111111-1111-1111-1111-111111111111/issues", "/issues?q=a b|<!channel>", "/x) [y](https://e.example"]
+-- [Just (Just "/p/00000000-0000-0000-0000-000000000000/issues/42"),Just Nothing,Just Nothing,Just (Just "/p/00000000-0000-0000-0000-000000000000/issues?q=a%20b%7C%3C!channel%3E"),Just (Just "/p/00000000-0000-0000-0000-000000000000/x%29%20%5By%5D%28https://e.example")]
 -- >>> let titles hs = map (.title) . (.highlights) <$> parseReportDigest Projects.demoProjectId ("{\"headline\":\"h\",\"highlights\":" <> hs <> "}")
 -- >>> titles "[{\"title\":\"noise\",\"previous\":1,\"current\":3,\"unit\":\"events\"},{\"title\":\"flat\",\"previous\":100,\"current\":105,\"unit\":\"ms\"},{\"title\":\"real\",\"previous\":1777,\"current\":835,\"unit\":\"events\"},{\"title\":\"same events again\",\"previous\":1777,\"current\":835,\"unit\":\"events\"}]"
 -- Just ["real"]
@@ -397,11 +397,14 @@ parseReportDigest pid response = do
   where
     -- The prompt's materiality rules, enforced: under 20% is no change, and event counts under 50 are noise.
     material unit (previous, current) = abs (current - previous) >= 0.2 * max (abs previous) 1 && (unit /= Just "events" || max previous current >= 50)
-    -- The agent writes project-relative paths; anything leaving the project is dropped.
-    projectLink l
-      | ("/p/" <> pid.toText <> "/") `T.isPrefixOf` l = Just l
-      | "/" `T.isPrefixOf` l && not (any (`T.isPrefixOf` l) ["//", "/p/"]) = Just $ "/p/" <> pid.toText <> l
-      | otherwise = Nothing
+    -- The agent writes project-relative paths; anything leaving the project is dropped, and what could
+    -- close the Slack/Discord link markup it is rendered into (| < > ( ) [ ] spaces) is percent-encoded.
+    projectLink l = toText . URI.escapeURIString (\c -> URI.isUnescapedInURI c && c `notElem` ("()[]" :: String)) . toString <$> scoped
+      where
+        scoped
+          | ("/p/" <> pid.toText <> "/") `T.isPrefixOf` l = Just l
+          | "/" `T.isPrefixOf` l && not (any (`T.isPrefixOf` l) ["//", "/p/"]) = Just $ "/p/" <> pid.toText <> l
+          | otherwise = Nothing
 
 
 -- | A report run's answer: the digest as markdown with each chart pinned to the report window,

@@ -11,20 +11,28 @@ registry_digest() {
   docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'
 }
 # Tags are mutable and labels are whatever the pusher wrote, so promotion trusts only a digest signed,
-# naming the source tree it was built from, by the Mac builder's cosign key or keylessly by master's
-# production-image workflow (a reusable workflow's certificate names its own file and ref).
+# naming the source tree it was built from, by the Mac builder's cosign key or keylessly by a master run
+# of this repository. A reusable workflow's certificate names the called file and ref, which any branch
+# can call @master; only the workflow-repository/ref claims name the calling run.
 PUBKEY=${COSIGN_PUBLIC_KEY:-scripts/ci/cosign.pub}
-GH_SIGNER=https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master
 need_cosign() {
   command -v cosign >/dev/null || die "cosign is not installed; images are signed and verified with it (docs/local-ci.md)"
   [ -f "$PUBKEY" ] || die "$PUBKEY is missing; commit the builder's cosign public key before promoting images (docs/local-ci.md)"
 }
-verify() { # image digest [tree] — any builder signature when tree is omitted
+verify() { # image digest [tree] [workflow] — any builder signature when tree is omitted
   need_cosign
   cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null 2>&1 ||
-    cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity "$GH_SIGNER" \
+    cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-identity "https://github.com/monoscope-tech/monoscope/.github/workflows/${4:-production-image}.yml@refs/heads/master" \
+      --certificate-github-workflow-repository monoscope-tech/monoscope --certificate-github-workflow-ref refs/heads/master \
       ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
+}
+# The build base: an explicit operator pin, else monoscope-deps:latest only if master's deps-image run signed it.
+deps_image() {
+  local deps=ghcr.io/monoscope-tech/monoscope-deps digest
+  [ -z "${MONOSCOPE_DEPS_IMAGE:-}" ] || { echo "$MONOSCOPE_DEPS_IMAGE"; return; }
+  digest=$(registry_digest "$deps:latest") && verify "$deps" "$digest" "" deps-image && echo "$deps@$digest"
 }
 COSIGN_KEY=${COSIGN_KEY:-$HOME/.config/monoscope/cosign.key}
 export COSIGN_PASSWORD=${COSIGN_PASSWORD-} # the builder key has no password and launchd builds have no TTY to prompt on
@@ -142,7 +150,7 @@ build() {
     resolve "$sha" "$tree"
     [ -z "$digest" ] || return 0
   fi
-  deps=${MONOSCOPE_DEPS_IMAGE:-"ghcr.io/monoscope-tech/monoscope-deps@$(registry_digest ghcr.io/monoscope-tech/monoscope-deps:latest)"}
+  deps=$(deps_image)
   [[ "$deps" =~ ^ghcr\.io/monoscope-tech/monoscope-deps@sha256:[a-f0-9]{64}$ ]] || die "MONOSCOPE_DEPS_IMAGE must name an immutable monoscope-deps digest"
   runtime="debian@$(registry_digest debian:12-slim)"
   fingerprint=$(printf 'monoscope-image-v1\nlinux/amd64\n%s\n%s\n%s\n' "$tree" "$deps" "$runtime" | sha256)
@@ -152,10 +160,11 @@ build() {
     # Alias the merge SHA without modifying the image's build revision/provenance.
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" "$IMAGE@$digest"
   else
-    # A runner's builder starts empty, so it also exports its layers to the registry cache.
+    # A runner's builder starts empty, so it shares layers through the registry cache. Any GH_TOKEN
+    # holder can write that cache, so the Mac, whose key outranks a runner's signature, never imports it.
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
       echo "release: no image for $sha after the wait; building on the runner" >&2
-      set -- --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max"
+      set -- --cache-to "type=registry,ref=$IMAGE:buildcache,mode=max" --cache-from "type=registry,ref=$IMAGE:buildcache"
     else
       require_local_builder
       set -- --builder "$MONOSCOPE_BUILDER"
@@ -176,7 +185,6 @@ build() {
       --label "org.opencontainers.image.source=https://github.com/monoscope-tech/monoscope" \
       --label "io.monoscope.builder=${GITHUB_ACTOR:-$(git config user.name)}" \
       --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
-      --cache-from "type=registry,ref=$IMAGE:buildcache" \
       --metadata-file "$metadata" --provenance=false --push \
       -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
     digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
@@ -204,10 +212,12 @@ worker() {
   sha=$(git rev-parse "$1^{commit}")
   tree=$(git rev-parse "$sha^{tree}")
   need_signing_key
-  deps=${MONOSCOPE_DEPS_IMAGE:-"ghcr.io/monoscope-tech/monoscope-deps@$(registry_digest ghcr.io/monoscope-tech/monoscope-deps:latest)"}
+  deps=$(deps_image)
   runtime="debian@$(registry_digest debian:12-slim)"
   fingerprint=$(worker_inputs "$sha" "$deps" "$runtime")
-  if digest=$(registry_digest "$WORKER:inputs-$fingerprint" 2>/dev/null) && verify "$WORKER" "$digest"; then
+  # Workers are only built on the Mac, and the key binds the inputs the mutable tag claims.
+  if digest=$(registry_digest "$WORKER:inputs-$fingerprint" 2>/dev/null) &&
+    cosign verify --key "$PUBKEY" -a "io.monoscope.worker-inputs=$fingerprint" "$WORKER@$digest" >/dev/null 2>&1; then
     echo "Reusing $WORKER@$digest: no worker inputs changed" >&2
     docker buildx imagetools create --prefer-index=false -t "$WORKER:$sha" -t "$WORKER:tree-$tree" "$WORKER@$digest"
   else
@@ -219,14 +229,13 @@ worker() {
       --build-context "server=docker-image://$IMAGE@$server" \
       --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" --build-arg "GIT_HASH=$sha" \
       --label "org.opencontainers.image.revision=$sha" --label "io.monoscope.source-tree=$tree" --label "io.monoscope.worker-inputs=$fingerprint" \
-      --cache-from "type=registry,ref=$IMAGE:buildcache" \
       --metadata-file "$metadata" --provenance=false --push -t "$WORKER:inputs-$fingerprint" -t "$WORKER:$sha" -t "$WORKER:tree-$tree" -
     digest=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))["containerimage.digest"].toString()' "$metadata")
     rm -f "$metadata"
     trap - EXIT
   fi
   # Signed for this tree even when reused: worker-follow accepts only a worker signed for production's tree.
-  sign "$WORKER" "$digest" "$tree"
+  sign "$WORKER" "$digest" "$tree" -a "io.monoscope.worker-inputs=$fingerprint"
 }
 
 case "${1:-}" in

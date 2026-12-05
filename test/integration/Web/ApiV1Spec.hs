@@ -252,6 +252,9 @@ spec = describe "API v1" do
       let formBody = decodeUtf8 @Text (WT.simpleBody newForm)
       formBody `shouldContainAll` ["id=\"newDashboardForm\"", "data-template=\"nginx.yaml\""]
       filter (`T.isInfixOf` formBody) ["<!DOCTYPE", "id=\"main-sidenav\"", "id=\"dashboardsTableContainer\""] `shouldBe` []
+      -- statusPublic_disclosesDbVersion: the unauthenticated health check printed Postgres' version().
+      health <- getPath tr "/status" []
+      (status health, AE.decode @AE.Value (WT.simpleBody health) <&> \v -> (isJust (v ^? key "git_hash"), isJust (v ^? key "db_version"))) `shouldBe` (200, Just (True, False))
       -- Old onboarding links carry free-text steps: unknown ones fall back to QuickStart.
       onboarding <- getPath tr "/p/00000000-0000-0000-0000-000000000000/onboarding?step=bogus" [demo]
       (status onboarding, "projectName" `T.isInfixOf` decodeUtf8 (WT.simpleBody onboarding)) `shouldBe` (200, True)

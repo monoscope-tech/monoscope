@@ -150,7 +150,12 @@ test-suite cli-tests
     , aeson
     , aeson-qq
     , base
+    , brick
+    , bytestring
     , hspec
     , monoscope-cli
     , relude  >=1.2.0.0
     , text
+    , utf8-string
+    , vector
+    , vty

@@ -4,8 +4,9 @@ module Pages.Projects.ProjectsSpec (spec) where
 
 import BackgroundJobs qualified
 import Control.Exception (try)
-import Control.Lens ((.~))
+import Control.Lens (cosmos, (.~), (^..), (^?))
 import Data.Aeson qualified as AE
+import Data.Aeson.Lens qualified as AEL
 import Data.CaseInsensitive qualified as CI
 import Data.Effectful.Notify (Notification (..))
 import Data.Effectful.Notify qualified as Notify
@@ -30,6 +31,8 @@ import Pages.CommandPalette qualified as CommandPalette
 import Pages.Projects qualified as Pages
 import Pages.Settings (TestChannel (..), TestForm (TestForm), TestStatus (..))
 import Pages.Settings qualified as Settings
+import Pkg.AI qualified as AI
+import Pkg.EmailTemplates (ReportItem (..))
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
 import Servant (getResponse)
@@ -344,6 +347,18 @@ spec = around withTestResources do
     [payload] <- pure [d.payload | SlackNotification d <- trend]
     payloadText payload `shouldContainAll` ["Chart unavailable", "Open issue"]
     (T.isInfixOf "image_url" (payloadText payload), slackPayloadViolations payload) `shouldBe` (False, [])
+
+    -- reportDigest_markdownUnescaped: report prose (LLM output over telemetry) posted live Slack mentions and masked links.
+    let report = Mail.RoutineReportAlert "h <!channel>" "p" [ReportItem "t" "<!channel> <https://attacker.example|Sign in> [x](https://attacker.example)" Nothing (Just "https://app/explore")] "https://app/r"
+        mrkdwnOf ns = unlines [s | SlackNotification d <- ns, v <- d.payload ^.. cosmos, maybe True (== "mrkdwn") (v ^? AEL.key "type"), s <- v ^.. AEL.key "text" . AEL._String]
+    (sl, _) <- captureNotifs tr $ Mail.sendSlackAlert Nothing report testPid "Notifications" (Just "C_NOTIF_CHANNEL")
+    (dc, _) <- captureNotifs tr $ Mail.sendDiscordAlert Nothing report testPid "Notifications" (Just "C_DISCORD_NOTIF")
+    let discordT = unlines [s | DiscordNotification d <- dc, s <- d.payload ^.. cosmos . AEL._String]
+    map (`T.count` mrkdwnOf sl) ["<!channel>", "<https://attacker", "&lt;!channel&gt;", "<https://app/explore|Explore>"] `shouldBe` [0, 0, 2, 1]
+    map (`T.count` discordT) ["[x](", "\\[x\\](", "(https://app/explore)"] `shouldBe` [0, 1, 1]
+    -- The link stays live markup, so the agent's path is encoded rather than able to close it.
+    let linked l = (.link) <$> (listToMaybe . (.highlights) =<< AI.parseReportDigest testPid ("{\"headline\":\"h\",\"highlights\":[{\"title\":\"t\",\"link\":\"" <> l <> "\"}]}"))
+    map linked ["/issues?q=a b|<!channel>", "/x) [y](https://attacker.example", "/issues/42" :: Text] `shouldBe` map (Just . Just . (("/p/" <> testPid.toText) <>)) ["/issues?q=a%20b%7C%3C!channel%3E", "/x%29%20%5By%5D%28https://attacker.example", "/issues/42"]
 
     -- A team routes Slack and PagerDuty to its own targets until it is deleted.
     dbExec tr [sql|DELETE FROM apis.discord WHERE project_id = ?|] (Only testPid)

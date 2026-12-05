@@ -68,7 +68,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # release.sh builds only on a deps digest this master run signed
     steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Login to Container Registry
         uses: docker/login-action@v4
         with:
@@ -83,3 +85,4 @@ jobs:
             --tag ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }} \
             ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-amd64 \
             ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-arm64
+          cosign sign --yes "ghcr.io/monoscope-tech/monoscope-deps@$(docker buildx imagetools inspect ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }} --format '{{.Manifest.Digest}}')"

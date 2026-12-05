@@ -1417,14 +1417,14 @@ parseDurationMs = maybe 5000 Duration.durationToMs . Duration.parseDuration Dura
 
 selectProject :: (Environment :> es, FileSystem :> es, IOE :> es) => Maybe [ProjectInfo] -> Eff es ()
 selectProject = \case
-  Just [p] -> setConfigValue CKProject p.id >> putTextLn ("Using project: " <> p.name)
+  Just [p] -> setConfigValue CKProject p.id >> putTextLn ("Using project: " <> escapeControls p.name)
   Just ps@(_ : _ : _) -> do
     tty <- isInteractiveTTY
     let items = [(p.id, p.name <> " (" <> p.id <> ")") | p <- ps]
     liftIO (selectFromList tty "Select project" items) >>= \case
       Just pid -> do
         let name = maybe pid (.name) $ find (\p -> p.id == pid) ps
-        setConfigValue CKProject pid >> putTextLn ("Using project: " <> name)
+        setConfigValue CKProject pid >> putTextLn ("Using project: " <> escapeControls name)
       Nothing -> putTextLn "No project selected"
   _ -> putTextLn "No projects found. Create one at your Monoscope dashboard."
 
