@@ -156,7 +156,7 @@ import PyF (fmt)
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (minimum1)
 import Servant (Header, Headers, NoContent (..), ServerError (errBody), addHeader, err400, err403, err404, err409, err502)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
 import System.IO.Error (userError)
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast)
@@ -647,6 +647,7 @@ issueSampleGetH pid issueId sinceM fromM toM = do
       result <-
         tryWithin (Just 5_000_000) "ISSUE_SAMPLE" ["issue_id" AE..= issueId]
           $ liftIO
+          $ withDemoSlot appCtx pid
           $ withResource appCtx.timefusionPgPool \conn -> do
             previous <- PG.query_ conn "SHOW statement_timeout" :: IO [PG.Only Text]
             case previous of

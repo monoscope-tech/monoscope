@@ -517,6 +517,9 @@ spec = describe "API v1" do
       (isError patterns, isJust (patterns ^? key "result" . key "structuredContent" . key "patterns" . _Array), isJust (patterns ^? key "result" . key "structuredContent" . key "as_of")) `shouldBe` (Just (AE.Bool False), True, True)
       failures <- traverse send [toolCall "does_not_exist" [], toolCall "search_events_nl" ["input" AE..= ("" :: Text)], toolCall "search_events_nl" ["input" AE..= T.replicate 4001 "a"], toolCall "analyze_issue" ["issue_id" AE..= ("not-a-uuid" :: Text)]]
       map (\r -> (isError r, r ^? key "error")) failures `shouldBe` replicate 4 (Just (AE.Bool True), Nothing)
+      -- mcpQueryArg_longKql_refusedBeforeTheApp: a tool's KQL reached the REST app unbounded.
+      long <- send (toolCall "query_metrics" ["query" AE..= T.replicate 4001 "a"])
+      long ^.. key "result" . key "content" . _Array . traverse . key "text" . _String `shouldBe` ["Query is 4001 characters; the limit is 4000."]
       send (rpc "notifications/initialized" []) `shouldReturn` AE.Null
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])
