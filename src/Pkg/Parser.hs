@@ -1223,10 +1223,14 @@ templateBindings :: [(Text, Maybe Text)] -> Text -> [(Text, Text)]
 templateBindings params template =
   [ (k, maybeToMonoid $ join $ Map.lookup k given)
   | k <- sortNub [k | chunk <- drop 1 (T.splitOn "{{" template), let (k, close) = T.breakOn "}}" chunk, not (T.null close)]
-  , any (`T.isPrefixOf` k) ["const-", "table-search"]
+  , rawParam k
   ]
   where
     given = Map.fromList params
+
+
+rawParam :: Text -> Bool
+rawParam k = "const-" `T.isPrefixOf` k || k == "table-search"
 
 
 -- | A request param with braces in its key or value is dropped. A key spanning @{{a}} … {{b}}@
@@ -1261,7 +1265,7 @@ variablePresets density pid mf mt allParams currentTime =
    in Map.fromList
         -- Request params first: fromList keeps the last duplicate, so a request can never
         -- re-point a server preset such as @project_id@ or @time_filter@.
-        $ [(k, maybeToMonoid v) | (k, v) <- params, any (`T.isPrefixOf` k) ["var-", "const-", "table-search"]]
+        $ [(k, maybeToMonoid v) | (k, v) <- params, "var-" `T.isPrefixOf` k || rawParam k]
         <> Map.toList kqlConstants
         <> [ ("project_id", pid)
            , ("from", andPrefix $ fmtUTC mf)

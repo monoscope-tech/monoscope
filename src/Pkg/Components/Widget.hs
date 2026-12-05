@@ -1295,7 +1295,6 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
             dashId = maybeToMonoid widget._dashboardId
             pid = projectIdText widget
             modalTitle = bool @Text "Add to dashboard" "Copy to dashboard" onDashboard
-            dashboardScope = bool @Text "" "+ '&dashboard_id=' + encodeURIComponent(my.dataset.dashboardId)" onDashboard
         menuItem_
           (bool "Add this widget to a dashboard" "Copy this widget to another dashboard" onDashboard)
           [ id_ $ wId <> "_copy_link"
@@ -1331,7 +1330,9 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
               set widgetData to JSON.parse(widgetEl.dataset.widget)
               set txt to widgetData.sql
               if not txt and widgetData.query then
-                fetch ('/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query) ${dashboardScope}) as text
+                set url to '/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query)
+                if my.dataset.dashboardId then set url to url + '&dashboard_id=' + encodeURIComponent(my.dataset.dashboardId) end
+                fetch (url) as text
                 set txt to it
               end
               if not txt then set txt to 'No SQL available' end

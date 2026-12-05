@@ -189,7 +189,7 @@ runRawQuery authCtx dbSource decoder cfg ast kql template mapping liveRange prog
       (from, to) = bounds
       canonical =
         M.fromList [("query_ast_filters", scopedWhere cacheCfg (buildDateRange cacheCfg) (fromMaybe "TRUE" components.whereClause))]
-          <> variablePresets cfg.binDensity cfg.pid.toText from to [(key, Just value) | (key, value) <- M.toList mapping, "var-" `T.isPrefixOf` key || key == "table-search"] cfg.currentTime
+          <> variablePresets cfg.binDensity cfg.pid.toText from to (M.toList (Just <$> mapping)) cfg.currentTime
           <> mapping
   -- The template names tenant tables; scoping makes each the project's slice before it runs.
   let postgres = not $ usesTimefusionBackend dbSource
