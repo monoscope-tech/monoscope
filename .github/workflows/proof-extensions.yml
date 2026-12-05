@@ -27,7 +27,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends ca-certificates curl git build-essential cmake pkg-config libssl-dev clang libclang-dev gh
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build
         run: . "$HOME/.cargo/env" && impact-review-worker/proof-kit/extensions/build.sh 16.16.0 ${{ matrix.arch }} out
       - name: Publish
