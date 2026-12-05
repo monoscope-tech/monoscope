@@ -97,7 +97,7 @@ monitorSections_ pid current =
 
 
 requireEdit :: Projects.ProjectId -> ATAuthCtx (Projects.Session, Projects.Project)
-requireEdit = ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit
+requireEdit = ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit
 
 
 shell :: Monad m => BWConfig -> Html () -> HtmlT m ()

@@ -53,7 +53,7 @@ import Relude hiding (Reader, ask)
 import Servant.API (Header)
 import Servant.API.ResponseHeaders (Headers, addHeader)
 import Servant.Server (ServerError, err503)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlotEff)
 import System.Logging qualified as Log
 import System.Tracing (Tracing)
 import System.Types (DB, ProjectToolCtx)
@@ -523,7 +523,7 @@ runBotQueryWithTools projectTools invocationMode target deliver envCfg access pi
                 case parseQueryToAST query of
                   Left _ -> send $ ReplyText $ formatBotError target (QueryParseError query)
                   Right query' ->
-                    LogQueries.selectLogTable pid query' query Nothing (fromTimeM, toTimeM) [] Nothing Nothing Nothing Nothing
+                    withDemoSlotEff pid (LogQueries.selectLogTable pid query' query Nothing (fromTimeM, toTimeM) [] Nothing Nothing Nothing Nothing)
                       >>= send
                       . ReplyText
                       . tableReply query

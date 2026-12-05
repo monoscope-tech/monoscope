@@ -5,6 +5,7 @@ module Pages.BotsSpec (spec) where
 import BackgroundJobs qualified as Jobs
 import BackgroundJobs.Types qualified as JobQueue
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (newQSem)
 import Control.Exception (ErrorCall (..), bracket_, finally, throwIO)
 import Control.Lens (ix, to, toListOf, (.~), (?~), (^.), (^..), (^?), _2, _Just)
 import Control.Lens qualified as Lens
@@ -1899,6 +1900,15 @@ spec = around withTestResources do
       dbOne @_ @Int tr [sql|SELECT COALESCE(sum(input_tokens), 0)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) >>= (`shouldSatisfy` (> 0))
 
   describe "Agent capabilities" do
+    it "demoAgentAndBotReads_takeTheDemoSlot" \tr -> do
+      none <- newQSem 0
+      let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}
+          tool t name query = runTestBg frozenTime t $ AI.executeToolCall (AI.defaultAgenticConfig testPid) $ toolCall name [("query", AE.String query)]
+          widgets = decodeUtf8 $ AE.encode $ AE.object ["widgets" .= ([AE.object ["type" .= ("logs" :: Text), "query" .= ("name != null" :: Text)]] :: [AE.Value])]
+          bot t = runTestBg frozenTime t $ agent (\_ _ -> pure $ said widgets) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) t.trATCtx.config AI.ServiceAccess testPid "Show logs" (pure Nothing)
+      void $ tool tr "run_query" "name != null"
+      bot tr >>= (`shouldSatisfy` isRight)
+      sequence [void <$> timeout 1_000_000 (tool starved "run_query" "name != null"), void <$> timeout 1_000_000 (tool starved "run_sql_query" "SELECT 1"), void <$> timeout 1_000_000 (bot starved)] `shouldReturn` [Nothing, Nothing, Nothing]
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
       let setup config = Eff.runEff (Time.runTime $ AI.agenticSetup config "any query" "model") <&> \(system, _, params) -> (system.content, toolNames params)

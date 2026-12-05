@@ -842,6 +842,7 @@ test-suite integration-tests
       System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
+      Web.DemoGuestSpec
   hs-source-dirs:
       test/integration
   default-extensions:
@@ -1155,6 +1156,7 @@ test-suite test-dev
       System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
+      Web.DemoGuestSpec
   hs-source-dirs:
       src
       test/integration

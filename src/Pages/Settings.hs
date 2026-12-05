@@ -691,7 +691,7 @@ auditLogPage_ pid sourceM actorM entries = settingsSection_ do
 
 
 requireSettingsWrite :: Projects.ProjectId -> ATAuthCtx Projects.Session
-requireSettingsWrite = fmap fst . ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit
+requireSettingsWrite = fmap fst . ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit
 
 
 -- | A 'PrometheusForm' that passed validation: trimmed, SSRF-checked, interval floored.

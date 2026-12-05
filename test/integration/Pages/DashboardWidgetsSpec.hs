@@ -843,7 +843,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
 
     none <- newQSem 0
     other <- createTestProject tr "Not the demo"
-    let starved = tr{trATCtx = tr.trATCtx{Config.demoChartSlots = none}}
+    let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}
         chartOn pid = runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
     timeout 1_000_000 (chartOn testPid) >>= (`shouldSatisfy` isNothing)
     (.error) <$> chartOn other `shouldReturn` Nothing

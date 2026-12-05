@@ -1,7 +1,7 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
-import Control.Concurrent.QSem (QSem, newQSem)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64
 import Data.ByteString qualified as BS
@@ -27,6 +27,7 @@ import Database.PostgreSQL.Simple.Migration qualified as Migrations
 import Effectful
 import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
+import Effectful.Reader.Static qualified as Reader
 import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
@@ -537,9 +538,9 @@ data AuthContext = AuthContext
   , extractionWorker :: ExtractionWorker.WorkerState Telemetry.OtelLogsAndSpans
   , traceSessionCache :: QueryCache.TraceSessionCache
   , tfCircuit :: ExtractionWorker.CircuitBreaker
-  , demoChartSlots :: QSem
-  -- ^ How many of a replica's 'timefusionPgPool' connections the public demo project's chart
-  -- reads may hold at once, so its anonymous readers cannot starve every tenant's charts.
+  , demoReadSlots :: QSem
+  -- ^ How many connections the public demo project's reads ('withDemoSlot') may hold at once
+  -- across every pool, so its anonymous readers cannot starve the tenants sharing those pools.
   , ingestBudget :: IngestBudget.IngestBudget
   , metricCatalogBuffer :: Telemetry.MetricCatalogBuffer
   , liveTail :: LiveTail.Runtime
@@ -573,6 +574,16 @@ instance Default DeploymentEnv where
 -- | Writes stamp @ingested_at@ only once TimeFusion has the column; until then an INSERT naming it fails.
 storeHasReceiptColumn :: Pool Connection -> IO Bool
 storeHasReceiptColumn p = either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource p \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
+
+
+withDemoSlot :: (MonadIO m, Safe.MonadMask m) => AuthContext -> Projects.ProjectId -> m a -> m a
+withDemoSlot ctx pid
+  | pid == Projects.demoProjectId = Safe.bracket_ (liftIO $ waitQSem ctx.demoReadSlots) (liftIO $ signalQSem ctx.demoReadSlots)
+  | otherwise = id
+
+
+withDemoSlotEff :: (IOE :> es, Reader.Reader AuthContext :> es) => Projects.ProjectId -> Eff es a -> Eff es a
+withDemoSlotEff pid act = Reader.ask >>= \ctx -> withDemoSlot ctx pid act
 
 
 -- | Managers for user-supplied destinations, refusing every address @refused@ matches:
@@ -717,7 +728,7 @@ configToEnv config = do
   extractionWorker <- liftIO $ ExtractionWorker.initWorkerState config.extractionWorkerShards config.extractionQueueCapacity
   traceSessionCache <- liftIO QueryCache.newTraceSessionCache
   tfCircuit <- liftIO ExtractionWorker.newCircuitBreaker
-  demoChartSlots <- liftIO $ newQSem 4
+  demoReadSlots <- liftIO $ newQSem 4
   ingestBudget <- liftIO IngestBudget.newIngestBudget
   metricCatalogBuffer <- liftIO Telemetry.newMetricCatalogBuffer
   -- The emit callback is the local hub by default. Server startup replaces it with the Kafka
@@ -778,7 +789,7 @@ configToEnv config = do
       , extractionWorker
       , traceSessionCache
       , tfCircuit
-      , demoChartSlots
+      , demoReadSlots
       , ingestBudget
       , metricCatalogBuffer
       , liveTail
