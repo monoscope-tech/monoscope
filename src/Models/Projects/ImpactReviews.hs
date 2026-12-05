@@ -38,6 +38,7 @@ module Models.Projects.ImpactReviews (
   latestRuns,
   retryRun,
   queueSetupRun,
+  queueJoinedAsk,
   markSetupTried,
   setupOnly,
   supersedeRun,
@@ -388,13 +389,15 @@ receiveEvent request event =
   ), runs AS (
     INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, base)
     SELECT id, #{event.revision}, CASE WHEN queue THEN #{Queued} ELSE #{Superseded} END, #{request}, #{event.base} FROM decided WHERE stop OR queue
-    ON CONFLICT (thread_id, revision) DO UPDATE SET state = EXCLUDED.state, request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = EXCLUDED.base,
+    ON CONFLICT (thread_id, revision) DO UPDATE SET request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = EXCLUDED.base,
+      -- An ask on a running review only waits in its request: queueJoinedAsk reruns the review for it once it finishes.
+      state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
-      result = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
+      result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
       -- An ask answers below itself, so it does not reuse the comment an earlier review of this head updated.
-      progress_comment_id = CASE WHEN EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.progress_comment_id END
+      progress_comment_id = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.progress_comment_id END
     WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
-      OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Completed}, #{Incomplete}))
+      OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id
   ), prior AS (
     SELECT r.id FROM projects.pr_review_runs r JOIN decided d ON d.id = r.thread_id
@@ -538,7 +541,8 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING id
   ), deferred AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
-    SELECT CASE WHEN t.lease_until > now() AND t.lease_owner <> r.id THEN t.lease_until + interval '1 second'
+    -- Another run's lease is rechecked each minute: a superseded or finished holder releases it early.
+    SELECT CASE WHEN t.lease_until > now() AND t.lease_owner <> r.id THEN least(t.lease_until, now() + interval '1 minute') + interval '1 second'
       WHEN t.lease_until > now() THEN now() + interval '1 second' WHEN (SELECT pending FROM building) THEN now() + interval '30 seconds'
       ELSE now() + interval '15 seconds' END, 'queued', #{payload}
     FROM projects.pr_review_threads t JOIN projects.pr_review_runs r ON r.thread_id = t.id
@@ -663,7 +667,21 @@ queueSetupRun revalidate run =
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
     ), queued AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
-      WHERE id = #{run.id} AND state = #{Completed} AND EXISTS (SELECT 1 FROM needed) RETURNING id
+      -- A request that changed since @run@ was read is a joined ask, which queueJoinedAsk answers instead.
+      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT DISTINCT FROM #{run.request}::jsonb AND EXISTS (SELECT 1 FROM needed) RETURNING id
+    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
+
+
+-- | A run whose request changed while it was reviewing (@run@ is its claim-time copy) was asked for
+-- again: it is queued to answer that ask below it; queueSetupRun leaves such a run alone.
+queueJoinedAsk :: DB es => ReviewRun -> Eff es ()
+queueJoinedAsk run =
+  Hasql.interpExecute_
+    [HI.sql|WITH queued AS (
+      UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
+        result = CASE WHEN request->>'command' = 'setup' THEN result END,
+        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
+      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT NULL AND request IS DISTINCT FROM #{run.request}::jsonb RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 

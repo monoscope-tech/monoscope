@@ -2950,7 +2950,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     map (.latestRevision) runs `shouldBe` [next, next]
     new <- maybe (fail "new revision missing") pure $ find ((== next) . (.revision)) runs
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100) new)) `shouldReturn` False
-    dbOne tr "SELECT payload FROM background_jobs_long WHERE run_at > now() AND payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest new.id) `shouldReturn` Aeson (AE.toJSON $ Jobs.ReviewPullRequest new.id)
+    -- It rechecks within a minute rather than at the old lease's end, which a superseded holder releases early.
+    dbOne tr "SELECT payload FROM background_jobs_long WHERE run_at > now() AND run_at <= now() + interval '61 seconds' AND payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest new.id) `shouldReturn` Aeson (AE.toJSON $ Jobs.ReviewPullRequest new.id)
     runQueryEffect tr $ Reviews.releaseRun oldLease
     Just newLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) new
     runQueryEffect tr (Reviews.currentRun newLease) `shouldReturn` True
@@ -3252,10 +3253,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope review"
     queued `shouldReturn` 2
     runQueryEffect tr (Reviews.getRun asked.id) >>= (`shouldSatisfy` (== Just (Just Reviews.Review)) . fmap (fmap (.command) . (.request)))
+    -- askWhileReviewing_rerunsBelowTheAsk (PR #1179): an ask while the head's review runs was dropped into it.
+    -- It now waits in the request and, once that review finishes, reruns the head below the ask.
+    Just running <- runQueryEffect tr $ Reviews.getRun asked.id
+    Just _ <- runQueryEffect tr $ Reviews.claimRun (slots 100) running
+    void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope prove it"
+    queued `shouldReturn` 2
+    joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
+    (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
+    runQueryEffect tr $ Reviews.queueSetupRun True running
+    replicateM_ 2 $ runQueryEffect tr $ Reviews.queueJoinedAsk running
+    queued `shouldReturn` 3
+    dbOne tr "SELECT state || coalesce(progress_comment_id::text, '') FROM projects.pr_review_runs WHERE id = ?" (Only asked.id) `shouldReturn` ("queued" :: Text)
     -- An ask on a closed pull request queues nothing and is not acknowledged.
     (closedCalls, _) <- deliverEvent tr "issue_comment" (\url -> if "/pulls/7" `T.isSuffixOf` url then pure $ Just $ AE.object ["head" AE..= AE.object ["sha" AE..= sha "c"], "base" AE..= AE.object ["sha" AE..= sha "0"], "state" AE..= ("closed" :: Text), "draft" AE..= False, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:04:00Z" :: Text)] else api "write" url) $ commentPayload "MEMBER" "@monoscope review"
     map fst closedCalls `shouldNotSatisfy` any ("/reactions" `T.isSuffixOf`)
-    queued `shouldReturn` 2
+    queued `shouldReturn` 3
 
   it "proofMedia_servesOnlySignedRecordingsOfTheirProject" \tr -> do
     setup tr
@@ -3508,10 +3522,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     command `shouldReturn` Just "setup"
     -- The setup run finished minutes ago, so the next review does not queue another.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() WHERE id = ?" (Only middle.id)
-    runQueryEffect tr (Reviews.queueSetupRun False middle)
+    Just current <- runQueryEffect tr $ Reviews.getRun middle.id
+    runQueryEffect tr (Reviews.queueSetupRun False current)
     setupJobs `shouldReturn` before + 3
     -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
-    runQueryEffect tr (Reviews.queueSetupRun True middle)
+    runQueryEffect tr (Reviews.queueSetupRun True current)
     setupJobs `shouldReturn` before + 4
     finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4
