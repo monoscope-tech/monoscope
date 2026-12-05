@@ -899,7 +899,7 @@ spec = around withTestResources do
     -- project sending few events stored unbounded replays. Its replay bytes now have a daily cap of their own.
     replayPid <- createTestProject tr "free-replays"
     setBilling tr replayPid "Free" Nothing Nothing frozenTime
-    let large = AE.toJSON @[Text] [T.replicate (Projects.freeTierDailyReplayBytes `div` 2 + 1) "x"]
+    let large = AE.toJSON @[Text] [T.replicate (fromIntegral $ Projects.freeTierDailyReplayBytes `div` 2 + 1) "x"]
     statuses <- replicateM 3 $ field "status" <$> toBaseServantResponse tr (Replay.replayPostH replayPid Replay.ReplayPost{events = large, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing})
     statuses `shouldBe` [Just "warning", Just "warning", Just "rejected"]
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])

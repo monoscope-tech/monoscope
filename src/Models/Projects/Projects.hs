@@ -582,12 +582,12 @@ freeTierExceededMessage = "Monoscope free tier daily limit (" <> show freeTierDa
 
 -- | A capped project's daily session-replay allowance, in payload bytes. Replays are stored for
 -- 30 days and never count toward 'freeTierDailyMaxEvents'.
-freeTierDailyReplayBytes :: Int
+freeTierDailyReplayBytes :: Int64
 freeTierDailyReplayBytes = 100 * 1024 * 1024
 
 
 freeTierReplayExceededMessage :: Text
-freeTierReplayExceededMessage = "Monoscope free tier daily session replay limit (" <> show (freeTierDailyReplayBytes `div` (1024 * 1024)) <> " MB) exceeded; replays are dropped until 00:00 UTC. Upgrade to keep recording."
+freeTierReplayExceededMessage = "Monoscope free tier daily session replay limit (" <> show (freeTierDailyReplayBytes `div` (1024 * 1024)) <> " MiB) exceeded; replays are dropped until 00:00 UTC. Upgrade to keep recording."
 
 
 -- | Count @bytes@ of replay against @pid@'s UTC day of @now@, unless that day already reached
@@ -595,11 +595,11 @@ freeTierReplayExceededMessage = "Monoscope free tier daily session replay limit 
 admitFreeTierReplay :: DB es => UTCTime -> ProjectId -> Int64 -> Eff es Bool
 admitFreeTierReplay now pid bytes =
   isJust
-    <$> EHasql.interpOne @(HI.OneColumn Int64)
+    <$> EHasql.interpOne @(HI.OneColumn Bool)
       [HI.sql| INSERT INTO projects.replay_free_usage AS r (project_id, day, bytes) VALUES (#{pid}, (#{now}::timestamptz AT TIME ZONE 'UTC')::date, #{bytes})
                ON CONFLICT (project_id) DO UPDATE SET bytes = CASE WHEN r.day = EXCLUDED.day THEN r.bytes + EXCLUDED.bytes ELSE EXCLUDED.bytes END, day = EXCLUDED.day
-               WHERE r.day <> EXCLUDED.day OR r.bytes < #{fromIntegral @Int @Int64 freeTierDailyReplayBytes}
-               RETURNING r.bytes |]
+               WHERE r.day <> EXCLUDED.day OR r.bytes < #{freeTierDailyReplayBytes}
+               RETURNING true |]
 
 
 -- | Daily cap for a plan when free-tier limits are on (ENABLE_FREETIER); unpaid plans

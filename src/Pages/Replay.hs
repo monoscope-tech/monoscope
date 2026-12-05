@@ -42,7 +42,7 @@ import Network.Minio qualified as Minio
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.Metrics qualified as Metrics
 import Pkg.Minio qualified as Storage
-import Pkg.Queue (chunksByBytes, publishJSONToKafka, runSharedProducer)
+import Pkg.Queue (chunksByBytes, publishRawToKafka, runSharedProducer)
 import ProcessMessage (fetchProjectCache, overFreeTierQuota)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
@@ -99,16 +99,16 @@ replayPostH pid body = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
   cache <- fetchProjectCache pid
   now <- Time.currentTime
-  let messagePayload = AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
+  let payload = toStrict $ AE.encode $ AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
   refusal <-
     if
       | overFreeTierQuota cache -> pure $ Just Projects.freeTierExceededMessage
-      | isJust cache.dailyLimit -> (\admitted -> Projects.freeTierReplayExceededMessage <$ guard (not admitted)) <$> Projects.admitFreeTierReplay now pid (BL.length $ AE.encode messagePayload)
+      | isJust cache.dailyLimit -> bool (Just Projects.freeTierReplayExceededMessage) Nothing <$> Projects.admitFreeTierReplay now pid (fromIntegral $ BS.length payload)
       | otherwise -> pure Nothing
   pubResult <- case ctx.config.rrwebTopics of
     _ | Just msg <- refusal -> Left ("rejected", msg) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
     [] -> pure $ Left ("warning", "No rrweb pubsub topics configured")
-    (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishJSONToKafka topicName messagePayload (HM.fromList [("eventType", "replay")]))
+    (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishRawToKafka topicName payload (HM.fromList [("eventType", "replay")]))
   pure $ AE.object $ ["sessionId" AE..= body.sessionId] <> case pubResult of
     Left (status, errMsg) -> ["status" AE..= (status :: Text), "message" AE..= errMsg]
     Right () -> ["status" AE..= ("ok" :: Text)]

@@ -9,6 +9,7 @@ module Pkg.Queue (
   parseKafkaFetchQueues,
   ConsumerEff,
   publishJSONToKafka,
+  publishRawToKafka,
   publishToDeadLetterQueue,
   getOrInitKafkaProducer,
   kafkaSaslExtraProps,

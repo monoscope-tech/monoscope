@@ -1249,9 +1249,7 @@ metricExemplars pid scope (lo, hi) limit = do
 -- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
 -- outside every window. Rows stored before TimeFusion stamped the column fall
 -- back to `timestamp`, as does a store that lacks the column, so this is safe to
--- deploy first. Nothing prunes on `timestamp`: a sender can date a row far from
--- its receipt, and a prune on it left such rows stored but never billed. The
--- scan stays within retention ('Utils.usageCountableDays'), which a prune spanned anyway.
+-- deploy first. Never prune on `timestamp`: a sender can date a row anywhere.
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
   stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])

@@ -1539,7 +1539,7 @@ data SubAttributes = SubAttributes
   { firstSubscriptionItem :: Settings.FirstSubItem
   , productName :: Text
   , status :: LSSubStatus
-  , userEmail :: Maybe Text
+  , userEmail :: Maybe (CI.CI Text)
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake SubAttributes
@@ -1640,7 +1640,7 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
                 Projects.subItemHolder pid firstSubId >>= \case
                   Projects.HeldElsewhere -> pure $ Left SubscriptionBilledElsewhere
                   Projects.BoundHere -> attach
-                  Projects.Unclaimed -> if (CI.mk <$> target.attributes.userEmail) == Just sess.user.email then attach else pure $ Left SubscriptionNotBound
+                  Projects.Unclaimed -> if target.attributes.userEmail == Just sess.user.email then attach else pure $ Left SubscriptionNotBound
           _ -> pure $ Left SubscriptionLookupFailed
       Nothing -> do
         -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.

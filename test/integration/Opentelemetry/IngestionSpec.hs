@@ -1092,16 +1092,13 @@ spec = do
       let messages = [("source-ack", "poison bytes")]
           poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
           unavailable = K.KafkaBadSpecification "delivery unavailable"
-          settle failFlush attrs outcome =
-            runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
-              $ runErrorNoCallStack @K.KafkaError
-              $ runMockProducer broker
-              $ interpose @KafkaProducer
-                ( \handlerEnv operation -> case operation of
-                    FlushProducer | failFlush -> throwError unavailable
-                    other -> passthrough handlerEnv other
-                )
-              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+            $ runErrorNoCallStack @K.KafkaError
+            $ runMockProducer broker
+            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
+                FlushProducer | failFlush -> throwError unavailable
+                other -> passthrough handlerEnv other)
+            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
