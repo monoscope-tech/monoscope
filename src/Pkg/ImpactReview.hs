@@ -498,7 +498,7 @@ requestReview request = runErrorNoCallStack @Text do
       (Reviews.Review; Reviews.Prove; Reviews.Setup) -> do
         pr <- orThrow =<< Git.getPullRequest conn ref request.number
         reception <- Reviews.receiveEvent (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
-        -- A queued review takes the ask over; one already running answers it without new proof.
+        -- A queued review takes the ask over; one already running reruns for it when it finishes.
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
         when (reception /= Reviews.NotReviewable) $ acknowledge "eyes"
@@ -771,7 +771,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       Right (Just (Right ())) -> do
                         current <- Reviews.getRun run.id
                         case current of
-                          Just completed | completed.state == Reviews.Completed -> completeReview completed execution.id execution.startedAt
+                          Just completed | completed.state == Reviews.Completed -> do
+                            Reviews.queueJoinedAsk run
+                            completeReview completed{Reviews.request = run.request} execution.id execution.startedAt
                           _ -> whenM (Reviews.ownsRun lease) do
                             finish $ Issues.CancelledResult $ Just "The PR changed or review authorization was withdrawn before publication."
                             stopProgress run "The pull request changed or review authorization was withdrawn before publication."
