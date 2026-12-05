@@ -15,7 +15,7 @@ import Data.Map.Strict qualified as M
 import Data.Scientific (FPFormat (Fixed), Scientific, formatScientific)
 import Data.Set qualified as S
 import Data.Text qualified as T
-import Data.Text.Builder.Linear (Builder)
+import Data.Text.Builder.Linear (Builder, fromText, runBuilder)
 import Data.Text.Display (Display, display, displayBuilder, displayParen, displayPrec)
 import Data.Text.Metrics (levenshtein)
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime)
@@ -1478,19 +1478,26 @@ instance Display Expr where
   displayPrec prec (ArrayHas col v) = displayPrec prec $ "array_has(" <> col <> ", " <> sqlStringLit v <> ")"
 
 
--- To be used when generating the text query given an ast
+-- | The KQL text of an AST, built once: appending strict 'Text' down a left-nested chain of N terms
+-- copied its prefix at every level, O(N²).
+--
+-- >>> toQText <$> parse pExpr "" "a == 1 AND (b != \"x\" OR c > 2)"
+-- Right "a == 1 AND (b != \"x\" OR c > 2)"
 instance ToQueryText Expr where
-  toQText (Cmp op sub val) = toQText sub <> " " <> fst (cmpTokens op) <> " " <> toQText val
-  toQText (Match op sub val) = toQText sub <> " " <> fst (matchTokens op) <> " " <> toQText val
-  toQText (ValCmp op v1 v2) = toQText v1 <> " " <> fst (cmpTokens op) <> " " <> toQText v2
-  toQText (Regex CS sub val) = toQText sub <> " matches regex " <> toQText (Str val)
-  toQText (Regex CI sub val) = toQText sub <> " matches /" <> val <> "/"
-  toQText (Paren expr) = "(" <> toQText expr <> ")"
-  toQText (And left right) = toQText left <> " AND " <> toQText right
-  toQText (Or left right) = toQText left <> " OR " <> toQText right
-  toQText (BoolFunc v) = toQText v
-  toQText (FreeText t) = toQText (Str t)
-  toQText (ArrayHas col v) = col <> "[*] == " <> toQText (Str v)
+  toQText = runBuilder . go
+    where
+      go = \case
+        Paren expr -> "(" <> go expr <> ")"
+        And left right -> go left <> " AND " <> go right
+        Or left right -> go left <> " OR " <> go right
+        Cmp op sub val -> fromText (toQText sub <> " " <> fst (cmpTokens op) <> " " <> toQText val)
+        Match op sub val -> fromText (toQText sub <> " " <> fst (matchTokens op) <> " " <> toQText val)
+        ValCmp op v1 v2 -> fromText (toQText v1 <> " " <> fst (cmpTokens op) <> " " <> toQText v2)
+        Regex CS sub val -> fromText (toQText sub <> " matches regex " <> toQText (Str val))
+        Regex CI sub val -> fromText (toQText sub <> " matches /" <> val <> "/")
+        BoolFunc v -> fromText (toQText v)
+        FreeText t -> fromText (toQText (Str t))
+        ArrayHas col v -> fromText (col <> "[*] == " <> toQText (Str v))
 
 
 -- | What free text means, Datadog-style and case-insensitive, over the columns a person reads

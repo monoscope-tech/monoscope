@@ -1,5 +1,6 @@
 module Web.DemoGuestSpec (spec) where
 
+import BackgroundJobs qualified as Jobs
 import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
 import Data.Effectful.Hasql qualified as Hasql
@@ -21,12 +22,14 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
+import Pkg.Parser.Expr (Expr (And, FreeText), ToQueryText (toQText), pExpr)
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Servant qualified
 import System.Config qualified as Config
 import System.Timeout (timeout)
+import Text.Megaparsec (parse)
 import Web.Auth qualified as Auth
 import Web.FormUrlEncoded (FromForm, urlDecodeAsForm)
 import Web.I18n qualified as I18n
@@ -64,6 +67,19 @@ spec = around withTestResources $ describe "Shared demo guest" do
     writes tr "member-acme" `shouldReturn` replicate 8 200
     httpStatus guest (Home.slackConnectPostH testPid) `shouldReturn` 403
 
+  it "demoCleanup_removesMonitoringLeftOnTheDemo" \tr -> do
+    other <- createTestProject tr "Not the demo"
+    for_ [testPid, other] \pid -> do
+      void $ httpStatus tr (Uptime.uptimeCheckPostH pid (Uptime.UptimeForm "Probe" "https://shop.example.com/health" (Just 60) (Just 200) [] Nothing Nothing Nothing Nothing []))
+      void $ httpStatus tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "nightly" "Nightly" 3600 300))
+      void $ httpStatus tr (Uptime.statusPagePostH pid (Uptime.StatusPageForm "Acme Status" ("acme-" <> pid.toText) Nothing UptimeM.VPublic []))
+      void $ httpStatus tr (Settings.prometheusPostH pid PrometheusForm{name = "scrape", url = "https://metrics.example.com/metrics", scrapeInterval = Nothing, authHeader = Nothing, extraLabels = Nothing})
+    let rows pid = dbOne tr "SELECT (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = ?) + (SELECT count(*) FROM apis.cron_monitors WHERE project_id = ?) + (SELECT count(*) FROM apis.status_pages WHERE project_id = ?)" (pid, pid, pid) :: IO Int
+    kept <- rows other
+    rows testPid `shouldReturn` kept
+    runTestBg frozenTime tr $ Jobs.processBackgroundJob tr.trATCtx Jobs.CleanupDemoProject
+    traverse rows [testPid, other] `shouldReturn` [0, kept]
+
   it "demoGuest_agentTurns_neverRunWithAutonomy" \tr -> do
     guest <- asDemoGuest tr
     request <- UUIDId <$> UUIDV4.nextRandom
@@ -78,6 +94,12 @@ spec = around withTestResources $ describe "Shared demo guest" do
         pgChart pid = runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlPostgres) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
     timeout 1_000_000 (void $ events testPid) `shouldReturn` Nothing
     timeout 1_000_000 (pgChart testPid) >>= (`shouldSatisfy` isNothing)
+    let explorerReads =
+          [ httpStatus starved (Log.logPatternsH testPid Nothing (Just "1h") Nothing Nothing Nothing Nothing Nothing)
+          , httpStatus starved (Log.logSessionsH testPid Nothing (Just "1h") Nothing Nothing Nothing Nothing Nothing)
+          , httpStatus starved (Log.apiLogExpandH testPid (Just "pattern") (Just "x") Nothing Nothing (Just "1h") Nothing Nothing)
+          ]
+    traverse (timeout 1_000_000) explorerReads `shouldReturn` [Nothing, Nothing, Nothing]
     void $ events other
     (.error) <$> pgChart other `shouldReturn` Nothing
 
@@ -87,6 +109,12 @@ spec = around withTestResources $ describe "Shared demo guest" do
     void $ runTestBg frozenTime tr $ OtlpServer.processLogsRequest (Just apiKey) $ createOtelLogAtTime apiKey ["row " <> show i | i <- [1 .. 600 :: Int]] (addUTCTime (-60) frozenTime) & (LSF.resourceLogs . traverse . PLF.resource .~ mkResource apiKey [mkAttr "service.name" service])
     page <- toBaseServantResponse tr $ Log.queryEvents testPid (Just $ "resource.service.name == \"" <> service <> "\" | take 10000000") (Just "100000D") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     (V.length page.logsData, page.hasMore) `shouldBe` (500, True)
+
+  it "kqlToQText_longAndChain_rendersInLinearTime" \_ -> do
+    -- A left-nested chain of 200k terms copied its prefix per level: about 1e11 bytes.
+    let roundTrip q = toQText <$> parse pExpr "" q
+    roundTrip "a == 1 AND (b != \"x\" OR c > 2)" `shouldBe` Right "a == 1 AND (b != \"x\" OR c > 2)"
+    timeout 5_000_000 (evaluateWHNF $ T.length $ toQText $ foldl' And (FreeText "a") (replicate 199_999 (FreeText "a"))) `shouldReturn` Just (200_000 * 3 + 199_999 * 5)
 
   it "eventsQuery_oversizedKql_isRefusedBeforeParse" \tr -> do
     refusal <- toBaseServantResponse tr $ catchError @Servant.ServerError (Log.queryEvents testPid (Just $ unwords $ replicate 50000 "a") (Just "1h") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing $> Nothing) (\_ err -> pure $ Just err)

@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
@@ -27,6 +27,7 @@ import Database.PostgreSQL.Simple.Migration qualified as Migrations
 import Effectful
 import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
+import Effectful.Reader.Static qualified as Reader
 import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
@@ -579,6 +580,10 @@ withDemoSlot :: (MonadIO m, Safe.MonadMask m) => AuthContext -> Projects.Project
 withDemoSlot ctx pid
   | pid == Projects.demoProjectId = Safe.bracket_ (liftIO $ waitQSem ctx.demoReadSlots) (liftIO $ signalQSem ctx.demoReadSlots)
   | otherwise = id
+
+
+withDemoSlotEff :: (IOE :> es, Reader.Reader AuthContext :> es) => Projects.ProjectId -> Eff es a -> Eff es a
+withDemoSlotEff pid act = Reader.ask >>= \ctx -> withDemoSlot ctx pid act
 
 
 -- | Managers for user-supplied destinations, refusing every address @refused@ matches:

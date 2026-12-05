@@ -322,7 +322,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     HostRetentionSweep pid -> runHostRetentionSweep authCtx pid
     TrialEndingReminder pid scheduledDaysLeft -> sendTrialEndingReminder authCtx pid scheduledDaysLeft
     CleanupDemoProject ->
-      -- ReadCommitted is sufficient: we need atomicity across the three deletes,
+      -- ReadCommitted is sufficient: we need atomicity across the deletes,
       -- not Serializable's anti-conflict guarantees (which would surface as opaque
       -- retryable errors that the current Hasql retry path does not handle).
       Hasql.transaction TxS.ReadCommitted TxS.Write $ do
@@ -330,6 +330,10 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         Tx.statement pid [resultlessStatement|DELETE FROM projects.project_members WHERE project_id = $1 :: uuid|]
         Tx.statement pid [resultlessStatement|DELETE FROM tests.collections WHERE project_id = $1 :: uuid AND title != 'Default Health check'|]
         Tx.statement pid [resultlessStatement|DELETE FROM projects.project_api_keys WHERE project_id = $1 :: uuid AND title != 'Default API Key'|]
+        -- Monitoring rows probe and publish from operator infrastructure; the demo keeps none of them.
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.prometheus_scrape_configs WHERE project_id = $1 :: uuid|]
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.cron_monitors WHERE project_id = $1 :: uuid|]
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.status_pages WHERE project_id = $1 :: uuid|]
     SlackNotification pid message -> sendSlackMessage pid message
     ProcessSlackEvent eventId -> Slack.processSlackEventWithTools projectTools eventId
     RefreshSlackProgress publicationId -> Slack.refreshSlackProgress publicationId

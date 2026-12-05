@@ -1943,7 +1943,7 @@ executeToolAt cursor config tc = do
       RunSqlQuery -> EffectfulOperation $ required "query" \query ->
         noRaw
           . either (\err -> "SQL Error: " <> err <> "\nNote: KQL queries (run_query) are preferred when possible.") (\results -> formatQueryResults config.limits.maxDisplayRows results (V.length results))
-          <$> executeSecuredQuery config.projectId (SecuredSql SqlTimefusion query) (limit config.limits.maxQueryResults config.limits.maxDisplayRows)
+          <$> Config.withDemoSlotEff config.projectId (executeSecuredQuery config.projectId (SecuredSql SqlTimefusion query) (limit config.limits.maxQueryResults config.limits.maxDisplayRows))
       -- A successful save carries its key as rawData, so renderers need not parse the message.
       SaveArtifact -> AtomicOperation $ inConversation \convId -> either (pure . noRaw) Relude.id do
         key' <- maybeToRight (failure "missing 'key'") (getTextArg "key" args) >>= Issues.mkArtifactKey
@@ -2001,7 +2001,7 @@ executeToolAt cursor config tc = do
             let timeRange = case config.timeRange of
                   (Nothing, Nothing) -> (Just $ addUTCTime (-3600) now, Just now)
                   configured -> configured
-            either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing
+            either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> Config.withDemoSlotEff config.projectId (selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing)
     recovery tool = case tool.agentPolicy of
       Just MCP.ReadOnly{} -> ReplayReads
       (Nothing; Just MCP.ConversationWrite; Just MCP.ProjectMemoryWrite; Just MCP.ProjectWrite; Just MCP.ExternalPublication; Just MCP.Administration{}) -> case tool.dispatch of

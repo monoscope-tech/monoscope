@@ -90,7 +90,7 @@ import Pkg.SchemaLearning (FacetData (..), FacetSummary (..), FacetValue (..))
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Servant qualified
-import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot, withDemoSlotEff)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
 import System.Types
@@ -630,9 +630,9 @@ queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttr
       hasKqlLimit = any (\case TakeCommand{} -> True; _ -> False) queryAST
       queryAST' = if hasKqlLimit then queryAST else queryAST <> [TakeCommand (min defaultQueryLimit (fromMaybe 100 limitM))]
   -- Default to exact-match (no trace expansion); UI passes True via apiLogH.
-  authCtx <- Effectful.Reader.Static.ask @AuthContext
-  either (refuse . translateQueryError) (buildLogResult (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
-    =<< withDemoSlot authCtx pid (LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM)
+  withDemoSlotEff pid
+    $ either (refuse . translateQueryError) (buildLogResult (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
+    =<< LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM
 
 
 parseBoundedKql :: Text -> Either Text [Section]
@@ -897,7 +897,7 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         Left err -> Log.logAttention "log-explorer.data query failed" (AE.object ["project_id" AE..= pid.toText, "source" AE..= fromMaybe "spans" q.source, "error" AE..= err]) $> (Just (sanitizeBackendError err), emptyTable)
         Right t -> pure (Nothing, t)
   -- UI always wants the trace-tree context; the API/CLI defaults off.
-  lr <- buildLogResult True (either (const Events) resultShape parsed) pid now q.since addCols removeCols tableData
+  lr <- withDemoSlot authCtx pid $ buildLogResult True (either (const Events) resultShape parsed) pid now q.since addCols removeCols tableData
   -- One microsecond, not one millisecond: the page bound is inclusive, so a larger
   -- step skips every row in the gap. See LogQueries.cursorEpsilon.
   let lastFM = LogQueries.nudgeCursorBy (negate LogQueries.cursorEpsilon) =<< lr.cursor
@@ -1005,7 +1005,7 @@ logPatternsH pid queryM' sinceM fromM toM sourceM pTargetM skipM = do
   case parseBoundedKql (maybeToMonoid queryM') of
     Left err -> Log.logInfo "Log explorer patterns: rejected invalid KQL query" err >> addRespHeaders (PatternsView 0 V.empty False 0)
     Right queryAST -> do
-      (total, rows) <- LogQueries.fetchLogPatterns pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
+      (total, rows) <- withDemoSlot authCtx pid $ LogQueries.fetchLogPatterns pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
       addRespHeaders $ PatternsView total (V.fromList rows) (fromMaybe 0 skipM == 0) baseHourEpoch
 
 
@@ -1021,7 +1021,7 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
       -- An unrecognised sort_by (stale shared link, hand-edited URL) falls back to the
       -- default rather than 400-ing; the parse exists so a new dropdown option can't
       -- silently land here.
-      (summ, total, rows) <- Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
+      (summ, total, rows) <- withDemoSlot authCtx pid $ Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
       addRespHeaders $ SessionsView total (V.fromList rows) summ
 
 
@@ -1620,13 +1620,13 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
 
   queryAST <- either (refuse . KqlInvalid) pure (parseBoundedKql (maybeToMonoid queryM))
 
-  (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
+  (rows, cols) <- withDemoSlot authCtx pid $ LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 
   let hasMore = V.length rows > limitN
       shown = V.take limitN rows
       colIdxMap = listToIndexHashMap cols
   childSpansList <- case expandKind of
-    LogQueries.ExpandSession _ -> childSpansFor pid [] 100 colIdxMap (fromD, toD) shown
+    LogQueries.ExpandSession _ -> withDemoSlot authCtx pid $ childSpansFor pid [] 100 colIdxMap (fromD, toD) shown
     LogQueries.ExpandPattern _ -> pure []
   let rawLogsData = shown <> V.fromList childSpansList
       (logsData, traces) = buildTraceTree colIdxMap (V.length shown) rawLogsData
