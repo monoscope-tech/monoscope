@@ -78,14 +78,14 @@ test("a dashboard can be created without assigning a team", async ({ page }) => 
   page.on("response", r => { if (r.request().method() === "POST") responses.push(r.status()); });
 
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
-  await page.locator('label[for="newDashboardMdl"]').first().click();
+  await page.locator('#newDashboardMdl-trigger').first().click();
   await page.getByText("Blank dashboard").click();
   await page.locator('input[name="title"]').first().fill("No Team Dashboard");
   await page.getByRole("button", { name: "Create" }).first().click();
   await page.waitForURL(/\/dashboards\/[0-9a-f-]{36}/i, { timeout: 20000 });
   expect(responses).not.toContain(400);
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
-  await expect(page.getByText("No Team Dashboard").first()).toBeVisible();
+  await expect(page.locator("#main-content").getByText("No Team Dashboard").first()).toBeVisible();
 });
 
 const FIXTURE = "E2E Grid Fixture";
@@ -102,9 +102,9 @@ const FIXTURE = "E2E Grid Fixture";
 async function openFirstDashboard(page: Page) {
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
 
-  const links = page.locator(`a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: FIXTURE });
+  const links = page.locator(`#main-content a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: FIXTURE });
   if ((await links.count()) === 0) {
-    await page.locator('label[for="newDashboardMdl"]').first().click();
+    await page.locator('#newDashboardMdl-trigger').first().click();
     // A template, not "Blank dashboard": this spec is about the grid adopting widgets, and
     // the nested-group case needs a canvas that actually contains a group widget. Apache
     // ships one and — unlike Endpoint Analytics — declares no variables, so opening it
@@ -112,8 +112,8 @@ async function openFirstDashboard(page: Page) {
     await page.getByText("Apache HTTP Server").first().click();
     // `title` is required; without it HTML validation blocks the submit and HTMX never
     // fires, so the click looks like it worked and nothing is created.
-    await page.locator('input[name="title"]').fill(FIXTURE);
-    await page.getByRole("button", { name: "Create" }).click();
+    await page.locator('input[name="title"]').first().fill(FIXTURE);
+    await page.getByRole("button", { name: "Create" }).first().click();
     // The handler redirects to the new dashboard. Wait for that rather than polling the
     // list — navigating while the redirect is in flight aborts it (net::ERR_ABORTED).
     await page.waitForURL(/\/dashboards\/[0-9a-f-]{36}/i, { timeout: 60000 });
@@ -249,6 +249,12 @@ test.describe("dashboard gridstack", () => {
     expect(unadopted, `items with no gridstackNode: ${unadopted.join(", ")}`).toEqual([]);
     expect(await page.locator(ROOT_ITEMS).count()).toBeGreaterThan(0);
     expect(await page.locator(".nested-grid.grid-stack-initialized").count()).toBeGreaterThan(0);
+
+    const desktop = page.viewportSize()!;
+    await page.setViewportSize({ width: 380, height: desktop.height });
+    await expect.poll(() => page.locator(ROOT_GRID).evaluate((el: any) => [el.gridstack.getColumn(), !!el.gridstack.opts.staticGrid])).toEqual([1, true]);
+    await page.setViewportSize(desktop);
+    await expect.poll(() => page.locator(ROOT_GRID).evaluate((el: any) => [el.gridstack.getColumn(), !!el.gridstack.opts.staticGrid])).toEqual([12, false]);
 
     const real = errors.filter((e) => !TRANSIENT.test(e));
     // addWidget(HTMLElement) was removed in v11: it logs and forwards to makeWidget,
@@ -406,4 +412,18 @@ test.describe("dashboard gridstack", () => {
 
     await restore(page, before);
   });
+});
+
+// Regression: Home → sidebar flyout → dashboard rendered an uninitialised, overlapping grid
+// until a hard refresh. Boosted nav swaps only #main-content, so GridStack (a head asset on
+// dashboard pages only) never arrived, and the page's DOMContentLoaded-gated init never ran.
+test("a dashboard reached by boosted nav from Home hydrates its grid", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto(`/p/${DEMO_PROJECT}/`);
+  await page.locator(`#main-sidenav .nav-flyout a[href^="/p/${DEMO_PROJECT}/dashboards/"]`).first().evaluate((a: HTMLElement) => a.click());
+  await page.waitForURL(/\/dashboards\/[0-9a-f-]{36}/i);
+  await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`, { timeout: 15000 });
+  expect(await page.locator(ROOT_ITEMS).first().evaluate((el: any) => Boolean(el.gridstackNode))).toBe(true);
+  expect(errors).toEqual([]);
 });

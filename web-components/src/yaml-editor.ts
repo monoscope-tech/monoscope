@@ -4,6 +4,7 @@ import type * as Monaco from 'monaco-editor';
 import * as monacoInstance from 'monaco-editor/editor/editor.api.js';
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import { conf, language } from 'monaco-editor/languages/definitions/yaml/yaml.js';
+import { isDarkTheme } from './colorMapping';
 (self as any).MonacoEnvironment ||= { getWorker: () => new EditorWorker() };
 monacoInstance.languages.register({ id: 'yaml' });
 monacoInstance.languages.setMonarchTokensProvider('yaml', language as Monaco.languages.IMonarchLanguage);
@@ -17,35 +18,48 @@ declare global {
   }
 }
 
+type EditorState =
+  | { kind: 'disconnected' }
+  | { kind: 'waiting' }
+  | { kind: 'scheduled'; frame: number }
+  | { kind: 'ready'; editor: Monaco.editor.IStandaloneCodeEditor; observer: MutationObserver; importing?: Promise<string> };
+
 @customElement('yaml-editor')
 export class YamlEditorComponent extends LitElement {
   // Disable Shadow DOM so Monaco styles work correctly
   protected createRenderRoot = () => this;
 
   @query('.yaml-editor-container') private container!: HTMLDivElement;
-  private editor: Monaco.editor.IStandaloneCodeEditor | null = null;
-  private themeObserver: MutationObserver | null = null;
+  private state: EditorState = { kind: 'disconnected' };
+  private value?: string;
 
   getValue(): string {
-    return this.editor?.getValue() ?? '';
+    return this.state.kind === 'ready' ? this.state.editor.getValue() : this.value ?? '';
   }
 
   setValue(value: string): void {
-    this.editor?.setValue(value);
+    this.value = value;
+    if (this.state.kind === 'ready') this.state.editor.setValue(value);
   }
 
-  protected firstUpdated(): void {
-    // Small delay to ensure container is in DOM and has dimensions
-    requestAnimationFrame(() => this.initEditor());
+  connectedCallback(): void {
+    super.connectedCallback();
+    const waiting: EditorState = { kind: 'waiting' };
+    this.state = waiting;
+    void this.updateComplete.then(() => {
+      if (this.state !== waiting) return;
+      const scheduled: EditorState = { kind: 'scheduled', frame: requestAnimationFrame(() => {
+        if (this.state === scheduled) this.initEditor();
+      }) };
+      this.state = scheduled;
+    });
   }
 
   private initEditor(): void {
-    if (!this.container || this.editor) return;
+    const isDark = isDarkTheme();
+    const initialValue = this.value ?? this.getAttribute('data-initial-value') ?? '';
 
-    const isDark = document.body.getAttribute('data-theme') === 'dark';
-    const initialValue = this.getAttribute('data-initial-value') || '';
-
-    this.editor = monacoInstance.editor.create(this.container, {
+    const editor = monacoInstance.editor.create(this.container, {
       value: initialValue,
       language: 'yaml',
       theme: isDark ? 'vs-dark' : 'vs',
@@ -67,16 +81,11 @@ export class YamlEditorComponent extends LitElement {
       guides: { indentation: true },
     });
 
-    // Watch for theme changes
-    this.themeObserver = new MutationObserver((mutations) => {
-      mutations.forEach((m) => {
-        if (m.attributeName === 'data-theme') {
-          const dark = document.body.getAttribute('data-theme') === 'dark';
-          this.editor?.updateOptions({ theme: dark ? 'vs-dark' : 'vs' });
-        }
-      });
-    });
-    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-theme'] });
+    const ready: EditorState = { kind: 'ready', editor, observer: new MutationObserver(() => {
+      if (this.state === ready) editor.updateOptions({ theme: isDarkTheme() ? 'vs-dark' : 'vs' });
+    }) };
+    ready.observer.observe(document.body, { attributes: true, attributeFilter: ['data-theme'] });
+    this.state = ready;
 
     // Expose globally for HTMX integration
     window.yamlEditor = this;
@@ -84,12 +93,35 @@ export class YamlEditorComponent extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    this.themeObserver?.disconnect();
-    const model = this.editor?.getModel();
-    this.editor?.dispose();
-    model?.dispose();
-    this.editor = null;
+    const previous = this.state;
+    this.state = { kind: 'disconnected' };
     if (window.yamlEditor === this) window.yamlEditor = null;
+    switch (previous.kind) {
+      case 'scheduled': cancelAnimationFrame(previous.frame); break;
+      case 'ready': {
+        this.value = previous.editor.getValue();
+        previous.observer.disconnect();
+        const model = previous.editor.getModel();
+        previous.editor.dispose();
+        model?.dispose();
+        break;
+      }
+      case 'disconnected': case 'waiting': break;
+      default: previous satisfies never;
+    }
+  }
+
+  async importFile(file: File): Promise<void> {
+    const session = this.state;
+    if (session.kind !== 'ready') return;
+    const pending = file.text();
+    session.importing = pending;
+    try {
+      const text = await pending;
+      if (this.state === session && session.importing === pending && window.yamlEditor === this) this.setValue(text);
+    } finally {
+      if (session.importing === pending) session.importing = undefined;
+    }
   }
 
   protected render() {
@@ -111,8 +143,7 @@ export function yamlEditorExport(filename = 'dashboard.yaml'): void {
 
 export async function yamlEditorImport(file: File): Promise<void> {
   if (!file) return;
-  const text = await file.text();
-  window.yamlEditor?.setValue(text);
+  await window.yamlEditor?.importFile(file);
 }
 
 // Expose on window for inline hyperscript usage

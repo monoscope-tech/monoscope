@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { breakCycles, layoutGraph, filterSelection, hydrateServiceMaps, visibleGraph, edgeKey, edgePath, scopeTo, menuHref, serviceMapFilter, FILTER_EVENT, CARD_W, CARD_H, NODE_GAP, type Edge } from '../src/service-map';
+import { breakCycles, layoutGraph, filterSelection, hydrateServiceMaps, serviceMapChart, getServiceMapHandle, visibleGraph, edgeKey, edgePath, scopeTo, menuHref, serviceMapFilter, FILTER_EVENT, CARD_W, CARD_H, NODE_GAP, type Edge, type ServiceGraph } from '../src/service-map';
 
 const e = (source: string, target: string): Edge => ({ source, target });
 const snapshot = async (keys: string[], edges: Edge[]) => {
@@ -24,6 +24,43 @@ describe('hydrateServiceMaps', () => {
     expect(render).toHaveBeenCalledOnce();
     expect(render).toHaveBeenCalledWith('global-service-map', graph, { colors });
   });
+});
+
+it.each([false, true])('a retired layout cannot repopulate a cleared map (replaced container: %s)', async replace => {
+  document.body.innerHTML = '<div id="ownership-map" data-service-map><div data-map-pane><svg data-map-edges></svg><div data-map-nodes></div></div><template data-node-card><button data-node></button></template></div><div data-service-menu></div>';
+  const graph: ServiceGraph = { nodes: [{ key: 'api', label: 'API', kind: 'service', inferred: false, duration_share: null, member_count: null, group_key: null, stats: { requests: 1, errors: 0, error_rate: 0, p50_ns: 1, p95_ns: 1, p99_ns: 1, throughput_per_sec: 1 } }], edges: [], range_seconds: 60, truncated: false, error: null, environments: [] };
+  const original = document.getElementById('ownership-map')!;
+  const hideMenu = vi.fn();
+  Object.assign(document.querySelector('[data-service-menu]')!, { hidePopover: hideMenu });
+  const empty = { ...graph, nodes: [] };
+  try {
+    const pending = serviceMapChart('ownership-map', graph);
+    if (replace) original.replaceWith(original.cloneNode(true));
+    await serviceMapChart('ownership-map', empty);
+    await pending;
+    expect.soft(getServiceMapHandle('ownership-map')).toBeUndefined();
+    expect.soft(original.querySelector('[data-map-nodes]')!.children).toHaveLength(0);
+    await serviceMapChart('ownership-map', graph);
+    const retired = getServiceMapHandle('ownership-map')!;
+    const replacement = serviceMapChart('ownership-map', graph);
+    const card = document.querySelector<HTMLElement>('#ownership-map [data-node]')!;
+    const opacity = card.style.opacity;
+    retired.filter('missing-service');
+    expect.soft(card.style.opacity).toBe(opacity);
+    await replacement;
+    const current = getServiceMapHandle('ownership-map');
+    retired.clearIsolation();
+    expect.soft(hideMenu).not.toHaveBeenCalled();
+    current!.clearIsolation();
+    expect(hideMenu).toHaveBeenCalledOnce();
+    retired.dispose();
+    expect.soft(getServiceMapHandle('ownership-map')).toBe(current);
+    current!.dispose();
+    expect(getServiceMapHandle('ownership-map')).toBeUndefined();
+  } finally {
+    await serviceMapChart('ownership-map', empty);
+    document.body.replaceChildren();
+  }
 });
 
 describe('scopeTo', () => {

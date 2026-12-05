@@ -11,6 +11,9 @@ module Pages.LogExplorer.LogItem (
   spanBadge,
   detailsPanel_,
   DetailsPanelLayout (..),
+  traceOverlay_,
+  traceOverlayUrl,
+  traceLinkAttrs_,
 ) where
 
 import Control.Lens (filtered, has, (^..), (^?), _Just)
@@ -33,19 +36,22 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
 import Models.Apis.Monitors qualified as Monitors
+import Models.Apis.ShareEvents (ShareKind (..))
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry (atMapText)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import NeatInterpolation (text)
 import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copySourceAttr_, curlCommand, dateTime, detailTab_, disclosure_, emptyState_, httpTab_, stackTrace_, tabPanel_, tonePill_)
+import Pages.GenAIMessages qualified as LLM
 import Pkg.DeriveUtils (unAesonTextMaybe)
-import Pkg.StackTrace qualified as StackTrace
+import Pkg.ErrorFingerprint qualified as EF
 import Relude
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Tracing (withSpan_)
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
 import Utils
 import Web.HttpApiData (parseUrlPiece)
+import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), TelemetryRoutes' (..), urls)
 
 
 getServiceName :: Maybe (Map Text AE.Value) -> Text
@@ -89,9 +95,9 @@ expandAPIlogItemH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> Maybe Text ->
 expandAPIlogItemH pid rdId timestamp _ tabM subtabM partial = withSpan_ "log-explorer.detail" [] do
   _ <- Projects.sessionAndProject pid
   authCtx <- Effectful.Reader.Static.ask @AuthContext
-  let tf = Hasql.withHasqlTimefusion authCtx.env.enableTimefusionReads
+  let tf = Hasql.withHasqlTimefusion
       renderItem item aptSpan full = addRespHeaders $ if partial then DetailTabExpanded pid item aptSpan (fromMaybe "tab-raw" tabM) subtabM else full
-  Telemetry.otelRecordByProjectAndId authCtx.env.enableTimefusionReads pid timestamp rdId >>= \case
+  Telemetry.otelRecordByProjectAndId pid timestamp rdId >>= \case
     Nothing -> addRespHeaders $ ItemDetailedNotFound "Record not found"
     Just record
       | record.kind == Just "log" -> renderItem record Nothing (LogItemExpanded pid record tabM)
@@ -175,8 +181,8 @@ data DetailsPanelLayout = ExplorerPanel | IssuesPanel | DrawerPanel
 
 detailsPanel_ :: Projects.ProjectId -> Maybe Text -> DetailsPanelLayout -> Html ()
 detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details " <> memptyIfFalse (layout /= DrawerPanel) "details-dockable", term "hx-ext" "hx-live"] do
-  input_
-    $ [type_ "checkbox", class_ "hidden peer/drawer", id_ "details-drawer-mode"]
+  uiToggle_
+    $ [class_ "hidden peer/drawer", id_ "details-drawer-mode"]
     <> if layout /= DrawerPanel
       then
         [ -- Seeded once, not bound: a standing `:checked` binding re-evaluates on the next
@@ -190,11 +196,10 @@ detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details "
           term "hx-on:change"
             $ "localStorage.setItem('log_details_mode', this.checked ? 'drawer' : 'inline');"
             <> "if (!this.checked) { const panel = document.getElementById('log_details_container'); const w = panel.dataset.inlineWidth || localStorage.getItem('resizer-details_width') || '550';"
-            <> " document.getElementById('log_details_container').style.width = /[%a-z]/i.test(w) ? w : w + 'px';"
-            <> " document.getElementById('resizer-details_width-wrapper')?.classList.remove('hidden', 'opacity-0', 'pointer-events-none'); }"
+            <> " document.getElementById('log_details_container').style.width = /[%a-z]/i.test(w) ? w : w + 'px'; }"
         ]
       else [checked_]
-  input_ $ [type_ "checkbox", class_ "hidden peer/open", id_ "details-open"] <> memptyIfFalse (isJust targetEventM) [checked_]
+  uiToggle_ $ [class_ "hidden peer/open", id_ "details-open"] <> memptyIfFalse (isJust targetEventM) [checked_]
   -- Small screens keep modal, click-outside dismissal because the panel takes over
   -- the viewport. On desktop the backdrop is visual/structural only: it must not dim
   -- or intercept the log list, so another row can replace the open detail in one click.
@@ -204,7 +209,7 @@ detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details "
     $ label_
       [ Lucid.for_ "details-open"
       , Aria.label_ "Close item details"
-      , class_ "fixed inset-0 z-40 bg-transparent pointer-events-none max-md:bg-black/40 max-md:pointer-events-auto hidden group-has-[#details-open:checked]/details:block"
+      , class_ "fixed inset-0 z-10010 bg-transparent pointer-events-none max-md:bg-black/40 max-md:pointer-events-auto hidden group-has-[#details-open:checked]/details:block"
       ]
       ""
   div_
@@ -212,7 +217,7 @@ detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details "
         $ memptyIfFalse (layout == IssuesPanel) "peer-checked/open:max-w-full! max-lg:peer-checked/open:w-full! "
         <> "details-panel grow-0 relative shrink-0 overflow-y-auto overflow-x-hidden h-full c-scroll w-0 max-w-0 overflow-hidden "
         <> "group-has-[#viz-logs:checked]/pg:max-w-full group-has-[#viz-logs:checked]/pg:overflow-y-auto group-has-[#viz-sessions:checked]/pg:max-w-full group-has-[#viz-sessions:checked]/pg:overflow-y-auto "
-        <> "max-md:hidden max-md:[&.details-open]:block! max-md:[&.details-open]:fixed max-md:[&.details-open]:inset-0 max-md:[&.details-open]:z-40 max-md:[&.details-open]:w-full max-md:[&.details-open]:max-w-full max-md:[&.details-open]:bg-bgBase "
+        <> "max-md:hidden max-md:[&.details-open]:block! max-md:[&.details-open]:fixed max-md:[&.details-open]:inset-0 max-md:[&.details-open]:z-10020 max-md:[&.details-open]:w-full max-md:[&.details-open]:max-w-full max-md:[&.details-open]:bg-bgBase "
         -- Drawer geometry. `!` on width/max-width beats the inline style the
         -- resizer leaves behind when the reader switches modes mid-session.
         --
@@ -220,7 +225,7 @@ detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details "
         -- containing block for every `position: fixed` descendant, which is what put the
         -- Share-link modal (fixed inset-0, meant to centre on the viewport) half off the
         -- screen when it opened inside the drawer.
-        <> "peer-checked/drawer:fixed peer-checked/drawer:top-0 peer-checked/drawer:bottom-0 peer-checked/drawer:z-50 peer-checked/drawer:h-full peer-checked/drawer:w-[min(56rem,94vw)]! peer-checked/drawer:max-w-full! peer-checked/drawer:bg-bgBase peer-checked/drawer:border-l peer-checked/drawer:border-strokeWeak peer-checked/drawer:shadow-2xl peer-checked/drawer:overflow-y-auto peer-checked/drawer:transition-[right] peer-checked/drawer:right-[-100vw] "
+        <> "peer-checked/drawer:fixed peer-checked/drawer:top-0 peer-checked/drawer:bottom-0 peer-checked/drawer:z-10020 peer-checked/drawer:h-full peer-checked/drawer:w-[min(56rem,94vw)]! peer-checked/drawer:max-w-full! peer-checked/drawer:bg-bgBase peer-checked/drawer:border-l peer-checked/drawer:border-strokeWeak peer-checked/drawer:shadow-2xl peer-checked/drawer:overflow-y-auto peer-checked/drawer:transition-[right] peer-checked/drawer:right-[-100vw] "
         -- Open state. Inline mode never positions the panel, so this is inert there.
         <> "peer-checked/open:right-0! peer-checked/open:block!"
     , data_ "inline-width" (if layout == IssuesPanel then "33.333333%" else "")
@@ -262,7 +267,6 @@ detailsPanel_ pid targetEventM layout = div_ [class_ $ "contents group/details "
           set my *width to '0px'
           if the first <#logs_list_container/> exists set the *width of #logs_list_container to '100%' end
           remove .bg-fillBrand-strong from <.item-row.bg-fillBrand-strong/>
-          if the first <#resizer-details_width-wrapper/> exists add .hidden .opacity-0 .pointer-events-none to #resizer-details_width-wrapper end
           call updateUrlState(['details_width', 'target_event', 'showTrace'], '', 'delete')
         end|]
     ]
@@ -335,22 +339,23 @@ data DetailTab = DetailTab
 
 
 -- | The @active@ tab renders now; any other is a hidden panel that fetches itself the
--- first time its radio reveals it. @tabQuery@ names the tab server-side: a top-level
--- tab is @tab=\<marker\>@, an HTTP sub-tab is @tab=tab-req&subtab=\<marker\>@.
-detailTabPanel_ :: Projects.ProjectId -> Telemetry.OtelLogsAndSpans -> (Text -> Text) -> Text -> DetailTab -> Html ()
-detailTabPanel_ pid item tabQuery active tab
+-- first time its radio reveals it. @parentTab@ names the tab server-side: a top-level
+-- tab is @tab=\<marker\>@, an HTTP sub-tab is @tab=\<parentTab\>&subtab=\<marker\>@.
+detailTabPanel_ :: Projects.ProjectId -> Telemetry.OtelLogsAndSpans -> Maybe Text -> Text -> DetailTab -> Html ()
+detailTabPanel_ pid item parentTab active tab
   | tab.marker == active = tabPanel_ tab.panelClass tab.panelId tab.content
   | otherwise =
       div_
-        [ class_ $ "hidden " <> tab.panelClass
-        , id_ tab.panelId
-        , hxGet_ $ "/p/" <> pid.toText <> "/log_explorer/" <> item.id <> "/" <> formatUTC item.timestamp <> "/detailed?" <> tabQuery tab.marker <> "&partial=true"
-        , hxTrigger_ "intersect once"
-        , hxTarget_ "this"
-        , hxSwap_ "outerHTML"
-        , term "hx-sync" "this:replace"
-        , Aria.busy_ "true"
-        ]
+        ( [ class_ $ "hidden " <> tab.panelClass
+          , id_ tab.panelId
+          , hxTrigger_ "intersect once"
+          , hxTarget_ "this"
+          , hxSwap_ "outerHTML"
+          , term "hx-sync" "this:replace"
+          , Aria.busy_ "true"
+          ]
+            <> [hxGet_ $ (urls.logExplorer pid).logExplorerItemDetailedGet u item.timestamp Nothing (parentTab <|> Just tab.marker) (tab.marker <$ parentTab) True | u <- toList (UUID.fromText item.id)]
+        )
         $ div_ [class_ "flex justify-center py-8", role_ "status", Aria.label_ "Loading details"]
         $ loadingIndicator_ LdSM LdDots
 
@@ -399,7 +404,7 @@ expandedItemView pid item aptSp selectedTabM = do
         -- explorer's drawer over stale content. `closeDetailPanel` is the one close
         -- channel every shell already listens on, and it unchecks the box itself.
         button_
-          ( [ class_ "cursor-pointer detail-close-btn rounded-md p-1 hover:bg-fillWeak transition-colors tooltip tooltip-left"
+          ( [ class_ "cursor-pointer detail-close-btn rounded-md p-1.5 hover:bg-fillWeak transition-colors tooltip tooltip-left"
             , Aria.label_ "Close item details"
             , data_ "tip" "Close · Esc"
             ]
@@ -418,14 +423,12 @@ expandedItemView pid item aptSp selectedTabM = do
       -- The selected panel renders now; hidden placeholders fetch and replace
       -- themselves when their radio makes them visible for the first time.
       div_ [class_ "mt-2 py-1 text-textWeak"]
-        $ traverse_ (detailTabPanel_ pid item ("tab=" <>) activeMarker) tabs
+        $ traverse_ (detailTabPanel_ pid item Nothing activeMarker) tabs
   where
     isLog = item.kind == Just "log"
     isAlert = item.kind == Just "alert"
     isHttp = not isLog && isHttpSpan item
     identityRows = Telemetry.rowIdentity (unAesonTextMaybe item.attributes)
-    createdAt = formatUTC item.timestamp
-    pidTxt = pid.toText
     dgrp = "dtab-" <> item.id
     -- Clamp the ?tab= deep link to a marker that actually exists — an unknown
     -- value would check no radio and leave every panel hidden.
@@ -485,35 +488,21 @@ expandedItemView pid item aptSp selectedTabM = do
         button_ [class_ "action-btn", copySourceAttr_ "this.nextElementSibling"] $ actionBtnBody "copy" "Copy as curl"
         pre_ [class_ "hidden"] $ toHtml curl
       whenJust (Telemetry.traceIdOf item) \trId ->
-        -- A link first, so it works from every shell this view renders in: the details
-        -- panel now also opens on dashboards, where the log explorer's trace overlay
-        -- doesn't exist and the old button silently did nothing. Where the overlay IS
-        -- present the click is intercepted and the trace opens in place — the overlay's
-        -- loadTrace handler owns skeleton, fetch and fullscreen (Log.hs traceOverlay).
         a_
-          [ class_ "action-btn"
-          , term "data-share-hide" "1"
-          , href_ $ "/p/" <> pidTxt <> "/log_explorer?showTrace=" <> trId <> "/%3Ftimestamp%3D" <> createdAt
-          , term
-              "_"
-              [text|on click if the first <#trace_expanded_view/> exists
-                       halt the event
-                       send loadTrace(url: '/p/${pidTxt}/traces/${trId}/?timestamp=${createdAt}') to #trace_expanded_view
-                       then call updateUrlState('showTrace', "${trId}/?timestamp=${createdAt}")
-                     end|]
-          ]
+          ([class_ "action-btn", term "data-share-hide" "1"] <> traceLinkAttrs_ pid trId item.timestamp)
           (actionBtnBody "cross-hair" "View trace")
       when isAlert
-        $ a_ [class_ "action-btn", href_ $ "/p/" <> pid.toText <> "/monitors/" <> fromMaybe "" item.parent_id <> "/overview"]
+        $ a_ [class_ "action-btn", href_ $ (urls.monitors pid).overviewGet (fromMaybe "" item.parent_id)]
         $ actionBtnBody "bell" "View alert"
-      button_ [class_ "action-btn", term "data-share-hide" "1", hxPost_ ("/p/" <> pid.toText <> "/share/" <> item.id <> "/" <> createdAt <> "?event_type=" <> (if isLog then "log" else "span")), hxSwap_ "innerHTML", hxTarget_ "#copy_share_link"]
+      button_ ([class_ "action-btn", term "data-share-hide" "1", hxSwap_ "innerHTML", hxTarget_ "#copy_share_link"] <> [hxPost_ $ urls.shareLinkPost pid u item.timestamp (Just $ if isLog then ShareLog else ShareSpan) | u <- toList (UUID.fromText item.id)])
         $ actionBtnBody "link-simple" "Share link"
 
 
 detailTabs :: Projects.ProjectId -> Telemetry.OtelLogsAndSpans -> Maybe Telemetry.OtelLogsAndSpans -> [DetailTab]
 detailTabs pid item aptSp =
   catMaybes
-    [ tab
+    [ tab (LLM.isGenAISpan attrs) "tab-genai" "" "Conversation" "group-has-[.tab-genai:checked]/dtab:block" "genai-content" (LLM.genAISpanDetail_ pid attrs)
+    , tab
         ((isLog || isAlert) && isJust item.body)
         "tab-body"
         ""
@@ -558,13 +547,14 @@ detailTabs pid item aptSp =
         "group-has-[.tab-metrics:checked]/dtab:block"
         "metrics-content"
         ( div_
-            [ hxGet_ $ "/p/" <> pid.toText <> "/log_explorer/" <> item.id <> "/" <> formatUTC item.timestamp <> "/related_metrics"
-            , hxTrigger_ "intersect once"
-            , hxTarget_ "this"
-            , hxSwap_ "innerHTML"
-            , term "hx-on::after-request" "this.removeAttribute('aria-busy')"
-            , Aria.busy_ "true"
-            ]
+            ( [ hxTrigger_ "intersect once"
+              , hxTarget_ "this"
+              , hxSwap_ "innerHTML"
+              , term "hx-on::after-request" "this.removeAttribute('aria-busy')"
+              , Aria.busy_ "true"
+              ]
+                <> [hxGet_ $ (urls.logExplorer pid).logExplorerRelatedMetricsGet u item.timestamp | u <- toList (UUID.fromText item.id)]
+            )
             $ div_ [class_ "flex justify-center py-8", role_ "status", Aria.label_ "Loading related metrics"]
             $ loadingIndicator_ LdSM LdDots
         )
@@ -574,6 +564,7 @@ detailTabs pid item aptSp =
     isLog = item.kind == Just "log"
     isAlert = item.kind == Just "alert"
     isHttp = not isLog && isHttpSpan item
+    attrs = unAesonTextMaybe item.attributes
     events = fromMaybe AE.Null (unAesonTextMaybe item.events)
     spanErrors = if isLog then [] else getSpanErrors events
     tab shown marker cls label panelClass panelId content = DetailTab{marker, cls, label, panelClass, panelId, content} <$ guard shown
@@ -589,7 +580,7 @@ renderHttpDetails pid item aptSp = div_ [id_ "http-content-container", class_ "g
   div_ [class_ "bg-fillWeaker w-max rounded-lg border border-strokeWeak justify-start items-start inline-flex"]
     $ div_ [class_ "justify-start items-start flex text-sm"]
     $ forM_ tabs \tab -> httpTab_ ("htab-" <> item.id) tab.marker (tab.marker == activeMarker) tab.label
-  div_ [] $ traverse_ (detailTabPanel_ pid item ("tab=tab-req&subtab=" <>) activeMarker) tabs
+  div_ [] $ traverse_ (detailTabPanel_ pid item (Just "tab-req") activeMarker) tabs
 
 
 httpDetailTabs :: Telemetry.OtelLogsAndSpans -> Maybe Telemetry.OtelLogsAndSpans -> (Text, [DetailTab])
@@ -623,7 +614,7 @@ httpDetailTabs item aptSp = (activeMarker, tabs)
 -- | @attr@ reads the span's attributes (where @code.*@ lives) and @resAttr@ its resource
 -- (where @service.version@ and the @vcs.*@\/@git.*@ revision keys live). Two lookups rather
 -- than one because they are two different columns: passing the span map for both is what
--- made 'StackTrace.revisionFor' answer 'Nothing' for every span it was ever given.
+-- made 'EF.revisionFor' answer 'Nothing' for every span it was ever given.
 renderErrors :: Projects.ProjectId -> Maybe Text -> (Text -> Maybe Text) -> (Text -> Maybe Text) -> [AE.Value] -> Html ()
 renderErrors pid svcM attr resAttr errs =
   div_ [class_ "flex flex-col mt-4 gap-3 w-full"] $ ifor_ errs \idx err ->
@@ -642,14 +633,135 @@ renderErrors pid svcM attr resAttr errs =
           $ button_
             [ class_ "shrink-0 cursor-pointer flex items-center gap-1 text-xs px-2 py-0.5 rounded text-textWeak hover:text-textStrong hover:bg-bgBase/60 transition-colors"
             , Aria.label_ "Copy exception message"
-            , copySourceAttr_ ("document.querySelector('." <> copyId <> "')")
+            , copySourceAttr_ ("document.getElementById('" <> copyId <> "')")
             ]
             (faSprite_ "copy" "regular" "w-3 h-3" >> "Copy")
       unless (T.null message)
-        $ pre_ [class_ $ copyId <> " text-xs font-mono whitespace-pre-wrap break-words text-textStrong px-3 py-2.5 leading-relaxed"] (toHtml message)
-      let frames = StackTrace.framesFor attr stacktrace
+        $ pre_ [id_ copyId, class_ "text-xs font-mono whitespace-pre-wrap break-words text-textStrong px-3 py-2.5 leading-relaxed"] (toHtml message)
+      let frames = EF.framesFor attr stacktrace
       unless (null frames)
         $ div_ [class_ "border-t border-strokeError-strong/30"]
         $ disclosure_ [open_ "" | idx == 0] "px-3 py-2 text-xs font-medium text-textWeak hover:text-textStrong" ("Stack trace" >> span_ [class_ "text-2xs text-textWeak/70"] (toHtml @Text $ "(" <> show (length frames) <> " frames)"))
         $ div_ [class_ "mx-3 mb-3 max-h-96 overflow-auto c-scroll rounded-md border border-strokeWeak bg-bgBase"]
         $ stackTrace_ pid svcM attr resAttr stacktrace
+
+
+-- | The trace waterfall, opened over the page from anywhere: a row's fullscreen button
+-- (@openTraceFullscreen@ on window), a link sending @loadTrace(url)@, or the explorer's
+-- @?showTrace=@ deep link. The explorer hosts it in its list pane and also syncs fullscreen
+-- and the URL; every other page gets it from the shell, over the whole page.
+traceOverlay_ :: Text -> DetailsPanelLayout -> Maybe Text -> Html ()
+traceOverlay_ pidTxt layout showTrace = do
+  template_ [id_ "trace-loading-skeleton"] traceLoadingSkeleton_
+  div_
+    [ class_ $ case layout of ExplorerPanel -> "absolute top-0 right-0 w-full h-full overflow-hidden c-scroll z-50 bg-bgBase transition-all duration-100 " <> bool "hidden" "" (isJust showTrace); IssuesPanel -> "page-trace-overlay fixed inset-0 z-[60] hidden overflow-hidden bg-bgBase"; DrawerPanel -> "page-trace-overlay fixed inset-0 z-[60] hidden overflow-hidden bg-bgBase"
+    , id_ "trace_expanded_view"
+    , term "aria-busy" "true"
+    , term
+        "_"
+        [text|on closeTraceView
+                add .hidden to me
+                if #apiLogsPage exists
+                  send toggleFullscreen(mode: 'trace', active: false) to #apiLogsPage
+                  call updateUrlState('showTrace', '', 'delete')
+                end
+              end
+              on htmx:after:swap from me
+                if #apiLogsPage exists and #apiLogsPage's @data-fullscreen is 'details'
+                  send toggleFullscreen(mode: 'trace', active: true) to #apiLogsPage
+                end
+              end
+              on htmx:response:error from me
+                if #trace-load-error exists remove .hidden from #trace-load-error end
+              end
+              on loadTrace(url)
+                set my @data-trace-url to url
+                if #apiLogsPage exists call updateUrlState('showTrace', url.split('/traces/')[1]) end
+                put #trace-loading-skeleton.innerHTML into me then remove .hidden from me
+                if #apiLogsPage exists send toggleFullscreen(mode: 'trace', active: true) to #apiLogsPage end
+                call htmx.ajax('GET', url, {target: me, swap: 'innerHTML'})
+              end
+              on openTraceFullscreen(traceId, timestamp) from window
+                send loadTrace(url: '/p/${pidTxt}/traces/' + traceId + '/?timestamp=' + encodeURIComponent(timestamp)) to me|]
+    ]
+    do
+      whenJust showTrace \trIdAndTimestamp -> do
+        let url = "/p/" <> pidTxt <> "/traces/" <> trIdAndTimestamp
+        div_ [term "data-trace-url" url, [__|init send loadTrace(url: my @data-trace-url) to #trace_expanded_view|]] pass
+  where
+    traceLoadingSkeleton_ :: Html ()
+    traceLoadingSkeleton_ =
+      div_ [class_ "w-full h-full p-2 flex flex-col gap-4", role_ "status", Aria.live_ "polite"] do
+        -- Match the loaded trace's header so opening it never shifts the waterfall.
+        div_ [class_ "flex flex-wrap justify-between items-center gap-y-1"] do
+          div_ [class_ "flex items-center gap-3"] do
+            div_ [class_ "h-4 w-12 rounded skeleton-shimmer"] ""
+            div_ [class_ "h-5 w-32 rounded skeleton-shimmer"] ""
+          div_ [class_ "flex items-center gap-2"] do
+            div_ [class_ "h-8 w-56 rounded-lg skeleton-shimmer"] ""
+            div_ [class_ "h-7 w-7 rounded skeleton-shimmer"] ""
+        div_ [class_ "flex flex-col gap-2 w-full mt-5"] do
+          div_ [class_ "flex flex-wrap justify-between gap-y-1 mb-2"] do
+            div_ [class_ "flex items-center gap-5"] do
+              div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
+              div_ [class_ "h-4 w-14 rounded skeleton-shimmer"] ""
+              div_ [class_ "h-4 w-14 rounded skeleton-shimmer"] ""
+            div_ [class_ "flex items-center gap-3"] do
+              div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
+              div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
+              div_ [class_ "h-4 w-20 rounded skeleton-shimmer"] ""
+          div_ [class_ "h-9 w-full rounded-lg border border-strokeWeak bg-fillWeaker flex items-center px-3"] do
+            div_ [class_ "h-3 w-32 rounded skeleton-shimmer"] ""
+          div_ [class_ "border border-strokeWeak rounded-2xl min-h-[230px] overflow-hidden"] do
+            div_ [class_ "flex h-8 border-b border-strokeWeak items-end text-xs"] do
+              div_ [class_ "shrink-0 px-2 pb-1 text-textWeak font-medium", style_ "width:35%"] "Service / Span"
+              div_ [class_ "grow flex justify-between px-2 pb-1"]
+                $ replicateM_ 7
+                $ div_ [class_ "h-3 w-8 rounded skeleton-shimmer"] ""
+            div_ [class_ "py-1"]
+              $ forM_
+                ( [ ("w-28", "ml-0 w-full")
+                  , ("w-24", "ml-0 w-[78%]")
+                  , ("w-36", "ml-[70%] w-[21%]")
+                  , ("w-40", "ml-[72%] w-[4%]")
+                  , ("w-32", "ml-[72%] w-[2%]")
+                  , ("w-48", "ml-[73%] w-[8%]")
+                  , ("w-36", "ml-[73%] w-[3%]")
+                  , ("w-40", "ml-[73%] w-[2%]")
+                  , ("w-28", "ml-[74%] w-[5%]")
+                  ]
+                    :: [(Text, Text)]
+                )
+              $ \(labelW, barPos) ->
+                div_ [class_ "flex items-center h-7"] do
+                  div_ [class_ "shrink-0 flex items-center gap-2 px-3", style_ "width:35%"] do
+                    div_ [class_ "w-2.5 h-2.5 rounded-full skeleton-shimmer"] ""
+                    div_ [class_ $ "h-3 " <> labelW <> " rounded skeleton-shimmer"] ""
+                  div_ [class_ "relative grow h-full"]
+                    $ div_ [class_ $ "h-3 mt-2 rounded-sm skeleton-shimmer " <> barPos] ""
+        span_ [class_ "sr-only"] "Loading trace…"
+        div_ [id_ "trace-load-error", class_ "hidden mt-4 flex items-center gap-3 text-sm text-textWeak"] do
+          "Trace details could not be loaded."
+          button_
+            [ class_ "text-textBrand font-medium cursor-pointer hover:underline"
+            , Aria.label_ "Retry loading trace"
+            , [__|on click send loadTrace(url: #trace_expanded_view's @data-trace-url) to #trace_expanded_view|]
+            ]
+            "Retry"
+
+
+-- | Opens a trace from the explorer's @?showTrace=@ deep link. The timestamp is not decoration:
+-- 'traceH' without one widens from a +/-5min window to a 3-day scan, which is what OOM-killed
+-- TimeFusion on 2026-07-21.
+traceOverlayUrl :: Projects.ProjectId -> Text -> UTCTime -> Text
+traceOverlayUrl pid trId ts = (urls.logExplorer pid).logExplorerGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just $ trId <> "/?timestamp=" <> formatUTC ts) Nothing Nothing Nothing Nothing
+
+
+-- | A trace link: in place over the page wherever 'traceOverlay_' is (every project page), and the
+-- explorer deep link for a new tab or a page without it.
+traceLinkAttrs_ :: Projects.ProjectId -> Text -> UTCTime -> [Attribute]
+traceLinkAttrs_ pid trId ts =
+  [ href_ $ traceOverlayUrl pid trId ts
+  , data_ "trace-url" $ (urls.traces pid).tracesGet trId (Just ts) Nothing Nothing Nothing Nothing
+  , [__|on click if #trace_expanded_view exists halt the event's default then send loadTrace(url: @data-trace-url) to #trace_expanded_view end|]
+  ]

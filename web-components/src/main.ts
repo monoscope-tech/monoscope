@@ -4,7 +4,8 @@
 // lives at `detail.ctx.request`, NOT `detail.request`; reading the wrong one silently no-ops.
 // Registration is global — v4 dropped hx-ext as the activation mechanism — so each hook gates
 // itself on the hx-ext marker attribute the call sites already carry.
-import { copyParams, SCOPE_PARAMS, TIME_PARAMS } from './time-range-utils';
+import { copyParams, getDashboardConstants, parseSince, SCOPE_PARAMS, SINCE_UNITS, TIME_PARAMS } from './time-range-utils';
+import { asShown, logFailure } from './fetch-failures';
 
 const htmx4 = (window as any).htmx;
 
@@ -31,17 +32,7 @@ const optedIn = (elt: Element | null | undefined, ext: string) => {
   return val.split(/[\s,]+/).includes(ext);
 };
 
-// Helper to get dashboard constants from data attribute
-const getDashboardConstants = (el?: Element | null): Record<string, string> => {
-  const constantsEl = el?.closest('[data-constants]') ?? document.querySelector('[data-constants]');
-  if (!constantsEl) return {};
-  try {
-    return JSON.parse(constantsEl.getAttribute('data-constants') || '{}');
-  } catch {
-    return {};
-  }
-};
-(window as any).getDashboardConstants = getDashboardConstants;
+export { getDashboardConstants };
 
 // HTMX extension to forward current page query parameters and dashboard constants to GET/POST requests
 htmx4.registerExtension('forward-page-params', {
@@ -126,14 +117,12 @@ window.setQueryParamAndReload = (key: string, value: string) => {
 window.downloadJson = function (event: any) {
   event.stopPropagation();
   const json = event.currentTarget.closest('.json-tree-container')?.dataset.reqjson ?? event.currentTarget.dataset.reqjson;
-  var blob = new Blob([json], { type: 'application/json' });
-  var a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'request-data-' + new Date().toString() + '.json';
-  a.textContent = '';
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: 'request-data-' + new Date().toString() + '.json' });
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 };
 
 window.evalScriptsFromContent = function (container: HTMLElement) {
@@ -219,9 +208,8 @@ window.updateTimePicker = function (
   const live = Boolean(timeRange.since);
   if (timeRange.since) {
     if (!opts?.skipSetParams) window.setParams({ since: timeRange.since, from: '', to: '' });
-    const units: Record<string, string> = { S: 'Second', M: 'Minute', H: 'Hour', D: 'Day' };
-    const m = timeRange.since.match(/^(\d+)\s*([SMHD])$/i);
-    displayLabel = opts?.label ?? (m ? `Last ${m[1]} ${units[m[2].toUpperCase()] || m[2]}${m[1] !== '1' ? 's' : ''}` : 'Last ' + timeRange.since);
+    const parsed = parseSince(timeRange.since);
+    displayLabel = opts?.label ?? (parsed ? `Last ${parsed.count} ${SINCE_UNITS[parsed.unit].label}${parsed.count !== 1 ? 's' : ''}` : 'Last ' + timeRange.since);
   } else if (timeRange.from && timeRange.to) {
     if (!opts?.skipSetParams) window.setParams({ from: timeRange.from, to: timeRange.to, since: '' });
     displayLabel = opts?.label ?? window.formatTimeRange(timeRange.from, timeRange.to);
@@ -251,10 +239,32 @@ window.updateTimePicker = function (
   return displayLabel;
 };
 
-window.dashboardRefreshInterval = 0;
-window.dashboardRefreshTimer = null;
+type RunningRefresh = { kind: 'running'; interval: number; timer: ReturnType<typeof setInterval>; startedAt: number };
+let refreshClock: { kind: 'paused' } | RunningRefresh = { kind: 'paused' };
+Object.defineProperties(window, {
+  dashboardRefreshInterval: { get: () => refreshClock.kind === 'running' ? refreshClock.interval : 0 },
+  dashboardRefreshTimer: { get: () => refreshClock.kind === 'running' ? refreshClock.timer : null },
+});
 
 const timeTransports = new Set<HTMLElement>();
+
+// The Pause button fills over one refresh interval, so the next refresh is visible at a glance.
+// Each refresh empties it at once; a fill mounted mid-cycle (an htmx swap) joins at the elapsed point.
+const refreshFills = new WeakMap<Element, Animation>();
+const syncRefreshProgress = (restart = false) => {
+  const interval = window.dashboardRefreshInterval;
+  const still = !interval || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (restart && refreshClock.kind === 'running') refreshClock.startedAt = performance.now();
+  document.querySelectorAll('[data-refresh-progress]').forEach((fill) => {
+    if (interval && !restart && refreshFills.has(fill)) return;
+    refreshFills.get(fill)?.cancel();
+    refreshFills.delete(fill);
+    if (still || !fill.animate) return;
+    const anim = fill.animate([{ scale: '0 1' }, { scale: '1 1' }], { duration: interval, easing: 'linear', fill: 'forwards' });
+    anim.currentTime = refreshClock.kind === 'running' ? performance.now() - refreshClock.startedAt : 0;
+    refreshFills.set(fill, anim);
+  });
+};
 
 const syncTimeTransports = () => {
   const running = window.dashboardRefreshInterval > 0;
@@ -277,16 +287,26 @@ const syncTimeTransports = () => {
     if (picker) picker.dataset.state = state;
     if (liveData) liveData.dataset.state = !liveRange ? 'historical' : allLive ? 'live' : !running && rowsAvailable && !rowsRunning ? 'paused' : !running ? 'refresh-paused' : 'stream-paused';
   });
+  syncRefreshProgress();
 };
 window.syncTimeTransports = syncTimeTransports;
 
 window.setTimeRefreshInterval = (_transport, interval) => {
-  if (window.dashboardRefreshTimer) clearInterval(window.dashboardRefreshTimer);
-  const running = interval > 0;
-  window.dashboardRefreshInterval = running ? interval : 0;
-  window.dashboardRefreshTimer = running
-    ? setInterval(() => window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } })), interval)
-    : null;
+  const previous = refreshClock;
+  refreshClock = { kind: 'paused' };
+  if (previous.kind === 'running') clearInterval(previous.timer);
+  if (interval > 0) {
+    const run: RunningRefresh = {
+      kind: 'running', interval, startedAt: performance.now(),
+      timer: setInterval(() => {
+        if (refreshClock !== run) return;
+        syncRefreshProgress(true);
+        window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } }));
+      }, interval),
+    };
+    refreshClock = run;
+  }
+  syncRefreshProgress(true);
   syncTimeTransports();
 };
 
@@ -348,9 +368,8 @@ window.shiftTimeRange = (direction, transport) => {
   const fromParam = Date.parse(params.get('from') || '');
   const toParam = Date.parse(params.get('to') || '');
   const since = params.get('since') || defaultTimeWindow(transport);
-  const match = since.match(/^(\d+)\s*([SMHD])$/i);
-  const unitMs: Record<string, number> = { S: 1000, M: 60000, H: 3600000, D: 86400000 };
-  const relativeMs = match ? Number(match[1]) * unitMs[match[2].toUpperCase()] : 900000;
+  const parsed = parseSince(since);
+  const relativeMs = parsed ? parsed.count * SINCE_UNITS[parsed.unit].ms : 900000;
   const from = Number.isFinite(fromParam) ? fromParam : now - relativeMs;
   const to = Number.isFinite(toParam) ? toParam : now;
   const duration = to - from;
@@ -367,7 +386,10 @@ function preservePageContext(target: EventTarget | null) {
   if (!link) return;
   const next = new URL(link.href);
   const source = new URLSearchParams(window.location.search);
-  if (TIME_PARAMS.some((key) => source.get(key))) {
+  // Issue details choose a window around the incident; the surrounding page's
+  // moving range must not replace that window or an explicitly shared range.
+  const issueDetail = /^\/p\/[^/]+\/issues\/(?:[0-9a-f-]{36}|by_hash\/[^/]+)\/?$/i.test(next.pathname);
+  if (!issueDetail && TIME_PARAMS.some((key) => source.get(key))) {
     for (const key of TIME_PARAMS) next.searchParams.delete(key);
     copyParams(source, next.searchParams);
   }
@@ -619,6 +641,9 @@ function reloadVarWhitelist(input: HTMLElement, background = false): Promise<voi
     data_type: 'text',
   });
   if (input.dataset.dashboardId) params.set('dashboard_id', input.dataset.dashboardId);
+  // The server's signature over query_sql: without it only an editor may run the statement.
+  const sqlSig = input.getAttribute('data-tagify-sql-sig');
+  if (sqlSig) params.set('sql_sig', sqlSig);
   // The statement belongs to one store. Omitting this routed postgres-only variable
   // queries (apis.endpoints) at TimeFusion, which answers "table not found".
   const dbSource = input.getAttribute('data-tagify-db-source');
@@ -632,12 +657,23 @@ function reloadVarWhitelist(input: HTMLElement, background = false): Promise<voi
   variableLastRefresh.set(input, { url, startedAt: Date.now() });
   const refresh = { url, request: Promise.resolve() };
   variableRefreshes.set(input, refresh);
+  // A rejected query is the author's to fix: mark the picker rather than console.error,
+  // which the browser SDK files as a critical runtime exception.
+  const fieldset = input.closest('fieldset');
+  const markInvalid = (message?: string) => {
+    input.toggleAttribute('data-invalid', !!message);
+    if (!fieldset) return;
+    fieldset.dataset.help ??= fieldset.title;
+    fieldset.title = message ?? fieldset.dataset.help;
+  };
   refresh.request = (async () => {
     try {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Variable options request failed: ${response.status}`);
-      const { data_text, error } = await response.json();
-      if (error) throw new Error(error);
+      const response = await fetch(url).catch(asShown);
+      // A 5xx body is an error page, not a message; the server already records its own failure.
+      if (!response.ok) return markInvalid((response.status < 500 && (await response.text())) || `Couldn't load options (HTTP ${response.status}). Retry later.`);
+      const { data_text, error } = await response.json().catch(() => asShown(new Error(`Unreadable variable options (HTTP ${response.status})`)));
+      if (error) return markInvalid(error);
+      markInvalid();
       if (!Array.isArray(data_text)) throw new Error('Variable options response is missing data');
       if (variableRefreshes.get(input) !== refresh || (input as any)._tagifyInstance !== tgfy || !input.isConnected) return;
       const valueOf = (option: any) => String(typeof option === 'object' ? option.value : option);
@@ -670,7 +706,7 @@ function reloadVarWhitelist(input: HTMLElement, background = false): Promise<voi
         if (tgfy.state?.dropdown?.visible) tgfy.dropdown.show(tgfy.state.inputText || '');
       }
     } catch (e) {
-      console.error(`Error fetching data for ${(input as any).name}:`, e);
+      logFailure(`Error fetching data for ${(input as any).name}:`, e);
     } finally {
       if (variableRefreshes.get(input) === refresh) variableRefreshes.delete(input);
     }
@@ -708,21 +744,13 @@ function syncFacetCheckboxes(root: Document | Element = document) {
 }
 window.addEventListener('update-query', () => syncFacetCheckboxes());
 
-// Pages that don't ship Tagify (the log explorer, for load time) still receive tag inputs
-// in lazily swapped fragments such as the monitor form; fetch it the first time one appears.
-let tagifyLoading: Promise<unknown> | null = null;
-const loadTagify = () =>
-  (tagifyLoading ??= new Promise((resolve, reject) => {
-    const src = (name: string) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content || '';
-    document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: src('tagify-css') }));
-    document.head.append(Object.assign(document.createElement('script'), { src: src('tagify-js'), onload: resolve, onerror: reject }));
-  }).catch(e => { tagifyLoading = null; throw e; }));
-
 function initAllTagifyInputs(root: Document | Element = document) {
   const els = [...root.querySelectorAll<HTMLElement>('[data-tagify]')];
   const pending = (window as any).Tagify ? [] : els.filter((el) => !(el as any)._tagifyInstance);
   els.filter((el) => !pending.includes(el)).forEach(initTagifyElement);
-  if (pending.length) loadTagify().catch(() => loadTagify()).then(() => pending.forEach(initTagifyElement), (e) => console.error('[Tagify] failed to load', e));
+  // Fetched the first time a tag input appears (BodyWrapper's Dep); a failed load is retried once.
+  const loadTagify = () => (window as any).loadDeps('Tagify');
+  if (pending.length) loadTagify().catch(loadTagify).then(() => pending.forEach(initTagifyElement), (e: unknown) => console.error('[Tagify] failed to load', e));
 }
 
 window.getTagValues = (selector: string): string[] => {

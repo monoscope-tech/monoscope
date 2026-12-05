@@ -1,4 +1,5 @@
 module Models.Apis.LogQueries (
+  percentile,
   errHashPrefix,
   patHashPrefix,
   cursorEpsilon,
@@ -10,12 +11,16 @@ module Models.Apis.LogQueries (
   SessionSummary (..),
   normalizeUrlPath,
   SqlSource (..),
+  scopeUserSql,
   SecuredSql (..),
   selectLogTable,
   executeSecuredQuery,
   validateSqlQuery,
   hasProjectIdFilter,
   LogEndpoint (..),
+  LogDataQuery (..),
+  BrowserParams (..),
+  ExplorerUrl (..),
   fetchLogPatterns,
   fetchSessions,
   SessionSort (..),
@@ -37,7 +42,7 @@ where
 import Control.Exception.Annotated (checkpoint, try)
 import Data.Aeson qualified as AE
 import Data.Annotation (toAnnotation)
-import Data.Char (isDigit)
+import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.Default
 import Data.Effectful.Hasql (Hasql, SecuredSql (..), SqlSource (..))
 import Data.Effectful.Hasql qualified as Hasql
@@ -61,19 +66,22 @@ import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Hasql.Transaction qualified as Tx
+import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.LogPatterns qualified as LogPatterns
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.DeriveUtils (DB, WrappedEnumSC (..), WrappedEnumShow (..), rawSql)
 import Pkg.Drain qualified as Drain
-import Pkg.Parser
-import Pkg.Parser.Expr (flattenedOtelAttributes, severityIsErrorSql, transformFlattenedAttribute)
+import Pkg.Parser hiding (scopedWhere)
+import Pkg.Parser.Expr (flattenedOtelAttributes, isErrorSql, transformFlattenedAttribute)
 import Pkg.Parser.Stats (Section, Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
 import Utils (listToIndexHashMap, lookupVecNonEmptyText, replaceAllFormats, truncateHour)
+import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (FromHttpApiData (..))
 
 
@@ -190,6 +198,41 @@ data LogEndpoint = Data | Sessions | Patterns
   deriving (Display) via WrappedEnumSC 'Nothing "" LogEndpoint
 
 
+-- | Log-row data endpoint parameters. The log-list web component fetches the endpoint; the
+-- shell (apiLogH) renders only chrome.
+data LogDataQuery = LogDataQuery
+  { query :: Maybe Text
+  , cols :: Maybe Text
+  , cursor :: Maybe UTCTime
+  , direction :: Maybe PageDirection
+  , since :: Maybe Text
+  , from :: Maybe Text
+  , to :: Maybe Text
+  , source :: Maybe Text
+  , targetSpans :: Maybe Text
+  , sort :: Maybe Text
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (Default, FromForm)
+
+
+-- | What the log-list component reads back off a data URL to re-fetch in the same scope;
+-- the data handlers take environment and service from the session instead.
+data BrowserParams = BrowserParams {json :: Maybe Bool, layout, environment, serviceScope :: Maybe Text}
+  deriving stock (Generic, Show)
+  deriving anyclass (Default)
+
+
+-- | A log-explorer data URL's parameters. 'recent' polls for rows newer than 'cursor'.
+-- Environment and service scope keep generated URLs in the page request's telemetry scope.
+data ExplorerUrl = ExplorerUrl
+  { query, cols, cursor, since, from, to, layout, source, environment, serviceScope :: Maybe Text
+  , recent :: Bool
+  }
+  deriving stock (Generic)
+  deriving anyclass (Default)
+
+
 -- | Execute a user-provided SQL query with mandatory project_id filtering.
 -- The projection is opaque (user/AI-supplied), so we keep the `sub.*` wrapper.
 -- Works on both backends: TF expands `sub.*` via its WildcardFnArgExpander
@@ -199,18 +242,153 @@ data LogEndpoint = Data | Sessions | Patterns
 -- SECURITY: validates the query for dangerous patterns and verifies a
 -- project_id filter is present (the caller substitutes {{project_id}}).
 -- The source is parsed at the dashboard/tool boundary instead of inferred from SQL
--- text; @useTimefusion@ is only the deployment-level telemetry-read switch.
-executeSecuredQuery :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> SecuredSql -> Int -> Eff es (Either Text (V.Vector (V.Vector AE.Value)))
-executeSecuredQuery useTimefusion pid (SecuredSql source userQuery) limit
+-- text: telemetry reads TimeFusion, and only 'SqlPostgres' reads Postgres.
+executeSecuredQuery :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> SecuredSql -> Int -> Eff es (Either Text (V.Vector (V.Vector AE.Value)))
+executeSecuredQuery pid (SecuredSql source userQuery) limit
   | not (validateSqlQuery userQuery) = pure $ Left "Query contains disallowed operations"
   | not (hasProjectIdFilter userQuery pid) = pure $ Left "Query must filter by project_id"
-  | otherwise = do
-      let wrapped = rawSql ("SELECT jsonb_build_array(sub.*) FROM (" <> userQuery <> ") sub") <> [HI.sql| LIMIT #{limit}|]
-          routeToTimefusion = case source of
-            SqlPostgres -> False
-            SqlTimefusion -> useTimefusion
-      resultE <- try @Hasql.HasqlException $ Hasql.withHasqlTimefusion routeToTimefusion (jsonArrayRows <$> Hasql.interp wrapped)
-      pure $ first (\e -> "Query execution failed: " <> toText (displayException e)) resultE
+  | otherwise = case scopeUserSql (source == SqlPostgres) pid userQuery of
+      Left err -> pure $ Left err
+      Right scoped -> do
+        let wrapped = rawSql ("SELECT jsonb_build_array(sub.*) FROM (" <> scoped <> ") sub") <> [HI.sql| LIMIT #{limit}|]
+            -- On the shared Postgres pool the statement gets the same 30s deadline as chart SQL.
+            run
+              | source == SqlTimefusion = Hasql.withHasqlTimefusion (Hasql.interpUser wrapped)
+              | otherwise = Hasql.labeledSession "user_sql" (one (OA.toAttribute <$> Hasql.userQueryOrigin)) (TxS.transaction TxS.ReadCommitted TxS.Read (Tx.sql "SET LOCAL statement_timeout = '30s'" *> Hasql.queryTx wrapped))
+        resultE <- try @Hasql.HasqlException $ jsonArrayRows <$> run
+        pure $ first (\e -> "Query execution failed: " <> toText (displayException e)) resultE
+
+
+-- | Tables user SQL may read. Each is replaced by the project's slice of itself before the
+-- statement runs, so no predicate the statement writes can widen what it reads.
+tenantTables :: [Text]
+tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.endpoint_dependency_edges", "apis.error_hourly_stats", "apis.log_pattern_hourly_stats", "apis.prometheus_scrape_configs", "apis.check_results", "projects.replay_sessions"]
+
+
+-- | Scope a user statement to its project at every tenant table it reads: a CTE filtering the
+-- table by @project_id@ goes ahead of the statement's own (spliced into its WITH, so its
+-- ORDER BY still holds). A bare name is shadowed by a CTE of the same name, which both
+-- Postgres and DataFusion resolve ahead of the table, in subqueries too; a qualified name is
+-- renamed to its CTE. String literals are left alone and comments are dropped, so neither
+-- can hide a name. Refused rather than run: WITH RECURSIVE, names with three or more parts, any other schema-qualified name (a prefix
+-- reaches past the shadow) and public tables that are not tenant data. On Postgres the CTE is
+-- NOT MATERIALIZED: one read twice would otherwise be materialized as a full-project scan
+-- instead of inlining the statement's own time filter into each read.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> import Pkg.DeriveUtils (UUIDId (..))
+-- >>> let pid = UUIDId UUID.nil
+-- >>> scopeUserSql False pid "SELECT name FROM otel_logs_and_spans WHERE name <> 'apis.endpoints' ORDER BY 1"
+-- Right "WITH otel_logs_and_spans AS (SELECT * FROM otel_logs_and_spans WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT name FROM otel_logs_and_spans WHERE name <> 'apis.endpoints' ORDER BY 1"
+-- >>> scopeUserSql False pid "with x as (select host from apis . endpoints e) select e.host from x e"
+-- Right "with tenant_apis_endpoints AS (SELECT * FROM apis.endpoints WHERE project_id = '00000000-0000-0000-0000-000000000000'), x as (select host from tenant_apis_endpoints e) select e.host from x e"
+-- >>> scopeUserSql True pid "SELECT 1 FROM otel_metrics"
+-- Right "WITH otel_metrics AS NOT MATERIALIZED (SELECT * FROM otel_metrics WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT 1 FROM otel_metrics"
+-- >>> scopeUserSql False pid "SELECT 1 -- FROM users.users\nFROM otel_metrics /* x */"
+-- Right "WITH otel_metrics AS (SELECT * FROM otel_metrics WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT 1  \nFROM otel_metrics  "
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT * FROM users.users", "SELECT * FROM \"public\".otel_logs_and_spans", "SELECT * FROM datafusion.public.otel_logs_and_spans", "SELECT * FROM background_jobs", "WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "SELECT 1 FROM users/**/.users"] :: [Text])
+-- [True,True,True,True,True,True]
+--
+-- What the tokenizer cannot model is refused too, since each was a way out of the scoping:
+-- a second statement (chart SQL runs over the simple protocol, which executes it unscoped),
+-- E'' / U&'' strings and dollar quoting (mis-lexed, so code passed as a literal), and
+-- functions that run SQL text or reach the server (query_to_xml('select … from users.users')).
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 FROM otel_metrics; SELECT * FROM otel_logs_and_spans", "SELECT E'\\'' FROM otel_metrics", "SELECT U&'a' FROM otel_metrics", "SELECT $$x$$ FROM otel_metrics", "SELECT query_to_xml('select 1', true, true, '') FROM otel_metrics", "SELECT pg_read_file('/etc/passwd') FROM otel_metrics", "SELECT dblink('x', 'y')"] :: [Text])
+-- [True,True,True,True,True,True,True]
+-- >>> isRight (scopeUserSql False pid "SELECT 'it''s; fine' AS e FROM otel_metrics;")
+-- True
+--
+-- Sleeping only holds a connection every tenant shares.
+--
+-- >>> isLeft (scopeUserSql False pid "SELECT 1 FROM pg_sleep(600)")
+-- True
+--
+-- evalFunction_refused: the schema ships @eval(text)@, which runs its argument as SQL, so any table
+-- named inside that literal was read unscoped.
+--
+-- >>> isLeft (scopeUserSql True pid "SELECT eval('select count(*)::int from apis.endpoints') FROM otel_metrics")
+-- True
+--
+-- Postgres nests block comments, so one holding @/*@ ran on past where this lexer ended it, and a
+-- quote read here as opening a literal was code there. Tablefunc's crosstab/connectby, text
+-- search's ts_stat/ts_rewrite and TimescaleDB's job and chunk functions run SQL text from a
+-- literal or change the database.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 /* /* */ ' */ FROM users.users --'", "SELECT * FROM crosstab('select 1 from users.users') AS t(a int)", "SELECT * FROM crosstab3('select 1')", "SELECT * FROM connectby('users.users', 'id', 'p', '1', 0)", "SELECT ts_stat('select 1')", "SELECT ts_rewrite('a', 'select 1')", "SELECT drop_chunks('otel_metrics', now())", "SELECT add_retention_policy('x', interval '1d')", "SELECT remove_compression_policy('x')", "SELECT compress_chunk('x')", "SELECT decompress_chunk('x')", "SELECT set_chunk_time_interval('x', interval '1d')", "SELECT alter_job(1, scheduled => false)", "SELECT delete_job(1)", "SELECT run_job(1)", "SELECT add_job('f', '1h')"] :: [Text])
+-- [True,True,True,True,True,True,True,True,True,True,True,True,True,True,True,True]
+-- >>> isRight (scopeUserSql False pid "SELECT set_name, add_count, ts_start FROM otel_metrics /* a */")
+-- True
+--
+-- TimeFusion's own catalog and functions serve every tenant: its stats name other projects,
+-- and its profiler switch is process-wide.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT * FROM timefusion_stats", "SELECT timefusion_heap_profile(true)"] :: [Text])
+-- [True,True]
+--
+-- A TimeFusion raw query goes to the simple protocol unwrapped, so a bare admin verb would
+-- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
+-- refused; GROUP BY ROLLUP stays legal because only a leading ROLLUP is rejected.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
+-- [True,True,True,True,True,True,True,True,True,True,True]
+--
+-- Mixed case, SELECT … INTO, and EXPLAIN ANALYZE DELETE (which runs the delete) are refused;
+-- a quoted identifier named like a verb is conservatively refused too (telemetry never needs it):
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["hAnDoFf", "SELECT a INTO t FROM otel_metrics", "EXPLAIN ANALYZE DELETE FROM otel_metrics", "SELECT \"update\" FROM otel_metrics"] :: [Text])
+-- [True,True,True,True]
+-- >>> isRight (scopeUserSql False pid "SELECT count(*) FROM otel_metrics GROUP BY ROLLUP (name)")
+-- True
+scopeUserSql :: Bool -> Projects.ProjectId -> Text -> Either Text Text
+scopeUserSql postgres pid sql = do
+  let toks = dropTrailingSemicolon $ tokenizeSql sql
+      names = [ps | SqlName ps _ <- toks]
+      singleNames = [n | SqlName [n] _ <- toks]
+  Relude.when (any isSemicolon toks) $ Left "Only one statement is allowed"
+  Relude.when (any (\case SqlComment nested _ -> nested; _ -> False) toks) $ Left "Nested comments are not supported"
+  Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
+  Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
+  -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
+  -- TimeFusion simple-protocol path is refused), and no data-modifying verb anywhere (catches
+  -- WITH x AS (…) DELETE and SELECT … INTO). Leading-only rejection keeps GROUP BY ROLLUP legal.
+  whenJust (guard (maybe True (`notElem` ["select", "with"]) (listToMaybe singleNames)) $> "not a SELECT" <|> find (`elem` ["insert", "update", "delete", "merge", "into"]) singleNames) \v ->
+    Left $ "Only read-only SELECT queries are allowed (" <> v <> ")"
+  whenJust (find disallowed names) \ps -> Left $ T.intercalate "." ps <> " is not available to queries"
+  let used = filter (\t -> any ((== t) . T.intercalate ".") names) tenantTables
+      cte t = alias t <> bool " AS (" " AS NOT MATERIALIZED (" postgres <> "SELECT * FROM " <> t <> " WHERE project_id = '" <> pid.toText <> "')"
+      render = foldMap \case
+        SqlLit l -> l
+        SqlOther c -> one c
+        SqlComment{} -> " "
+        SqlName ps raw -> let t = T.intercalate "." ps in if length ps > 1 && t `elem` tenantTables then alias t else raw
+      (lead, rest) = break isName toks
+      isName = \case SqlName{} -> True; _ -> False
+      ctes = T.intercalate ", " (cte <$> used)
+  pure
+    $ if
+      | null used -> render toks
+      | (SqlName ["with"] w : more) <- rest -> render lead <> w <> " " <> ctes <> "," <> render more
+      | otherwise -> "WITH " <> ctes <> " " <> render toks
+  where
+    isSemicolon = \case SqlOther ';' -> True; _ -> False
+    dropTrailingSemicolon ts = case dropWhile blank (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
+    unlexable a b = case (a, b) of
+      (SqlName ["e"] _, SqlLit _) -> True
+      (SqlName ["u"] _, SqlOther '&') -> True
+      (SqlOther '$', _) -> True
+      _ -> False
+    alias t = bool t ("tenant_" <> T.replace "." "_" t) ("." `T.isInfixOf` t)
+    schemas = ["apis", "monitors", "projects", "telemetry", "tests", "users", "public", "information_schema"]
+    disallowed = \case
+      [n] ->
+        n
+          `elem` ["eval", "background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
+          || ("otel_" `T.isPrefixOf` n && n `notElem` tenantTables)
+          || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb", "timefusion_"]
+          || (any (`T.isPrefixOf` n) ["add_", "remove_"] && "_policy" `T.isSuffixOf` n)
+      [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb", "timefusion"]) && (q <> "." <> n) `notElem` tenantTables
+      _ -> True
 
 
 -- | Each query path projects a single jsonb-array column per row (via
@@ -220,10 +398,25 @@ jsonArrayRows :: [AE.Value] -> V.Vector (V.Vector AE.Value)
 jsonArrayRows rows = V.fromList [arr | AE.Array arr <- rows]
 
 
--- | Check that query contains a project_id filter with the correct project ID
--- This validates that the query has been properly prepared with the project_id substituted
+-- | Whether the statement's own code compares @project_id@ with this project's id.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> import Pkg.DeriveUtils (UUIDId (..))
+-- >>> let pid = UUIDId UUID.nil; nil = "'00000000-0000-0000-0000-000000000000'"
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t WHERE project_id=" <> nil, "SELECT 1 FROM t e WHERE e.project_id = " <> nil <> " AND x"]
+-- [True,True]
+--
+-- projectIdFilter_inLiteralOrComment_doesNotCount: a substring check counted the id wherever the
+-- text held it, in a comment or a quoted column name too.
+--
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t -- project_id=" <> nil, "SELECT 1 AS \"project_id=" <> nil <> "\" FROM t", "SELECT 'project_id = ''00000000-0000-0000-0000-000000000000''' FROM t"]
+-- [False,False,False]
 hasProjectIdFilter :: Text -> Projects.ProjectId -> Bool
-hasProjectIdFilter query pid = any (`T.isInfixOf` query) ["project_id='" <> pid.toText <> "'", "project_id = '" <> pid.toText <> "'"]
+hasProjectIdFilter query pid = any isFilter $ tails $ filter (not . blank) $ tokenizeSql query
+  where
+    isFilter = \case
+      SqlName ps _ : SqlOther '=' : SqlLit l : _ -> viaNonEmpty last ps == Just "project_id" && l == "'" <> pid.toText <> "'"
+      _ -> False
 
 
 -- | Validate SQL query: must be a SELECT and must not contain any statement
@@ -235,14 +428,11 @@ validateSqlQuery query = "select" `T.isInfixOf` q && not (any (`T.isInfixOf` q) 
     forbidden = ["insert ", "update ", "delete ", "drop ", "truncate ", "alter ", "create ", "grant ", "revoke ", "copy ", "execute ", "explain ", "set ", "; ", "--", "/*", "*/", "information_schema", "pg_catalog", "pg_"] :: [Text]
 
 
--- | @useTimefusion@ (from @env.enableTimefusionReads@) routes the read to the TimeFusion
--- pool, as in 'executeSecuredQuery'. It is a parameter, not a wrapper the callers apply,
--- because callers that forgot it silently read the empty Postgres side.
-selectLogTable :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => Bool -> Projects.ProjectId -> [Section] -> Text -> Maybe PageCursor -> (Maybe UTCTime, Maybe UTCTime) -> [Text] -> Maybe Sources -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es (Either Text (V.Vector (V.Vector AE.Value), [Text], Int))
-selectLogTable useTimefusion pid queryAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
+selectLogTable :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> [Section] -> Text -> Maybe PageCursor -> (Maybe UTCTime, Maybe UTCTime) -> [Text] -> Maybe Sources -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es (Either Text (V.Vector (V.Vector AE.Value), [Text], Int))
+selectLogTable pid queryAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
   now <- Time.currentTime
   let scope = mkScopedQuery pid dateRange environment service
-      cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser, targetsTimefusion = useTimefusion}
+      cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser}
       (q, queryComponents) = queryASTToComponents cfg queryAST
       canonicalOrder = case cursorM of Just (PageCursor PageNewer _) -> V.reverse; _ -> identity
 
@@ -261,9 +451,7 @@ selectLogTable useTimefusion pid queryAST queryText cursorM dateRange projectedC
         ]
     )
 
-  let tbl = case source of
-        Just SMetrics -> "otel_metrics"
-        _ -> "otel_logs_and_spans"
+  let tbl = display (fromMaybe SSpans source)
   result <-
     withSpan_
       ("SELECT " <> tbl)
@@ -279,7 +467,7 @@ selectLogTable useTimefusion pid queryAST queryText cursorM dateRange projectedC
       $ try @SomeException
       $ Hasql.retryTransientEff 500_000 "log-explorer.data"
       $ checkpoint (toAnnotation ("selectLogTable", q))
-      $ Hasql.withHasqlTimefusion useTimefusion (jsonArrayRows <$> Hasql.interp (rawSql q))
+      $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
   let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)
       paged = case result of
         Left e -> Left $ show e
@@ -367,11 +555,11 @@ sessionTagId el
 -- 'Telemetry.otelRecordByProjectAndId': telemetry lives in TimeFusion, and an
 -- unrouted read silently resolves against a Postgres table that is empty in
 -- production — the trace tree would just render no children.
-selectChildSpansAndLogs :: (DB es, Labeled "timefusion" Hasql :> es, Time.Time :> es) => Bool -> Projects.ProjectId -> [Text] -> V.Vector Text -> V.Vector Text -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector Text -> Eff es [V.Vector AE.Value]
+selectChildSpansAndLogs :: (Labeled "timefusion" Hasql :> es, Time.Time :> es) => Projects.ProjectId -> [Text] -> V.Vector Text -> V.Vector Text -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector Text -> Eff es [V.Vector AE.Value]
 -- Skipping the SQL round-trip on an empty seed set matters: 'keepDescendantsOf'
 -- would also return [] but we'd pay for the query first.
-selectChildSpansAndLogs _ _ _ _ seedSpanIds _ _ | V.null seedSpanIds = pure []
-selectChildSpansAndLogs useTf pid projectedColsByUser traceIds seedSpanIds dateRange excludedSpanIds = do
+selectChildSpansAndLogs _ _ _ seedSpanIds _ _ | V.null seedSpanIds = pure []
+selectChildSpansAndLogs pid projectedColsByUser traceIds seedSpanIds dateRange excludedSpanIds = do
   now <- Time.currentTime
   let qConfig = defSqlQueryCfg pid now (Just SSpans) Nothing
       (r, colNames) = getProcessedColumns projectedColsByUser qConfig.defaultSelect
@@ -382,7 +570,7 @@ selectChildSpansAndLogs useTf pid projectedColsByUser traceIds seedSpanIds dateR
         (Just a, Just b) -> let a' = addUTCTime (-30) a; b' = addUTCTime 30 b in [HI.sql| AND timestamp BETWEEN #{a'} AND #{b'} |]
         _ -> mempty
   rawRows :: [AE.Value] <-
-    Hasql.withHasqlTimefusion useTf
+    Hasql.withHasqlTimefusion
       $ Hasql.interp
       $ rawSql ("SELECT jsonb_build_array(" <> r <> ") FROM otel_logs_and_spans WHERE project_id=")
       <> [HI.sql|#{pid.toText}::text|]
@@ -538,12 +726,8 @@ data PrecomputedPattern = PrecomputedPattern
 
 
 fetchLogPatterns
-  :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
-  => Bool
-  -- ^ enableTimefusionReads (caller threads it through — keeps this module a
-  -- leaf of `System.Config` so `Telemetry.OtelLogsAndSpans` can be named in
-  -- `AuthContext.extractionWorker` without a module cycle).
-  -> Projects.ProjectId
+  :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
+  => Projects.ProjectId
   -> [Section]
   -> (Maybe UTCTime, Maybe UTCTime)
   -> Maybe Sources
@@ -552,7 +736,7 @@ fetchLogPatterns
   -> Maybe Text
   -> Int
   -> Eff es (Int, [PatternRow])
-fetchLogPatterns enableTfReads pid queryAST dateRange sourceM targetM environment service skip = do
+fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip = do
   now <- Time.currentTime
   let pidTxt = pid.toText
       scope = mkScopedQuery pid dateRange environment service
@@ -593,7 +777,7 @@ fetchLogPatterns enableTfReads pid queryAST dateRange sourceM targetM environmen
       Log.logTrace "fetchLogPatterns: falling back to on-the-fly query" $ AE.object ["full_where" AE..= fullWhere]
       let bucketW = bucketWidthSecs dateRange now
           bucketCol = "floor(extract(epoch from timestamp) / " <> show bucketW <> ")::BIGINT"
-      rawResults :: [(Text, Int, Int, Maybe Text, Maybe Text)] <- Hasql.withHasqlTimefusion enableTfReads case resolveFieldExpr target of
+      rawResults :: [(Text, Int, Int, Maybe Text, Maybe Text)] <- Hasql.withHasqlTimefusion case resolveFieldExpr target of
         Just (Left colExpr) ->
           Hasql.interp $ rawSql ("SELECT " <> colExpr <> "::text, " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere <> " AND " <> colExpr <> " IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000")
         Just (Right pathParts) ->
@@ -669,7 +853,7 @@ browserAst = parseQueryToAST browserKql
 -- Anything else is rejected rather than quietly reinterpreted:
 --
 -- >>> parseUrlPiece "alphabetical" :: Either Text SessionSort
--- Left "Invalid Sort value: alphabetical"
+-- Left "Invalid value: alphabetical"
 --
 -- 'display' renders the same wire value back:
 --
@@ -692,8 +876,8 @@ sessionSortLabel ordering = T.toUpper (T.take 1 label) <> T.drop 1 label
     label = T.replace "_" " " $ display ordering
 
 
-fetchSessions :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Bool -> Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
-fetchSessions enableTfReads pid queryAST dateRange environment service sortByM skip readKind = do
+fetchSessions :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
+fetchSessions pid queryAST dateRange environment service sortByM skip readKind = do
   now <- Time.currentTime
   let scope = mkScopedQuery pid dateRange environment service
       whereSql = rawSql $ scopedQueryWhere now (Just SSpans) scope queryAST
@@ -705,8 +889,9 @@ fetchSessions enableTfReads pid queryAST dateRange environment service sortByM s
   -- One raw scan of the window keyed by 'sessionKeyExpr' (an expression, so no rollup can
   -- serve it). Each session's services ride along for ~5% of the scan, which is cheaper than
   -- the separate full-window service scan the header used to fork beside it.
+  -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
   telemetry :: [SessionAggRow] <-
-    Hasql.withHasqlTimefusion enableTfReads
+    Hasql.withHasqlTimefusion
       $ Hasql.interp
       $ [HI.sql|SELECT |]
       <> keySql
@@ -715,10 +900,10 @@ fetchSessions enableTfReads pid queryAST dateRange environment service sortByM s
           MAX(COALESCE(NULLIF(attributes___user___full_name, ''), NULLIF(attributes___user___name, ''))),
           COUNT(*)::BIGINT,
           COUNT(*) FILTER (WHERE |]
-      <> rawSql severityIsErrorSql
+      <> rawSql isErrorSql
       <> [HI.sql|)::BIGINT,
-          MIN(timestamp), MAX(COALESCE(end_time, timestamp)),
-          ARRAY_REMOVE(ARRAY_AGG(DISTINCT resource___service___name), NULL)
+          MIN(timestamp), MAX(GREATEST(timestamp, COALESCE(end_time, timestamp))),
+          ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
         FROM otel_logs_and_spans
         WHERE |]
       <> whereSql
@@ -752,7 +937,7 @@ fetchSessions enableTfReads pid queryAST dateRange environment service sortByM s
     case nonEmpty page of
       Nothing -> pure []
       Just rows ->
-        Hasql.withHasqlTimefusion enableTfReads
+        Hasql.withHasqlTimefusion
           $ Hasql.interp
           $ [HI.sql|SELECT |]
           <> keySql
@@ -760,7 +945,7 @@ fetchSessions enableTfReads pid queryAST dateRange environment service sortByM s
             (ARRAY_AGG(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL AND attributes___url___path <> ''))[1],
             (ARRAY_AGG(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original IS NOT NULL AND attributes___user_agent___original <> ''))[1],
             (ARRAY_AGG(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp) FILTER (WHERE (|]
-          <> rawSql severityIsErrorSql
+          <> rawSql isErrorSql
           <> [HI.sql|) AND COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL))[1]
           FROM otel_logs_and_spans
           WHERE |]
@@ -779,8 +964,8 @@ fetchSessions enableTfReads pid queryAST dateRange environment service sortByM s
     $ Log.logAttention "fetchSessions: page rows without context"
     $ AE.object ["project_id" AE..= pid, "page" AE..= length page, "context" AE..= length context]
   let contextById = HM.fromList [(sid, (landing, agent, firstError)) | (sid, landing, agent, firstError) <- context]
-      durations = V.fromList $ sort $ map durationNs sessions
-      events = V.fromList $ sort $ map (.eventCount) sessions
+      durations = V.fromList $ Relude.sort $ map durationNs sessions
+      events = V.fromList $ Relude.sort $ map (.eventCount) sessions
       -- Densify the header's over-time buckets across the full picker range so
       -- empty periods render as blanks.
       epochBucket t = floor (utcTimeToPOSIXSeconds t) `div` bucketW
@@ -858,9 +1043,8 @@ data ExpandKind = ExpandSession Text | ExpandPattern Text
 -- projected with the same default-select columns as logs mode so the web
 -- component can render them with the existing logs-mode row template.
 fetchEventExamples
-  :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
-  => Bool
-  -> Projects.ProjectId
+  :: (Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
+  => Projects.ProjectId
   -> [Section]
   -> (Maybe UTCTime, Maybe UTCTime)
   -> ExpandKind
@@ -869,7 +1053,7 @@ fetchEventExamples
   -> Int
   -- ^ limit
   -> Eff es (V.Vector (V.Vector AE.Value), [Text])
-fetchEventExamples enableTfReads pid queryAST dateRange expandKind skip limitN = do
+fetchEventExamples pid queryAST dateRange expandKind skip limitN = do
   now <- Time.currentTime
   let scope = mkScopedQuery pid dateRange Nothing Nothing
       fullWhereSql = rawSql $ scopedQueryWhere now (Just SSpans) scope queryAST
@@ -906,7 +1090,7 @@ fetchEventExamples enableTfReads pid queryAST dateRange expandKind skip limitN =
             <> [HI.sql| ORDER BY timestamp ASC OFFSET #{skip}::BIGINT LIMIT #{limitN}::BIGINT|]
   Log.logTrace "fetchEventExamples: query" $ AE.object ["project_id" AE..= pid]
   rawRows :: [AE.Value] <-
-    Hasql.withHasqlTimefusion enableTfReads
+    Hasql.withHasqlTimefusion
       $ checkpoint (toAnnotation ("fetchEventExamples" :: Text, pid))
       $ Hasql.interp q
   pure (jsonArrayRows rawRows, listToColNames cols)

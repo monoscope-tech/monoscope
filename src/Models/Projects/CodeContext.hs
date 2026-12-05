@@ -10,6 +10,7 @@ module Models.Projects.CodeContext (
   CodeMappingId,
   Snippet (..),
   SnippetError (..),
+  mappingConnection,
   snippetErrorMessage,
   getCodeMappings,
   insertCodeMapping,
@@ -49,10 +50,11 @@ import Database.PostgreSQL.Simple (FromRow, ToRow)
 import Deriving.Aeson qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Log (Log)
+import Effectful.Reader.Static qualified as Reader
 import Hasql.Interpolate qualified as HI
+import Models.Ids (ProjectId)
 import Models.Projects.GitSync (GitHubCredentialId, credentialConn, credentialCreds, getGitHubCredential, githubToken)
 import Models.Projects.GitSync qualified as GitSync
-import Models.Projects.Projects (ProjectId)
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
 import Relude
@@ -111,6 +113,8 @@ data SnippetError
     CredentialGone
   | -- | Reaching GitHub failed: repo\/path\/ref, and what went wrong.
     ReadFailed Text Text
+  | -- | The grant's stored host\/origin\/token cannot make a connection: repo, and why.
+    ConnectionInvalid Text Git.GitConnError
   | -- | The line is past the end of the file at that revision — almost always a build\/source mismatch.
     LineOutOfRange Text Int Text
   deriving stock (Eq, Generic, Show)
@@ -128,6 +132,7 @@ snippetErrorMessage = \case
   NoMapping path -> "No linked repository covers " <> path <> "."
   CredentialGone -> "The GitHub credential this repository was linked with is no longer configured."
   ReadFailed what err -> "Could not read " <> what <> ": " <> err
+  ConnectionInvalid what err -> "Could not read " <> what <> ": " <> Git.gitConnErrorMessage err
   LineOutOfRange path n ref -> "Line " <> show n <> " is past the end of " <> path <> " at " <> ref <> " — the build that threw is probably not this revision."
 
 
@@ -184,7 +189,7 @@ data DeploymentError
   deriving anyclass (AE.ToJSON)
 
 
-fetchDeployments :: (DB es, IOE :> es, Log :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMappingId -> Maybe Text -> Eff es (Either DeploymentError (Git.EvidencePage Git.DeploymentEvidence))
+fetchDeployments :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMappingId -> Maybe Text -> Eff es (Either DeploymentError (Git.EvidencePage Git.DeploymentEvidence))
 fetchDeployments cfg pid mappingId environment = runExceptT do
   mapping <- ExceptT $ maybeToRight (DeploymentMappingMissing mappingId) . find ((== mappingId) . (.id)) <$> getCodeMappings pid
   (_, conn) <- ExceptT $ first DeploymentConnectionFailed <$> mappingConnection cfg pid mapping
@@ -238,7 +243,7 @@ data RunbookPage = RunbookPage
   deriving anyclass (AE.ToJSON)
 
 
-runbookRepository :: (DB es, IOE :> es, Log :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMappingId -> Text -> ExceptT RunbookError (Eff es) (CodeMapping, GitSync.GitHubCredential, Git.GitConn)
+runbookRepository :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMappingId -> Text -> ExceptT RunbookError (Eff es) (CodeMapping, GitSync.GitHubCredential, Git.GitConn)
 runbookRepository cfg pid mappingId revision = do
   unless (T.length revision `elem` [40, 64] && T.all isHexDigit revision) $ throwE RunbookRevisionInvalid
   mapping <- ExceptT $ maybeToRight (RunbookMappingMissing mappingId) . find ((== mappingId) . (.id)) <$> getCodeMappings pid
@@ -260,7 +265,7 @@ validRunbookPath path =
 -- | Discover candidates by conventional path names, not by assuming their contents.
 -- Provider truncation remains an error through fetchTree; only the returned candidates
 -- are capped here. No per-file reads are needed for discovery.
-listRunbooks :: (DB es, IOE :> es, Log :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> RunbookQuery -> Eff es (Either RunbookError (Git.EvidencePage Text))
+listRunbooks :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> RunbookQuery -> Eff es (Either RunbookError (Git.EvidencePage Text))
 listRunbooks cfg pid query = runExceptT do
   (mapping, _, connection) <- runbookRepository cfg pid query.mappingId query.revision
   (_, entries) <- ExceptT $ first RunbookProviderFailed <$> Git.fetchTree connection (Git.RepoRef mapping.owner mapping.repo query.revision) ""
@@ -269,7 +274,7 @@ listRunbooks cfg pid query = runExceptT do
 
 
 -- | Read numbered pages at a pinned commit, without sharing another credential's cache.
-readRunbook :: (DB es, IOE :> es, Log :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> RunbookRead -> Eff es (Either RunbookError RunbookPage)
+readRunbook :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> RunbookRead -> Eff es (Either RunbookError RunbookPage)
 readRunbook cfg pid query = runExceptT do
   unless (validRunbookPath query.path) $ throwE $ RunbookPathInvalid query.path
   let start = fromMaybe 1 query.startLine
@@ -298,13 +303,14 @@ readRunbook cfg pid query = runExceptT do
       }
 
 
-mappingConnection :: (DB es, IOE :> es, Log :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMapping -> Eff es (Either SnippetError (GitSync.GitHubCredential, Git.GitConn))
+mappingConnection :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMapping -> Eff es (Either SnippetError (GitSync.GitHubCredential, Git.GitConn))
 mappingConnection cfg pid mapping = runExceptT do
   cred <- ExceptT $ maybeToRight CredentialGone <$> getGitHubCredential (encodeUtf8 cfg.apiKeyEncryptionSecretKey) pid mapping.credentialId
   creds <- hoistEither $ maybeToRight CredentialGone $ credentialCreds cred
   let located = mapping.owner <> "/" <> mapping.repo
   token <- ExceptT $ first (ReadFailed located) <$> githubToken cfg.githubAppId cfg.githubAppPrivateKey creds
-  conn <- hoistEither $ first (ReadFailed located) $ credentialConn cred token
+  mgr <- lift $ Reader.asks @Config.AuthContext (.tenantManager)
+  conn <- hoistEither $ first (ConnectionInvalid located) $ credentialConn mgr cred token
   pure (cred, conn)
 
 
@@ -477,7 +483,7 @@ sliceAround ctx focus ls
 -- and a panel that renders both as silence sends the reader to configure something that is
 -- already configured.
 fetchSnippet
-  :: (DB es, IOE :> es, Log :> es, W.HTTP :> es)
+  :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es)
   => Cache Config.CodeBlobKey ByteString
   -- ^ Blob cache. One git-host API call per frame opened without it, and a hot issue viewed
   -- repeatedly re-fetches every time; a rate-limit stall then presents as the panel silently
@@ -493,12 +499,13 @@ fetchSnippet
   -> Text
   -> Int
   -> Eff es (Either SnippetError Snippet)
-fetchSnippet blobCache cfg pid svc revM path lineNo = fmap (.snippet) <$> fetchSourceEvidence blobCache cfg pid svc revM path lineNo
+fetchSnippet blobCache cfg pid svc revM path lineNo = fmap (.snippet) <$> fetchSourceEvidence (Just blobCache) cfg pid svc revM path lineNo
 
 
 fetchSourceEvidence
-  :: (DB es, IOE :> es, Log :> es, W.HTTP :> es)
-  => Cache Config.CodeBlobKey ByteString
+  :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es)
+  => Maybe (Cache Config.CodeBlobKey ByteString)
+  -- ^ 'Nothing' always fetches under the current grant, never serving a blob another credential cached.
   -> Config.EnvConfig
   -> ProjectId
   -> Maybe Text
@@ -516,15 +523,15 @@ fetchSourceEvidence blobCache cfg pid svc revM path lineNo = runExceptT do
   let repoRef = GitSync.RepoRef cm.owner cm.repo (fromMaybe cm.ref revM)
       located = cm.owner <> "/" <> cm.repo <> "/" <> repoPath <> " at " <> repoRef.ref
   (cred, conn) <- ExceptT $ mappingConnection cfg pid cm
-  let blobKey = (cm.owner, cm.repo, repoRef.ref, repoPath)
-  cached <- liftIO $ Cache.lookup blobCache blobKey
+  let blobKey = (cred.id, Git.hostSlug cred.host, cred.apiBase, cm.owner, cm.repo, repoRef.ref, repoPath)
+  cached <- liftIO $ join <$> traverse (`Cache.lookup` blobKey) blobCache
   blob <- case cached of
     Just b -> pure b
     Nothing -> do
       -- Only a success is stored: caching a failure would keep a transient 502 or a
       -- just-revoked token on screen for the whole TTL.
       b <- ExceptT $ first (ReadFailed located) <$> Git.fetchFile conn repoRef repoPath
-      liftIO $ Cache.insert blobCache blobKey b
+      liftIO $ for_ blobCache \c -> Cache.insert c blobKey b
       pure b
   (\s -> SourceEvidence cred.host cred.apiBase (cm.owner <> "/" <> cm.repo) repoRef.ref s{path = repoPath})
     <$> hoistEither (maybeToRight (LineOutOfRange repoPath lineNo repoRef.ref) $ sliceAround 5 lineNo (lines (decodeUtf8 blob)))

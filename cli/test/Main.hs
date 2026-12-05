@@ -5,10 +5,12 @@
 module Main (main) where
 
 import CLI.Chart
+import CLI.Core (APIError (..), renderAPIError)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ.Simple (aesonQQ)
+import Data.Char (isControl)
 import Data.Text qualified as T
 import Relude
 import Test.Hspec
@@ -49,9 +51,12 @@ main = hspec do
                                     , "from": null, "to": null, "stats": null, "error": null }|]
       map (.points) (seriesFromMetrics md) `shouldBe` [[(1000, Just 5), (2000, Just 7)]]
 
-    it "pads and truncates to an exact visible width despite ANSI escapes" do
-      visibleWidth (padTo 10 (colorize True (seriesColor 0) "abc")) `shouldBe` 10
-      visibleWidth (padTo 4 "abcdefgh") `shouldBe` 4
+  describe "CLI.Core" do
+    it "prints a structured error's message, never its raw JSON" do
+      let render code = renderAPIError . APIError code . decodeUtf8 . AE.encode
+      render 404 [aesonQQ|{"error": {"code": "not_found", "message": "Issue not found"}}|] `shouldBe` "HTTP 404: Issue not found"
+      render 400 [aesonQQ|{"error": {"code": "unknown_field", "message": "Unknown field \"x\"", "suggestion": "quote it", "details": "raw sql"}}|] `shouldBe` "Unknown field \"x\" (quote it)"
+      renderAPIError (APIError 502 "Bad gateway") `shouldBe` "HTTP 502: Bad gateway"
 
   describe "CLI.LogView" do
     it "renders one line per event, within the width budget" do
@@ -96,6 +101,12 @@ main = hspec do
 
     it "shows a widget's query error instead of an empty box" do
       Dash.renderDashboard False 80 (decodeOrDie sampleDashboard) `shouldSatisfy` any (T.isInfixOf "query failed")
+
+    it "dashboardRender_telemetryControlChars_areEscaped" do
+      let osc = "\ESC]52;c;SGVsbG8=\a" :: Text
+          widget = AE.object ["title" AE..= osc, "w_type" AE..= ("table" :: Text), "headers" AE..= [osc], "rows" AE..= ([] :: [Text]), "columns" AE..= ([] :: [Text]), "text_rows" AE..= [[osc]], "children" AE..= ([] :: [Text])]
+          d = decodeOrDie $ AE.object ["title" AE..= osc, "tab" AE..= osc, "tabs" AE..= [osc, osc], "widgets" AE..= [widget]]
+      Dash.renderDashboard False 80 d `shouldSatisfy` (not . any (T.any (\c -> isControl c && c /= '\t')))
 
 
 opts :: ChartOpts

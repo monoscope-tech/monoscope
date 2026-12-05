@@ -1,6 +1,7 @@
 module Pkg.Components.TimePicker (
   defaultSince,
   parseTimeRange,
+  parseTimeRangeWith,
   LiveDataMode (..),
   liveDataControls_,
   TimePicker (..),
@@ -9,7 +10,6 @@ module Pkg.Components.TimePicker (
   rangeQuery,
   TimeWindow (..),
   mkTimeWindow,
-  windowUrl,
   cacheTtl,
 ) where
 
@@ -17,7 +17,7 @@ import Data.Aeson qualified as AE
 import Data.List (lookup)
 import Data.Map qualified as Map
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, diffUTCTime, secondsToNominalDiffTime)
+import Data.Time (UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
 import Deriving.Aeson.Stock qualified as DAE
 import Language.Haskell.TH.Syntax qualified as THS
@@ -27,21 +27,16 @@ import Lucid.Base (termRaw)
 import Lucid.Hyperscript (__)
 import NeatInterpolation (text)
 import Pkg.DeriveUtils (assetUrl)
-import Relude hiding (some)
+import Pkg.Duration qualified as Duration
+import Relude
 import System.Clock (TimeSpec (TimeSpec))
-import Text.Megaparsec (Parsec, parse, some)
-import Text.Megaparsec.Char (letterChar, space)
-import Text.Megaparsec.Char.Lexer (decimal)
-import Utils (faSprite_, formatUTC, nonEmptyT, popoverPanel_, popoverTrigger_, sinceWindows, timeScopedUrl, toUriStr)
+import Utils (faSprite_, formatUTC, nonEmptyT, popoverPanel_, popoverTrigger_, scriptJson, sinceWindows, toUriStr, uiToggle_)
 
 
 -- $setup
 -- >>> import Relude.Unsafe qualified as Unsafe
 -- >>> import Data.Time (UTCTime (UTCTime), fromGregorian)
 -- >>> let epoch = UTCTime (fromGregorian 2026 1 1) 0
-
-
-type Parser = Parsec Void Text
 
 
 data TimePicker = TimePicker
@@ -70,7 +65,7 @@ rangePairs tp = [(k, v) | (k, Just v) <- [("since", tp.since), ("from", tp.from)
 -- >>> rangeJson (TimePicker Nothing (Just "2026-01-01T00:00:00Z") (Just ""))
 -- "{\"from\":\"2026-01-01T00:00:00Z\"}"
 rangeJson :: TimePicker -> Text
-rangeJson = T.replace "<" "\\u003c" . decodeUtf8 . AE.encode . Map.fromList . rangePairs
+rangeJson = scriptJson . Map.fromList . rangePairs
 
 
 -- | 'rangePairs' as query params, each already prefixed with @&@.
@@ -81,32 +76,15 @@ rangeQuery :: TimePicker -> Text
 rangeQuery = foldMap (\(k, v) -> "&" <> k <> "=" <> toUriStr v) . rangePairs
 
 
--- | Test parseSince with different time units
--- >>> parseSince (Unsafe.read "2024-10-31 12:00:00 UTC") "2H"
--- (Just 2024-10-31 10:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("2H",""))
---
--- >>> parseSince (Unsafe.read "2024-10-31 12:00:00 UTC") "30M"
--- (Just 2024-10-31 11:30:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("30M",""))
---
--- >>> parseSince (Unsafe.read "2024-10-31 12:00:00 UTC") "7D"
--- (Just 2024-10-24 12:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("7D",""))
---
--- >>> parseSince (Unsafe.read "2024-10-31 12:00:00 UTC") "1h"
--- (Just 2024-10-31 11:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("1H",""))
-parseSince :: UTCTime -> Text -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
-parseSince now since =
-  either (const (Nothing, Nothing, Nothing)) buildResult (parse timeParser "" since)
-  where
-    buildResult (num, secs) =
-      ( Just $ addUTCTime (negate . secondsToNominalDiffTime $ fromIntegral (num * secs)) now
-      , Just now
-      , Just (T.toUpper since, "")
-      )
-
-    -- unknown units resolve to 0 seconds, i.e. a zero-width range rather than an unbounded one
-    timeParser :: Parser (Int, Int)
-    timeParser = (,) <$> decimal <*> (space *> (unitSecs . toText <$> some letterChar))
-    unitSecs u = fromMaybe 0 $ lookup (T.toUpper u) [("S", 1), ("M", 60), ("H", 3600), ("D", 86400)]
+-- | Parse a relative @since@ duration into @(from, to, label)@, or 'Nothing' on invalid input.
+parseSince :: UTCTime -> Text -> Maybe (UTCTime, UTCTime, (Text, Text))
+parseSince now since = do
+  dur <- Duration.parseDuration Duration.CaseInsensitive Duration.sinceUnits since
+  pure
+    ( addUTCTime (negate $ realToFrac (Duration.durationToSeconds dur)) now
+    , now
+    , (T.toUpper $ T.strip since, "")
+    )
 
 
 -- | The default range for query surfaces (Explorer, dashboards): every layer
@@ -117,42 +95,55 @@ defaultSince :: Text
 defaultSince = "1H"
 
 
--- | Parse time range from TimePicker
--- Converts user input (since/from/to) into start and end times. Empty strings
--- are treated as absent, and any range that resolves to nothing falls back to
--- 'defaultSince' — so this can never emit an unbounded scan regardless of what
--- the client sends.
+-- | Parse time range from 'TimePicker', falling back to @fallbackSince@ when no
+-- valid @since@ or ISO-8601 @from@/@to@ bound is present — so callers can never
+-- emit an unbounded scan regardless of what the client sends.
+-- Absolute bounds are formatted in UTC so browser Date parsing retains the instant.
 --
--- Test with since value (uses current time as end)
+-- >>> parseTimeRangeWith epoch "5M" (TimePicker Nothing Nothing Nothing)
+-- (Just 2025-12-31 23:55:00 UTC,Just 2026-01-01 00:00:00 UTC,Just ("5M",""))
+--
+-- @since@ and ISO-8601 @from@/@to@ round-trip to the same bounds:
+-- >>> let (f1, t1, _) = parseTimeRange epoch (TimePicker (Just "2H") Nothing Nothing)
+-- >>> let (f2, t2, _) = parseTimeRange epoch (TimePicker Nothing (formatUTC <$> f1) (formatUTC <$> t1))
+-- >>> (f1, t1) == (f2, t2)
+-- True
+parseTimeRangeWith :: UTCTime -> Text -> TimePicker -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
+parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
+  Just s -> toRange (parseSince now s <|> parseSince now fallbackSince)
+  Nothing -> case (parseT tp.from, parseT tp.to) of
+    (Nothing, Nothing) -> toRange (parseSince now fallbackSince)
+    (f, t) -> (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
+  where
+    parseT = (>>= iso8601ParseM @Maybe @UTCTime . toString)
+    toRange = maybe (Nothing, Nothing, Nothing) \(f, t, lbl) -> (Just f, Just t, Just lbl)
+
+
+-- | 'parseTimeRangeWith' using 'defaultSince'.
+--
 -- >>> parseTimeRange (Unsafe.read "2024-10-31 12:00:00 UTC") (TimePicker (Just "2H") Nothing Nothing)
 -- (Just 2024-10-31 10:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("2H",""))
 --
--- Test with from/to values
 -- >>> parseTimeRange (Unsafe.read "2024-10-31 12:00:00 UTC") (TimePicker Nothing (Just "2024-10-31T08:00:00Z") (Just "2024-10-31T10:00:00Z"))
 -- (Just 2024-10-31 08:00:00 UTC,Just 2024-10-31 10:00:00 UTC,Just ("2024-10-31T08:00:00Z","2024-10-31T10:00:00Z"))
 --
--- Empty since/from/to must fall back to the default range, never an unbounded scan
+-- Empty or invalid inputs fall back to 'defaultSince', never an unbounded scan:
 -- >>> parseTimeRange (Unsafe.read "2024-10-31 12:00:00 UTC") (TimePicker (Just "") (Just "") (Just ""))
 -- (Just 2024-10-31 11:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("1H",""))
+-- >>> parseTimeRange epoch (TimePicker Nothing (Just "2025-12-31T22:00:00Z") Nothing)
+-- (Just 2025-12-31 22:00:00 UTC,Nothing,Nothing)
+-- >>> parseTimeRange epoch (TimePicker Nothing (Just "invalid") Nothing) == parseTimeRange epoch (TimePicker Nothing Nothing Nothing)
+-- True
 parseTimeRange :: UTCTime -> TimePicker -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
-parseTimeRange now tp = case (nonEmptyT tp.since, nonEmptyT tp.from, nonEmptyT tp.to) of
-  (Just s, _, _) -> parseSince now s
-  (_, Nothing, Nothing) -> parseSince now defaultSince
-  (_, fromM, toM) -> case (parseUTCTime fromM, parseUTCTime toM) of
-    (Nothing, Nothing) -> parseSince now defaultSince
-    (f, t) -> (f, t, liftA2 (,) (fmtTime f) (fmtTime t))
-  where
-    parseUTCTime = (>>= iso8601ParseM . toString)
-    -- Browser Date parsing must retain the UTC instant in every viewer timezone.
-    fmtTime = fmap formatUTC
+parseTimeRange now = parseTimeRangeWith now defaultSince
 
 
 -----------------------------------------------------------------------------------------------------
 -- Timepicker component. To be used at call site
 -----------------------------------------------------------------------------------------------------
 
--- | Derived from 'Utils.sinceWindows' so the dropdown and the labels
--- 'Utils.parseTime' resolves are the same strings by construction.
+-- | Derived from 'Utils.sinceWindows' so the dropdown and preset window keys
+-- stay in sync by construction.
 timePickerItems :: [(Text, Text)]
 timePickerItems = map (second snd) sinceWindows
 
@@ -212,7 +203,7 @@ liveDataControls_ submitForm currentRange targetIdM liveDataMode =
                     , term "hx-live:text" "closest('[data-live-data]').q('[data-row-stream-toggle]').disabled ? 'Unavailable in this view' : closest('[data-live-data]').q('[data-row-stream-toggle]').checked ? 'On' : 'Paused'"
                     ]
                     $ if supportsStreaming then "Paused" else "Unavailable in this view"
-                input_ $ [type_ "checkbox", id_ "streamLiveData", class_ "toggle toggle-sm", term "aria-label" "Stream new events", data_ "row-stream-toggle" ""] <> [disabled_ "" | not supportsStreaming]
+                uiToggle_ $ [id_ "streamLiveData", class_ "toggle toggle-sm", term "aria-label" "Stream new events", data_ "row-stream-toggle" ""] <> [disabled_ "" | not supportsStreaming]
               div_ [class_ "space-y-2 px-2 py-2"] do
                 label_ [class_ "block", Lucid.for_ $ targetPr <> "-live-refresh-interval"] do
                   div_ [class_ "font-medium text-textStrong"] "Refresh results"
@@ -254,7 +245,9 @@ liveDataControls_ submitForm currentRange targetIdM liveDataMode =
           transportBtn "Previous time window" "" [[__|on click call window.shiftTimeRange(-1, me.closest('[data-time-transport]'))|]]
             $ faSprite_ "chevron-left" "regular" "h-3.5 w-3.5 text-iconNeutral opacity-80"
           transportDivider
-          transportBtn "Pause live updates" " min-w-24 px-3" [data_ "live-toggle" "", term "hx-live:aria-label" "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')", term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]] do
+          transportBtn "Pause live updates" " relative isolate min-w-24 overflow-hidden px-3" [data_ "live-toggle" "", term "hx-live:aria-label" "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')", term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]] do
+            -- Fills until the next refresh; main.ts drives it from the refresh timer.
+            span_ [class_ "pointer-events-none absolute inset-0 -z-10 hidden origin-left scale-x-0 bg-fillBrand-weak group-data-[state=live]/transport:block", data_ "refresh-progress" "", Aria.hidden_ "true"] ""
             span_ [data_ "pause-icon" "", class_ "hidden items-center justify-center align-middle leading-none group-data-[state=live]/transport:inline-flex"] $ faSprite_ "pause" "solid" "h-3.5 w-3.5 text-iconBrand"
             span_ [data_ "play-icon" "", class_ "inline-flex items-center justify-center align-middle leading-none translate-x-px group-data-[state=live]/transport:hidden"] $ faSprite_ "play" "solid" "h-3.5 w-3.5 text-iconNeutral"
             span_ [data_ "refresh-label" "", class_ "hidden lg:inline text-xs font-medium leading-none", term "hx-live:text" "closest('[data-time-transport]').data.state == 'live' ? 'Pause' : closest('[data-time-transport]').data.state == 'historical' ? 'Historical' : 'Resume'"] "Pause"
@@ -429,7 +422,7 @@ timepicker_ submitForm currentRange targetPr = do
 
 
 -- | A resolved time range plus the query params it came from, so a page can query the store
--- and rebuild its own links from one value. Absent params default to the last 15 minutes.
+-- and rebuild its own links from one value. Absent params default to the last 5 minutes ('defaultWindow').
 data TimeWindow = TimeWindow
   { fromTime :: UTCTime
   , toTime :: UTCTime
@@ -449,10 +442,10 @@ defaultWindow = "5M"
 mkTimeWindow :: UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> TimeWindow
 mkTimeWindow now fromQuery toQuery sinceParam =
   let sinceQuery = nonEmptyT sinceParam <|> (defaultWindow <$ guard (all (isNothing . nonEmptyT) [fromQuery, toQuery]))
-      (fromM, toM, currentRange) = parseTimeRange now $ TimePicker sinceQuery fromQuery toQuery
-      (defaultFrom, _, _) = parseSince now defaultWindow
+      (fromM, toM, currentRange) = parseTimeRangeWith now defaultWindow $ TimePicker sinceQuery fromQuery toQuery
+      defaultFrom = maybe now (\(f, _, _) -> f) (parseSince now defaultWindow)
    in TimeWindow
-        { fromTime = fromMaybe (fromMaybe now defaultFrom) fromM
+        { fromTime = fromMaybe defaultFrom fromM
         , toTime = fromMaybe now toM
         , currentRange
         , fromQuery
@@ -481,11 +474,6 @@ mkTimeWindow now fromQuery toQuery sinceParam =
 -- TimeSpec {sec = 30, nsec = 0}
 cacheTtl :: TimeWindow -> TimeSpec
 cacheTtl window = TimeSpec (max 30 $ min 300 $ round (diffUTCTime window.toTime window.fromTime) `div` 120) 0
-
-
--- | A URL under @base@ that carries this window's params forward, plus any extras.
-windowUrl :: Text -> [(Text, Text)] -> TimeWindow -> Text
-windowUrl base extras window = timeScopedUrl base extras window.fromQuery window.toQuery window.sinceQuery
 
 
 refreshOptions :: [(Text, Text, Text)]

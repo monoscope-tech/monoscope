@@ -38,21 +38,41 @@ module Pages.Projects (
   teamGetH,
   ManageTeams (..),
   TBulkActionForm (..),
+  IntegrationsConfig,
+  IntegrationsSaved (..),
+  IntegrationChange (..),
+  ChannelsRejection (..),
+  PagerdutyKeyTooShort (..),
+  SlackNotInstalled (..),
+  MemberRemoved (..),
+  MemberRejection (..),
+  BillingRedirect (..),
+  BillingRejection (..),
+  TeamRejection (..),
+  TeamSaved (..),
+  TeamsDeleted (..),
+  TeamsDeleteRejection (..),
+  ProjectDeleted (..),
+  DemoProjectProtected (..),
+  PricingUpdated (..),
+  PricingRejection (..),
 )
 where
 
 import BackgroundJobs qualified
+import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((^.))
 import Data.Aeson qualified as AE
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
-import Data.Char (isAlphaNum, isDigit, isLower)
+import Data.Char (isAlphaNum, isAscii, isDigit, isLower)
 import Data.Default (Default (..))
+import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
 import Data.Effectful.Wreq
 import Data.Effectful.Wreq qualified as W
+import Data.List (partition)
 import Data.List.Unique (uniq)
-import Data.Pool (withResource)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (display)
@@ -73,24 +93,24 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
-import Models.Apis.Integrations (SlackData, getDiscordDataByProjectId, getProjectSlackData)
+import Models.Apis.Integrations (SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
 import Models.Apis.Integrations qualified as Integrations
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamMemberVM (..), TeamVM (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects (OnboardingStep (Integration, Pricing))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
-import OddJobs.Job (createJob)
-import Pages.BodyWrapper (BWConfig (..), OnboardingStep (Integration, Pricing), PageCtx (..), bodyWrapper, mkPageCtx, settingsContentTarget, stepUrl)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsContentTarget, stepUrl)
 import Pages.Bots.Discord qualified as Discord
 import Pages.Bots.Slack qualified as SlackP
 import Pages.Bots.Utils qualified as BotUtils
-import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), ModalCfg (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formActionsModal_, formField_, formSelectField_, headerRow_, iconBadge_, modalWith_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, tagInput_, toggleRow_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, swapTarget_, tagInput_, toggleRow_, tonePill_)
 import Pages.Settings qualified as Settings
 import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
-import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Relude hiding (ask, asks)
 import Servant (addHeader)
@@ -99,9 +119,10 @@ import Servant.API.ResponseHeaders (Headers)
 import Servant.Server (err302, err500, err503, errBody, errHeaders)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
-import System.Types (ATAuthCtx, RespHeaders, addErrorToast, addRespHeaders, addReswap, addSuccessToast, addTriggerEvent, redirectCS, toastError)
-import Utils (LoadingSize (..), encodeText, faSprite_, htmxIndicator_, isDemoAndNotSudo, lookupValueText)
+import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, redirectCS)
+import Utils (LoadingSize (..), encodeText, faSprite_, fmtInt, htmxIndicator_, isDemoAndNotSudo, lookupValueText)
 import Web.FormUrlEncoded (FromForm)
+import Web.Links qualified as Links
 
 
 --------------------------------------------------------------------------------
@@ -123,9 +144,9 @@ listProjectsGetH = do
           , Projects.createdAt = project.createdAt
           }
 
-  if V.null projects && null restrictedProjectTitles && not appCtx.env.showDemoProject
-    then throwError $ err302{errHeaders = [("Location", "/p/new")]}
-    else addRespHeaders $ ListProjectsGet (PageCtx bwconf (projects, demoProject, appCtx.env.showDemoProject)) restrictedProjectTitles
+  if V.null projects && null restrictedProjectTitles && not appCtx.config.showDemoProject
+    then throwError $ err302{errHeaders = [("Location", encodeUtf8 Links.urls.projects.onboardingProject)]}
+    else addRespHeaders $ ListProjectsGet (PageCtx bwconf (projects, demoProject, appCtx.config.showDemoProject)) restrictedProjectTitles
 
 
 data ListProjectsGet = ListProjectsGet
@@ -144,7 +165,7 @@ listProjectsBody :: Maybe Projects.Session -> V.Vector Projects.ProjectListItem 
 listProjectsBody sessM projects demoProject showDemoProject restrictedProjectTitles = do
   nav_ [class_ "fixed top-0 left-0 right-0 bg-bgBase border-b border-strokeWeak z-50"] do
     div_ [class_ "flex items-center justify-between px-4 py-3"] do
-      a_ [href_ "/", class_ "flex items-center"] $ brandLogo_ "h-6"
+      a_ [href_ Links.urls.projects.listGet, class_ "flex items-center"] $ brandLogo_ "h-6"
       div_ [class_ "flex items-center gap-3"] do
         label_ [class_ "swap swap-rotate"] do
           input_
@@ -157,13 +178,13 @@ listProjectsBody sessM projects demoProject showDemoProject restrictedProjectTit
             )
           span_ [class_ "swap-off"] $ faSprite_ "sun-bright" "regular" "h-5 w-5"
           span_ [class_ "swap-on"] $ faSprite_ "moon-stars" "regular" "h-5 w-5"
-        a_ [class_ "btn btn-ghost btn-sm", href_ "https://monoscope.tech/docs/", target_ "_blank"] "Docs"
+        a_ [class_ "btn btn-ghost btn-sm", href_ "https://monoscopehq.com/docs/", target_ "_blank"] "Docs"
         a_ [class_ "btn btn-ghost btn-sm text-textError", href_ "/logout"] "Logout"
 
   section_ [id_ "main-content", class_ "mx-auto max-md:px-2 px-4 py-6 pb-36 pt-20 overflow-y-auto h-full"] do
     headerRow_ [class_ "mb-8"] do
       h2_ [class_ "text-textStrong text-3xl font-semibold"] "Projects"
-      a_ [class_ "btn btn-primary btn-sm", href_ "/p/new"] (faSprite_ "plus" "regular" "h-4 w-4 mr-2" >> "New Project")
+      a_ [class_ "btn btn-primary btn-sm", href_ Links.urls.projects.onboardingProject] (faSprite_ "plus" "regular" "h-4 w-4 mr-2" >> "New Project")
 
     forM_ restrictedProjectTitles \title -> div_ [class_ "mb-4"] $ callout_ BrandBadge Nothing do
       strong_ $ toHtml title
@@ -181,7 +202,7 @@ listProjectsBody sessM projects demoProject showDemoProject restrictedProjectTit
 projectCard_ :: Projects.ProjectListItem -> Html ()
 projectCard_ project = do
   div_ [class_ "surface-raised hover:shadow-md transition-shadow duration-200 overflow-hidden group"] do
-    a_ [href_ ("/p/" <> project.id.toText), class_ "block"] do
+    a_ [href_ (Links.urls.homeGet project.id), class_ "block"] do
       div_ [class_ "p-5 pb-3"] do
         div_ [class_ "flex justify-between items-start mb-3"] do
           div_ [class_ "flex-1 min-w-0"] do
@@ -228,17 +249,19 @@ data CreateProjectForm = CreateProjectForm
   , timeZone :: Text
   , errorAlerts :: Maybe Text
   , endpointAlerts :: Maybe Text
-  , weeklyNotifs :: Maybe Text
-  , dailyNotifs :: Maybe Text
+  , requireBoundPubsub :: Maybe Text
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (Default, FromForm)
 
 
-integrationsSettingsGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Html ()))
-integrationsSettingsGetH pid = do
+integrationsSettingsGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx IntegrationsConfig))
+integrationsSettingsGetH = addRespHeaders <=< integrationsPage
+
+
+integrationsPage :: Projects.ProjectId -> ATAuthCtx (PageCtx IntegrationsConfig)
+integrationsPage pid = do
   (_, _, bw) <- mkPageCtx pid
-  appCtx <- ask @AuthContext
   slackInfo <- getProjectSlackData pid
   discordInfo <- getDiscordDataByProjectId pid
   channelsE <- resolveSlackChannels slackInfo
@@ -257,13 +280,11 @@ integrationsSettingsGetH pid = do
   projectM <- Projects.projectById pid
   includeUserIdentityInAlerts <- Projects.includeAlertUserIdentity pid
   let extraSlackChannels = seededExtras <> fetchedExtras
-      bwconf = bw{pageTitle = "Integrations", isSettingsPage = True}
-  addRespHeaders
-    $ bodyWrapper bwconf
-    $ integrationsBody
+  pure
+    $ PageCtx
+      bw{pageTitle = "Integrations", isSettingsPage = True}
       IntegrationsConfig
         { projectId = pid
-        , envConfig = appCtx.env
         , disabledChannels = maybe V.empty (.disabled_channels) everyoneTeamM
         , phones = maybe V.empty (.phone_numbers) everyoneTeamM
         , emails = maybe V.empty (.notify_emails) everyoneTeamM
@@ -305,71 +326,125 @@ allChannels :: [Text]
 allChannels = map display [minBound .. maxBound :: ProjectMembers.NotificationChannel]
 
 
-updateNotificationsChannel :: Projects.ProjectId -> NotifListForm -> ATAuthCtx (RespHeaders (Html ()))
-updateNotificationsChannel pid NotifListForm{enabledChannels, phones, emails, slackChannels, includeUserIdentityInAlerts} = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
-  validateNotificationChannels pid enabledChannels phones >>= \case
-    Left errorMessage -> addErrorToast errorMessage Nothing
-    Right () -> do
-      projectM <- Projects.projectById pid
-      slackInfoM <- getProjectSlackData pid
-      everyoneTeamM <- ProjectMembers.getEveryoneTeam pid
-      whenJust everyoneTeamM \team -> do
-        -- The submitted list is authoritative: the tagify input is seeded with every
-        -- stored channel (resolved or not), so anything absent from it was deliberately
-        -- removed — including the OAuth-time default, which projects do swap away from.
-        let oldChannels = S.fromList $ V.toList team.slack_channels
-            requested = ordNub slackChannels
-            addedChannels = filter (`S.notMember` oldChannels) requested
-
-        -- Gate-on-reachability: try the welcome message for each newly-added
-        -- channel; drop any where Slack says not_in_channel / channel_not_found
-        -- / etc. so we don't persist unreachable routes that fail every alert.
-        unreachable <- case (,) <$> projectM <*> slackInfoM of
-          Just (project, slackInfo) ->
-            lefts <$> forM addedChannels \cid -> do
-              -- OAuth-default channel: probe via the channel-bound webhook URL
-              -- (works for private channels; no bot membership needed).
-              -- Other channels: probe via chat.postMessage (needs bot membership).
-              -- A dead OAuth webhook (uninstalled app, revoked token) shouldn't
-              -- persist as a routing target any more than an un-invited channel.
-              r <- trySync $ case (cid == slackInfo.channelId, slackInfo.webhookUrl) of
-                (True, Just url) -> SlackP.sendSlackWelcomeViaWebhook url project.title
-                _ -> SlackP.sendSlackWelcomeMessage slackInfo.botToken cid project.title
-              case r of
-                Right () -> pure (Right cid)
-                Left err -> do
-                  SlackP.logWelcomeMessageFailure cid err
-                  pure (Left cid)
-          Nothing -> do
-            unless (null addedChannels)
-              $ addErrorToast "Slack workspace is not linked to this project; new channels were not saved." Nothing
-            pure addedChannels
-
-        void
-          $ ProjectMembers.updateTeam pid team.id
-          $ (ProjectMembers.teamToDetails team)
-            { ProjectMembers.slackChannels = V.fromList $ filter (`notElem` unreachable) requested
-            , ProjectMembers.notifyEmails = V.fromList emails
-            , ProjectMembers.phoneNumbers = V.fromList phones
-            , ProjectMembers.disabledChannels = V.fromList $ filter (`notElem` enabledChannels) allChannels
-            }
-
-        unless (null unreachable)
-          $ addErrorToast ("Could not reach Slack channel(s): " <> T.intercalate ", " unreachable <> ". Invite Monoscope to each channel and try again.") Nothing
-      whenJust includeUserIdentityInAlerts $ Projects.setIncludeAlertUserIdentity pid
-      addSuccessToast "Updated Notification Channels successfully" Nothing
-  integrationsSettingsGetH pid
+-- | The integrations panel after a change, and which change it was.
+data IntegrationsSaved = IntegrationsSaved IntegrationChange IntegrationsConfig
 
 
-validateNotificationChannels :: Projects.ProjectId -> [Text] -> [Text] -> ATAuthCtx (Either Text ())
+data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected
+  deriving stock (Eq, Show)
+
+
+instance ToHtml IntegrationsConfig where
+  toHtml = toHtml . integrationsBody
+  toHtmlRaw = toHtml
+
+
+instance ToHtml IntegrationsSaved where
+  toHtml (IntegrationsSaved _ cfg) = toHtml cfg
+  toHtmlRaw = toHtml
+
+
+instance Outcome IntegrationsSaved where
+  outcomeBody = toHtml
+  outcomeToast (IntegrationsSaved change _) = Just case change of
+    ChannelsUpdated -> "Updated Notification Channels successfully"
+    PagerdutyConnected -> "PagerDuty connected"
+    PagerdutyDisconnected -> "PagerDuty disconnected"
+    SlackDisconnected -> "Slack disconnected"
+
+
+integrationsSaved :: Projects.ProjectId -> IntegrationChange -> ATAuthCtx IntegrationsSaved
+integrationsSaved pid change = IntegrationsSaved change . (.content) <$> integrationsPage pid
+
+
+data ChannelsRejection = UnknownChannel | DiscordNotConnected | SlackNotConnected | PhoneNumberRequired | InvalidPhoneNumbers [Text]
+  deriving stock (Eq, Show)
+
+
+instance Refusal ChannelsRejection where
+  refusalMessage = \case
+    UnknownChannel -> "Invalid notification channels. Reload this page and try again."
+    DiscordNotConnected -> "You need to connect Discord to this project first."
+    SlackNotConnected -> "You need to connect Slack to this project first."
+    PhoneNumberRequired -> "Provide at least one whatsapp number"
+    InvalidPhoneNumbers ns -> "Use the international format with a country code (e.g. +2348012345678): " <> T.intercalate ", " ns
+
+
+data PagerdutyKeyTooShort = PagerdutyKeyTooShort
+  deriving stock (Eq, Generic, Show)
+  deriving (Refusal) via Says "PagerDuty integration key is too short" PagerdutyKeyTooShort
+
+
+data SlackNotInstalled = SlackNotInstalled
+  deriving stock (Eq, Generic, Show)
+  deriving (Refusal) via Says "Failed to disconnect Slack" SlackNotInstalled
+
+
+updateNotificationsChannel :: Projects.ProjectId -> NotifListForm -> ATAuthCtx (ActionResult ChannelsRejection IntegrationsSaved)
+updateNotificationsChannel pid NotifListForm{enabledChannels, phones, emails, slackChannels, includeUserIdentityInAlerts} = act do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  validateNotificationChannels pid enabledChannels phones >>= traverse \validPhones -> do
+    projectM <- Projects.projectById pid
+    slackInfoM <- getProjectSlackData pid
+    everyoneTeamM <- ProjectMembers.getEveryoneTeam pid
+    whenJust everyoneTeamM \team -> do
+      -- The submitted list is authoritative: the tagify input is seeded with every
+      -- stored channel (resolved or not), so anything absent from it was deliberately
+      -- removed — including the OAuth-time default, which projects do swap away from.
+      let oldChannels = S.fromList $ V.toList team.slack_channels
+          requested = ordNub slackChannels
+          addedChannels = filter (`S.notMember` oldChannels) requested
+
+      -- Gate-on-reachability: try the welcome message for each newly-added
+      -- channel; drop any where Slack says not_in_channel / channel_not_found
+      -- / etc. so we don't persist unreachable routes that fail every alert.
+      unreachable <- case (,) <$> projectM <*> slackInfoM of
+        Just (project, slackInfo) ->
+          lefts <$> forM addedChannels \cid -> do
+            -- OAuth-default channel: probe via the channel-bound webhook URL
+            -- (works for private channels; no bot membership needed).
+            -- Other channels: probe via chat.postMessage (needs bot membership).
+            -- A dead OAuth webhook (uninstalled app, revoked token) shouldn't
+            -- persist as a routing target any more than an un-invited channel.
+            r <- trySync $ case (cid == slackInfo.channelId, slackInfo.webhookUrl) of
+              (True, Just url) -> SlackP.sendSlackWelcomeViaWebhook url project.title
+              _ -> SlackP.sendSlackWelcomeMessage slackInfo.botToken cid project.title
+            case r of
+              Right () -> pure (Right cid)
+              Left err -> do
+                SlackP.logWelcomeMessageFailure cid err
+                pure (Left cid)
+        Nothing -> do
+          unless (null addedChannels)
+            $ addErrorToast "Slack workspace is not linked to this project; new channels were not saved." Nothing
+          pure addedChannels
+
+      void
+        $ ProjectMembers.updateTeam pid team.id
+        $ (ProjectMembers.teamToDetails team)
+          { ProjectMembers.slackChannels = V.fromList $ filter (`notElem` unreachable) requested
+          , ProjectMembers.notifyEmails = V.fromList emails
+          , ProjectMembers.phoneNumbers = V.fromList validPhones
+          , ProjectMembers.disabledChannels = V.fromList $ filter (`notElem` enabledChannels) allChannels
+          }
+
+      unless (null unreachable)
+        $ addErrorToast ("Could not reach Slack channel(s): " <> T.intercalate ", " unreachable <> ". Invite Monoscope to each channel and try again.") Nothing
+    whenJust includeUserIdentityInAlerts $ Projects.setIncludeAlertUserIdentity pid
+    integrationsSaved pid ChannelsUpdated
+
+
+-- | Right carries the phone numbers normalised to E.164.
+validateNotificationChannels :: Projects.ProjectId -> [Text] -> [Text] -> ATAuthCtx (Either ChannelsRejection [Text])
 validateNotificationChannels _ enabledChannels _
-  | any (`notElem` allChannels) enabledChannels =
-      pure $ Left "Invalid notification channels. Reload this page and try again."
+  | any (`notElem` allChannels) enabledChannels = pure $ Left UnknownChannel
 validateNotificationChannels pid enabledChannels phones = do
-  discord <- requireIntegration "discord" "You need to connect Discord to this project first." enabledChannels (getDiscordDataByProjectId pid)
-  slack <- requireIntegration "slack" "You need to connect Slack to this project first." enabledChannels (getProjectSlackData pid)
-  pure $ discord *> slack *> when ("phone" `elem` enabledChannels && null phones) (Left "Provide at least one whatsapp number")
+  discord <- requireIntegration "discord" DiscordNotConnected enabledChannels (getDiscordDataByProjectId pid)
+  slack <- requireIntegration "slack" SlackNotConnected enabledChannels (getProjectSlackData pid)
+  -- Numbers are checked only while WhatsApp is on: a stale one must not block saving other channels.
+  let phoneOn = "phone" `elem` enabledChannels
+      (invalid, valid) = Notify.partitionPhones phones
+  pure $ discord *> slack *> when (phoneOn && null phones) (Left PhoneNumberRequired) *> when (phoneOn && not (null invalid)) (Left $ InvalidPhoneNumbers invalid) $> bool phones valid phoneOn
 
 
 -- | Resolve the live Slack channel list for an (already-fetched) SlackData.
@@ -396,14 +471,14 @@ teamPageData pid = do
   appCtx <- ask @AuthContext
   projMembers <- V.fromList <$> ProjectMembers.selectActiveProjectMembers pid
   channels <- fromRight [] <$> (getProjectSlackData pid >>= resolveSlackChannels)
-  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (Discord.getDiscordChannels appCtx.env.discordBotToken . (.guildId))
+  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
   pure (projMembers, channels, discordChannels)
 
 
 -- | When @channel@ is toggled on, the corresponding integration row must exist.
-requireIntegration :: Text -> Text -> [Text] -> ATAuthCtx (Maybe a) -> ATAuthCtx (Either Text ())
-requireIntegration channel errMsg enabled fetch
-  | channel `elem` enabled = maybeToRight errMsg . void <$> fetch
+requireIntegration :: Text -> ChannelsRejection -> [Text] -> ATAuthCtx (Maybe a) -> ATAuthCtx (Either ChannelsRejection ())
+requireIntegration channel err enabled fetch
+  | channel `elem` enabled = maybeToRight err . void <$> fetch
   | otherwise = pure (Right ())
 
 
@@ -419,41 +494,40 @@ logIntegrationAudit pid event name = do
   Projects.logAuditS pid event sess $ Just $ AE.object ["integration" AE..= name]
 
 
-pagerdutyConnectH :: Projects.ProjectId -> PagerdutyConnectForm -> ATAuthCtx (RespHeaders (Html ()))
-pagerdutyConnectH pid form = do
+pagerdutyConnectH :: Projects.ProjectId -> PagerdutyConnectForm -> ATAuthCtx (ActionResult PagerdutyKeyTooShort IntegrationsSaved)
+pagerdutyConnectH pid form = act do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let key = T.strip form.integrationKey
   if T.length key < 20
-    then addErrorToast "PagerDuty integration key is too short" Nothing
+    then pure $ Left PagerdutyKeyTooShort
     else do
       void $ ProjectMembers.addPagerdutyServiceToEveryoneTeam pid key
       logIntegrationAudit pid Projects.AEIntegrationConnected "pagerduty"
-      addSuccessToast "PagerDuty connected" Nothing
-  integrationsSettingsGetH pid
+      Right <$> integrationsSaved pid PagerdutyConnected
 
 
-pagerdutyDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Html ()))
+pagerdutyDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
 pagerdutyDisconnectH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   ProjectMembers.removePagerdutyServicesFromEveryoneTeam pid
   logIntegrationAudit pid Projects.AEIntegrationDisconnected "pagerduty"
-  addSuccessToast "PagerDuty disconnected" Nothing
-  integrationsSettingsGetH pid
+  done =<< integrationsSaved pid PagerdutyDisconnected
 
 
-slackDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Html ()))
-slackDisconnectH pid = do
+slackDisconnectH :: Projects.ProjectId -> ATAuthCtx (ActionResult SlackNotInstalled IntegrationsSaved)
+slackDisconnectH pid = act do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   deleted <- Integrations.deleteSlackData pid
   if deleted > 0
     then do
       void $ ProjectMembers.removeSlackChannelsFromEveryoneTeam pid
       logIntegrationAudit pid Projects.AEIntegrationDisconnected "slack"
-      addSuccessToast "Slack disconnected" Nothing
-    else addErrorToast "Failed to disconnect Slack" Nothing
-  integrationsSettingsGetH pid
+      Right <$> integrationsSaved pid SlackDisconnected
+    else pure $ Left SlackNotInstalled
 
 
 data IntegrationsConfig = IntegrationsConfig
   { projectId :: Projects.ProjectId
-  , envConfig :: EnvConfig
   , disabledChannels :: V.Vector Text
   , phones :: V.Vector Text
   , emails :: V.Vector Text
@@ -477,12 +551,11 @@ data IntegrationsConfig = IntegrationsConfig
 integrationsBody :: IntegrationsConfig -> Html ()
 integrationsBody IntegrationsConfig{..} = do
   settingsSection_ do
-    let pid = projectId.toText
     settingsH2_ "Integrations"
 
     callout_ BrandBadge Nothing do
       "Channels configured here are automatically included in the "
-      a_ [href_ ("/p/" <> pid <> "/manage_teams/everyone"), class_ "font-medium text-textBrand underline"] "@everyone"
+      a_ [href_ (Links.urls.projects.teamGet projectId "everyone" Nothing), class_ "font-medium text-textBrand underline"] "@everyone"
       " team."
 
     -- Form posts `enabledChannels` (the set of channel types whose toggles are checked);
@@ -496,10 +569,10 @@ integrationsBody IntegrationsConfig{..} = do
             disabledSet = S.fromList $ V.toList disabledChannels
             integrations =
               [ ("email", Settings.TCEmail, "Email", True, faSprite_ "envelope" "solid" "h-4 w-4", renderEmailIntegration ems)
-              , ("slack", Settings.TCSlack, "Slack", isJust slackData, faSprite_ "slack" "solid" "h-4 w-4", renderSlackIntegration pid slackData slackChannels extraSlackChannels existingSlackChannels slackChannelsError alertsOff)
-              , ("discord", Settings.TCDiscord, "Discord", discordConnected, faSprite_ "discord" "solid" "h-4 w-4", renderDiscordIntegration envConfig pid)
+              , ("slack", Settings.TCSlack, "Slack", isJust slackData, faSprite_ "slack" "solid" "h-4 w-4", renderSlackIntegration projectId slackData slackChannels extraSlackChannels existingSlackChannels slackChannelsError alertsOff)
+              , ("discord", Settings.TCDiscord, "Discord", discordConnected, faSprite_ "discord" "solid" "h-4 w-4", renderDiscordIntegration projectId)
               , ("phone", Settings.TCWhatsapp, "WhatsApp", not $ V.null phones, faSprite_ "whatsapp" "solid" "h-4 w-4", renderWhatsappIntegration tgs)
-              , ("pagerduty", Settings.TCPagerduty, "PagerDuty", isJust pagerdutyKey, faSprite_ "pager" "solid" "h-4 w-4", renderPagerdutyIntegration pid (isJust pagerdutyKey))
+              , ("pagerduty", Settings.TCPagerduty, "PagerDuty", isJust pagerdutyKey, faSprite_ "pager" "solid" "h-4 w-4", renderPagerdutyIntegration projectId (isJust pagerdutyKey))
               ]
                 :: [(Text, Settings.TestChannel, Text, Bool, Html (), Html ())]
 
@@ -511,7 +584,7 @@ integrationsBody IntegrationsConfig{..} = do
             ( [ class_ "btn btn-primary shrink-0"
               , type_ "button"
               , id_ "integrations-save"
-              , hxPost_ [text|/p/$pid/notifications-channels|]
+              , hxPost_ $ Links.urls.projects.notificationsUpdateChannelPost projectId
               , hxVals_ "js:{enabledChannels: Array.from(document.querySelectorAll('input[name=\"notifChannel\"]:checked')).map(i => i.value), phones: window.getTagValues('#phones_input'), emails: window.getTagValues('#emails_input'), slackChannels: window.getTagValues('#slack-channels-input'), includeUserIdentityInAlerts: document.querySelector('#include-user-identity-in-alerts').checked}"
               , [__| on input or change from #notifsForm
                   if event.target.matches('[data-tagify]') and JSON.stringify(window.getTagValues('#' + event.target.id)) is JSON.stringify(JSON.parse(event.target.getAttribute('data-tagify-initial') or '[]')) exit end
@@ -524,7 +597,7 @@ integrationsBody IntegrationsConfig{..} = do
 
         div_ [class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak"] do
           forM_ integrations \(val, testCh, title, configured, icon, content) ->
-            renderNotificationOption pid everyoneTeamId title val testCh (S.notMember val disabledSet) configured icon content
+            renderNotificationOption projectId everyoneTeamId title val testCh (S.notMember val disabledSet) configured icon content
 
         div_ [class_ "mt-4 rounded-xl border border-strokeWeak p-3"]
           $ toggleRow_ "include-user-identity-in-alerts" "Include affected user identity in alerts" "Includes the telemetry user name and email in Slack error alerts. Enabled by default; turn it off if alerts for this project must not contain PII. Tenant or project context is always included."
@@ -534,7 +607,7 @@ integrationsBody IntegrationsConfig{..} = do
     -- Test History
     div_ [class_ "pt-6 border-t border-strokeWeak space-y-2"] do
       sectionLabel_ "Test History"
-      div_ [id_ "test-history", hxGet_ [text|/p/$pid/settings/integrations/history|], hxTrigger_ "load, testSent from:body", hxSwap_ "innerHTML"] do
+      div_ [id_ "test-history", hxGet_ $ Links.urls.projects.notificationsTestHistoryGet projectId, hxTrigger_ "load, testSent from:body", hxSwap_ "innerHTML"] do
         p_ [class_ "text-textWeak text-sm py-4"] "Loading..."
 
 
@@ -549,9 +622,9 @@ integrationsSwapAttrs_ = [hxTarget_ "#integrations-form-section", hxSelect_ "#in
 
 
 -- | @enabled@ is False until a channel is configured.
-renderInlineTestButton :: Text -> Settings.TestChannel -> Maybe ProjectMembers.TeamId -> Bool -> Bool -> Html ()
+renderInlineTestButton :: Projects.ProjectId -> Settings.TestChannel -> Maybe ProjectMembers.TeamId -> Bool -> Bool -> Html ()
 renderInlineTestButton pid channel teamIdM primary enabled =
-  form_ [hxPost_ [text|/p/$pid/settings/integrations/test|], hxSwap_ "none", hxTrigger_ "submit", class_ "inline"] do
+  form_ [hxPost_ $ Links.urls.projects.notificationsTestPost pid, hxSwap_ "none", hxTrigger_ "submit", class_ "inline"] do
     input_ [type_ "hidden", name_ "channel", value_ (display channel)]
     input_ [type_ "hidden", name_ "issueType", value_ "runtime_exception"]
     whenJust teamIdM \tid -> input_ [type_ "hidden", name_ "teamId", value_ tid.toText]
@@ -562,7 +635,7 @@ renderInlineTestButton pid channel teamIdM primary enabled =
 
 -- | @value@ is the notification-channel toggle key (@phone@ for WhatsApp);
 -- @testCh@ is the separate channel name the test endpoint expects.
-renderNotificationOption :: Text -> Maybe ProjectMembers.TeamId -> Text -> Text -> Settings.TestChannel -> Bool -> Bool -> Html () -> Html () -> Html ()
+renderNotificationOption :: Projects.ProjectId -> Maybe ProjectMembers.TeamId -> Text -> Text -> Settings.TestChannel -> Bool -> Bool -> Html () -> Html () -> Html ()
 renderNotificationOption pid teamIdM title value testCh isChecked isConfigured icon extraContent = do
   let isActive = isChecked && isConfigured
   div_ [] do
@@ -588,9 +661,9 @@ renderWhatsappIntegration :: Text -> Html ()
 renderWhatsappIntegration tgs = formField_ FieldSm def "Phone numbers" "phones_input" False $ Just $ tagInput_ "phones_input" "Enter phone numbers" [data_ "tagify-initial" tgs]
 
 
-renderSlackIntegration :: Text -> Maybe SlackData -> [BotUtils.Channel] -> [BotUtils.Channel] -> V.Vector Text -> Maybe Text -> [Text] -> Html ()
+renderSlackIntegration :: Projects.ProjectId -> Maybe SlackData -> [BotUtils.Channel] -> [BotUtils.Channel] -> V.Vector Text -> Maybe Text -> [Text] -> Html ()
 renderSlackIntegration pid slackData channels extraChannels existingChannels channelsError alertsOff = do
-  let oauthUrl = "/p/" <> pid <> "/slack/install"
+  let oauthUrl = Links.urls.slackInstallGet pid False
 
   case slackData of
     Just sd -> do
@@ -614,7 +687,7 @@ renderSlackIntegration pid slackData channels extraChannels existingChannels cha
               else "Slack rejected this app's token (" <> err <> "). No alerts are being delivered — click Reconnect to restore them."
         unless (null alertsOff) $ p_ [class_ "text-textWeak ml-5 mt-1"] do
           toHtml (T.intercalate " and " alertsOff <> " are switched off for this project — those alerts never reach Slack. ")
-          a_ [href_ ("/p/" <> pid <> "/settings"), class_ "font-medium text-textBrand underline"] "Project settings"
+          a_ [href_ (Links.urls.projects.settingsGet pid), class_ "font-medium text-textBrand underline"] "Project settings"
 
       -- Always include saved channels in the whitelist so enforceWhitelist + resolve
       -- render the chip. `extraChannels` covers names we could fetch via
@@ -631,28 +704,27 @@ renderSlackIntegration pid slackData channels extraChannels existingChannels cha
 
       div_ [class_ "flex items-center gap-2"] do
         a_ [target_ "_blank", class_ "btn btn-xs", href_ oauthUrl] "Reconnect"
-        form_ ([hxDelete_ [text|/p/$pid/settings/integrations/slack|], hxConfirm_ "Are you sure you want to disconnect Slack?", hxTrigger_ "submit"] <> integrationsSwapAttrs_) do
+        form_ ([hxDelete_ $ Links.urls.projects.slackDisconnect pid, hxConfirm_ "Are you sure you want to disconnect Slack?", hxTrigger_ "submit"] <> integrationsSwapAttrs_) do
           button_ [class_ "btn btn-xs btn-ghost text-textError", type_ "submit"] "Disconnect"
     Nothing -> do
       a_ [target_ "_blank", class_ "btn btn-xs", href_ oauthUrl] "Connect Slack agent"
 
 
-renderDiscordIntegration :: EnvConfig -> Text -> Html ()
-renderDiscordIntegration envCfg pid = do
-  let addQueryParams = "&state=" <> pid <> "&redirect_uri=" <> envCfg.discordRedirectUri
-  a_ [target_ "_blank", class_ "btn btn-xs gap-1.5", href_ $ "https://discord.com/oauth2/authorize?response_type=code&client_id=" <> envCfg.discordClientId <> "&permissions=277025392640&integration_type=0&scope=bot+applications.commands" <> addQueryParams] do
+renderDiscordIntegration :: Projects.ProjectId -> Html ()
+renderDiscordIntegration pid =
+  a_ [target_ "_blank", class_ "btn btn-xs gap-1.5", href_ $ Links.urls.discordInstallGet pid False] do
     faSprite_ "discord" "solid" "h-3.5 w-3.5"
     "Add to Discord"
 
 
-renderPagerdutyIntegration :: Text -> Bool -> Html ()
+renderPagerdutyIntegration :: Projects.ProjectId -> Bool -> Html ()
 renderPagerdutyIntegration pid = div_ [id_ "pagerduty-integration"] . bool disconnectedUI connectedUI
   where
     connectedUI = do
       div_ [class_ "flex items-center gap-2"] do
         connectionBadge_ True
-        button_ ([class_ "btn btn-xs btn-ghost text-textError", hxPost_ [text|/p/$pid/settings/integrations/pagerduty/disconnect|]] <> integrationsSwapAttrs_) "Disconnect"
-    disconnectedUI = form_ ([class_ "flex flex-col gap-2", hxPost_ [text|/p/$pid/settings/integrations/pagerduty|]] <> integrationsSwapAttrs_) do
+        button_ ([class_ "btn btn-xs btn-ghost text-textError", hxPost_ $ Links.urls.projects.pagerdutyDisconnect pid] <> integrationsSwapAttrs_) "Disconnect"
+    disconnectedUI = form_ ([class_ "flex flex-col gap-2", hxPost_ $ Links.urls.projects.pagerdutyConnect pid] <> integrationsSwapAttrs_) do
       formField_ FieldSm def{placeholder = "Events API v2 Integration Key", hint = Just "Get from: PagerDuty → Services → Integrations → Events API v2"} "Integration Key" "integrationKey" False Nothing
       button_ [class_ "btn btn-sm w-max", type_ "submit"] "Connect"
 
@@ -675,7 +747,8 @@ manageMembersPostH pid onboardingM form = do
   appCtx <- ask @AuthContext
   let currUserId = sess.persistentSession.userId
   projMembers <- ProjectMembers.selectActiveProjectMembers pid
-  let usersAndPermissions = filter (not . T.null . fst) $ zip (form.emails <&> T.strip) form.permissions & uniq
+  let invitable e = validEmail e || any ((== e) . CI.original . (.email)) projMembers
+      (usersAndPermissions, invalid) = partition (invitable . fst) $ filter (not . T.null . fst) $ zip (form.emails <&> T.strip) form.permissions & uniq
   let uAndPOldAndChanged =
         usersAndPermissions
           & mapMaybe \(email, permission) ->
@@ -697,10 +770,7 @@ manageMembersPostH pid onboardingM form = do
         >>= maybe (Projects.createEmptyUser email) (pure . Just)
         >>= maybe (throwError err500{errBody = "Could not resolve user for " <> encodeUtf8 email}) pure
 
-    when (userId' /= currUserId)
-      $ void
-      $ liftIO
-      $ withResource appCtx.pool \conn -> createJob conn "background_jobs" $ BackgroundJobs.InviteUserToProject currUserId pid email project.title
+    when (userId' /= currUserId) $ BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.InviteUserToProject currUserId pid email project.title]
     pure (email, permission, userId')
 
   _ <-
@@ -715,6 +785,7 @@ manageMembersPostH pid onboardingM form = do
 
   whenJust (nonEmpty deletedUAndP) $ void . ProjectMembers.softDeleteProjectMembers
   when (Projects.isFreeTier project.paymentPlan) $ void $ ProjectMembers.deactivateNonOwnerMembers pid
+  unless (null uAndPNew) $ Jobs.insertJob $ Jobs.SlackConnectSync pid False
   unless (null uAndPNew)
     $ Projects.logAuditS pid Projects.AEMemberAdded sess
     $ Just
@@ -732,6 +803,7 @@ manageMembersPostH pid onboardingM form = do
             else "Updated Members List Successfully"
         )
         Nothing
+  unless (null invalid) $ addErrorToast ("Not invited, invalid email: " <> T.intercalate ", " (map fst invalid)) Nothing
   addRespHeaders $ ManageMembersPost (pid, projMembersLatest, project.paymentPlan, teamsCount, Just ProjectMembers.PAdmin)
 
 
@@ -751,53 +823,107 @@ data TeamForm = TeamForm
   deriving anyclass (AE.FromJSON, FromForm)
 
 
-validateTeamDetails :: Text -> Text -> V.Vector Text -> Either Text ()
+data TeamRejection
+  = NonMemberInTeam
+  | DuplicateHandle
+  | TeamNameRequired
+  | TeamNameTooShort
+  | TeamNameTooLong
+  | TeamNameInvalidChars
+  | HandleRequired
+  | HandleTooShort
+  | HandleTooLong
+  | HandleInvalidChars
+  | HandleNotLowercaseStart
+  | InvalidTeamEmail Text
+  | ForeignDiscordChannels [Text]
+  deriving stock (Eq, Show)
+
+
+instance Refusal TeamRejection where
+  refusalMessage = \case
+    NonMemberInTeam -> "Some team members are not project members"
+    DuplicateHandle -> "Team handle already exists for this project."
+    TeamNameRequired -> "Team name is required"
+    TeamNameTooShort -> "Team name must be at least 3 characters"
+    TeamNameTooLong -> "Team name must be less than 100 characters"
+    TeamNameInvalidChars -> "Invalid characters in team name"
+    HandleRequired -> "Handle is required"
+    HandleTooShort -> "Handle must be at least 3 characters"
+    HandleTooLong -> "Handle must be less than 50 characters"
+    HandleInvalidChars -> "Handle must be lowercase, no spaces, and hyphens only"
+    HandleNotLowercaseStart -> "Handle must start with a lowercase letter"
+    InvalidTeamEmail email -> "Invalid email format: " <> email
+    ForeignDiscordChannels ids -> "Not a channel of this project's Discord server: " <> T.intercalate ", " ids
+
+
+-- | The page a team save lands on: the team itself when edited from its own view.
+data TeamSaved = TeamCreated Projects.ProjectId | TeamUpdated Projects.ProjectId (Maybe Text)
+  deriving stock (Eq, Show)
+
+
+instance Outcome TeamSaved where
+  outcomeRedirect =
+    Just . \case
+      TeamCreated pid -> Links.urls.projects.teamsManageGet pid Nothing
+      TeamUpdated pid handleM -> maybe (Links.urls.projects.teamsManageGet pid Nothing) (\h -> Links.urls.projects.teamGet pid h Nothing) handleM
+  outcomeToast =
+    Just . \case
+      TeamCreated _ -> "Team saved successfully"
+      TeamUpdated _ _ -> "Team updated successfully"
+
+
+validateTeamDetails :: Text -> Text -> V.Vector Text -> Either TeamRejection ()
 validateTeamDetails name handle notifEmails = validateName name >> validateHandle handle >> forM_ notifEmails validateEmail
   where
     validateName n
-      | T.null (T.strip n) = Left "Team name is required"
-      | T.length (T.strip n) < 3 = Left "Team name must be at least 3 characters"
-      | T.length n > 100 = Left "Team name must be less than 100 characters"
-      | not $ T.all (\c -> isAlphaNum c || c `T.elem` " -_") n = Left "Invalid characters in team name"
+      | T.null (T.strip n) = Left TeamNameRequired
+      | T.length (T.strip n) < 3 = Left TeamNameTooShort
+      | T.length n > 100 = Left TeamNameTooLong
+      | not $ T.all (\c -> isAlphaNum c || c `T.elem` " -_") n = Left TeamNameInvalidChars
       | otherwise = pass
     validateHandle h
-      | T.null h = Left "Handle is required"
-      | T.length h < 3 = Left "Handle must be at least 3 characters"
-      | T.length h > 50 = Left "Handle must be less than 50 characters"
-      | not $ T.all (\c -> isLower c || isDigit c || c == '-') h = Left "Handle must be lowercase, no spaces, and hyphens only"
-      | not $ any (isLower . fst) (T.uncons h) = Left "Handle must start with a lowercase letter"
+      | T.null h = Left HandleRequired
+      | T.length h < 3 = Left HandleTooShort
+      | T.length h > 50 = Left HandleTooLong
+      | not $ T.all (\c -> isLower c || isDigit c || c == '-') h = Left HandleInvalidChars
+      | not $ any (isLower . fst) (T.uncons h) = Left HandleNotLowercaseStart
       | otherwise = pass
-    validateEmail email = case T.splitOn "@" email of
-      [localPart, domain] | not (T.null localPart) && not (T.null domain) && T.elem '.' domain -> pass
-      _ -> Left $ "Invalid email format: " <> email
+    validateEmail email = unless (validEmail email) $ Left $ InvalidTeamEmail email
 
 
-manageTeamPostH :: Projects.ProjectId -> TeamForm -> Maybe Text -> ATAuthCtx (RespHeaders ManageTeams)
-manageTeamPostH pid form tmView = do
-  (sess, _) <- Projects.sessionAndProject pid
-  let currUserId = sess.persistentSession.userId
-  userPermission <- ProjectMembers.getUserPermission pid currUserId
+-- | The @users_email_format@ check, plus a dotted domain, so a bad invite is refused rather than 500ing the insert.
+--
+-- >>> map validEmail ["a.b+c@x.io", "a@sub-1.x.io", "a b@x.io", "a@x", "@x.io", "a@-x.io", "a@x..io", "é@x.io"]
+-- [True,True,False,False,False,False,False,False]
+validEmail :: Text -> Bool
+validEmail email = case T.splitOn "@" email of
+  [user, domain] | not (T.null user), T.all (\c -> isAscii c && (isAlphaNum c || T.elem c ".!#$%&'*+/=?^_`{|}~-")) user, labels@(_ : _ : _) <- T.splitOn "." domain -> all label labels
+  _ -> False
+  where
+    label l = not (T.null l) && T.length l <= 63 && T.all (\c -> isAscii c && (isAlphaNum c || c == '-')) l && T.head l /= '-' && T.last l /= '-'
+
+
+manageTeamPostH :: Projects.ProjectId -> TeamForm -> Maybe Text -> ATAuthCtx (ActionResult TeamRejection TeamSaved)
+manageTeamPostH pid form tmView = act do
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   projMembers <- V.fromList <$> ProjectMembers.selectActiveProjectMembers pid
   let validMemberIds = V.map (.userId) projMembers
-      invalidMembers = V.filter (`V.notElem` validMemberIds) form.teamMembers
       teamDetails = ProjectMembers.TeamDetails form.teamName form.teamDescription form.teamHandle form.teamMembers form.notifEmails form.slackChannels form.discordChannels form.phoneNumbers form.pagerdutyServices V.empty
-      validationErr msg = toastError msg (ManageTeamsPostError msg)
-      success msg path = do
-        addSuccessToast msg Nothing
-        addTriggerEvent "closeModal" ""
-        redirectCS $ "/p/" <> pid.toText <> path
-        addRespHeaders $ ManageTeamsPostError ""
-  case (userPermission == Just ProjectMembers.PAdmin, V.null invalidMembers, validateTeamDetails form.teamName form.teamHandle form.notifEmails, form.teamId) of
-    (False, _, _, _) -> validationErr "Only admins can create or update teams"
-    (_, False, _, _) -> validationErr "Some team members are not project members"
-    (_, _, Left e, _) -> addReswap "" >> validationErr e
-    (_, _, _, Just tid) -> do
+      saved outcome = Right outcome <$ addTriggerEvent "closeModal" ""
+  appCtx <- ask @AuthContext
+  unbound <- foreignDiscordChannels appCtx.config.discordBotToken pid (V.toList form.discordChannels)
+  case (V.all (`V.elem` validMemberIds) form.teamMembers, validateTeamDetails form.teamName form.teamHandle form.notifEmails, form.teamId) of
+    (False, _, _) -> pure $ Left NonMemberInTeam
+    (_, Left e, _) -> pure $ Left e
+    _ | not (null unbound) -> pure $ Left $ ForeignDiscordChannels unbound
+    (_, _, Just tid) -> do
       _ <- ProjectMembers.updateTeam pid tid teamDetails
-      success "Team updated successfully" $ maybe "/manage_teams" (const $ "/team/" <> form.teamHandle) tmView
-    (_, _, _, Nothing) ->
-      ProjectMembers.createTeam pid (Just currUserId) teamDetails >>= \case
-        Just _ -> success "Team saved successfully" "/manage_teams"
-        Nothing -> validationErr "Team handle already exists for this project."
+      saved $ TeamUpdated pid (form.teamHandle <$ tmView)
+    (_, _, Nothing) ->
+      ProjectMembers.createTeam pid (Just sess.persistentSession.userId) teamDetails >>= \case
+        Just _ -> saved $ TeamCreated pid
+        Nothing -> pure $ Left DuplicateHandle
 
 
 newtype TBulkActionForm = TBulkActionForm
@@ -807,27 +933,40 @@ newtype TBulkActionForm = TBulkActionForm
   deriving anyclass (FromForm)
 
 
-manageTeamBulkActionH :: Projects.ProjectId -> Text -> TBulkActionForm -> Maybe Text -> ATAuthCtx (RespHeaders ManageTeams)
-manageTeamBulkActionH pid action TBulkActionForm{itemId} listViewM = do
-  (sess, _) <- Projects.sessionAndProject pid
+-- | Outside the team list view, the browser goes back to it.
+data TeamsDeleted = TeamsDeleted Projects.ProjectId (Maybe Text)
+  deriving stock (Eq, Show)
+
+
+instance Outcome TeamsDeleted where
+  outcomeRedirect (TeamsDeleted pid listViewM) = Links.urls.projects.teamsManageGet pid Nothing <$ guard (isNothing listViewM)
+
+
+data TeamsDeleteRejection = TeamsNotOwned | UnknownTeamAction
+  deriving stock (Eq, Show)
+
+
+instance Refusal TeamsDeleteRejection where
+  refusalMessage = \case
+    TeamsNotOwned -> "You may only delete teams you own"
+    UnknownTeamAction -> "Invalid action"
+
+
+manageTeamBulkActionH :: Projects.ProjectId -> Text -> TBulkActionForm -> Maybe Text -> ATAuthCtx (ActionResult TeamsDeleteRejection TeamsDeleted)
+manageTeamBulkActionH pid action TBulkActionForm{itemId} listViewM = act do
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   case action of
     "delete" -> do
       teamVm <- ProjectMembers.getTeamsById pid $ V.fromList $ coerce itemId
       if all (\team -> Just sess.user.id == team.created_by) teamVm
-        then do
-          _ <- ProjectMembers.deleteTeams pid $ V.fromList $ coerce itemId
-          when (isNothing listViewM)
-            $ redirectCS ("/p/" <> pid.toText <> "/manage_teams")
-          addRespHeaders ManageTeamsDelete
-        else toastError "You may only delete teams you own" (ManageTeamsPostError "You may only delete teams you own")
-    _ -> toastError "Invalid action" (ManageTeamsPostError "Invalid action")
+        then Right (TeamsDeleted pid listViewM) <$ ProjectMembers.deleteTeams pid (V.fromList $ coerce itemId)
+        else pure $ Left TeamsNotOwned
+    _ -> pure $ Left UnknownTeamAction
 
 
 data ManageTeams
   = ManageTeamsGet (PageCtx (Projects.ProjectId, V.Vector ProjectMembers.ProjectMemberVM, [BotUtils.Channel], [BotUtils.Channel], V.Vector ProjectMembers.TeamVM))
   | ManageTeamsGet' (Projects.ProjectId, V.Vector ProjectMembers.ProjectMemberVM, [BotUtils.Channel], [BotUtils.Channel], V.Vector ProjectMembers.TeamVM)
-  | ManageTeamsPostError Text
-  | ManageTeamsDelete
   | ManageTeamGet (PageCtx (Projects.ProjectId, ProjectMembers.TeamVM, V.Vector ProjectMembers.ProjectMemberVM, [BotUtils.Channel], [BotUtils.Channel]))
   | ManageTeamGet' (Projects.ProjectId, ProjectMembers.TeamVM, V.Vector ProjectMembers.ProjectMemberVM, [BotUtils.Channel], [BotUtils.Channel])
   | ManageTeamGetError (PageCtx (Projects.ProjectId, Text))
@@ -836,8 +975,6 @@ data ManageTeams
 instance ToHtml ManageTeams where
   toHtml (ManageTeamsGet (PageCtx bwconf (pid, members, slackChannels, discordChannels, teams))) = toHtml $ PageCtx bwconf $ manageTeamsPage pid members slackChannels discordChannels teams
   toHtml (ManageTeamsGet' (pid, members, slackChannels, discordChannels, teams)) = toHtml $ manageTeamsPage pid members slackChannels discordChannels teams
-  toHtml (ManageTeamsPostError _) = span_ [] ""
-  toHtml ManageTeamsDelete = toHtml ""
   toHtml (ManageTeamGet (PageCtx bwconf (pid, team, members, slackChannels, discordChannels))) = toHtml $ PageCtx bwconf $ teamPage pid team members slackChannels discordChannels
   toHtml (ManageTeamGet' (pid, team, members, slackChannels, discordChannels)) = toHtml $ teamPage pid team members slackChannels discordChannels
   toHtml (ManageTeamGetError (PageCtx bwconf (pid, message))) = toHtml $ PageCtx bwconf $ teamPageNF pid message
@@ -864,7 +1001,8 @@ manageTeamsPage pid projMembers channels discordChannels teams = do
   settingsSection_ do
     headerRow_ [class_ "max-w-2xl"] do
       settingsH2_ "Team"
-      teamModal pid Nothing projMembers channels discordChannels False $ span_ [class_ "btn btn-sm btn-primary gap-1.5 whitespace-nowrap"] $ do faSprite_ "plus" "regular" "w-3 h-3"; "New Team"
+      dialogTrigger_ "n-new-team-modal" [class_ "btn btn-sm btn-primary gap-1.5 whitespace-nowrap"] $ faSprite_ "plus" "regular" "w-3 h-3" >> "New Team"
+      teamModal pid Nothing projMembers channels discordChannels False
     div_ [class_ "max-w-2xl"] $ teamTabsHeader_ pid "teams" (V.length projMembers) (V.length teams)
 
     if V.null teams
@@ -892,7 +1030,7 @@ manageTeamsPage pid projMembers channels discordChannels teams = do
 nameCell :: Projects.ProjectId -> Text -> Text -> Text -> Bool -> Html ()
 nameCell pid name description handle isEveryone = do
   span_ [class_ "flex items-center gap-2 min-w-0"] do
-    a_ [href_ ("/p/" <> pid.toText <> "/manage_teams/" <> handle), class_ "font-medium text-textStrong hover:text-textBrand hover:underline underline-offset-2"] $ toHtml name
+    a_ [href_ (Links.urls.projects.teamGet pid handle Nothing), class_ "font-medium text-textStrong hover:text-textBrand hover:underline underline-offset-2"] $ toHtml name
     when isEveryone $ tonePill_ BrandBadge "Default"
     span_ [class_ "text-textWeak text-sm overflow-ellipsis truncate"] $ toHtml description
 
@@ -932,7 +1070,7 @@ teamGetH pid handle layoutM = do
               , pageActions =
                   if team.is_everyone
                     then Nothing
-                    else Just $ label_ [class_ "btn btn-sm gap-2", Lucid.for_ $ team.handle <> "-new-team-modal"] do
+                    else Just $ dialogTrigger_ (team.handle <> "-new-team-modal") [class_ "btn btn-sm gap-2"] do
                       faSprite_ "pen-to-square" "regular" "h-4 w-4"
                       "Edit"
               }
@@ -963,16 +1101,16 @@ teamPage pid team projMembers slackChannels discordChannels = do
           emptyState_ def{icon = Just icon, size = ESCompact} ("No " <> T.toLower title <> " linked") ""
   section_ [id_ "main-content", class_ "w-full py-8"] $ div_ [class_ "max-md:px-2 px-4 w-full"] do
     div_ [class_ "mb-6 flex items-center gap-3"] do
-      a_ [href_ ("/p/" <> pid.toText <> "/manage_teams"), class_ "text-iconNeutral hover:text-iconBrand"] $ faSprite_ "arrow-left" "regular" "h-4 w-4"
+      a_ [href_ (Links.urls.projects.teamsManageGet pid Nothing), class_ "text-iconNeutral hover:text-iconBrand"] $ faSprite_ "arrow-left" "regular" "h-4 w-4"
       h2_ [class_ "text-textStrong text-3xl font-semibold flex items-center gap-2"] do
         toHtml team.name
-        when isEveryone $ span_ [class_ "badge badge-primary"] "Default"
+        when isEveryone $ tonePill_ BrandBadge "Default"
     when isEveryone
       $ div_ [class_ "mb-6"]
       $ callout_ BrandBadge Nothing do
         "@everyone automatically includes all project members. "
         "Channels configured on the "
-        a_ [href_ ("/p/" <> pid.toText <> "/settings/integrations"), class_ "text-textBrand underline"] "Integrations page"
+        a_ [href_ (Links.urls.projects.integrationGet pid), class_ "text-textBrand underline"] "Integrations page"
         " are automatically included in @everyone."
     div_ [class_ "flex gap-4 h-full"] do
       div_ [class_ "w-4/12 space-y-4"] do
@@ -995,13 +1133,13 @@ teamPage pid team projMembers slackChannels discordChannels = do
             div_ [class_ "px-4 pt-3 pb-2"] do
               callout_ BrandBadge (Just "Test your notification setup") $ div_ [class_ "flex items-center justify-between gap-3"] do
                 "Sends a test alert to all configured channels"
-                renderInlineTestButton pid.toText Settings.TCAll (Just team.id) True hasAnyChannel
-              div_ [id_ $ "team-test-history-" <> team.id.toText, hxGet_ ("/p/" <> pid.toText <> "/settings/integrations/history"), hxTrigger_ "testSent from:body", hxSwap_ "innerHTML", class_ "mt-3"] mempty
+                renderInlineTestButton pid Settings.TCAll (Just team.id) True hasAnyChannel
+              div_ [id_ $ "team-test-history-" <> team.id.toText, hxGet_ (Links.urls.projects.notificationsTestHistoryGet pid), hxTrigger_ "testSent from:body", hxSwap_ "innerHTML", class_ "mt-3"] mempty
       div_ [class_ "flex-1 space-y-4"] do
-        lazySection_ "monitors-section" "bell" "Monitors" "Search monitors..." ("/p/" <> pid.toText <> "/monitors/alerts/team/" <> team.id.toText)
-        lazySection_ "dashboards-section" "chart-area" "Dashboards" "Search dashboards..." ("/p/" <> pid.toText <> "/dashboards/?teamId=" <> team.id.toText)
+        lazySection_ "monitors-section" "bell" "Monitors" "Search monitors..." ((Links.urls.monitors pid).teamAlertsGetH team.id)
+        lazySection_ "dashboards-section" "chart-area" "Dashboards" "Search dashboards..." (Links.urls.dashboardsGetList pid Nothing Nothing (Just team.id) Nothing Nothing Nothing def)
         lazySection_ "services-section" "server" "Services" "Search services..." ""
-    unless isEveryone $ teamModal pid (Just team) projMembers slackChannels discordChannels True mempty
+    unless isEveryone $ teamModal pid (Just team) projMembers slackChannels discordChannels True
 
 
 teamPageNF :: Projects.ProjectId -> Text -> Html ()
@@ -1013,7 +1151,7 @@ teamPageNF pid handle = do
 manageMembersGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders ManageMembers)
 manageMembersGetH pid = do
   (sess, project, bw) <- mkPageCtx pid
-  permission <- ProjectMembers.getUserPermission pid sess.user.id
+  permission <- ProjectMembers.getSessionPermission pid sess.user.id
   projMembers <- V.fromList <$> ProjectMembers.selectAllProjectMembers pid
   teamsCount <- length <$> ProjectMembers.getTeamsVM pid
   let bwconf = bw{pageTitle = "Team", isSettingsPage = True}
@@ -1034,19 +1172,16 @@ instance ToHtml ManageMembers where
 teamTabsHeader_ :: Projects.ProjectId -> Text -> Int -> Int -> Html ()
 teamTabsHeader_ pid active membersCount teamsCount = do
   let tab label key count = do
-        let url = "/p/" <> pid.toText <> (if key == "members" then "/manage_members" else "/manage_teams")
+        let url = if key == "members" then Links.urls.projects.membersManageGet pid else Links.urls.projects.teamsManageGet pid Nothing
         a_
-          [ class_ $ "flex items-center gap-2 a-tab border-b border-b-strokeWeak px-3 py-2 text-sm" <> (if active == key then " t-tab-active" else "")
-          , href_ url
-          , hxGet_ url
-          , hxTarget_ settingsContentTarget
-          , hxSelect_ settingsContentTarget
-          , hxSwap_ "outerHTML"
-          , hxPushUrl_ "true"
-          ]
+          ( [ class_ $ "flex items-center gap-2 a-tab border-b border-b-strokeWeak px-3 py-2 text-sm" <> (if active == key then " t-tab-active" else "")
+            , href_ url
+            ]
+              <> swapTarget_ (T.drop 1 settingsContentTarget) url
+          )
           do
             toHtml (label :: Text)
-            span_ [class_ "text-textDisabled text-xs font-normal"] $ toHtml $ show count
+            span_ [class_ "text-textDisabled text-xs font-normal"] $ toHtml $ fmtInt count
   div_ [class_ "justify-start items-start gap-4 flex mb-6 text-sm"] do
     tab "Members" "members" membersCount
     tab "Teams" "teams" teamsCount
@@ -1063,7 +1198,7 @@ manageMembersBody pid projMembers paymentPlan teamsCount permission =
       when (Projects.isFreeTier paymentPlan && V.length projMembers > 1)
         $ callout_ WarningBadge (Just "Free projects are limited to the project owner") "Additional team members are disabled and cannot access the project. Upgrade to enable team access."
 
-      form_ [class_ "space-y-6", hxPost_ $ "/p/" <> pid.toText <> "/manage_members", hxTarget_ settingsContentTarget, hxSwap_ "innerHTML", hxIndicator_ "#submitIndicator"] do
+      form_ [class_ "space-y-6", hxPost_ $ Links.urls.projects.membersManagePost pid Nothing, hxTarget_ settingsContentTarget, hxSwap_ "innerHTML", hxIndicator_ "#submitIndicator"] do
         when canManage $ div_ [class_ "space-y-2"] do
           label_ [class_ "text-sm font-medium text-textStrong block", Lucid.for_ "new-member-email"] "Invite new member"
           div_ [class_ "flex flex-wrap gap-2"] do
@@ -1077,7 +1212,7 @@ manageMembersBody pid projMembers paymentPlan teamsCount permission =
 
         div_ [class_ "space-y-3"] do
           headerRow_ [] do
-            h3_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ "Members (" <> show (V.length projMembers) <> ")"
+            h3_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ "Members (" <> fmtInt (V.length projMembers) <> ")"
             when (canManage && not (V.null projMembers)) $ button_
               [ class_ "btn btn-sm gap-1.5"
               , disabled_ "true"
@@ -1112,45 +1247,75 @@ memberRowWithStatus pid canManage idx prM = do
       when isDisabled $ tonePill_ WarningBadge "Disabled"
     div_ [class_ "flex items-center gap-2"] do
       select_ ([name_ "permissions", Aria.label_ ("Role for " <> email), class_ $ "select select-sm select-bordered text-sm" <> if isDisabled then " opacity-50" else ""] <> [disabled_ "" | not canManage]) $ roleOptions_ (Just $ display prM.permission)
-      when (canManage && not isOwner) $ button_ [class_ "btn btn-sm btn-ghost text-iconNeutral hover:text-iconError hover:bg-fillError-weak", Aria.label_ "Remove member", hxDelete_ $ "/p/" <> pid.toText <> "/manage_members/" <> memberId, hxTarget_ $ "#member-" <> memberId, hxSwap_ "outerHTML", hxConfirm_ "Remove this member from the project?"] $ faSprite_ "trash" "regular" "w-4 h-4"
+      when (canManage && not isOwner) $ button_ [class_ "btn btn-sm btn-ghost text-iconNeutral hover:text-iconError hover:bg-fillError-weak", Aria.label_ "Remove member", hxDelete_ $ Links.urls.projects.membersDeleteH pid prM.id, hxTarget_ $ "#member-" <> memberId, hxSwap_ "outerHTML", hxConfirm_ "Remove this member from the project?"] $ faSprite_ "trash" "regular" "w-4 h-4"
 
 
-deleteMemberH :: Projects.ProjectId -> ProjectMembers.ProjectMemberId -> ATAuthCtx (RespHeaders (Html ()))
-deleteMemberH pid memberId = do
+-- | The member's row is swapped for this empty body.
+data MemberRemoved = MemberRemoved
+  deriving stock (Eq, Generic, Show)
+  deriving (Outcome) via Says "Member removed" MemberRemoved
+
+
+data MemberRejection = MemberNotFound | CannotRemoveSelf
+  deriving stock (Eq, Show)
+
+
+instance Refusal MemberRejection where
+  refusalMessage = \case
+    MemberNotFound -> "Member not found"
+    CannotRemoveSelf -> "You cannot remove yourself"
+
+
+deleteMemberH :: Projects.ProjectId -> ProjectMembers.ProjectMemberId -> ATAuthCtx (ActionResult MemberRejection MemberRemoved)
+deleteMemberH pid memberId = act do
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   let currUserId = sess.persistentSession.userId
   projMembers <- ProjectMembers.selectActiveProjectMembers pid
   case find (\m -> m.id == memberId) projMembers of
-    Nothing -> toastError "Member not found" mempty
-    Just member | member.userId == currUserId -> toastError "You cannot remove yourself" mempty
+    Nothing -> pure $ Left MemberNotFound
+    Just member | member.userId == currUserId -> pure $ Left CannotRemoveSelf
     Just member -> do
       _ <- ProjectMembers.softDeleteProjectMembers (memberId :| [])
       Projects.logAuditS pid Projects.AEMemberRemoved sess $ Just $ AE.object ["removed_email" AE..= CI.original member.email]
-      addSuccessToast "Member removed" Nothing
-      addRespHeaders mempty
+      pure $ Right MemberRemoved
 
 
--- | Client-side redirect to @url@, or surface @msg@ as an error toast when absent.
-redirectOrToast :: Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-redirectOrToast msg = maybe (toastError msg mempty) \url -> redirectCS url >> addRespHeaders mempty
+-- | A billing provider page (portal or checkout) the browser is sent to.
+newtype BillingRedirect = BillingRedirect Text
+  deriving stock (Eq, Show)
 
 
-manageSubGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Html ()))
-manageSubGetH pid = do
-  (_, project) <- Projects.sessionAndProject pid
+instance Outcome BillingRedirect where outcomeRedirect (BillingRedirect url) = Just url
+
+
+data BillingRejection = PortalSessionFailed | CustomerIdMissing | SubscriptionIdMissing | NoActiveSubscription | CheckoutSessionFailed
+  deriving stock (Eq, Show)
+
+
+instance Refusal BillingRejection where
+  refusalMessage = \case
+    PortalSessionFailed -> "Failed to create billing portal"
+    CustomerIdMissing -> "Customer ID not found"
+    SubscriptionIdMissing -> "Subscription ID not found"
+    NoActiveSubscription -> "No active subscription"
+    CheckoutSessionFailed -> "Failed to create checkout session"
+
+
+manageSubGetH :: Projects.ProjectId -> ATAuthCtx (ActionResult BillingRejection BillingRedirect)
+manageSubGetH pid = act do
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
   case Projects.projectProvider project of
     Projects.StripeProvider ->
       case project.customerId <|> project.orderId of
         Just customerId | not (T.null customerId) -> do
-          Settings.createStripePortalSession envCfg.stripeSecretKey customerId (Settings.billingUrl envCfg pid)
-            >>= redirectOrToast "Failed to create billing portal"
-        _ -> toastError "Customer ID not found" mempty
+          maybeToRight PortalSessionFailed . fmap BillingRedirect <$> Settings.createStripePortalSession envCfg.stripeSecretKey customerId (Settings.billingUrl envCfg.hostUrl pid)
+        _ -> pure $ Left CustomerIdMissing
     Projects.LemonSqueezyProvider -> do
       sub <- maybe (pure Nothing) (lsGet @SubPortalDataVals envCfg.lemonSqueezyApiKey . ("https://api.lemonsqueezy.com/v1/subscriptions/" <>)) project.subId
-      redirectOrToast "Subscription ID not found" $ (.dataVal.attributes.urls.customerPortal) <$> sub
-    Projects.NoBillingProvider -> toastError "No active subscription" mempty
+      pure $ maybeToRight SubscriptionIdMissing $ BillingRedirect . (.dataVal.attributes.urls.customerPortal) <$> sub
+    Projects.NoBillingProvider -> pure $ Left NoActiveSubscription
 
 
 newtype StripeCheckoutForm = StripeCheckoutForm {plan :: Text}
@@ -1158,9 +1323,9 @@ newtype StripeCheckoutForm = StripeCheckoutForm {plan :: Text}
   deriving anyclass (FromForm)
 
 
-stripeCheckoutInitH :: Projects.ProjectId -> StripeCheckoutForm -> ATAuthCtx (RespHeaders (Html ()))
-stripeCheckoutInitH pid form = do
-  (sess, project) <- Projects.sessionAndProject pid
+stripeCheckoutInitH :: Projects.ProjectId -> StripeCheckoutForm -> ATAuthCtx (ActionResult BillingRejection BillingRedirect)
+stripeCheckoutInitH pid form = act do
+  (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
       lapsedSubId = guard (Projects.isFreeTier project.paymentPlan && Projects.projectProvider project == Projects.StripeProvider) *> mfilter (not . T.null) project.subId
@@ -1176,8 +1341,9 @@ stripeCheckoutInitH pid form = do
   -- Keyed to the buyer, not the project: people run several projects, and each one
   -- used to mint its own Stripe customer and hand out its own 30-day trial.
   billing <- Projects.userBilling sess.user.id
-  redirectOrToast "Failed to create checkout session"
-    =<< Settings.createStripeCheckoutSession
+  maybeToRight CheckoutSessionFailed
+    . fmap BillingRedirect
+    <$> Settings.createStripeCheckoutSession
       (not billing.hasSubscribedBefore)
       billing.stripeCustomerId
       debts
@@ -1236,8 +1402,9 @@ createProjectFormToModel :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Ma
 createProjectFormToModel pid subId firstSubItemId orderId paymentPlan CreateProjectForm{..} =
   Projects.CreateProject
     { id = pid
-    , weeklyNotif = isJust weeklyNotifs
-    , dailyNotif = isJust dailyNotifs
+    , -- Read once, when the weekly report routine is provisioned ('Issues.provisionReportRoutines').
+      weeklyNotif = True
+    , dailyNotif = False
     , endpointAlerts = isJust endpointAlerts
     , errorAlerts = isJust errorAlerts
     , ..
@@ -1263,14 +1430,14 @@ projectOnboardingH = do
     Nothing -> do
       pid <- UUIDId <$> UUID.genUUID
       _ <- Projects.insertProject Projects.CreateProject{id = pid, title = "Onboarding Project", description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
-      _ <- ProjectMembers.createEveryoneTeam pid sess.user.id
       projectKeyUUID <- UUID.genUUID
-      pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" $ ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
+      encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
+      pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeIngest encryptedKeyB64
       _ <- ProjectApiKeys.insertProjectApiKey pApiKey
       _ <- ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers pid sess.user.id ProjectMembers.PAdmin]
       Projects.logAuditS pid Projects.AEProjectCreated sess Nothing
       pure pid
-  pure $ addHeader ("/p/" <> pid.toText <> "/onboarding") $ PageCtx bwconf ""
+  pure $ addHeader (Links.urls.projects.onboading pid Nothing) $ PageCtx bwconf ""
 
 
 data CreateProjectResp = CreateProjectResp
@@ -1281,27 +1448,25 @@ data CreateProjectResp = CreateProjectResp
   , form :: CreateProjectForm
   , formError :: CreateProjectFormError
   , pro :: Projects.Project
+  , isAdmin :: Bool
   }
   deriving stock (Generic, Show)
 
 
 data CreateProject
   = CreateProject (PageCtx (Projects.PersistentSession, Projects.ProjectId, EnvConfig, Text, Bool, CreateProjectForm, CreateProjectFormError, Projects.Project))
-  | PostNoContent Text
   | ProjectPost CreateProjectResp
   deriving stock (Generic, Show)
 
 
 instance HasField "unwrapCreateProjectResp" CreateProject (Maybe CreateProjectResp) where
   getField (CreateProject _) = Nothing
-  getField (PostNoContent _) = Nothing
   getField (ProjectPost cpr) = Just cpr
 
 
 instance ToHtml CreateProject where
-  toHtml (CreateProject (PageCtx bwconf (_, pid, _, _, _, prf, _, _))) = toHtml $ PageCtx bwconf $ createProjectBody pid prf
-  toHtml (PostNoContent message) = span_ [] $ toHtml message
-  toHtml (ProjectPost cpr) = toHtml $ createProjectBody cpr.pid cpr.form
+  toHtml (CreateProject (PageCtx bwconf (_, pid, _, _, isAdmin, prf, _, _))) = toHtml $ PageCtx bwconf $ createProjectBody pid isAdmin prf
+  toHtml (ProjectPost cpr) = toHtml $ createProjectBody cpr.pid cpr.isAdmin cpr.form
   toHtmlRaw = toHtml
 
 
@@ -1317,35 +1482,45 @@ projectSettingsGetH pid = do
           , emails = []
           , permissions = []
           , timeZone = project.timeZone
-          , weeklyNotifs = onFlag project.weeklyNotif
-          , dailyNotifs = onFlag project.dailyNotif
           , errorAlerts = onFlag project.errorAlerts
           , endpointAlerts = onFlag project.endpointAlerts
+          , requireBoundPubsub = onFlag project.requireBoundPubsub
           }
 
   let bwconf = bw{pageTitle = "Project", isSettingsPage = True}
-  addRespHeaders $ CreateProject $ PageCtx bwconf (sess.persistentSession, pid, appCtx.config, project.paymentPlan, True, createProj, def @CreateProjectFormError, project)
+  isAdmin <- (== Just ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
+  addRespHeaders $ CreateProject $ PageCtx bwconf (sess.persistentSession, pid, appCtx.config, project.paymentPlan, isAdmin, createProj, def @CreateProjectFormError, project)
 
 
-deleteProjectGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
-deleteProjectGetH pid = do
+data ProjectDeleted = ProjectDeleted
+  deriving stock (Eq, Show)
+
+
+instance Outcome ProjectDeleted where
+  outcomeRedirect ProjectDeleted = Just "/"
+  outcomeToast ProjectDeleted = Just "Deleted Project successfully"
+
+
+data DemoProjectProtected = DemoProjectProtected
+  deriving stock (Eq, Generic, Show)
+  deriving (Refusal) via Says "Can't perform this action on the demo project" DemoProjectProtected
+
+
+deleteProjectGetH :: Projects.ProjectId -> ATAuthCtx (ActionResult DemoProjectProtected ProjectDeleted)
+deleteProjectGetH pid = act do
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   appCtx <- ask @AuthContext
   if isDemoAndNotSudo pid sess.user.isSudo
-    then addSuccessToast "Can't perform this action on the demo project" Nothing
+    then pure $ Left DemoProjectProtected
     else do
       -- Before the row goes away: a subscription left running on a deleted project
       -- keeps charging the customer, and their next signup opens a second one.
       whenJustM (Projects.projectById pid) $ Settings.cancelProjectSubscription appCtx.config
       apiKeys <- ProjectApiKeys.projectApiKeysByProjectId pid
-      _ <- Projects.deleteProject pid
+      Projects.deleteProject pid
       liftIO $ forM_ apiKeys \key -> Cache.insert appCtx.projectKeyCache key.keyPrefix Nothing
-      _ <- liftIO $ withResource appCtx.pool \conn ->
-        createJob conn "background_jobs" $ BackgroundJobs.DeletedProject pid
-      Projects.logAuditS pid Projects.AEProjectDeleted sess Nothing
-      addSuccessToast "Deleted Project successfully" Nothing
-      redirectCS "/"
-  addRespHeaders $ PostNoContent ""
+      BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.DeletedProject pid]
+      Right ProjectDeleted <$ Projects.logAuditS pid Projects.AEProjectDeleted sess Nothing
 
 
 createProjectPostH :: Projects.ProjectId -> CreateProjectForm -> ATAuthCtx (RespHeaders CreateProject)
@@ -1353,17 +1528,26 @@ createProjectPostH pid createP = do
   (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
   validationRes <- validateM createProjectFormV createP
+  -- Only an admin sees the key-binding toggle, so only an admin's save may change it.
+  isAdmin <- (== Just ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
   case validationRes of
-    Right cpe -> addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid appCtx.config "" createP cpe project)
-    Left cp -> processProjectPostForm cp pid
+    Right cpe -> addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid appCtx.config "" createP cpe project isAdmin)
+    Left cp -> processProjectPostForm isAdmin cp pid
 
 
 data SubAttributes = SubAttributes
   { firstSubscriptionItem :: Settings.FirstSubItem
   , productName :: Text
+  , status :: LSSubStatus
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake SubAttributes
+
+
+-- | Lemon Squeezy's subscription statuses; an unknown one fails the decode, so it never attaches.
+data LSSubStatus = LSOnTrial | LSActive | LSPaused | LSPastDue | LSUnpaid | LSCancelled | LSExpired
+  deriving stock (Eq, Read, Show)
+  deriving (AE.FromJSON) via WrappedEnumSC 'Nothing "LS" LSSubStatus
 
 
 newtype SubDataVals = SubDataVals {attributes :: SubAttributes}
@@ -1380,44 +1564,76 @@ data PricingUpdateForm = PricingUpdateForm
   deriving anyclass (Default, FromForm)
 
 
-pricingUpdateH :: Projects.ProjectId -> PricingUpdateForm -> ATAuthCtx (RespHeaders (Html ()))
-pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = do
-  (sess, project) <- Projects.sessionAndProject pid
+-- | Onboarding continues into the project; elsewhere the pricing modal closes.
+data PricingUpdated = PricingOnboarded Projects.ProjectId | PricingSaved
+  deriving stock (Eq, Show)
+
+
+instance Outcome PricingUpdated where
+  outcomeRedirect = \case
+    PricingOnboarded pid -> Just $ Links.urls.homeGet pid
+    PricingSaved -> Nothing
+  outcomeToast = \case
+    PricingOnboarded _ -> Nothing
+    PricingSaved -> Just "Pricing updated successfully"
+
+
+data PricingRejection = SubscriptionLookupFailed | SubscriptionBilledElsewhere | SubscriptionNotActive
+  deriving stock (Eq, Generic, Show)
+
+
+instance Refusal PricingRejection where
+  refusalMessage = \case
+    SubscriptionLookupFailed -> "Something went wrong while fetching subscription id"
+    SubscriptionBilledElsewhere -> "This subscription already belongs to another project"
+    SubscriptionNotActive -> "This subscription is no longer active"
+
+
+pricingUpdateH :: Projects.ProjectId -> PricingUpdateForm -> ATAuthCtx (ActionResult PricingRejection PricingUpdated)
+pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
+  (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PAdmin pid
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
       apiKey = envCfg.lemonSqueezyApiKey
       updatePricing name sid fid oid = do
         n <- Projects.updateProjectPricing pid (Projects.PlanName name) (Projects.SubId sid) (Projects.SubItemId fid) (Projects.OrderId oid)
         n <$ Projects.completeOnboardingStep pid (show Pricing)
-      handleOnboarding = when (Projects.isOnboarding project.paymentPlan) $ void $ liftIO $ withResource appCtx.pool \conn -> do
+      handleOnboarding = when (Projects.isOnboarding project.paymentPlan) do
         let fullName = sess.user.firstName <> " " <> sess.user.lastName
             foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
-        _ <- createJob conn "background_jobs" $ BackgroundJobs.SendDiscordData sess.user.id pid fullName [foundUsFrom] foundUsFrom
-        createJob conn "background_jobs" $ BackgroundJobs.SyncProjectContacts pid
+        BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.SendDiscordData sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
 
   let auditPlan name =
         Projects.logAuditS pid Projects.AEPlanChanged sess
           $ Just
           $ AE.object ["plan" AE..= name]
-  case plan of
+  written <- case plan of
     Just "Open Source" | envCfg.basicAuthEnabled -> do
       _ <- updatePricing "Open Source" "" "" ""
       auditPlan ("Open Source" :: Text)
       handleOnboarding
-      void $ ProjectMembers.activateAllMembers pid
+      Right () <$ ProjectMembers.activateAllMembers pid
     _ -> case orderIdM of
+      -- The order id comes from the form: it must be a number (it is spliced into the provider
+      -- URL), its subscription must still be live (a cancelled, expired or refunded order kept its
+      -- ids after the downgrade), and must not already pay for another project, or one admin could
+      -- meter their usage onto someone else's subscription.
+      Just orderId | T.null orderId || not (T.all isDigit orderId) -> pure $ Left SubscriptionLookupFailed
       Just orderId ->
         lsGet @[SubDataVals] apiKey ("https://api.lemonsqueezy.com/v1/orders/" <> orderId <> "/subscriptions") >>= \case
           Just sub | Just target <- viaNonEmpty head sub.dataVal -> do
             let subId = show target.attributes.firstSubscriptionItem.subscriptionId
                 firstSubId = show target.attributes.firstSubscriptionItem.id
                 productName = target.attributes.productName
-            _ <- updatePricing productName subId firstSubId orderId
-            auditPlan productName
-            handleOnboarding
-            void $ ProjectMembers.activateAllMembers pid
-            Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
-          _ -> addErrorToast "Something went wrong while fetching subscription id" Nothing
+            if target.attributes.status `notElem` [LSActive, LSOnTrial, LSPastDue]
+              then pure $ Left SubscriptionNotActive
+              else ifM (Projects.subItemBilledElsewhere pid firstSubId) (pure $ Left SubscriptionBilledElsewhere) do
+                _ <- updatePricing productName subId firstSubId orderId
+                auditPlan productName
+                handleOnboarding
+                void $ ProjectMembers.activateAllMembers pid
+                Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
+          _ -> pure $ Left SubscriptionLookupFailed
       Nothing -> do
         -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
         whenJustM (Projects.projectById pid) (Settings.cancelProjectSubscription envCfg)
@@ -1425,17 +1641,15 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = do
         auditPlan ("Free" :: Text)
         handleOnboarding
         void $ ProjectMembers.deactivateNonOwnerMembers pid
-        Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
-  if Projects.isOnboarding project.paymentPlan || isOnboarding == Just True
-    then redirectCS $ "/p/" <> pid.toText <> "/"
-    else do
-      addTriggerEvent "closeModal" ""
-      addSuccessToast "Pricing updated successfully" Nothing
-  addRespHeaders mempty
+        Right () <$ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+  forM written \() ->
+    if Projects.isOnboarding project.paymentPlan || isOnboarding == Just True
+      then pure $ PricingOnboarded pid
+      else PricingSaved <$ addTriggerEvent "closeModal" ""
 
 
-processProjectPostForm :: Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
-processProjectPostForm cpRaw pid = do
+processProjectPostForm :: Bool -> Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
+processProjectPostForm isAdmin cpRaw pid = do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
   (sess, project) <- Projects.sessionAndProject pid
@@ -1445,19 +1659,20 @@ processProjectPostForm cpRaw pid = do
     then addErrorToast "Can't perform this action on the demo project" Nothing
     else do
       _ <- Projects.updateProject (createProjectFormToModel pid project.subId project.firstSubItemId project.orderId project.paymentPlan cp)
+      when isAdmin $ Projects.setRequireBoundPubsub pid (isJust cp.requireBoundPubsub)
       Projects.logAuditS pid Projects.AEProjectUpdated sess Nothing
       addSuccessToast "Updated Project successfully" Nothing
-  addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid envCfg "" cp (def @CreateProjectFormError) project)
+  addRespHeaders $ ProjectPost (CreateProjectResp sess.persistentSession pid envCfg "" cp (def @CreateProjectFormError) project isAdmin)
 
 
-createProjectBody :: Projects.ProjectId -> CreateProjectForm -> Html ()
-createProjectBody pid cp = do
+createProjectBody :: Projects.ProjectId -> Bool -> CreateProjectForm -> Html ()
+createProjectBody pid isAdmin cp = do
   settingsSection_ do
     settingsH2_ "Project Settings"
 
     form_
       [ class_ "space-y-5 sm:space-y-8"
-      , hxPost_ $ "/p/update/" <> pid.toText
+      , hxPost_ $ Links.urls.projects.createPost pid
       , hxTarget_ settingsContentTarget
       , hxSwap_ "innerHTML"
       , id_ "createUpdateBodyForm"
@@ -1473,7 +1688,13 @@ createProjectBody pid cp = do
 
         -- Alert configuration
         div_ [class_ "border-t border-strokeWeak pt-1"]
-          $ alertConfiguration cp
+          $ alertConfiguration pid cp
+
+        when isAdmin
+          $ div_ [class_ "border-t border-strokeWeak pt-4"]
+          $ toggleRow_ "requireBoundPubsub" "Require API key on Pub/Sub messages" "Accept request logs published through Pub/Sub only when the message carries this project's API key. Turn on once every SDK sending to this project is updated."
+          $ name_ "requireBoundPubsub"
+          : [checked_ | isJust cp.requireBoundPubsub]
 
         -- Save button: muted until form is dirty
         div_ [class_ "flex justify-end pt-2"] do
@@ -1489,11 +1710,11 @@ createProjectBody pid cp = do
         div_ [class_ "min-w-0"] do
           h3_ [class_ "text-sm font-medium text-textStrong"] "Delete project"
           p_ [class_ "text-xs text-textWeak"] "Permanently remove this project and all associated data."
-      dangerAction_ "delete-project-modal" "trash" "Delete Project" "Delete project?" "This permanently removes the project and all associated data. This action cannot be undone." [hxDelete_ $ "/p/" <> pid.toText <> "/delete"] "Delete project"
+      dangerAction_ "delete-project-modal" "trash" "Delete Project" "Delete project?" "This permanently removes the project and all associated data. This action cannot be undone." [hxDelete_ $ Links.urls.projects.deleteGet pid] "Delete project"
 
 
-alertConfiguration :: CreateProjectForm -> Html ()
-alertConfiguration cp =
+alertConfiguration :: Projects.ProjectId -> CreateProjectForm -> Html ()
+alertConfiguration pid cp =
   div_ do
     div_ [class_ "flex items-center gap-2 mb-3"] do
       iconBadge_ IconXs NeutralBadge "bell"
@@ -1502,17 +1723,18 @@ alertConfiguration cp =
       $ forM_
         ( [ ("New endpoint alerts", "endpointAlerts", "Get notified when new API endpoints are detected", isJust cp.endpointAlerts)
           , ("Runtime error alerts", "errorAlerts", "Receive immediate notifications for system errors", isJust cp.errorAlerts)
-          , ("Weekly reports", "weeklyNotifs", "Get a summary of your project activity every week", isJust cp.weeklyNotifs)
-          , ("Daily reports", "dailyNotifs", "Receive daily summaries of your project metrics", isJust cp.dailyNotifs)
           ]
             :: [(Text, Text, Text, Bool)]
         )
         \(lbl, forId, descr, checked) -> div_ [class_ "py-3 first:pt-0 last:pb-0"] $ toggleRow_ forId lbl descr $ name_ forId : [checked_ | checked]
+    p_ [class_ "mt-3 text-sm text-textWeak"] do
+      "Weekly and daily reports are AI routines. "
+      a_ [href_ $ Links.urls.aiRoutinesGet pid, class_ "text-textBrand hover:underline"] "Manage report routines"
 
 
 -- Main Modal Component
-teamModal :: Projects.ProjectId -> Maybe ProjectMembers.TeamVM -> V.Vector ProjectMembers.ProjectMemberVM -> [BotUtils.Channel] -> [BotUtils.Channel] -> Bool -> Html () -> Html ()
-teamModal pid team projMembers slackChans discordChans isInTeamView trigger = do
+teamModal :: Projects.ProjectId -> Maybe ProjectMembers.TeamVM -> V.Vector ProjectMembers.ProjectMemberVM -> [BotUtils.Channel] -> [BotUtils.Channel] -> Bool -> Html ()
+teamModal pid team projMembers slackChans discordChans isInTeamView = do
   let encodeField f = encodeText $ maybe [] f team
       -- Tagify whitelists: members by user id and by email, channels by id.
       whiteList = encodeText $ (\x -> AE.object ["name" AE..= (x.first_name <> " " <> x.last_name), "email" AE..= x.email, "value" AE..= x.userId]) <$> projMembers
@@ -1530,20 +1752,19 @@ teamModal pid team projMembers slackChans discordChans isInTeamView trigger = do
       slackChannels = encodeField (.slack_channels)
       discordChannels = encodeField (.discord_channels)
       pagerdutyServicesTags = encodeField (.pagerduty_services)
-      field_ lbl fid attrs = formField_ FieldSm def lbl (mkId fid) False $ Just $ input_ $ [class_ "input w-full", type_ "text", id_ $ mkId fid, name_ fid] <> attrs
+      field_ lbl fid cfg = formField_ FieldSm cfg{inputId = Just (mkId fid), extraAttrs = required_ "true" : cfg.extraAttrs <> [disabled_ "" | isEveryoneTeam]} lbl fid False Nothing
 
-  modalWith_ modalId def{boxClass = "p-6 max-w-lg w-full"} (Just trigger) do
-    form_ [hxPost_ $ "/p/" <> pid.toText <> "/manage_teams?" <> if isInTeamView then "teamView=true" else "", hxExt_ "json-enc", hxVals_ [text|js:{teamMembers: window.getTagValues('#$prefix-team-members-input'), notifEmails: window.getTagValues('#$prefix-notif-emails-input'), slackChannels: window.getTagValues('#$prefix-slack-channels-input'), discordChannels: window.getTagValues('#$prefix-discord-channels-input'), pagerdutyServices: window.getTagValues('#$prefix-pagerduty-services-input'), phoneNumbers: []}|], hxSwap_ "none", class_ "flex flex-col gap-0 w-full"] do
+  nativeDialog_ modalId (if isJust team then "Edit Team" else "Create Team") "p-6 max-w-lg w-full" do
+    form_ [hxPost_ $ Links.urls.projects.teamsManagePost pid (guard isInTeamView $> "true"), hxExt_ "json-enc", hxVals_ [text|js:{teamMembers: window.getTagValues('#$prefix-team-members-input'), notifEmails: window.getTagValues('#$prefix-notif-emails-input'), slackChannels: window.getTagValues('#$prefix-slack-channels-input'), discordChannels: window.getTagValues('#$prefix-discord-channels-input'), pagerdutyServices: window.getTagValues('#$prefix-pagerduty-services-input'), phoneNumbers: []}|], hxSwap_ "none", class_ "flex flex-col gap-0 w-full"] do
       whenJust ((.id) <$> team) \tid -> input_ [type_ "hidden", name_ "teamId", value_ tid.toText]
-      h2_ [class_ "text-lg font-semibold text-textStrong"] $ toHtml (if isJust team then "Edit Team" else "Create Team" :: Text)
 
       div_ [class_ "flex-1 overflow-y-auto max-h-[60vh] mt-4 divide-y divide-strokeWeak"] do
         -- Details
         div_ [class_ "space-y-3 pb-4"] do
           div_ [class_ "grid grid-cols-2 gap-3"] do
-            field_ "Team Name" "teamName" $ [placeholder_ "e.g. Backend Team", value_ name, required_ "true"] <> [disabled_ "" | isEveryoneTeam]
-            field_ "Handle" "teamHandle" $ [placeholder_ "e.g. backend-team", value_ handle, required_ "true", pattern_ "^[a-z][a-z0-9\\-]*$"] <> [disabled_ "" | isEveryoneTeam]
-          formField_ FieldSm def "Description" (mkId "teamDescription") False $ Just $ textarea_ [class_ "textarea w-full min-h-12 resize-none text-sm leading-relaxed", id_ $ mkId "teamDescription", name_ "teamDescription", placeholder_ "What does this team do?"] $ toHtml description
+            field_ "Team Name" "teamName" def{placeholder = "e.g. Backend Team", value = name, extraAttrs = [autofocus_]}
+            field_ "Handle" "teamHandle" def{placeholder = "e.g. backend-team", value = handle, extraAttrs = [pattern_ "^[a-z][a-z0-9\\-]*$"]}
+          formField_ FieldSm def{inputType = "textarea", placeholder = "What does this team do?", value = description, inputId = Just (mkId "teamDescription"), extraAttrs = [class_ "min-h-12 resize-none"]} "Description" "teamDescription" False Nothing
 
         -- Members
         unless isEveryoneTeam
@@ -1561,7 +1782,7 @@ teamModal pid team projMembers slackChans discordChans isInTeamView trigger = do
           $ div_ [class_ "py-4"]
           $ callout_ BrandBadge Nothing do
             "The @everyone team automatically includes all project members. Use the "
-            a_ [href_ ("/p/" <> pid.toText <> "/settings/integrations"), class_ "text-textBrand underline"] "Integrations page"
+            a_ [href_ (Links.urls.projects.integrationGet pid), class_ "text-textBrand underline"] "Integrations page"
             " for project-wide channels."
 
         -- Notifications
@@ -1585,6 +1806,7 @@ teamModal pid team projMembers slackChans discordChans isInTeamView trigger = do
                   li_ "Add 'Events API v2' integration"
                   li_ "Copy the Integration Key"
 
-      formActionsModal_ modalId
-        $ button_ [class_ "btn btn-sm btn-primary", type_ "submit"]
-        $ toHtml (if isJust team then "Save Changes" else "Create Team" :: Text)
+      div_ [class_ "mt-3 flex justify-end gap-2"] do
+        button_ [type_ "button", class_ "btn btn-sm btn-ghost", [__|on click call (closest <dialog/>).close()|]] "Cancel"
+        button_ [class_ "btn btn-sm btn-primary", type_ "submit"]
+          $ toHtml (if isJust team then "Save Changes" else "Create Team" :: Text)

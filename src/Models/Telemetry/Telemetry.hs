@@ -21,6 +21,7 @@ module Models.Telemetry.Telemetry (
   traceIdOf,
   Trace (..),
   SeverityLevel (..),
+  parseSeverity,
   SpanStatus (..),
   SpanKind (..),
   AggregationTemporality (..),
@@ -52,7 +53,6 @@ module Models.Telemetry.Telemetry (
   getTraceDetailsForView,
   defaultTraceSpanPage,
   getEndpointTraceId,
-  countRowsSince,
   getMetricData,
   MetricExemplar (..),
   ExemplarPoint (..),
@@ -63,32 +63,32 @@ module Models.Telemetry.Telemetry (
   mintMetricIds,
   metricSeriesId,
   bulkInsertOtelLogsAndSpansTF,
+  TfWrite (..),
   insertAndHandOff,
   redactJSON,
   redactOtelSpan,
   ingestionRedactionPaths,
-  WriteTarget (..),
-  writeTargetFor,
   WriteFailure,
-  WriteFailureKind (..),
-  parseWriteFailureKind,
   writeFailureSummary,
   writeFailureDlqHeaders,
   writeBatchIdentity,
   PoisonMsg,
+  deadIdentityReason,
   BulkInsertResult (..),
   SilentUnderPersistError (..),
   unaccountedRows,
   retryHasqlWrite,
-  pgWriteBudgetMicros,
   tfWriteBudgetMicros,
   readBudgetMicros,
   handOffBatches,
   mintOtelLogIds,
   getMetricChartListData,
   getMetricCatalogPage,
+  getMetricCatalogResponse,
   getMetricGroups,
   MetricCatalogPage (..),
+  MetricCatalogMode (..),
+  MetricCatalogResponse (..),
   getMetricServiceNames,
   getMetricNames,
   projectsWithRecentMetrics,
@@ -96,11 +96,15 @@ module Models.Telemetry.Telemetry (
   SpanEvent (..),
   atMapText,
   atMapInt,
+  getNestedValue,
+  genAIMarker,
+  genAIFinishMarker,
   spanServiceName,
   spanAttr,
   mkSystemLog,
   insertSystemLog,
   generateSummary,
+  hostFromRawUrl,
   identityFields,
   rowIdentity,
   otelSpanColsSql,
@@ -119,21 +123,24 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as KEM
 import Data.Aeson.Types qualified as AET
+import Data.Bits (shiftL, (.&.), (.|.))
+import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
+import Data.Char (isAlphaNum)
 import Data.Default (Default (..))
 import Data.Effectful.Hasql (Hasql, retryTransientLoop)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Sleep (Sleep, monotonicMicros)
 import Data.HashMap.Strict qualified as HM
-import Data.List.Extra (lookup)
+import Data.List.Extra (chunksOf, lookup)
 import Data.List.NonEmpty qualified as NE
 import Data.Map qualified as Map
+import Data.OpenApi (ToSchema)
+import Data.Ord (clamp)
 import Data.Scientific qualified as Sci
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
-import Data.These (These (..))
-import Data.These qualified as These
 import Data.Time (UTCTime (..))
 import Data.Time.Clock (NominalDiffTime, addUTCTime, diffTimeToPicoseconds, diffUTCTime, nominalDay, picosecondsToDiffTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
@@ -152,11 +159,10 @@ import Effectful
 import Effectful.Concurrent (Concurrent)
 import Effectful.Concurrent.STM qualified as STM
 import Effectful.Exception (throwIO, trySync)
-import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled, labeled)
 import Effectful.Log (Log)
 import Effectful.Log qualified as LogContext
-import GHC.Records (HasField)
+import Effectful.Time qualified as Time
 import Hasql.Decoders qualified as D
 import Hasql.DynamicStatements.Snippet (Snippet, encoderAndParam, toPreparableStatement)
 import Hasql.Encoders qualified as E
@@ -168,22 +174,20 @@ import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (AesonText (..), DB, UUIDId (..), WrappedEnum (..), WrappedEnumSC (..), idFromText, unAesonTextMaybe)
 import Pkg.ErrorFingerprint qualified as EF
 import Pkg.ExtractionWorker qualified as EW
+import Pkg.GenAI qualified as GenAI
 import Pkg.Metrics qualified as Metrics
-import Pkg.UUID qualified as UUIDBytes
 import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import System.Tracing (forkWithCtx)
-import Text.Casing (fromAny, toKebab)
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue)
-import Web.HttpApiData (FromHttpApiData (..))
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow, usageCountableDays)
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
+import "cryptonite" Crypto.Hash qualified as Crypto
 
 
 -- $setup
 -- >>> import Data.Time (UTCTime (..), addUTCTime, fromGregorian, secondsToDiffTime)
 -- >>> import Data.Vector qualified as V
--- >>> data Flags = Flags {enablePostgresTelemetryWrites :: Bool, enableTimefusionWrites :: Bool}
 
 
 -- Helper function to get nested value from a map using dot notation
@@ -260,9 +264,23 @@ resourceServiceName = atMapText "service.name"
 
 
 data SeverityLevel = SLTrace | SLDebug | SLInfo | SLWarn | SLError | SLFatal
-  deriving (Bounded, Enum, Generic, Read, Show)
+  deriving (Bounded, Enum, Eq, Generic, Ord, Read, Show)
   deriving anyclass (NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "SL" SeverityLevel
+
+
+-- | Severity text, any case and SDK spelling, as (canonical text, level).
+--
+-- @attention@ is log-base's top level, which Monoscope's own server logs at; unmapped, those
+-- lines landed with no severity and never reached the issue pipeline.
+--
+-- >>> map parseSeverity ["warning", "CRITICAL", "Error", "verbose", "attention"]
+-- [Just ("WARN",SLWarn),Just ("FATAL",SLFatal),Just ("ERROR",SLError),Nothing,Just ("ERROR",SLError)]
+parseSeverity :: Text -> Maybe (Text, SeverityLevel)
+parseSeverity = (`Map.lookup` table) . T.toUpper
+  where
+    base = Map.fromList [(t, (t, sl)) | sl <- universe, let t = T.toUpper (display sl)]
+    table = base <> Map.mapMaybe (`Map.lookup` base) (Map.fromList [("WARNING", "WARN" :: Text), ("INFORMATION", "INFO"), ("CRITICAL", "FATAL"), ("ATTENTION", "ERROR")])
 
 
 data SpanStatus = SSOk | SSError | SSUnset
@@ -430,27 +448,56 @@ flushMetricCatalog (MetricCatalogBuffer ref) = upsertMetricMetadata . V.fromList
 
 
 -- | Rebuild recent catalog descriptors from durable raw points. This heals a
--- process crash or a failed buffered flush without replaying telemetry.
-reconcileMetricCatalog :: DB es => Eff es ()
-reconcileMetricCatalog =
-  Hasql.interpExecute_
-    [HI.sql|INSERT INTO otel_metrics_meta (
+-- process crash or a failed buffered flush without replaying telemetry. The points live in
+-- TimeFusion, the catalog in Postgres; projects deleted since keep points but get no row.
+reconcileMetricCatalog :: (DB es, Labeled "timefusion" Hasql :> es) => Eff es ()
+reconcileMetricCatalog = do
+  seen :: [CatalogSeen] <-
+    Hasql.withHasqlTimefusion
+      $ Hasql.interp
+        [HI.sql|SELECT project_id::text, metric_name, metric_type, metric_unit, MAX(metric_description),
+  COALESCE(resource___service___name, 'unknown'), COALESCE(scope_name, ''), MAX(scope_version),
+  MIN(ingested_at), MAX(ingested_at), MIN(timestamp), MAX(timestamp)
+FROM otel_metrics
+WHERE timestamp >= now() - interval '2 hours' AND ingested_at >= now() - interval '2 hours'
+GROUP BY project_id, metric_name, metric_type, metric_unit, COALESCE(resource___service___name, 'unknown'), COALESCE(scope_name, '')|]
+  -- 12 binds a row: chunks keep a busy catalog under Postgres's 65,535-parameter limit.
+  forM_ (chunksOf 2000 seen) \rows ->
+    Hasql.interpExecute_
+      $ [HI.sql|INSERT INTO otel_metrics_meta (
   project_id, metric_name, metric_type, metric_unit, metric_description,
   service_name, scope_name, scope_version,
   first_seen_at, last_seen_at, first_timestamp, last_timestamp
 )
-SELECT project_id::uuid, metric_name, metric_type, metric_unit, MAX(metric_description),
-  COALESCE(resource___service___name, 'unknown'), COALESCE(scope_name, ''), MAX(scope_version),
-  MIN(ingested_at), MAX(ingested_at), MIN(timestamp), MAX(timestamp)
-FROM otel_metrics
-WHERE ingested_at >= now() - interval '2 hours'
-GROUP BY project_id, metric_name, metric_type, metric_unit, COALESCE(resource___service___name, 'unknown'), COALESCE(scope_name, '')
+SELECT v.* FROM (VALUES |]
+      <> mconcat (intersperse [HI.sql|,|] [[HI.sql|(#{r.projectId}::uuid, #{r.name}, #{r.kind}, #{r.unit}, #{r.description}, #{r.service}, #{r.scope}, #{r.scopeVersion}, #{r.firstSeen}::timestamptz, #{r.lastSeen}::timestamptz, #{r.firstTs}::timestamptz, #{r.lastTs}::timestamptz)|] | r <- rows])
+      <> [HI.sql|) v (project_id, metric_name, metric_type, metric_unit, metric_description, service_name, scope_name, scope_version, first_seen_at, last_seen_at, first_timestamp, last_timestamp)
+WHERE EXISTS (SELECT 1 FROM projects.projects p WHERE p.id = v.project_id)
+ORDER BY v.project_id, v.metric_name, v.metric_type, v.metric_unit, v.service_name, v.scope_name
 ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
   metric_description = EXCLUDED.metric_description,
   scope_version = EXCLUDED.scope_version,
   last_seen_at = GREATEST(otel_metrics_meta.last_seen_at, EXCLUDED.last_seen_at),
   first_timestamp = LEAST(otel_metrics_meta.first_timestamp, EXCLUDED.first_timestamp),
   last_timestamp = GREATEST(otel_metrics_meta.last_timestamp, EXCLUDED.last_timestamp)|]
+
+
+data CatalogSeen = CatalogSeen
+  { projectId :: Text
+  , name :: Text
+  , kind :: Text
+  , unit :: Text
+  , description :: Maybe Text
+  , service :: Text
+  , scope :: Text
+  , scopeVersion :: Maybe Text
+  , firstSeen :: UTCTime
+  , lastSeen :: UTCTime
+  , firstTs :: UTCTime
+  , lastTs :: UTCTime
+  }
+  deriving stock (Generic)
+  deriving anyclass (HI.DecodeRow)
 
 
 data MetricValue
@@ -626,7 +673,7 @@ data MetricChartListData = MetricChartListData
   , metricLabels :: V.Vector Text
   }
   deriving (Generic, Show)
-  deriving anyclass (FromRow, HI.DecodeRow, NFData, ToRow)
+  deriving anyclass (AE.ToJSON, FromRow, HI.DecodeRow, NFData, ToRow, ToSchema)
 
 
 -- | Aggregate 'Trace' for a non-empty span batch; accessor parameters keep the
@@ -642,9 +689,9 @@ mkTrace trId startOf endOf svcOf ne =
 
 -- | Fetch a trace's spans once and return both the aggregate 'Trace' and the
 -- spans, so callers rendering the waterfall don't re-query the same trace.
-getTraceDetails :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Eff es (Maybe (Trace, [OtelLogsAndSpans]))
-getTraceDetails useTf pid trId tme now = do
-  spans <- getSpanRecordsByTraceId useTf pid trId tme now Nothing
+getTraceDetails :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Eff es (Maybe (Trace, [OtelLogsAndSpans]))
+getTraceDetails pid trId tme now = do
+  spans <- getSpanRecordsByTraceId pid trId tme now Nothing
   pure $ viaNonEmpty (\ne -> (mkTrace trId (.start_time) (.end_time) spanServiceName ne, toList ne)) spans
 
 
@@ -657,9 +704,9 @@ getTraceDetails useTf pid trId tme now = do
 -- past this page, so the caller can offer the next one. The 'Trace' aggregate
 -- (span count, duration, services) describes the page, not the whole trace —
 -- it is what the header reports, and the header reports what is on screen.
-getTraceDetailsForView :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es (Maybe (Trace, V.Vector SpanRecord, Bool))
-getTraceDetailsForView useTf pid trId tme now limitM = do
-  (rows, hasMore) <- getTraceRowsWith selectTraceSpanRows (.spanId) (.parentSpanId) useTf pid trId tme now limitM
+getTraceDetailsForView :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es (Maybe (Trace, V.Vector SpanRecord, Bool))
+getTraceDetailsForView pid trId tme now limitM = do
+  (rows, hasMore) <- getTraceRowsWith selectTraceSpanRows (.spanId) (.parentSpanId) pid trId tme now limitM
   pure $ viaNonEmpty (\ne -> (mkTrace trId (.startTime) (.endTime) (resourceServiceName . unAesonTextMaybe . (.resource)) ne, V.mapMaybe (traceSpanRecord trId) (V.fromList (toList ne)), hasMore)) rows
 
 
@@ -672,9 +719,9 @@ getTraceDetailsForView useTf pid trId tme now limitM = do
 -- TimeFusion, and a caller that forgot to wrap this read looked the row up in a
 -- Postgres table that is empty in production (share links and the events API
 -- both 404'd on rows that exist).
-otelRecordByProjectAndId :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UUID.UUID -> Eff es (Maybe OtelLogsAndSpans)
-otelRecordByProjectAndId useTf pid createdAt rdId =
-  Hasql.withHasqlTimefusion useTf
+otelRecordByProjectAndId :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UUID.UUID -> Eff es (Maybe OtelLogsAndSpans)
+otelRecordByProjectAndId pid createdAt rdId =
+  Hasql.withHasqlTimefusion
     $ Hasql.interpOne
     $ [HI.sql|SELECT |]
     <> otelSpanColsSql
@@ -795,8 +842,8 @@ defaultTraceSpanPage = 300
 --
 -- Parameterized by SELECT builder and id accessors so the full-record and
 -- overlay-projection row types share one implementation.
-getTraceRowsWith :: (DB es, HI.DecodeRow a, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es) => (Text -> UTCTime -> UTCTime -> HI.Sql -> HI.Sql) -> (a -> Maybe Text) -> (a -> Maybe Text) -> Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es ([a], Bool)
-getTraceRowsWith select spanIdOf parentIdOf useTf pid trId tme now limitM = Hasql.withHasqlTimefusion useTf do
+getTraceRowsWith :: (HI.DecodeRow a, Labeled "timefusion" Hasql :> es, Log :> es) => (Text -> UTCTime -> UTCTime -> HI.Sql -> HI.Sql) -> (a -> Maybe Text) -> (a -> Maybe Text) -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es ([a], Bool)
+getTraceRowsWith select spanIdOf parentIdOf pid trId tme now limitM = Hasql.withHasqlTimefusion do
   let baseT = fromMaybe now tme
       (start, end) = case tme of
         Nothing -> (addUTCTime (-(3 * 24 * 3600)) now, now)
@@ -835,18 +882,26 @@ selectPerfCandidates pid from to =
   (,)
     <$> Hasql.interp
       [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
-                      count(*)::bigint, sum(duration)::bigint, min(timestamp), max(resource___service___name), max(attributes___db___system___name)
+                      count(*)::bigint, sum(exec_ns)::bigint, min(timestamp), max(resource___service___name), max(attributes___db___system___name)
                ^{dbSpans} AND parent_id IS NOT NULL
                GROUP BY context___trace_id, parent_id, ^{normalizedQuery}
-               HAVING count(*) >= 5 AND sum(duration) >= 50000000
-               ORDER BY sum(duration) DESC LIMIT 50 |]
+               HAVING count(*) >= 5 AND sum(exec_ns) >= 50000000
+               ORDER BY sum(exec_ns) DESC LIMIT 50 |]
     <*> Hasql.interp
       [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
-                      1::bigint, duration, timestamp, resource___service___name, attributes___db___system___name
-               ^{dbSpans} AND duration > 1000000000
-               ORDER BY duration DESC LIMIT 50 |]
+                      1::bigint, exec_ns, timestamp, resource___service___name, attributes___db___system___name
+               ^{dbSpans} AND exec_ns > 1000000000
+               ORDER BY exec_ns DESC LIMIT 50 |]
   where
-    dbSpans = [HI.sql| FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND attributes___db___query___text IS NOT NULL AND context___trace_id IS NOT NULL |]
+    -- exec_ns: a DB span's own time, less what it queued for a pool connection, never below 0.
+    -- A cheap lookup stuck behind a busy pool is a capacity problem, not a slow query (#803).
+    dbSpans =
+      [HI.sql| FROM (SELECT context___trace_id, parent_id, attributes___db___query___summary, attributes___db___query___text, timestamp, resource___service___name, attributes___db___system___name,
+                            CASE WHEN own_ns > 0 THEN own_ns ELSE 0 END AS exec_ns
+                     FROM (SELECT *, duration - COALESCE((attributes->'db'->'client'->'connection'->>'wait_time')::float * 1e9, 0)::bigint AS own_ns
+                           FROM otel_logs_and_spans
+                           WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND attributes___db___query___text IS NOT NULL AND context___trace_id IS NOT NULL) own) spans
+               WHERE TRUE |]
     -- Literals out, so `WHERE id = 1` and `WHERE id = 2` group as one query. Both engines
     -- (Postgres, DataFusion) accept this regexp_replace form.
     normalizedQuery = [HI.sql|regexp_replace(regexp_replace(COALESCE(attributes___db___query___summary, attributes___db___query___text), '''[^'']*''', '?', 'g'), '[0-9]+', '?', 'g')|]
@@ -908,7 +963,7 @@ bursts at minCount window evs =
 -- (Sentry's "Recommended": a replay session, then a user, then a URL, newest first).
 data EventStep = Older | Newer | Recommended
   deriving stock (Eq, Read, Show)
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "" EventStep
+  deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "" EventStep
 
 
 -- | The traced event carrying @hashKey@ nearest to @from@ in one direction, within a
@@ -962,28 +1017,28 @@ adjacentHashEvent pid hashKey step from = case step of
         )
 
 
--- | First/recent trace_id for a (project, method, url_path). Window kept tight (7d) since
--- endpoint-anomaly issues are minutes-to-hours old; tie-broken by id for stable nav between
--- "First" and "Recent" page loads. We UNION ALL two index-friendly subqueries (one per
--- url-path source) instead of OR'ing them in a single WHERE, so each side can hit its own
--- expression index and avoid a 7d seq scan on otel_logs_and_spans.
-getEndpointTraceId :: DB es => Projects.ProjectId -> Text -> Text -> Bool -> UTCTime -> Eff es (Maybe (Text, UTCTime))
-getEndpointTraceId pid method urlPath isFirst now =
-  Hasql.interpOne
+-- | First/recent trace_id for a (project, method, url_path) within two hours of @anchor@ (the
+-- issue's creation for First, its last update for Recent). The anchor keeps it a narrow TF
+-- scan: a 7-day method + route search read ~6 GB per branch per issue page (#1046). Tie-broken
+-- by id for stable nav; one branch per url-path source so neither ORs across columns.
+getEndpointTraceId :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> Text -> Text -> Bool -> UTCTime -> Eff es (Maybe (Text, UTCTime))
+getEndpointTraceId pid method urlPath isFirst anchor =
+  Hasql.withHasqlTimefusion
+    $ Hasql.interpOne
     $ [HI.sql| SELECT context___trace_id, start_time FROM ( |]
     <> branch [HI.sql| attributes___url___path = #{urlPath} |]
     <> [HI.sql| UNION ALL |]
-    <> branch [HI.sql| attributes->'http'->>'route' = #{urlPath} |]
+    <> branch [HI.sql| attributes___http___route = #{urlPath} |]
     <> [HI.sql| ) c |]
     <> orderSql
     <> [HI.sql| LIMIT 1 |]
   where
-    windowStart = addUTCTime (-(7 * 24 * 3600)) now
+    (lo, hi) = (addUTCTime (-3600) anchor, addUTCTime 3600 anchor)
     orderSql = bool [HI.sql| ORDER BY start_time DESC, id DESC |] [HI.sql| ORDER BY start_time ASC, id ASC |] isFirst
     branch pathPred =
       [HI.sql| (SELECT context___trace_id, start_time, id FROM otel_logs_and_spans
                 WHERE project_id = #{pid.toText}
-                  AND timestamp BETWEEN #{windowStart} AND #{now}
+                  AND timestamp BETWEEN #{lo} AND #{hi}
                   AND attributes___http___request___method = #{method}
                   AND |]
         <> pathPred
@@ -998,7 +1053,7 @@ maxOrphanResolverHops :: Int
 maxOrphanResolverHops = 3
 
 
-resolveTraceOrphans :: (IOE :> es, Log :> es) => Projects.ProjectId -> Text -> ([Text] -> Eff es [a]) -> (a -> Maybe Text) -> (a -> Maybe Text) -> [a] -> Eff es [a]
+resolveTraceOrphans :: Log :> es => Projects.ProjectId -> Text -> ([Text] -> Eff es [a]) -> (a -> Maybe Text) -> (a -> Maybe Text) -> [a] -> Eff es [a]
 resolveTraceOrphans pid trId fetch spanIdOf parentIdOf initial = do
   -- Parent_ids referenced by some span in the batch but not present (and not empty).
   let missing rs = let present = S.fromList $ mapMaybe spanIdOf rs in ordNub [p | r <- rs, Just p <- [parentIdOf r], not (T.null p), not (S.member p present)]
@@ -1010,8 +1065,10 @@ resolveTraceOrphans pid trId fetch spanIdOf parentIdOf initial = do
               then pure acc
               else let acc' = acc <> extras in go acc' (hop + 1) (missing acc')
   resolved <- go initial 0 (missing initial)
+  -- Info, not attention: a producer that never exports the parent (an uninstrumented upstream,
+  -- the OTel demo's load generator) misses it on every view, and the waterfall already shows it.
   whenNotNull (missing resolved) \stillMissing ->
-    Log.logAttention "TRACE_ORPHAN_PARENTS_UNRESOLVED"
+    Log.logInfo "TRACE_ORPHAN_PARENTS_UNRESOLVED"
       $ AE.object
         [ "project_id" AE..= pid.toText
         , "trace_id" AE..= trId
@@ -1026,9 +1083,9 @@ resolveTraceOrphans pid trId fetch spanIdOf parentIdOf initial = do
 -- drawing the whole trace, so they should pass a limit generous enough to
 -- contain the span they are searching for — a render-sized page would silently
 -- anchor them on the first span instead.
-getSpanRecordsByTraceId :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es) => Bool -> Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es [OtelLogsAndSpans]
-getSpanRecordsByTraceId useTf pid trId tme now limitM =
-  fst <$> getTraceRowsWith selectOtelSpans (\r -> r.context >>= (.span_id)) (.parent_id) useTf pid trId tme now limitM
+getSpanRecordsByTraceId :: (Labeled "timefusion" Hasql :> es, Log :> es) => Projects.ProjectId -> Text -> Maybe UTCTime -> UTCTime -> Maybe Int -> Eff es [OtelLogsAndSpans]
+getSpanRecordsByTraceId pid trId tme now limitM =
+  fst <$> getTraceRowsWith selectOtelSpans (\r -> r.context >>= (.span_id)) (.parent_id) pid trId tme now limitM
 
 
 -- | How 'spanRecordInTrace' picks its span within the trace.
@@ -1070,12 +1127,12 @@ spanRecordInTrace pid trId (lo, hi) match =
 -- 'CatalogWithCounts' carries a **required** window, not @(Maybe, Maybe)@. It used to be
 -- optional and the filter was only emitted when the upper bound was present, so a caller
 -- with no time parameters — which is exactly what @/metrics?tab=datapoints@ was, since
--- 'Utils.parseTime' returns @(Nothing, Nothing)@ when given none — silently ran
+-- the old @Utils.parseTime@ returned @(Nothing, Nothing)@ when given none — silently ran
 -- @SELECT metric_name, COUNT(*) FROM otel_metrics WHERE project_id = ?@ across the project's
 -- entire history. On the demo project (~2.4M metric rows per hour) that never returned: the
 -- page hung until TimeFusion cancelled it with @57014 statement timeout@. Unbounded
 -- aggregates are also what has OOM-killed TimeFusion before, so the type still refuses one.
-data DataPointLoad = CatalogOnly | CatalogWithCounts Bool (UTCTime, UTCTime)
+data DataPointLoad = CatalogOnly | CatalogWithCounts (UTCTime, UTCTime)
 
 
 getDataPointsData :: (DB es, Labeled "timefusion" Hasql :> es) => DataPointLoad -> Projects.ProjectId -> Eff es [MetricDataPoint]
@@ -1088,9 +1145,9 @@ getDataPointsData load pid = do
     GROUP BY metric_name |]
   case load of
     CatalogOnly -> pure catalog
-    CatalogWithCounts useTimefusion (from, to) -> do
+    CatalogWithCounts (from, to) -> do
       counts :: V.Vector (Text, Int) <-
-        Hasql.withHasqlTimefusion useTimefusion
+        Hasql.withHasqlTimefusion
           $ Hasql.interp [HI.sql| SELECT metric_name, COUNT(*)::bigint FROM otel_metrics WHERE project_id = #{pid.toText} AND timestamp BETWEEN #{from} AND #{to} GROUP BY metric_name |]
       let countByName = Map.fromList $ V.toList counts
       pure $ fmap (\m -> m{dataPointsCount = Just $ Map.findWithDefault 0 m.metricName countByName}) catalog
@@ -1162,10 +1219,10 @@ data ExemplarScope = ExemplarsOfTrace Text | ExemplarsOfMetric Text
 -- stores agree. And an exemplar's own timestamp is not its row's — a cumulative
 -- histogram re-exports a weeks-old exemplar for every bucket it has not hit since
 -- — so the window is applied again to the parsed points, not just to @timestamp@.
-metricExemplars :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> ExemplarScope -> (UTCTime, UTCTime) -> Int -> Eff es [MetricExemplar]
-metricExemplars useTimefusion pid scope (lo, hi) limit = do
+metricExemplars :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> ExemplarScope -> (UTCTime, UTCTime) -> Int -> Eff es [MetricExemplar]
+metricExemplars pid scope (lo, hi) limit = do
   rows :: V.Vector (Text, Maybe Text, Text, AE.Value) <-
-    Hasql.withHasqlTimefusion useTimefusion
+    Hasql.withHasqlTimefusion
       $ Hasql.interp
       $ [HI.sql| SELECT metric_name, resource___service___name, metric_unit, exemplars
                  FROM otel_metrics
@@ -1188,11 +1245,22 @@ metricExemplars useTimefusion pid scope (lo, hi) limit = do
       ]
 
 
--- | Rows written to @tbl@ since @lastReported@. One function for both telemetry
--- tables so the two report counters can't drift in window or routing.
-countRowsSince :: (DB es, Labeled "timefusion" Hasql :> es) => HI.Sql -> Bool -> Projects.ProjectId -> UTCTime -> Eff es Int
-countRowsSince tbl useTimefusion pid lastReported =
-  Hasql.withHasqlTimefusion useTimefusion $ Hasql.interpScalar [HI.sql| SELECT count(*)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{lastReported}|]
+-- | The predicate for rows of @tbl@ RECEIVED in @(s, e]@. Usage is metered on
+-- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
+-- outside every window. Rows stored before TimeFusion stamped the column fall
+-- back to `timestamp`, as does a store that lacks the column, so this is safe to
+-- deploy first. The `timestamp` bounds only prune: an event is at most an hour
+-- past receipt ('Opentelemetry.OtlpServer.validTsOr') and retention deletes
+-- anything older than 'usageCountableDays'.
+receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
+receivedIn tbl = do
+  stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
+  pure \s e ->
+    let lo = addUTCTime (negate . fromInteger $ usageCountableDays * 86400) s
+        hi = addUTCTime 3600 e
+     in if stamped
+          then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e})) AND timestamp > #{lo} AND timestamp <= #{hi}|]
+          else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
@@ -1229,8 +1297,8 @@ dayWindows start end
 -- | Billable totals for a project over @(wStart, wEnd]@ — one per metered
 -- dimension. Single helper so ReportUsage stays a 1-call site instead of
 -- juggling a query per meter.
-getUsageTotals :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es Projects.UsageTotals
-getUsageTotals useTimefusion pid wStart wEnd = do
+getUsageTotals :: (DB es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es Projects.UsageTotals
+getUsageTotals pid wStart wEnd = do
   -- Both halves follow the read flag. The events query used to be hardcoded to
   -- Postgres while only metrics was routed, which was survivable until
   -- telemetry moved to TimeFusion and left `otel_logs_and_spans` empty here.
@@ -1241,9 +1309,10 @@ getUsageTotals useTimefusion pid wStart wEnd = do
   -- `wEnd` is the same instant the caller records as the window end. Without it
   -- the count ran to query time, so rows landing between the two were billed in
   -- this window and again in the next one, which starts at `wEnd`.
-  let tally tbl =
+  let tally tbl = do
+        received <- receivedIn tbl
         bimapF getSum getSum $ flip foldMapM (dayWindows wStart wEnd) \(s, e) ->
-          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion useTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND timestamp > #{s} AND timestamp <= #{e}|])
+          bimap Sum Sum . fromMaybe (0, 0) <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql| SELECT count(*)::bigint, COALESCE(SUM(message_size_bytes),0)::bigint FROM ^{tbl} WHERE project_id=#{pid.toText} AND ^{received s e}|])
   (eC, eB) <- tally [HI.sql|otel_logs_and_spans|]
   (mC, mB) <- tally [HI.sql|otel_metrics|]
   -- Replays are Postgres-only — projects.replay_sessions is the session index;
@@ -1307,9 +1376,8 @@ getMetricChartListData pid sourceM prefixM =
   Hasql.interp $ metricCatalogAggSql pid sourceM prefixM <> [HI.sql| SELECT * FROM catalog ORDER BY metric_name |]
 
 
--- | One page of active metrics, the full inactive tail, and the total active count — in a
--- single pass, because evaluating the catalogue aggregate is the expensive part and all
--- three answers come from it.
+-- | One activity-filtered page, optionally with the full inactive tail for the
+-- overview, and both the active and selected totals in a single catalogue pass.
 --
 -- The overview page renders 20 active metrics but used to read the entire catalogue to do
 -- it, then paginate in memory; on a project with 406 metrics that was the dominant cost of
@@ -1318,11 +1386,46 @@ data MetricCatalogPage = MetricCatalogPage
   { active :: V.Vector MetricChartListData
   , inactive :: V.Vector MetricChartListData
   , activeTotal :: Int
+  , pageTotal :: Int
   }
 
 
--- | One row of the tagged UNION below: a catalogue entry plus which side of the
--- active/inactive split it came from and the active total carried on every row.
+data MetricCatalogMode = ActivePage | ActivePageWithInactive | InactivePage
+  deriving stock (Eq)
+
+
+data MetricCatalogResponse = MetricCatalogResponse
+  { metrics :: V.Vector MetricChartListData
+  , total :: Int
+  , active :: Bool
+  , hasMore :: Bool
+  , activeSince :: UTCTime
+  , service :: Maybe Text
+  , search :: Maybe Text
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.ToJSON, ToSchema)
+
+
+getMetricCatalogResponse :: DB es => Projects.ProjectId -> Maybe Text -> Maybe Text -> UTCTime -> Int -> Int -> Bool -> Eff es MetricCatalogResponse
+getMetricCatalogResponse pid service search now requestedLimit requestedOffset active = do
+  let limit = clamp (1, 100) requestedLimit
+      offset = max 0 requestedOffset
+      cutoff = addUTCTime (-(7 * 24 * 3600)) now
+      selectedService = mfilter (`notElem` ["", "all"]) service
+      selectedSearch = mfilter (not . T.null) (T.strip <$> search)
+      pageAt = getMetricCatalogPage pid selectedService Nothing selectedSearch cutoff
+      selected page = if active then page.active else page.inactive
+      mode = if active then ActivePage else InactivePage
+  page <- pageAt limit offset mode
+  total <-
+    if offset > 0 && V.null (selected page)
+      then (.pageTotal) <$> pageAt 1 0 mode
+      else pure page.pageTotal
+  pure $ MetricCatalogResponse (selected page) total active (offset + V.length (selected page) < total) cutoff selectedService selectedSearch
+
+
+-- | One catalogue entry with its activity and totals carried on every row.
 data MetricCatalogRow = MetricCatalogRow
   { metricName :: Text
   , metricType :: Text
@@ -1332,15 +1435,17 @@ data MetricCatalogRow = MetricCatalogRow
   , metricLabels :: V.Vector Text
   , isActive :: Bool
   , activeTotal :: Int64
+  , pageTotal :: Int64
   }
   deriving (Generic)
   deriving anyclass (HI.DecodeRow)
 
 
--- @withInactive@ is False for scroll-in pages: the inactive list is only rendered on the
--- first page, so later pages must not carry it back.
-getMetricCatalogPage :: DB es => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> UTCTime -> Int -> Int -> Bool -> Eff es MetricCatalogPage
-getMetricCatalogPage pid sourceM prefixM queryM cutoff limit offset withInactive = do
+-- The overview's first page includes its inactive tail; API pages stay bounded.
+getMetricCatalogPage :: DB es => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> UTCTime -> Int -> Int -> MetricCatalogMode -> Eff es MetricCatalogPage
+getMetricCatalogPage pid sourceM prefixM queryM cutoff limit offset mode = do
+  let pageActive = mode /= InactivePage
+      withInactive = mode == ActivePageWithInactive
   -- Select names before expanding labels. Scroll requests only aggregate labels for
   -- their own page, rather than every metric in the project.
   rows <-
@@ -1355,18 +1460,19 @@ getMetricCatalogPage pid sourceM prefixM queryM cutoff limit offset withInactive
         MAX(metric_description) AS metric_description, MAX(last_seen_at) AS last_seen
       FROM scoped GROUP BY metric_name
     ), act AS (SELECT * FROM meta WHERE last_seen >= #{cutoff}),
-    page AS (SELECT * FROM act ORDER BY metric_name LIMIT #{limit} OFFSET #{offset}),
+    selected_page AS (SELECT * FROM meta WHERE (last_seen >= #{cutoff}) = #{pageActive}),
+    page AS (SELECT * FROM selected_page ORDER BY metric_name LIMIT #{limit} OFFSET #{offset}),
     labels AS (
       SELECT metric_name, ARRAY_AGG(DISTINCT label ORDER BY label) FILTER (WHERE label IS NOT NULL) AS labs
       FROM scoped JOIN (SELECT metric_name FROM page UNION ALL SELECT metric_name FROM meta WHERE #{withInactive} AND last_seen < #{cutoff}) selected USING (metric_name)
       LEFT JOIN LATERAL unnest(metric_labels) AS label ON TRUE GROUP BY metric_name
     )
     SELECT page.metric_name, metric_type, metric_unit, metric_description, last_seen,
-      COALESCE(labs, '{}'::text[]), TRUE, (SELECT COUNT(*)::int8 FROM act)
+      COALESCE(labs, '{}'::text[]), #{pageActive}, (SELECT COUNT(*)::int8 FROM act), (SELECT COUNT(*)::int8 FROM selected_page)
     FROM page LEFT JOIN labels USING (metric_name)
     UNION ALL
     SELECT metric_name, metric_type, metric_unit, metric_description, last_seen,
-      COALESCE(labs, '{}'::text[]), FALSE, (SELECT COUNT(*)::int8 FROM act)
+      COALESCE(labs, '{}'::text[]), FALSE, (SELECT COUNT(*)::int8 FROM act), (SELECT COUNT(*)::int8 FROM selected_page)
     FROM meta LEFT JOIN labels USING (metric_name) WHERE #{withInactive} AND last_seen < #{cutoff}
     ORDER BY 7 DESC, 1 |]
   let metric (r :: MetricCatalogRow) = MetricChartListData r.metricName r.metricType r.metricUnit r.metricDescription r.lastSeen r.metricLabels
@@ -1375,6 +1481,7 @@ getMetricCatalogPage pid sourceM prefixM queryM cutoff limit offset withInactive
       { active = V.fromList $ metric <$> filter (.isActive) rows
       , inactive = V.fromList $ metric <$> filter (not . (.isActive)) rows
       , activeTotal = maybe 0 (fromIntegral . (.activeTotal)) $ viaNonEmpty head rows
+      , pageTotal = maybe 0 (fromIntegral . (.pageTotal)) $ viaNonEmpty head rows
       }
   where
     selected = mfilter (`notElem` ["", "all"])
@@ -1410,6 +1517,12 @@ projectsWithRecentMetrics since =
   Hasql.interp [HI.sql| SELECT DISTINCT project_id FROM otel_metrics_meta WHERE last_seen_at >= #{since}|]
 
 
+-- | Extract the service name for a metric from OTLP resource attributes (nested or flat
+-- @service.name@, @container.name@, @compose_service@), grouping @system.*@ under @SYSTEM@.
+--
+-- >>> let ex n r = metricServiceNameFromResource n (AE.object r)
+-- >>> [ex "vaults3_requests_total" ["service" AE..= AE.object ["name" AE..= ("vaults3" :: Text)]], ex "http.server.duration" ["service.name" AE..= ("api" :: Text)], ex "container.cpu.utilization" ["container" AE..= AE.object ["name" AE..= ("frigate" :: Text)]], ex "container.memory.usage" ["compose_service" AE..= ("backend" :: Text)], ex "system.cpu.time" [], ex "custom.metric" []] :: [Text]
+-- ["vaults3","api","frigate","backend","SYSTEM","unknown"]
 metricServiceNameFromResource :: Text -> AE.Value -> Text
 metricServiceNameFromResource metricName resource =
   fromMaybe "unknown"
@@ -1473,65 +1586,9 @@ mintOtelLogIds :: V.Vector OtelLogsAndSpans -> V.Vector OtelLogsAndSpans
 mintOtelLogIds = V.map \r -> (r :: OtelLogsAndSpans){id = deterministicOtelId r}
 
 
--- | This = PG failed; That = TF failed; These = both. Both stores are mandatory
--- because dashboards still read from PG; any failure must reach the DLQ via
--- 'Pkg.Queue' — never silent-ack.
-type WriteFailure = These SomeException SomeException
-
-
--- | Which stores a (re)write should attempt. Live ingest writes both; DLQ
--- replay narrows to the leg that originally failed. PostgreSQL additionally
--- ignores conflicts once the event-identity unique index is activated; the
--- targeting remains useful because it avoids needless writes to the healthy leg.
-data WriteTarget = WriteBoth | WritePgOnly | WriteTfOnly
-  deriving stock (Eq, Ord, Show)
-
-
--- | Which leg(s) a DLQ'd batch failed on. Its kebab-cased constructor is the
--- @monoscope-write-failure@ header value a replay reads back.
---
--- >>> map writeFailureKindText [minBound .. maxBound]
--- ["pg-failed","tf-failed","both-failed"]
--- >>> map parseWriteFailureKind ["tf-failed", "pg-failed", "both-failed", "garbage"]
--- [Just TfFailed,Just PgFailed,Just BothFailed,Nothing]
-data WriteFailureKind = PgFailed | TfFailed | BothFailed
-  deriving stock (Bounded, Enum, Eq, Show)
-
-
-writeFailureKindText :: WriteFailureKind -> Text
-writeFailureKindText = toText . toKebab . fromAny . show
-
-
-parseWriteFailureKind :: Text -> Maybe WriteFailureKind
-parseWriteFailureKind = inverseMap writeFailureKindText
-
-
--- | Derive the write target from the PG/TF write flags and the failure a DLQ
--- replay carries. A failure marker is explicit replay intent (rewrite only the
--- leg that failed), so it is trusted as-is; otherwise the two flags decide.
--- Disabling PG (TF is the source of truth) yields TF-only ingest; both disabled
--- is a misconfig that falls back to WriteBoth rather than silently dropping data.
--- Takes the env by its two fields: 'System.Config' imports this module.
---
--- >>> let env pg tf = Flags {enablePostgresTelemetryWrites = pg, enableTimefusionWrites = tf}
--- >>> map (writeTargetFor (env True True)) [Just TfFailed, Just PgFailed, Just BothFailed, Nothing]
--- [WriteTfOnly,WritePgOnly,WriteBoth,WriteBoth]
--- >>> [writeTargetFor (env pg tf) Nothing | (pg, tf) <- [(True, False), (False, True), (False, False)]]
--- [WritePgOnly,WriteTfOnly,WriteBoth]
-writeTargetFor :: (HasField "enablePostgresTelemetryWrites" env Bool, HasField "enableTimefusionWrites" env Bool) => env -> Maybe WriteFailureKind -> WriteTarget
-writeTargetFor env = \case
-  Just TfFailed -> WriteTfOnly
-  Just PgFailed -> WritePgOnly
-  Just BothFailed -> byFlags
-  Nothing -> byFlags
-  where
-    byFlags = case (env.enablePostgresTelemetryWrites, env.enableTimefusionWrites) of
-      (True, False) -> WritePgOnly
-      (False, True) -> WriteTfOnly
-      (True, True) -> WriteBoth
-      -- Misconfig: prefer duplicate rows over dropping telemetry. Callers that
-      -- point both legs at the same store must not rely on this arm.
-      (False, False) -> WriteBoth
+-- | TimeFusion refused, timed out on, or silently under-persisted a batch. Any
+-- failure must reach the DLQ via 'Pkg.Queue' — never silent-ack.
+type WriteFailure = SomeException
 
 
 -- | A message that couldn't be parsed/converted. Callers MUST publish these to
@@ -1540,6 +1597,13 @@ writeTargetFor env = \case
 type PoisonMsg =
   (Text, ByteString, Text)
   -- ^ @(ackId, rawBytes, errorReason)@
+
+
+-- | Reason prefix for a payload whose every API key is unknown, revoked, or on a deleted
+-- project per a fresh database read. The one poison 'Pkg.Queue.retryDestination' drops
+-- (counted and logged) instead of parking once the retry tiers are exhausted.
+deadIdentityReason :: Text
+deadIdentityReason = "unknown api key"
 
 
 -- | Rows inserted by a single-side ('bulkInsertOtelLogsAndSpans') bulk write.
@@ -1580,24 +1644,32 @@ unaccountedRows submitted bir = max 0 (submitted - fromIntegral bir.rowsInserted
 
 
 writeFailureSummary :: WriteFailure -> Text
-writeFailureSummary = writeFailureKindText . These.these (const PgFailed) (const TfFailed) (\_ _ -> BothFailed)
+writeFailureSummary _ = "tf-failed"
 
 
--- | DLQ headers a replay tool reads to rewrite only the missing side(s) and
--- avoid duplicating rows on the successful side.
---
--- >>> let e = toException (SilentUnderPersistError "x" 1 1)
--- >>> let look h = [HM.lookup k (writeFailureDlqHeaders h) | k <- ["monoscope-write-failure", "monoscope-pg-succeeded", "monoscope-tf-succeeded"]]
--- >>> (look (This e), look (That e), look (These e e))
--- ([Just "pg-failed",Just "false",Just "true"],[Just "tf-failed",Just "true",Just "false"],[Just "both-failed",Just "false",Just "false"])
+-- | DLQ headers a replay reads; the batch is rewritten whole.
 writeFailureDlqHeaders :: WriteFailure -> HM.HashMap Text Text
-writeFailureDlqHeaders wf =
-  let (pgOk, tfOk) = These.these (const ("false", "true")) (const ("true", "false")) (\_ _ -> ("false", "false")) wf
-   in HM.fromList
-        [ ("monoscope-write-failure", writeFailureSummary wf)
-        , ("monoscope-pg-succeeded", pgOk)
-        , ("monoscope-tf-succeeded", tfOk)
-        ]
+writeFailureDlqHeaders wf = one ("monoscope-write-failure", writeFailureSummary wf)
+
+
+-- | UUID v5 with a byte-string name. The uuid package's list API unpacks and
+-- repacks the entire name; metric series names can contain large JSON values.
+-- SHA1 supplies 20 bytes; UUID v5 uses the first 16, with its version and variant.
+--
+-- >>> import Data.UUID.V5 qualified as V5
+-- >>> import Data.ByteString qualified as BS
+-- >>> map (\s -> generateNamedV5 V5.namespaceDNS s == V5.generateNamed V5.namespaceDNS (BS.unpack s)) ["", "www.widgets.com", "a\NULb"]
+-- [True,True,True]
+generateNamedV5 :: UUID.UUID -> ByteString -> UUID.UUID
+generateNamedV5 namespace name =
+  UUID.fromWords
+    (wordAt 0)
+    ((wordAt 4 .&. 0xffff0fff) .|. 0x5000)
+    ((wordAt 8 .&. 0x3fffffff) .|. 0x80000000)
+    (wordAt 12)
+  where
+    digest = BA.convert (Crypto.hash (toStrict (UUID.toByteString namespace) <> name) :: Crypto.Digest Crypto.SHA1)
+    wordAt offset = BS.foldl' (\word byte -> shiftL word 8 .|. fromIntegral byte) 0 (BS.take 4 $ BS.drop offset digest)
 
 
 -- | Correlate the multiset of submitted logical row keys. This is not a payload
@@ -1612,7 +1684,7 @@ writeFailureDlqHeaders wf =
 -- [True,True]
 writeBatchIdentity :: Text -> V.Vector (Text, UTCTime, Text) -> UUID.UUID
 writeBatchIdentity table keys =
-  UUIDBytes.generateNamedV5 otelIdNamespace
+  generateNamedV5 otelIdNamespace
     $ toStrict
     $ AE.encode ("write-batch-v1" :: Text, table, sort [(project, roundUTCToMicros time, rowId) | (project, time, rowId) <- V.toList keys])
 
@@ -1622,13 +1694,11 @@ withWriteBatch table keys =
   LogContext.localData ["write.batch_id" AE..= writeBatchIdentity table keys, "write.table" AE..= table, "record_count" AE..= V.length keys]
 
 
--- | Write-retry deadlines (µs). 'dualWrite' waits for both legs, so both are
--- deadlines: slow failures (30s pool-acquisition timeouts) stop too, and a batch
--- stays under 'Pkg.Queue.stallTicks'. TimeFusion's outlasts a whole deploy (45s
--- on 2026-10-13, which dead-lettered a 41.3s budget) 4x; PostgreSQL keeps ~10
--- fast attempts.
-pgWriteBudgetMicros, tfWriteBudgetMicros :: Int
-(pgWriteBudgetMicros, tfWriteBudgetMicros) = (25_000_000, 180_000_000)
+-- | Write-retry deadline (µs). Slow failures (30s pool-acquisition timeouts) stop
+-- too, so a batch stays under 'Pkg.Queue.stallTicks'; it outlasts a whole deploy
+-- (45s on 2026-10-13, which dead-lettered a 41.3s budget) 4x.
+tfWriteBudgetMicros :: Int
+tfWriteBudgetMicros = 180_000_000
 
 
 -- | Retry a Hasql write within @budgetMicros@ on transient errors with exponential
@@ -1675,138 +1745,72 @@ readBudgetMicros :: Int
 readBudgetMicros = 2_000_000
 
 
--- | Dual-write to PG + TimeFusion concurrently. Both stores are mandatory.
--- Returns 'Left WriteFailure' when a leg exhausts its transient-retry budget or
--- acks but silently under-persists ('unaccountedRows'); the whole batch is then
--- DLQ'd as a unit. 'Right ()' = every row landed on every required leg. There
--- is no per-row isolation: after upfront NUL-scrubbing + id validation a
--- single-row failure can't occur, and if one ever did it's a systemic bug to
--- surface loudly, not silently drop one row for.
+-- | Write to TimeFusion. Returns 'Left WriteFailure' when the write exhausts its
+-- transient-retry budget or acks but silently under-persists ('unaccountedRows');
+-- the whole batch is then DLQ'd as a unit. There is no per-row isolation: after
+-- upfront NUL-scrubbing + id validation a single-row failure can't occur, and if
+-- one ever did it's a systemic bug to surface loudly, not silently drop one row for.
 bulkInsertOtelLogsAndSpansTF
-  :: ( Hasql :> es
-     , IOE :> es
-     , Ki.StructuredConcurrency :> es
-     , Labeled "timefusion" Hasql :> es
-     , Log :> es
-     , Sleep :> es
-     )
-  => Bool
-  -- ^ @tfPgTypes@: the TF leg casts id/JSON to native uuid/jsonb (a Postgres-backed
-  -- TF, e.g. tests). Prod's real TimeFusion passes 'False' (bare text → Variant).
-  -> WriteTarget
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> V.Vector OtelLogsAndSpans
   -> Eff es (Either WriteFailure ())
-bulkInsertOtelLogsAndSpansTF tfPgTypes target records = withWriteBatch "otel_logs_and_spans" ((\r -> (r.project_id, r.timestamp, r.id)) <$> records) do
-  Log.logTrace "bulkInsertOtelLogsAndSpansTF called"
-    $ AE.object ["write_target" AE..= show @Text target]
-  -- Single-leg replay: only the store that originally failed is rewritten, so
-  -- the durable leg keeps its single copy. Pg casts to native uuid/jsonb; real
-  -- Tf leaves bare text (Variant coercion), while a Postgres-backed Tf casts too.
-  fst
-    <$> dualWrite
-      (V.length records)
-      target
-      (bulkInsertOtelLogsAndSpans True records)
-      (labeled @"timefusion" @Hasql $ bulkInsertOtelLogsAndSpans tfPgTypes records)
+bulkInsertOtelLogsAndSpansTF tf records = do
+  now <- Time.currentTime
+  withWriteBatch "otel_logs_and_spans" ((\r -> (r.project_id, r.timestamp, r.id)) <$> records)
+    $ fst
+    <$> persist (V.length records) (labeled @"timefusion" @Hasql $ bulkInsertOtelLogsAndSpans tf.pgTypes (now <$ guard tf.stampsReceipt) records)
 
 
--- | Shared dual-write engine: run the PG/TF legs per 'WriteTarget' (concurrently
--- for 'WriteBoth'), classify the results — logging failed legs — and cross-check
--- persistence: a store that reported success but persisted fewer rows than
--- submitted silently dropped data ('unaccountedRows'). That converts to a
--- 'WriteFailure' so Pkg.Queue DLQs the batch instead of acking it; without this
--- a TuplesOk-swallow / accept-but-drop reads as a clean success and the rows are
--- lost with no trace (the 2026-06-12 TF-only gap). The returned Bool reports
--- whether at least one leg fully persisted the batch (for best-effort follow-on
--- work like the metrics catalog).
-dualWrite
-  :: (IOE :> es, Ki.StructuredConcurrency :> es, Log :> es, Sleep :> es)
-  => Int
-  -- ^ submitted row count
-  -> WriteTarget
-  -> Eff es BulkInsertResult
-  -- ^ pg write action (throws on failure; retried via 'retryHasqlWrite')
-  -> Eff es BulkInsertResult
-  -- ^ tf write action
-  -> Eff es (Either WriteFailure (), Bool)
-dualWrite submitted target writePg writeTf = do
+-- | How rows are written to TimeFusion. @pgTypes@: cast id/JSON to native
+-- uuid/jsonb (a Postgres-backed TF); prod's real TimeFusion takes bare text →
+-- Variant. @stampsReceipt@: the store has @otel_logs_and_spans.ingested_at@, so
+-- writes carry the receive time usage is metered on (TimeFusion fills it when
+-- absent, on its own clock).
+data TfWrite = TfWrite {pgTypes :: Bool, stampsReceipt :: Bool}
+
+
+-- | Run a TimeFusion write and cross-check persistence: a store that reported
+-- success but persisted fewer rows than submitted silently dropped data
+-- ('unaccountedRows'). That converts to a 'WriteFailure' so Pkg.Queue DLQs the
+-- batch instead of acking it; without this a TuplesOk-swallow / accept-but-drop
+-- reads as a clean success and the rows are lost with no trace (the 2026-06-12
+-- gap). The Bool reports whether the batch fully persisted (for best-effort
+-- follow-on work like the metrics catalog).
+persist :: (IOE :> es, Log :> es, Sleep :> es) => Int -> Eff es BulkInsertResult -> Eff es (Either WriteFailure (), Bool)
+persist submitted write = do
   started <- monotonicMicros
-  result <- case target of
-    WriteBoth -> Ki.scoped \scope -> do
-      pgThread <- forkWithCtx scope $ retryHasqlWrite pgWriteBudgetMicros "pg" writePg
-      tfThread <- forkWithCtx scope $ retryHasqlWrite tfWriteBudgetMicros "tf" writeTf
-      (pgRes, tfRes) <- Ki.atomically $ (,) <$> Ki.await pgThread <*> Ki.await tfThread
-      (,fullyPersisted pgRes || fullyPersisted tfRes) <$> classify pgRes tfRes
-    WritePgOnly -> singleLeg "pg" This (,0) =<< retryHasqlWrite pgWriteBudgetMicros "pg" writePg
-    WriteTfOnly -> singleLeg "tf" That (0,) =<< retryHasqlWrite tfWriteBudgetMicros "tf" writeTf
-  when (isRight $ fst result) do
-    elapsed <- subtract started <$> monotonicMicros
-    Log.logInfo "telemetry.write_acknowledged" (AE.object ["write_target" AE..= show @Text target, "elapsed_us" AE..= elapsed])
-  pure result
-  where
-    lostOf = unaccountedRows submitted
-    fullyPersisted = either (const False) ((== 0) . lostOf)
-    -- Log a failed leg and yield the matching 'WriteFailure'.
-    logFail name kvs wf = Log.logAttention name (AE.object (("record_count" AE..= submitted) : kvs)) $> Left wf
-    -- Classify one store's result; @side@ is 'This'/'That' for the written leg,
-    -- @losts@ places the under-persist count on that leg ((l,0) for pg, (0,l) for tf).
-    singleLeg store side losts = \case
-      Right bir
-        | lost <- lostOf bir, lost > 0 -> (,False) <$> underPersist (losts lost)
-        | otherwise -> pure (Right (), True)
-      Left e -> (,False) <$> logFail (T.toUpper store <> "_WRITE_FAILED") ["error" AE..= show @Text e] (side e)
-    classify (Right pgBir) (Right tfBir) = case (lostOf pgBir, lostOf tfBir) of
-      (0, 0) -> pure (Right ())
-      losts -> underPersist losts
-    classify (Left ePg) (Right _) = logFail "PG_WRITE_FAILED" ["error" AE..= show @Text ePg] (This ePg)
-    classify (Right _) (Left eTf) = logFail "TF_WRITE_FAILED" ["error" AE..= show @Text eTf] (That eTf)
-    classify (Left ePg) (Left eTf) =
-      logFail "BOTH_WRITES_FAILED" ["pg_error" AE..= show @Text ePg, "tf_error" AE..= show @Text eTf] (These ePg eTf)
-
-    -- Build the Left WriteFailure for a detected silent under-persist. A side
-    -- with lost == 0 is healthy and dropped from the These.
-    underPersist (pgLost, tfLost) = do
-      let mkErr store lost = toException (SilentUnderPersistError store lost submitted)
-      Log.logAttention "WRITE_UNDERPERSIST_DETECTED"
-        $ AE.object ["record_count" AE..= submitted, "pg_lost" AE..= pgLost, "tf_lost" AE..= tfLost]
-      pure . Left $ case (pgLost > 0, tfLost > 0) of
-        (True, True) -> These (mkErr "pg" pgLost) (mkErr "tf" tfLost)
-        (False, True) -> That (mkErr "tf" tfLost)
-        _ -> This (mkErr "pg" pgLost)
+  retryHasqlWrite tfWriteBudgetMicros "tf" write >>= \case
+    Left e -> Log.logAttention "TF_WRITE_FAILED" (AE.object ["record_count" AE..= submitted, "error" AE..= show @Text e]) $> (Left e, False)
+    Right bir
+      | lost <- unaccountedRows submitted bir
+      , lost > 0 -> do
+          Log.logAttention "WRITE_UNDERPERSIST_DETECTED" $ AE.object ["record_count" AE..= submitted, "tf_lost" AE..= lost]
+          pure (Left $ toException $ SilentUnderPersistError "tf" lost submitted, False)
+      | otherwise -> do
+          elapsed <- subtract started <$> monotonicMicros
+          Log.logInfo "telemetry.write_acknowledged" (AE.object ["elapsed_us" AE..= elapsed])
+          pure (Right (), True)
 
 
--- | Persist `records` to Postgres (+TimeFusion when enabled) and hand each
--- per-project sub-batch to the in-process extraction worker. Every ingestion
--- call site (Pub/Sub, Kafka, OTLP gRPC) routes through this helper so the
--- eager-track derivation pipeline kicks off as soon as the rows land in
--- storage. A drop from `submitBatch` is non-fatal: the row is durable in both
--- stores, `processed_at` stays NULL, and the hourly `SafetyNetReprocess` job
--- re-submits it on the next tick.
+-- | Persist `records` to TimeFusion and hand each per-project sub-batch to the
+-- in-process extraction worker. Every ingestion call site (Pub/Sub, Kafka, OTLP
+-- gRPC) routes through this helper so the eager-track derivation pipeline kicks
+-- off as soon as the rows land in storage.
 insertAndHandOff
-  :: ( Hasql :> es
-     , IOE :> es
-     , Ki.StructuredConcurrency :> es
-     , Labeled "timefusion" Hasql :> es
-     , Log :> es
-     , Sleep :> es
-     )
-  => Bool
-  -- ^ @tfPgTypes@ (see 'bulkInsertOtelLogsAndSpansTF'): cast the TF leg to native
-  -- uuid/jsonb (Postgres-backed TF). Prod real TimeFusion passes 'False'.
-  -> WriteTarget
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> EW.WorkerState OtelLogsAndSpans
-  -- ^ NB: returns 'Left WriteFailure' if either store failed. Hand-off to the
-  -- extraction worker only happens on full success; a failed batch goes to DLQ.
+  -- ^ NB: returns 'Left WriteFailure' if the write failed. Hand-off to the
+  -- extraction worker only happens on success; a failed batch goes to DLQ.
   -> HM.HashMap Projects.ProjectId Projects.ProjectCache
   -> V.Vector OtelLogsAndSpans
   -> Eff es (Either WriteFailure ())
-insertAndHandOff tfPgTypes target worker caches records
+insertAndHandOff tf worker caches records
   | V.null records = pure (Right ())
   | otherwise = do
       let cleanRecords = V.map redactOtelSpan records
-      res <- bulkInsertOtelLogsAndSpansTF tfPgTypes target cleanRecords
-      -- Hand-off only when every row landed on every required store; a
-      -- failed batch stays Left → DLQ.
+      res <- bulkInsertOtelLogsAndSpansTF tf cleanRecords
       when (isRight res) $ handOffBatches worker caches cleanRecords
       pure res
 
@@ -1907,12 +1911,12 @@ handOffBatches worker caches records = do
 -- 0x1F-joined and are rebuilt with @string_to_array(_, chr(31))@.
 -- @usePgTypes@: 'True' for PostgreSQL/TimescaleDB (cast id/JSON to
 -- uuid/jsonb), 'False' for TimeFusion (bare text→Variant). See 'insertUnnestStmt'.
-bulkInsertOtelLogsAndSpans :: (DB es, IOE :> es, Log :> es) => Bool -> V.Vector OtelLogsAndSpans -> Eff es BulkInsertResult
-bulkInsertOtelLogsAndSpans usePgTypes records
+bulkInsertOtelLogsAndSpans :: (DB es, Log :> es) => Bool -> Maybe UTCTime -> V.Vector OtelLogsAndSpans -> Eff es BulkInsertResult
+bulkInsertOtelLogsAndSpans usePgTypes receipt records
   | V.null records = pure mempty
   | otherwise = do
       rows <- V.mapM mkOtelRow records
-      n <- Hasql.use $ HSession.statement () (insertUnnestStmt usePgTypes rows)
+      n <- Hasql.use $ HSession.statement () (insertUnnestStmt usePgTypes receipt rows)
       pure (BulkInsertResult n)
 
 
@@ -1925,8 +1929,8 @@ bulkInsertOtelLogsAndSpans usePgTypes records
 -- SELECT — pass 'True'. TimeFusion rejects those OIDs and instead coerces bare
 -- text→Variant (VariantInsertRewriter) — pass 'False'. The array bind params are
 -- identical either way; only these columns' SELECT projection differs.
-insertUnnestStmt :: Bool -> V.Vector OtelRow -> Statement () Int64
-insertUnnestStmt = unnestInsert "otel_logs_and_spans" otelColumns " ON CONFLICT DO NOTHING"
+insertUnnestStmt :: Bool -> Maybe UTCTime -> V.Vector OtelRow -> Statement () Int64
+insertUnnestStmt usePgTypes receipt = unnestInsert "otel_logs_and_spans" (otelColumns <> [tsColumn "ingested_at" (const receipt) | isJust receipt]) " ON CONFLICT DO NOTHING" usePgTypes
 
 
 -- | The single INSERT…SELECT…unnest statement for a table, built from its
@@ -2025,6 +2029,13 @@ column nm proj =
 -- *truncates*, so an un-rounded sub-µs value lands exactly 1µs apart across
 -- engines. Quantizing here keeps the wire text ≤6 fractional digits so both
 -- parse an identical value (parity plan: end_time sub-µs divergence).
+--
+-- >>> import "monoscope" Opentelemetry.OtlpServer (nanosecondsToUTC)
+-- >>> let wire ns = toText . iso8601Show . roundUTCToMicros . nanosecondsToUTC $ (1768424574000000000 + ns)
+-- >>> (wire 427542900, wire 427542400)
+-- ("2026-01-14T21:02:54.427543Z","2026-01-14T21:02:54.427542Z")
+-- >>> all (\r -> T.length (T.drop 1 (snd (T.breakOn "." (T.dropEnd 1 (wire r))))) <= 6) [427542900, 427542400, 1, 999999999, 500]
+-- True
 roundUTCToMicros :: UTCTime -> UTCTime
 roundUTCToMicros (UTCTime day dt) = UTCTime day (picosecondsToDiffTime us)
   where
@@ -2122,6 +2133,8 @@ otelColumns =
   let attrText nm key = column nm (\r -> atMapText key r.attrs)
       attrInt nm key = column nm (\r -> fromIntegral @Int @Int32 <$> atMapInt key r.attrs)
       attrBigInt nm key = column nm (\r -> fromIntegral @Int @Int64 <$> atMapInt key r.attrs)
+      attrJson nm path f = column nm (\r -> f <$> (r.attrs >>= getNestedValue path))
+      jsonText = decodeUtf8 @Text . AE.encode
       resourceText nm key = column nm (\r -> atMapText key r.resource)
       textField nm g = column nm (\r -> scrubNulText <$> g r.row)
       contextText nm f = column nm (\r -> scrubNulText <$> (r.row.context >>= f))
@@ -2191,6 +2204,24 @@ otelColumns =
         -- 2026-09-02) — writing a column TF's schema lacks fails the INSERT, and
         -- migration 0141 is the Postgres half, since one statement serves both legs.
         attrText "attributes___http___route" "http.route"
+      , -- Stamped at ingest by OtlpServer.placeRecords; geomap widgets group on it. TF storage was
+        -- widened first (2026-11-08) and TF #450 declares it; 0272 is the Postgres half.
+        attrText "attributes___geo___country___iso_code" "geo.country.iso_code"
+      , -- OpenTelemetry GenAI identity and usage, normalised from every SDK dialect by Pkg.GenAI. TF
+        -- storage was widened first (2026-11-16) and TF #457 declares them; 0286 is the Postgres half.
+        attrText "attributes___gen_ai___operation___name" "gen_ai.operation.name"
+      , attrText "attributes___gen_ai___request___model" "gen_ai.request.model"
+      , attrText "attributes___gen_ai___conversation___id" "gen_ai.conversation.id"
+      , attrText "attributes___gen_ai___agent___name" "gen_ai.agent.name"
+      , attrText "attributes___gen_ai___tool___name" "gen_ai.tool.name"
+      , attrBigInt "attributes___gen_ai___usage___input_tokens" "gen_ai.usage.input_tokens"
+      , attrBigInt "attributes___gen_ai___usage___output_tokens" "gen_ai.usage.output_tokens"
+      , column "attributes___gen_ai___usage___cost" (\r -> r.attrs >>= getNestedValue ["gen_ai", "usage", "cost"] >>= GenAI.num)
+      , -- The LLM pages' text fields, as the LLM pages read them: arguments as written (an object as
+        -- JSON, capped), finish reasons as JSON text. TF storage widened 2026-11-22; 0303 is the Postgres half.
+        attrText "attributes___gen_ai___input___preview" "gen_ai.input.preview"
+      , attrJson "attributes___gen_ai___tool___call___arguments" ["gen_ai", "tool", "call", "arguments"] (T.take 300 . \case AE.String t -> t; v -> jsonText v)
+      , attrJson "attributes___gen_ai___response___finish_reasons" ["gen_ai", "response", "finish_reasons"] jsonText
       , attrInt "attributes___http___response___status_code" "http.response.status_code"
       , attrInt "attributes___http___request___resend_count" "http.request.resend_count"
       , attrBigInt "attributes___http___request___body___size" "http.request.body.size"
@@ -2239,7 +2270,7 @@ otelColumns =
 -- JSON ~50× per row), parse is_remote, and validate the id is a UUID (TS's id
 -- column is uuid — fail loud rather than write under a sentinel). An
 -- unparseable is_remote is logged, not fatal.
-mkOtelRow :: (IOE :> es, Log :> es) => OtelLogsAndSpans -> Eff es OtelRow
+mkOtelRow :: Log :> es => OtelLogsAndSpans -> Eff es OtelRow
 mkOtelRow e = do
   when (isNothing (UUID.fromText e.id)) $ throwIO (InvalidOtelRowIdException e.id)
   isRemote <- case e.context >>= (.is_remote) of
@@ -2290,7 +2321,7 @@ data Context = Context
 -- are queried by KQL, never read back through 'otelSpanColsSql'.)
 --
 -- >>> length otelColumns
--- 91
+-- 103
 data OtelLogsAndSpans = OtelLogsAndSpans
   { project_id :: Text
   , id :: Text -- UUID
@@ -2342,31 +2373,38 @@ traceIdOf :: OtelLogsAndSpans -> Maybe Text
 traceIdOf r = nonEmptyT (r.context >>= (.trace_id))
 
 
--- | Predicate mirroring the Sessions UI @is_error@ SQL
--- (@lower(level) = 'error' OR severity___severity_number >= 17 OR status_code = 'ERROR'@).
--- Any record the UI flags as an error should also feed the Issues pipeline so teams
--- get notified — covers frontend @console.error@ logs and server spans marked ERROR
--- without a recorded exception event.
+-- | 'Pkg.Parser.Expr.isErrorSql' over a decoded row. Any record the UI flags as an error
+-- also feeds the Issues pipeline — frontend @console.error@ logs and server spans marked
+-- ERROR without a recorded exception event.
 isErrorRecord :: OtelLogsAndSpans -> Bool
 isErrorRecord s =
-  maybe False ((== "error") . T.toLower) s.level
-    || maybe False ((>= 17) . (.severity_number)) s.severity
+  any ((`elem` ["error", "fatal"]) . T.toLower) s.level
+    || any ((>= 17) . (.severity_number)) s.severity
     || s.status_code
     == Just "ERROR"
+    || isJust (Map.lookup "type" =<< jsonToMap =<< Map.lookup "exception" =<< unAesonTextMaybe s.attributes)
 
 
 -- | Extract all runtime errors from a collection of spans/logs.
 -- Prefers OTel @exception.*@ events; falls back to record-level extraction for
 -- error-severity records that lack an exception event (e.g. OTLP log records,
--- which always have @events = Nothing@).
+-- which always have @events = Nothing@). Expected control flow is dropped whichever
+-- producer marked it, including the auto-instrument plugin that bypasses 'runTracing'. So is a
+-- user's query the database refused for what it says ('Hasql.interpUser'): the request answered
+-- 4xx, and the statement's span is the only part that failed (prod issue 649bcf4c).
 getAllATErrors :: V.Vector OtelLogsAndSpans -> V.Vector ErrorPatterns.ATError
-getAllATErrors = V.concatMap extractErrorsFromSpan
+getAllATErrors = V.filter (\e -> not $ EF.isExpectedControlFlow e.errorType e.message) . V.concatMap extractErrorsFromSpan . V.filter (not . userQueryRejected)
   where
     extractErrorsFromSpan spanObj =
       let fromEvents = V.mapMaybe (extractATError spanObj) (getErrorEvents spanObj)
        in if V.null fromEvents && isErrorRecord spanObj
             then maybe V.empty V.singleton (extractATErrorFromRecord spanObj)
             else fromEvents
+    userQueryRejected s =
+      let attrs = unAesonTextMaybe s.attributes
+       in atMapText (fst Hasql.userQueryOrigin) attrs
+            == Just (snd Hasql.userQueryOrigin)
+            && Hasql.isQueryRejection (fold $ atMapText "db.response.status_code" attrs) (fold s.status_message)
 
 
 -- | Extract error details from an OpenTelemetry exception event.
@@ -2378,10 +2416,16 @@ extractATError spanObj (AE.Object o) = do
   -- Strings-only, no NUL-scrub: these feed computeErrorHashes, so widening the
   -- accepted values (or scrubbing) would re-key existing error patterns.
   let getTextOrEmpty k = fromMaybe "" $ asTextRaw =<< KEM.lookup k attrs
-      -- `exception.escaped` is deprecated but still the only OTel handled/unhandled signal.
-      escaped = KEM.lookup "escaped" attrs >>= \case AE.Bool b -> Just b; AE.String t -> readMaybe (toString $ T.toTitle t); _ -> Nothing
-  pure $ atErrorFrom spanObj ErrorPatterns.CMExceptionEvent (not <$> escaped) (getTextOrEmpty "type") (getTextOrEmpty "message") (getTextOrEmpty "stacktrace")
+  pure $ atErrorFrom spanObj ErrorPatterns.CMExceptionEvent (handledOf =<< KEM.lookup "escaped" attrs) (getTextOrEmpty "type") (getTextOrEmpty "message") (getTextOrEmpty "stacktrace")
 extractATError _ _ = Nothing
+
+
+-- | @exception.escaped@ is deprecated but still OTel's only handled/unhandled signal.
+--
+-- >>> map handledOf [AE.Bool False, AE.String "true", AE.Null]
+-- [Just True,Just False,Nothing]
+handledOf :: AE.Value -> Maybe Bool
+handledOf = fmap not . \case AE.Bool b -> Just b; AE.String t -> readMaybe (toString $ T.toTitle t); _ -> Nothing
 
 
 -- | Fallback extractor for error-severity records with no exception event.
@@ -2389,24 +2433,26 @@ extractATError _ _ = Nothing
 -- 'nestedJsonFromDotNotation'). Browser SDK variants (@attributes.error.*@) are
 -- copied into @exception.*@ at ingest by 'migrateHttpSemanticConventions', so
 -- only the canonical namespace needs to be checked here. Message falls back to
--- body (log records) / @status_message@ (spans). Returns Nothing when neither
--- message nor stack exists — prevents empty, unhelpful issues.
+-- body (log records) / @status_message@ (spans). Returns Nothing when there is no stack
+-- and the message says nothing (a dropped connection reports @": "@, prod issue 15efe6c1).
 extractATErrorFromRecord :: OtelLogsAndSpans -> Maybe ErrorPatterns.ATError
 extractATErrorFromRecord spanObj =
   let attrs = unAesonTextMaybe spanObj.attributes
-      excAttr k = asTextRaw =<< Map.lookup k =<< jsonToMap =<< Map.lookup "exception" =<< attrs
+      excVal k = Map.lookup k =<< jsonToMap =<< Map.lookup "exception" =<< attrs
+      excAttr = asTextRaw <=< excVal
       bodyTxt = asTextRaw =<< unAesonTextMaybe spanObj.body
-      typ = fromMaybe "Error" (excAttr "type")
+      typ = fromMaybe "Error" (nonEmptyT (excAttr "type"))
       msg = fromMaybe "" $ excAttr "message" <|> bodyTxt <|> spanObj.status_message
       stack = fromMaybe "" (excAttr "stacktrace")
-   in atErrorFrom spanObj (bool ErrorPatterns.CMSpanStatus ErrorPatterns.CMLogRecord (isJust spanObj.severity || spanObj.kind == Just "log")) Nothing typ msg stack <$ guard (not (T.null msg && T.null stack))
+   in atErrorFrom spanObj (bool ErrorPatterns.CMSpanStatus ErrorPatterns.CMLogRecord (isJust spanObj.severity || spanObj.kind == Just "log")) (handledOf =<< excVal "escaped") typ msg stack <$ guard (T.any isAlphaNum msg || not (T.null stack))
 
 
 -- | Build an 'ErrorPatterns.ATError' from a span/log plus the extracted
 -- @(errorType, message, stackTrace)@ triple. Hash-driven dedup groups similar errors.
 atErrorFrom :: OtelLogsAndSpans -> ErrorPatterns.CaptureMechanism -> Maybe Bool -> Text -> Text -> Text -> ErrorPatterns.ATError
-atErrorFrom spanObj mechanism handled typ msg stack =
-  let attrs = unAesonTextMaybe spanObj.attributes
+atErrorFrom spanObj mechanism handled rawTyp msg stack =
+  let typ = EF.normalizeExceptionType rawTyp
+      attrs = unAesonTextMaybe spanObj.attributes
       resc = unAesonTextMaybe spanObj.resource
       -- Attributes arrive both flat ("client.address") and nested by ingest's dot-notation
       -- expansion ({client: {address}}), so each key is tried both ways.
@@ -2440,7 +2486,7 @@ atErrorFrom spanObj mechanism handled typ msg stack =
         , hash = hashes.narrow
         , parentHash = Just hashes.broad
         , shapeHash = Just hashes.shape
-        , isFramework = EF.isFrameworkTransportError typ (EF.normalizeMessage msg)
+        , isFramework = Just $ EF.isFrameworkTransportError typ (EF.normalizeMessage msg)
         , technology = Nothing
         , serviceName = serviceName
         , requestMethod = method
@@ -2458,15 +2504,17 @@ atErrorFrom spanObj mechanism handled typ msg stack =
         , sessionId = getUserAttrM "id" "session"
         , tenantName = getSpanAttr "tenant.name" <|> getIdentityAttrM "name" ["tenant", "organization"]
         , release = attr "service.version"
+        , tenantId = getIdentityAttrM "id" ["tenant", "organization"]
         , handled
         , mechanism = Just mechanism
         , level = spanObj.level <|> (display <$> (spanObj.severity >>= (.severity_text))) <|> ("error" <$ guard (spanObj.status_code == Just "ERROR"))
         , userAgent = ua
+        , synthetic = attr "user_agent.synthetic.type"
         , browser = withVersion (attr "user_agent.name") (attr "user_agent.version") <|> uaBrowser
         , os = withVersion (attr "os.name" <|> attr "user_agent.os.name") (attr "os.version" <|> attr "user_agent.os.version") <|> uaOs
         , device = attr "device.model.name" <|> attr "device.model.identifier" <|> uaDevice
         , geoCountry = attr "geo.country.iso_code"
-        , geoRegion = attr "geo.region.iso_code"
+        , geoRegion = attr "geo.region.name" <|> attr "geo.region.iso_code"
         , geoCity = attr "geo.locality.name"
         , threadId = attr "thread.id"
         , threadName = attr "thread.name"
@@ -2528,18 +2576,16 @@ mkSystemLog (UUIDId pid) eventName sev bodyMsg attrs duration ts =
 
 
 insertSystemLog
-  :: (Hasql :> es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
-  => WriteTarget
-  -> Bool
-  -- ^ @tfPgTypes@ (see 'bulkInsertOtelLogsAndSpansTF')
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => TfWrite
   -> OtelLogsAndSpans
   -> Eff es ()
-insertSystemLog target tfPgTypes otelLog = do
+insertSystemLog tf otelLog = do
   let minted = mintOtelLogIds (V.singleton otelLog)
   -- System logs are best-effort. The inner write logs its own failure via
   -- logAttention; surface a higher-level "system log dropped" so an incident
   -- triager investigating the original event can see that its trail was lost.
-  whenLeftM_ (bulkInsertOtelLogsAndSpansTF tfPgTypes target minted) \wf ->
+  whenLeftM_ (bulkInsertOtelLogsAndSpansTF tf minted) \wf ->
     Log.logAttention "SYSTEM_LOG_DROPPED" (AE.object ["reason" AE..= writeFailureSummary wf])
 
 
@@ -2553,8 +2599,19 @@ insertSystemLog target tfPgTypes otelLog = do
 generateSummary :: OtelLogsAndSpans -> V.Vector T.Text
 generateSummary otel =
   case otel.kind of
-    Just "log" -> generateLogSummary otel
+    Just "log" -> V.fromList [genAIMarker | isJust (atMapText "gen_ai.operation.name" $ unAesonTextMaybe otel.attributes)] <> generateLogSummary otel
     _ -> generateSpanSummary otel
+
+
+-- | The summary element every GenAI span and log carries. Lists filter on it because a
+-- summary-array match is ~20x cheaper on TimeFusion than reading the attributes blob.
+genAIMarker :: T.Text
+genAIMarker = tag "kind" "neutral" "ai"
+
+
+-- | The summary element of a reply that stopped early, so lists can count truncations in SQL.
+genAIFinishMarker :: GenAI.Abnormal -> T.Text
+genAIFinishMarker = tag "gen_ai.response.finish_reasons" "badge-warning" . show
 
 
 -- | Who a telemetry row is *about*: the session it belonged to, the user it was served for,
@@ -2755,6 +2812,29 @@ urlBasename url =
    in if T.null seg then trimmed else seg
 
 
+-- | The authority of an absolute URL, minus any port. Relative URLs have no authority,
+-- so they yield @""@ rather than being mistaken for a host.
+--
+-- >>> hostFromRawUrl "https://api.test.com/v1/users?page=1"
+-- "api.test.com"
+--
+-- The port is not part of the host, and neither is a trailing path:
+-- >>> hostFromRawUrl "http://api.test.com:8443/v1"
+-- "api.test.com"
+-- >>> hostFromRawUrl "https://api.test.com"
+-- "api.test.com"
+--
+-- No scheme means no authority to extract -- a path must never be read as a host:
+-- >>> hostFromRawUrl "/api/v1/users"
+-- ""
+-- >>> hostFromRawUrl ""
+-- ""
+hostFromRawUrl :: Text -> Text
+hostFromRawUrl url = case T.breakOn "://" url of
+  (_, rest) | not (T.null rest) -> T.takeWhile (\c -> c /= '/' && c /= ':') (T.drop 3 rest)
+  _ -> ""
+
+
 generateSpanSummary :: OtelLogsAndSpans -> V.Vector T.Text
 generateSpanSummary otel =
   let
@@ -2770,6 +2850,10 @@ generateSpanSummary otel =
     httpStatus = atMapInt "http.response.status_code" attrsM
     httpMethod = atMapText "http.request.method" attrsM
     hasHttp = isJust httpMethod || isJust httpStatus
+    genAIOp = atMapText "gen_ai.operation.name" attrsM
+    tokens = (,) <$> atMapInt "gen_ai.usage.input_tokens" attrsM <*> atMapInt "gen_ai.usage.output_tokens" attrsM
+    abnormalFinish =
+      attrsM >>= getNestedValue ["gen_ai", "response", "finish_reasons"] >>= AET.parseMaybe AE.parseJSON >>= \(GenAI.FinishReasons rs) -> asum (map GenAI.abnormalFinish rs)
 
     durMs d = toText (getDurationNSMS (fromIntegral d))
     statusCodeStyle code
@@ -2830,6 +2914,8 @@ generateSpanSummary otel =
           <$> requestType
           <|> tag "kind" "neutral" "database"
           <$ guard (isJust dbSys)
+          <|> genAIMarker
+          <$ genAIOp
           <|> tag "kind" "neutral" "internal"
           <$ guard (otel.kind == Just "internal")
 
@@ -2850,6 +2936,7 @@ generateSpanSummary otel =
         , frontendLabel
         , (\c -> tag "status_code" (statusCodeStyle c) (show c)) <$> httpStatus
         , (\m -> tag "method" (methodStyle m) m) <$> httpMethod
+        , tag "host" "neutral" <$> (guard (requestType == Just "outgoing") *> asum (map nonEmptyT [atMapText "server.address" attrsM, hostFromRawUrl <$> urlFull]))
         , routeOrUrl
         , tag "db.system" "neutral" <$> dbSys
         , tag "db.query.text" "text-textStrong" . T.take 200 <$> (dbSys *> (atMapText "db.query.text" attrsM <|> atMapText "db.statement" attrsM))
@@ -2857,12 +2944,15 @@ generateSpanSummary otel =
         , tag "rpc.service" "neutral" <$> atMapText "rpc.service" attrsM
         , spanNameFallback
         , errorStatus "badge-error"
+        , genAIFinishMarker <$> abnormalFinish
         , tag "attributes" "text-textWeak" . encTrunc 500 <$> mfilter (not . Map.null) attrsM
         , errorStatus "right-badge-error"
         , dbBadge <$> dbSys
         , (atMapInt "http.response.body.size" attrsM <|> atMapInt "http.response_content_length" attrsM) >>= \n -> guard (n > 0) $> tag "size" "right-badge-neutral" (formatBytes n)
         , tag "protocol" "right-badge-neutral" "http" <$ guard hasHttp
         , tag "protocol" "right-badge-neutral" "rpc" <$ rpcMethod
+        , tag "gen_ai.usage" "right-badge-neutral" <$> (tokens >>= \(i, o) -> tokenFlow (Just $ fromIntegral i) (Just $ fromIntegral o))
+        , tag "gen_ai.usage.cost" "right-badge-neutral" . GenAI.formatUsd <$> (attrsM >>= getNestedValue ["gen_ai", "usage", "cost"] >>= GenAI.num)
         , tag "duration" "right-badge-neutral" . durMs <$> otel.duration
         ]
         <> identitySummary attrsM
@@ -2888,7 +2978,7 @@ metricIdNamespace = [uuid|5a5e99db-2f4d-58c6-9f8a-b9db1f6139aa|]
 
 -- | v5 id over 0x1F-joined key parts, in 'metricIdNamespace'.
 metricUuid :: [Text] -> UUID.UUID
-metricUuid = UUIDBytes.generateNamedV5 metricIdNamespace . encodeUtf8 . T.intercalate "\x1f"
+metricUuid = generateNamedV5 metricIdNamespace . encodeUtf8 . T.intercalate "\x1f"
 
 
 metricSeriesId :: MetricRecord -> Text
@@ -2921,28 +3011,23 @@ mintMetricIds :: V.Vector MetricRecord -> V.Vector MetricRecord
 mintMetricIds = V.map $ \r -> r{id = Just $ fromMaybe (metricId r) r.id}
 
 
--- | Write raw metrics with precisely the same PG/TimeFusion target semantics
--- as logs and spans. The caller mints ids before calling this function; it is
--- repeated defensively here so ad-hoc producers cannot write random ids.
+-- | Write raw metrics to TimeFusion, as 'bulkInsertOtelLogsAndSpansTF' does logs and
+-- spans. The caller mints ids before calling this function; it is repeated
+-- defensively here so ad-hoc producers cannot write random ids.
 bulkInsertOtelMetrics
-  :: (Concurrent :> es, Hasql :> es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
+  :: (Concurrent :> es, Hasql :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
   => MetricCatalogBuffer
   -> Bool
-  -> WriteTarget
   -> V.Vector MetricRecord
   -> Eff es (Either WriteFailure ())
-bulkInsertOtelMetrics catalogBuffer tfPgTypes target records0 = do
+bulkInsertOtelMetrics catalogBuffer tfPgTypes records0 = do
   let records = mintMetricIds records0
   (result, rawPersisted) <-
     if V.null records
       then pure (Right (), False)
       else
         withWriteBatch "otel_metrics" ((\r -> (UUID.toText r.projectId, r.metricTime, UUID.toText $ fromMaybe (metricId r) r.id)) <$> records)
-          $ dualWrite
-            (V.length records)
-            target
-            (insertOtelMetrics True records)
-            (labeled @"timefusion" @Hasql $ insertOtelMetrics tfPgTypes records)
+          $ persist (V.length records) (labeled @"timefusion" @Hasql $ insertOtelMetrics tfPgTypes records)
   -- Raw storage is authoritative. Catalog work is buffered and only a full
   -- threshold batch is flushed on the ingestion path.
   when rawPersisted $ whenJustM (enqueueMetricCatalog catalogBuffer records) \batch ->
@@ -3075,6 +3160,7 @@ insertOtelMetrics usePgTypes records
 -- | Catalog rows are one per metric descriptor, never one per data point.
 -- Callers batch this after raw persistence; it intentionally uses the ordinary
 -- Hasql interpreter because the catalog is TimescaleDB-only.
+-- Rows go in conflict-key order, as in 'reconcileMetricCatalog', so concurrent upserts lock alike (40P01).
 upsertMetricMetadata :: DB es => V.Vector MetricRecord -> Eff es ()
 upsertMetricMetadata records = unless (V.null records) do
   let rows = ordNub $ V.toList $ V.map catalogRow records
@@ -3083,9 +3169,9 @@ upsertMetricMetadata records = unless (V.null records) do
       project_id, metric_name, metric_type, metric_unit, metric_description,
       service_name, scope_name, scope_version, metric_labels,
       first_seen_at, last_seen_at, first_timestamp, last_timestamp
-    ) VALUES |]
+    ) SELECT * FROM (VALUES |]
     <> mconcat (intersperse [HI.sql|,|] (catalogSql <$> rows))
-    <> [HI.sql| ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
+    <> [HI.sql|) v ORDER BY 1, 2, 3, 4, 6, 7 ON CONFLICT (project_id, metric_name, metric_type, metric_unit, service_name, scope_name) DO UPDATE SET
         metric_description = EXCLUDED.metric_description,
         scope_version = EXCLUDED.scope_version,
         metric_labels = ARRAY(SELECT DISTINCT unnest(otel_metrics_meta.metric_labels || EXCLUDED.metric_labels)),

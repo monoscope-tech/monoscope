@@ -24,7 +24,7 @@ module Pages.LogExplorer.LiveTail (
   RegisterResponse (..),
 ) where
 
-import Control.Exception.Safe (finally)
+import Control.Exception.Safe (bracket)
 import Data.Aeson qualified as AE
 import Data.ByteString.Builder (Builder, byteString, toLazyByteString)
 import Data.ByteString.Lazy qualified as LBS
@@ -38,18 +38,18 @@ import Effectful.Time qualified as Time
 import Lucid
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Network.HTTP.Media qualified as M
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
+import Pages.Components (explorerNavTabs_)
 import Pkg.DeriveUtils (idFromText)
 import Pkg.LiveTail qualified as LT
 import Pkg.Metrics qualified as Metrics
 import Relude
 import Servant qualified
-import Servant.API (Accept (..), Headers, MimeRender (..), addHeader)
+import Servant.API (Accept (..), MimeRender (..), addHeader)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (explorerNavTabs_)
+import System.Config (AuthContext (..))
+import System.Types (ATAuthCtx, Mime, RespHeaders, addRespHeaders)
+import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), SseHeaders, urls)
 
 
 -- ---------------------------------------------------------------------------------------
@@ -62,36 +62,11 @@ import Utils (explorerNavTabs_)
 -- 'Accept' instance and one 'MimeRender', and a dependency whose whole value is those few
 -- lines is a dependency that will one day block a Servant upgrade.
 data EventStream
-
-
-instance Accept EventStream where
-  contentType _ = "text" M.// "event-stream"
+  deriving (Accept) via Mime "text/event-stream"
 
 
 instance MimeRender EventStream Builder where
   mimeRender _ = toLazyByteString
-
-
--- | The headers that decide whether an SSE response actually streams.
---
--- Every hop between this handler and the browser would rather buffer than forward: a CDN caches
--- it, nginx holds it in a proxy buffer, a "helpful" transforming proxy re-chunks it. The result
--- is the failure that looks like nothing at all — the tab says @live@, the connection is open,
--- and rows arrive in a clump minutes later or never.
---
--- @no-transform@ is the half people forget: @no-cache@ alone still permits an intermediary to
--- re-encode the body, which is what re-introduces buffering. @X-Accel-Buffering@ is nginx's
--- (and several ingress controllers') opt-out, ignored harmlessly everywhere else.
---
--- Heartbeats every ten seconds mask most of this, which is precisely why it went unnoticed:
--- they keep the connection alive but do nothing about a hop that batches what it forwards.
--- See also the @text/event-stream@ exclusion in "System.Server"'s gzip settings — compression
--- is the one buffering hop headers cannot talk us out of.
-type SseHeaders =
-  Headers
-    '[ Servant.Header "Cache-Control" Text
-     , Servant.Header "X-Accel-Buffering" Text
-     ]
 
 
 -- | One SSE frame.
@@ -126,27 +101,20 @@ liveTailRegisterH pid body = do
   (sess, _) <- Projects.sessionAndProject pid
   appCtx <- Reader.ask @AuthContext
   let scope = LT.scopeFor body
-  whenLeft_ (LT.compileQuery (fromMaybe "" body.query)) refuse
+  whenLeft_ (LT.compileQuery (fromMaybe "" body.query)) (refuse . Register)
   now <- Time.currentTime
   let expiresAt = addUTCTime (fromIntegral LT.leaseSecs) now
   -- The limits are checked inside the INSERT, not before it: a separate count would leave a
   -- window for other registrations to land between the check and the write.
   sid <-
     LT.insertSubscription pid sess.user.id body scope LT.maxPerUser LT.maxPerProject expiresAt
-      >>= (`whenNothing` (refuse =<< limitHit pid sess.user.id appCtx))
+      >>= (`whenNothing` (refuse . Register =<< limitHit pid sess.user.id appCtx))
   addRespHeaders
     RegisterResponse
       { subscriptionId = sid.toText
-      , streamUrl = "/p/" <> pid.toText <> "/live_tail/subscriptions/" <> sid.toText <> "/stream"
+      , streamUrl = (urls.logExplorer pid).liveTailStreamGet sid.toText
       , expiresAt
       }
-  where
-    refuse :: LT.RegisterError -> ATAuthCtx a
-    refuse e = Error.throwError (jsonError (status e) (LT.registerErrorMessage e))
-    status = \case
-      LT.TooManySubscriptionsForUser _ -> Servant.err409
-      LT.TooManySubscriptionsForProject _ -> Servant.err409
-      _ -> Servant.err400
 
 
 -- | Which cap refused the insert. Read only on the failure path — the numbers are for the
@@ -159,12 +127,29 @@ limitHit pid uid appCtx = do
     else LT.TooManySubscriptionsForProject <$> LT.countActiveForProject pid
 
 
-jsonError :: Servant.ServerError -> Text -> Servant.ServerError
-jsonError e msg =
-  e
-    { Servant.errBody = AE.encode (AE.object ["error" AE..= msg])
-    , Servant.errHeaders = [("Content-Type", "application/json")]
-    }
+-- | Every refusal the Live Tail endpoints answer with, as @{"error": message}@ JSON.
+data LiveTailError = Register LT.RegisterError | RecordNotReady | NoSuchTail | TailExpired
+
+
+refuse :: LiveTailError -> ATAuthCtx a
+refuse e =
+  Error.throwError
+    status
+      { Servant.errBody = AE.encode (AE.object ["error" AE..= msg])
+      , Servant.errHeaders = [("Content-Type", "application/json")]
+      }
+  where
+    (status, msg) = case e of
+      Register r -> (registerStatus r, LT.registerErrorMessage r)
+      RecordNotReady -> (Servant.err404, "The complete record is not available yet.")
+      NoSuchTail -> (Servant.err404, "No such live tail.")
+      TailExpired -> (Servant.err404, "This live tail has expired. Start a new one.")
+    registerStatus = \case
+      LT.TooManySubscriptionsForUser _ -> Servant.err409
+      LT.TooManySubscriptionsForProject _ -> Servant.err409
+      LT.NotAFilter -> Servant.err400
+      LT.BadQuery _ -> Servant.err400
+      LT.QueryTooLong _ -> Servant.err400
 
 
 -- | Push the lease out.
@@ -183,25 +168,27 @@ liveTailRecordH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (Resp
 liveTailRecordH pid recordId timestamp = do
   _ <- Projects.sessionAndProject pid
   appCtx <- Reader.ask @AuthContext
-  Telemetry.otelRecordByProjectAndId appCtx.env.enableTimefusionReads pid (LT.storageTimestamp timestamp) recordId
-    >>= maybe (Error.throwError (jsonError Servant.err404 "The complete record is not available yet.")) addRespHeaders
+  Telemetry.otelRecordByProjectAndId pid (LT.storageTimestamp timestamp) recordId
+    >>= maybe (refuse RecordNotReady) addRespHeaders
 
 
 liveTailRenewH :: Projects.ProjectId -> Text -> ATAuthCtx (RespHeaders AE.Value)
 liveTailRenewH pid rawSid = do
-  sess <- Projects.getSession
+  -- Membership is rechecked on every renew and stream, not only at register: a removed
+  -- member, or a deleted project, kept receiving the project's live telemetry otherwise.
+  (sess, _) <- Projects.sessionAndProject pid
   appCtx <- Reader.ask @AuthContext
-  sid <- maybe (Error.throwError (jsonError Servant.err404 "No such live tail.")) pure (idFromText rawSid)
+  sid <- maybe (refuse NoSuchTail) pure (idFromText rawSid)
   -- Scoped to the caller before renewing, so a leaked id cannot be used to keep someone
   -- else's tail alive.
   _ <-
-    maybe (Error.throwError (jsonError Servant.err404 "This live tail has expired. Start a new one.")) pure
+    maybe (refuse TailExpired) pure
       =<< LT.activeSubscriptionFor pid sess.user.id sid
   now <- Time.currentTime
   let expiresAt = addUTCTime (fromIntegral LT.leaseSecs) now
   renewed <- LT.renewLease sid expiresAt
   maybe
-    (Error.throwError (jsonError Servant.err404 "This live tail has expired. Start a new one."))
+    (refuse TailExpired)
     (\e -> addRespHeaders (AE.object ["expires_at" AE..= e]))
     renewed
 
@@ -223,42 +210,32 @@ liveTailDeleteH pid rawSid = do
 --
 -- Authorisation happens here, in the effect stack, before a single byte is written:
 -- 'LT.activeSubscriptionFor' scopes the lookup to the caller's project /and/ user, so a
--- subscription id belonging to someone else simply is not found. The streaming body that
--- follows runs in plain 'IO', outside the effect stack, so it touches nothing but the queue
--- captured here — the lease is renewed over a separate route by the browser, precisely so this
--- body never needs a database.
+-- subscription id belonging to someone else simply is not found. The streaming body reads
+-- only its captured queue; teardown deletes its lease, which the browser renews separately.
 liveTailStreamH :: Projects.ProjectId -> Text -> ATAuthCtx (SseHeaders (Servant.SourceIO Builder))
 liveTailStreamH pid rawSid = do
-  sess <- Projects.getSession
+  (sess, _) <- Projects.sessionAndProject pid
   appCtx <- Reader.ask @AuthContext
-  sid <- maybe (Error.throwError (jsonError Servant.err404 "No such live tail.")) pure (idFromText rawSid)
+  sid <- maybe (refuse NoSuchTail) pure (idFromText rawSid)
   sub <-
-    maybe (Error.throwError (jsonError Servant.err404 "This live tail has expired. Start a new one.")) pure
+    maybe (refuse TailExpired) pure
       =<< LT.activeSubscriptionFor pid sess.user.id sid
   conn <- LT.newConn LT.queueCapacity
-  detach <- LT.attachConn appCtx.liveTail.hub sid conn
-  -- Teardown drops the lease as well as the local queue. The server learns a browser is gone
-  -- the moment the response body fails, which beats waiting out the lease: without this, a
-  -- crashed or slept tab leaves ingest matching and publishing rows nobody will read for the
-  -- full lease period. Safe against reconnects — the client registers a new subscription when
-  -- it reconnects, so this id is always one nothing returns to.
-  let release = detach >> LT.deleteSubscriptionIO appCtx.hasqlPool pid sess.user.id sid
-  pure $ addHeader "no-cache, no-transform" $ addHeader "no" $ streamFrom sub conn release
+  -- Teardown retires both queue and lease. Reconnects register a new subscription.
+  let acquire = LT.attachConn appCtx.liveTail.hub sid conn <&> \detach -> detach >> LT.deleteSubscriptionIO appCtx.hasqlPool pid sess.user.id sid
+  pure $ addHeader "no-cache, no-transform" $ addHeader "no" $ streamFrom sub conn acquire
 
 
--- | The response body: @ready@, then a @log@ frame per batch, forever.
---
--- 'Effect' wraps each step in 'IO' so the generator can block on the queue; the @detach@ in
--- the terminal step is what stops an abandoned connection leaking its queue for the lifetime
--- of the pod, and it runs whether the client disconnected or the stream ended on its own.
-streamFrom :: LT.Subscription -> LT.Conn -> IO () -> Servant.SourceIO Builder
-streamFrom sub conn detach = SourceT \k -> do
+-- | Acquire the connection only while consuming the body and release it on any exit.
+-- Emits @ready@, then @log@ batches and heartbeats.
+streamFrom :: LT.Subscription -> LT.Conn -> IO (IO ()) -> Servant.SourceIO Builder
+streamFrom sub conn acquire = SourceT \k -> bracket acquire id \_ -> do
   -- The drop count on the connection is cumulative — that is what the browser needs, since it
   -- renders a total. A counter needs the opposite, so the last reported value is held here and
   -- only the delta is added; feeding the running total to 'Metrics.count' would count every
   -- drop again on every batch.
   reported <- newIORef (0 :: Int)
-  k (start reported) `finally` detach
+  k (start reported)
   where
     start reported =
       Yield

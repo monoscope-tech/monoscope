@@ -1,4 +1,6 @@
 module Pages.Telemetry (
+  metricDetailUrl,
+  traceFragmentUrl,
   -- Metrics
   metricsOverViewGetH,
   metricDetailsGetH,
@@ -6,23 +8,30 @@ module Pages.Telemetry (
   metricServicesGetH,
   dataPointCountsGetH,
   MetricsOverViewGet (..),
+  DataPointCounts (..),
+  MetricServices (..),
+  MetricDetailsGet (..),
+  MetricDetails (..),
+  MetricFragment (..),
+  MetricPart (..),
+  RelatedMetrics (..),
   metricBreakdownGetH,
   metricCardGetH,
-  metricDetailUrl,
   metricExpandUrl,
   metricExemplarsGetH,
   MetricExemplarsGet (..),
   relatedMetricsGetH,
   -- Trace
   traceH,
-  traceFragmentUrl,
   TraceDetailsGet (..),
   TraceUnavailableReason (..),
   tracePage,
 ) where
 
 import Data.Aeson qualified as AE
+import Data.Char (isSpace)
 import Data.Default
+import Data.List qualified as L
 import Data.Map qualified as Map
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -49,8 +58,9 @@ import Models.Telemetry.Telemetry (SpanStatus (SSError))
 import Models.Telemetry.Telemetry qualified as Telemetry
 import NeatInterpolation (text)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, navTabAttrs)
-import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..))
+import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), explorerNavTabs_)
 import Pages.Components qualified as Components
+import Pages.GenAIMessages qualified as GenAIMessages
 import Pages.LogExplorer.LogItem (getRequestDetails, getServiceColor, getServiceName, spanHasErrors)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.ServiceMap (serviceMapPanel_)
@@ -58,13 +68,16 @@ import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
+import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.GenAI qualified as GenAI
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Tracing (withSpan_)
 import System.Types (ATAuthCtx, DB, RespHeaders, addRespHeaders)
-import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, drawerLoadAttrs_, encodeText, explorerNavTabs_, faSprite_, faSymbolDefs_, faUse_, formatUTC, getDurationNSMS, getServiceColors, loadingIndicator_, navTabStrip_, onpointerdown_, parseTime, popoverPanel_, popoverTrigger_, prettyPrintCount, toUriStr, utcTimeToNanoseconds)
+import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, drawerLoadAttrs_, encodeText, faSprite_, faSymbolDefs_, faUse_, fmtInt, formatUTC, getDurationNSMS, getServiceColors, loadingIndicator_, navTabStrip_, onpointerdown_, popoverTrigger_, prettyPrintCount, scriptJson, toUriStr, uiToggle_, utcTimeToNanoseconds)
+import Web.Links hiding (explorerUrl)
 
 
 -- Shared URL/form state: search is applied before pagination in both views.
@@ -77,15 +90,11 @@ data MetricFilters = MetricFilters
   }
 
 
-metricPageUrl :: Projects.ProjectId -> Text -> MetricFilters -> Text
-metricPageUrl pid tab filters =
-  "/p/"
-    <> pid.toText
-    <> "/metrics?tab="
-    <> tab
-    <> foldMap
-      (\(k, v) -> "&" <> k <> "=" <> toUriStr v)
-      (filters.timeParams <> [(k, v) | (k, v) <- [("metric_source", filters.source), ("metric_prefix", filters.prefix)], v /= "all", not $ T.null v] <> [("q", filters.query) | not $ T.null filters.query])
+metricPageUrl :: Projects.ProjectId -> Text -> MetricFilters -> Maybe Int -> Maybe Text -> Text
+metricPageUrl pid tab filters cursor expand = (urls.traces pid).metricsOVGetH (Just tab) (time "from") (time "to") (time "since") (scoped filters.source) (scoped filters.prefix) cursor expand Nothing (guarded (not . T.null) filters.query) Nothing
+  where
+    time k = L.lookup k filters.timeParams
+    scoped = guarded (\v -> v /= "all" && not (T.null v))
 
 
 hasMetricFilters :: MetricFilters -> Bool
@@ -96,12 +105,111 @@ clearedFilters :: MetricFilters -> MetricFilters
 clearedFilters filters = filters{source = "all", prefix = "all", query = ""}
 
 
--- | Fetch a metric's data plus its dashboard/monitor references and render the details drawer.
-metricDrawer :: DB es => Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe (Text, Text) -> Eff es (Maybe (Html ()))
-metricDrawer pid metricName sourceM labelM currentRange = do
-  dashboards <- Dashboards.selectDashboardsSortedBy pid Dashboards.Desc Dashboards.DSUpdatedAt
-  monitors <- Monitors.queryMonitorsAll pid
-  fmap (metricsDetailsPage pid dashboards monitors (fromMaybe "all" sourceM) labelM currentRange) <$> Telemetry.getMetricData pid metricName
+-- | Fetch a metric's data plus its dashboard/monitor references for the details drawer.
+metricDrawer :: DB es => Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe (Text, Text) -> Eff es (Maybe MetricDetails)
+metricDrawer projectId metricName sourceM label currentRange = do
+  dashboards <- Dashboards.selectDashboardsSortedBy projectId Dashboards.Desc Dashboards.DSUpdatedAt
+  monitors <- Monitors.queryMonitorsAll projectId
+  fmap (\metric -> MetricDetails{projectId, dashboards, monitors, source = fromMaybe "all" sourceM, label, currentRange, metric}) <$> Telemetry.getMetricData projectId metricName
+
+
+data MetricDetails = MetricDetails
+  { projectId :: Projects.ProjectId
+  , dashboards :: [Dashboards.DashboardVM]
+  , monitors :: [Monitors.QueryMonitor]
+  , source :: Text
+  , label :: Maybe Text
+  , currentRange :: Maybe (Text, Text)
+  , metric :: Telemetry.MetricDataPoint
+  }
+
+
+instance ToHtml MetricDetails where
+  toHtml d = toHtml $ metricsDetailsPage d.projectId d.dashboards d.monitors d.source d.label d.currentRange d.metric
+  toHtmlRaw = toHtml
+
+
+newtype MetricDetailsGet = MetricDetailsGet (Maybe MetricDetails)
+
+
+instance ToHtml MetricDetailsGet where
+  toHtml (MetricDetailsGet d) = maybe (toHtml $ Components.emptyState_ def{icon = Just "circle-xmark"} "Metric not found" "") toHtml d
+  toHtmlRaw = toHtml
+
+
+newtype DataPointCounts = DataPointCounts [Telemetry.MetricDataPoint]
+
+
+instance ToHtml DataPointCounts where
+  toHtml (DataPointCounts dps) = toHtml @(Html ()) do
+    forM_ dps \metric -> metricDataPointCount_ True metric.metricName metric.dataPointsCount
+    span_ [id_ "metric-datapoint-count-status", role_ "status", class_ "text-xs text-textWeak", term "hx-swap-oob" "true"] "Datapoint counts loaded."
+  toHtmlRaw = toHtml
+
+
+data MetricServices = MetricServices {current :: Text, services :: [Text]}
+
+
+instance ToHtml MetricServices where
+  toHtml m = toHtml $ serviceOptions_ m.current m.services
+  toHtmlRaw = toHtml
+
+
+-- | One lazily loaded piece of a metric's drawer or card; 'metric' is 'Nothing' when the name matched no metric.
+data MetricFragment = MetricFragment {projectId :: Projects.ProjectId, source :: Text, label :: Maybe Text, metric :: Maybe Telemetry.MetricDataPoint, part :: MetricPart}
+
+
+data MetricPart = Card | Breakdown | Related (V.Vector Telemetry.MetricChartListData)
+
+
+instance ToHtml MetricFragment where
+  toHtml f = case (f.part, f.metric) of
+    (Card, Just metric) -> toHtml $ metricCard f.projectId f.source metric.metricName metric.metricType metric.metricUnit metric.metricLabels $ mfilter (\l -> l == "all" || l `elem` metric.metricLabels) f.label
+    (Breakdown, Just metric) -> toHtml $ metricDetailChart f.projectId metric f.source (mfilter (`elem` metric.metricLabels) f.label)
+    (Related candidates, Just metric) -> toHtml $ relatedMetrics f.projectId f.source metric candidates
+    (Related _, Nothing) -> "Metric not found"
+    (Card, Nothing) -> mempty
+    (Breakdown, Nothing) -> mempty
+  toHtmlRaw = toHtml
+
+
+metricFragmentH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> ATAuthCtx MetricPart -> ATAuthCtx (RespHeaders MetricFragment)
+metricFragmentH projectId metricName sourceM label partM = do
+  void $ Projects.sessionAndProject projectId
+  metric <- Telemetry.getMetricData projectId metricName
+  part <- partM
+  addRespHeaders MetricFragment{projectId, source = fromMaybe "all" sourceM, label, metric, part}
+
+
+-- | A span/log record's metrics: @window@ is the padded range charted, @subject@ the record's own extent shaded inside it.
+data RelatedMetrics
+  = RelatedRecordMissing
+  | RelatedMetrics Projects.ProjectId Text (UTCTime, UTCTime) (UTCTime, UTCTime) [Telemetry.MetricExemplar] [Telemetry.MetricChartListData]
+
+
+instance ToHtml RelatedMetrics where
+  toHtml RelatedRecordMissing = toHtml $ Components.emptyState_ def{size = ESCompact} "Record not found" ""
+  toHtml (RelatedMetrics pid service (lo, hi) (subLo, subHi) exemplars serviceMetrics) = toHtml @(Html ()) $ div_ [class_ "flex flex-col gap-6 py-2"] do
+    section "Recorded in this trace" $ case exemplars of
+      [] -> hint "No metric reported a datapoint from this trace. Only metrics recorded inside a sampled span carry an exemplar."
+      xs -> linkList_ Nothing $ xs <&> \x -> ([href_ $ metricDetailUrl pid x.metricName "all" Nothing], span_ [class_ "block truncate text-textStrong"] $ toHtml x.metricName, toHtml $ exemplarValueText x)
+    section (if T.null service then "Service metrics" else "Metrics from " <> service) $ case serviceMetrics of
+      [] -> hint $ if T.null service then "This record names no service, so there is nothing to scope metrics to." else "No metrics reported by " <> service <> "."
+      ms -> div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] $ forM_ ms \m ->
+        div_ [class_ "h-40 rounded-xl border border-strokeWeak p-1"]
+          $ toHtml
+          $ (Widget.pinWidget (lo, hi) $ metricWidget pid m.metricName m.metricType m.metricUnit service Nothing (Just m.metricName) (Just $ "rel_" <> T.replace "." "_" m.metricName) Nothing)
+            { Widget.highlightFrom = Just $ formatUTC subLo
+            , Widget.highlightTo = Just $ formatUTC subHi
+            }
+    where
+      hint :: Text -> Html ()
+      hint t = div_ [class_ "px-3 py-4 text-sm text-textWeak"] $ toHtml t
+      section :: Text -> Html () -> Html ()
+      section title body = div_ [class_ "flex flex-col gap-2"] do
+        span_ [class_ "px-3 text-xs font-medium text-textWeak"] $ toHtml title
+        body
+  toHtmlRaw = toHtml
 
 
 data MetricsOverViewGet
@@ -111,7 +219,7 @@ data MetricsOverViewGet
 
 
 instance ToHtml MetricsOverViewGet where
-  toHtml (MetricsOVDataPointMain (PageCtx bwconf (pid, datapoints, refCounts, countsUrl, page, pageUrl, filters))) = toHtml $ PageCtx bwconf $ dataPointsPage pid datapoints refCounts countsUrl page pageUrl filters
+  toHtml (MetricsOVDataPointMain (PageCtx bwconf (pid, datapoints, refCounts, countsUrl, page, _, filters))) = toHtml $ PageCtx bwconf $ dataPointsPage pid datapoints refCounts countsUrl page filters
   toHtml (MetricsOVChartsMain (PageCtx bwconf (pid, mList, inactive, filters, activeCount, nextUrl))) = toHtml $ PageCtx bwconf $ chartsPage pid mList inactive filters activeCount nextUrl
   toHtml (MetricsOVChartsPaginated (pid, mList, source, nextUrl)) = toHtml $ chartList pid source mList nextUrl
   toHtmlRaw = toHtml
@@ -128,8 +236,7 @@ data TraceDetailsGet
     TraceDetails Projects.ProjectId Telemetry.Trace (V.Vector Telemetry.SpanRecord) Bool (Maybe Text)
   | SpanDetails Projects.ProjectId Telemetry.OtelLogsAndSpans (Maybe Telemetry.OtelLogsAndSpans)
   | -- | Carries the URL that produced it, so Retry re-issues the same request from
-    -- whatever container it landed in — the overlay's @loadTrace@ event only exists
-    -- in the log explorer, and reached nothing anywhere else.
+    -- whatever container it landed in (the trace overlay, or an issue's panel).
     TraceDetailsUnavailable Text Text Bool TraceUnavailableReason
 
 
@@ -189,18 +296,38 @@ resizeDivider_ cssVar minPct maxPct resizeEvt extraCls =
             if pct < $minT set pct to $minT end
             if pct > $maxT set pct to $maxT end
             call container.style.setProperty($qVar, pct + '%')
+            set @aria-valuenow to Math.round(pct)
             send $resizeEvt to window
           end
           set document.body.style.userSelect to ''
           set document.body.style.cursor to ''
+        on keydown[key is 'ArrowLeft' or key is 'ArrowRight']
+          halt the event
+          set container to the closest parent <div[style*=$qVar]/>
+          if no container exit end
+          set delta to -2
+          if event.key is 'ArrowRight' set delta to 2 end
+          set pct to Math.max($minT, Math.min($maxT, (((my.offsetLeft + 4) / container.clientWidth) * 100) + delta))
+          call container.style.setProperty($qVar, pct + '%')
+          set @aria-valuenow to Math.round(pct)
+          send $resizeEvt to window
+        on focus
+          set container to the closest parent <div[style*=$qVar]/>
+          if container set @aria-valuenow to Math.round(((my.offsetLeft + 4) / container.clientWidth) * 100) end
         |]
    in div_
-        [ class_ $ "absolute top-0 bottom-0 w-2 cursor-col-resize z-20 flex justify-center group " <> extraCls
+        [ class_ $ "absolute top-0 bottom-0 w-2 cursor-col-resize z-20 flex justify-center group focus-visible:outline-2 focus-visible:outline-strokeBrand-strong " <> extraCls
         , style_ $ "left:calc(var(" <> cssVar <> ") - 4px)"
+        , tabindex_ "0"
+        , role_ "separator"
+        , Aria.label_ "Resize trace columns"
+        , term "aria-orientation" "vertical"
+        , term "aria-valuemin" minT
+        , term "aria-valuemax" maxT
         , term "_" script
         ]
         $ div_ [class_ "w-px h-full bg-strokeWeak group-hover:bg-fillBrand-strong group-active:bg-fillBrand-strong transition-colors pointer-events-none relative"] do
-          div_ [class_ "absolute top-1/2 -translate-y-1/2 -translate-x-[3px] w-2 h-6 flex flex-col justify-center gap-px opacity-0 group-hover:opacity-100 transition-opacity"] do
+          div_ [class_ "absolute top-1/2 -translate-y-1/2 -translate-x-[3px] w-2 h-6 flex flex-col justify-center gap-px opacity-50 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"] do
             forM_ ([1 .. 3] :: [Int]) \_ -> div_ [class_ "w-full h-px bg-fillBrand-strong rounded-full"] pass
 
 
@@ -229,11 +356,10 @@ instance ToHtml TraceDetailsGet where
   toHtml (TraceDetails pid tr spanRecs openFirst moreUrl) = do
     toHtml $ tracePage pid tr spanRecs moreUrl
     when openFirst $ whenJust (spanRecs V.!? 0) \sr ->
-      -- Desktop only: on mobile the trace panel is a full-screen overlay, so
-      -- auto-opening it would bury the page behind span details on load.
+      -- Preload only when details fit inline; a drawer must wait for a span click.
       -- KeepCurrent: the panel opens when content lands rather than flashing a
       -- skeleton, so a re-fired preload can't wipe rendered details back to a loader.
-      div_ (spanDetailAttrs_ KeepCurrent pid.toText sr.uSpanId sr.timestamp <> [hxTrigger_ "load[window.innerWidth>=768]", term "hx-sync" "this:replace"]) pass
+      div_ (spanDetailAttrs_ KeepCurrent pid sr.uSpanId sr.timestamp <> [hxTrigger_ "load[document.getElementById('trace_span_container').clientWidth >= 64 * parseFloat(getComputedStyle(document.documentElement).fontSize)]", term "hx-sync" "this:replace"]) pass
   toHtml (SpanDetails pid s aptSpn) = toHtml $ LogItem.expandedItemView pid s aptSpn Nothing
   toHtml (TraceDetailsUnavailable selfUrl explorerUrl embedded reason) =
     -- The id is what Retry swaps: `closest div` would only replace the button row.
@@ -251,10 +377,8 @@ instance ToHtml TraceDetailsGet where
                 unless embedded
                   $ button_
                     [ class_ "btn btn-sm border-0 bg-fillWeaker text-textStrong hover:bg-fillWeak"
-                    , -- Only the log explorer renders #trace_expanded_view (Log.hs). Reached
-                      -- standalone (/p/<pid>/traces/<tid>) this panel still renders, and the
-                      -- unguarded send threw "'#trace_expanded_view' is null"; there the browser's
-                      -- own history is the way back.
+                    , -- 'LogItem.traceOverlay_' is on every project page; fetched bare (/p/<pid>/traces/<tid>)
+                      -- there is none, so the browser's history is the way back.
                       [__|on click if #trace_expanded_view exists then send closeTraceView to #trace_expanded_view else call history.back() end|]
                     ]
                     "Back to search results"
@@ -276,19 +400,18 @@ metricsOverViewGetH pid tabM fromM toM sinceM sourceM prefixM cursorM expandM la
   (_, _, bw) <- mkPageCtx pid
   now <- Time.currentTime
   let dataPointsTab = any (/= "charts") tabM
-      -- With no time parameters at all 'parseTime' yields no window, which the datapoints
-      -- tab then turned into an unbounded count over every metric row the project has ever
-      -- written. Fall back to the time picker's own default so the control and the data
-      -- agree, rather than defaulting further down where the picker would still read empty.
-      sinceOrDefault = if all isNothing [fromM, toM, sinceM] then Just TimePicker.defaultSince else sinceM
-      (_, _, currentRange) = parseTime fromM toM sinceOrDefault now
+      tp = TimePicker.TimePicker sinceM fromM toM
+      (_, _, currentRange) = TimePicker.parseTimeRange now tp
+      timeParams = case TimePicker.rangePairs tp of
+        [] -> [("since", TimePicker.defaultSince)]
+        ps -> ps
       bwconf =
         bw
           { prePageTitle = Nothing
           , pageTitle = "Explorer"
           , menuItem = Just "Explorer"
           , navTabs = Just $ explorerNavTabs_ pid "Metrics"
-          , docsLink = Just "https://monoscope.tech/docs/dashboard/dashboard-pages/metrics/"
+          , docsLink = Just "https://monoscopehq.com/docs/dashboard/dashboard-pages/metrics/"
           , pageActions = Just $ TimePicker.liveDataControls_ Nothing currentRange Nothing TimePicker.RefreshOnly
           }
   groups <- if appendM == Just True then pure [] else Telemetry.getMetricGroups pid
@@ -297,7 +420,7 @@ metricsOverViewGetH pid tabM fromM toM sinceM sourceM prefixM cursorM expandM la
           (fromMaybe "all" sourceM)
           (fromMaybe "all" prefixM)
           (T.strip $ fromMaybe "" queryM)
-          [(k, v) | (k, Just v) <- [("from", fromM), ("to", toM), ("since", sinceOrDefault)]]
+          timeParams
           groups
       cursor = max 0 $ fromMaybe 0 cursorM
   if dataPointsTab
@@ -316,11 +439,12 @@ metricsOverViewGetH pid tabM fromM toM sinceM sourceM prefixM cursorM expandM la
               catalog
       dashboards <- Dashboards.selectDashboardsSortedBy pid Dashboards.Desc Dashboards.DSUpdatedAt
       monitors <- Monitors.queryMonitorsAll pid
-      drawerM <- forM expandM $ fmap (fmap (metricsDetailsPage pid dashboards monitors (fromMaybe "all" sourceM) labelM currentRange)) . Telemetry.getMetricData pid
+      drawerM <- forM expandM $ fmap (fmap (metricsDetailsPage pid dashboards monitors filters.source labelM currentRange)) . Telemetry.getMetricData pid
       -- (dashboards, widgets, monitors) referencing each metric
       let refCounts = Map.fromList [(m.metricName, (length ds, sum (maybe 0 (countWidgetsWithMetric m.metricName) . (.schema) <$> ds), length ms)) | m <- dataPoints, let (ds, ms) = metricReferences m.metricName dashboards monitors]
-          pageUrl = metricPageUrl pid "datapoints" filters
-          countsUrl = "/p/" <> pid.toText <> "/metrics/datapoints/counts?" <> T.intercalate "&" [k <> "=" <> v | (k, v) <- filters.timeParams]
+          pageUrl = metricPageUrl pid "datapoints" filters Nothing Nothing
+          countsUrl = (urls.traces pid).dataPointCountsGetH (time "from") (time "to") (time "since")
+          time k = L.lookup k filters.timeParams
           bwconf' = bwconf{globalDrawerContent = join drawerM}
       addRespHeaders $ MetricsOVDataPointMain $ PageCtx bwconf' (pid, V.fromList dataPoints, refCounts, countsUrl, cursor, pageUrl, filters)
     else do
@@ -328,77 +452,56 @@ metricsOverViewGetH pid tabM fromM toM sinceM sourceM prefixM cursorM expandM la
           pageSize = 12
       -- Only the requested page comes back, not the whole catalogue. The inactive tail rides
       -- along in the same result set because it falls out of the same aggregate.
-      page <- Telemetry.getMetricCatalogPage pid sourceM prefixM queryM cutoff pageSize cursor (cursor == 0)
+      page <- Telemetry.getMetricCatalogPage pid sourceM prefixM queryM cutoff pageSize cursor (if cursor == 0 then Telemetry.ActivePageWithInactive else Telemetry.ActivePage)
       let metricList = page.active
           nextFetchUrl = do
             guard $ cursor + pageSize < page.activeTotal
-            pure $ metricPageUrl pid "charts" filters <> "&cursor=" <> show (cursor + pageSize)
+            pure $ metricPageUrl pid "charts" filters (Just $ cursor + pageSize) Nothing
       if appendM /= Just True
         then do
           -- References are only needed by the drawer, not the chart catalog.
           drawerM <- forM expandM \metricName -> metricDrawer pid metricName sourceM labelM currentRange
-          let bwconf' = bwconf{globalDrawerContent = join drawerM}
+          let bwconf' = bwconf{globalDrawerContent = toHtml <$> join drawerM}
           addRespHeaders $ MetricsOVChartsMain $ PageCtx bwconf' (pid, metricList, page.inactive, filters, page.activeTotal, nextFetchUrl)
-        else do
-          addRespHeaders $ MetricsOVChartsPaginated (pid, metricList, fromMaybe "all" sourceM, nextFetchUrl)
+        else addRespHeaders $ MetricsOVChartsPaginated (pid, metricList, filters.source, nextFetchUrl)
 
 
-dataPointCountsGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+dataPointCountsGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders DataPointCounts)
 dataPointCountsGetH pid fromM toM sinceM = do
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   void $ Projects.sessionAndProject pid
   now <- Time.currentTime
-  -- With no time parameters at all 'parseTime' yields no window, and an absolute range can
-  -- still arrive with one end missing. 'CatalogWithCounts' takes a required window precisely
-  -- so neither can reach the COUNT as an unbounded scan; collapsing to now..now returns no
-  -- counts, which is the safe way to be wrong here.
-  let rangeSince = if all isNothing [fromM, toM, sinceM] then Just TimePicker.defaultSince else sinceM
-      (from, to, _) = parseTime fromM toM rangeSince now
-  dataPoints <- Telemetry.getDataPointsData (Telemetry.CatalogWithCounts env.enableTimefusionReads (fromMaybe now from, fromMaybe now to)) pid
-  addRespHeaders $ dataPointCountCells_ dataPoints
+  -- An absolute range can still arrive with one end missing. 'CatalogWithCounts' takes a
+  -- required window so it can't reach the COUNT as an unbounded scan; collapsing to now..now
+  -- returns no counts, which is the safe way to be wrong here.
+  let (from, to, _) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
+  dataPoints <- Telemetry.getDataPointsData (Telemetry.CatalogWithCounts (fromMaybe now from, fromMaybe now to)) pid
+  addRespHeaders $ DataPointCounts dataPoints
 
 
 -- | Options for the metric-source picker, searched and capped server-side.
-metricServicesGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+metricServicesGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricServices)
 metricServicesGetH pid searchM currentM = do
   void $ Projects.sessionAndProject pid
   services <- Telemetry.getMetricServiceNames pid searchM serviceOptionsLimit
-  addRespHeaders $ serviceOptions_ (fromMaybe "all" currentM) services
+  addRespHeaders $ MetricServices (fromMaybe "all" currentM) services
 
 
-metricDetailsGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+metricDetailsGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricDetailsGet)
 metricDetailsGetH pid metricName fromM toM sinceM source labelM = do
   void $ Projects.sessionAndProject pid
   now <- Time.currentTime
-  let (_, _, currentRange) = parseTime fromM toM sinceM now
+  let (_, _, currentRange) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
   -- No related candidates passed in: ranking them needs the whole catalogue, so the
   -- Related tab hx-gets 'metricRelatedGetH' when it is first opened instead of every
   -- details render paying for it.
-  drawerM <- metricDrawer pid metricName source labelM currentRange
-  addRespHeaders $ fromMaybe (Components.emptyState_ def{icon = Just "circle-xmark"} "Metric not found" "") drawerM
+  addRespHeaders . MetricDetailsGet =<< metricDrawer pid metricName source labelM currentRange
 
 
 -- | The full catalogue is only needed to rank this opt-in tab; never make a drawer
 -- click wait for it.
-metricRelatedGetH :: Projects.ProjectId -> Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-metricRelatedGetH pid metricName sourceM = do
-  void $ Projects.sessionAndProject pid
-  metricM <- Telemetry.getMetricData pid metricName
-  candidates <- V.fromList <$> Telemetry.getMetricChartListData pid (mfilter (/= "all") sourceM) Nothing
-  addRespHeaders $ maybe "Metric not found" (\metric -> relatedMetrics pid (fromMaybe "all" sourceM) metric candidates) metricM
-
-
--- | Deep link that opens a trace in the log explorer's trace overlay. @Log.hs@'s
--- @traceOverlay@ reads @?showTrace=<traceId>/?timestamp=<ts>@ on load and fires
--- @loadTrace@, so a plain anchor from anywhere in the product lands in the
--- waterfall — no second overlay container to host, and no new page.
---
--- The timestamp is not decoration: 'traceH' without one widens from a +/-5min
--- window to a 3-day scan, which is what OOM-killed TimeFusion on 2026-07-21. For
--- an exemplar it must be the exemplar's own timestamp, which a cumulative
--- histogram can place weeks before the row that carried it.
-traceOverlayUrl :: Projects.ProjectId -> Text -> UTCTime -> Text
-traceOverlayUrl pid trId ts = "/p/" <> pid.toText <> "/log_explorer?showTrace=" <> toUriStr (trId <> "/?timestamp=" <> formatUTC ts)
+metricRelatedGetH :: Projects.ProjectId -> Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricFragment)
+metricRelatedGetH pid metricName sourceM = metricFragmentH pid metricName sourceM Nothing $ Related . V.fromList <$> Telemetry.getMetricChartListData pid (mfilter (/= "all") sourceM) Nothing
 
 
 -- | Representative traces for one metric. Rendered as a list for the Exemplars tab
@@ -420,7 +523,7 @@ instance ToHtml MetricExemplarsGet where
       $ linkList_ (Just ("Representative traces", "Traces this metric recorded a datapoint in, slowest first."))
       $ exemplars
       <&> \x ->
-        ( [href_ $ traceOverlayUrl pid x.point.traceId x.point.timestamp]
+        ( LogItem.traceLinkAttrs_ pid x.point.traceId x.point.timestamp
         , do
             span_ [class_ "block font-mono text-xs text-textStrong"] $ toHtml x.point.traceId
             div_ [class_ "mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-textWeak"] do
@@ -442,7 +545,7 @@ instance AE.ToJSON MetricExemplarsGet where
           , "timestamp" AE..= x.point.timestamp
           , "value" AE..= x.point.value
           , "metric_name" AE..= x.metricName
-          , "url" AE..= traceOverlayUrl pid x.point.traceId x.point.timestamp
+          , "url" AE..= LogItem.traceOverlayUrl pid x.point.traceId x.point.timestamp
           ]
       | x <- exemplars
       ]
@@ -465,10 +568,10 @@ linkList_ headerM rows = do
 metricExemplarsGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricExemplarsGet)
 metricExemplarsGetH pid metricName fromM toM sinceM = do
   void $ Projects.sessionAndProject pid
-  env <- (.env) <$> Reader.ask @AuthContext
+  env <- (.config) <$> Reader.ask @AuthContext
   now <- Time.currentTime
-  let (fromD, toD, _) = parseTime fromM toM sinceM now
-  exemplars <- Telemetry.metricExemplars env.enableTimefusionReads pid (Telemetry.ExemplarsOfMetric metricName) (fromMaybe (addUTCTime (-3600) now) fromD, fromMaybe now toD) exemplarPageSize
+  let (fromD, toD, _) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
+  exemplars <- Telemetry.metricExemplars pid (Telemetry.ExemplarsOfMetric metricName) (fromMaybe (addUTCTime (-3600) now) fromD, fromMaybe now toD) exemplarPageSize
   addRespHeaders $ MetricExemplarsGet pid metricName exemplars
 
 
@@ -492,12 +595,12 @@ exemplarValueText x = show @Text x.point.value <> (if x.metricUnit == "" then ""
 -- service tier answers for every row. This is Datadog's split (exact @trace_id@ join
 -- where it exists, unified-service-tag join otherwise), with the difference that our
 -- exact tier reaches metrics, which Datadog's cannot.
-relatedMetricsGetH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (RespHeaders (Html ()))
+relatedMetricsGetH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> ATAuthCtx (RespHeaders RelatedMetrics)
 relatedMetricsGetH pid rdId timestamp = withSpan_ "log-explorer.related-metrics" [] do
   void $ Projects.sessionAndProject pid
-  env <- (.env) <$> Reader.ask @AuthContext
-  Telemetry.otelRecordByProjectAndId env.enableTimefusionReads pid timestamp rdId >>= \case
-    Nothing -> addRespHeaders $ Components.emptyState_ def{size = ESCompact} "Record not found" ""
+  env <- (.config) <$> Reader.ask @AuthContext
+  Telemetry.otelRecordByProjectAndId pid timestamp rdId >>= \case
+    Nothing -> addRespHeaders RelatedRecordMissing
     Just record -> do
       let service = fromMaybe "" $ Telemetry.spanServiceName record
           -- A span brackets its own window; a log is an instant, so it borrows
@@ -506,84 +609,37 @@ relatedMetricsGetH pid rdId timestamp = withSpan_ "log-explorer.related-metrics"
             | record.kind == Just "log" = ((record.timestamp, record.timestamp), 1800)
             | otherwise = ((record.start_time, LogItem.spanEndOrCap record), 120)
           (lo, hi) = bimap (addUTCTime (-pad)) (addUTCTime pad) subject
-      exemplars <- fold <$> forM (record.context >>= (.trace_id) >>= guarded (not . T.null)) \trId -> Telemetry.metricExemplars env.enableTimefusionReads pid (Telemetry.ExemplarsOfTrace trId) (lo, hi) exemplarPageSize
+      exemplars <- fold <$> forM (record.context >>= (.trace_id) >>= guarded (not . T.null)) \trId -> Telemetry.metricExemplars pid (Telemetry.ExemplarsOfTrace trId) (lo, hi) exemplarPageSize
       serviceMetrics <- if T.null service then pure [] else take 6 . sortOn (Down . (.lastSeen)) <$> Telemetry.getMetricChartListData pid (Just service) Nothing
       -- The charts get the same padded window the exemplar query used and shade the
       -- record's own extent (@subject@) inside it.
-      addRespHeaders $ relatedMetrics_ pid service (lo, hi) subject exemplars serviceMetrics
+      addRespHeaders $ RelatedMetrics pid service (lo, hi) subject exemplars serviceMetrics
 
 
-relatedMetrics_ :: Projects.ProjectId -> Text -> (UTCTime, UTCTime) -> (UTCTime, UTCTime) -> [Telemetry.MetricExemplar] -> [Telemetry.MetricChartListData] -> Html ()
-relatedMetrics_ pid service (lo, hi) (subLo, subHi) exemplars serviceMetrics = div_ [class_ "flex flex-col gap-6 py-2"] do
-  section "Recorded in this trace" $ case exemplars of
-    [] -> hint "No metric reported a datapoint from this trace. Only metrics recorded inside a sampled span carry an exemplar."
-    xs -> linkList_ Nothing $ xs <&> \x -> ([href_ $ metricDetailUrl pid x.metricName "all" Nothing], span_ [class_ "block truncate text-textStrong"] $ toHtml x.metricName, toHtml $ exemplarValueText x)
-  section (if T.null service then "Service metrics" else "Metrics from " <> service) $ case serviceMetrics of
-    [] -> hint $ if T.null service then "This record names no service, so there is nothing to scope metrics to." else "No metrics reported by " <> service <> "."
-    ms -> div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] $ forM_ ms \m ->
-      div_ [class_ "h-40 rounded-xl border border-strokeWeak p-1"]
-        $ toHtml
-        $ (metricWidget pid m.metricName m.metricType m.metricUnit service Nothing (Just m.metricName) (Just $ "rel_" <> T.replace "." "_" m.metricName) Nothing)
-          { Widget.timeFrom = Just $ formatUTC lo
-          , Widget.timeTo = Just $ formatUTC hi
-          , Widget.highlightFrom = Just $ formatUTC subLo
-          , Widget.highlightTo = Just $ formatUTC subHi
-          }
-  where
-    hint :: Text -> Html ()
-    hint t = div_ [class_ "px-3 py-4 text-sm text-textWeak"] $ toHtml t
-    section :: Text -> Html () -> Html ()
-    section title body = div_ [class_ "flex flex-col gap-2"] do
-      span_ [class_ "px-3 text-xs font-medium text-textWeak"] $ toHtml title
-      body
-
-
-metricBreakdownGetH :: Projects.ProjectId -> Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-metricBreakdownGetH pid metricName labelM = do
-  void $ Projects.sessionAndProject pid
-  metricM <- Telemetry.getMetricData pid metricName
-  addRespHeaders $ flip foldMap metricM \metric ->
-    metricDetailChart pid metric "all" (mfilter (`elem` metric.metricLabels) labelM)
-
-
--- | The URL 'traceH' answers. Shared so an embedder's @hx-get@ and the failure
--- state's Retry are the same request by construction. @timestamp@ is not
--- optional in practice: without it the fetch widens from a +/-5min window to a
--- 3-day scan, which is what OOM-killed TimeFusion on 2026-07-21.
---
--- @spanIdM@ opens the fragment focused on one span. 'traceH' already resolves a
--- span by id for nav — it looks past the render page to find it — so an issue whose
--- error is buried deep in a large trace can point straight at the failing span
--- instead of dropping the reader at the root to hunt for it.
-traceFragmentUrl :: Projects.ProjectId -> Text -> Maybe UTCTime -> Bool -> Maybe Int -> Maybe Text -> Text
-traceFragmentUrl pid trId tsM embedded spansM spanIdM =
-  "/p/" <> pid.toText <> "/traces/" <> trId <> "/?" <> T.intercalate "&" (foldMap (\ts -> ["timestamp=" <> formatUTC ts]) tsM <> ["embed=true" | embedded] <> foldMap (\n -> ["spans=" <> show n]) spansM <> foldMap (\sid -> ["span_id=" <> toUriStr sid]) spanIdM)
+metricBreakdownGetH :: Projects.ProjectId -> Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricFragment)
+metricBreakdownGetH pid metricName label = metricFragmentH pid metricName Nothing label $ pure Breakdown
 
 
 -- Trace handler
 traceH :: Projects.ProjectId -> Text -> Maybe UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> ATAuthCtx (RespHeaders TraceDetailsGet)
 traceH pid trId timestamp spanIdM nav embedM spansM = do
-  env <- (.env) <$> Reader.ask @AuthContext
-  let useTf = env.enableTimefusionReads
-      embedded = isJust embedM
+  void $ Projects.sessionAndProject pid
+  env <- (.config) <$> Reader.ask @AuthContext
+  let embedded = isJust embedM
       loaded = fromMaybe Telemetry.defaultTraceSpanPage spansM
       -- Span lookup is not span rendering: nav has to FIND one span by id, so
       -- capping it at the render page would anchor the panel on the root
       -- whenever the clicked span sits past it. Take the clamp maximum instead —
       -- still bounded, and the trace is warm by the time anyone navigates it.
       lookupLimit = Just 5000
-      explorerUrl =
-        "/p/"
-          <> pid.toText
-          <> "/log_explorer?query="
-          <> toUriStr ("context___trace_id==" <> decodeUtf8 @Text (AE.encode trId))
-          <> maybe "&since=3D" (\ts -> "&from=" <> formatUTC (addUTCTime (-300) ts) <> "&to=" <> formatUTC (addUTCTime 300 ts)) timestamp
+      around d = formatUTC . addUTCTime d <$> timestamp
+      explorerUrl = (urls.logExplorer pid).logExplorerGet (Just $ "context___trace_id==" <> decodeUtf8 @Text (AE.encode trId)) Nothing (maybe (Just "3D") (const Nothing) timestamp) (around (-300)) (around 300) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       unavailable = TraceDetailsUnavailable (traceFragmentUrl pid trId timestamp embedded spansM spanIdM) explorerUrl embedded
   withSpan_ "trace.load" [] do
     now <- Time.currentTime
     if isJust nav
       then do
-        spanRecords' <- V.fromList <$> Telemetry.getSpanRecordsByTraceId useTf pid trId timestamp now lookupLimit
+        spanRecords' <- V.fromList <$> Telemetry.getSpanRecordsByTraceId pid trId timestamp now lookupLimit
         let bySpanId i = V.find (\x -> (x.context >>= (.span_id)) == Just i) spanRecords'
         case (spanIdM >>= bySpanId) <|> spanRecords' V.!? 0 of
           Nothing -> addRespHeaders $ unavailable TraceEmpty
@@ -599,7 +655,7 @@ traceH pid trId timestamp spanIdM nav embedM spansM = do
         -- gateway's own timeout. Bound it so this returns a retryable state
         -- instead of a 504 — 'try' outside 'timeout', since timeout signals by
         -- throwing into this thread and an inner catch-all would swallow it.
-        res <- trySync $ timeout (env.traceViewTimeoutSecs * 1_000_000) $ Telemetry.getTraceDetailsForView useTf pid trId timestamp now (Just loaded)
+        res <- trySync $ timeout (env.traceViewTimeoutSecs * 1_000_000) $ Telemetry.getTraceDetailsForView pid trId timestamp now (Just loaded)
         let loggedUnavailable reason evt extra = unavailable reason <$ Log.logAttention evt (AE.object $ ["project_id" AE..= pid, "trace_id" AE..= trId] <> extra)
         addRespHeaders
           =<< case res of
@@ -621,12 +677,12 @@ metricsToolbar_ pid tab filters status =
   div_ [id_ "metrics-toolbar", class_ "sticky top-0 z-20 bg-bgBase py-1 border-b border-strokeWeak flex flex-wrap items-center gap-3"] do
     div_ [class_ "flex items-center gap-2 shrink-0"] do
       span_ [class_ "text-xs font-medium text-textWeak"] "View"
-      navTabStrip_ ViewTabs "Metric view" "tabs-sm" [(label, metricPageUrl pid view filters, tab == view) | (label, view) <- [("Charts", "charts"), ("Table", "datapoints")]]
+      navTabStrip_ ViewTabs "Metric view" "tabs-sm" [(label, metricPageUrl pid view filters Nothing Nothing, tab == view) | (label, view) <- [("Charts", "charts"), ("Table", "datapoints")]]
     form_
       [ id_ "metric-filters"
-      , action_ $ "/p/" <> pid.toText <> "/metrics"
+      , action_ metricsUrl
       , method_ "get"
-      , hxGet_ $ "/p/" <> pid.toText <> "/metrics"
+      , hxGet_ metricsUrl
       , hxTarget_ "#main-content"
       , hxSelect_ "#main-content"
       , hxSwap_ "outerHTML settle:0 show:top"
@@ -642,8 +698,10 @@ metricsToolbar_ pid tab filters status =
           Components.options_ (Just filters.prefix) $ ("all", "All metric groups") : [(g, T.dropWhileEnd (`elem` ['.', '_']) g) | g <- filters.groups]
         Components.searchInput_ "grow min-w-32 bg-bgBase" "Search metrics" [name_ "q", id_ "search-input", value_ filters.query]
         button_ [type_ "submit", class_ "btn btn-sm"] "Search"
-        when (hasMetricFilters filters) $ a_ ([href_ $ metricPageUrl pid tab (clearedFilters filters), class_ "text-sm link"] <> navTabAttrs) "Clear filters"
+        when (hasMetricFilters filters) $ a_ ([href_ $ metricPageUrl pid tab (clearedFilters filters) Nothing Nothing, class_ "text-sm link"] <> navTabAttrs) "Clear filters"
     status
+  where
+    metricsUrl = (urls.traces pid).metricsOVGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
 
 -- | Service picker for the metric catalogue. A project can have thousands of services, so
@@ -651,39 +709,54 @@ metricsToolbar_ pid tab filters status =
 -- only exist once the popover is opened, and only the matching ones.
 servicePicker_ :: Projects.ProjectId -> Text -> Html ()
 servicePicker_ pid current = do
+  input_ [type_ "hidden", name_ "metric_source", id_ "metric-source-input", value_ current]
   button_ ([type_ "button", class_ "btn btn-sm min-w-36 justify-between gap-2 font-normal", Aria.label_ "Filter by service"] <> popoverTrigger_ "metric-service-picker") do
     span_ [class_ "flex items-center gap-1.5 truncate"] do
       faSprite_ "filter" "regular" $ "w-3 h-3 " <> bool "text-iconNeutral" "text-iconBrand" (current /= "all")
       toHtml $ if current == "all" then "All Services" else current
     faSprite_ "chevron-down" "regular" "w-2.5 h-2.5 text-iconNeutral"
-  div_ (popoverPanel_ "metric-service-picker" <> [class_ "dropdown dropdown-start z-30 w-72 bg-bgRaised border border-strokeWeak rounded-lg shadow-lg p-2 mt-1"]) do
-    Components.searchInput_
-      "w-full"
-      "Search services"
-      [ hxGet_ $ "/p/" <> pid.toText <> "/metrics/services"
-      , hxTrigger_ "input changed delay:200ms, toggle from:#metric-service-picker once"
-      , hxTarget_ "#metric-service-options"
-      , hxSwap_ "outerHTML"
-      , hxInclude_ "closest form"
-      , hxSelect_ "#metric-service-options"
-      , hxPushUrl_ "false"
-      , name_ "service_search"
-      ]
-    serviceOptions_ current [current | current /= "all"]
-    p_ [class_ "text-xs text-textWeak mt-2"] "Choose a service, then Search to apply."
+  Components.pickerPopover_ "metric-service-picker" "dropdown-start !z-30 mt-1 w-80" []
+    $ Components.pickerCard_
+      def
+        { Components.cardClass = "w-full"
+        , Components.inputType = "search"
+        , Components.inputLabel = Just "Search services"
+        , Components.placeholder = "Search services\x2026"
+        , Components.inputAttrs =
+            [ hxGet_ $ (urls.traces pid).metricServicesGetH Nothing Nothing
+            , hxTrigger_ "input changed delay:200ms, toggle from:#metric-service-picker once"
+            , hxTarget_ "#metric-service-options"
+            , hxSwap_ "outerHTML"
+            , hxInclude_ "closest form"
+            , hxSelect_ "#metric-service-options"
+            , hxPushUrl_ "false"
+            , name_ "service_search"
+            ]
+        , Components.hints = Components.pickerHints_ "Select" True
+        }
+    $ Components.PickerSlot
+    $ serviceOptions_ current [current | current /= "all"]
 
 
 -- | Options for 'servicePicker_'. Rendered by the server so the picker ships no markup
 -- until it is opened. The wrapper is part of the contract: it is what the picker's
 -- @hx-swap outerHTML@ replaces.
 serviceOptions_ :: Text -> [Text] -> Html ()
-serviceOptions_ current services = div_ [id_ "metric-service-options", class_ "max-h-72 overflow-y-auto", [__|on change send htmx:abort to <#metric-service-picker input[type=search]/>|]] do
-  forM_ (ordNub $ "all" : [current | current /= "all"] <> services) \service ->
-    label_ [class_ "flex items-center gap-2 px-2 py-2 text-sm cursor-pointer hover:bg-fillWeak"] do
-      input_ ([type_ "radio", name_ "metric_source", value_ service, class_ "radio radio-xs"] <> [checked_ | service == current])
-      span_ [class_ "truncate"] $ toHtml $ if service == "all" then "All Services" else service
-  when (null services) $ p_ [class_ "text-xs text-textWeak p-2"] "No matching services."
-  when (length services >= serviceOptionsLimit) $ p_ [class_ "text-xs text-textWeak p-2"] $ toHtml $ "Showing the first " <> show @Text serviceOptionsLimit <> " services — type to narrow."
+serviceOptions_ current services =
+  div_ [id_ "metric-service-options", role_ "listbox", class_ "max-h-72 overflow-y-auto overscroll-contain p-1"] do
+    forM_ (zip [0 :: Int ..] $ ordNub $ "all" : [current | current /= "all"] <> services) \(idx, service) -> do
+      let isCurrent = service == current
+          label = if service == "all" then "All Services" else service
+      Components.pickerItem_
+        button_
+        def{Components.active = idx == 0, Components.selected = isCurrent, Components.leading = Components.pickerIcon_ "cube", Components.filterable = False}
+        label
+        [ type_ "button"
+        , data_ "service" service
+        , [__|on click send htmx:abort to <#metric-service-picker [data-picker-input]/> then set the value of <#metric-service-picker [data-picker-input]/> to '' then set #metric-source-input.value to my.dataset.service then call #metric-service-picker.hidePopover() then call (closest <form/>).requestSubmit()|]
+        ]
+    when (null services) $ Components.pickerNoMatches_ "No matching services."
+    when (length services >= serviceOptionsLimit) $ p_ [class_ "px-3 py-1.5 text-xs text-textWeak"] $ toHtml $ "Showing the first " <> show @Text serviceOptionsLimit <> " services \x2014 type to narrow."
 
 
 serviceOptionsLimit :: Int
@@ -695,28 +768,34 @@ chartsPage pid metricList inactive filters activeCount nextUrl =
   div_ [class_ "flex flex-col gap-2 px-4 pb-4", term "hx-preload:inherited" "false"] do
     metricsToolbar_ pid "charts" filters
       $ span_ [class_ "text-xs text-textWeak tabular-nums", role_ "status"]
-      $ toHtml (show activeCount <> " matching metrics · seen in 7d")
+      $ toHtml (countNoun activeCount "matching metric" <> " · seen in 7d")
     if V.null metricList && V.null inactive
       then
         if hasMetricFilters filters
-          then Components.emptyState_ def{icon = Just "filter", action = ESCustom $ a_ ([class_ "btn btn-sm w-max mx-auto", href_ $ metricPageUrl pid "charts" (clearedFilters filters)] <> navTabAttrs) "Clear filters"} "No metrics match these filters" ""
+          then Components.emptyState_ def{icon = Just "filter", action = ESCustom $ a_ ([class_ "btn btn-sm w-max mx-auto", href_ $ metricPageUrl pid "charts" (clearedFilters filters) Nothing Nothing] <> navTabAttrs) "Clear filters"} "No metrics match these filters" ""
           else
             div_ [class_ "w-full flex items-center justify-center h-96"]
-              $ Components.emptyState_ def{icon = Just "chart-line", action = ESLink "https://monoscope.tech/docs/sdks/" "View SDK setup guides"} "No metrics found" "Metrics will appear here once your application starts sending telemetry data."
+              $ Components.emptyState_ def{icon = Just "chart-line", action = ESLink "https://monoscopehq.com/docs/sdks/" "View SDK setup guides"} "No metrics found" "Metrics will appear here once your application starts sending telemetry data."
       else do
         when (V.null metricList) $ div_ [class_ "text-textWeak text-sm py-4"] "No metrics received in the last 7 days."
-        unless (V.null inactive) $ inactiveMetricsList pid filters.source inactive
+        unless (V.null inactive)
+          $ Components.panel_ (Components.Collapsible False) def (countNoun (V.length inactive) "inactive metric" <> " (no data in 7 days)")
+          $ linkList_ Nothing
+          $ V.toList inactive
+          <&> \metric ->
+            ( [href_ $ metricExpandUrl pid metric.metricName filters.source Nothing] <> drawerLoadAttrs_ (metricDetailUrl pid metric.metricName filters.source Nothing)
+            , div_ [class_ "flex items-center gap-2"] do
+                faSprite_ "chart-line" "regular" "w-3.5 h-3.5 text-textWeak"
+                span_ [class_ "truncate font-mono"] $ toHtml metric.metricName
+            , span_ [class_ "text-xs"] $ toHtml $ "Last seen " <> formatTime defaultTimeLocale "%b %d, %Y" metric.lastSeen
+            )
         unless (V.null metricList)
           $ div_ [class_ "w-full grid grid-cols-1 gap-x-4 gap-y-5 pb-4 md:grid-cols-2 lg:grid-cols-3", id_ "metric_list_container"]
           $ chartList pid filters.source metricList nextUrl
 
 
-metricDetailUrl :: Projects.ProjectId -> Text -> Text -> Maybe Text -> Text
-metricDetailUrl pid metricName source labelM = "/p/" <> pid.toText <> "/metrics/details/" <> metricName <> "/?metric_source=" <> toUriStr source <> maybe "" (("&label=" <>) . toUriStr) labelM
-
-
 metricExpandUrl :: Projects.ProjectId -> Text -> Text -> Maybe Text -> Text
-metricExpandUrl pid metricName source labelM = "/p/" <> pid.toText <> "/metrics?tab=charts&metric_source=" <> toUriStr source <> "&expand=" <> toUriStr metricName <> maybe "" (("&label=" <>) . toUriStr) labelM
+metricExpandUrl pid metricName source labelM = (urls.traces pid).metricsOVGetH (Just "charts") Nothing Nothing Nothing (Just source) Nothing Nothing (Just metricName) labelM Nothing Nothing
 
 
 -- | htmx wiring shared by every control that re-renders the metric details drawer.
@@ -732,12 +811,10 @@ data DetailLoading = ShowSkeleton | KeepCurrent
 
 
 -- | htmx wiring for loading a span into the trace details side panel.
-spanDetailAttrs_ :: DetailLoading -> Text -> Text -> UTCTime -> [Attribute]
-spanDetailAttrs_ loading pidT spanUuid ts =
-  [ hxGet_ $ "/p/" <> pidT <> "/log_explorer/" <> spanUuid <> "/" <> toText (iso8601Show ts) <> "/detailed?source=spans"
-  , hxTarget_ "#trace_details_content"
-  , hxSwap_ "innerHTML"
-  ]
+spanDetailAttrs_ :: DetailLoading -> Projects.ProjectId -> Text -> UTCTime -> [Attribute]
+spanDetailAttrs_ loading pid spanUuid ts =
+  [hxGet_ $ (urls.logExplorer pid).logExplorerItemDetailedGet u ts (Just "spans") Nothing Nothing False | u <- toList (UUID.fromText spanUuid)]
+    <> [hxTarget_ "#trace_details_content", hxSwap_ "innerHTML"]
     <> case loading of
       ShowSkeleton -> [hxIndicator_ "#trace_details_container", term "hx-on::before:request" "htmx.find('#trace-details-open').checked = true"]
       -- The panel opens from #trace_details_content's own after:settle hook.
@@ -752,7 +829,7 @@ metricWidget pid metricName metricType metricUnit source mLabel mTitle mId mExpa
     { Widget.wType = Widget.WTTimeseriesLine
     , Widget.title = if isDistribution then (<> " · mean") <$> mTitle else mTitle
     , Widget.query = Just metricQuery
-    , Widget.layout = Just $ Widget.Layout{x = Just 0, y = Just 0, w = Just 2, h = Just 1}
+    , Widget.layout = Just def{Widget.x = Just 0, Widget.y = Just 0, Widget.w = Just 2, Widget.h = Just 1}
     , Widget.unit = Just metricUnit
     , Widget.eager = Just True
     , Widget.hideValue = Just True
@@ -771,7 +848,7 @@ metricWidget pid metricName metricType metricUnit source mLabel mTitle mId mExpa
         <> " | summarize "
         <> bool "avg(value)" "sum(distribution_sum) / sum(distribution_count)" isDistribution
         <> " by bin_auto(timestamp)"
-        <> maybe "" ("," <>) mLabel
+        <> foldMap ("," <>) mLabel
 
 
 chartList :: Projects.ProjectId -> Text -> V.Vector Telemetry.MetricChartListData -> Maybe Text -> Html ()
@@ -779,20 +856,17 @@ chartList pid source metricList nextUrl = do
   forM_ metricList \metric -> metricCard pid source metric.metricName metric.metricType metric.metricUnit metric.metricLabels Nothing
   case nextUrl of
     Nothing -> p_ [class_ "col-span-full py-4 text-center text-xs text-textWeak", role_ "status"] "All matching metrics loaded."
-    Just url ->
+    Just url -> do
+      let loadNext = [hxGet_ $ url <> "&append=true", hxTarget_ "#metric-pagination", hxSwap_ "outerHTML", hxIndicator_ "#metric-pagination", term "hx-sync" "#metric-filters:drop"]
       div_ [id_ "metric-pagination", class_ "col-span-full relative min-h-20 flex items-center justify-center"] do
-        span_ [class_ "absolute -top-96 h-96 w-px pointer-events-none", Aria.hidden_ "true", hxTrigger_ "intersect once", hxGet_ $ url <> "&append=true", hxTarget_ "#metric-pagination", hxSwap_ "outerHTML", hxIndicator_ "#metric-pagination", term "hx-sync" "#metric-filters:drop"] pass
-        a_ [href_ url, hxGet_ $ url <> "&append=true", hxTarget_ "#metric-pagination", hxSwap_ "outerHTML", hxIndicator_ "#metric-pagination", term "hx-sync" "#metric-filters:drop", class_ "btn btn-sm [.htmx-request_&]:hidden"] "Load more metrics"
+        -- A screen of lookahead: a page takes ~0.5s to arrive, longer than a scroll takes to cover 384px.
+        span_ ([class_ "absolute bottom-0 h-screen w-px pointer-events-none", Aria.hidden_ "true", hxTrigger_ "intersect once"] <> loadNext) pass
+        a_ ([href_ url, class_ "btn btn-sm [.htmx-request_&]:hidden"] <> loadNext) "Load more metrics"
         span_ [class_ "hidden [.htmx-request_&]:inline-flex text-sm text-textWeak", role_ "status"] "Loading more metrics…"
 
 
-metricCardGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-metricCardGetH pid metricName labelM sourceM = do
-  void $ Projects.sessionAndProject pid
-  metricM <- Telemetry.getMetricData pid metricName
-  addRespHeaders $ flip foldMap metricM \metric ->
-    let selected = mfilter (\l -> l == "all" || l `elem` metric.metricLabels) labelM
-     in metricCard pid (fromMaybe "all" sourceM) metric.metricName metric.metricType metric.metricUnit metric.metricLabels selected
+metricCardGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders MetricFragment)
+metricCardGetH pid metricName label sourceM = metricFragmentH pid metricName sourceM label $ pure Card
 
 
 metricCard :: Projects.ProjectId -> Text -> Text -> Text -> Text -> V.Vector Text -> Maybe Text -> Html ()
@@ -801,45 +875,27 @@ metricCard pid source metricName metricType metricUnit labels selectedM = do
       selected = if selectedM == Just "all" then Nothing else selectedM <|> listToMaybe orderedLabels
       cardId = "metric_" <> T.replace "." "_" metricName
       detailUrl = metricDetailUrl pid metricName source selected
-  div_ [class_ "w-full flex flex-col gap-2 metric_filterble", id_ cardId]
+  -- Off-screen cards skip layout and paint: hundreds of charts made every draw relayout them all.
+  div_ [class_ "w-full flex flex-col gap-2 metric_filterble [content-visibility:auto] [contain-intrinsic-size:auto_15rem]", id_ cardId]
     $ div_ [class_ "h-60"]
     $ toHtml
     $ (metricWidget pid metricName metricType metricUnit source selected (Just metricName) Nothing (Just detailUrl))
       { Widget.expandPushUrl = Just $ metricExpandUrl pid metricName source selected
       , Widget.groupByOptions = orderedLabels <$ guard (not $ null orderedLabels)
       , Widget.groupBySelected = Just $ fromMaybe "all" selected
-      , Widget.groupByUrl = Just $ "/p/" <> pid.toText <> "/metrics/card/" <> toUriStr metricName <> "?metric_source=" <> toUriStr source
+      , Widget.groupByUrl = Just $ (urls.traces pid).metricCardGetH metricName Nothing (Just source)
       , Widget.groupByTarget = Just $ "#" <> cardId
       }
 
 
-inactiveMetricsList :: Projects.ProjectId -> Text -> V.Vector Telemetry.MetricChartListData -> Html ()
-inactiveMetricsList pid source metrics = do
-  details_ [class_ "collapse collapse-arrow bg-bgRaised border border-strokeWeak rounded-lg"] do
-    summary_ [class_ "collapse-title min-h-0 py-2 pl-3 font-medium text-sm text-textWeak"]
-      $ toHtml
-      $ countNoun (V.length metrics) "inactive metric"
-      <> " (no data in 7 days)"
-    div_ [class_ "collapse-content px-0 pb-0"]
-      $ linkList_ Nothing
-      $ V.toList metrics
-      <&> \metric ->
-        ( [href_ $ metricExpandUrl pid metric.metricName source Nothing] <> drawerLoadAttrs_ (metricDetailUrl pid metric.metricName source Nothing)
-        , div_ [class_ "flex items-center gap-2"] do
-            faSprite_ "chart-line" "regular" "w-3.5 h-3.5 text-textWeak"
-            span_ [class_ "truncate font-mono"] $ toHtml metric.metricName
-        , span_ [class_ "text-xs"] $ toHtml $ "Last seen " <> formatTime defaultTimeLocale "%b %d, %Y" metric.lastSeen
-        )
-
-
-dataPointsPage :: Projects.ProjectId -> V.Vector Telemetry.MetricDataPoint -> Map Text (Int, Int, Int) -> Text -> Int -> Text -> MetricFilters -> Html ()
-dataPointsPage pid metrics refCounts countsUrl page pageUrl filters = do
+dataPointsPage :: Projects.ProjectId -> V.Vector Telemetry.MetricDataPoint -> Map Text (Int, Int, Int) -> Text -> Int -> MetricFilters -> Html ()
+dataPointsPage pid metrics refCounts countsUrl page filters = do
   -- take/drop, not V.slice: slice is partial and errors unless the whole
   -- window is in range, so a last page shorter than dataPointPageSize — or
   -- any project with fewer metrics than one page — crashed the tab with
   -- "invalid slice (0,25,3)".
   let rows = V.take dataPointPageSize $ V.drop (page * dataPointPageSize) allRows
-      metricRowUrl path = pageUrl <> "&cursor=" <> show page <> "&expand=" <> toUriStr path
+      metricRowUrl = metricPageUrl pid "datapoints" filters (Just page) . Just
   div_ [class_ "flex flex-col gap-4 px-4"] do
     -- Four icons, once each, instead of once per row: this table renders ~540 rows and the
     -- per-row copies were 886 KB of the 5.1 MB document.
@@ -865,8 +921,8 @@ dataPointsPage pid metrics refCounts countsUrl page pageUrl filters = do
                     div_ [class_ "w-10 shrink-0"]
                       $ when r.isGroup
                       $ div_ [class_ "w-full border border-strokeWeak flex justify-between gap-1 items-center rounded-sm px-1 py-0.5"] do
-                        faUse_ "chevron-right" "regular" "h-3 w-3 shrink-0 text-textStrong tree-chevron rotate-90 transition-transform"
-                        span_ [class_ "text-xs"] $ toHtml $ show r.childCount
+                        faUse_ "chevron-right" "regular" "h-3 w-3 shrink-0 text-textStrong transition-transform [[data-tree-collapsed=false]_&]:rotate-90"
+                        span_ [class_ "text-xs"] $ toHtml $ fmtInt r.childCount
                     whenJust r.parentPath \p -> span_ [class_ "text-textDisabled"] $ toHtml $ p <> "."
                     case r.metric of
                       Nothing -> span_ [class_ "text-textStrong font-medium"] $ toHtml r.segment
@@ -909,9 +965,9 @@ dataPointsPage pid metrics refCounts countsUrl page pageUrl filters = do
                 ( \r -> whenJust r.metric \_ -> do
                     let (d, w, a) = fromMaybe (0, 0, 0) $ Map.lookup r.fullPath refCounts
                     div_ [class_ "flex gap-2 items-center text-xs"] do
-                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Dashboards"] do faUse_ "grid" "regular" "w-3 h-3"; toHtml $ show d
-                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Widgets"] do faUse_ "chart-line" "regular" "w-3 h-3"; toHtml $ show w
-                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Monitors"] do faUse_ "bell" "regular" "w-3 h-3"; toHtml $ show a
+                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Dashboards"] do faUse_ "grid" "regular" "w-3 h-3"; toHtml $ fmtInt d
+                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Widgets"] do faUse_ "chart-line" "regular" "w-3 h-3"; toHtml $ fmtInt w
+                      span_ [class_ "flex gap-1 items-center badge badge-ghost", data_ "tippy-content" "Monitors"] do faUse_ "bell" "regular" "w-3 h-3"; toHtml $ fmtInt a
                 )
                 & Table.withAttrs [class_ "w-40"]
             ]
@@ -920,16 +976,16 @@ dataPointsPage pid metrics refCounts countsUrl page pageUrl filters = do
             def
               { Table.search = Nothing
               , Table.treeConfig = Just Table.TreeConfig{rowLevel = (.level), rowPath = (.fullPath), isGroupRow = (.isGroup)}
-              , Table.zeroState = Just Table.ZeroState{icon = "chart-line", title = "No metrics found", description = if hasMetricFilters filters then "Try another search or clear the filters." else "Metrics will appear here once your application starts sending telemetry data.", action = if hasMetricFilters filters then Table.ESLink (metricPageUrl pid "datapoints" (clearedFilters filters)) "Clear filters" else Table.ESLink "https://monoscope.tech/docs/sdks/" "View SDK setup guides"}
+              , Table.zeroState = Just Table.ZeroState{icon = "chart-line", title = "No metrics found", description = if hasMetricFilters filters then "Try another search or clear the filters." else "Metrics will appear here once your application starts sending telemetry data.", action = if hasMetricFilters filters then Table.ESLink (metricPageUrl pid "datapoints" (clearedFilters filters) Nothing Nothing) "Clear filters" else Table.ESLink "https://monoscopehq.com/docs/sdks/" "View SDK setup guides"}
               }
         }
     let total = V.length allRows
-    unless (total <= dataPointPageSize)
+    when (total > dataPointPageSize)
       $ div_ [class_ "flex items-center justify-between px-4 py-3 text-sm text-textWeak"] do
-        span_ [class_ "tabular-nums"] $ toHtml $ show (page * dataPointPageSize + 1) <> "-" <> show (min total ((page + 1) * dataPointPageSize)) <> " of " <> show total
+        span_ [class_ "tabular-nums"] $ toHtml $ fmtInt (page * dataPointPageSize + 1) <> "-" <> fmtInt (min total ((page + 1) * dataPointPageSize)) <> " of " <> fmtInt total
         div_ [class_ "join"] do
           let pageLink icon target enabled =
-                (if enabled then a_ ([class_ "btn btn-sm join-item", href_ $ pageUrl <> "&cursor=" <> show target] <> navTabAttrs) else span_ [class_ "btn btn-sm join-item btn-disabled"])
+                (if enabled then a_ ([class_ "btn btn-sm join-item", href_ $ metricPageUrl pid "datapoints" filters (Just target) Nothing] <> navTabAttrs) else span_ [class_ "btn btn-sm join-item btn-disabled"])
                   $ faSprite_ icon "regular" "w-4 h-4"
           pageLink "chevron-left" (page - 1) (page > 0)
           pageLink "chevron-right" (page + 1) ((page + 1) * dataPointPageSize < total)
@@ -962,12 +1018,6 @@ metricDataPointCount_ oob metricName countM =
     $ maybe "…" prettyPrintCount countM
 
 
-dataPointCountCells_ :: [Telemetry.MetricDataPoint] -> Html ()
-dataPointCountCells_ dataPoints = do
-  forM_ dataPoints \metric -> metricDataPointCount_ True metric.metricName metric.dataPointsCount
-  span_ [id_ "metric-datapoint-count-status", role_ "status", class_ "text-xs text-textWeak", term "hx-swap-oob" "true"] "Datapoint counts loaded."
-
-
 -- | Prefer datapoint attributes, then service identity, then other resource fields.
 -- Share this order between the default chart grouping and the dimension controls.
 metricDimensions :: V.Vector Text -> [Text]
@@ -989,7 +1039,6 @@ metricsDetailsPage pid allDashboards allMonitors source labelM currentRange metr
       sources = metric.serviceNames
       (dashboards, monitors) = metricReferences metric.metricName allDashboards allMonitors
       selected = mfilter (`elem` metric.metricLabels) labelM
-      detailsBase = "/p/" <> pid.toText <> "/metrics/details/" <> metric.metricName <> "/"
       sortedLabels = metricDimensions metric.metricLabels
       dimensions = maybe sortedLabels (\label -> label : filter (/= label) sortedLabels) selected
       (topDimensions, moreDimensions) = splitAt 4 dimensions
@@ -1002,9 +1051,9 @@ metricsDetailsPage pid allDashboards allMonitors source labelM currentRange metr
               <> metricDetailSwap_
           )
           $ toHtml label
-      lazyTab tabId contentId path lbl = do
+      lazyTab tabId contentId url lbl = do
         input_ [type_ "radio", name_ "metric-tabs", role_ "tab", class_ "tab", Aria.label_ lbl, id_ tabId]
-        Components.lazyPanel_ (detailsBase <> path) ("change from:#" <> tabId <> " once") ("Loading " <> T.toLower lbl) [class_ "tab-content px-4 pb-4 mt-2 text-textWeak font-normal", id_ contentId, term "hx-ext" "forward-page-params"]
+        Components.lazyPanel_ url ("change from:#" <> tabId <> " once") ("Loading " <> T.toLower lbl) [class_ "tab-content px-4 pb-4 mt-2 text-textWeak font-normal", id_ contentId, term "hx-ext" "forward-page-params"]
   div_
     ( [ id_ "metric-details-content"
       , class_ "flex flex-col gap-5 h-full"
@@ -1024,7 +1073,7 @@ metricsDetailsPage pid allDashboards allMonitors source labelM currentRange metr
             select_
               ( [ class_ "select select-sm cursor-pointer bg-bgRaised text-textStrong border border-strokeStrong rounded-lg w-36 focus:outline-hidden focus:ring-2 focus:ring-strokeFocus max-md:h-11"
                 , Aria.label_ "Metric data source"
-                , hxGet_ detailsBase
+                , hxGet_ $ (urls.traces pid).metricDetailsGetH metric.metricName Nothing Nothing Nothing Nothing Nothing
                 , name_ "metric_source"
                 ]
                   <> metricDetailSwap_
@@ -1054,28 +1103,25 @@ metricsDetailsPage pid allDashboards allMonitors source labelM currentRange metr
                   span_ [class_ "mt-1 block text-xs text-textWeak"] "Choose a dimension to split the chart."
                   dimensionChips topDimensions
                   unless (null moreDimensions)
-                    $ details_ [class_ "mt-3"] do
-                      summary_ [class_ "inline-flex cursor-pointer items-center text-sm text-textWeak hover:text-textStrong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-strokeFocus max-md:min-h-11 max-md:text-sm"] $ "Show " <> toHtml (prettyPrintCount $ length moreDimensions) <> " more dimensions"
-                      dimensionChips moreDimensions
+                    $ Components.disclosure_ [class_ "mt-3"] "text-sm text-textWeak hover:text-textStrong max-md:min-h-11 max-md:text-sm" ("Show " <> toHtml (prettyPrintCount $ length moreDimensions) <> " more dimensions")
+                    $ dimensionChips moreDimensions
               unless (V.null sources)
-                $ details_ [class_ "border-t border-strokeWeak pt-4"] do
-                  summary_ [class_ "inline-flex cursor-pointer items-center text-sm text-textWeak hover:text-textStrong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-strokeFocus max-md:min-h-11 max-md:text-sm"] do
-                    "Reporting services"
-                    span_ [class_ "ml-1 text-textDisabled"] $ "(" <> toHtml (prettyPrintCount $ V.length sources) <> ")"
-                  div_ [class_ "mt-2 flex flex-wrap gap-1.5"] $ forM_ sources $ \service ->
-                    span_ [class_ "badge badge-ghost font-normal"] $ toHtml service
+                $ Components.disclosure_ [class_ "border-t border-strokeWeak pt-4"] "text-sm text-textWeak hover:text-textStrong max-md:min-h-11 max-md:text-sm" ("Reporting services" >> span_ [class_ "ml-1 text-textDisabled"] ("(" <> toHtml (prettyPrintCount $ V.length sources) <> ")"))
+                $ div_ [class_ "mt-2 flex flex-wrap gap-1.5"]
+                $ forM_ sources
+                $ \service -> span_ [class_ "badge badge-ghost font-normal"] $ toHtml service
               unless (null dashboards && null monitors)
                 $ div_ [class_ "border-t border-strokeWeak pt-4"] do
                   span_ [class_ "text-xs font-medium text-textWeak"] "Used by"
                   div_ [class_ "mt-2"]
                     $ linkList_ Nothing
-                    $ (map (\d -> ("dashboards/" <> d.id.toText, d.title)) dashboards <> map (\m -> ("monitors/alerts/" <> m.id.toText, "Monitor")) monitors)
-                    <&> \(path, label) -> ([href_ $ "/p/" <> pid.toText <> "/" <> path], span_ [class_ "block truncate text-textStrong"] $ toHtml label, pass)
+                    $ (map (\d -> (urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing [], d.title)) dashboards <> map (\m -> ((urls.monitors pid).alertSingleGet m.id, "Monitor")) monitors)
+                    <&> \(url, label) -> ([href_ url], span_ [class_ "block truncate text-textStrong"] $ toHtml label, pass)
           -- Each fetch hangs off its radio's own `change` (htmx `from:`): an unselected
           -- `.tab-content` is display:none and never fires `intersect`. Fetched on first
           -- reveal: an exemplar lookup is a text scan over raw metric rows.
-          lazyTab "metric-tab-related" "metric-related-content" "related" "Related metrics"
-          lazyTab "metric-tab-ex" "ex-content" "exemplars" "Exemplars"
+          lazyTab "metric-tab-related" "metric-related-content" ((urls.traces pid).metricRelatedGetH metric.metricName Nothing) "Related metrics"
+          lazyTab "metric-tab-ex" "ex-content" ((urls.traces pid).metricExemplarsGetH metric.metricName Nothing Nothing Nothing) "Exemplars"
 
 
 relatedMetrics :: Projects.ProjectId -> Text -> Telemetry.MetricDataPoint -> V.Vector Telemetry.MetricChartListData -> Html ()
@@ -1086,7 +1132,7 @@ relatedMetrics pid source metric candidates =
       linkList_ (Just ("Related metrics", "Metrics with a similar name or dimensions."))
         $ related
         <&> \candidate ->
-          ( [href_ $ metricDetailUrl pid candidate.metricName source Nothing, hxGet_ $ metricDetailUrl pid candidate.metricName source Nothing] <> metricDetailSwap_
+          ( ([href_, hxGet_] <*> [metricDetailUrl pid candidate.metricName source Nothing]) <> metricDetailSwap_
           , do
               span_ [class_ "block truncate font-medium text-textStrong"] $ toHtml candidate.metricName
               div_ [class_ "mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-textWeak"] do
@@ -1117,7 +1163,7 @@ metricDetailChart pid metric source selected =
   -- The exemplar overlay is opt-in per chart and declared here, next to the chart it
   -- decorates: widgets.ts looks for this attribute on an ancestor and, finding it,
   -- draws a diamond per representative trace over the series.
-  div_ [class_ "h-72 w-full", id_ $ chartId <> "-container", term "data-exemplars-url" $ "/p/" <> pid.toText <> "/metrics/details/" <> metric.metricName <> "/exemplars"]
+  div_ [class_ "h-72 w-full", id_ $ chartId <> "-container", term "data-exemplars-url" $ (urls.traces pid).metricExemplarsGetH metric.metricName Nothing Nothing Nothing]
     $ toHtml
     $ (metricWidget pid metric.metricName metric.metricType metric.metricUnit source selected Nothing (Just chartId) Nothing)
       { Widget.groupByOptions = metricDimensions metric.metricLabels <$ guard (not $ V.null metric.metricLabels)
@@ -1162,12 +1208,13 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
       -- reports counts and durations only. Node size comes from the duration share.
       (traceHops, traceDurationNs) = ServiceGraph.traceEdgeSamples spanRecords
       traceGraph = ServiceGraph.buildServiceGraph 0 serviceMapNodeCap ServiceGraph.CollapseOff (Just traceDurationNs) traceHops
-  div_ [class_ "w-full h-full flex overflow-hidden", id_ "trace_span_container"] $ do
+  div_ [class_ "@container/trace w-full h-full flex overflow-hidden", id_ "trace_span_container"] $ do
     div_ [class_ "flex flex-col grow min-w-0 gap-4 p-2 pb-4 overflow-y-auto overflow-x-hidden overscroll-y-contain c-scroll"] $ do
-      div_ [class_ "flex flex-wrap justify-between items-center gap-y-1"] do
+      -- Embedded in an issue, the event header already dates the trace and the stats row gives its duration.
+      div_ [class_ "flex flex-wrap justify-between items-center gap-y-1 [.investigation-content_&]:hidden"] do
         div_ [class_ "flex items-center gap-3"] $ do
           button_
-            [ class_ "cursor-pointer hidden [#apiLogsPage_&]:flex items-center gap-1.5 text-sm font-medium text-textBrand"
+            [ class_ "cursor-pointer hidden [#apiLogsPage_&]:flex [.page-trace-overlay_&]:flex items-center gap-1.5 text-sm font-medium text-textBrand"
             , term "data-share-hide" ""
             , term "aria-label" "Back to event details"
             , -- Same guard as the fallback panel's Back button above: CSS only hides this
@@ -1198,7 +1245,7 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
               ]
               $ faSprite_ "xmark" "regular" "w-3.5 h-3.5 text-iconNeutral"
 
-      div_ [class_ "flex gap-1 w-full max-md:mt-2 mt-5"] $ do
+      div_ [class_ "flex gap-1 w-full max-md:mt-2 mt-5 [.investigation-content_&]:mt-0"] $ do
         div_ [role_ "tablist", class_ "w-full flex flex-col gap-2 group/tt", id_ "trace-tabs"] $ do
           div_ [class_ "flex flex-col gap-2"] do
             div_ [class_ "flex flex-wrap justify-between gap-y-1 mb-2"] do
@@ -1223,9 +1270,16 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
               div_ [class_ "flex items-center gap-2 shrink-0"] do
                 -- The stats describe what is drawn, so "Spans" reads e.g. "300+"
                 -- while more remain rather than claiming to be the whole trace.
-                stBox "Spans" (show (length spanRecords) <> maybe "" (const "+") moreUrl) Nothing
+                stBox "Spans" (show (length spanRecords) <> foldMap (const "+") moreUrl) Nothing
                 stBox "Errors" (show $ length $ V.filter (\s -> s.status == Just SSError) spanRecords) $ Just (faSprite_ "alert-triangle" "regular" "w-3 h-3 text-iconError")
                 stBox "Duration" (toText $ getDurationNSMS traceItem.traceDurationNs) $ Just (faSprite_ "clock" "regular" "w-3 h-3 text-iconNeutral")
+                whenJust (viaNonEmpty sum [c | sp <- V.toList spanRecords, Just (AE.String op) <- [GenAIMessages.genAIAt sp.attributes ["operation", "name"]], GenAI.isInferenceOp op, Just c <- [GenAIMessages.genAINum sp.attributes ["usage", "cost"]]]) \cost ->
+                  stBox "LLM cost" (GenAI.formatUsd cost) $ Just (faSprite_ "sparkles" "regular" "w-3 h-3 text-iconNeutral")
+                -- The same key the LLM pages group by: a span's conversation id, else the trace if it ran an agent.
+                let genAI ks = mapMaybe (\sp -> GenAIMessages.genAIAt sp.attributes ks) (V.toList spanRecords)
+                    around' d = Just $ toText $ iso8601Show $ addUTCTime d traceItem.traceStartTime
+                whenJust (listToMaybe [k | AE.String k <- genAI ["conversation", "id"]] <|> (traceItem.traceId <$ guard (any (`elem` map AE.String GenAI.agentRunOps) (genAI ["operation", "name"])))) \k ->
+                  a_ [class_ "btn btn-xs", href_ $ (urls.traces pid).llmConversationGetH k (around' (-3600)) (around' 3600) Nothing] $ faSprite_ "sparkles" "regular" "w-3 h-3" >> "View conversation"
             whenJust moreUrl \url ->
               div_ [id_ "trace-load-more", class_ "flex items-center justify-between gap-2 rounded-lg border border-strokeWeak bg-fillWeaker px-3 py-1.5"] do
                 span_ [class_ "text-xs text-textWeak"] "This trace is larger than one page. Search and the waterfall only cover what's loaded."
@@ -1250,7 +1304,7 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
                       , onpointerdown_ $ "navigateSpans('" <> dir <> "')"
                       ]
                       $ faSprite_ icon "regular" "w-3 h-3"
-              button_ [class_ "btn border border-strokeWeak bg-fillWeaker h-9 hidden", id_ "reset-zoom-btn"] "Reset Zoom"
+              button_ [class_ "btn border border-strokeWeak bg-fillWeaker h-9 hidden group-data-[flame-zoomed=true]/tt:inline-flex", id_ "reset-zoom-btn"] "Reset Zoom"
           div_ [role_ "tabpanel", class_ "a-tab-content w-full hidden group-has-[#tab-timeline:checked]/tt:block", id_ "flame_graph"] do
             div_ [class_ "flex max-md:flex-col gap-2 w-full pt-2 relative", style_ "--tl-left:65%", id_ $ "timeline-layout-" <> traceItem.traceId] do
               div_
@@ -1266,7 +1320,7 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
                       div_ [class_ "h-[calc(100%-24px)] mt-[24px] w-[1px] bg-strokeWeak"] pass
               resizeDivider_ "--tl-left" 30 85 "resize" "max-md:hidden top-2"
               div_ [class_ "border rounded-lg md:w-[calc(100%-var(--tl-left)-8px)] w-full overflow-x-hidden"] do
-                h3_ [class_ "w-full flex px-3 py-2 font-medium justify-between items-center text-xs text-textWeak border-b"] do
+                div_ [class_ "w-full flex px-3 py-2 font-medium justify-between items-center text-xs text-textWeak border-b"] do
                   span_ [] "Services"
                   span_ [] "Exec Time %"
                 div_ [class_ "w-full overflow-x-hidden text-textWeak text-xs", id_ $ "services-" <> traceItem.traceId] do
@@ -1292,7 +1346,7 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
                 div_ [class_ "flex items-center gap-1.5"] do
                   div_ [class_ $ "w-2.5 h-2.5 rounded-full shrink-0 " <> getServiceColor s serviceColors] pass
                   span_ [class_ "truncate max-w-40"] $ toHtml s
-            div_ [class_ "border border-strokeWeak w-full rounded-2xl min-h-[230px] overflow-y-auto overflow-x-hidden relative", style_ "--wf-left:35%", id_ $ "waterfall-container-" <> traceItem.traceId] do
+            div_ [class_ "border border-strokeWeak w-full rounded-2xl min-h-[230px] overflow-y-auto overflow-x-hidden relative", style_ "--wf-left:min(60%,max(18rem,40%))", id_ $ "waterfall-container-" <> traceItem.traceId] do
               resizeDivider_ "--wf-left" 15 70 "waterfallResize" "waterfall-divider"
               div_ [class_ "h-full top-0 absolute z-30 hidden pointer-events-none", id_ $ "wf-time-indicator-" <> traceItem.traceId] do
                 div_ [class_ "relative h-full"] do
@@ -1314,11 +1368,17 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
           div_ [role_ "tabpanel", class_ "a-tab-content pt-2 hidden group-has-[#tab-map:checked]/tt:block", id_ "service_map"] do
             serviceMapPanel_ pid ("trace-service-map-" <> traceItem.traceId) traceGraph serviceColors Nothing
     -- Open state is this checkbox: rows check it before loading a span, close unchecks it.
-    input_ [type_ "checkbox", class_ "hidden peer/trace", id_ "trace-details-open"]
-    div_ [class_ "hidden md:peer-checked/trace:block", id_ "trace-details-resizer-wrapper"]
+    uiToggle_ [class_ "hidden peer/trace", id_ "trace-details-open"]
+    div_ [class_ "hidden @min-[64rem]/trace:peer-checked/trace:block", id_ "trace-details-resizer-wrapper"]
       $ Components.resizerWith_ [data_ "min" "260", data_ "max" "70vw"] "trace_details_container" "trace_details_width" False
+    label_
+      [ Lucid.for_ "trace-details-open"
+      , Aria.label_ "Close span details"
+      , class_ "hidden @max-[64rem]/trace:peer-checked/trace:block fixed inset-0 z-40 bg-transparent pointer-events-none max-md:bg-black/40 max-md:pointer-events-auto"
+      ]
+      ""
     div_
-      [ class_ "details-panel group/tdp shrink-0 h-full w-1/3 max-w-0 overflow-hidden overflow-y-auto c-scroll bg-bgBase peer-checked/trace:max-w-[70vw] peer-checked/trace:border-l border-strokeWeak max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-full! max-md:peer-checked/trace:max-w-full"
+      [ class_ "details-panel group/tdp shrink-0 h-full w-1/3 max-w-0 overflow-hidden overflow-y-auto c-scroll bg-bgBase peer-checked/trace:max-w-[70vw] peer-checked/trace:border-l border-strokeWeak @max-[64rem]/trace:hidden @max-[64rem]/trace:peer-checked/trace:block @max-[64rem]/trace:fixed! @max-[64rem]/trace:inset-[0_0_0_auto]! @max-[64rem]/trace:z-50 @max-[64rem]/trace:w-[min(56rem,100vw)]! @max-[64rem]/trace:h-dvh! @max-[64rem]/trace:max-h-none! @max-[64rem]/trace:peer-checked/trace:max-w-full!"
       , id_ "trace_details_container"
       , -- Close buttons in the shared detail view send closeDetailPanel to their .details-panel.
         [__|init set my *width to localStorage.getItem('resizer-trace_details_width') or '' end
@@ -1354,9 +1414,10 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
           , "hasErrors" AE..= sp.hasErrors
           , "totalSpans" AE..= (1 :: Int)
           ]
-      spanJson = encodeText $ spanMinToFlame <$> flattenTrees rootSpans
-      colorsJson = encodeText serviceColors
-      trId = traceItem.traceId
+      -- Span and service names are telemetry; aeson leaves '<' alone, so </script> closed the element.
+      spanJson = scriptJson $ spanMinToFlame <$> flattenTrees rootSpans
+      colorsJson = scriptJson serviceColors
+      trId = scriptJson traceItem.traceId
   script_
     [text|
     function navigateSpans(direction) {
@@ -1375,14 +1436,14 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
       if (typeof waterFallGraphChart === 'undefined' || !tabs) return;
       if (!tabs.dataset.waterfallInit) {
         tabs.dataset.waterfallInit = '1';
-        waterFallGraphChart("$trId", $colorsJson);
+        waterFallGraphChart($trId, $colorsJson);
       }
       if (timeline && !timeline.dataset.timelineListener) {
         timeline.dataset.timelineListener = '1';
         timeline.addEventListener('tab-visible', () => {
           if (typeof flameGraphChart === 'undefined' || timeline.dataset.timelineInit) return;
           timeline.dataset.timelineInit = '1';
-          flameGraphChart($spanJson, "$trId", $colorsJson);
+          flameGraphChart($spanJson, $trId, $colorsJson);
         }, {once: true});
       }
     }
@@ -1421,21 +1482,22 @@ renderSpanListTable services colors records =
           avgDuration = if listLen == 0 then 0 else duration `div` toInteger listLen
           pctOfTotal = if totalDuration == 0 then 0 else duration * 100 `div` totalDuration
       tr_
-        [ class_ $ "w-full overflow-x-hidden p-2 cursor-pointer font-medium hover:bg-fillWeaker border-b-2 last:border-b-0" <> bool "" " bg-fillError-weak/30" hasErr
-        , [__|on click toggle .hidden on next <tr/> then toggle .rotate-90 on the first <svg/> in the first <td/> in me|]
+        [ class_ $ "w-full overflow-x-hidden p-2 cursor-pointer font-medium hover:bg-fillWeaker border-b-2 last:border-b-0 [&[aria-expanded=true]+tr]:table-row [&[aria-expanded=true]_svg.svc-chev]:rotate-90" <> bool "" " bg-fillError-weak/30" hasErr
+        , term "aria-expanded" "false"
+        , [__|on click if @aria-expanded is 'true' set @aria-expanded to 'false' else set @aria-expanded to 'true' end|]
         ]
         do
           td_ [class_ "ml-1 px-2 py-1 w-[600px] text-textStrong truncate flex items-center gap-1 font-medium"] do
             div_ [class_ $ "w-1 h-4 " <> if hasErr then "bg-fillError-strong" else "bg-fillBrand-weak"] pass
-            faSprite_ "chevron-right" "regular" "h-3 w-3 mr-2 text-iconNeutral"
+            faSprite_ "chevron-right" "regular" "svc-chev h-3 w-3 mr-2 text-iconNeutral transition-transform"
             div_ [class_ $ "w-3 h-3 rounded-sm " <> getServiceColor service colors] pass
             span_ [] $ toHtml service
-          td_ [class_ "px-2 py-1 max-w-48 text-textWeak truncate pl-4 tabular-nums"] $ toHtml $ show listLen
+          td_ [class_ "px-2 py-1 max-w-48 text-textWeak truncate pl-4 tabular-nums"] $ toHtml $ fmtInt listLen
           td_ [class_ "px-2 py-1 max-w-48 truncate pl-4 tabular-nums"]
             $ if hasErr
               then span_ [class_ "inline-flex items-center gap-1 text-textError font-semibold", title_ "Spans with exception events"] do
                 span_ [class_ "w-1.5 h-1.5 rounded-full bg-fillError-strong"] pass
-                toHtml $ show errCount
+                toHtml $ fmtInt errCount
               else span_ [class_ "text-textWeak/60"] "—"
           forM_ ([getDurationNSMS avgDuration, getDurationNSMS duration, show pctOfTotal <> "%"] :: [Text]) $ td_ [class_ "px-2 py-1 max-w-48 text-textWeak truncate pl-4 tabular-nums"] . toHtml
       tr_ [class_ "hidden p-0 m-0", [__|on click halt|]]
@@ -1444,10 +1506,10 @@ renderSpanListTable services colors records =
         $ table_ [class_ "table w-full"] do
           thead_ [class_ "border-b border-strokeWeak"]
             $ tr_ [class_ "p-2 border-b font-medium"]
-            $ forM_ (["Time", "Span name", "Event type", "Span kind", "Exec. time"] :: [Text]) (td_ [] . toHtml)
+            $ forM_ (["Time", "Span name", "Event type", "Span kind", "Exec. time"] :: [Text]) (th_ [scope_ "col"] . toHtml)
           tbody_ $ forM_ filterRecords \spanRecord -> do
-            let reqType = maybe "" (\(t, _, _, _) -> t) $ getRequestDetails spanRecord.attributes
-            tr_ ([id_ $ "sp-list-" <> spanRecord.spanId, class_ "span-filterble font-medium"] <> spanDetailAttrs_ ShowSkeleton (UUID.toText spanRecord.projectId) spanRecord.uSpanId spanRecord.timestamp) do
+            let reqType = foldMap (\(t, _, _, _) -> t) $ getRequestDetails spanRecord.attributes
+            tr_ ([id_ $ "sp-list-" <> spanRecord.spanId, class_ "span-filterble font-medium"] <> spanDetailAttrs_ ShowSkeleton (UUIDId spanRecord.projectId) spanRecord.uSpanId spanRecord.timestamp) do
               td_ $ Components.localTimeFmt_ "MMM dd yyyy HH:mm:ss.SSS" spanRecord.timestamp
               td_ $ toHtml spanRecord.spanName
               forM_ ([reqType, T.drop 2 $ maybe "" show spanRecord.kind, getDurationNSMS spanRecord.spanDurationNs] :: [Text]) $ td_ [] . span_ [class_ "cbadge-sm badge-neutral"] . toHtml
@@ -1530,11 +1592,17 @@ buildSpanTree_ :: Projects.ProjectId -> SpanTree -> Int -> HashMap Text Text -> 
 buildSpanTree_ pid sp level scol = do
   let hasChildren = not $ null sp.children
       serviceCol = getServiceColor sp.spanRecord.serviceName scol
-      indent = show (level * 12) <> "px"
+      treeIndent = min level 4 * 8 + max 0 (level - 4) * 4
+      indent = show (8 + treeIndent) <> "px"
       isSynthetic = isNothing sp.spanRecord.uSpanId
       label = fromMaybe sp.spanRecord.spanName (spanDisplayLabel sp.spanRecord.attributes)
-      tip = sp.spanRecord.serviceName <> " — " <> label
-  div_ [class_ "span-filterble"] do
+      attr k = Telemetry.atMapText k sp.spanRecord.attributes
+      operation = fromMaybe label (attr "db.query.text" <|> attr "db.statement")
+      operationLines = L.dropWhileEnd (T.all isSpace) $ dropWhile (T.all isSpace) $ lines operation
+      operationIndent = fromMaybe 0 $ viaNonEmpty minimum1 [T.length $ T.takeWhile isSpace line | line <- operationLines, not $ T.all isSpace line]
+      errorMessage = fold $ guard sp.spanRecord.hasErrors *> (attr "exception.message" <|> attr "error.message")
+      tip = "Service: " <> sp.spanRecord.serviceName <> "\nSpan: " <> sp.spanRecord.spanName <> (if label == sp.spanRecord.spanName then "" else "\nOperation: " <> label) <> "\nDepth: " <> show level
+  div_ [class_ "span-filterble [&[data-collapsed=true]>.waterfall-children]:hidden"] do
     div_
       ( [ class_ $ "flex items-center w-full h-7 hover:bg-fillWeaker waterfall-row" <> bool "" " bg-fillError-weak/40 hover:bg-fillError-weak" sp.spanRecord.hasErrors <> bool " cursor-pointer" " italic text-textWeak bg-fillWeaker/50" isSynthetic
         , id_ $ "trigger-span-" <> sp.spanRecord.spanId
@@ -1548,27 +1616,26 @@ buildSpanTree_ pid sp level scol = do
                 , [__|on click remove .bg-fillBrand-weak .waterfall-active from .waterfall-active then add .bg-fillBrand-weak .waterfall-active to me
                      on keydown[(key is 'Enter' or key is ' ') and target is me] halt the event then call me.click()|]
                 ]
-                  <> spanDetailAttrs_ ShowSkeleton pid.toText uSpanId sp.spanRecord.timestamp
+                  <> spanDetailAttrs_ ShowSkeleton pid uSpanId sp.spanRecord.timestamp
             )
             sp.spanRecord.uSpanId
       )
       do
-        div_ [class_ "shrink-0 flex items-center gap-1 px-2 overflow-hidden", style_ $ "width:var(--wf-left);padding-left:" <> indent] do
+        div_ [class_ "relative h-full shrink-0 flex items-center gap-1 px-2 overflow-hidden before:absolute before:left-2 before:inset-y-0 before:w-[min(32px,var(--wf-indent))] before:pointer-events-none before:bg-[repeating-linear-gradient(to_right,transparent_0px,transparent_7px,var(--color-strokeWeak)_7px,var(--color-strokeWeak)_8px)] after:absolute after:left-10 after:inset-y-0 after:w-[max(0px,calc(var(--wf-indent)_-_32px))] after:pointer-events-none after:bg-[repeating-linear-gradient(to_right,transparent_0px,transparent_3px,var(--color-strokeWeak)_3px,var(--color-strokeWeak)_4px)]", style_ $ "width:var(--wf-left);padding-left:" <> indent <> ";--wf-indent:" <> show treeIndent <> "px"] do
           if hasChildren
             then
               button_
                 [ type_ "button"
-                , class_ "waterfall-toggle w-6 h-7 flex items-center justify-center shrink-0"
+                , class_ "waterfall-toggle w-6 h-7 flex items-center justify-center shrink-0 [&[aria-expanded=true]>svg]:rotate-90"
                 , Aria.label_ "Child spans"
                 , term "aria-expanded" "true"
-                , [__|on click halt the event's bubbling then toggle .hidden on the first <.waterfall-children/> in the closest .span-filterble then toggle .rotate-90 on the first <svg/> in me
-                       then if @aria-expanded is 'true' set @aria-expanded to 'false' else set @aria-expanded to 'true' end|]
+                , [__|on click halt the event's bubbling then set p to closest .span-filterble then if @aria-expanded is 'true' set @aria-expanded to 'false' then set p.dataset.collapsed to 'true' else set @aria-expanded to 'true' then set p.dataset.collapsed to 'false' end|]
                 ]
-                $ faSprite_ "chevron-right" "regular" "h-3 w-3 text-textWeak rotate-90"
+                $ faSprite_ "chevron-right" "regular" "h-3 w-3 text-textWeak transition-transform"
             else div_ [class_ "w-6 shrink-0"] pass
           if isSynthetic
             then faSprite_ "circle-question" "regular" "h-3 w-3 text-textWeak shrink-0"
-            else div_ [class_ $ "w-2.5 h-2.5 rounded-full shrink-0 " <> serviceCol, title_ sp.spanRecord.serviceName] pass
+            else div_ [class_ $ "w-2.5 h-2.5 rounded-full shrink-0 " <> serviceCol] pass
           when sp.spanRecord.hasErrors
             $ span_
               [ class_ "shrink-0 w-3.5 h-3.5 rounded-sm bg-fillError-strong text-textInverse-strong text-2xs font-bold flex items-center justify-center leading-none"
@@ -1576,8 +1643,26 @@ buildSpanTree_ pid sp level scol = do
               , Aria.label_ "Error span"
               ]
             $ toHtml @Text "!"
-          span_ [class_ "text-xs font-medium text-textStrong truncate max-w-20", title_ tip] $ toHtml sp.spanRecord.serviceName
-          span_ [class_ "text-xs text-textWeak truncate", title_ tip] $ toHtml label
+          div_
+            [ class_ "min-w-0 flex-1 flex items-center gap-1"
+            , term "data-tippy-placement" "bottom-start"
+            , term "data-tippy-theme" "trace-span"
+            ]
+            do
+              span_ [class_ "w-20 max-w-[30%] shrink-0 text-xs text-textWeak truncate"] $ toHtml sp.spanRecord.serviceName
+              span_ [class_ "min-w-0 flex-1 text-xs text-textStrong truncate"] $ toHtml label
+              whenJust (GenAIMessages.genAIUsage sp.spanRecord.attributes) $ span_ [class_ "shrink-0 text-2xs tabular-nums text-textWeak max-md:hidden"] . toHtml
+              template_ [data_ "trace-tooltip" ""] $ div_ [class_ "space-y-3"] do
+                div_ [class_ "flex flex-wrap items-center gap-2"] do
+                  strong_ [class_ "min-w-0 flex-1 text-sm font-semibold break-normal [overflow-wrap:anywhere] text-textStrong"] $ toHtml sp.spanRecord.serviceName
+                  when sp.spanRecord.hasErrors $ span_ [class_ "rounded-md bg-fillError-weak px-1.5 py-0.5 text-2xs font-medium text-textError"] "Error span"
+                  span_ [class_ "text-2xs tabular-nums text-textWeak"] $ toHtml $ getDurationNSMS sp.spanRecord.spanDurationNs
+                div_ [class_ "space-y-3 max-h-[min(18rem,50vh)] overflow-y-auto overscroll-contain c-scroll focus-visible:outline-2 focus-visible:outline-strokeBrand-strong", tabindex_ "0", role_ "region", Aria.label_ "Span information"] do
+                  forM_ ([("Span", sp.spanRecord.spanName), ("Operation", if operation == sp.spanRecord.spanName then "" else T.intercalate "\n" $ map (T.drop operationIndent) operationLines), ("Error", errorMessage)] :: [(Text, Text)]) \(heading, value) ->
+                    unless (T.null value) $ div_ do
+                      p_ [class_ "mb-1 text-2xs font-medium text-textWeak"] $ toHtml @Text heading
+                      p_ [class_ $ "text-xs leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] " <> bool "font-mono text-textStrong" "text-textError" (heading == "Error")] $ toHtml value
+                  when (sp.spanRecord.hasErrors && T.all isSpace errorMessage) $ p_ [class_ "border-t border-strokeWeak pt-3 text-xs leading-relaxed text-textWeak"] "No error message available in this preview. Select the span for details."
         div_
           [ class_ "h-full relative grow min-w-0"
           , id_ $ "waterfall-bar-" <> sp.spanRecord.spanId
@@ -1592,3 +1677,11 @@ buildSpanTree_ pid sp level scol = do
       $ div_ [class_ "waterfall-children"] do
         forM_ sp.children \c ->
           buildSpanTree_ pid c (level + 1) scol
+
+
+metricDetailUrl :: Projects.ProjectId -> Text -> Text -> Maybe Text -> Text
+metricDetailUrl pid metricName source = (urls.traces pid).metricDetailsGetH metricName Nothing Nothing Nothing (Just source)
+
+
+traceFragmentUrl :: Projects.ProjectId -> Text -> Maybe UTCTime -> Bool -> Maybe Int -> Maybe Text -> Text
+traceFragmentUrl pid trId tsM embedded spansM spanIdM = (urls.traces pid).tracesGet trId tsM spanIdM Nothing (guard embedded $> "true") spansM

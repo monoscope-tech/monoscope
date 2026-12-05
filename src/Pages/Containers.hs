@@ -9,27 +9,30 @@
 -- happen here in Haskell over that result. That keeps the store doing exactly one short-window
 -- read per page view, which matters because wide aggregates over @otel_metrics@ are the query
 -- shape that has repeatedly OOM-killed TimeFusion.
-module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, infraUrl, deferUrl, mkWindow, infraSnapshot, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
+module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, mkWindow, windowed, infraSnapshot, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, utilizationClass, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
 
 import Data.Default (def)
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as S
 import Data.Text qualified as T
-import Data.Text.Display (display)
 import Data.Time (NominalDiffTime, diffUTCTime)
 import Data.Vector qualified as V
+import Effectful (Eff, (:>))
 import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
 import Lucid
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Containers (ContainerRow (..), Runtime (..), Scope (..), containersInWindowCached, cpuPctOfLimit, freshnessWindow, memPctOfLimit, runtimeOf)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
-import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), RefreshingDeferred (..), callout_, detailSection_, emptyState_, entityHeader_, factGrid_, metaChip_, pivotLinks_, tableSkeleton_, withDeferredBody)
-import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, inventoryTable, withAttrs, withColHeaderExtra)
+import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), RefreshingDeferred (..), callout_, detailSection_, emDash_, emptyState_, entityDrawer_, entityHeader_, factGrid_, infrastructureNavTabs_, metaChip_, pivotLinks_, tableSkeleton_, withDeferredBody)
+import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, headerHint_, inventoryTable, withAttrs, withColHeaderExtra)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Relude
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (drawerRowAttrs_, faSprite_, formatBytes, infrastructureNavTabs_, kqlQuoted, showFFloat')
+import Utils (drawerRowAttrs_, faSprite_, formatBytes, formatFixedCommas, kqlQuoted, showFFloat')
+import Web.Links
 
 
 -- | A row plus the project it belongs to, so column renderers can build pivot links without
@@ -38,6 +41,8 @@ data ContainerVM = ContainerVM
   { pid :: Projects.ProjectId
   , window :: TimePicker.TimeWindow
   , row :: ContainerRow
+  , identity :: [(Text, Text)]
+  -- ^ The pod, namespace, node or cluster that tells this row apart from listed containers sharing its name.
   }
 
 
@@ -90,18 +95,7 @@ matchesFilter :: Maybe Text -> Maybe Text -> Bool
 matchesFilter selected = matchesAny selected . maybeToList
 
 
-infraUrl :: Projects.ProjectId -> Text -> [(Text, Text)] -> TimePicker.TimeWindow -> Text
-infraUrl pid path = TimePicker.windowUrl ("/p/" <> pid.toText <> path)
-
-
--- | The URL a shell re-fetches itself with: the request it was serving, plus @deferred@.
--- Every filter has to survive the round trip, or the rows that arrive would not be the rows
--- the visible filter chips claim.
-deferUrl :: Projects.ProjectId -> Text -> [(Text, Maybe Text)] -> TimePicker.TimeWindow -> Text
-deferUrl pid path params = infraUrl pid path $ mapMaybe sequenceA params <> [("deferred", "1")]
-
-
-mkWindow :: Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx TimePicker.TimeWindow
+mkWindow :: Time.Time :> es => Maybe Text -> Maybe Text -> Maybe Text -> Eff es TimePicker.TimeWindow
 mkWindow fromParam toParam sinceParam = (\now -> TimePicker.mkTimeWindow now fromParam toParam sinceParam) <$> Time.currentTime
 
 
@@ -109,7 +103,7 @@ mkWindow fromParam toParam sinceParam = (\now -> TimePicker.mkTimeWindow now fro
 infraSnapshot :: Projects.ProjectId -> TimePicker.TimeWindow -> ATAuthCtx (V.Vector ContainerRow)
 infraSnapshot pid window = do
   appCtx <- Reader.ask @AuthContext
-  containersInWindowCached appCtx.infrastructureCache (pid, window.fromQuery, window.toQuery, window.sinceQuery) (TimePicker.cacheTtl window) appCtx.env.enableTimefusionReads pid window.fromTime window.toTime
+  containersInWindowCached appCtx.infrastructureCache (pid, window.fromQuery, window.toQuery, window.sinceQuery) (TimePicker.cacheTtl window) pid window.fromTime window.toTime
 
 
 infrastructureBW :: Projects.ProjectId -> Text -> TimePicker.TimeWindow -> BWConfig -> BWConfig
@@ -122,7 +116,6 @@ infrastructureBW pid title window bw =
     , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" "5M"] do
         TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
     , serviceOptions = V.empty
-    , needsGridStack = True
     }
 
 
@@ -137,7 +130,7 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
   (_, _, bw) <- mkPageCtx pid
   window <- mkWindow fromParam toParam sinceParam
   let filters = ContainerFilters runtimeM namespaceM nodeM imageM clusterM
-      deferredUrl = deferUrl pid "/infrastructure/containers" [("runtime", runtimeM), ("namespace", namespaceM), ("node", nodeM), ("image", imageM), ("cluster", clusterM)] window
+      deferredUrl = windowed window ((urls.traces pid).infrastructureContainersGetH runtimeM namespaceM nodeM imageM clusterM) (Just "1")
   body <- withDeferredBody deferredM "containersContainer" deferredUrl (tableSkeleton_ 10) do
     allRows <- infraSnapshot pid window
     let
@@ -146,18 +139,21 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
       -- Facet values come from the unfiltered result, so choosing a namespace never empties
       -- the node or image menus — the way a facet bar is expected to behave.
       menu label param selected fromRow = countedFilter label param selected (maybeToList . fromRow) allRows
+      place r = [("Pod", r.podName), ("Namespace", r.namespace), ("Node / host", r.nodeName), ("Cluster", r.cluster)] :: [(Text, Maybe Text)]
+      values = Map.fromListWith (<>) [((r.containerName, label), one v) | r <- rows, (label, v) <- place r]
+      distinct r = [(label, v) | (label, Just v) <- place r, maybe False ((> 1) . S.size) $ Map.lookup (r.containerName, label) values]
     let table = inventoryTable "containers" deferredUrl
     pure
       table
-        { columns = containerColumns
-        , rows = V.fromList $ map (ContainerVM pid window) rows
+        { columns = containerColumns allRows
+        , rows = V.fromList [ContainerVM pid window r (distinct r) | r <- rows]
         , features =
             table.features
               { rowAttrs = Just $ drawerRowAttrs_ . detailUrl
               , facets =
                   Just
                     $ facetActions
-                      (infraUrl pid "/infrastructure/containers" [] window)
+                      (windowed window ((urls.traces pid).infrastructureContainersGetH Nothing Nothing Nothing Nothing Nothing) Nothing)
                       "containersContainer"
                       [ menu "Runtime" "runtime" filters.runtime (Just . runtimeLabel . runtimeOf)
                       , -- Falls back to k8s.cluster.uid, so the menu is populated even
@@ -174,37 +170,37 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
                       { icon = "cube"
                       , title = "No containers reporting"
                       , description = "Point an OpenTelemetry Collector with the kubeletstats, k8s_cluster or docker_stats receivers at this project and your containers appear here."
-                      , action = ESLink "https://monoscope.tech/docs/sdks/infrastructure/kubernetes" "Collector setup guide"
+                      , action = ESLink "https://monoscopehq.com/docs/sdks/infrastructure/kubernetes" "Collector setup guide"
                       }
               }
         }
   addRespHeaders $ ContainersPage $ PageCtx (infrastructureBW pid "Containers" window bw) body
   where
-    containerColumns :: [Column ContainerVM]
-    containerColumns =
-      [ col "Container" renderNameCol & withAttrs [class_ "w-80 max-w-80 overflow-hidden max-md:w-auto max-md:max-w-none"]
-      , col "Pod" (textCell (.podName)) & withAttrs [class_ "w-72 max-w-72 overflow-hidden max-2xl:hidden"]
-      , col "Namespace" (textCell (.namespace)) & withAttrs [class_ "w-32 max-2xl:hidden"]
-      , col "Node" (textCell (.nodeName)) & withAttrs [class_ "w-36 max-md:hidden"]
-      , col "CPU (cores)" (numCell (showFFloat' 3) (.cpuCores)) & withAttrs [class_ "w-24 text-right"]
-      , col "CPU limit used" (pctCell "CPU limit used" cpuPctOfLimit) & withAttrs [class_ "w-36 max-md:hidden"]
-      , col "Memory" (numCell formatBytes (.memBytes)) & withAttrs [class_ "w-28 text-right max-md:hidden"]
-      , col "Memory limit used" (pctCell "Memory limit used" memPctOfLimit) & withAttrs [class_ "w-40 max-md:hidden"]
-      , col "Restarts" (numCell (showFFloat' 0) (.restarts))
-          & withColHeaderExtra
-            ( let explanation = "Latest cumulative restart count reported within the selected time range. This is not the number of restarts during the range."
-               in span_
-                    [ class_ "inline-flex cursor-help rounded-sm text-iconNeutral focus-visible:outline-2 focus-visible:outline-offset-2"
-                    , tabindex_ "0"
-                    , role_ "note"
-                    , term "aria-label" explanation
-                    , data_ "tippy-content" explanation
-                    ]
-                    $ faSprite_ "circle-info" "regular" "h-3 w-3"
+    -- A column no container reports (pods and readiness under Docker) is dropped, so its width goes to the name.
+    containerColumns :: V.Vector ContainerRow -> [Column ContainerVM]
+    containerColumns inventory =
+      [ column
+      | (True, column) <-
+          [ (True, col "Container" renderNameCol & withAttrs [class_ "w-full max-w-0 min-w-64 overflow-hidden max-md:min-w-0"])
+          , (has (.podName), col "Pod" (textCell (.podName)) & withAttrs [class_ "w-64 max-w-64 overflow-hidden max-[1800px]:hidden"])
+          , (has (.namespace), col "Namespace" (textCell (.namespace)) & withAttrs [class_ "w-32 max-w-32 overflow-hidden max-[1800px]:hidden"])
+          , (has (.nodeName), col "Node" (textCell (.nodeName)) & withAttrs [class_ "w-36 max-w-36 overflow-hidden max-[1400px]:hidden"])
+          , (True, col "CPU cores" (numCell (showFFloat' 3) (.cpuCores)) & withAttrs [class_ "w-20 text-right"])
+          , (has cpuPctOfLimit, col "CPU limit" (pctCell "CPU limit used" cpuPctOfLimit) & withColHeaderExtra (headerHint_ "Share of the CPU limit in use") & withAttrs [class_ "min-w-28 max-md:hidden"])
+          , (True, col "Memory" (numCell formatBytes (.memBytes)) & withAttrs [class_ "w-24 text-right max-md:hidden"])
+          , (has memPctOfLimit, col "Memory limit" (pctCell "Memory limit used" memPctOfLimit) & withColHeaderExtra (headerHint_ "Share of the memory limit in use") & withAttrs [class_ "min-w-28 max-md:hidden"])
+          ,
+            ( has (.restarts)
+            , col "Restarts" (numCell (formatFixedCommas (Just 0)) (.restarts))
+                & withColHeaderExtra (headerHint_ "Latest cumulative restart count reported within the selected time range. This is not the number of restarts during the range.")
+                & withAttrs [class_ "w-20 text-right max-md:hidden"]
             )
-          & withAttrs [class_ "w-20 text-right max-md:hidden"]
-      , col "Ready" (readyCell . (.row)) & withAttrs [class_ "w-16 max-md:hidden"]
+          , (has (.ready), col "Ready" (readyCell . (.row)) & withAttrs [class_ "w-16 max-md:hidden"])
+          ]
       ]
+      where
+        has :: (ContainerRow -> Maybe a) -> Bool
+        has f = any (isJust . f) inventory
 
     -- A cell is its accessor plus how to draw a present value; absence is always the em dash.
     cell :: (ContainerRow -> Maybe a) -> (a -> Html ()) -> ContainerVM -> Html ()
@@ -225,7 +221,7 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
             span_ [class_ "tabular-nums text-textStrong w-10 text-right shrink-0"] $ toHtml value
             div_ [class_ "h-1.5 grow rounded-full bg-fillWeak overflow-hidden"]
               -- Length is the non-colour cue. Hue adds the operational threshold.
-              $ div_ [class_ $ "h-full rounded-full " <> if | frac >= 0.9 -> "bg-fillError-strong" | frac >= 0.75 -> "bg-fillWarning-strong" | otherwise -> "bg-fillBrand-strong", style_ $ "width:" <> pctText (min 1 frac)] mempty
+              $ div_ [class_ $ "h-full rounded-full " <> utilizationClass (Just frac), style_ $ "width:" <> pctText (min 1 frac)] mempty
 
     renderNameCol :: ContainerVM -> Html ()
     renderNameCol vm = div_ [class_ "flex flex-col gap-0.5 min-w-0 overflow-hidden"] do
@@ -237,32 +233,26 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
       div_ [class_ "flex items-center gap-2 min-w-0 overflow-hidden text-xs text-textWeak max-md:flex-wrap"] do
         whenJust vm.row.image \img ->
           let image = shortImage img <> maybe "" (":" <>) vm.row.imageTag
-           in span_ [class_ "min-w-0 flex-1 truncate", data_ "tippy-content" $ "Image: " <> image] $ toHtml image
+           in span_ [class_ $ "min-w-0 truncate" <> bool "" " max-[1800px]:hidden" (isJust vm.row.workload), data_ "tippy-content" $ "Image: " <> image] $ toHtml image
         -- The badge is a flex box, so the ellipsis has to live on an inner block or the name clips at its start.
-        whenJust vm.row.workload \workload -> span_ [class_ "badge badge-xs badge-ghost min-w-0 max-w-36 truncate", data_ "tippy-content" $ "Workload: " <> workload] $ span_ [class_ "min-w-0 truncate"] $ toHtml workload
-      div_ [class_ "hidden max-2xl:flex flex-col gap-0.5 text-xs leading-normal text-textWeak"]
-        $ forM_ ([("Pod", vm.row.podName), ("Namespace", vm.row.namespace), ("Cluster", vm.row.cluster), ("Node / host", vm.row.nodeName)] :: [(Text, Maybe Text)]) \(label, value) ->
-          whenJust value \v -> span_ [class_ "whitespace-normal break-all"] $ toHtml $ label <> ": " <> v
+        -- Below 1800px the badge takes the image's place; the namespace stays in its tooltip and the facets.
+        whenJust vm.row.workload \workload -> span_ [class_ "badge badge-xs badge-ghost min-w-0 max-w-full truncate min-[1800px]:ms-auto min-[1800px]:max-w-[55%]", data_ "tippy-content" $ "Workload: " <> foldMap (<> "/") vm.row.namespace <> workload] $ span_ [class_ "min-w-0 truncate"] do
+          toHtml workload
+      -- Where the Pod and Namespace columns are hidden, a repeated name keeps its identity on the row.
+      unless (null vm.identity)
+        $ div_ [class_ "hidden max-[1800px]:flex flex-wrap gap-x-3 gap-y-0.5 text-xs leading-normal text-textWeak"]
+        -- The Node column appears at 1400px, so the node gives way there rather than show twice.
+        $ forM_ vm.identity \(label, v) -> let t = label <> ": " <> v in span_ [class_ $ "min-w-0 max-w-full truncate" <> bool "" " min-[1400px]:hidden" (label == "Node / host"), data_ "tippy-content" t] $ toHtml t
 
     -- The drawer reads the window the row was rendered from, so it shows the same numbers the
     -- row does and hits the same cached snapshot the list already fetched.
     detailUrl :: ContainerVM -> Text
     detailUrl vm =
-      infraUrl
-        vm.pid
-        "/infrastructure/containers/detail"
-        ([("container", vm.row.containerName), ("scope", display vm.row.scope)] <> mapMaybe sequenceA [("pod", vm.row.podName), ("cluster", vm.row.cluster), ("namespace", vm.row.namespace), ("node", vm.row.nodeName)])
-        vm.window
+      windowed vm.window ((urls.traces vm.pid).infrastructureContainerDetailGetH (Just vm.row.containerName) vm.row.podName (Just vm.row.scope) vm.row.cluster vm.row.namespace vm.row.nodeName)
 
 
 newtype ContainersGet = ContainersPage (PageCtx (Deferred (Table ContainerVM)))
   deriving (ToHtml) via (PageCtx (RefreshingDeferred (Table ContainerVM)))
-
-
--- | A missing value is an em dash, never a zero. Datadog is explicit that without a limit it
--- "cannot infer the usage percentage", and a fabricated 0% read at 3 AM is worse than a blank.
-emDash_ :: Html ()
-emDash_ = span_ [class_ "text-textWeak"] "—"
 
 
 readyCell :: ContainerRow -> Html ()
@@ -273,6 +263,15 @@ readyCell row = maybe emDash_ (readyBadge_ . (> 0)) row.ready
 readyBadge_ :: Bool -> Html ()
 readyBadge_ True = span_ [class_ "inline-flex items-center gap-1.5 whitespace-nowrap text-textStrong", data_ "tippy-content" "Latest reported readiness: Ready"] $ span_ [class_ "h-1.5 w-1.5 rounded-full bg-fillSuccess-strong", term "aria-hidden" "true"] mempty >> "Ready"
 readyBadge_ False = span_ [class_ "badge badge-sm badge-error whitespace-nowrap", data_ "tippy-content" "Latest reported readiness: Not ready"] "Not ready"
+
+
+-- | One utilization scale for every infrastructure bar and the host map legend.
+utilizationClass :: Maybe Double -> Text
+utilizationClass = \case
+  Nothing -> "bg-fillNeutral-strong"
+  Just value | value < 0.6 -> "bg-fillSuccess-strong"
+  Just value | value < 0.85 -> "bg-fillWarning-strong"
+  Just _ -> "bg-fillError-strong"
 
 
 coresText :: Double -> Text
@@ -314,14 +313,16 @@ containerDetailGetH pid containerM podM scopeM clusterM namespaceM nodeM fromPar
   addRespHeaders $ case V.toList found of
     [r] -> containerDetail_ window r
     [] -> emptyState_ def{icon = Just "cube", action = ESNone} "This container is no longer reporting." ""
-    _ -> emptyState_ def{icon = Just "cube", action = ESLink (infraUrl pid "/infrastructure/containers" [] window) "View containers"} "Several containers match this link." "Select a container from the list to view its metrics."
+    _ -> emptyState_ def{icon = Just "cube", action = ESLink (windowed window ((urls.traces pid).infrastructureContainersGetH Nothing Nothing Nothing Nothing Nothing) Nothing) "View containers"} "Several containers match this link." "Select a container from the list to view its metrics."
   where
     containerDetail_ :: TimePicker.TimeWindow -> ContainerRow -> Html ()
-    containerDetail_ window r = div_ [class_ "-mx-8 -mb-4 min-h-full"] do
-      entityHeader_ (runtimeIcon_ r "h-4 w-4 text-iconNeutral") r.containerName (readyCell r) do
-        whenJust r.image \image -> span_ [class_ "basis-full break-all text-xs text-textWeak"] $ toHtml $ image <> maybe "" (":" <>) r.imageTag
-        forM_ metadata $ uncurry metaChip_
-      main_ [class_ "space-y-5 p-5 [&>*+*]:border-t [&>*+*]:border-strokeWeak [&>*+*]:pt-4"] do
+    containerDetail_ window r = entityDrawer_
+      ( entityHeader_ (runtimeIcon_ r "h-4 w-4 text-iconNeutral") r.containerName (readyCell r) do
+          whenJust r.image \image -> span_ [class_ "basis-full break-all text-xs text-textWeak"] $ toHtml $ image <> maybe "" (":" <>) r.imageTag
+          forM_ metadata $ uncurry metaChip_
+      )
+      Nothing
+      do
         detailSection_ [] "Container summary" (span_ [class_ "text-xs text-textWeak"] $ toHtml $ "Signal coverage " <> show availableSignals <> "/4") do
           factGrid_
             "grid-cols-4 max-sm:grid-cols-2"
@@ -359,8 +360,8 @@ containerDetailGetH pid containerM podM scopeM clusterM namespaceM nodeM fromPar
             <> if r.scope == ScopeHost then [] else [("resource.k8s.namespace.name", r.namespace), (clusterField, r.cluster), (nodeField, r.nodeName)]
         metricQuery metric = "metrics | where metric_name == \"" <> metric <> "\" and " <> subject <> " | summarize avg(value) by bin_auto(timestamp)"
         pivots =
-          [ ("View logs", infraUrl pid "/log_explorer" [("query", subject)] window)
-          , ("View metrics", infraUrl pid "/metrics" [("metric_prefix", maybe "container." (const "k8s.") r.podName)] window)
+          [ ("View logs", (urls.logExplorer pid).logExplorerGet (Just subject) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+          , ("View metrics", (urls.traces pid).metricsOVGetH Nothing window.fromQuery window.toQuery window.sinceQuery Nothing (Just $ maybe "container." (const "k8s.") r.podName) Nothing Nothing Nothing Nothing Nothing)
           ]
 
 
@@ -381,6 +382,11 @@ clusterField = "coalesce(resource.k8s.cluster.name, resource.k8s.cluster.uid)"
 -- >>> :set -XOverloadedStrings -XOverloadedRecordDot
 -- >>> import Data.Vector qualified as V
 -- >>> import Models.Telemetry.Containers (ContainerRow (..), Scope (..))
--- >>> let emptyRow n = ContainerRow n ScopeContainer Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+-- >>> let emptyRow n = ContainerRow n ScopeContainer Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 -- >>> let noFilters = ContainerFilters Nothing Nothing Nothing Nothing Nothing
 -- >>> let nsFilter ns = ContainerFilters Nothing ns Nothing Nothing Nothing
+
+
+-- | Feeds a time window's @from@, @to@ and @since@ to a route link that takes them next.
+windowed :: TimePicker.TimeWindow -> (Maybe Text -> Maybe Text -> Maybe Text -> r) -> r
+windowed w link = link w.fromQuery w.toQuery w.sinceQuery

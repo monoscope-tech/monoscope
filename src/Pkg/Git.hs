@@ -24,6 +24,10 @@ module Pkg.Git (
   unBaseUrl,
   Sensitive (..),
   GitConn (..),
+  GitConnError (..),
+  EndpointError (..),
+  OriginError (..),
+  gitConnErrorMessage,
   mkGitConn,
   validateOrigin,
   normalizeOrigin,
@@ -45,6 +49,7 @@ module Pkg.Git (
   fetchRepository,
   defaultBranchOf,
   fetchDefaultBranch,
+  headRevision,
   computeContentSha,
   Deployment (..),
   DeploymentStatus (..),
@@ -58,15 +63,38 @@ module Pkg.Git (
   GitHubObjectId (..),
   PullRequestFile (..),
   PullRequestComment (..),
+  Visibility (..),
+  PullState (..),
+  RepositoryPermissions (..),
+  RepositoryAccess (..),
+  PublicationRepository (..),
+  PublicationRef (..),
+  PublicationPullRequest (..),
+  OpenPullRequest (..),
+  githubJson,
+  PullNumber (..),
+  getRepositoryAccess,
+  getPublicationPullRequest,
+  listOpenPullRequests,
   getPullRequest,
   getPullRequestFiles,
+  filesBetween,
+  descends,
+  BranchComparison,
+  advanced,
   listPullRequestComments,
+  CommentThread (..),
+  CommentAuthor (..),
   publishPullRequestComment,
+  reactToComment,
+  canWrite,
   ConfigurationPullRequest (..),
   getConfigurationPullRequest,
   publishConfiguration,
-  closeConfigurationPullRequest,
-  reopenConfigurationPullRequest,
+  publishPullRequest,
+  editPullRequest,
+  PullRequestEdit (..),
+  addLabels,
 
   -- * Webhooks
   WebhookReq (..),
@@ -75,6 +103,8 @@ module Pkg.Git (
   parseWebhookRevision,
   webhookTargetsBranch,
   verifyWebhook,
+  WebhookRejection (..),
+  webhookRejectionMessage,
 ) where
 
 import Control.Lens (toListOf, (.~), (^.), (^..), (^?))
@@ -82,7 +112,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Lens (AsValue, key, values, _Bool, _Integer, _String)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
-import Data.ByteString.Base16 qualified as B16
+import Data.Char (isAlphaNum)
 import Data.Effectful.Wreq qualified as W
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -93,15 +123,17 @@ import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Exception (try)
 import Hasql.Interpolate qualified as HI
-import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), responseStatus)
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), Manager, responseStatus)
 import Network.HTTP.Types.Header (HeaderName)
 import Network.HTTP.Types.Status (statusCode)
 import Network.HTTP.Types.URI (urlEncode)
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Network.Wreq (FormParam (..))
+import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (WrappedEnumSC (..), enumFromField, refineText)
 import Relude
 import Relude.Extra.Bifunctor (firstF)
+import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 
 -- Relude re-exports 'Show' without its methods, so the redacting instance below has to name
 -- 'showsPrec' from its defining module.
@@ -228,6 +260,8 @@ data GitConn = GitConn
   { host :: GitHost
   , apiBase :: BaseUrl
   , token :: Sensitive Text
+  , manager :: Manager
+  -- ^ Every request goes through it: the tenant manager refuses internal addresses and redirects.
   }
   deriving stock (Generic)
 
@@ -257,6 +291,40 @@ hostOriginRule = \case
   Bitbucket -> OriginRejected "https://api.bitbucket.org/2.0" -- Server is EOL; Cloud only
 
 
+-- | Why a host, origin and token cannot make a connection — decided locally, before any request.
+data GitConnError = TokenMissing | BadEndpoint EndpointError
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | Why a host and origin name no API base.
+data EndpointError = SelfHostedOnly GitHost | CloudOnly GitHost | BadOrigin OriginError
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | Why a user-supplied origin is not a usable server address.
+data OriginError = OriginMissing | OriginInsecure | OriginHasCredentials | OriginHasQuery | OriginUnparseable | OriginNoHost
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | >>> gitConnErrorMessage (BadEndpoint (SelfHostedOnly Gitea))
+-- "Gitea is always self-hosted \8212 enter the URL of your server."
+gitConnErrorMessage :: GitConnError -> Text
+gitConnErrorMessage = \case
+  TokenMissing -> "Enter an access token."
+  BadEndpoint (SelfHostedOnly h) -> hostLabel h <> " is always self-hosted — enter the URL of your server."
+  BadEndpoint (CloudOnly h) -> hostLabel h <> " Cloud only; a server URL is not supported here."
+  BadEndpoint (BadOrigin e) -> case e of
+    OriginMissing -> "Enter the URL of your server."
+    OriginInsecure -> "Use https:// — an http:// server would receive your access token in clear text."
+    OriginHasCredentials -> "Remove the username and password from the URL; the access token is the credential."
+    OriginHasQuery -> "Remove the query string and fragment; this is a server address, not a link."
+    OriginUnparseable -> "That is not a URL we can parse."
+    OriginNoHost -> "That URL has no server name in it."
+
+
 -- | Normalise and vet a user-supplied origin.
 --
 -- Everything a self-hosted origin is allowed to be: an @https@ scheme, a host, an optional
@@ -282,31 +350,30 @@ hostOriginRule = \case
 -- automatic upgrade would hide a misconfiguration that matters:
 --
 -- >>> normalizeOrigin "http://git.acme.dev"
--- Left "Use https:// \8212 an http:// server would receive your access token in clear text."
+-- Left OriginInsecure
 --
 -- >>> normalizeOrigin "https://user:pw@git.acme.dev"
--- Left "Remove the username and password from the URL; the access token is the credential."
+-- Left OriginHasCredentials
 -- >>> normalizeOrigin "https://git.acme.dev?x=1"
--- Left "Remove the query string and fragment; this is a server address, not a link."
+-- Left OriginHasQuery
 -- >>> normalizeOrigin ""
--- Left "Enter the URL of your server."
-normalizeOrigin :: Text -> Either Text Text
+-- Left OriginMissing
+normalizeOrigin :: Text -> Either OriginError Text
 normalizeOrigin raw
-  | T.null trimmed = Left "Enter the URL of your server."
-  | any (`T.isInfixOf` trimmed) ["?", "#"] = Left "Remove the query string and fragment; this is a server address, not a link."
-  | "http://" `T.isPrefixOf` T.toLower trimmed = Left insecure
+  | T.null trimmed = Left OriginMissing
+  | any (`T.isInfixOf` trimmed) ["?", "#"] = Left OriginHasQuery
+  | "http://" `T.isPrefixOf` T.toLower trimmed = Left OriginInsecure
   | otherwise = do
-      uri <- maybeToRight "That is not a URL we can parse." $ parseURI (toString withScheme)
-      auth <- maybeToRight "That URL has no server name in it." uri.uriAuthority
-      unless (uri.uriScheme == "https:") $ Left insecure
-      unless (null auth.uriUserInfo) $ Left "Remove the username and password from the URL; the access token is the credential."
-      unless (null uri.uriQuery && null uri.uriFragment) $ Left "Remove the query string and fragment; this is a server address, not a link."
-      when (null auth.uriRegName) $ Left "That URL has no server name in it."
+      uri <- maybeToRight OriginUnparseable $ parseURI (toString withScheme)
+      auth <- maybeToRight OriginNoHost uri.uriAuthority
+      unless (uri.uriScheme == "https:") $ Left OriginInsecure
+      unless (null auth.uriUserInfo) $ Left OriginHasCredentials
+      unless (null uri.uriQuery && null uri.uriFragment) $ Left OriginHasQuery
+      when (null auth.uriRegName) $ Left OriginNoHost
       pure $ T.dropWhileEnd (== '/') $ toText (uri.uriScheme <> "//" <> auth.uriRegName <> auth.uriPort <> uri.uriPath)
   where
     trimmed = T.strip raw
     withScheme = if "https://" `T.isPrefixOf` T.toLower trimmed then trimmed else "https://" <> trimmed
-    insecure = "Use https:// — an http:// server would receive your access token in clear text." :: Text
 
 
 -- | Build a connection, or say why the host and origin cannot make one.
@@ -314,34 +381,36 @@ normalizeOrigin raw
 -- The one place the "Gitea has no SaaS" and "Bitbucket has no self-hosted" rules are enforced,
 -- so no operation downstream needs an arm for a host with nowhere to talk to.
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub Nothing "t"
+-- >>> import Network.HTTP.Client (defaultManagerSettings, newManager)
+-- >>> m <- newManager defaultManagerSettings
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub Nothing "t"
 -- Right "https://api.github.com"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitLab Nothing "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitLab Nothing "t"
 -- Right "https://gitlab.com/api/v4"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitLab (Just "https://git.acme.dev/") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitLab (Just "https://git.acme.dev/") "t"
 -- Right "https://git.acme.dev/api/v4"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Gitea (Just "code.acme.dev") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Gitea (Just "code.acme.dev") "t"
 -- Right "https://code.acme.dev/api/v1"
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub (Just "https://gh.acme.dev") "t"
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub (Just "https://gh.acme.dev") "t"
 -- Right "https://gh.acme.dev/api/v3"
 --
 -- The two host-shaped errors:
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Gitea Nothing "t"
--- Left "Gitea is always self-hosted \8212 enter the URL of your server."
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn Bitbucket (Just "https://bb.acme.dev") "t"
--- Left "Bitbucket Cloud only; a server URL is not supported here."
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Gitea Nothing "t"
+-- Left (BadEndpoint (SelfHostedOnly Gitea))
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m Bitbucket (Just "https://bb.acme.dev") "t"
+-- Left (BadEndpoint (CloudOnly Bitbucket))
 --
 -- A blank token cannot authenticate anything, and failing here beats a 401 from four
 -- different hosts in four different shapes:
 --
--- >>> unBaseUrl . (.apiBase) <$> mkGitConn GitHub Nothing "  "
--- Left "Enter an access token."
-mkGitConn :: GitHost -> Maybe Text -> Text -> Either Text GitConn
-mkGitConn h originM tok = do
-  when (T.null $ T.strip tok) $ Left "Enter an access token."
-  base <- validateOrigin h originM
-  pure $ GitConn h base (Sensitive tok)
+-- >>> unBaseUrl . (.apiBase) <$> mkGitConn m GitHub Nothing "  "
+-- Left TokenMissing
+mkGitConn :: Manager -> GitHost -> Maybe Text -> Text -> Either GitConnError GitConn
+mkGitConn mgr h originM tok = do
+  when (T.null $ T.strip tok) $ Left TokenMissing
+  base <- first BadEndpoint $ validateOrigin h originM
+  pure $ GitConn h base (Sensitive tok) mgr
 
 
 -- | Where a host and origin say the API lives — the half of 'mkGitConn' that has nothing to
@@ -353,16 +422,16 @@ mkGitConn h originM tok = do
 -- >>> unBaseUrl <$> validateOrigin GitLab (Just "https://git.acme.dev/")
 -- Right "https://git.acme.dev/api/v4"
 -- >>> unBaseUrl <$> validateOrigin Gitea Nothing
--- Left "Gitea is always self-hosted \8212 enter the URL of your server."
-validateOrigin :: GitHost -> Maybe Text -> Either Text BaseUrl
+-- Left (SelfHostedOnly Gitea)
+validateOrigin :: GitHost -> Maybe Text -> Either EndpointError BaseUrl
 validateOrigin h originM =
   BaseUrl <$> case (hostOriginRule h, mfilter (not . T.null . T.strip) originM) of
     (OriginOptional saas _, Nothing) -> Right saas
-    (OriginOptional _ path, Just o) -> (<> path) <$> normalizeOrigin o
-    (OriginRequired _, Nothing) -> Left $ hostLabel h <> " is always self-hosted — enter the URL of your server."
-    (OriginRequired path, Just o) -> (<> path) <$> normalizeOrigin o
+    (OriginOptional _ path, Just o) -> bimap BadOrigin (<> path) $ normalizeOrigin o
+    (OriginRequired _, Nothing) -> Left $ SelfHostedOnly h
+    (OriginRequired path, Just o) -> bimap BadOrigin (<> path) $ normalizeOrigin o
     (OriginRejected saas, Nothing) -> Right saas
-    (OriginRejected _, Just _) -> Left $ hostLabel h <> " Cloud only; a server URL is not supported here."
+    (OriginRejected _, Just _) -> Left $ CloudOnly h
 
 
 -- | Which repo, at which revision.
@@ -481,7 +550,7 @@ gitOpts :: GitConn -> W.Options
 gitOpts conn =
   foldl'
     (\o (k, v) -> o & W.header k .~ [v])
-    W.defaults
+    (W.defaults & Wreq.manager .~ Right conn.manager)
     [(authName, encodeUtf8 authValue :: ByteString), ("Accept", "application/json"), ("User-Agent", "Monoscope")]
   where
     tok = conn.token.reveal
@@ -592,7 +661,7 @@ data DeploymentEvidence = DeploymentEvidence
 
 
 -- | Coordinates come from the verified installation, never from payload URLs.
-newtype CommitRef = CommitRef {revision :: Text}
+data CommitRef = CommitRef {revision :: Text, ref :: Maybe Text, repo :: Maybe PublicationRepository}
   deriving stock (Eq, Generic, Show)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "revision" "sha"]] CommitRef
 
@@ -609,6 +678,10 @@ data PullRequest = PullRequest
   , draft :: Bool
   , changedFiles :: Int
   , updatedAt :: UTCTime
+  , title :: Maybe Text
+  , body :: Maybe Text
+  , merged :: Maybe Bool
+  , mergeCommitSha :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequest
@@ -627,23 +700,115 @@ data PullRequestComment = PullRequestComment
   { id :: Int64
   , body :: Text
   , performedViaGithubApp :: Maybe GitHubObjectId
+  , user :: Maybe CommentAuthor
+  , path :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequestComment
+
+
+newtype CommentAuthor = CommentAuthor {login :: Text}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON)
+
+
+-- | A pull request's conversation, or the review comments attached to diff lines.
+data CommentThread = Conversation | Inline
+
+
+data Visibility = Public | Private | Internal
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Visibility
+
+
+data PullState = Open | Closed
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" PullState
+
+
+newtype RepositoryPermissions = RepositoryPermissions {push :: Bool}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+data RepositoryAccess = RepositoryAccess {fullName :: Text, visibility :: Visibility, permissions :: RepositoryPermissions}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake RepositoryAccess
+
+
+-- | A pull request as GitHub's list endpoint names it; the list omits fields a fetched pull request carries.
+newtype PullNumber = PullNumber {number :: Word64}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+newtype PublicationRepository = PublicationRepository {fullName :: Text}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON) via DAE.Snake PublicationRepository
+
+
+data PublicationRef = PublicationRef {ref :: Text, sha :: Text, repo :: PublicationRepository}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl :: Text, body :: Maybe Text, state :: PullState, draft :: Bool, merged :: Maybe Bool, head :: PublicationRef, base :: PublicationRef}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake PublicationPullRequest
+
+
+data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON) via DAE.Snake OpenPullRequest
+
+
+getRepositoryAccess :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text RepositoryAccess)
+getRepositoryAccess conn repo = githubJson conn repo ""
+
+
+getPublicationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Word64 -> Eff es (Either Text PublicationPullRequest)
+getPublicationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
+
+
+listOpenPullRequests :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [OpenPullRequest])
+listOpenPullRequests conn repo = paginate 100 \page -> githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
 
 
 getPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text PullRequest)
 getPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
 
 
--- | One bounded page. The caller compares its size with changed_files and
--- reports omitted/binary patches explicitly instead of claiming full coverage.
+-- | Fetch all pages before validating changed-line citations.
 getPullRequestFiles :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [PullRequestFile])
-getPullRequestFiles conn repo number = githubJson conn repo ("/pulls/" <> show number <> "/files?per_page=100")
+getPullRequestFiles conn repo number = paginate 100 \page -> githubJson conn repo ("/pulls/" <> show number <> "/files?per_page=100&page=" <> show page)
 
 
-listPullRequestComments :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [PullRequestComment])
-listPullRequestComments conn repo number = paginate 100 \page -> githubJson conn repo ("/issues/" <> show number <> "/comments?per_page=100&page=" <> show page)
+-- | Paths changed between two revisions; GitHub truncates at 300 files, so a list that long is an error.
+filesBetween :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text [Text])
+filesBetween conn repo from to = (>>= \c -> if length c.files >= 300 then Left "GitHub truncated the comparison" else Right (map (.filename) c.files)) <$> githubJson @CommitComparison conn repo ("/compare/" <> from <> "..." <> to)
+
+
+newtype CommitComparison = CommitComparison {files :: [PullRequestFile]}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+-- | Whether @to@ still contains @from@, i.e. the branch only moved forward from it.
+descends :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text Bool)
+descends conn repo from to = fmap advanced <$> githubJson @BranchComparison conn repo ("/compare/" <> from <> "..." <> to <> "?per_page=1")
+
+
+newtype BranchComparison = BranchComparison {status :: Text}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+advanced :: BranchComparison -> Bool
+advanced c = c.status `elem` ["ahead", "identical"]
+
+
+listPullRequestComments :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int -> Eff es (Either Text [PullRequestComment])
+listPullRequestComments conn repo thread number = paginate 100 \page -> githubJson conn repo ((case thread of Conversation -> "/issues/"; Inline -> "/pulls/") <> show number <> "/comments?per_page=100&page=" <> show page)
 
 
 githubJson :: (AE.FromJSON a, W.HTTP :> es) => GitConn -> RepoRef -> Text -> Eff es (Either Text a)
@@ -663,6 +828,25 @@ publishPullRequestComment conn repo number commentId body
       pure $ result >>= fmap (.id) . first (const "GitHub did not return a comment ID") . AE.eitherDecode @GitHubObjectId . (^. W.responseBody)
 
 
+newtype CollaboratorPermission = CollaboratorPermission {permission :: Text}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+-- | Whether a GitHub login can push to the repository. Org membership alone does not imply it.
+canWrite :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Eff es (Either Text Bool)
+canWrite conn repo login
+  | T.null login || T.any (\c -> not (isAlphaNum c || c == '-')) login = pure $ Right False
+  | otherwise = fmap ((`elem` ["admin", "maintain", "write"]) . (.permission)) <$> githubJson @CollaboratorPermission conn repo ("/collaborators/" <> login <> "/permission")
+
+
+-- | Acknowledge a comment with a reaction, e.g. @eyes@ when an ask is queued.
+reactToComment :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> Text -> Eff es (Either Text ())
+reactToComment conn repo commentId content
+  | conn.host /= GitHub = pure $ Left "Pull request reviews require GitHub"
+  | otherwise = void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show commentId <> "/reactions")) (AE.object ["content" AE..= content]))
+
+
 data ConfigurationPullRequest = ConfigurationPullRequest
   { number :: Int
   , state :: Text
@@ -677,14 +861,21 @@ getConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff 
 getConfigurationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
 
 
-closeConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text ())
-closeConfigurationPullRequest conn repo number =
-  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.object ["state" AE..= ("closed" :: Text)]))
+-- | Adds labels to an issue or pull request, creating any the repository lacks.
+addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Text] -> Eff es (Either Text ())
+addLabels conn repo number labels =
+  void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) (AE.object ["labels" AE..= labels]))
 
 
-reopenConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text ())
-reopenConfigurationPullRequest conn repo number =
-  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.object ["state" AE..= ("open" :: Text)]))
+-- | The pull request fields an edit sets; the rest stay as they are.
+data PullRequestEdit = PullRequestEdit {state :: Maybe PullState, title :: Maybe Text, body :: Maybe Text}
+  deriving stock (Generic)
+  deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] PullRequestEdit
+
+
+editPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> PullRequestEdit -> Eff es (Either Text ())
+editPullRequest conn repo number edit =
+  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/pulls/" <> show number)) (AE.toJSON edit))
 
 
 -- | Publish one atomic snapshot against the current target branch. No target-branch writes.
@@ -731,6 +922,76 @@ publishConfiguration conn repo branch ownership expectedRevision number files
           hoistEither $ maybeToRight "GitHub did not return the pull request number." $ fromInteger <$> (response ^? key "number" . _Integer)
   where
     marker = "<!-- monoscope-sync:" <> ownership <> " -->"
+    pickSha :: AE.Value -> Either Text Text
+    pickSha value = maybeToRight "GitHub did not return an object revision." $ value ^? key "sha" . _String
+    post :: W.HTTP :> es => Text -> AE.Value -> ExceptT Text (Eff es) AE.Value
+    post path body = ExceptT $ (>>= first toText . AE.eitherDecode . (^. W.responseBody)) <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo path) body)
+
+
+data InstrumentationPublication = InstrumentationPending (Maybe Text) | InstrumentationPublished Int Text
+
+
+-- | Recover an owned PR before publishing. A retry after GitHub accepted the PR must
+-- not create another branch/commit or lose its already published result.
+publishPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Text -> Text -> [(Text, ByteString)] -> Eff es (Either Text (Int, Text))
+publishPullRequest conn repo branch commitMsg prTitle prBody files
+  | conn.host /= GitHub = pure $ Left "Automated pull requests currently require GitHub."
+  | branch == repo.ref = pure $ Left "The branch name must differ from the target branch."
+  | null files = pure $ Left "No instrumentation files to commit."
+  | otherwise = runExceptT do
+      pulls <- ExceptT $ githubJson @[AE.Value] conn repo ("/pulls?state=all&head=" <> enc (repo.owner <> ":" <> branch) <> "&base=" <> enc repo.ref)
+      publication <- case filter owned pulls of
+        [] -> do
+          refs <- ExceptT $ githubJson @[AE.Value] conn repo ("/git/matching-refs/heads/" <> enc branch)
+          branchRevision <- hoistEither $ case find (\value -> value ^? key "ref" . _String == Just ("refs/heads/" <> branch)) refs of
+            Nothing -> Right Nothing
+            Just value -> Just <$> maybeToRight "GitHub did not return the instrumentation branch revision." (value ^? key "object" . key "sha" . _String)
+          pure $ InstrumentationPending branchRevision
+        [pull] -> hoistEither do
+          number <- maybeToRight "GitHub did not return the published pull request number." $ fromInteger <$> (pull ^? key "number" . _Integer)
+          prUrl <- maybeToRight "GitHub did not return the published pull request URL." $ pull ^? key "html_url" . _String
+          Right $ InstrumentationPublished number prUrl
+        _ -> hoistEither $ Left "Multiple instrumentation pull requests claim this run."
+      case publication of
+        InstrumentationPublished number prUrl -> pure (number, prUrl)
+        InstrumentationPending branchRevision -> do
+          case branchRevision of
+            Nothing -> do
+              target <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref)
+              targetSha <- hoistEither $ pickSha target
+              targetTree <- hoistEither $ maybeToRight "GitHub did not return the target tree." $ target ^? key "commit" . key "tree" . key "sha" . _String
+              tree <-
+                post "/git/trees"
+                  $ AE.object
+                    [ "base_tree" AE..= targetTree
+                    , "tree" AE..= [AE.object ["path" AE..= path, "mode" AE..= ("100644" :: Text), "type" AE..= ("blob" :: Text), "content" AE..= (decodeUtf8 body :: Text)] | (path, body) <- files]
+                    ]
+              treeSha <- hoistEither $ pickSha tree
+              commit <- post "/git/commits" $ AE.object ["message" AE..= (commitMsg <> "\n\n" <> marker), "tree" AE..= treeSha, "parents" AE..= ([targetSha] :: [Text])]
+              commitSha <- hoistEither $ pickSha commit
+              void $ post "/git/refs" $ AE.object ["ref" AE..= ("refs/heads/" <> branch), "sha" AE..= commitSha]
+            Just revision -> do
+              commit <- ExceptT $ githubJson @AE.Value conn repo ("/git/commits/" <> enc revision)
+              unless (maybe False (elem marker . lines) $ commit ^? key "message" . _String)
+                $ hoistEither
+                $ Left "The instrumentation branch belongs to another workflow."
+              for_ files \(path, expected) -> do
+                actual <- ExceptT $ fetchFile conn repo{ref = revision} path
+                unless (actual == expected) $ hoistEither $ Left "The instrumentation branch contains a different patch."
+          response <- post "/pulls" $ AE.object ["title" AE..= prTitle, "head" AE..= branch, "base" AE..= repo.ref, "body" AE..= (prBody <> "\n\n" <> marker)]
+          num <- hoistEither $ maybeToRight "GitHub did not return the pull request number." $ fromInteger <$> (response ^? key "number" . _Integer)
+          let prUrl = fromMaybe ("https://github.com/" <> repo.owner <> "/" <> repo.repo <> "/pull/" <> show num) $ response ^? key "html_url" . _String
+          pure (num, prUrl)
+  where
+    marker = "<!-- monoscope-instrument:" <> branch <> " -->"
+    owned pull =
+      maybe False (elem marker . lines) (pull ^? key "body" . _String)
+        && (pull ^? key "head" . key "ref" . _String)
+        == Just branch
+        && (pull ^? key "head" . key "repo" . key "full_name" . _String)
+        == Just (repo.owner <> "/" <> repo.repo)
+        && (pull ^? key "base" . key "ref" . _String)
+        == Just repo.ref
     pickSha :: AE.Value -> Either Text Text
     pickSha value = maybeToRight "GitHub did not return an object revision." $ value ^? key "sha" . _String
     post :: W.HTTP :> es => Text -> AE.Value -> ExceptT Text (Eff es) AE.Value
@@ -821,7 +1082,7 @@ fetchTree conn r prefix = runExceptT do
           sequence <$> forM es \e ->
             if not e.isBlob
               then pure $ Right e
-              else fmap (\blob -> e{sha = Just (computeContentSha blob)}) <$> fetchFile conn pinned e.path
+              else fmap (\blob -> (e :: TreeEntry){sha = Just (computeContentSha blob)}) <$> fetchFile conn pinned e.path
 
 
 -- | The blob at @path@ in @r.ref@ — a branch name or a commit sha, since every host's read
@@ -1075,9 +1336,9 @@ webhookTargetsBranch host branch body = case host of
 -- secret is a row that asked to be checked:
 --
 -- >>> verifyWebhook GitHub (Just "s3cret") (signed GitHub "sha256=deadbeef")
--- Left "invalid signature"
+-- Left SignatureMismatch
 -- >>> verifyWebhook GitHub (Just "s3cret") (WebhookReq Nothing Nothing Nothing Nothing Nothing payload)
--- Left "signature required but not provided"
+-- Left SignatureMissing
 --
 -- GitLab signs @id.timestamp.body@, tolerates several candidates during a key rotation, and
 -- falls back to the pre-19.1 plaintext token when it sends no signature at all:
@@ -1101,20 +1362,20 @@ webhookTargetsBranch host branch body = case host of
 -- different delivery id does not verify:
 --
 -- >>> verifyWebhook GitLab (Just "s3cret") (WebhookReq Nothing (Just ("v1," <> glSig)) Nothing (Just "d2") (Just "1700000000") payload)
--- Left "invalid signature"
+-- Left SignatureMismatch
 -- >>> verifyWebhook GitLab (Just "s3cret") (glReq "v1,bm90LXJpZ2h0")
--- Left "invalid signature"
+-- Left SignatureMismatch
 -- >>> verifyWebhook GitLab (Just "tok") (WebhookReq Nothing Nothing (Just "tok") Nothing Nothing payload)
 -- Right ()
 -- >>> verifyWebhook GitLab (Just "tok") (WebhookReq Nothing Nothing (Just "nope") Nothing Nothing payload)
--- Left "invalid signature"
+-- Left SignatureMismatch
 --
 -- A row with no secret cannot verify anything. That is only reachable for GitHub rows made
 -- before secrets were required, and the caller logs it:
 --
 -- >>> verifyWebhook GitHub Nothing (WebhookReq Nothing Nothing Nothing Nothing Nothing payload)
 -- Right ()
-verifyWebhook :: GitHost -> Maybe Text -> WebhookReq -> Either Text ()
+verifyWebhook :: GitHost -> Maybe Text -> WebhookReq -> Either WebhookRejection ()
 verifyWebhook _ Nothing _ = Right ()
 verifyWebhook h (Just secret) req = case h of
   GitHub -> hmacOf "sha256="
@@ -1123,32 +1384,46 @@ verifyWebhook h (Just secret) req = case h of
   GitLab -> gitlab
   where
     matches a b = BA.constEq (encodeUtf8 @Text @ByteString a) (encodeUtf8 @Text @ByteString b)
-    eq a b = unless (matches a b) $ Left "invalid signature"
+    eq a b = unless (matches a b) $ Left SignatureMismatch
 
     hmacOf prefix = do
-      sig <- maybeToRight "signature required but not provided" req.signature
+      sig <- maybeToRight SignatureMissing req.signature
       eq sig (prefix <> hmacHex secret req.body)
 
     -- The signed message is `id.timestamp.body`, so a delivery replayed later fails on the
     -- timestamp even with a valid signature.
     gitlab = case req.signature of
       Just sigHeader -> do
-        wid <- maybeToRight "webhook-id required but not provided" req.gitlabWebhookId
-        ts <- maybeToRight "webhook-timestamp required but not provided" req.gitlabTimestamp
+        wid <- maybeToRight WebhookIdMissing req.gitlabWebhookId
+        ts <- maybeToRight TimestampMissing req.gitlabTimestamp
         hmacKey <- gitlabKey secret
         let signed = encodeUtf8 (wid <> "." <> ts <> ".") <> req.body
             expected = extractBase64 $ B64.encodeBase64 $ BA.convert (HMAC.hmac hmacKey signed :: HMAC.HMAC SHA256)
             candidates = mapMaybe (T.stripPrefix "v1,") $ T.splitOn " " sigHeader
-        unless (any (matches expected) candidates) $ Left "invalid signature"
+        unless (any (matches expected) candidates) $ Left SignatureMismatch
       -- Pre-19.1 self-hosted GitLab has only the plaintext token.
       Nothing -> eq (fromMaybe "" req.gitlabToken) secret
 
 
+-- | Why a delivery was not accepted as coming from the repository's host.
+data WebhookRejection = SignatureMissing | WebhookIdMissing | TimestampMissing | MalformedSecret | SignatureMismatch
+  deriving stock (Eq, Show)
+
+
+webhookRejectionMessage :: WebhookRejection -> Text
+webhookRejectionMessage = \case
+  SignatureMissing -> "signature required but not provided"
+  WebhookIdMissing -> "webhook-id required but not provided"
+  TimestampMissing -> "webhook-timestamp required but not provided"
+  MalformedSecret -> "webhook secret is not valid base64"
+  SignatureMismatch -> "invalid signature"
+
+
 -- | GitLab signing keys are handed out as @whsec_<base64>@; the HMAC key is the decoded bytes.
-gitlabKey :: Text -> Either Text ByteString
+gitlabKey :: Text -> Either WebhookRejection ByteString
 gitlabKey secret = case T.stripPrefix "whsec_" secret of
   Nothing -> Right $ encodeUtf8 secret
-  Just b64 -> first (const "webhook secret is not valid base64") $ B64.decodeBase64Untyped (encodeUtf8 b64)
+  Just b64 -> first (const MalformedSecret) $ B64.decodeBase64Untyped (encodeUtf8 b64)
 
 
 -- | HMAC-SHA256 of a body under a secret, hex-encoded — the shape GitHub, Gitea and Bitbucket

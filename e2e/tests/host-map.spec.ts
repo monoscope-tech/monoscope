@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { DEMO_PROJECT, sql } from "./helpers";
+import { DEMO_PROJECT, mirrorToTf, sql } from "./helpers";
 
 // 300S is a five-minute window with its own raw cache key among fixture suites.
 const HOST_MAP_URL = `/p/${DEMO_PROJECT}/infrastructure/host-map?since=300S`;
@@ -11,6 +11,7 @@ test.beforeAll(() => {
   INSERT INTO otel_metrics (project_id,id,series_id,timestamp,metric_name,metric_type,value,resource___host___name,resource)
   VALUES ('${DEMO_PROJECT}',gen_random_uuid(),'e2e-host',now(),'system.uptime','GAUGE',60,'${HOST}',
     '{"host":{"name":"${HOST}"},"os":{"type":"linux"}}');`);
+  mirrorToTf("otel_metrics", `project_id='${DEMO_PROJECT}' AND resource___host___name='${HOST}'`);
 });
 test.afterAll(() => sql(cleanup));
 
@@ -23,7 +24,7 @@ async function openHostMap(page: import("@playwright/test").Page) {
 test.describe("Host map", () => {
   test.describe.configure({ mode: "serial" });
 
-  test("the desktop host inspector stays labelled and leaves the map interactive", async ({ page }) => {
+  test("the desktop host inspector is a labelled modal that returns focus on close", async ({ page }) => {
     await openHostMap(page);
     await expect(page.locator(`[data-visible-host-label="${HOST}"]`)).toBeVisible();
     const host = page.getByRole("button", { name: new RegExp(`${HOST}, CPU usage:`) });
@@ -31,7 +32,7 @@ test.describe("Host map", () => {
 
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog).not.toHaveAttribute("aria-modal", "true");
+    await expect(dialog).toHaveAttribute("aria-modal", "true");
     await expect(dialog).toHaveAccessibleName(/vps-|host/i);
     const header = dialog.locator("header");
     await expect(header).toBeVisible();
@@ -39,9 +40,6 @@ test.describe("Host map", () => {
       panel.querySelector('[aria-label="Close drawer"]')!.getBoundingClientRect().right
       - panel.querySelector('header')!.getBoundingClientRect().right,
     )).toBeLessThanOrEqual(-12);
-    await expect
-      .poll(() => page.locator("#main-content").evaluate((element) => (element as HTMLElement).inert))
-      .toBe(false);
 
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
@@ -59,7 +57,7 @@ test.describe("Host map", () => {
     const setup = dialog.getByRole("link", { name: "Set up host metrics" });
     await expect(setup).toBeVisible();
     await expect(setup).toHaveClass(/\bbtn-primary\b/);
-    await expect(setup).toHaveAttribute("href", "https://monoscope.tech/docs/sdks/infrastructure/");
+    await expect(setup).toHaveAttribute("href", "https://monoscopehq.com/docs/sdks/infrastructure/");
     await expect(dialog.getByText("No data for the selected time range")).toHaveCount(0);
   });
 

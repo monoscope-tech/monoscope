@@ -1,9 +1,19 @@
 -- | JSON request/response types for the public REST API.
 --
--- Wire format for /api/v1/{monitors,dashboards,api-keys,...}. Domain logic lives
--- in Models.* — handlers in Web.ApiHandlers adapt these types to the underlying
--- representations used by the HTML handlers.
+-- Wire format for /api/v1/{monitors,dashboards,api-keys,...}. Most handlers
+-- live in Web.ApiHandlers; Pages.Dashboards renders dashboard data.
 module Web.ApiTypes (
+  ApiActor (..),
+  principalUser,
+  ApiProblem (..),
+  ApiProblemBody (..),
+  ProblemCode (..),
+  problem,
+  ApiError (..),
+  Resource (..),
+  refusal,
+  refuse,
+  readOnlyMessage,
   -- Monitor types
   MonitorInput (..),
   MonitorPatch (..),
@@ -22,6 +32,8 @@ module Web.ApiTypes (
   ApiKeySummary (..),
   -- Events query (body variant)
   EventsQuery (..),
+  LogResult (..),
+  TraceTreeEntry (..),
   -- Generic bulk
   BulkAction (..),
   BulkFailure (..),
@@ -41,6 +53,7 @@ module Web.ApiTypes (
   -- Issues
   IssueApiSummary (..),
   IssueApiFull (..),
+  IssueApiActivity (..),
   IssueStatus (..),
   -- Incidents
   IncidentSummary (..),
@@ -58,26 +71,132 @@ module Web.ApiTypes (
 
 import Data.Aeson qualified as AE
 import Data.Default (Default)
+import Data.HashMap.Strict qualified as HM
+import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
+import Deriving.Aeson qualified as DAE
+import Deriving.Aeson.Stock qualified as DAE
+import Effectful (Eff, (:>))
+import Effectful.Error.Static (Error, throwError)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (MonitorInput (..))
+import Models.Ids qualified as Projects
+import Models.Projects.ApiKeyScope (ApiKeyScope)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamId)
 import Models.Projects.ProjectMembers qualified as PM
-import Models.Projects.Projects qualified as Projects
 import Pages.Charts.Types qualified as Charts
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (JsonValueSchema (..), SnakeJSON (..), SnakeSchema (..), WrappedEnumSC (..))
+import Pkg.DeriveUtils (CamelSchema (..), JsonValueSchema (..), SnakeJSON (..), SnakeSchema (..), WrappedEnumSC (..))
 import Relude
-import Servant (FromHttpApiData)
-import Web.Wire (Paged (..))
+import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err401, err403, err404)
+import Web.Wire (ApiProblem (..), ApiProblemBody (..), Paged (..), ProblemCode (..))
+
+
+data ApiActor = ApiKeyPrincipal | MemberPrincipal Projects.UserId
+  deriving stock (Eq, Show)
+
+
+principalUser :: ApiActor -> Maybe Projects.UserId
+principalUser ApiKeyPrincipal = Nothing
+principalUser (MemberPrincipal userId) = Just userId
+
+
+-- | The one error body JSON endpoints refuse with. @code@ is the stable snake_case
+-- identifier clients branch on; @details@ carries raw backend text for debugging.
+problem :: ServerError -> ApiProblem -> ServerError
+problem status p = status{errBody = AE.encode (ApiProblemBody p), errHeaders = [("Content-Type", "application/json")]}
+
+
+data Resource = RMonitor | RDashboard | RApiKey | REvent | RProject | REndpoint | RLogPattern | RIncident | RIssue | RTeam | RMember | RUser
+  deriving stock (Eq, Show)
+
+
+-- | Every refusal @/api/v1@ answers with; 'refusal' fixes each one's status, 'ProblemCode' and message.
+data ApiError
+  = NotFound Resource
+  | TabNotFound Text
+  | NoRoute
+  | NoActiveIngestionKey
+  | UserNotCreated
+  | UnknownBulkAction Text
+  | NonPositiveTimeWindow
+  | InvalidMonitorQuery Text
+  | Required Text
+  | EveryoneTeamNotUpdatable
+  | EveryoneTeamNotDeletable
+  | DashboardReadOnly
+  | ReservedHandle
+  | HandleInUse Text
+  | MemberIdentityMissing
+  | AuthenticationRequired
+  | MissingAuthorization
+  | InvalidCredentials
+  | SessionExpired
+  | AccountDeactivated
+  | ProjectInactive
+  | InvalidRequest Text
+  | DemoReadOnly
+  | InsufficientRole
+  deriving stock (Eq, Show)
+
+
+refusal :: ApiError -> ServerError
+refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, suggestion = Nothing, details = Nothing}
+  where
+    (status, c, msg, fieldM) = case e of
+      NotFound r -> (err404, PNotFound, resource r <> " not found", Nothing)
+      TabNotFound t -> (err404, PNotFound, "Tab not found: " <> t, Nothing)
+      NoRoute -> (err404, PNotFound, "No route matches this path", Nothing)
+      NoActiveIngestionKey -> (err404, PNoActiveIngestionKey, "No active ingestion key; create one in project settings", Nothing)
+      UserNotCreated -> (err404, PUserNotCreated, "Could not create user", Nothing)
+      UnknownBulkAction a -> (err400, PUnknownBulkAction, "Unknown bulk action: " <> a, Just "action")
+      NonPositiveTimeWindow -> (err400, PNonPositiveTimeWindow, "time_window_mins must be positive", Just "time_window_mins")
+      InvalidMonitorQuery m -> (err400, PInvalidQuery, m, Just "query")
+      Required f -> (err400, PRequired, f <> " is required", Just f)
+      EveryoneTeamNotUpdatable -> (err400, PEveryoneTeamNotUpdatable, "The everyone team cannot be updated via this endpoint", Nothing)
+      EveryoneTeamNotDeletable -> (err400, PEveryoneTeamNotDeletable, "The everyone team cannot be deleted", Nothing)
+      DashboardReadOnly -> (err403, PDashboardReadOnly, readOnlyMessage, Nothing)
+      ReservedHandle -> (err400, PReservedHandle, "Handle \"everyone\" is reserved", Just "handle")
+      HandleInUse h -> (err400, PHandleInUse, "Handle \"" <> h <> "\" is already in use", Just "handle")
+      MemberIdentityMissing -> (err400, PMemberIdentityMissing, "Either email or user_id is required", Nothing)
+      AuthenticationRequired -> (err401, PAuthenticationRequired, "Authentication required to retrieve an ingestion key", Nothing)
+      MissingAuthorization -> (err401, PUnauthorized, "Missing Authorization header", Nothing)
+      InvalidCredentials -> (err401, PUnauthorized, "Invalid API key, session, or project access", Nothing)
+      SessionExpired -> (err401, PSessionExpired, "Your Monoscope login has expired (sessions expire after 30 days of inactivity). Run `monoscope auth login` to sign in again, or use a project API key for long-running agents and MCP clients.", Nothing)
+      AccountDeactivated -> (err401, PAccountDeactivated, "This account is deactivated; ask a project admin to restore access.", Nothing)
+      ProjectInactive -> (err403, PProjectInactive, "Project is deactivated or deleted", Nothing)
+      InvalidRequest m -> (err400, PInvalidRequest, m, Nothing)
+      DemoReadOnly -> (err401, PAuthenticationRequired, "The demo project is read-only without credentials", Nothing)
+      InsufficientRole -> (err403, PUnauthorized, "Your role on this project does not allow this", Nothing)
+    resource = \case
+      RMonitor -> "Monitor"
+      RDashboard -> "Dashboard"
+      RApiKey -> "API key"
+      REvent -> "event"
+      RProject -> "Project"
+      REndpoint -> "Endpoint"
+      RLogPattern -> "Log pattern"
+      RIncident -> "Incident"
+      RIssue -> "Issue"
+      RTeam -> "Team"
+      RMember -> "Member"
+      RUser -> "User"
+
+
+readOnlyMessage :: Text
+readOnlyMessage = "Built-in dashboards are read-only. Duplicate this one to make changes."
+
+
+refuse :: Error ServerError :> es => ApiError -> Eff es a
+refuse = throwError . refusal
 
 
 -- | Patch: all fields optional; only provided fields are updated.
@@ -235,12 +354,14 @@ data ApiKeySummary = ApiKeySummary
   , keyPrefix :: Text
   , active :: Bool
   , createdAt :: UTCTime
+  , scope :: ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ApiKeySummary
 
 
-newtype ApiKeyCreate = ApiKeyCreate {title :: Text}
+-- | @scope@ omitted ⇒ 'ScopeFull' (preserves pre-scope behaviour for existing clients).
+data ApiKeyCreate = ApiKeyCreate {title :: Text, scope :: Maybe ApiKeyScope}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ApiKeyCreate
 
@@ -278,15 +399,55 @@ data EventsQuery = EventsQuery
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema EventsQuery
 
 
+data TraceTreeEntry = TraceTreeEntry
+  { traceId :: Text
+  , startTime :: Int64
+  , duration :: Int64
+  , traceStartTime :: Maybe Text
+  , root :: Text
+  , children :: Map.Map Text [Text]
+  }
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via DAE.Snake TraceTreeEntry
+  deriving (ToSchema) via SnakeSchema TraceTreeEntry
+
+
+data LogResult = LogResult
+  { logsData :: V.Vector (V.Vector AE.Value)
+  , cols :: [Text]
+  , colIdxMap :: HM.HashMap Text Int
+  , cursor :: Maybe Text
+  , nextUrl, resetLogsUrl, recentUrl :: Text
+  , serviceColors :: HM.HashMap Text Text
+  , queryResultCount, count :: Int
+  , hasMore :: Bool
+  , traces :: [TraceTreeEntry]
+  , viz :: Maybe Widget.VizType
+  -- ^ The view to switch to when a log list can't draw this result (a @summarize@).
+  , error :: Maybe Text
+  -- ^ Sanitized backend-failure message. When set, the web client renders an
+  -- error state (inline on first load, toast on refresh) instead of the
+  -- misleading empty "no events" list. Raw detail stays in the OTEL span + log.
+  }
+  deriving stock (Generic)
+  deriving (ToSchema) via CamelSchema LogResult
+  deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] LogResult
+
+
 -- | Generic bulk envelope parameterised by id type (UUIDs for most resources,
 -- Int64 for log patterns).
 data BulkAction a = BulkAction
   { action :: Text
   , ids :: [a]
   , durationMinutes :: Maybe Int
+  , reason :: Maybe Text
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema (BulkAction a)
+  deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkAction a)
+
+
+-- The @[a]@ context sidesteps @ToSchema String@'s overlap with @ToSchema [a]@ for an unknown @a@.
+deriving via SnakeJSON SnakeSchema (BulkAction a) instance (ToSchema [a], Typeable a) => ToSchema (BulkAction a)
 
 
 -- | One failed id within a 'BulkResult'. Serialises as @{id, error}@ so SDK
@@ -415,7 +576,7 @@ data IssueStatus
   | ISArchived
   | ISAll
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, ToParamSchema, ToSchema) via WrappedEnumSC 'Nothing "IS" IssueStatus
+  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, ToHttpApiData, ToParamSchema, ToSchema) via WrappedEnumSC 'Nothing "IS" IssueStatus
 
 
 data IssueApiSummary = IssueApiSummary
@@ -439,11 +600,21 @@ data IssueApiSummary = IssueApiSummary
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema IssueApiSummary
 
 
+data IssueApiActivity = IssueApiActivity
+  { event :: Text
+  , createdBy :: Maybe Projects.UserId
+  , createdAt :: UTCTime
+  }
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema IssueApiActivity
+
+
 data IssueApiFull = IssueApiFull
   { summary :: IssueApiSummary
   , recommendedAction :: Text
   , migrationComplexity :: Text
   , issueData :: AE.Value
+  , activity :: [IssueApiActivity]
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema IssueApiFull

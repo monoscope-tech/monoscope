@@ -3,11 +3,17 @@
 -- are re-exported here, so importing this module still gets you everything.
 module Pkg.DeriveUtils (
   module Pkg.Deriving,
+  SortOrder (..),
+  SortField (..),
   AesonText (..),
+  Within,
+  unrefine,
+  UpTo,
+  upTo,
+  natInt,
   SnakeJSON (..),
   BaselineState (..),
   DB,
-  UUIDId (..),
   WrappedEnum (..),
   WrappedEnumShow (..),
   addKeepaliveParams,
@@ -21,12 +27,15 @@ module Pkg.DeriveUtils (
   hashedAssetPath,
   stripAssetHash,
   assetHash,
-  viteAssetFile,
+  embedIconEntries,
   bulkActionSlug,
   showPGFloatArray,
   mkHasqlPool,
+  pgSpan,
+  withPgHeartbeat,
   mkHasqlPoolWithIdleTimeout,
   rawSql,
+  liveProjectSql,
   SqlEnum (..),
   selectFrom,
   -- Text-backed enum helpers, for types whose stored spelling is not the snake-cased
@@ -36,8 +45,8 @@ module Pkg.DeriveUtils (
 ) where
 
 import Control.Exception (throwIO)
+import Control.Monad.Extra (whileM)
 import Data.Aeson qualified as AE
-import Data.Aeson.KeyMap qualified as KEM
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive (CI)
@@ -48,7 +57,8 @@ import Data.Digest.XXHash (xxHash)
 import Data.Effectful.Hasql (Hasql)
 import Data.HashMap.Strict qualified as HM
 import Data.IntMap qualified as IntMap
-import Data.OpenApi (ToParamSchema, ToSchema (..))
+import Data.List (lookup)
+import Data.OpenApi (ToSchema (..))
 import Data.Text qualified as T
 import Data.Text.Display (Display)
 import Data.Time (DiffTime, UTCTime, ZonedTime, utc, utcToZonedTime, zonedTimeToUTC)
@@ -58,14 +68,16 @@ import Database.PostgreSQL.Entity (_select)
 import Database.PostgreSQL.Entity.Types (Entity)
 import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection, FromRow, ResultError (..), ToRow)
+import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.FromField (Conversion (..), Field, FromField (..), returnError)
 import Database.PostgreSQL.Simple.Internal qualified as PGI
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Database.PostgreSQL.Simple.ToField (ToField (..))
 import Database.PostgreSQL.Simple.Types (Query (..))
 import Deriving.Aeson.Stock qualified as DAE
-import Effectful (type (:>))
-import GHC.Records (HasField (getField))
+import Effectful (Eff, IOE, type (:>))
+import Effectful.Concurrent.Async (Concurrent, concurrently)
+import GHC.Records (HasField (..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Hasql.Connection.Settings qualified as HCS
 import Hasql.Decoders qualified as D
@@ -76,12 +88,15 @@ import Language.Haskell.TH qualified as TH
 import Language.Haskell.TH.Syntax qualified as TH
 import Numeric (showHex)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
-import Pkg.AssetManifestFingerprint (assetManifestFingerprint)
+import OpenTelemetry.Instrumentation.PostgresqlSimple (pgsSpan)
 import Pkg.Deriving
+import Refined (FromTo, Refined, unrefine)
+import Refined.Unsafe (reallyUnsafeRefine)
 import Relude
-import Servant (FromHttpApiData (..))
+import Servant (FromHttpApiData (..), ToHttpApiData (..))
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.IO.Unsafe (unsafePerformIO)
+import UnliftIO qualified as UIO
 
 
 type DB es = Hasql :> es
@@ -93,6 +108,8 @@ type DB es = Hasql :> es
 newtype AesonText a = AesonText a
   deriving (Eq, Generic, Show)
   deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
+  deriving (ToField) via Aeson a
+  deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb a
 
 
 instance (AE.FromJSON a, Typeable a) => FromField (AesonText a) where
@@ -102,18 +119,6 @@ instance (AE.FromJSON a, Typeable a) => FromField (AesonText a) where
       tryJsonb = (\(Aeson v) -> AesonText v) <$> fromField f mdata
       tryDecode bs src =
         bs >>= either (\err -> returnError ConversionFailed f ("Failed to parse JSON from " <> src <> ": " <> err)) (pure . AesonText) . AE.eitherDecodeStrict
-
-
-instance AE.ToJSON a => ToField (AesonText a) where
-  toField (AesonText v) = toField (Aeson v)
-
-
-instance AE.FromJSON a => HI.DecodeValue (AesonText a) where
-  decodeValue = coerce (HI.decodeValue @(HI.AsJsonb a))
-
-
-instance AE.ToJSON a => HI.EncodeValue (AesonText a) where
-  encodeValue = coerce (HI.encodeValue @(HI.AsJsonb a))
 
 
 -- | Unwrap an AesonText value
@@ -126,12 +131,16 @@ unAesonTextMaybe :: Maybe (AesonText a) -> Maybe a
 unAesonTextMaybe = fmap unAesonText
 
 
--- | Generic UUID-based ID type with phantom type parameter for type safety
--- Usage: type ProjectId = UUIDId "project"
-newtype UUIDId (name :: Symbol) = UUIDId {unUUIDId :: UUID.UUID}
-  deriving stock (Generic, Read, Show, TH.Lift)
-  deriving newtype (AE.FromJSON, AE.ToJSON, Default, Eq, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, Hashable, NFData, Ord, ToField, ToParamSchema, ToSchema)
-  deriving anyclass (FromRow, HI.DecodeRow, ToRow)
+deriving newtype instance HI.DecodeValue a => HI.DecodeValue (Sum a)
+
+
+deriving newtype instance FromField (UUIDId name)
+deriving newtype instance ToField (UUIDId name)
+deriving newtype instance HI.DecodeValue (UUIDId name)
+deriving newtype instance HI.EncodeValue (UUIDId name)
+deriving anyclass instance FromRow (UUIDId name)
+deriving anyclass instance HI.DecodeRow (UUIDId name)
+deriving anyclass instance ToRow (UUIDId name)
 
 
 -- | DerivingVia wrapper: snake_case JSON ('DAE.Snake') plus the OpenAPI schema of
@@ -152,14 +161,6 @@ instance (ToSchema (schema a), Typeable a, Typeable schema) => ToSchema (SnakeJS
 -- Case-insensitive text is documented as plain text; lives here so every model
 -- carrying a 'CI Text' field gets the schema without redeclaring the orphan.
 instance ToSchema (CI Text) where declareNamedSchema _ = declareNamedSchema (Proxy @Text)
-
-
-instance HasField "toText" (UUIDId name) Text where
-  getField = UUID.toText . unUUIDId
-
-
-instance HasField "unwrap" (UUIDId name) UUID.UUID where
-  getField = coerce
 
 
 -- | Parse Text to a UUID-based ID
@@ -271,6 +272,10 @@ instance Read a => HI.DecodeValue (WrappedEnumShow a) where
 
 instance Read a => FromHttpApiData (WrappedEnumShow a) where
   parseUrlPiece t = maybeToRight ("Invalid value: " <> t) $ WrappedEnumShow <$> readMaybe (toString t)
+
+
+instance Show a => ToHttpApiData (WrappedEnumShow a) where
+  toUrlPiece (WrappedEnumShow a) = show a
 
 
 data BaselineState = BSLearning | BSEstablished
@@ -417,23 +422,6 @@ stripAssetHash p = do
   pure (prefix <> ext, h)
 
 
--- | URL of a Vite build output, looked up by manifest key (e.g. @"index.html"@ for the
--- entry). The emitted filename already carries a content hash, so this must NOT get a
--- @?v=@ query on top: chunks import the entry back as a bare @./index.<hash>.js@, and a
--- queried URL is a second module identity — the browser would evaluate the whole graph
--- twice and every @customElements.define@ in it would throw on the second pass.
-viteAssetFile :: FilePath -> TH.Q TH.Exp
-viteAssetFile key =
-  assetManifestFingerprint `seq` do
-    let dir = "/public/assets/web-components/dist/"
-        manifest = "static" <> dir <> "manifest.json"
-    TH.qAddDependentFile manifest
-    chunks <- TH.runIO $ AE.eitherDecodeFileStrict' @AE.Object manifest
-    either (fail . (("viteAssetFile " <> manifest <> ": ") <>)) (TH.lift . (dir <>) . toString @Text)
-      $ chunks
-      >>= AET.parseEither (\o -> o AE..: fromString key >>= (AE..: "file"))
-
-
 -- | Format a list of Floats as a PostgreSQL array literal, e.g. "{1.0,2.0,3.0}"
 --
 -- >>> showPGFloatArray [1.0, 2.5, 3.0]
@@ -445,36 +433,7 @@ showPGFloatArray :: [Float] -> Text
 showPGFloatArray xs = "{" <> T.intercalate "," (map show xs) <> "}"
 
 
--- Types without Generic need explicit DecodeRow via OneColumn.
-instance HI.DecodeRow UUID.UUID where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
 instance HI.DecodeValue a => HI.DecodeRow (V.Vector a) where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow Text where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow Int64 where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow Int where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow Bool where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow UTCTime where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.DecodeRow Double where
   decodeRow = HI.getOneColumn <$> HI.decodeRow
 
 
@@ -499,35 +458,12 @@ instance HI.EncodeValue Integer where
   encodeValue = contramap (fromIntegral @Integer @Int64) E.int8
 
 
-instance HI.DecodeValue AET.Value where
-  decodeValue = D.jsonb
-
-
-instance HI.DecodeRow AET.Value where
-  decodeRow = HI.getOneColumn <$> HI.decodeRow
-
-
-instance HI.EncodeValue AET.Value where
-  encodeValue = E.jsonb
-
-
-instance HI.DecodeValue (Map Text AET.Value) where
-  decodeValue = D.refine toMap D.jsonb
-    where
-      toMap (AET.Object o) = Right $ KEM.toMapText o
-      toMap other = Left $ "Expected JSON object, got: " <> show other
-
-
-instance HI.EncodeValue (Map Text AET.Value) where
-  encodeValue = contramap (AET.Object . KEM.fromMapText) E.jsonb
-
-
-instance AET.FromJSON a => HI.DecodeValue (Aeson a) where
-  decodeValue = D.refine (bimap toText Aeson . AET.parseEither AET.parseJSON) D.jsonb
-
-
-instance AET.ToJSON a => HI.EncodeValue (Aeson a) where
-  encodeValue = contramap (\(Aeson a) -> AET.toJSON a) E.jsonb
+deriving via HI.Jsonb instance HI.DecodeValue AET.Value
+deriving via HI.Jsonb instance HI.EncodeValue AET.Value
+deriving via HI.AsJsonb (Map Text AET.Value) instance HI.DecodeValue (Map Text AET.Value)
+deriving via HI.AsJsonb (Map Text AET.Value) instance HI.EncodeValue (Map Text AET.Value)
+deriving via HI.AsJsonb a instance AET.FromJSON a => HI.DecodeValue (Aeson a)
+deriving via HI.AsJsonb a instance AET.ToJSON a => HI.EncodeValue (Aeson a)
 
 
 -- | Decode @CITEXT@ (and the @email@ domain over it, which Postgres reports as
@@ -564,10 +500,38 @@ mkHasqlPoolWithIdleTimeout idleTimeout sz cstr =
     cstr
 
 
+-- | A postgresql-simple call under the Client span hasql calls get. It records the query
+-- template: the upstream wrappers record 'formatQuery' output, i.e. the bound values, and
+-- their @_@ variants format with no parameters, so a literal @?@ throws.
+pgSpan :: Connection -> Query -> IO a -> IO a
+pgSpan conn = pgsSpan conn . fromQuery
+
+
+-- | Keep a checked-out transaction alive and join its heartbeat on completion.
+-- Synchronous action failures are rethrown only after the heartbeat finishes.
+withPgHeartbeat :: (Concurrent :> es, IOE :> es) => Int -> Connection -> Eff es a -> Eff es a
+withPgHeartbeat intervalMicros conn action = do
+  stopped <- newEmptyMVar
+  (_, outcome) <-
+    concurrently
+      ( liftIO $ whileM do
+          running <- isNothing <$> UIO.timeout intervalMicros (readMVar stopped)
+          when running $ void (PG.query_ conn "SELECT 1" :: IO [PG.Only Int])
+          pure running
+      )
+      (UIO.tryAny action `UIO.finally` putMVar stopped ())
+  either UIO.throwIO pure outcome
+
+
 -- | Embed a raw @Text@ value as a literal SQL fragment (no escaping/parameterization).
 -- Use only for column/table names and other trusted fragments, never user input.
 rawSql :: Text -> HI.Sql
 rawSql = fromString . toString
+
+
+-- | The project @col@ names is live: active and not deleted. Rows a deleted project owns are dead.
+liveProjectSql :: Text -> HI.Sql
+liveProjectSql col = "EXISTS (SELECT 1 FROM projects.projects lp WHERE lp.id = " <> rawSql col <> " AND lp.active AND lp.deleted_at IS NULL)"
 
 
 -- | An enum's stored spelling as an inline SQL string literal, so the query text keeps
@@ -586,3 +550,165 @@ instance (KnownSymbol prefix, Show a) => SqlEnum (WrappedEnumSC qualType prefix 
 -- a WHERE clause via @<> [HI.sql| WHERE ... |]@.
 selectFrom :: forall e. Entity e => HI.Sql
 selectFrom = rawSql $ decodeUtf8 $ fromQuery (_select @e)
+
+
+-- | Read Font Awesome sprite sheets at compile time and embed their symbols as
+-- @(kind, name, viewBox, presentation attributes, body)@ tuples.
+embedIconEntries :: [(String, FilePath)] -> TH.Q TH.Exp
+embedIconEntries sprites = do
+  entries <-
+    concat <$> forM sprites \(kind, path) -> do
+      TH.qAddDependentFile path
+      contents <- TH.runIO $ decodeUtf8 <$> readFileBS path
+      either (fail . ((path <> ": ") <>)) pure $ parseSprite kind contents
+  -- SVG fragment lookup resolves the first matching id. Preserve that behavior
+  -- for the few legacy duplicate symbols already present in the sheets.
+  TH.lift $ deduplicate entries
+
+
+type EmbeddedIcon = (String, String, String, [(String, String)], String)
+
+
+parseSprite :: String -> Text -> Either String [EmbeddedIcon]
+parseSprite kind contents = stripComments contents >>= go []
+  where
+    go acc source = case T.breakOn "<symbol" source of
+      (_, rest)
+        | T.null rest ->
+            if null acc
+              then Left "sprite contains no <symbol> elements"
+              else Right $ reverse acc
+      (_, rest) -> do
+        let (opening, afterOpening) = T.breakOn ">" rest
+        when (T.null afterOpening) $ Left "unterminated <symbol> opening tag"
+        attrs <- parseAttributes $ T.drop (T.length "<symbol") opening
+        name <- requiredAttribute "id" attrs
+        viewBox <- requiredAttribute "viewBox" attrs
+        let (body, afterBody) = T.breakOn "</symbol>" $ T.drop 1 afterOpening
+        when (T.null afterBody) $ Left $ "unterminated <symbol> for icon " <> toString name
+        let presentationAttrs = filter (\(key, _) -> key /= "id" && key /= "viewBox" && key /= "width" && key /= "height") attrs
+            entry =
+              ( kind
+              , toString name
+              , toString viewBox
+              , map (bimap toString toString) presentationAttrs
+              , toString $ minifyMarkup $ prefixInternalIds (toText kind <> "-" <> name) body
+              )
+        go (entry : acc) $ T.drop (T.length "</symbol>") afterBody
+
+
+deduplicate :: [EmbeddedIcon] -> [EmbeddedIcon]
+deduplicate = go []
+  where
+    go _ [] = []
+    go seen (entry@(kind, name, _, _, _) : rest)
+      | (kind, name) `elem` seen = go seen rest
+      | otherwise = entry : go ((kind, name) : seen) rest
+
+
+stripComments :: Text -> Either String Text
+stripComments source = case T.breakOn "<!--" source of
+  (before, rest)
+    | T.null rest -> Right before
+    | otherwise -> do
+        let (_, afterComment) = T.breakOn "-->" $ T.drop (T.length "<!--") rest
+        when (T.null afterComment) $ Left "unterminated XML comment"
+        (before <>) <$> stripComments (T.drop (T.length "-->") afterComment)
+
+
+requiredAttribute :: Text -> [(Text, Text)] -> Either String Text
+requiredAttribute key attrs =
+  maybeToRight ("<symbol> is missing required " <> toString key <> " attribute") $ lookup key attrs
+
+
+parseAttributes :: Text -> Either String [(Text, Text)]
+parseAttributes = go [] . T.strip
+  where
+    go acc input
+      | T.null input = Right $ reverse acc
+      | otherwise = do
+          let (key, afterKey) = T.breakOn "=" input
+              trimmedKey = T.strip key
+          when (T.null trimmedKey || T.null afterKey) $ Left $ "invalid <symbol> attributes: " <> toString input
+          let valueStart = T.stripStart $ T.drop 1 afterKey
+          unless (T.isPrefixOf "\"" valueStart) $ Left $ "attribute value must use double quotes: " <> toString input
+          let (value, afterValue) = T.breakOn "\"" $ T.drop 1 valueStart
+          when (T.null afterValue) $ Left $ "unterminated attribute value: " <> toString input
+          go ((trimmedKey, value) : acc) $ T.stripStart $ T.drop 1 afterValue
+
+
+-- The sprite formatting is useful to humans but wasteful when repeated in page
+-- HTML. XML whitespace between/inside tags is insignificant for these paths.
+minifyMarkup :: Text -> Text
+minifyMarkup = unwords . words
+
+
+-- Inline SVGs share the document id namespace. Prefix definitions and their
+-- local URL references so gradients/clip paths from different icons cannot
+-- accidentally resolve to one another.
+prefixInternalIds :: Text -> Text -> Text
+prefixInternalIds prefix markup = foldl' rewrite markup $ internalIds markup
+  where
+    rewrite body internalId =
+      T.replace ("url(#" <> internalId <> ")") ("url(#" <> prefixed internalId <> ")")
+        $ T.replace ("id=\"" <> internalId <> "\"") ("id=\"" <> prefixed internalId <> "\"") body
+    prefixed internalId = prefix <> "-" <> internalId
+
+
+internalIds :: Text -> [Text]
+internalIds = go
+  where
+    go source = case T.breakOn "id=\"" source of
+      (_, rest) | T.null rest -> []
+      (_, rest) ->
+        let valueStart = T.drop (T.length "id=\"") rest
+            (value, afterValue) = T.breakOn "\"" valueStart
+         in value : go (T.drop 1 afterValue)
+
+
+-- Types without Generic decode a one-column row via OneColumn.
+concat <$> forM [[t|UUID.UUID|], [t|Text|], [t|Int64|], [t|Int|], [t|Bool|], [t|UTCTime|], [t|Double|], [t|AET.Value|]] \t ->
+  [d|instance HI.DecodeRow $t where decodeRow = HI.getOneColumn <$> HI.decodeRow|]
+
+
+-- Sorting types for database queries
+data SortOrder = Asc | Desc deriving stock (Eq, Show)
+
+
+data SortField = SortField
+  { fieldName :: Text
+  , order :: SortOrder
+  }
+  deriving stock (Eq, Show)
+
+
+instance HasField "toSql" SortField Text where
+  getField (SortField name Asc) = name <> " ASC NULLS FIRST"
+  getField (SortField name Desc) = name <> " DESC NULLS LAST"
+
+
+-- | An integer in @[lo, hi]@: decoding ('Refined''s own instance) rejects anything outside it, so a
+-- record holding one derives its 'AE.FromJSON' instead of re-checking the bounds by hand.
+--
+-- >>> unrefine <$> (AE.decode "60" :: Maybe (UpTo 60))
+-- Just 60
+-- >>> isNothing (AE.decode "61" :: Maybe (UpTo 60))
+-- True
+-- >>> isNothing (AE.decode "1" :: Maybe (Within 2 10 Word32))
+-- True
+-- >>> (unrefine (upTo 99 :: UpTo 5), unrefine (upTo (-1) :: UpTo 5))
+-- (5,0)
+type Within (lo :: Nat) (hi :: Nat) a = Refined (FromTo lo hi) a
+
+
+-- | A count in @[0, n]@.
+type UpTo n = Within 0 n Int
+
+
+-- | Clamped into range, so the refinement holds by construction.
+upTo :: forall n. KnownNat n => Int -> UpTo n
+upTo = reallyUnsafeRefine . max 0 . min (natInt @n)
+
+
+natInt :: forall n. KnownNat n => Int
+natInt = fromIntegral $ natVal (Proxy @n)

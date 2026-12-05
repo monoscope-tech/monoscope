@@ -11,14 +11,19 @@ module Models.Projects.ProjectMembers (
   getActiveProjectMemberByUserId,
   selectAllProjectMembers,
   getUserPermission,
+  activeMembership,
+  memberPermission,
+  memberPermissionsSql,
+  getSessionPermission,
+  sessionPermissionSql,
   sessionAndProjectAtLeast,
+  sessionAndProjectAtLeastMember,
   updateProjectMembersPermissons,
   softDeleteProjectMembers,
   deactivateNonOwnerMembers,
   activateAllMembers,
   TeamDetails (..),
   createTeam,
-  createEveryoneTeam,
   updateTeam,
   getTeams,
   getTeamByHandle,
@@ -28,6 +33,7 @@ module Models.Projects.ProjectMembers (
   TeamVM (..),
   deleteTeams,
   getTeamsById,
+  teamsOrEveryone,
   getTeamById,
   Team (..),
   TeamMemberVM (..),
@@ -69,7 +75,7 @@ import Database.PostgreSQL.Simple (FromRow, ToRow)
 import Database.PostgreSQL.Simple.FromField (FromField)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Database.PostgreSQL.Simple.ToField (ToField)
-import Effectful (Eff, IOE, type (:>))
+import Effectful (Eff, type (:>))
 import Effectful.Error.Static qualified as EffError
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as EffReader
@@ -138,7 +144,7 @@ data CreateProjectMembers = CreateProjectMembers
 -- | Insert members and sync their (lower-cased) emails into each project's @everyone
 -- team in one CTE — @everyone.notify_emails is the alert audience (see resolveTeamEmails),
 -- so a missed sync silently mutes the new member.
-insertProjectMembers :: (DB es, IOE :> es, Log :> es) => [CreateProjectMembers] -> Eff es Int64
+insertProjectMembers :: (DB es, Log :> es) => [CreateProjectMembers] -> Eff es Int64
 insertProjectMembers [] = pure 0
 insertProjectMembers members = do
   let pids = map (.projectId) members
@@ -148,7 +154,7 @@ insertProjectMembers members = do
         WITH ins AS (
           INSERT INTO projects.project_members(project_id, user_id, permission)
           SELECT * FROM unnest(#{pids}::uuid[], #{map (.userId) members}::uuid[], #{map (.permission) members}::projects.project_permissions[])
-          ON CONFLICT (project_id, user_id) DO UPDATE SET active = TRUE, deleted_at = NULL
+          ON CONFLICT (project_id, user_id) DO UPDATE SET active = TRUE, deleted_at = NULL, permission = EXCLUDED.permission
           RETURNING project_id, user_id
         ),
         added AS (
@@ -201,13 +207,60 @@ getActiveProjectMemberByUserId pid uid =
     <> Projects.accessibleMembership
 
 
+-- | Current account, project, and plan eligibility, shared by member and Slack authorization.
+-- Requires the query to alias @projects.project_members@ as @member@,
+-- @users.users@ as @account@ and @projects.projects@ as @project@.
+activeMembership :: HI.Sql
+activeMembership =
+  [HI.sql| AND member.active AND member.deleted_at IS NULL AND account.active AND account.deleted_at IS NULL
+    AND project.active AND project.deleted_at IS NULL
+    AND (lower(project.payment_plan) <> 'free' OR member.user_id = |]
+    <> Projects.freeTierOwner "project.id"
+    <> ")"
+
+
+-- | A membership's effective role. The shared demo guest is anyone on the internet: it edits the
+-- public demo sandbox and reads as view anywhere else it was invited, never admin.
+-- Requires the @member@ and @account@ aliases of 'activeMembership'.
+memberPermission :: HI.Sql
+memberPermission =
+  [HI.sql|CASE WHEN account.email = #{Projects.demoGuestEmail}
+    THEN (CASE WHEN member.project_id = #{Projects.demoProjectId} THEN #{PEdit} ELSE #{PView} END)
+    ELSE member.permission END|]
+
+
+memberPermissionsSql :: HI.Sql -> HI.Sql
+memberPermissionsSql scope =
+  [HI.sql|SELECT member.project_id, member.user_id, ^{memberPermission} AS permission
+    FROM projects.project_members member
+    JOIN users.users account ON account.id = member.user_id
+    JOIN projects.projects project ON project.id = member.project_id WHERE (|]
+    <> scope
+    <> [HI.sql|)|]
+    <> activeMembership
+
+
 getUserPermission :: DB es => Projects.ProjectId -> Projects.UserId -> Eff es (Maybe Permissions)
 getUserPermission pid uid =
   Hasql.interp
-    $ [HI.sql| SELECT pm.permission FROM projects.project_members pm
-           JOIN projects.projects p ON p.id = pm.project_id
-           WHERE pm.project_id = #{pid} AND pm.user_id = #{uid} |]
-    <> Projects.accessibleMembership
+    $ [HI.sql|SELECT permission FROM (|]
+    <> memberPermissionsSql [HI.sql|member.project_id = #{pid} AND member.user_id = #{uid}|]
+    <> [HI.sql|) eligible|]
+
+
+getSessionPermission :: DB es => Projects.ProjectId -> Projects.UserId -> Eff es (Maybe Permissions)
+getSessionPermission pid user = Hasql.interp $ sessionPermissionSql pid user
+
+
+sessionPermissionSql :: Projects.ProjectId -> Projects.UserId -> HI.Sql
+sessionPermissionSql pid user =
+  [HI.sql|WITH member_permission AS (|]
+    <> memberPermissionsSql [HI.sql|member.project_id = #{pid} AND member.user_id = #{user}|]
+    <> [HI.sql|) SELECT permission FROM member_permission
+      UNION ALL SELECT #{PAdmin} FROM users.users account
+      WHERE account.id = #{user} AND account.active AND account.deleted_at IS NULL AND account.is_sudo
+        AND EXISTS (SELECT 1 FROM projects.projects WHERE id = #{pid})
+        AND NOT EXISTS (SELECT 1 FROM member_permission)|]
 
 
 -- | 'Projects.sessionAndProject' (members only), then at least @perm@ on the project. A membership's
@@ -219,8 +272,20 @@ sessionAndProjectAtLeast
   -> Eff es (Projects.Session, Projects.Project)
 sessionAndProjectAtLeast perm pid = do
   sp@(sess, _) <- Projects.sessionAndProject pid
-  granted <- getUserPermission pid sess.user.id
-  unless (maybe sess.user.isSudo (>= perm) granted) $ EffError.throwError err403
+  unlessM (any (>= perm) <$> getSessionPermission pid sess.user.id) $ EffError.throwError err403
+  pure sp
+
+
+-- | 'sessionAndProjectAtLeast' for writes that mint credentials or send through operator accounts,
+-- which the public demo guest never gets even on the demo it may edit.
+sessionAndProjectAtLeastMember
+  :: (DB es, EffError.Error ServerError :> es, EffReader.Reader (Headers '[Header "Set-Cookie" SetCookie] Projects.Session) :> es)
+  => Permissions
+  -> Projects.ProjectId
+  -> Eff es (Projects.Session, Projects.Project)
+sessionAndProjectAtLeastMember perm pid = do
+  sp@(sess, _) <- sessionAndProjectAtLeast perm pid
+  when (Projects.isDemoGuest sess.user) $ EffError.throwError err403
   pure sp
 
 
@@ -267,12 +332,12 @@ softDeleteProjectMembers ids = do
 deactivateNonOwnerMembers :: DB es => Projects.ProjectId -> Eff es ()
 deactivateNonOwnerMembers pid =
   Hasql.interpExecute_
-    [HI.sql|
+    $ [HI.sql|
       WITH del AS (
         UPDATE projects.project_members SET active = FALSE
-        WHERE project_id = #{pid}
-          AND user_id != (SELECT user_id FROM projects.project_members WHERE project_id = #{pid} ORDER BY created_at, id LIMIT 1)
-        RETURNING user_id
+        WHERE project_id = #{pid} AND user_id != |]
+    <> Projects.freeTierOwner [HI.sql|#{pid}|]
+    <> [HI.sql| RETURNING user_id
       ),
       removed AS (SELECT lower(u.email::text) AS email FROM del JOIN users.users u ON u.id = del.user_id)
       UPDATE projects.teams t SET notify_emails = ARRAY(
@@ -331,16 +396,6 @@ createTeam pid uidM TeamDetails{name, description, handle, members, notifyEmails
                VALUES (#{pid}, #{uidM}, #{name}, #{description}, #{handle}, #{members}::uuid[], #{notifyEmails}, #{slackChannels}, #{discordChannels}, #{phoneNumbers}, #{pagerdutyServices}, #{disabledChannels})
                ON CONFLICT (project_id, handle) DO NOTHING
                RETURNING id |]
-
-
-createEveryoneTeam :: DB es => Projects.ProjectId -> Projects.UserId -> Eff es Int64
-createEveryoneTeam pid uid =
-  Hasql.interpExecute
-    [HI.sql| INSERT INTO projects.teams
-           (project_id, created_by, name, description, handle, is_everyone, members, notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services, disabled_channels)
-           VALUES (#{pid}, #{uid}, 'Everyone', 'All project members and configured integrations', 'everyone', TRUE,
-                   '{}'::uuid[], '{}'::text[], '{}'::text[], '{}'::text[], '{}'::text[], '{}'::text[], '{}'::text[])
-           ON CONFLICT (project_id, handle) DO NOTHING |]
 
 
 getEveryoneTeam :: DB es => Projects.ProjectId -> Eff es (Maybe Team)
@@ -475,12 +530,23 @@ deleteTeams pid tids
       now <- Time.currentTime
       Hasql.interpExecute_
         [HI.sql| UPDATE projects.teams SET deleted_at = #{now} WHERE project_id = #{pid} AND id = ANY(#{tids}::uuid[]) AND is_everyone = FALSE |]
+      Hasql.interpExecute_
+        [HI.sql| UPDATE apis.prometheus_scrape_configs SET teams = ARRAY(SELECT t FROM unnest(teams) t WHERE t <> ALL(#{tids}::uuid[])) WHERE project_id = #{pid} AND teams && #{tids}::uuid[] |]
 
 
 getTeamsById :: DB es => Projects.ProjectId -> V.Vector TeamId -> Eff es [Team]
 getTeamsById pid tids
   | V.null tids = pure []
   | otherwise = Hasql.interp (selectFrom @Team <> [HI.sql| WHERE project_id = #{pid} AND id = ANY(#{tids}::uuid[]) AND deleted_at IS NULL |])
+
+
+-- | The teams an alert goes to: the chosen ones, or @everyone when none are. Chosen teams
+-- that no longer exist are reported, since @everyone then hears an alert meant for others.
+teamsOrEveryone :: (DB es, Log :> es) => Projects.ProjectId -> V.Vector TeamId -> Eff es [Team]
+teamsOrEveryone pid tids = do
+  chosen <- getTeamsById pid tids
+  when (not (V.null tids) && null chosen) $ Log.logWarn "Alert configured with teams but none found (possibly deleted)" (pid, V.length tids)
+  if null chosen then maybeToList <$> getEveryoneTeam pid else pure chosen
 
 
 getTeamById :: DB es => Projects.ProjectId -> TeamId -> Eff es (Maybe Team)
@@ -503,7 +569,7 @@ teamToDetails t = TeamDetails{name = t.name, description = t.description, handle
 -- missing we log attention rather than silently no-opping — callers of the
 -- dependents (disconnect handlers, onboarding, integrations save) assume the
 -- write succeeded and surface a success toast; silence here hides real bugs.
-modifyEveryoneTeamDetails :: (DB es, IOE :> es, Log :> es) => Projects.ProjectId -> (TeamDetails -> TeamDetails) -> Eff es ()
+modifyEveryoneTeamDetails :: (DB es, Log :> es) => Projects.ProjectId -> (TeamDetails -> TeamDetails) -> Eff es ()
 modifyEveryoneTeamDetails pid f =
   getEveryoneTeam pid
     >>= maybe
@@ -540,14 +606,14 @@ addPagerdutyServiceToEveryoneTeam = appendEveryoneTarget [HI.sql|pagerduty_servi
 
 removeSlackChannelsFromEveryoneTeam
   , removePagerdutyServicesFromEveryoneTeam
-    :: (DB es, IOE :> es, Log :> es) => Projects.ProjectId -> Eff es ()
+    :: (DB es, Log :> es) => Projects.ProjectId -> Eff es ()
 removeSlackChannelsFromEveryoneTeam pid = modifyEveryoneTeamDetails pid \d -> d{slackChannels = mempty}
 removePagerdutyServicesFromEveryoneTeam pid = modifyEveryoneTeamDetails pid \d -> d{pagerdutyServices = mempty}
 
 
 setEveryoneTeamEmails
   , setEveryoneTeamPhones
-    :: (DB es, IOE :> es, Log :> es) => Projects.ProjectId -> V.Vector Text -> Eff es ()
+    :: (DB es, Log :> es) => Projects.ProjectId -> V.Vector Text -> Eff es ()
 setEveryoneTeamEmails pid v = modifyEveryoneTeamDetails pid \d -> d{notifyEmails = v}
 setEveryoneTeamPhones pid v = modifyEveryoneTeamDetails pid \d -> d{phoneNumbers = v}
 

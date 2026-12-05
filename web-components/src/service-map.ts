@@ -385,25 +385,16 @@ const reachableFrom = (start: string, adj: Map<string, string[]>): Set<string> =
 
 const fmtRps = (v: number) => (v < 10 ? v.toFixed(2) : formatNumber(Math.round(v)));
 
-export function serviceMapChart(
+export async function serviceMapChart(
   containerId: string,
   graph: ServiceGraph,
   opts: { colors?: Record<string, string>; onNodeClick?: (key: string) => void } = {},
-): void {
+): Promise<void> {
   const el = document.getElementById(containerId);
   if (!el) return;
   // Error / empty states are rendered server-side in Lucid; leave the container alone rather
   // than painting over the message.
   if (graph.error || !graph.nodes?.length) { registerChartDisposer(containerId, () => {}); return; }
-  void render(el, containerId, graph, opts);
-}
-
-async function render(
-  el: HTMLElement,
-  containerId: string,
-  graph: ServiceGraph,
-  opts: { colors?: Record<string, string>; onNodeClick?: (key: string) => void },
-): Promise<void> {
   const pane = el.querySelector<HTMLElement>('[data-map-pane]');
   const svg = el.querySelector<SVGSVGElement>('[data-map-edges]');
   const layer = el.querySelector<HTMLElement>('[data-map-nodes]');
@@ -412,9 +403,9 @@ async function render(
   const panel = el.parentElement ?? el;
   if (!pane || !svg || !layer || !tpl) return;
 
-  registerChartDisposer(containerId, () => {});
   const controller = new AbortController();
   const { signal } = controller;
+  registerChartDisposer(containerId, () => controller.abort());
 
   const colors = opts.colors ?? {};
   const allNodes = graph.nodes;
@@ -441,7 +432,7 @@ async function render(
   };
 
   const fit = () => {
-    if (!drawn.nodes.length) return;
+    if (signal.aborted || !drawn.nodes.length) return;
     const xs = drawn.nodes.map(n => pos.get(n.key)?.x ?? 0);
     const ys = drawn.nodes.map(n => pos.get(n.key)?.y ?? 0);
     const w = Math.max(...xs) - Math.min(...xs) + CARD_W;
@@ -659,12 +650,14 @@ async function render(
     }
   };
 
-  const rebuild = async () => {
+  const rebuild = async (after?: () => void) => {
     const scoped = scopeTo(allNodes, graph.edges, scope);
     const vis = visibleGraph(scoped.nodes, scoped.edges, expanded);
-    drawn = { nodes: vis.nodes, edges: vis.edges };
-    const keys = drawn.nodes.map(n => n.key);
-    const { coords } = await layoutGraph(keys, drawn.edges, { layerGap: LAYER_GAP, nodeGap: NODE_GAP, cardW: CARD_W, cardH: CARD_H });
+    const next = { nodes: vis.nodes, edges: vis.edges };
+    drawn = next;
+    const keys = next.nodes.map(n => n.key);
+    const { coords } = await layoutGraph(keys, next.edges, { layerGap: LAYER_GAP, nodeGap: NODE_GAP, cardW: CARD_W, cardH: CARD_H });
+    if (signal.aborted || drawn !== next) return;
     pos.clear();
     // ELK reports centres; the DOM positions a card by its top-left.
     for (const [key, p] of coords) pos.set(key, { x: p.x - CARD_W / 2, y: p.y - CARD_H / 2 });
@@ -678,16 +671,18 @@ async function render(
     buildEdges();
     drawOverview();
     paint();
+    fit();
+    after?.();
   };
 
   await rebuild();
-  fit();
+  if (signal.aborted) return;
 
   // --- interaction --------------------------------------------------------------
   const menu = panel.querySelector<HTMLElement>('[data-service-menu]');
   const chip = panel.querySelector<HTMLElement>('[data-map-scope]');
   const pid = el.dataset.mapBase ?? '';
-  const hideMenu = () => menu?.classList.add('hidden');
+  const hideMenu = () => menu?.hidePopover?.();
 
   const showMenu = (key: string, label: string, inferred: boolean, x: number, y: number) => {
     if (!menu) return;
@@ -695,17 +690,12 @@ async function render(
     const title = menu.querySelector<HTMLElement>('[data-menu-title]');
     if (title) title.textContent = label;
     const endpointEntry = key.startsWith('endpoint:');
+    menu.dataset.inferred = String(inferred || endpointEntry);
     for (const a of menu.querySelectorAll<HTMLAnchorElement>('[data-menu-action]')) {
-      const action = a.dataset.menuAction!;
-      // A synthetic endpoint entry is a graph anchor, not a service whose resource.name can
-      // be searched. Keep only graph-local actions; real downstream nodes keep their normal
-      // trace/log/metric investigation links.
-      a.classList.toggle('hidden', (inferred || endpointEntry) && action !== 'inspect' && action !== 'focus');
-      a.href = menuHref(pid, action, key);
+      a.href = menuHref(pid, a.dataset.menuAction!, key);
     }
-    menu.classList.remove('hidden');
-    menu.style.left = `${Math.max(0, Math.min(x, panel.clientWidth - menu.offsetWidth))}px`;
-    menu.style.top = `${Math.max(0, Math.min(y, panel.clientHeight - menu.offsetHeight))}px`;
+    menu.showPopover?.();
+    menu.style.cssText = `position:fixed;inset:auto;left:${Math.max(0, Math.min(x, window.innerWidth - menu.offsetWidth))}px;top:${Math.max(0, Math.min(y, window.innerHeight - menu.offsetHeight))}px`;
   };
 
   const setScope = (key: string | null) => {
@@ -714,13 +704,11 @@ async function render(
     isolated = null;
     if (chip) {
       const node = key ? byKey.get(key) : undefined;
-      chip.classList.toggle('hidden', !node);
-      chip.classList.toggle('flex', !!node);
+      chip.dataset.scoped = String(!!node);
       const label = chip.querySelector<HTMLElement>('[data-scope-label]');
       if (label && node) label.textContent = node.label || 'Entry point';
     }
-    void rebuild().then(() => {
-      fit();
+    void rebuild(() => {
       const count = chip?.querySelector<HTMLElement>('[data-scope-count]');
       if (count) count.textContent = key ? `Showing ${drawn.nodes.length} services from traces through this service.` : '';
     });
@@ -741,14 +729,13 @@ async function render(
     const key = card?.dataset.key;
     if (!card || !key) return;
     const node = byKey.get(key);
-    if (node?.member_count) { expanded.add(key); isolated = null; hideMenu(); void rebuild().then(fit); return; }
+    if (node?.member_count) { expanded.add(key); isolated = null; hideMenu(); void rebuild(); return; }
     isolated = new Set([...reachableFrom(key, reach.up), ...reachableFrom(key, reach.down)]);
     paint();
-    const box = panel.getBoundingClientRect();
     const anchor = card.getBoundingClientRect();
     showMenu(key, node?.label || 'Entry point', !!node?.inferred,
-      (e.detail === 0 ? anchor.left : e.clientX) - box.left,
-      (e.detail === 0 ? anchor.bottom : e.clientY) - box.top);
+      e.detail === 0 ? anchor.left : e.clientX,
+      e.detail === 0 ? anchor.bottom : e.clientY);
     if (e.detail === 0) menu?.querySelector<HTMLAnchorElement>('a:not(.hidden)')?.focus();
     opts.onNodeClick?.(key);
   }, { signal });
@@ -766,7 +753,7 @@ async function render(
     const wasExpanded = expanded.size > 0;
     expanded.clear();
     isolated = null;
-    if (wasExpanded) void rebuild().then(fit); else paint();
+    if (wasExpanded) void rebuild(); else paint();
   };
   // Expansion is a re-layout the user asked for by name; only Escape (or a scope change)
   // folds it back. A background click clears the transient state — menu and isolation —
@@ -796,9 +783,9 @@ async function render(
 
   const handle: ServiceMapHandle = {
     id: containerId,
-    filter: (q: string) => { query = q ?? ''; paint(); },
-    clearIsolation: resetView,
-    dispose: () => registerChartDisposer(containerId, () => {}),
+    filter: (q: string) => { if (signal.aborted) return; query = q ?? ''; paint(); },
+    clearIsolation: () => { if (!signal.aborted) resetView(); },
+    dispose: () => controller.abort(),
   };
   handles.set(containerId, handle);
 
@@ -808,10 +795,9 @@ async function render(
     handle.filter(d.q ?? '');
   }, { signal });
 
-  registerChartDisposer(containerId, () => {
-    controller.abort();
+  signal.addEventListener('abort', () => {
     unsubscribeTheme();
     ro.disconnect();
     handles.delete(containerId);
-  });
+  }, { once: true });
 }

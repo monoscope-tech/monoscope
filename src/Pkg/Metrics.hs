@@ -10,7 +10,10 @@ module Pkg.Metrics (
   ingestWriteHist,
   gitApiErrors,
   gitWebhookRejections,
+  reviewFailures,
+  proofOutcomes,
   gitSyncHist,
+  workspacePrepareHist,
   bump,
   recordMs,
   timed,
@@ -34,7 +37,17 @@ module Pkg.Metrics (
   ingestSpansProcessed,
   extractionBatchesDropped,
   freeTierBatchesDropped,
+  otlpOversizeRejected,
   freeTierSampledOut,
+  unkeyedProjectRefused,
+  inactiveProjectDropped,
+  pubsubCredentialMismatch,
+  pubsubUnbound,
+  deadIdentityDropped,
+  apiKeyMalformedRefused,
+  apiKeyMissNotCached,
+  apiKeysOverRequestLimit,
+  apiKeyInvalidationListenerFailed,
   drainFlushesCompleted,
   drainSpansFlushed,
   drainPatternsPersisted,
@@ -55,8 +68,14 @@ module Pkg.Metrics (
   endpointCacheAvoidedQueries,
   endpointCacheErrors,
   endpointCacheOversized,
+
+  -- * Payload-free drop/skip counters
+  wireTypeErrorsRef,
+  bumpErrorCounter,
 ) where
 
+import Data.Aeson qualified as AE
+import Data.HashMap.Strict qualified as HM
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (bracket)
 import GHC.Clock (getMonotonicTime)
@@ -144,12 +163,40 @@ gitWebhookRejections =
 {-# NOINLINE gitWebhookRejections #-}
 
 
+-- | Production impact reviews that failed, by @cause@ ('Pkg.ImpactReview.failureCause', a fixed
+-- vocabulary). The cause text stays on the "Production impact review failed" log line; this answers
+-- "why do reviews fail" without scanning days of logs.
+reviewFailures :: Counter Int64
+reviewFailures =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.review.failures" Nothing (Just "Production impact reviews that failed, by cause") defaultAdvisoryParameters
+{-# NOINLINE reviewFailures #-}
+
+
+-- | Recorded proofs by @fault@ (ours, agent_error, pull_request) and @browser@: the share that is
+-- @ours@ is how often Monoscope's environment, not the pull request, decided a proof.
+proofOutcomes :: Counter Int64
+proofOutcomes =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.proof.outcome" Nothing (Just "Recorded impact-review proofs, by who owns the outcome") defaultAdvisoryParameters
+{-# NOINLINE proofOutcomes #-}
+
+
 -- | Wall-time of one dashboard sync pull, by @host@.
 gitSyncHist :: Histogram
 gitSyncHist =
   unsafePerformIO
     $ meterCreateHistogram monoscopeMeter "monoscope.git.sync.duration" (Just "ms") Nothing defaultAdvisoryParameters
 {-# NOINLINE gitSyncHist #-}
+
+
+-- | Wall-time of one review workspace build job, by @outcome@: cached, restored, warm, cold,
+-- cold_after_warm or failed. Its count by outcome is how often reviews start warm.
+workspacePrepareHist :: Histogram
+workspacePrepareHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.workspace.prepare.duration" (Just "ms") Nothing defaultAdvisoryParameters
+{-# NOINLINE workspacePrepareHist #-}
 
 
 -- | Add one to a counter. Attributes must be bounded-cardinality; see 'gitApiErrors'.
@@ -299,10 +346,74 @@ freeTierBatchesDropped = mkCounter "monoscope.ingest.free_tier.batches_dropped" 
 {-# NOINLINE freeTierBatchesDropped #-}
 
 
--- | Records dropped by free-tier sampling ("Pkg.Sampling").
+-- | OTLP exports refused for exceeding 'Opentelemetry.OtlpServer.maxOtlpBytes' as sent or as
+-- inflated, by @transport@ (grpc, http).
+otlpOversizeRejected :: Counter Int64
+otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothing
+{-# NOINLINE otlpOversizeRejected #-}
+
+
+-- | Records dropped by free-tier sampling ("Pkg.IngestBudget").
 freeTierSampledOut :: Counter Int64
 freeTierSampledOut = mkCounter "monoscope.ingest.free_tier.sampled_out" Nothing
 {-# NOINLINE freeTierSampledOut #-}
+
+
+-- | Kafka messages whose @at-project-id@ named a project without an API key and outside
+-- OTLP_KEYLESS_PROJECT_IDS; their rows for that project are dropped.
+unkeyedProjectRefused :: Counter Int64
+unkeyedProjectRefused = mkCounter "monoscope.ingest.unkeyed_project.refused" Nothing
+{-# NOINLINE unkeyedProjectRefused #-}
+
+
+-- | Pub/Sub messages whose body named a project that is unknown, deleted or deactivated.
+inactiveProjectDropped :: Counter Int64
+inactiveProjectDropped = mkCounter "monoscope.ingest.inactive_project.dropped" Nothing
+{-# NOINLINE inactiveProjectDropped #-}
+
+
+-- | Pub/Sub messages dropped because their x-api-key attribute does not resolve to the project their body names.
+pubsubCredentialMismatch :: Counter Int64
+pubsubCredentialMismatch = mkCounter "monoscope.ingest.pubsub.credential_mismatch" Nothing
+{-# NOINLINE pubsubCredentialMismatch #-}
+
+
+-- | Pub/Sub messages with no x-api-key attribute; @refused@ marks those whose project requires one.
+pubsubUnbound :: Counter Int64
+pubsubUnbound = mkCounter "monoscope.ingest.pubsub.unbound" Nothing
+{-# NOINLINE pubsubUnbound #-}
+
+
+-- | DLQ messages whose every API key re-read as unknown, revoked, or on a deleted project on
+-- each retry tier; dropped instead of parked ('Pkg.Queue.retryDestination').
+deadIdentityDropped :: Counter Int64
+deadIdentityDropped = mkCounter "monoscope.ingest.dead_identity.dropped" Nothing
+{-# NOINLINE deadIdentityDropped #-}
+
+
+-- | Presented API keys refused for not having the shape of any issued key, before any lookup.
+apiKeyMalformedRefused :: Counter Int64
+apiKeyMalformedRefused = mkCounter "monoscope.api_key.malformed.refused" Nothing
+{-# NOINLINE apiKeyMalformedRefused #-}
+
+
+-- | Unknown keys not negatively cached because the key cache was at its cap.
+apiKeyMissNotCached :: Counter Int64
+apiKeyMissNotCached = mkCounter "monoscope.api_key.cache.miss_not_cached" Nothing
+{-# NOINLINE apiKeyMissNotCached #-}
+
+
+-- | OTLP exports refused for carrying more distinct API keys than one request may resolve.
+apiKeysOverRequestLimit :: Counter Int64
+apiKeysOverRequestLimit = mkCounter "monoscope.ingest.api_keys.over_request_limit" Nothing
+{-# NOINLINE apiKeysOverRequestLimit #-}
+
+
+-- | The API key invalidation listener lost its connection; until it reconnects, other
+-- processes' revocations reach this one only when cached entries expire.
+apiKeyInvalidationListenerFailed :: Counter Int64
+apiKeyInvalidationListenerFailed = mkCounter "monoscope.api_key.invalidation_listener.failed" Nothing
+{-# NOINLINE apiKeyInvalidationListenerFailed #-}
 
 
 drainFlushesCompleted :: Counter Int64
@@ -396,3 +507,26 @@ endpointCacheOversized = mkCounter "monoscope.dashboard.endpoint_cache.oversized
 {-# NOINLINE endpointCacheAvoidedQueries #-}
 {-# NOINLINE endpointCacheErrors #-}
 {-# NOINLINE endpointCacheOversized #-}
+
+
+-- | Process-wide counter for cheap, payload-free drop/skip metrics. Shared
+-- between the OTLP wire-error path (Opentelemetry.OtlpServer) and other
+-- producers (e.g. Pages.Replay). The periodic logger in OtlpServer flushes
+-- this same IORef once a minute; callers from any module can `bumpErrorCounter`
+-- without taking a dependency on OtlpServer's transitive imports.
+wireTypeErrorsRef :: IORef (HM.HashMap Text (Int, AE.Value), Int)
+{-# NOINLINE wireTypeErrorsRef #-}
+wireTypeErrorsRef = unsafePerformIO $ newIORef (HM.empty, 0)
+
+
+-- | Increment a counter without recording an example payload — for cases
+-- where holding the bytes would defeat the purpose (oversized message
+-- dropped to free heap, attacker-influenced parse failure, etc.).
+bumpErrorCounter :: MonadIO m => Text -> m ()
+bumpErrorCounter !key = liftIO $ atomicModifyIORef' wireTypeErrorsRef $ \(m, dropped) ->
+  if HM.size m >= 100 && not (HM.member key m)
+    then ((m, dropped + 1), ())
+    else
+      let inc Nothing = Just (1, AE.Null)
+          inc (Just (c, ex)) = let !c' = c + 1 in Just (c', ex)
+       in ((HM.alter inc key m, dropped), ())

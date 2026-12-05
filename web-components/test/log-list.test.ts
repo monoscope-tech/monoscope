@@ -109,7 +109,7 @@ describe('LogList load row loading state', () => {
     expect(label.className).not.toContain('invisible');
     expect(spinner.className).toContain('invisible');
 
-    (el as any).isLoadingMore = true;
+    (el as any).fetchSession.history = { kind: 'pending', url: 'history-page' };
     render(el.renderLoadMoreButton(), tbody);
     expect(label.isConnected).toBe(true); // same nodes, not re-created
     expect(spinner.isConnected).toBe(true);

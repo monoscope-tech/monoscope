@@ -1,4 +1,5 @@
 module Models.Apis.Endpoints (
+  HostBulkAction (..),
   Endpoint (..),
   EndpointId,
   hashEndpoint,
@@ -84,7 +85,7 @@ import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), rawSql, selectFrom)
 import Relude
 import Utils (toXXHash)
-import Web.HttpApiData (FromHttpApiData (..))
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData)
 
 
 type EndpointId = UUIDId "endpoint"
@@ -129,7 +130,7 @@ bulkInsertEndpoints eps = do
            SELECT * FROM unnest(#{V.map (.projectId) eps}::uuid[], #{V.map (.urlPath) eps}::text[], #{V.map (.urlParams) eps}::jsonb[],
              #{V.map (.method) eps}::text[], #{V.map (.host) eps}::text[], #{V.map (.hash) eps}::text[], #{V.map (.outgoing) eps}::bool[],
              #{V.map (.serviceName) eps}::text[], #{V.map (.environment) eps}::text[])
-           ON CONFLICT (hash) DO NOTHING |]
+           ON CONFLICT (project_id, hash) DO NOTHING |]
   bulkInsertHosts eps
 
 
@@ -196,7 +197,7 @@ data EndpointMetaRow = EndpointMetaRow
 -- >>> map parseUrlPiece ["Outgoing", "incoming"] :: [Either Text Direction]
 -- [Right Outgoing,Right Incoming]
 -- >>> parseUrlPiece "Archived" :: Either Text Direction
--- Left "Invalid  value: Archived"
+-- Left "Invalid value: Archived"
 data Direction = Incoming | Outgoing
   deriving stock (Eq, Generic, Read, Show)
   deriving anyclass (Hashable)
@@ -208,7 +209,7 @@ data Direction = Incoming | Outgoing
 -- >>> parseUrlPiece "7d" :: Either Text Period
 -- Right Window7d
 -- >>> parseUrlPiece "3d" :: Either Text Period
--- Left "Invalid Window value: 3d"
+-- Left "Invalid value: 3d"
 data Period = Window24h | Window7d
   deriving stock (Eq, Generic, Read, Show)
   deriving anyclass (Hashable)
@@ -224,7 +225,7 @@ data Period = Window24h | Window7d
 -- >>> map (\s -> parseUrlPiece s :: Either Text EndpointSort) ["events", "name", "first_seen", "last_seen"]
 -- [Right SortEvents,Right SortName,Right SortFirstSeen,Right SortLastSeen]
 -- >>> parseUrlPiece "alphabetical" :: Either Text EndpointSort
--- Left "Invalid Sort value: alphabetical"
+-- Left "Invalid value: alphabetical"
 data EndpointSort = SortEvents | SortName | SortFirstSeen | SortLastSeen
   deriving stock (Eq, Generic, Read, Show)
   deriving anyclass (Hashable)
@@ -331,14 +332,14 @@ endpointFiltersSql q =
 
 -- | A page of endpoint traffic plus the total after applying telemetry-backed filters.
 -- Endpoint identity comes from Postgres (@apis.*@); per-endpoint traffic stats come
--- from the telemetry store (TimeFusion when @useTf@), which holds no @apis.*@ tables —
+-- from TimeFusion, which holds no @apis.*@ tables —
 -- so the two are fetched separately and joined + sorted + paginated in Haskell.
 -- 'ShellOnly' skips the telemetry aggregate entirely: the page renders skeleton stat
 -- cells and defers the (seconds-long) stats fetch, mirroring 'dependenciesAndEventsCount'.
 -- Service scope cannot be counted from @apis.endpoints@: one endpoint can receive traffic
 -- from several services, so the same aggregate that builds the rows must also paginate them.
-endpointRequestStatsPageByProject :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Bool -> Projects.ProjectId -> EndpointQuery -> Eff es (V.Vector EndpointRequestStats, Int)
-endpointRequestStatsPageByProject statsMode useTf pid q = do
+endpointRequestStatsPageByProject :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Projects.ProjectId -> EndpointQuery -> Eff es (V.Vector EndpointRequestStats, Int)
+endpointRequestStatsPageByProject statsMode pid q = do
   now <- Time.currentTime
   let isOutgoing = q.direction == Outgoing
       (start, numBuckets, width) = periodWindow q.period now
@@ -359,7 +360,7 @@ endpointRequestStatsPageByProject statsMode useTf pid q = do
     if V.null endpointHashes || statsMode == ShellOnly
       then pure []
       else
-        Hasql.withHasqlTimefusion useTf
+        Hasql.withHasqlTimefusion
           $ Hasql.interp
             [HI.sql|
               WITH filtered AS (
@@ -443,8 +444,8 @@ data StatsMode = ShellOnly | WithStats
 -- | Spans are attributed to a host using the same coalesce that ProcessMessage
 -- applies at ingest to set @apis.endpoints.host@ (see 'src/ProcessMessage.hs:223'),
 -- so each row tallies only its own traffic.
-dependenciesAndEventsCount :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Bool -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
-dependenciesAndEventsCount statsMode useTf pid q = do
+dependenciesAndEventsCount :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
+dependenciesAndEventsCount statsMode pid q = do
   now <- Time.currentTime
   let windowStartSql = tsLit $ addUTCTime ((case q.since of Since24h -> -1; Since14d -> -14) * 86400) now
       (start, numBuckets, width) = periodWindow q.period now
@@ -458,7 +459,7 @@ dependenciesAndEventsCount statsMode useTf pid q = do
   tels :: [HostTelRow] <- case statsMode of
     ShellOnly -> pure []
     WithStats ->
-      Hasql.withHasqlTimefusion useTf
+      Hasql.withHasqlTimefusion
         $ Hasql.interp
           -- Host reads one flat column: every ingest path normalises the legacy semconv
           -- host attributes (net.host.name, http.host, net.peer.name) onto server.address.
@@ -540,11 +541,10 @@ setHostsArchived pid dirM op hosts =
 -- | Latest traffic per (host, outgoing) over the last 48 hours, attributed exactly as
 -- 'dependenciesAndEventsCount' attributes it (server.address, kind = client ⇒ outgoing).
 -- 48h rather than 24h so one missed daily sweep cannot lose a day of traffic.
-hostTrafficSince :: (DB es, Labeled "timefusion" Hasql :> es) => Bool -> Projects.ProjectId -> UTCTime -> Eff es [(Text, Bool, UTCTime)]
-hostTrafficSince useTf pid start =
+hostTrafficSince :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> Eff es [(Text, Bool, UTCTime)]
+hostTrafficSince pid start =
   map (\(h, o, ts) -> (h, o, zonedTimeToUTC ts))
     <$> Hasql.withHasqlTimefusion
-      useTf
       ( Hasql.interp
           [HI.sql|
             SELECT COALESCE(s.attributes___server___address, '') AS host,
@@ -665,13 +665,13 @@ getCanonicalTemplateKeys pid =
           WHERE project_id = #{pid} AND canonical_path IS NOT NULL |]
 
 
-setEndpointCanonical :: DB es => [(Text, Text, Text)] -> Eff es Int64
-setEndpointCanonical [] = pure 0
-setEndpointCanonical triples =
+setEndpointCanonical :: DB es => Projects.ProjectId -> [(Text, Text, Text)] -> Eff es Int64
+setEndpointCanonical _ [] = pure 0
+setEndpointCanonical pid triples =
   Hasql.interpExecute
     [HI.sql| UPDATE apis.endpoints SET canonical_hash = u.chash, canonical_path = u.cpath
         FROM (SELECT unnest(#{hashes}::text[]) AS hash, unnest(#{chashes}::text[]) AS chash, unnest(#{cpaths}::text[]) AS cpath) u
-        WHERE apis.endpoints.hash = u.hash |]
+        WHERE apis.endpoints.project_id = #{pid} AND apis.endpoints.hash = u.hash |]
   where
     (hashes, chashes, cpaths) = unzip3 triples
 
@@ -683,7 +683,7 @@ insertCanonicalEndpoints rows =
     [HI.sql| INSERT INTO apis.endpoints (project_id, url_path, url_params, method, host, hash, outgoing, canonical_hash, canonical_path)
            SELECT p, tp, '{}'::jsonb, m, h, eh, FALSE, eh, tp
            FROM unnest(#{pids}::uuid[], #{tpls}::text[], #{methods}::text[], #{hosts}::text[], #{hashes}::text[]) AS t(p, tp, m, h, eh)
-           ON CONFLICT (hash) DO UPDATE SET canonical_hash = EXCLUDED.canonical_hash, canonical_path = EXCLUDED.canonical_path |]
+           ON CONFLICT (project_id, hash) DO UPDATE SET canonical_hash = EXCLUDED.canonical_hash, canonical_path = EXCLUDED.canonical_path |]
   where
     (pids, tpls, methods, hosts, hashes) = L.unzip5 rows
 
@@ -1046,3 +1046,13 @@ migrateAndDeleteMergedEndpoints pid pairs = do
     <> issueTargets
     <> [HI.sql| ) t WHERE i.id = t.id |]
   Hasql.interpExecute_ [HI.sql| DELETE FROM apis.endpoints WHERE project_id = #{pid} AND hash = ANY(#{oldArr}) |]
+
+
+-- | The slugs are the existing wire spellings, so live URLs are unchanged:
+--
+-- >>> import Web.HttpApiData (toUrlPiece)
+-- >>> map toUrlPiece [minBound .. maxBound :: HostBulkAction]
+-- ["archive","unarchive"]
+data HostBulkAction = BAArchive | BAUnarchive
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "BA" HostBulkAction

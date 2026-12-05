@@ -51,6 +51,21 @@ processors:
       - key: x-api-key
         from_attribute: x-api-key
         action: upsert
+  # The sender's address. A browser SDK's sender is the visitor, so ingest adopts it as client.address
+  # for browser resources and drops it from every other (OtlpServer.placeRecords). Only X-Real-IP:
+  # CapRover's nginx overwrites it with the connecting address (for HTTP and gRPC-on-443), after
+  # real_ip has swapped in CF-Connecting-IP for connections from Cloudflare's ranges only. Raw
+  # X-Forwarded-For / CF-Connecting-IP headers pass through whatever a browser sends.
+  # Logs and traces only: on a metric resource it would split every series by sender.
+  resource/sender:
+    attributes:
+      - key: monoscope.sender_ip
+        from_context: metadata.x-real-ip
+        action: insert
+      # No proxy in front (self-hosted): the connecting peer is the sender.
+      - key: monoscope.sender_ip
+        from_context: client.address
+        action: insert
   # Translate every incoming signal to the latest OTel semantic conventions
   # schema, regardless of the version the customer SDK emitted. This keeps
   # downstream queries / dashboards stable as the spec evolves.
@@ -101,11 +116,29 @@ processors:
           - set(log.cache["parsed"], ParseKeyValue(log.body, "=", " ")) where log.cache["parsed"] == nil and IsString(log.body) and IsMatch(log.body, "^[A-Za-z0-9_.-]+=\\S") and not IsMatch(log.body, "^\\s*[\\{\\[]")
           - merge_maps(log.attributes, log.cache["parsed"], "insert") where log.cache["parsed"] != nil
 
+          # Trace context written into the line (`trace_id`/`span_id`), so a
+          # scraped log opens its trace. Only valid lowercase hex, only when
+          # the SDK left the record's ids empty.
+          - set(log.trace_id.string, log.attributes["trace_id"]) where IsMatch(log.trace_id.string, "^0*$") and IsString(log.attributes["trace_id"]) and IsMatch(log.attributes["trace_id"], "^[0-9a-f]{32}$")
+          - set(log.span_id.string, log.attributes["span_id"]) where IsMatch(log.span_id.string, "^0*$") and IsString(log.attributes["span_id"]) and IsMatch(log.attributes["span_id"], "^[0-9a-f]{16}$")
+          - delete_key(log.attributes, "trace_id") where log.attributes["trace_id"] == log.trace_id.string
+          - delete_key(log.attributes, "span_id") where log.attributes["span_id"] == log.span_id.string
+
           # Severity text — pull from the usual aliases when the SDK didn't
           # set the dedicated severity_text field.
           - set(log.severity_text, String(log.attributes["level"]))     where log.severity_text == "" and log.attributes["level"] != nil
           - set(log.severity_text, String(log.attributes["severity"]))  where log.severity_text == "" and log.attributes["severity"] != nil
           - set(log.severity_text, String(log.attributes["log.level"])) where log.severity_text == "" and log.attributes["log.level"] != nil
+
+          # Numeric syslog levels (GELF, RFC 5424) become their names, which the rules below number.
+          - set(log.severity_text, "emerg") where log.severity_text == "0"
+          - set(log.severity_text, "alert") where log.severity_text == "1"
+          - set(log.severity_text, "crit") where log.severity_text == "2"
+          - set(log.severity_text, "err") where log.severity_text == "3"
+          - set(log.severity_text, "warning") where log.severity_text == "4"
+          - set(log.severity_text, "notice") where log.severity_text == "5"
+          - set(log.severity_text, "info") where log.severity_text == "6"
+          - set(log.severity_text, "debug") where log.severity_text == "7"
 
           # Severity number. Only fill when SDK left it UNSPECIFIED (0).
           # Anchored prefix match so "informational" → INFO, "errno" → ERROR.
@@ -113,7 +146,7 @@ processors:
           - set(log.severity_number, SEVERITY_NUMBER_DEBUG) where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(debug|dbg)")
           - set(log.severity_number, SEVERITY_NUMBER_INFO)  where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(info|inf|notice)")
           - set(log.severity_number, SEVERITY_NUMBER_WARN)  where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(warn|warning)")
-          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(err|error|severe)")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(err|error|severe|attention)")
           - set(log.severity_number, SEVERITY_NUMBER_FATAL) where log.severity_number == 0 and IsMatch(log.severity_text, "(?i)^(fatal|crit|critical|emerg|panic|alert)")
 
           # Timestamp extraction — only when SDK didn't set `time`. We probe
@@ -200,7 +233,7 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      processors: [attributes, resource, schema, transform/tier1, memory_limiter, batch]
+      processors: [attributes, resource, resource/sender, schema, transform/tier1, memory_limiter, batch]
       exporters: [kafka]
     metrics:
       receivers: [otlp]
@@ -208,5 +241,5 @@ service:
       exporters: [kafka]
     traces:
       receivers: [otlp]
-      processors: [attributes, resource, schema, memory_limiter, batch]
+      processors: [attributes, resource, resource/sender, schema, memory_limiter, batch]
       exporters: [kafka]

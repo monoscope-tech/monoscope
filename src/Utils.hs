@@ -1,12 +1,22 @@
 module Utils (
+  shellQuote,
+  safeScrapeUrl,
+  internalAddress,
+  scriptJson,
+  constEqText,
+  hmacSha256,
+  hmacSha256Hex,
+  freshWebhookTimestamp,
+  Icon (..),
+  lookupIcon,
   queryStringFrom,
   classifyUserAgent,
   sinceWindows,
   onpointerdown_,
   jsonValueToHtmlTree,
   truncateMiddle,
+  truncateText,
   JSONHttpApiData (..),
-  parseTime,
   copyToClipboardAttr_,
   faSprite_,
   faSymbolDefs_,
@@ -18,8 +28,6 @@ module Utils (
   loadingIndicatorWith_,
   htmxIndicator_,
   htmxOverlayIndicator_,
-  lookupVecIntByKey,
-  lookupVecBoolByKey,
   lookupValueText,
   formatUTC,
   isoT,
@@ -51,13 +59,15 @@ module Utils (
   getSeriesColorHex,
   nestedJsonFromDotNotation,
   prettyPrintCount,
+  tokenFlow,
+  fmtInt,
+  formatFixedCommas,
   formatWithCommas,
   formatBytes,
   showFFloat',
   sanitizeBackendError,
   extractMessageFromLog,
   nonEmptyT,
-  timeScopedUrl,
   kqlQuoted,
   -- Fill color helpers
   statusFillColorText,
@@ -65,23 +75,23 @@ module Utils (
   levelFillColor,
   replaceAllFormats,
   truncateHour,
-  prettyTimeShort,
   formatOffset,
   navTabAttrs,
   dashboardContentNavAttrs,
   DashboardSwap (..),
-  explorerNavTabs_,
   navTabStrip_,
   TabStrip (..),
-  explorerTabs,
-  infrastructureNavTabs_,
-  infrastructureTabs,
+  uiToggle_,
   popoverTrigger_,
   popoverPanel_,
   fieldMenuPanel_,
   drawerLoadAttrs_,
   drawerRowAttrs_,
   renderMarkdown,
+  sanitizeMarkdownHtml,
+  renderMarkdownToc,
+  renderMarkdownTocWithPrefix,
+  textOnlyHtml,
   jsonToMap,
   fieldContextMenuItems_,
   fieldMenuActions,
@@ -89,9 +99,12 @@ module Utils (
   FieldMenuCtx (..),
   renderSummaryTags,
   summaryWords,
+  parseSummaryEl,
   renderSummaryElements,
   summaryForDetailView,
   calculateCycleStartDate,
+  usageCountableDays,
+  usageSettleTime,
   usageWindowStart,
   -- NUL-byte scrubbing for PG `jsonb` ingest paths.
   scrubNulText,
@@ -100,28 +113,33 @@ module Utils (
 )
 where
 
+import Commonmark qualified as Markdown
+import Commonmark.Blocks qualified as MarkdownBlocks
+import Commonmark.Extensions (gfmExtensions)
+import Commonmark.Tag qualified as MarkdownTag
+import Commonmark.TokParsers (symbol)
 import Data.Aeson as AE
 import Data.Aeson.Extra.Merge (lodashMerge)
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Types qualified as AET
-import Data.Char (isAlpha, isAlphaNum, isDigit)
+import Data.ByteArray qualified as BA
+import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit)
 import Data.Default (Default (..))
 import Data.Digest.XXHash (xxHash)
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
+import Data.IP qualified as IP
 import Data.List (lookup)
 import Data.Text qualified as T
 import Data.Text.Lazy.Builder qualified as TLB
 import Data.Time (addUTCTime, defaultTimeLocale, parseTimeM)
 import Data.Time.Calendar (fromGregorian, toGregorian)
-import Data.Time.Clock (UTCTime (..), diffUTCTime, secondsToDiffTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime (..), secondsToDiffTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Time.Format (FormatTime, formatTime)
-import Data.Time.Format.ISO8601 (iso8601ParseM)
 import Data.Time.LocalTime (timeOfDayToTime, timeToTimeOfDay)
 import Data.Vector qualified as V
-import Fmt (commaizeF, fmt)
 import GHC.Generics (Rep)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Lucid
@@ -133,58 +151,45 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import Network.HTTP.Types.URI qualified as URI
-import Network.URI (escapeURIString, isUnescapedInURI)
+import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriRegName)
 import Numeric (showFFloat, showHex)
-import Pkg.Icons qualified as Icons
-import Pkg.Sampling qualified as Sampling
+import Pkg.CLIFormat (parseSummaryEl)
+import Pkg.DeriveUtils (embedIconEntries)
+import Pkg.IngestBudget qualified as IngestBudget
+import Pkg.Parser.Expr (kqlQuoted)
 import Relude hiding (notElem)
 import Relude.Extra.Tuple (toSnd)
 import Servant hiding ((:>))
+import Text.HTML.SanitizeXSS (balanceTags, clearTags, filterTags, safeTagName, safeTagsCustom, sanitizeAttribute)
 import Text.MMark qualified as MMark
+import Text.MMark.Extension qualified as MExt
+import Text.Parsec qualified as Parsec
 import Text.Printf (printf)
 import Text.Regex.TDFA ((=~))
+import Text.URI qualified as URI
 import Web.FormUrlEncoded (Form (..), FromForm (..), defaultFormOptions, genericFromForm)
 import Web.Internal.FormUrlEncoded (GFromForm)
+import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
+import "cryptonite" Crypto.Hash (SHA256)
+import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
 
 escapedQueryPartial :: Text -> Text
 escapedQueryPartial = toText . escapeURIString isUnescapedInURI . toString
 
 
+-- | One POSIX shell word, whatever it holds.
+--
+-- >>> putTextLn $ shellQuote "it's $HOME"
+-- 'it'\''s $HOME'
+shellQuote :: Text -> Text
+shellQuote t = "'" <> T.replace "'" "'\\''" t <> "'"
+
+
 -- | Drop empty text so \"\" and Nothing collapse to one absent case.
 nonEmptyT :: Maybe Text -> Maybe Text
 nonEmptyT = mfilter (not . T.null)
-
-
--- | A KQL string literal. Escaping matters: a value carrying a @"@ would close the literal
--- early, and the parser reads @\\@ as an escape, so backslashes go first.
---
--- >>> kqlQuoted "say \"hi\""
--- "\"say \\\"hi\\\"\""
--- >>> kqlQuoted "C:\\tmp"
--- "\"C:\\\\tmp\""
-kqlQuoted :: Text -> Text
-kqlQuoted value = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" value) <> "\""
-
-
--- | Append the time-range params (and any extras) to @base@, deciding @?@ vs @&@ once so
--- callers never hand-concatenate a separator onto a URL that may or may not have a query.
--- Empty values are dropped, so \"\" and Nothing behave identically.
---
--- >>> timeScopedUrl "/p/1/hosts" [] (Just "") Nothing (Just "15M")
--- "/p/1/hosts?since=15M"
--- >>> timeScopedUrl "/p/1/hosts" [("group", "region")] Nothing Nothing Nothing
--- "/p/1/hosts?group=region"
--- >>> timeScopedUrl "/p/1/hosts" [] Nothing Nothing Nothing
--- "/p/1/hosts"
-timeScopedUrl :: Text -> [(Text, Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> Text
-timeScopedUrl base extras fromM toM sinceM =
-  case mapMaybe pair ([("from", fromM), ("to", toM), ("since", sinceM)] <> map (second Just) extras) of
-    [] -> base
-    params -> base <> "?" <> T.intercalate "&" params
-  where
-    pair (key, valueM) = (\value -> key <> "=" <> toUriStr value) <$> nonEmptyT valueM
 
 
 onpointerdown_ :: Text -> Attribute
@@ -311,6 +316,14 @@ fieldContextMenuItems_ ctx = traverse_ \case
         span_ [class_ "truncate min-w-0"] labelHtml
 
 
+-- | Cut to @n@ characters, marking the cut.
+--
+-- >>> map (`truncateText` "abcdef") [3, 6]
+-- ["abc\8230","abcdef"]
+truncateText :: Int -> Text -> Text
+truncateText n t = if T.length t > n then T.take n t <> "…" else t
+
+
 -- | Middle-truncate a display string to at most @n@ chars (keeps head + tail),
 -- e.g. @k6NOL5dPP3Yzy9ZD…pI/B@ — for showing long values in menu labels.
 --
@@ -345,7 +358,7 @@ copyToClipboardAttr_ valueExpr msg = term "hx-on:click" $ "navigator.clipboard.w
 -- the symbol id (e.g. "bucket"). Adding a symbol to either source sheet causes
 -- this module to be recompiled via 'qAddDependentFile'.
 faSprite_ :: Monad m => Text -> Text -> Text -> HtmlT m ()
-faSprite_ mIcon faType classes = case Icons.lookupIcon faType mIcon of
+faSprite_ mIcon faType classes = case lookupIcon faType mIcon of
   Nothing -> svg_ baseAttributes pass
   Just icon ->
     svg_ (baseAttributes <> [term "viewBox" icon.viewBox])
@@ -388,7 +401,7 @@ faSymbolDefs_ :: Monad m => [(Text, Text)] -> HtmlT m ()
 faSymbolDefs_ icons =
   svg_ [term "aria-hidden" "true", style_ "display:none"]
     $ forM_ icons \(name, faType) ->
-      whenJust (Icons.lookupIcon faType name) \icon ->
+      whenJust (lookupIcon faType name) \icon ->
         term "symbol" [id_ (faSymbolId name faType), term "viewBox" icon.viewBox]
           $ Svg.g_ (map (uncurry term) icon.attributes)
           $ toHtmlRaw icon.body
@@ -457,6 +470,8 @@ htmxOverlayIndicator_ elId = span_ [id_ elId, class_ "htmx-indicator query-indic
 -- "/x?filter=old"
 -- >>> deleteParam "period" "/x?filter=old"
 -- "/x?filter=old"
+-- >>> deleteParam "type" "/x?filter=old&type[]=api_change"
+-- "/x?filter=old"
 --
 -- KNOWN LIMIT: the match is not anchored at a parameter boundary, so a key that is a
 -- prefix of another parameter corrupts the URL. Not reachable today — the only keys used
@@ -471,17 +486,19 @@ deleteParam key url
   | otherwise = fixQueryStart $ T.replace needle "" url
   where
     needle = url =~ reg :: Text
-    -- Handle &key= and ?key= patterns
-    reg = "&" <> key <> "(=[^&]*)?|\\?" <> key <> "(=[^&]*)?" :: Text
+    -- Handle &key=, ?key= and servant's list form key[]=
+    reg = "&" <> key <> "(\\[\\])?(=[^&]*)?|\\?" <> key <> "(\\[\\])?(=[^&]*)?" :: Text
     -- If result has path&remaining (no ?), fix to path?remaining
     fixQueryStart t = case T.breakOn "&" t of
       (before, after) | not (T.null after) && not ("?" `T.isInfixOf` before) -> before <> "?" <> T.drop 1 after
       _ -> t
 
 
+-- | Collapse numeric path segments to @[*]@ so array indices don't fragment a JSON field
+-- path into one path per index.
+--
 -- >>> replaceNumbers "response_body.0.completed"
 -- "response_body[*].completed"
---
 replaceNumbers :: Text -> Text
 replaceNumbers input = T.replace ".[*]" "[*]" $ T.intercalate "." (map replaceDigitPart parts)
   where
@@ -571,7 +588,7 @@ jsonValueToHtmlTree val pathM = do
     renderParentType :: Text -> Text -> Text -> Int -> Html () -> Html ()
     renderParentType opening closing key count child = div_ [class_ "log-item-with-children"] do
       label_ [class_ "inline-block items-center cursor-pointer"] do
-        input_ $ [type_ "checkbox", class_ "tree-toggle sr-only"] <> [checked_ | count == 0]
+        uiToggle_ $ [class_ "tree-toggle sr-only"] <> [checked_ | count == 0]
         faSprite_ "chevron-right" "regular" "log-item-tree-chevron"
         span_ [] $ toHtml $ if key == "" then opening else key <> ": " <> opening
       div_ [class_ "pl-5 children "] do
@@ -606,14 +623,6 @@ lookupVecNonEmptyText :: V.Vector AE.Value -> HM.HashMap Text Int -> Text -> May
 lookupVecNonEmptyText v m k = nonEmptyT (lookupVecBy v m k)
 
 
-lookupVecBoolByKey :: V.Vector AE.Value -> HM.HashMap Text Int -> Text -> Bool
-lookupVecBoolByKey v m k = fromMaybe False (lookupVecBy v m k)
-
-
-lookupVecIntByKey :: V.Vector AE.Value -> HM.HashMap Text Int -> Text -> Int
-lookupVecIntByKey v m k = fromMaybe 0 (lookupVecBy v m k)
-
-
 lookupValueText :: AE.Value -> Text -> Maybe Text
 lookupValueText val key = case val of
   AE.Object obj | Just (AE.String textValue) <- AEKM.lookup (AEK.fromText key) obj -> Just textValue
@@ -628,14 +637,12 @@ utcTimeToNanoseconds :: UTCTime -> Integer
 utcTimeToNanoseconds = round . (* 1e9) . utcTimeToPOSIXSeconds
 
 
--- | A count with its noun, pluralized.
+-- | A count with its noun, pluralized and comma-formatted.
 --
--- >>> countNoun (1 :: Int) "view"
--- "1 view"
--- >>> countNoun (3 :: Int) "view"
--- "3 views"
-countNoun :: (Eq n, Num n, Show n) => n -> Text -> Text
-countNoun n noun = show n <> " " <> noun <> bool "s" "" (n == 1)
+-- >>> map (`countNoun` "view") [1 :: Int, 3, 12500]
+-- ["1 view","3 views","12,500 views"]
+countNoun :: Integral n => n -> Text -> Text
+countNoun n noun = fmtInt n <> " " <> noun <> bool "s" "" (n == 1)
 
 
 -- | Nanoseconds as a one-decimal human duration; minutes spell @min@ so they cannot be
@@ -697,9 +704,49 @@ hostPath :: Text -> Text -> Text
 hostPath host path = T.dropWhileEnd (== '/') host <> "/" <> T.dropWhile (== '/') path
 
 
+-- | Equality whose time does not depend on where the inputs differ: for secrets and signatures.
+constEqText :: Text -> Text -> Bool
+constEqText a b = BA.constEq (encodeUtf8 @Text @ByteString a) (encodeUtf8 @Text @ByteString b)
+
+
+-- | Raw HMAC-SHA256 digest bytes for webhook signature verification.
+hmacSha256 :: ByteString -> ByteString -> ByteString
+hmacSha256 secret payload = BA.convert (HMAC.hmac secret payload :: HMAC.HMAC SHA256)
+
+
+-- | Lowercase hex-encoded HMAC-SHA256 digest of @payload@ under UTF-8 @secret@.
+--
+-- >>> hmacSha256Hex "key" "The quick brown fox jumps over the lazy dog"
+-- "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+hmacSha256Hex :: Text -> ByteString -> Text
+hmacSha256Hex secret = decodeUtf8 . B16.encode . hmacSha256 (encodeUtf8 secret)
+
+
+-- | A webhook's signed Unix-seconds timestamp is within five minutes of @now@, past or
+-- future, so a captured request cannot be replayed later.
+--
+-- >>> import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+-- >>> let t0 = posixSecondsToUTCTime 1700000000
+-- >>> map (freshWebhookTimestamp t0) ["1700000000", "1700000300", "1700000301", "1699999699", "", "abc"]
+-- [True,True,False,False,False,False]
+freshWebhookTimestamp :: UTCTime -> Text -> Bool
+freshWebhookTimestamp now ts =
+  not (T.null ts) && T.all isDigit ts && any (\seconds -> abs (utcTimeToPOSIXSeconds now - fromInteger seconds) <= 300) (readMaybe @Integer $ toString ts)
+
+
 -- | Encode a value as JSON Text (data attributes, widget JSON, etc.)
 encodeText :: AE.ToJSON a => a -> Text
 encodeText = decodeUtf8 . AE.encode
+
+
+-- | JSON safe to splice into an inline @<script>@ (or a @type=application/json@ one): aeson
+-- leaves @<@ alone, so a telemetry service name or a widget title holding @</script>@ closed
+-- the element and the rest parsed as HTML.
+--
+-- >>> scriptJson ("</script><img src=x onerror=alert(1)>" :: Text)
+-- "\"\\u003c/script\\u003e\\u003cimg src=x onerror=alert(1)\\u003e\""
+scriptJson :: AE.ToJSON a => a -> Text
+scriptJson = T.replace "\x2029" "\\u2029" . T.replace "\x2028" "\\u2028" . T.replace "&" "\\u0026" . T.replace ">" "\\u003e" . T.replace "<" "\\u003c" . encodeText
 
 
 -- | @FreeTierSampled oneIn limit@: today's events are being kept about one in @oneIn@.
@@ -709,17 +756,16 @@ data FreeTierStatus = NotFreeTier | FreeTierOk | FreeTierSampled Int Int | FreeT
 
 
 freeTierUsageBanner :: Text -> FreeTierStatus -> Html ()
-freeTierUsageBanner pid = \case
-  FreeTierSampled oneIn limit ->
-    div_ [class_ "flex w-full text-center items-center px-4 gap-4 py-1 bg-fillWarning-weak text-textWarning rounded-lg justify-center"] do
-      strong_ $ "Free tier: today\x2019s events are sampled, about 1 in " <> toHtml (formatWithCommas $ fromIntegral oneIn) <> " kept, to stay within " <> toHtml (formatWithCommas $ fromIntegral limit) <> " a day."
-      a_ [class_ "underline underline-offset-2 link font-medium", href_ $ "/p/" <> pid <> "/manage_billing"] "Upgrade to keep every event \x2192"
-  FreeTierExceeded{} ->
-    div_ [class_ "flex w-full text-center items-center px-4 gap-4 py-1 bg-fillError-weak text-textError rounded-lg justify-center"] do
-      strong_ "Daily cap reached \x2014 new events are dropped until 00:00 UTC."
-      a_ [class_ "underline underline-offset-2 link font-medium", href_ $ "/p/" <> pid <> "/manage_billing"] "Upgrade to keep sending events \x2192"
+freeTierUsageBanner billingHref = \case
+  FreeTierSampled oneIn limit -> banner "bg-fillWarning-weak text-textWarning" ("Free tier: today\x2019s events are sampled, about 1 in " <> toHtml (fmtInt oneIn) <> " kept, to stay within " <> toHtml (fmtInt limit) <> " a day.") "Upgrade to keep every event \x2192"
+  FreeTierExceeded{} -> banner "bg-fillError-weak text-textError" "Daily cap reached \x2014 new events are dropped until 00:00 UTC." "Upgrade to keep sending events \x2192"
   NotFreeTier -> pass
   FreeTierOk -> pass
+  where
+    banner :: Text -> Html () -> Html () -> Html ()
+    banner tone msg cta = div_ [class_ $ "flex w-full text-center items-center px-4 gap-4 py-1 rounded-lg justify-center " <> tone] do
+      strong_ msg
+      a_ [class_ "underline underline-offset-2 link font-medium", href_ billingHref] cta
 
 
 -- | From today's (seen, kept) under a daily @limit@: sampled once about half or more is left out, and
@@ -729,7 +775,7 @@ freeTierUsageBanner pid = \case
 -- [FreeTierOk,FreeTierOk,FreeTierOk,FreeTierSampled 4 100,FreeTierExceeded 120 100]
 freeTierUsageStatus :: Int -> (Int, Int) -> FreeTierStatus
 freeTierUsageStatus limit (seen, kept)
-  | kept >= Sampling.hardCap limit = FreeTierExceeded kept limit
+  | kept >= IngestBudget.hardCap limit = FreeTierExceeded kept limit
   | oneIn >= 2 = FreeTierSampled oneIn limit
   | otherwise = FreeTierOk
   where
@@ -739,7 +785,7 @@ freeTierUsageStatus limit (seen, kept)
 serviceColors :: V.Vector Text
 serviceColors =
   -- Ordered for maximum hue separation: any 3 consecutive colors are visually distinct
-  V.fromList $ words "bg-blue-400 bg-red-400 bg-green-400 bg-amber-400 bg-purple-400 bg-teal-400 bg-orange-400 bg-sky-400 bg-rose-400 bg-lime-400 bg-indigo-400 bg-yellow-400 bg-pink-400 bg-emerald-400 bg-violet-400 bg-cyan-400 bg-fuchsia-400"
+  V.fromList $ words "bg-blue-400 bg-green-400 bg-amber-400 bg-purple-400 bg-teal-400 bg-orange-400 bg-sky-400 bg-lime-400 bg-indigo-400 bg-yellow-400 bg-pink-400 bg-emerald-400 bg-violet-400 bg-cyan-400 bg-fuchsia-400"
 
 
 getServiceColors :: V.Vector Text -> HashMap Text Text
@@ -777,9 +823,9 @@ getSeriesColorHex name
       | code >= 500 = "#ef4444"
       | otherwise = "#a855f7"
     percentileColorHex p = case T.toLower p of
-      v | v `elem` ["p50", "median", "min"] -> "#16a34a"
-      v | v `elem` ["p75", "q1"] -> "#059669"
-      "p90" -> "#bd7d00"
+      v | v `elem` ["p50", "median", "min"] -> "#0d9488"
+      v | v `elem` ["p75", "q1"] -> "#3b82f6"
+      "p90" -> "#b38600"
       v | v `elem` ["p95", "q3"] -> "#ea580c"
       "p99" -> "#ef4444"
       v | v `elem` ["p100", "max"] -> "#f43f5e"
@@ -836,15 +882,6 @@ sinceWindows =
   , ("14D", (3600 * 24 * 14, "Last 14 days"))
   , ("30D", (3600 * 24 * 30, "Last 30 days"))
   ]
-
-
-parseTime :: Maybe Text -> Maybe Text -> Maybe Text -> UTCTime -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
-parseTime fromM toM sinceM now = case (`lookup` sinceWindows) =<< sinceM of
-  Just (secs, label) -> (Just $ addUTCTime (fromIntegral $ negate secs) now, Just now, Just (label, ""))
-  Nothing ->
-    let parseT = (>>= iso8601ParseM @Maybe @UTCTime . toString)
-        (f, t) = (parseT fromM, parseT toM)
-     in (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
 
 
 -- A newtype wrapper that uses the FromJSON instance to implement FromHttpApiData,
@@ -911,19 +948,29 @@ formatBytes = go "B" ["KiB", "MiB", "GiB", "TiB", "PiB"] . realToFrac
 -- | Pretty print count numbers, converting large values to K/M/B format.
 -- A whole multiple prints without a trailing tenth.
 --
--- >>> map prettyPrintCount [999, 1000, 1500, 200000, 1534999, 2000000000]
--- ["999","1K","1.5K","200K","1.5M","2B"]
+-- >>> map prettyPrintCount [-1500, 999, 1000, 1500, 200000, 1534999, 2000000000]
+-- ["-1.5K","999","1K","1.5K","200K","1.5M","2B"]
 prettyPrintCount :: Int -> Text
-prettyPrintCount n
+prettyPrintCount n0
   | n >= 1_000_000_000 = scaled 1_000_000_000 "B"
   | n >= 1_000_000 = scaled 1_000_000 "M"
   | n >= 1_000 = scaled 1_000 "K"
-  | otherwise = T.show n
+  | otherwise = sign <> T.show n
   where
+    sign = bool "" "-" (n0 < 0)
+    n = abs (toInteger n0)
     -- Drop a .0 tenth rather than print it: "200.0K" is noise on a scanning surface.
     scaled unit suffix =
       let (whole, tenth) = (n `div` unit, (n `mod` unit) `div` (unit `div` 10))
-       in T.show whole <> memptyIfFalse (tenth /= 0) ("." <> T.show tenth) <> suffix
+       in sign <> T.show whole <> memptyIfFalse (tenth /= 0) ("." <> T.show tenth) <> suffix
+
+
+-- | A model call's input and output tokens, as every LLM surface prints them.
+--
+-- >>> tokenFlow (Just 1200) (Just 340)
+-- Just "1.2K \8594 340 tok"
+tokenFlow :: Maybe Double -> Maybe Double -> Maybe Text
+tokenFlow i o = (\a b -> prettyPrintCount (round a) <> " → " <> prettyPrintCount (round b) <> " tok") <$> i <*> o
 
 
 -- | Map a raw backend (Postgres / TimeFusion) error message to a short, safe
@@ -966,13 +1013,46 @@ sanitizeBackendError raw
         || (has "connection" && any has ["refused", "closed"])
 
 
--- | Format a Double with thousand separators.
--- Example: 1000 -> "1,000", 1000.55 -> "1,000.55", 0.5 -> "0.5"
+insertCommas :: Text -> Text
+insertCommas = T.reverse . T.intercalate "," . T.chunksOf 3 . T.reverse
+
+
+-- | Format an integer with thousand separators.
+--
+-- >>> map fmtInt [0 :: Int, -42, 999, 1000, -1234567]
+-- ["0","-42","999","1,000","-1,234,567"]
+fmtInt :: Integral a => a -> Text
+fmtInt n = bool "" "-" (n < 0) <> insertCommas (T.show (abs (toInteger n)))
+
+
+-- | Format a Double with thousand separators, optionally to a fixed number of
+-- decimal places. Handles negatives (including @-0.5@), small values without
+-- scientific notation, @NaN@, and @Infinity@.
+--
+-- >>> map (formatFixedCommas Nothing) [0, -0.5, 1000, -1234.56, 1e-5, 0/0, 1/0]
+-- ["0","-0.5","1,000","-1,234.56","0.00001","NaN","Infinity"]
+-- >>> map (formatFixedCommas (Just 2)) [0, -0.001, 1250.5, -1234.567]
+-- ["0.00","0.00","1,250.50","-1,234.57"]
+formatFixedCommas :: Maybe Int -> Double -> Text
+formatFixedCommas decimals d
+  | isNaN d || isInfinite d = T.show d
+  | otherwise =
+      let raw = toText $ showFFloat decimals (abs d) ""
+          (whole, frac) = T.breakOn "." raw
+          sign = bool "" "-" (d < 0 && not (T.all (\c -> c == '0' || c == '.') raw))
+       in sign <> insertCommas whole <> case decimals of
+            Just _ -> frac
+            Nothing -> case T.dropWhileEnd (== '0') frac of
+              "." -> ""
+              r -> r
+
+
+-- | Format a Double with thousand separators, trimming trailing decimal zeros.
+--
+-- >>> map formatWithCommas [0, -0.5, 1000, 1000.55]
+-- ["0","-0.5","1,000","1,000.55"]
 formatWithCommas :: Double -> Text
-formatWithCommas d =
-  let (intPart, fracPart) = properFraction d :: (Int, Double)
-      intFormatted = fmt (commaizeF intPart)
-   in if fracPart == 0 then intFormatted else intFormatted <> T.dropWhile (/= '.') (T.show d)
+formatWithCommas = formatFixedCommas Nothing
 
 
 messageKeys :: [Text]
@@ -1136,6 +1216,10 @@ levelFillColor level = case T.toLower level of
 -- True
 -- >>> replaceAllFormats (T.replicate 1000 "9") == replaceAllFormats (T.replicate 1001 "9")
 -- True
+-- >>> map replaceAllFormats ["", "::::::", "0x0x0x0x", "123.456.789.012", "Module failed at /app/src/main.js:42:15"]
+-- ["","::::::","{hex}x{hex}x","{float}.{float}","Module failed at /app/src/main.js{port}{port}"]
+-- >>> map replaceAllFormats ["postgres://user:pass@localhost:5432/mydb", "redis://192.168.1.10:6379/0", "pod-abc123def-xyz789", "i-0a1b2c3d4e5f67890", "CPU usage: 85.5%"]
+-- ["postgres://user:pass@localhost{port}/mydb","redis://{ipv4}{port}/{integer}","pod-abc{integer}def-xyz{integer}","i-{hex}","CPU usage: {float}%"]
 replaceAllFormats :: Text -> Text
 replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass input)
   where
@@ -1329,9 +1413,9 @@ replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass 
     -- Hex+digit sequence starting with hex alpha (from suffix peeling)
     scanHexDigit :: Text -> TLB.Builder
     scanHexDigit !txt =
-      let (fullHex, rest) = T.span isHexDigit' txt
+      let (fullHex, rest) = T.span isHexDigit txt
           len = T.length fullHex
-          atBoundary = T.null rest || not (isHexDigit' (T.head rest))
+          atBoundary = T.null rest || not (isHexDigit (T.head rest))
           -- Fallback: emit one char at a time so digits within get replaced
           fallback = maybe (TLB.singleton (T.head txt) <> go (Just (T.head txt)) (T.drop 1 txt)) (<> go (Just '}') rest) (hexDigest len atBoundary)
        in if len >= 8 && not (T.null rest) && T.head rest == '-'
@@ -1343,7 +1427,7 @@ replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass 
     scanDigit !txt
       -- 0x hex literal
       | T.compareLength txt 2 /= LT && T.head txt == '0' && T.index txt 1 == 'x' =
-          let (hexRun, rest) = T.span isHexDigit' (T.drop 2 txt)
+          let (hexRun, rest) = T.span isHexDigit (T.drop 2 txt)
            in if T.null hexRun then "{integer}" <> go (Just '}') (T.drop 1 txt) else "{hex}" <> go (Just '}') rest
       | otherwise =
           let (digits, afterDigits) = T.span isDigit txt
@@ -1382,9 +1466,9 @@ replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass 
 
     classifyHexContinuation :: Text -> Text -> TLB.Builder
     classifyHexContinuation !txt !afterDigits =
-      let (fullHex, rest) = T.span isHexDigit' txt
+      let (fullHex, rest) = T.span isHexDigit txt
           len = T.length fullHex
-          atBoundary = T.null rest || not (isHexDigit' (T.head rest))
+          atBoundary = T.null rest || not (isHexDigit (T.head rest))
           fallback
             | len == 8 && not (T.null rest) && T.head rest == '-' = maybe integerFb (\r -> "{uuid}" <> go (Just '}') r) (tryUUID txt)
             | otherwise = integerFb
@@ -1447,13 +1531,13 @@ replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass 
     tryUUID :: Text -> Maybe Text
     tryUUID !txt = do
       r5 <- (hexSeg 8 >=> dashHex 4 >=> dashHex 4 >=> dashHex 4 >=> dashHex 12) txt
-      r5 <$ guard (T.null r5 || not (isHexDigit' (T.head r5)))
+      r5 <$ guard (T.null r5 || not (isHexDigit (T.head r5)))
       where
         dashHex n = T.stripPrefix "-" >=> hexSeg n
 
     -- Exactly @n@ hex chars, returning what follows.
     hexSeg :: Int -> Text -> Maybe Text
-    hexSeg n t = let (seg, rest) = T.splitAt n t in rest <$ guard (T.length seg == n && T.all isHexDigit' seg)
+    hexSeg n t = let (seg, rest) = T.splitAt n t in rest <$ guard (T.length seg == n && T.all isHexDigit seg)
 
     -- Exactly @n@ digits, returning what follows.
     digitsN :: Int -> Text -> Maybe Text
@@ -1471,23 +1555,9 @@ replaceAllFormats !input = toText . TLB.toLazyText $ go Nothing (replacePrePass 
     isHexAlpha :: Char -> Bool
     isHexAlpha c = (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
-    isHexDigit' :: Char -> Bool
-    isHexDigit' c = isDigit c || isHexAlpha c
-
 
 truncateHour :: UTCTime -> UTCTime
 truncateHour (UTCTime day dt) = UTCTime day (secondsToDiffTime $ floor dt `div` 3600 * 3600)
-
-
-prettyTimeShort :: UTCTime -> UTCTime -> Text
-prettyTimeShort now t =
-  let s = max 0 $ floor (diffUTCTime now t) :: Int
-   in if
-        | s < 60 -> T.show s <> " sec ago"
-        | s < 3600 -> T.show (s `div` 60) <> " min ago"
-        | s < 86400 -> let h = s `div` 3600 in T.show h <> bool " hrs" " hr" (h == 1) <> " ago"
-        | s < 604800 -> let d = s `div` 86400 in T.show d <> bool " days" " day" (d == 1) <> " ago"
-        | otherwise -> let w = s `div` 604800 in T.show w <> bool " wks" " wk" (w == 1) <> " ago"
 
 
 -- | Forward-progress offset between two epoch-ms timestamps: @"+0s"@, @"+5s"@, @"+1m 23s"@, @"+2h 5m"@.
@@ -1499,6 +1569,18 @@ formatOffset base ts
   | otherwise = "+" <> T.show (s `div` 3600) <> "h " <> T.show ((s `mod` 3600) `div` 60) <> "m"
   where
     s = max 0 $ (ts - base) `div` 1000
+
+
+-- | Checkbox carrying transient CSS/UI state (drawer, modal, disclosure, peer toggle),
+-- never a submitted form field. Always emits @autocomplete="off"@ so browser
+-- back/forward form-state restoration cannot shift another checkbox's state onto it
+-- when async fragments (e.g. @#ai-dock-open@) change the document's checkbox count.
+--
+-- >>> let h = toStrict $ renderText $ uiToggle_ [id_ "d", class_ "hidden"]
+-- >>> ("type=\"checkbox\"" `T.isInfixOf` h, "autocomplete=\"off\"" `T.isInfixOf` h)
+-- (True,True)
+uiToggle_ :: [Attribute] -> Html ()
+uiToggle_ attrs = input_ (type_ "checkbox" : autocomplete_ "off" : attrs)
 
 
 -- Reusable htmx attrs for tab-style nav links (preload + morph swap)
@@ -1525,9 +1607,10 @@ data DashboardSwap = TabPanel | WholePage
 dashboardContentNavAttrs :: DashboardSwap -> Text -> [Attribute]
 dashboardContentNavAttrs target url =
   [ hxGet_ $ path <> foldMap (("?" <>) . T.intercalate "&" . toList) (nonEmpty kept)
-  , hxVals_ "js:{...getTimeRange()}"
+  , hxVals_ "js:{...window.getTimeRange?.()}"
   , hxSwap_ "outerMorph"
   , hxPushUrl_ "true"
+  , data_ "preserve-page-context" ""
   , [__|on click set my.preloadState to 'DONE'|]
   ]
     <> case target of
@@ -1552,30 +1635,6 @@ navTabStrip_ kind label extra tabs = container [class_ $ "tabs tabs-box tabs-out
     (container, mark) = case kind of
       NavLinks -> (nav_, \current -> [term "aria-current" "page" | current])
       ViewTabs -> (div_ . (role_ "tablist" :), \current -> [role_ "tab", Aria.selected_ $ bool "false" "true" current])
-
-
--- | The Explorer section's tab strip, shared by every page in the section so a new tab is
--- added in one place. @active@ is the label of the current page.
-explorerNavTabs_ :: Projects.ProjectId -> Text -> Html ()
-explorerNavTabs_ pid active = navTabStrip_ NavLinks "Explorer views" "bg-fillWeaker" [(toHtml label, "/p/" <> pid.toText <> path, label == active) | (label, path) <- explorerTabs]
-
-
--- | Single source of truth for the Explorer section, used by both the tab strip and the
--- sidebar flyout so the two can't drift.
--- Events is both the section landing route and the first tab: the visual order should
--- reinforce that investigating what happened is primary, while watching a stream is opt-in.
-explorerTabs :: [(Text, Text)]
-explorerTabs = [("Events", "/log_explorer"), ("Live Tail", "/live_tail"), ("Metrics", "/metrics"), ("Service Map", "/service_map")]
-
-
--- | Infrastructure is one inventory with sibling views. Keeping this list shared by the
--- page tabs and sidebar flyout prevents Containers drifting back into Explorer.
-infrastructureNavTabs_ :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Html ()
-infrastructureNavTabs_ pid active fromM toM sinceM = navTabStrip_ NavLinks "Infrastructure views" "" [(toHtml label, timeScopedUrl ("/p/" <> pid.toText <> path) [] fromM toM sinceM, label == active) | (label, path) <- infrastructureTabs]
-
-
-infrastructureTabs :: [(Text, Text)]
-infrastructureTabs = [("Hosts", "/infrastructure/hosts"), ("Containers", "/infrastructure/containers"), ("Images", "/infrastructure/images"), ("Kubernetes", "/infrastructure/kubernetes"), ("Host Map", "/infrastructure/host-map")]
 
 
 -- CSS anchor-positioned popover attrs (DaisyUI popover-target pattern), replacing focus-based `.dropdown`.
@@ -1620,9 +1679,90 @@ drawerLoadAttrs_ url =
 
 
 renderMarkdown :: Text -> Html ()
-renderMarkdown md = case MMark.parse "" md of
-  Left _ -> toHtml md
-  Right doc -> toHtmlRaw $ MMark.render doc
+renderMarkdown = fst . renderMarkdownToc
+
+
+-- | Rendered markdown plus its @##@ headings as (anchor id, text); MMark already gives each heading that id.
+-- MMark rejects input CommonMark accepts (agent reports with images, tables and raw tags), so those
+-- fall back to GFM instead of printing the raw source; embedded HTML stays text.
+--
+-- >>> let html = toStrict $ renderText $ renderMarkdown "### Merge risk\n\nA <b>tag</b> ![Before](https://x.test/a.gif?sig=1) <sub>base</sub>\n\n| Check | Verdict |\n| :-- | :-- |\n| **Impact** | small |\n"
+-- >>> map (`T.isInfixOf` html) ["<h3", "<table", "<strong>Impact", "&lt;b&gt;", "| :--"]
+-- [True,True,True,True,False]
+--
+-- The fallback keeps the same URL policy: an external image there loaded on sight.
+--
+-- >>> let gfm = toStrict $ renderText $ renderMarkdown "| a |\n| - |\n| b |\n\n![x](https://example.invalid/p.gif?d=1) ![y](//example.invalid/q.gif) ![z](/rel.png) [ok](https://docs.example) [bad](javascript:alert(1)) [m](mailto:a@b.c)"
+-- >>> map (`T.isInfixOf` gfm) ["<table", "example.invalid", "src=\"/rel.png\"", "href=\"https://docs.example\"", "javascript:", "href=\"mailto:a@b.c\""]
+-- [True,False,True,True,False,True]
+renderMarkdownToc :: Text -> (Html (), [(Text, Text)])
+renderMarkdownToc = renderMarkdownTocWithPrefix ""
+
+
+renderMarkdownTocWithPrefix :: Text -> Text -> (Html (), [(Text, Text)])
+renderMarkdownTocWithPrefix prefix md = case MMark.parse "" md of
+  Left _ -> (either (const $ toHtml md) (toHtmlRaw . sanitizeMarkdownHtml . toStrict . Markdown.renderHtml @()) $ runIdentity $ Markdown.commonmarkWith (textOnlyHtml $ gfmExtensions <> Markdown.defaultSyntaxSpec) "" md, [])
+  Right parsed ->
+    let doc = MMark.useExtension safeUrls $ if T.null prefix then parsed else MMark.useExtension scoped parsed
+     in ( toHtmlRaw $ MMark.render doc
+        , reverse $ MMark.runScanner doc $ MExt.scanner [] \acc -> \case
+            MExt.Heading2 inlines -> (prefix <> MExt.headerId inlines, MExt.asPlainText inlines) : acc
+            _ -> acc
+        )
+  where
+    scoped =
+      MExt.blockRender
+        ( \render -> \case
+            MExt.Heading1 content -> heading h1_ content
+            MExt.Heading2 content -> heading h2_ content
+            MExt.Heading3 content -> heading h3_ content
+            MExt.Heading4 content -> heading h4_ content
+            MExt.Heading5 content -> heading h5_ content
+            MExt.Heading6 content -> heading h6_ content
+            block -> render block
+        )
+        <> MExt.inlineRender
+          ( \render -> \case
+              MExt.Link label URI.URI{URI.uriScheme = Nothing, URI.uriAuthority = Left False, URI.uriPath = Nothing, URI.uriQuery = [], URI.uriFragment = Just fragment} title ->
+                a_ ([href_ $ "#" <> prefix <> URI.unRText fragment] <> foldMap (pure . title_) title) $ foldMap render label
+              inline -> render inline
+          )
+    heading element (inlines, body) = element [id_ $ prefix <> MExt.headerId (MExt.getOis inlines), tabindex_ "-1"] body >> toHtmlRaw ("\n" :: Text)
+    -- Model output is rendered here, and telemetry steers the model: a @javascript:@ link ran
+    -- on click, and any external image loaded on sight with whatever the model put in its URL.
+    -- Links keep only http(s)/mailto/relative targets; images keep only relative ones.
+    safeUrls = MExt.inlineRender \render -> \case
+      MExt.Link label uri _ | not (linkSchemeOk uri) -> foldMap render label
+      MExt.Image label uri _ | isJust (URI.uriScheme uri) || isRight (URI.uriAuthority uri) -> toHtml (MExt.asPlainText label)
+      inline -> render inline
+
+
+linkSchemeOk :: URI.URI -> Bool
+linkSchemeOk uri = maybe True ((`elem` ["http", "https", "mailto"]) . T.toLower . URI.unRText) (URI.uriScheme uri)
+
+
+-- | 'safeUrls' on commonmark HTML (the GFM fallback and project wiki pages): xss-sanitize, plus
+-- images only from this origin and links only to http, https, mailto or relative targets.
+--
+-- >>> sanitizeMarkdownHtml "<img src=\"https://x.test/a.gif\"><img src=\"/a.png\"><a href=\"javascript:x\">j</a>"
+-- "<img><img src=\"/a.png\"><a>j</a>"
+sanitizeMarkdownHtml :: Text -> Text
+sanitizeMarkdownHtml = filterTags (balanceTags . safeTagsCustom safeTagName urls . clearTags)
+  where
+    urls attr@(name, value) =
+      sanitizeAttribute attr >>= \kept -> case name of
+        "src" -> kept <$ guard (any (\uri -> isNothing (URI.uriScheme uri) && isLeft (URI.uriAuthority uri)) (URI.mkURI @Maybe value))
+        "href" -> kept <$ guard (any linkSchemeOk (URI.mkURI @Maybe value))
+        _ -> Just kept
+
+
+-- | Embedded HTML is text; only Markdown constructs may create markup.
+textOnlyHtml :: forall a. Markdown.IsBlock (Markdown.Html a) (Markdown.Html a) => Markdown.SyntaxSpec Identity (Markdown.Html a) (Markdown.Html a) -> Markdown.SyntaxSpec Identity (Markdown.Html a) (Markdown.Html a)
+textOnlyHtml syntax =
+  syntax
+    { Markdown.syntaxBlockSpecs = filter ((/= (MarkdownBlocks.rawHtmlSpec @Identity @(Markdown.Html a) @(Markdown.Html a)).blockType) . (.blockType)) syntax.syntaxBlockSpecs
+    , Markdown.syntaxInlineParsers = (Markdown.str . Markdown.untokenize <$> Parsec.try ((:) <$> symbol '<' <*> MarkdownTag.htmlTag)) : syntax.syntaxInlineParsers
+    }
 
 
 jsonToMap :: AE.Value -> Maybe (Map Text AE.Value)
@@ -1663,6 +1803,7 @@ summaryFilterPath = \case
   "status" -> Just "status_code"
   "route" -> Just "attributes.http.route"
   "url" -> Just "attributes.url.path"
+  "host" -> Just "attributes.server.address"
   "service" -> Just "resource.service.name"
   "kind" -> Just "kind"
   "duration" -> Just "duration"
@@ -1691,16 +1832,6 @@ summaryFilterPath = \case
 -- the header scannable and surface the full value via tooltip.
 summaryFieldIsLong :: Text -> Bool
 summaryFieldIsLong f = f `elem` ["url", "route", "resource", "target", "db.query.text", "span_name"]
-
-
--- | Parse a `field;style⇒value` segment. Returns Nothing for malformed input.
-parseSummaryEl :: Text -> Maybe (Text, Text, Text)
-parseSummaryEl seg = do
-  let (prefix, rest) = T.breakOn "⇒" seg
-  value <- T.stripPrefix "⇒" rest
-  let (field, styleSep) = T.breakOn ";" prefix
-  style <- T.stripPrefix ";" styleSep
-  pure (field, style, value)
 
 
 -- | Render a single `field;style⇒value` element. When the field maps to a
@@ -1908,6 +2039,12 @@ usageCountableDays :: Integer
 usageCountableDays = 7
 
 
+-- | How long a usage window waits for its rows to land before it is counted. Ingest runs
+-- behind a row's timestamp under a burst: a daily 950k-row burst stamped over 41 s took ~7 min.
+usageSettleTime :: NominalDiffTime
+usageSettleTime = 900
+
+
 -- | Where a usage-reporting window may start: no earlier than the watermark, the
 -- billing-cycle boundary, or the retention horizon — whichever is latest.
 --
@@ -1958,21 +2095,23 @@ dropEmptyFormValues :: Text -> Form -> Form
 dropEmptyFormValues key = Form . HM.adjust (filter (not . T.null)) key . unForm
 
 
--- | @deriving (FromForm) via (FormWithOptional "teams" MyForm)@ — the derived decoder,
--- with 'dropEmptyFormValues' applied to @key@ first.
+-- | @deriving (FromForm) via (FormWithOptional '["teams"] MyForm)@ — the derived decoder,
+-- with 'dropEmptyFormValues' applied to each of @keys@ first, so an empty value reads as absent.
 --
 -- Plain @deriving anyclass (FromForm)@ cannot express this: it gives exactly the class
 -- default, @genericFromForm defaultFormOptions@, which is the decoder that rejects an
 -- empty picker. Everything else stays derived — field names, @Maybe@ handling and
 -- repeated values are still whatever the generic instance does.
-newtype FormWithOptional (key :: Symbol) a = FormWithOptional a
+newtype FormWithOptional (keys :: [Symbol]) a = FormWithOptional a
 
 
-instance (GFromForm a (Rep a), Generic a, KnownSymbol key) => FromForm (FormWithOptional key a) where
-  fromForm =
-    fmap FormWithOptional
-      . genericFromForm defaultFormOptions
-      . dropEmptyFormValues (toText $ symbolVal (Proxy @key))
+class KnownSymbols (keys :: [Symbol]) where symbolVals :: Proxy keys -> [Text]
+instance KnownSymbols '[] where symbolVals _ = []
+instance (KnownSymbol k, KnownSymbols ks) => KnownSymbols (k ': ks) where symbolVals _ = toText (symbolVal (Proxy @k)) : symbolVals (Proxy @ks)
+
+
+instance (GFromForm a (Rep a), Generic a, KnownSymbols keys) => FromForm (FormWithOptional keys a) where
+  fromForm = fmap FormWithOptional . genericFromForm defaultFormOptions . flip (foldr dropEmptyFormValues) (symbolVals (Proxy @keys))
 
 
 -- | Strip NUL bytes from a 'Text'. Postgres' @jsonb@ rejects NUL in text
@@ -2039,3 +2178,119 @@ classifyUserAgent ua = (browser, os, device)
       | has "iPad" || (has "Android" && not (has "Mobile")) = "Tablet"
       | has "Mobile" || has "iPhone" = "Mobile"
       | otherwise = "Desktop"
+
+
+data Icon = Icon
+  { viewBox :: Text
+  , attributes :: [(Text, Text)]
+  , body :: Text
+  }
+  deriving stock (Eq, Show)
+
+
+-- | Look up an embedded SVG icon by style (@"regular"@/@"solid"@) and name.
+--
+-- Sidebar icons preserve their original viewBoxes and stroke widths:
+-- >>> map (\(n, vb) -> (lookupIcon "regular" n <&> (.viewBox)) == Just vb) [("dashboard", "0 0 14 14"), ("explore", "0 0 512 512"), ("bug", "0 0 512 512"), ("web", "0 0 16 15"), ("server", "0 0 512 512"), ("swap", "0 0 640 512"), ("list-check", "0 0 512 512"), ("chart-simple", "0 0 448 512"), ("gear", "0 0 512 512"), ("circle-question", "0 0 16 16")]
+-- [True,True,True,True,True,True,True,True,True,True]
+-- >>> map (\(n, w) -> maybe False (T.isInfixOf ("stroke-width=\"" <> w <> "\"")) (lookupIcon "regular" n <&> (.body))) [("circle-question", "1.5"), ("server", "48"), ("web", "1.33333")]
+-- [True,True,True]
+lookupIcon :: Text -> Text -> Maybe Icon
+lookupIcon kind name = HM.lookup (kind, name) iconTable
+
+
+iconTable :: HM.HashMap (Text, Text) Icon
+iconTable = HM.fromList $ map fromEmbedded embeddedIcons
+  where
+    fromEmbedded (kind, name, viewBox, attrs, body) =
+      ( (toText kind, toText name)
+      , Icon
+          { viewBox = toText viewBox
+          , attributes = map (bimap toText toText) attrs
+          , body = toText body
+          }
+      )
+
+
+embeddedIcons :: [(String, String, String, [(String, String)], String)]
+embeddedIcons =
+  -- Sprite files are compile-time inputs. `RELOAD_ASSETS` watches them in
+  -- development, so an added symbol refreshes this table before the page does.
+  $( embedIconEntries
+       [ ("regular", "static/public/assets/svgs/fa-sprites/regular.svg")
+       , ("solid", "static/public/assets/svgs/fa-sprites/solid.svg")
+       ]
+   )
+
+
+-- | Addresses an outbound fetch must never reach: loopback, unspecified, RFC 1918, CGNAT,
+-- link-local (incl. cloud metadata), benchmarking, multicast/reserved, ULA, and IPv4 spelt
+-- as IPv6 (mapped or compatible). Shared by 'safeScrapeUrl' (the literal host) and the probe
+-- managers' connect hook (every address the name resolves to).
+--
+-- >>> map (maybe False internalAddress . readMaybe @IP.IP . toString @Text) ["127.0.0.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "8.8.8.8", "::", "::ffff:7f00:1", "fe80::1", "2606:4700::1111"]
+-- [True,True,True,True,False,True,True,True,False]
+internalAddress :: IP.IP -> Bool
+internalAddress = \case
+  IP.IPv4 a -> any (IP.isMatchedTo a) v4
+  IP.IPv6 a -> any (IP.isMatchedTo a) v6 || any (internalAddress . IP.IPv4) (embeddedV4 a)
+  where
+    v4 :: [IP.AddrRange IP.IPv4]
+    v4 = mapMaybe (readMaybe . toString @Text) ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"]
+    v6 :: [IP.AddrRange IP.IPv6]
+    v6 = mapMaybe (readMaybe . toString @Text) ["::/127", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96"]
+    embeddedV4 a = case IP.fromIPv6w a of
+      (0, 0, 0xffff, w) -> Just (IP.toIPv4w w)
+      (0, 0, 0, w) | w > 1 -> Just (IP.toIPv4w w)
+      _ -> Nothing
+
+
+-- | Reject non-http(s) schemes and hosts that resolve to the internal network
+-- (loopback, link-local, RFC-1918, ULA, IPv4-mapped IPv6, and obfuscated numeric
+-- literals — octal/decimal/short forms), to blunt SSRF via the scrape URL. This vets the
+-- literal host; 'System.Config.publicOnly' vets every address a name resolves to at connect.
+--
+-- >>> map safeScrapeUrl ["https://metrics.example.com/m", "http://10.0.0.1/m", "http://[::ffff:127.0.0.1]/m", "file:///etc/passwd"]
+-- [True,False,False,False]
+-- >>> map safeScrapeUrl ["http://2130706433/m", "http://0177.0.0.1/m", "http://localhost./m", "http://172.160.0.1/m"]
+-- [False,False,False,True]
+-- >>> map safeScrapeUrl ["http://0x7f000001/m", "http://0x7f.0x0.0x0.0x1/m"]
+-- [False,False]
+-- >>> map safeScrapeUrl ["http://[fe9f::1]/m", "http://[fc00::1]/m", "http://[2001:db8::1]/m"]
+-- [False,False,True]
+safeScrapeUrl :: Text -> Bool
+safeScrapeUrl u = case parseURI (toString (T.strip u)) of
+  Nothing -> False
+  Just uri ->
+    T.toLower (toText (uriScheme uri))
+      `elem` ["http:", "https:"]
+      && not (internalHost (T.toLower (toText (maybe "" uriRegName (uriAuthority uri)))))
+  where
+    internalHost raw =
+      let h = fromMaybe raw (T.stripSuffix "." raw) -- normalise the trailing-dot FQDN form
+       in T.null h
+            || h
+            == "localhost"
+            -- A bracketed literal must parse as IPv6; textual prefixes missed [::], [0::1] and
+            -- [0:0:0:0:0:ffff:7f00:1].
+            || maybe False (maybe True (internalAddress . IP.IPv6) . readMaybe @IP.IPv6 . toString) (T.stripPrefix "[" h >>= T.stripSuffix "]")
+            || any internalAddress (readMaybe @IP.IP (toString h))
+            || obfuscatedNumericHost h
+            || hexNumericHost h
+    -- Any all-numeric host that is not a clean 4-octet quad: bare integer (2130706433),
+    -- octal octets (0177.0.0.1), or short forms (127.1) — all of which an OS resolver
+    -- expands to an internal address.
+    obfuscatedNumericHost h =
+      not (T.null h)
+        && T.all (\c -> isDigit c || c == '.') h
+        && maybe True ((/= 4) . length) (traverse octet (T.splitOn "." h))
+    -- Reject hex IP literals (0x7f000001, 0x7f.0x0.0x0.0x1): any component is "0x"+hex digits.
+    hexNumericHost h = any hexLiteral (T.splitOn "." h)
+      where
+        hexLiteral p = case T.stripPrefix "0x" p of
+          Just rest -> not (T.null rest) && T.all isHexDigit rest
+          Nothing -> False
+    octet o = do
+      guard $ not (T.null o) && (T.length o == 1 || T.head o /= '0') -- reject leading-zero (octal) octets
+      n <- readMaybe (toString o) :: Maybe Int
+      n <$ guard (n >= 0 && n <= 255)

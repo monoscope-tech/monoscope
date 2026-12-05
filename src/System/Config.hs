@@ -1,12 +1,17 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
+import Control.Concurrent.QSem (QSem, newQSem)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64
+import Data.ByteString qualified as BS
 import Data.Cache (Cache, newCache)
 import Data.Char (isHexDigit)
 import Data.Default (Default (..))
+import Data.Effectful.LLM (GenAIContentCapture)
 import Data.GeoIP2 qualified as GeoIP2
+import Data.IP qualified as IP
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as M
 import Data.Pool as Pool (Pool, defaultPoolConfig, newPool, setNumStripes)
 import Data.Pool qualified as Pool
@@ -14,6 +19,7 @@ import Data.Text qualified as T
 import Data.Text.Lazy qualified as TL
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
+import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (Connection)
 import Database.PostgreSQL.Simple qualified as PG
@@ -21,13 +27,18 @@ import Database.PostgreSQL.Simple.Migration qualified as Migrations
 import Effectful
 import Effectful.Fail (Fail)
 import Effectful.Ki qualified as Ki
+import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), readLogLevelEither, showLogLevel)
 import Models.Apis.Endpoints qualified as Endpoints
+import Models.Projects.ApiKeyScope (ApiKeyScope, KeyUse)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.ContainerTypes qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
+import Network.Connection qualified as NC
 import Network.HTTP.Client qualified as HC
+import Network.HTTP.Client.Internal qualified as HCI
 import Network.HTTP.Client.TLS qualified as HCTLS
+import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils qualified as DeriveUtils
 import Pkg.ExtractionWorker qualified as ExtractionWorker
@@ -37,13 +48,16 @@ import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.QueryCache qualified as QueryCache
-import Pkg.TraceSessionCache qualified as TraceSessionCache
 import Relude
 import System.Clock (TimeSpec (TimeSpec))
 import System.Directory (getDirectoryContents)
 import System.Envy (DefConfig (..), FromEnv (..), Var (..), decodeWithDefaults, fromVar, toVar)
+import System.IO.Error (userError)
 import System.Logging qualified as Logging
+import System.Timeout (timeout)
+import System.Tracing qualified as Tracing
 import Text.Show (showString, showsPrec)
+import Utils (internalAddress)
 import "base64" Data.ByteString.Base64 qualified as B64
 import "cryptohash-md5" Crypto.Hash.MD5 qualified as MD5
 
@@ -58,7 +72,12 @@ data EnvConfig = EnvConfig
   , timefusionPgUrl :: Text -- TIMEFUSION_PG_URL
   , port :: Int
   , grpcPort :: Int -- "GRPC_PORT"
+  , grpcHosts :: [Text]
+  -- ^ One OTLP/gRPC listener per address. An IPv6 listener accepts only IPv6, so dual-stack is @0.0.0.0,::@.
+  , httpHost :: Text
+  -- ^ Warp host preference: @*4@ IPv4 (default), @*6@ dual-stack, @!6@ IPv6 only, or one address.
   , migrationsDir :: Text -- "MIGRATIONS_DIR"
+  , chartCliPath :: Maybe Text -- "CHART_CLI_PATH"; unset means ./chart-cli. Local CI points it inside its container so its Linux build never replaces the host binary.
   , auth0ClientId :: Text
   , auth0Secret :: Text
   , auth0Domain :: Text
@@ -102,7 +121,17 @@ data EnvConfig = EnvConfig
   , slackSigningSecret :: Text
   , slackAppId :: Text
   , slackRedirectUri :: Text
-  , slackBotToken :: Text
+  , slackOidcRedirectUri :: Maybe Text
+  -- ^ Sign in with Slack callback (@/slack/identity/callback@). When set, a Slack identity link completes only after
+  -- Slack confirms the requesting user. Unset keeps unverified linking until the Slack app has the redirect and scopes.
+  , slackConnectBotToken :: Text
+  -- ^ A dedicated internal app in Monoscope's workspace, never the customer-facing agent app: creates customers'
+  -- private Slack Connect channels and invites them (scopes: groups:write, groups:read, conversations.connect:write, chat:write).
+  , otlpKeylessProjectIds :: [Projects.ProjectId]
+  -- ^ Legacy projects the public OTLP endpoints still accept by @at-project-id@ alone, without an
+  -- API key (comma-separated). Every other sender must present a key. Shrink it; never grow it.
+  , slackConnectTeamUserIds :: [Text]
+  -- ^ Monoscope staff (Slack user ids) added to every Slack Connect channel.
   , discordRedirectUri :: Text
   , discordClientId :: Text
   , discordClientSecret :: Text
@@ -129,6 +158,20 @@ data EnvConfig = EnvConfig
   , lsWebhookSigEnforce :: Bool
   , openaiApiKey :: Text
   , openaiModel :: Text
+  , otelInstrumentationGenaiCaptureContent :: GenAIContentCapture
+  , impactReviewUsageDir :: Maybe FilePath
+  , impactReviewCacheDir :: Maybe FilePath
+  , impactReviewWorkspaceMaintenance :: Maybe FilePath
+  , -- Object-storage configuration file that a workspace build restores from on a local miss;
+    -- the same file the maintenance configuration names as its remote.
+    impactReviewWorkspaceRemote :: Maybe FilePath
+  , impactReviewAgent :: Maybe FilePath
+  , impactReviewGuestImage :: Maybe Text
+  , impactReviewPrepareScript :: Maybe FilePath
+  , impactReviewDependencyArchive :: Maybe FilePath
+  , impactReviewSkills :: [Text]
+  , impactReviewProvider :: Text
+  , impactReviewArtifactBucket :: Maybe Text
   , -- Kill switch for the LLM review of endpoint groups the classifier could
     -- not decide. Report-only regardless; this turns off the spend.
     enableEndpointGroupReview :: Bool
@@ -157,8 +200,6 @@ data EnvConfig = EnvConfig
   , whatsappFromNumber :: Text
   , whatsappErrorTemplate :: Text
   , whatsappEndpointTemplate :: Text
-  , whatsappAllReportTemplate :: Text
-  , whatsappErrorReportTemplate :: Text
   , whatsappMonitorTemplate :: Maybe TwilioContentSid
   , whatsappBotChart :: Text
   , whatsappBotText :: Text
@@ -172,19 +213,15 @@ data EnvConfig = EnvConfig
   , s3SecretKey :: Text
   , s3Region :: Text
   , enableReplayService :: Bool
-  , enableTimefusionReads :: Bool
+  , uptimeProbeRegion :: Text
+  -- ^ The probe location this node checks uptime from (a 'Models.Apis.Uptime.regions' code).
   , enableServiceMapRollup :: Bool
   -- ^ Runs the 5-minute service-dependency rollup. Off by default: the rollup is the only
   -- place a span self-join runs against TimeFusion, which is the query shape that has
   -- OOM-killed it before, so it gets a staged rollout rather than shipping on.
-  , enableTimefusionWrites :: Bool
   , geoipDbPath :: Text
-  -- ^ A MaxMind-format @.mmdb@ (DB-IP City Lite in prod, IPinfo, MaxMind GeoLite2) used to place errors'
-  -- @client.address@ when the SDK sent no @geo.*@. Empty disables the lookup.
-  , enablePostgresTelemetryWrites :: Bool
-  -- ^ Dual-write to the legacy Postgres @otel_logs_and_spans@ store. Defaults
-  -- to True; set ENABLE_POSTGRES_TELEMETRY_WRITES=False once TimeFusion is the source of
-  -- truth so ingestion writes TF only and PG is phased out.
+  -- ^ A MaxMind-format @.mmdb@ (DB-IP City Lite in prod, IPinfo, MaxMind GeoLite2) used to place every
+  -- ingested span and log by its @client.address@ when the SDK sent no @geo.*@. Empty disables the lookup.
   , kafkaDeadLetterTopic :: Text
   , rrwebDeadLetterTopic :: Text
   -- ^ Separate dead-letter topic for rrweb session-replay poison. rrweb is NOT
@@ -203,10 +240,29 @@ data EnvConfig = EnvConfig
   , -- External scripts configuration
     googleTagManagerId :: Maybe Text
   , googleAdsConversionId :: Maybe Text
+  , googleAdsSignupLabel :: Maybe Text
+  , googleAdsActivationLabel :: Maybe Text
+  , googleAdsPurchaseLabel :: Maybe Text
   , facebookPixelId1 :: Maybe Text
   , facebookPixelId2 :: Maybe Text
+  , metaCapiPixelId :: Maybe Text
+  -- ^ Dataset (pixel) the Conversions API sends signup and activation to; one of the pixels above, so
+  -- browser and server events dedupe. Server-side sending needs this and 'metaCapiAccessToken'.
+  , metaCapiAccessToken :: Maybe Text
+  , metaCapiTestEventCode :: Maybe Text
+  , redditPixelId :: Maybe Text
+  , redditConversionsToken :: Maybe Text
   , linkedInPartnerId :: Maybe Text
   , postHogApiKey :: Maybe Text
+  , monoscopeTelemetryDisabled :: Maybe Text
+  -- ^ Any value but empty, @0@ or @false@ stops anonymous usage reports; so does @DO_NOT_TRACK@.
+  , monoscopeTelemetryDebug :: Maybe Text
+  -- ^ Logs each usage report instead of sending it.
+  , doNotTrack :: Maybe Text
+  , telemetryEndpoint :: Text
+  , telemetryProjectId :: Maybe Projects.ProjectId
+  -- ^ Set on Monoscope's own deployment: the project usage reports are ingested into. It also stops
+  -- that deployment reporting on itself.
   , postHogApiHost :: Maybe Text
   , crispWebsiteId :: Maybe Text
   , basicAuthEnabled :: Bool
@@ -249,7 +305,7 @@ data EnvConfig = EnvConfig
   -- many seconds. Updates to already-compressed chunks force TimescaleDB to
   -- decompress them; capping at ~2h keeps writes on the hot, uncompressed
   -- tail.
-  , -- Schema-learning knobs (see "Pkg.SchemaLearning.Hot").
+  , -- Schema-learning knobs (see "Pkg.SchemaLearning").
     enableSchemaLearning :: Bool
   -- ^ Kill switch for the in-process schema-learning pipeline. When False,
   -- 'observeSpans' is skipped on the hot path and the flush fiber doesn't
@@ -287,11 +343,22 @@ instance Show EnvConfig where
   showsPrec _ _ = showString "EnvConfig{redacted}"
 
 
+-- | An unset ENVIRONMENT is production: Dev opens the public @/dev@ routes, so it must be asked for.
+--
+-- >>> (defConfig :: EnvConfig).environment
+-- Prod
 instance DefConfig EnvConfig where
   defConfig =
     (def :: EnvConfig)
       { port = 8080
-      , environment = Dev
+      , -- Unsigned billing events used to be applied with only a log line, so anyone could put
+        -- a project on a paid plan or cancel someone else's. LS_WEBHOOK_SIG_ENFORCE=false
+        -- restores logging-only while a signing secret is being rolled out.
+        lsWebhookSigEnforce = True
+      , grpcHosts = ["0.0.0.0"]
+      , httpHost = "*4"
+      , environment = Prod
+      , telemetryEndpoint = "https://app.monoscope.tech/telemetry/v1/report"
       , migrationsDir = "./static/migrations/"
       , messagesPerPubsubPullBatch = 1000
       , rrwebTopics = ["rrweb-client"]
@@ -305,6 +372,7 @@ instance DefConfig EnvConfig where
       , showDemoProject = False -- Default to hidden
       , postmarkFromEmail = "hello@monoscope.tech"
       , openaiModel = "gpt-5.6-luna#high"
+      , impactReviewProvider = "openai"
       , -- "minimal" is not a reasoning effort gpt-5.6-luna accepts; the API 400s
         -- on it, which silently killed every judge call (log- and error-pattern
         -- merge) with "LLM judge failed". "low" is the cheapest one it takes.
@@ -314,13 +382,13 @@ instance DefConfig EnvConfig where
       , enableErrorGroupAutoApply = False
       , enableErrorMaskPromotion = False
       , openaiSmallModel = "gpt-5.6-luna#low"
+      , uptimeProbeRegion = "eu-west"
       , aiInputMicrousdPerMillionTokens = AIPrice 0
       , aiOutputMicrousdPerMillionTokens = AIPrice 0
       , kafkaGroupConcurrency = 4
       , enableKafkaDeadLetterService = True
       , enableOtlpGrpcService = True
       , geoipDbPath = ""
-      , enablePostgresTelemetryWrites = True
       , extractionWorkerShards = 4
       , extractionQueueCapacity = 64
       , drainFlushBatchSize = 1000
@@ -347,6 +415,16 @@ instance DefConfig EnvConfig where
         -- the migration H1 rationale rules out.
         processedAtCutoff = UTCTime (fromGregorian 2026 4 15) 0
       }
+
+
+instance Var Projects.ProjectId where
+  fromVar = fmap DeriveUtils.UUIDId . UUID.fromString
+  toVar = UUID.toString . DeriveUtils.unUUIDId
+
+
+instance Var [Projects.ProjectId] where
+  fromVar = traverse (fromVar . toString) . filter (not . T.null) . map T.strip . T.splitOn "," . toText
+  toVar = toString . T.intercalate "," . map (toText . toVar)
 
 
 -- Support unmarshalling a coma separated text into a text list
@@ -400,23 +478,28 @@ type HostStatsKey = (Projects.ProjectId, Endpoints.HostQuery)
 type EndpointStatsKey = (Projects.ProjectId, Endpoints.EndpointQuery)
 
 
--- | Identifies a source blob: @(owner, repo, ref, path)@. Deliberately NOT project-scoped —
--- the same public repo linked by two projects is the same bytes, and the credential that
--- fetched it is not part of the file's identity. Access is still checked per request before
--- a lookup happens; this caches the fetch, never the authorization.
-type CodeBlobKey = (Text, Text, Text, Text)
+-- | Identifies a source blob as fetched: @(credential, host, apiBase, owner, repo, ref, path)@.
+-- The credential is part of the key, so a blob is only served under the grant that read it:
+-- another project naming the same owner/repo, or another host spelling it alike, misses.
+type CodeBlobKey = (DeriveUtils.UUIDId "github_credential", Text, Maybe Text, Text, Text, Text, Text)
 
 
 data AuthContext = AuthContext
-  { env :: EnvConfig
-  , s3HttpManager :: HC.Manager
+  { httpManager :: HC.Manager
+  -- ^ Traced, pooled TLS for every outbound call that names no other manager: S3 and the HTTP effect.
+  , tenantManager :: HC.Manager
+  -- ^ Git hosts and a project's own S3: internal addresses refused, no redirect followed.
+  , scrapeManager :: HC.Manager
+  -- ^ Prometheus scrapes and dashboard files: internal addresses refused, 10s timeout, a body over 10 MB fails.
+  , probeManager :: HC.Manager
+  -- ^ Uptime probes: as 'scrapeManager', but a response body stops at 1 MB.
   , pool :: Pool.Pool Connection
   , jobsPool :: Pool.Pool Connection
   , timefusionPgPool :: Pool.Pool Connection
   , hasqlPool :: OHasql.TracedPool
   , hasqlJobsPool :: OHasql.TracedPool
   , hasqlTimefusionPool :: OHasql.TracedPool
-  , hasqlTimefusionUsesPgTypes :: Bool
+  , timefusionWrite :: Telemetry.TfWrite
   -- ^ Whether the "timefusion" pool actually points at a plain Postgres (tests),
   -- which — like the pg leg — needs id/JSON cast to native uuid/jsonb. Real
   -- TimeFusion rejects those OIDs and coerces bare text→Variant, so prod is False.
@@ -446,10 +529,14 @@ data AuthContext = AuthContext
   -- revoking one is not masked by another's entry, and only successes are stored.
   -- Spelled structurally rather than as @GitSync.GitHubCredentialId@: importing that module
   -- here closes a cycle through 'Models.Projects.ProjectApiKeys'.
-  , projectKeyCache :: Cache Text (Maybe Projects.ProjectId)
+  , projectKeyCache :: Cache Text (Maybe (Projects.ProjectId, ApiKeyScope))
+  , keyUseStamps :: Cache (KeyUse, Text) ()
   , extractionWorker :: ExtractionWorker.WorkerState Telemetry.OtelLogsAndSpans
-  , traceSessionCache :: TraceSessionCache.TraceSessionCache
+  , traceSessionCache :: QueryCache.TraceSessionCache
   , tfCircuit :: ExtractionWorker.CircuitBreaker
+  , demoChartSlots :: QSem
+  -- ^ How many of a replica's 'timefusionPgPool' connections the public demo project's chart
+  -- reads may hold at once, so its anonymous readers cannot starve every tenant's charts.
   , ingestBudget :: IngestBudget.IngestBudget
   , metricCatalogBuffer :: Telemetry.MetricCatalogBuffer
   , liveTail :: LiveTail.Runtime
@@ -480,9 +567,71 @@ instance Default DeploymentEnv where
   def = Staging
 
 
+-- | Writes stamp @ingested_at@ only once TimeFusion has the column; until then an INSERT naming it fails.
+storeHasReceiptColumn :: Pool Connection -> IO Bool
+storeHasReceiptColumn p = either (\(_ :: SomeException) -> False) (const True) <$> Safe.try (Pool.withResource p \c -> PG.query_ c "SELECT ingested_at FROM otel_logs_and_spans LIMIT 0" :: IO [PG.Only (Maybe UTCTime)])
+
+
+-- | Managers for user-supplied destinations, refusing every address @refused@ matches:
+-- (tenant, scrape, probe). The tenant one (Git origins, a project's own S3) follows no redirect,
+-- since a redirect would carry its credentials elsewhere. Scrape and probe time out after 10s;
+-- a scrape body over 10 MB fails, a probe's stops at 1 MB; reading either gives up after 30s.
+newProbeManagers :: (String -> Int -> IO [NS.AddrInfo]) -> (IP.IP -> Bool) -> IO (HC.Manager, HC.Manager, HC.Manager)
+newProbeManagers resolve refused = do
+  ctx <- NC.initConnectionContext
+  let public = HCTLS.tlsManagerSettings{HC.managerRawConnection = pure $ publicOnly resolve refused ctx False, HC.managerTlsConnection = pure $ publicOnly resolve refused ctx True}
+      timed = public{HC.managerResponseTimeout = HC.responseTimeoutMicro 10_000_000}
+  (,,)
+    <$> Tracing.newTracedManager public{HC.managerModifyRequest = \r -> pure r{HC.redirectCount = 0}}
+    <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody False 10_485_760}
+    <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody True 1_048_576}
+  where
+    -- Past @limit@ bytes a truncating body ends, any other fails; so does one still unread at 30s.
+    capBody truncating limit response = do
+      left <- newIORef (limit :: Int)
+      deadline <- (+ 30) <$> getMonotonicTime
+      let refuse = Safe.throwIO $ userError "response body over its size or time limit"
+      pure
+        response
+          { HC.responseBody =
+              readIORef left >>= \n ->
+                if n <= 0 && truncating
+                  then pure mempty
+                  else do
+                    remaining <- (deadline -) <$> getMonotonicTime
+                    chunk <- maybe refuse pure =<< timeout (max 0 $ round $ remaining * 1_000_000) (HC.brRead $ HC.responseBody response)
+                    writeIORef left (n - BS.length chunk)
+                    if BS.length chunk > n && not truncating then refuse else pure $ BS.take n chunk
+          }
+
+
+-- | The system resolver, as 'newProbeManagers' takes it.
+resolveHost :: String -> Int -> IO [NS.AddrInfo]
+resolveHost host port = NS.getAddrInfo (Just NS.defaultHints{NS.addrSocketType = NS.Stream}) (Just host) (Just $ show port)
+
+
+-- | Probe, scrape and tenant targets are user-supplied. 'Utils.safeScrapeUrl' vets the URL's
+-- literal host when it is saved; this vets every address the name resolves to, then dials one of
+-- those very addresses (TLS over that socket, verified against the name). Letting http-client or
+-- the TLS library resolve again would let a rebinding answer reach an internal address.
+publicOnly :: (String -> Int -> IO [NS.AddrInfo]) -> (IP.IP -> Bool) -> NC.ConnectionContext -> Bool -> Maybe NS.HostAddress -> String -> Int -> IO HCI.Connection
+publicOnly resolve refused ctx secure _ host port = do
+  addrs <- resolve host port
+  let ips = mapMaybe (fmap fst . IP.fromSockAddr . NS.addrAddress) addrs
+  vetted <- maybe (Safe.throwIO $ userError $ "refusing to connect to an internal address for " <> host) pure $ guard (not (null ips || any refused ips)) *> nonEmpty addrs
+  -- IPv4 first: an unroutable IPv6 answer would otherwise stall the connect.
+  sock <- dial $ NE.sortWith ((/= NS.AF_INET) . NS.addrFamily) vetted
+  if secure
+    then Safe.onException (NC.connectFromSocket ctx sock (NC.ConnectionParams host (fromIntegral port) (Just def) Nothing)) (NS.close sock) >>= \c -> HCI.makeConnection (NC.connectionGetChunk c) (NC.connectionPut c) (NC.connectionClose c)
+    else HCI.socketConnection sock 8192
+  where
+    dial (a :| rest) = Safe.bracketOnError (NS.openSocket a) NS.close (\s -> s <$ NS.connect s (NS.addrAddress a)) `Safe.catchIO` \e -> maybe (Safe.throwIO e) dial (nonEmpty rest)
+
+
 configToEnv :: IOE :> es => EnvConfig -> Eff es AuthContext
 configToEnv config = do
-  s3HttpManager <- liftIO $ HC.newManager HCTLS.tlsManagerSettings
+  httpManager <- liftIO $ Tracing.newTracedManager HCTLS.tlsManagerSettings
+  (tenantManager, scrapeManager, probeManager) <- liftIO $ newProbeManagers resolveHost internalAddress
   let createPgConnIO = PG.connectPostgreSQL $ DeriveUtils.addKeepaliveParams $ encodeUtf8 config.databaseUrl
       -- Raise TimescaleDB DML decompression limit for UPDATE queries on compressed hypertables
       tfParams =
@@ -546,7 +695,8 @@ configToEnv config = do
   hasqlJobsPool <- liftIO $ DeriveUtils.mkHasqlPool 10 mainHasqlSettings
   hasqlTimefusionPool <- liftIO $ DeriveUtils.mkHasqlPoolWithIdleTimeout (fromIntegral timefusionIdleSeconds) 30 tfHasqlSettings
   projectCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
-  projectKeyCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
+  projectKeyCache <- liftIO $ newCache (Just $ TimeSpec (5 * 60) 0)
+  keyUseStamps <- liftIO $ newCache (Just $ TimeSpec (60 * 60) 0)
   logsPatternCache <- liftIO $ newCache (Just $ TimeSpec (30 * 60) 0)
   hostStatsCache <- liftIO $ newCache (Just $ TimeSpec 300 0)
   endpointStatsCache <- liftIO $ newCache (Just $ TimeSpec 300 0)
@@ -561,8 +711,9 @@ configToEnv config = do
   -- added to the installation while the page is open is one reload away either way.
   repoListCache <- liftIO $ newCache (Just $ TimeSpec (10 * 60) 0)
   extractionWorker <- liftIO $ ExtractionWorker.initWorkerState config.extractionWorkerShards config.extractionQueueCapacity
-  traceSessionCache <- liftIO TraceSessionCache.newTraceSessionCache
+  traceSessionCache <- liftIO QueryCache.newTraceSessionCache
   tfCircuit <- liftIO ExtractionWorker.newCircuitBreaker
+  demoChartSlots <- liftIO $ newQSem 4
   ingestBudget <- liftIO IngestBudget.newIngestBudget
   metricCatalogBuffer <- liftIO Telemetry.newMetricCatalogBuffer
   -- The emit callback is the local hub by default. Server startup replaces it with the Kafka
@@ -590,6 +741,7 @@ configToEnv config = do
   -- during partial migration falls back to 'flattenedOtelAttributesBuiltin'
   -- so the server still boots.
   liftIO $ introspectAndCacheOtelColumns pool
+  stampsReceipt <- liftIO $ storeHasReceiptColumn timefusionPgPool
   -- A missing or corrupt GeoIP file must not stop the server booting; errors just go unplaced.
   geoDb <-
     liftIO $ join <$> forM (guarded (not . T.null) config.geoipDbPath) \path ->
@@ -604,11 +756,14 @@ configToEnv config = do
       , hasqlPool
       , hasqlJobsPool
       , hasqlTimefusionPool
-      , hasqlTimefusionUsesPgTypes = False -- prod TF is a real TimeFusion: bare text→Variant
-      , env = config
-      , s3HttpManager
+      , timefusionWrite = Telemetry.TfWrite{pgTypes = False, stampsReceipt} -- prod TF is a real TimeFusion: bare text→Variant
+      , httpManager
+      , tenantManager
+      , scrapeManager
+      , probeManager
       , projectCache
       , projectKeyCache
+      , keyUseStamps
       , logsPatternCache
       , hostStatsCache
       , endpointStatsCache
@@ -619,6 +774,7 @@ configToEnv config = do
       , extractionWorker
       , traceSessionCache
       , tfCircuit
+      , demoChartSlots
       , ingestBudget
       , metricCatalogBuffer
       , liveTail
@@ -647,6 +803,7 @@ runPendingMigrations conn dir = do
 getAppContext :: Eff '[Fail, IOE] AuthContext
 getAppContext = do
   config <- liftIO (decodeWithDefaults defConfig)
+  when (T.null $ T.strip config.timefusionPgUrl) $ fail "TIMEFUSION_PG_URL is required: telemetry is stored in TimeFusion (see docs/configuration.md)"
   configToEnv config
 
 

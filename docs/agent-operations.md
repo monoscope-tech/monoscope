@@ -1,0 +1,251 @@
+# Native agent operations
+
+Use the [adapter README](../impact-review-worker/README.md) for SDK/guest setup and the acknowledged process protocol.
+Build the public CLI with `make cli-build`.
+Current workspace commands use the shared Haskell implementation; prototype JavaScript launchers are removed.
+
+## Workflow and recovery
+
+Haskell owns admission, repository identity, candidate verification, independent review and publication.
+The Node adapter owns the Pi model session, metering and tool forwarding.
+Repository tools run as UID 1000 inside the Haskell-owned guest.
+Model tools cannot use the private supervisor protocol or start another VM.
+The public CLI depends only on the DB-free shared package.
+
+PR reviews bind the project, repository, base/head revisions, service and telemetry window.
+Findings distinguish source evidence from production evidence.
+Source-only evaluations have no telemetry or wiki tools.
+The comparison runner keeps its scoring rubric outside model input.
+Every interpreter applies the caller's response validator before accepting a result.
+Failed calls and unknown costs remain explicit.
+
+A fix follows these steps:
+
+1. Admit a bounded reproduction against the pinned revision.
+2. Reproduce the issue before source edits become available.
+3. Freeze the admitted tests and retain their identities.
+4. Capture the candidate commit and artifacts through native host operations.
+5. Verify the exact candidate and regression artifacts.
+6. Run independent review in a distinct attempt bound to that candidate.
+7. Retain the explanation, media and package before publication.
+
+`VerifiedFix`, `ReviewedFix` and `ExplainedFix` are opaque proofs.
+Admission requires a nonblank bounded rationale.
+Host verification checks paths, sizes, digests and artifact identities.
+A model's claim that a command succeeded does not establish success.
+Wiki writes and publication use shared operation records and current application authority.
+Issue jobs retain their original requester, administrator ceiling and shared run.
+Slack activation grants no code-publication or deployment authority.
+
+A session checkpoint pairs the SDK transcript, VM snapshot, budgets and workflow phase.
+The worker saves its manifest before pruning old snapshots.
+Missing or conflicting retained state stops execution before another inference call.
+Recovery preserves the original run and attempt identities.
+Completed replay verifies the retained result without another inference call.
+Uncheckpointed host loss can fail closed instead of resuming transient edits.
+Uncertain external actions require operation-specific reconciliation.
+An operation claim does not establish universal exactly-once effects.
+
+The SDK closes before guest release, including suspension before checkout.
+Close acknowledgement, input EOF and process exit share the existing cleanup deadline.
+The process-group finalizer terminates remaining children and retains cleanup failures.
+Run evidence, media and protected downloads stay inside the conversation inspector.
+Wiki revisions retain the actual writing attempt and shared run.
+Usage distinguishes model calls, missing receipts, verifier checks, workspace allocations and retained media.
+Cost estimates remain separate from customer charges.
+
+## Pull request triggers and proof
+
+Each linked repository chooses when reviews run: **Ready pull requests** (the default), **Drafts and ready pull requests**, or **Only when asked**.
+In every mode, an owner, member or collaborator can comment `@monoscope review`, `@monoscope test` or `@monoscope prove it`.
+Text after the command is passed to the agent as an untrusted focus note.
+Monoscope reacts with 👀 when it queues the ask. An ask for a head that is already under review joins that review and records no new proof.
+The GitHub App must subscribe to `issue_comment` events and hold `pull_requests: write` to react.
+Automatic runs skip pull requests that change only documentation, tests or CI. An ask always reviews.
+
+`record_proof {claim, command}` replays one bash command under asciinema in fresh verifier VMs, on the base and the head.
+
+**Project reach.** Besides `query_telemetry` (logs, spans and metrics), review agents have `list_issues` and `list_monitors`, read-only and scoped to the review's mapped services, and `fetch_url` for public documentation. The host fetches the page (public `https://` only, the scrape-target SSRF guard, no redirects, 512 KB), so the guest never reaches the web for it.
+
+**Network.** Every guest (agent, proof, workspace build) can read package registries and reach nothing else: `sandbox.mjs` allows GET and HEAD to Debian apt, npm, PyPI, crates.io and rustup, the Go proxy, Hackage, Stackage snapshots and ghcup, Maven and RubyGems, sets a fixed User-Agent, and blocks internal ranges. Guest commands run as uid 1000, so a missing toolchain comes from a user-space installer (ghcup, rustup, npm, `pip --user`, `go install`) in a proof's setup, and a workspace build caches it in the checkpoint. GitHub reads (and git's upload-pack) are an accepted risk so git-pinned dependencies build, although a repository's traffic insights list visited paths, which pull request code could use to exfiltrate source.
+The host decodes each cast from the check log, renders a GIF with `agg` and an MP4 with `ffmpeg`, and stores them in `projects.pr_review_proofs`.
+Signed links at `/p/<project>/reviews/<review>/proofs/<file>` serve the media, so GitHub's image proxy can show the GIF without a session.
+A UI proof's browser recording is drawn inside a browser window, titled and addressed from the `page.tsv` the proof writes, and its preview is an animated WebP cut from that framed video.
+`plan_proofs {claims}` lists the claims before they are recorded. The review comment then updates in place as each goes from pending to running to recorded (`projects.pr_review_runs.proof_progress`), and the finished review replaces that comment. Progress updates are best effort and skipped when publication is not allowed.
+One recording can prove several planned claims (`record_proof`'s `covers`), so a review can check up to twelve. Anything a recording shows broken that the PR does not claim to change is reported as a "New issue found while testing" callout. The comment's footer asks "Did the proof get it right?"; its signed Yes and No links record `pr_review_runs.rating`.
+A saved proof setup is offered only while `.monoscope/PROOF.md` is unchanged since the revision it was recorded at.
+`make ship` retags the worker image and leaves the restart to a transient unit on the worker host, which waits until no review or workspace build is running (at most 50 minutes), so a deploy never kills a review.
+A claim graded `matches` or `differs` must cite a recorded proof key. The model cannot claim a recording that does not exist.
+The guest image needs `asciinema`, and a writable `/dev/shm` (mounted by `guest-init.sh`). The worker image needs `agg` and `ffmpeg`.
+
+**Clips.** The comment's preview of each side is an eight-second clip, not the whole recording. `record_proof` takes an optional `highlight`: text the command prints when the claimed behaviour shows. The clip starts a second before that output, or covers the recording's end when it never prints. Earlier output replays at once, so the clip opens on the full screen. A row under the terminal is a timeline of the whole recording, with the clip's section in blue and a dot at the current moment. The preview links to the full video.
+
+Repositories can add `.monoscope/PROOF.md`: free-form guidance on when to prove changes and how to start the app offline.
+The agent reads it from the base revision, so a pull request cannot rewrite its own rules.
+[Fast proofs, by stack](proof-strategies.md) covers how to make a proof start in seconds.
+Monoscope skills (`investigate`, `kql-reference`) can be mounted for the agent through `IMPACT_REVIEW_SKILLS`.
+
+## Sharing one host fairly
+
+Reviews, proofs and workspace builds can share a host with ingestion and the web server.
+
+- **Host slots:** every VM takes a lock-file slot under `IMPACT_REVIEW_VM_SLOT_DIR` (default `/tmp/monoscope-vm-slots`), shared by every process on the node. There are three pools, so nested VMs cannot deadlock: agents (a quarter of the cores), verifiers (2) and builds (1). `IMPACT_REVIEW_VM_SLOTS=agents,verifiers,builds` overrides the defaults. Under k3s, each node counts its own slots.
+- **Admission in the queue:** `claimRun` admits at most 2 reviews per project across nodes, and no more on a node than its agent slots; each lease records its node. Claims take turns under an advisory lock, so concurrent workers cannot overshoot. The rest wait in the job queue and retry every 15 s, so waiting never spends a review's 30-minute budget. A busy agent slot fails within 45 s; a check waits up to five minutes for a verifier slot, because a check that never ran still costs a proof attempt. Production runs `IMPACT_REVIEW_VM_SLOTS=8,4,1`.
+- **Check size:** check VMs are 4 vCPU and 6 GiB until one of a repository's checks runs out of memory (the guest's `oom_kill` count, since build tools report a killed compiler in their own exit codes). Its checks then run at 12 GiB from the next review (`projects.pr_review_environments.vm_shape`) and hold two verifier slots, acquired together. CPUs stay at 4 so warm workspaces serve both sizes.
+- **QEMU seccomp:** the worker image puts a `qemu-system-*` wrapper first on `PATH` that adds `-sandbox on` with obsolete, elevateprivileges, spawn and resourcecontrol denied.
+- **CPU priority:** sandbox bridges, their VMs, `agg` and `ffmpeg` run under `nice -n 19` (plus `ionice -c2 -n7` where it exists), so ingestion and web requests preempt a guest's compile.
+- **Charged attempts:** every `record_proof` attempt counts against the budget of three, failed ones included. It also spends the query budget. The count survives a resumed session, and stored proofs are capped per attempt.
+
+## Warm workspaces
+
+Every queued review also queues `PrepareReviewWorkspace` in `background_jobs_long`. That table has its own runner: one job at a time, with a 61-minute timeout just above the build's own hour. The main queue's 10-minute timeout is also its stale-lock threshold, so it cannot hold builds. The job makes the workspace checkpoint at the pull request's base available, outside any review's budget. A review waits while its base's build is queued or running, so its proofs run in the prepared workspace; a failed build releases it to run cold.
+
+- **One build per base:** a run records its pull request's base when it is queued. A review queues a build only when none is waiting for the same project, repository and base, and the build needs no GitHub fetch beyond a token.
+- **Cache, then storage, then build:** the job looks for the checkpoint on this host before any checkout. On a miss it restores the archived checkpoint from object storage when `IMPACT_REVIEW_WORKSPACE_REMOTE` names the remote configuration (the same file the maintenance configuration uses). The download holds no lock; only publication does. Otherwise it builds.
+- **Outcome:** the job logs how the checkpoint arrived: cached, restored, or built cold, warm, or cold after a failed warm start. The last is logged for attention, with the warm start's error, and a build also notes why a configured restore did not supply the checkpoint. Every job records its wall-time on `monoscope.impact_review.workspace.prepare.duration`, by `outcome` (`cached`, `restored`, `warm`, `cold`, `cold_after_warm`, `failed`), so its count by outcome is the warm-start rate.
+- **Fresh nodes:** archiving a checkpoint also writes the lineage's `latest-LINEAGE.json` to object storage. A build with no local ancestor restores that build first, so a new node's first build starts warm. A deploy mid-build kills the job, and its retry waits for the hour-long lock timeout.
+- **Warm starts:** a build at a new base starts from the repository's latest checkpoint (`latest-LINEAGE.json` under the project's workspaces). In the VM, `.git` is replaced with the host's checkout of the new base, because the build script could write the old one. Gitignored output (`target/`, `dist-newstyle/`, `node_modules/`) is kept, and the preparation script reruns, compiling incrementally. The result is stored under the exact key, and the same source fingerprint checks apply. If a warm start fails, the host forgets that checkpoint and retries cold.
+- **Cold starts:** only a repository's first build is cold. A tenant's concurrent pull requests share one checkpoint, each through its own copy-on-write overlay.
+- **Locking:** a build no longer holds the project lock while compiling. Only publication is locked, and a build that loses the race is discarded.
+
+## Proof recipes
+
+`record_proof` takes an optional `setup` script. It runs before the recording and is not recorded: build and start the app, migrate, seed, and wait for it. The proof fails if the setup moves the commit or changes a tracked file, so the recording always shows the revision under review. When a proof's head recording succeeds, the host stores that setup as the repository's recipe (`projects.pr_review_proof_recipes`). The next review's prompt carries it verbatim, and the agent passes it back unchanged. Each proof logs whether its setup was reused, changed or absent, which measures how deterministic proofs are.
+
+Setups use the guest's [proof kit](../impact-review-worker/proof-kit/README.md), the same for every repository: `proof-service start postgres` and other services installed on demand through mise, `proof-stub` for Auth0, WorkOS, Stripe and Firebase, and `proof-browser` for UI proofs and for `proof-browser smoke`, which checks each saved login in a real browser.
+
+## Prepare a project workspace
+
+Use a private request containing `projectId`, a credential-free `repository` and its exact `base` revision.
+Keep the trusted preparation script outside customer checkouts.
+Dependencies come from the pinned guest image, an explicit host-owned archive, or the package registries guests can read; preparation has no network credentials.
+
+```sh
+monoscope workspace prepare \
+  --request /private/baseline.json --checkout /private/checkout \
+  --script /private/prepare-project.sh --image /private/guest \
+  --cache /private/agent-cache --bridge /path/to/impact-review-worker/sandbox.mjs
+```
+
+Set `IMPACT_REVIEW_PREPARE_SCRIPT` and `IMPACT_REVIEW_CACHE_DIR` to those same inputs on the worker. The worker image sets both: `impact-review-worker/prepare.sh` builds every repository the same way, Monoscope's included: the toolchains it pins through mise, every lockfile's packages, cabal, Cargo, Go and Python, so a stack it cannot build simply starts cold. Workspace builds and checks run in 4-CPU, 6 GB VMs, so the worker image sets `IMPACT_REVIEW_VM_SLOTS=4,2,1` (about 22 GB of VMs) and its container gets 32 GB.
+For explicit dependencies, add `--dependencies /private/dependencies.tar` and set `IMPACT_REVIEW_DEPENDENCY_ARCHIVE`.
+A configured archive requires a matching prepared workspace; a miss stops before inference.
+Checkpoint identity binds the project, repository, base, image, script and dependency bytes.
+The loader checks the disk digest and uses a private copy-on-write overlay.
+Running processes and watchers do not survive disk-only checkpoints.
+
+## Native checkpoint archive and restore
+
+`monoscope workspace archive` and `monoscope workspace restore` use the existing Haskell MinIO SDK. Supply the same `--request`, `--cache`, `--image`, `--bridge`, `--script` and optional `--dependencies` arguments as workspace preparation, plus `--remote /etc/monoscope/workspace-store.json`. This is an operator interface; the agent receives no storage credentials or remote-storage tool. Existing jobs do not automatically archive or restore a cache miss yet.
+
+The private JSON configuration requires `endpoint`, `bucket`, `region`, `accessKey`, `secretKey`, and `maxBytes`. Use an explicit endpoint on your servers and an existing private bucket. `maxBytes` limits one checkpoint's logical size; it is not a total disk quota. For example:
+
+```json
+{
+  "endpoint": "https://minio.internal:9000",
+  "bucket": "monoscope-private",
+  "region": "us-east-1",
+  "accessKey": "REPLACE_WITH_HOST_CREDENTIAL",
+  "secretKey": "REPLACE_WITH_HOST_SECRET",
+  "maxBytes": 536870912
+}
+```
+
+Keep this file outside repositories with mode `0600`. Endpoint user info, query strings and fragments are rejected; TLS verification remains enabled. The CLI reads bounded regular files and never sends this configuration to Gondolin. It does not create a bucket or select a managed endpoint.
+
+Objects use `agent-workspaces/v1/PROJECT/IDENTITY/`. The identity includes repository, pinned base and image build, preparation-script digest, and optional dependency archive digest/size. Archive verifies the local entry, streams the disk to `DISK_SHA256.qcow2`, checks the stored size, then publishes the digest-associated `DISK_SHA256.json` manifest followed by `manifest.json`. A request with `expectedCheckpoint` restores through its digest manifest, independently of the latest pointer. The disk hash is not an S3 ETag.
+
+Restore verifies bounded metadata and the exact identity before downloading. It enforces both the configured size limit and declared byte count, checks SHA-256, inspects the checkpoint's image ID, and normalizes the manifest's image directory to the current host. It publishes a synced local directory only after these checks pass. Failure removes temporary restore files. A valid local hit avoids remote transfer; a corrupt local entry fails closed. The pinned base image must already be available on the destination host. No guest RAM, process or watcher state is restored.
+
+Transfers retain private project-scoped records in `CACHE/PROJECT/transfers/`. Each records identity, direction, start time, and started/completed/failed outcome. Completion includes checkpoint bytes/digest and elapsed time; failed or interrupted transfers have unknown transferred bytes. All are explicitly unpriced. These records are not yet ingested into customer usage summaries and do not establish storage byte-time, total network traffic or charges. SIGKILL can leave a started record and temporary files; orphan reconciliation and automatic cleanup remain pending. Remote blob/multipart retention is also not configured by this command.
+
+## Native checkpoint eviction
+
+Run `monoscope workspace prune --request /private/prune.json --cache /srv/monoscope/cache --remote /etc/monoscope/workspace-store.json`. The request is `{"projectId":"PROJECT_UUID","maxBytes":536870912}`; zero is allowed when all idle archived entries should be considered. This is an explicit operator command, not an automatic job scheduler or an agent tool.
+
+The budget covers that project's `workspaces/` and `leases/` trees. Counts come from native `du -sk`, using allocated KiB converted to bytes and deduplicating hard links across those trees. Filesystem compression/cloning can affect reported allocation. This does not measure total server free space, Git mirrors, shared toolchain images, journals or billable storage byte-time. The remote configuration's `maxBytes` remains a separate per-checkpoint transfer limit.
+
+The pruner visits entries by `last-used.json`; successful native lookups refresh this separate marker. Legacy entries without a marker use manifest creation time. Manifest and disk fingerprints stay unchanged. Before eviction, Haskell checks the owned directory's names, manifest identity, directory key and disk digest. The matching per-digest S3 manifest must have the same identity, hash and size, and a bounded streamed read must hash to that digest. A same-size corrupted remote object cannot authorize local deletion. Invalid, unarchived or unavailable entries remain local.
+
+Live immutable lease references pin their canonical entry. Lookup, lease acquisition, lease cleanup, archive, restore and prune share a project lock, so eviction cannot race a new reference. The lock is released while the borrower uses its lease; pruning holds it during remote verification. That verification can delay cache operations for this project. Other projects have independent locks. Safe entries retire through a private temporary directory before removal; ordinary exceptions clean it up.
+
+The JSON report includes `beforeBytes`, `afterBytes`, `leaseBytes`, `targetBytes`, typed entry outcomes and unrecognized names. If retained entries or lease allocation leave the cache above target, the command prints the report and exits unsuccessfully. It does not claim the budget was met or delete active/unverified state to force it. Unknown names, directory symlinks, unexpected entry contents, other projects, Git mirrors and toolchain images are preserved.
+
+Restore and eviction stages hold a native file lock beside their journal for their entire lifetime, including cleanup. Maintenance reports a locked stage as pinned; process exit releases that ownership. Stages without a regular lock sidecar remain local because their ownership is unverified. Persistent `.json.lock` files are metadata, not journals.
+
+Private journals in `CACHE/PROJECT/prunes/` retain started, running and finished states, the partial/final report and elapsed time. Elapsed time includes the initial inventory; a journal starts before scanning entries. A stopped run can leave an incomplete journal. Resource costs remain unpriced, and these maintenance records are not yet customer usage or charges. SIGKILL can also leave `.prepare-*`, `.restore-*`, `.evict-*` or lease directories. They remain visible in allocated usage; safe orphan reconciliation, remote retention and automatic admission control remain unfinished. Host maintenance below automates verified archive and eviction.
+
+### Automatic host cache maintenance
+
+Set `IMPACT_REVIEW_WORKSPACE_MAINTENANCE` to a local JSON configuration file:
+
+```json
+{"cacheDir":"/var/lib/monoscope/cache","remote":"/var/lib/monoscope/workspace-remote.json","maxBytes":128849018880}
+```
+
+`remote` is the same file `IMPACT_REVIEW_WORKSPACE_REMOTE` names: `{"endpoint","bucket","region","accessKey","secretKey","maxBytes"}`, where `maxBytes` caps one checkpoint upload, not the bucket. Keep both files in the worker's data volume, owned by its `monoscope` user and mode 0600. The server starts a local maintenance fiber only when this setting exists. Each configured application instance, including consumer-only instances, checks its own configured cache on startup and every five minutes after a pass ends. A cache-root file lock serializes instances sharing that directory. This uses the existing Haskell workspace effect; no JavaScript service or managed scheduler is involved. Run the same pass manually with `monoscope workspace maintain --config /etc/monoscope/workspace-maintenance.json`.
+
+The host budget measures allocated bytes across the entire cache root with native `du -sk`, including Gondolin's own `gondolin/` cache of guest images. Imported images remain in the SDK store. An image may still serve pending VM creation or a retained checkpoint after all VMs exit. Resolution never evicts another build. The budget must account for retained image builds; maintenance preserves them and can remain over budget after pruning all eligible checkpoints. Automatic image reclamation is not implemented. When the root exceeds its budget, maintenance visits the largest project allocations first, then uses the existing per-project LRU order. Active immutable lease links remain pinned. A missing or invalid remote copy causes a valid idle checkpoint to be uploaded through the existing transfer journal. The pruner streams and verifies the stored SHA-256 before removing the local checkpoint. Existing valid remote copies avoid another upload. Restore keeps the existing disk-checkpoint contract; running processes and RAM are not restored.
+
+Unknown entries, invalid checkpoints, unavailable archives and active leases remain local. Their bytes still count toward the host budget. Unknown project directories are reported and preserved. Maintenance returns the final allocation, per-project reports and failures; the CLI exits unsuccessfully and the server logs attention when the budget is unmet or a project pass fails. Passes under budget avoid creating per-project prune journals or transferring checkpoints.
+
+This is a periodic reclamation budget, not an allocation quota: active workloads can grow between passes. Maintenance never deletes from object storage; a bucket lifecycle rule bounds it (production expires `agent-workspaces/` after 30 days). An expired checkpoint costs a cold build on nodes without it, and a pass that prunes re-uploads it first. SIGKILL lease/VM orphan reconciliation remains separate work. Transfer and prune records retain explicit unpriced status; customer billing ingestion and storage byte-time pricing remain unfinished.
+
+### Recover interrupted checkpoint staging
+
+New restore and eviction operations write a private project-scoped record under `stages/` before creating scratch data. The record binds a UUID directory to its operation, identity, phase and timestamps. Recovery runs before budget eviction, including when the cache is under budget, and skips projects whose native lock is busy.
+
+Only registered restore and eviction directories are eligible. Recovery preserves unknown names, symlinks, hard links, invalid metadata and mismatched project identities. Partial downloads can be discarded after the native writer releases the project lock. Completed staged checkpoints and interrupted evictions require a fresh streamed SHA-256 check of the archived bytes before deletion. A durable reclaiming phase supports retry after a crash during deletion. Records retain unpriced status.
+
+Unregistered legacy scratch directories, preparation directories and leases remain protected. This does not recover orphaned VMs or establish allocation admission. Gondolin 0.13.0's installed `vm/core.js` stops the VM before materializing a checkpoint; the restore bridge only reads checkpoint metadata. Preparation and lease recovery still need their own lifetime proof.
+
+## Optional Linux agent image
+
+`Dockerfile` has an `impact-worker` target for an agent-enabled server. The default `production` target retains the ordinary server runtime. The worker adds the native CLI, Node 24, locked Pi/Gondolin modules, bundled skills, QEMU, Git, FFmpeg, Graphviz and a checksum-verified GitHub CLI 2.103.0 with attachment support. Research runners, build commands, host `node_modules`, guest images and local research artifacts are excluded from that runtime.
+
+Generate production images on this Mac with OrbStack and Rosetta AMD64 emulation.
+Use the local `orbstack` Docker context and `monoscope-local-amd64` builder.
+Inspect their endpoints before building; the socket must be local to this Mac.
+Do not use an SSH builder, production server or GitHub runner for image generation.
+The [local CI reference](local-ci.md) defines builder setup and final signoff.
+
+The optional worker target can be built locally after implementation and focused verification:
+
+```sh
+DOCKER_CONTEXT=orbstack docker buildx build --builder monoscope-local-amd64 \
+  --platform linux/amd64 --target impact-worker --load \
+  -t monoscope-impact-worker:local .
+```
+
+This command builds a local image; it does not authorize deployment.
+Production deployment requires a merged, verified commit and separate authorization.
+
+The CLI wrapper clears the server's `GHCRTS` before executing the separate binary. Image builds run the CLI as `monoscope` with the server profiling environment still set, import the actual adapter modules, check bundled skill paths, and check GitHub attachment support. These are packaging checks; upload authorization still depends on a suitable credential and the native publication gates.
+
+On a Linux host, grant only the KVM device and its numeric group, mount an explicit immutable guest directory read-only, and retain the private data volume:
+
+```sh
+docker run --rm --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+  --env-file /secure/worker.env -e CONSUMER_ONLY=False \
+  -e IMPACT_REVIEW_GUEST_IMAGE=/guest \
+  --mount type=bind,src=/srv/monoscope/guest,dst=/guest,readonly \
+  --mount type=bind,src=/srv/monoscope/guest.prev,dst=/guest.prev,readonly \
+  --mount type=volume,src=monoscope-agent-data,dst=/var/lib/monoscope \
+  monoscope-impact-worker:local
+```
+
+The environment file supplies the existing application database, storage and model configuration. Credentials remain runtime inputs. The image's private cache and receipt defaults are `/var/lib/monoscope/cache` and `/var/lib/monoscope/usage`; Gondolin's cache shares that data volume. Bind mounts must permit the image's `monoscope` user to write these directories. Configure host maintenance separately with the existing maintenance JSON; unregistered SDK/image cache data remains protected and can leave the soft budget unmet.
+
+### Production worker deploys
+
+Production runs the worker as the `monoscope-impact-worker` systemd unit on the KVM host, from `ghcr.io/monoscope-tech/monoscope-impact-worker:current`. CapRover never rolls it, so the host follows production itself:
+
+- Every Mac image build (`make deploy-image`, `make image-follow`, `make land`, `make ship`) also produces the worker image for that tree, tagged `tree-<tree>`. `release.sh worker` fingerprints only what the worker runs (`WORKER_PATHS`: Haskell sources, CLI, proto, cabal files, `Dockerfile`, `impact-review-worker/`, and the base images). A merge that changes none of those, such as a frontend, test, doc or CI change, is retagged onto the existing image in seconds instead of rebuilt.
+- `monoscope-worker-follow.timer` runs `scripts/ci/worker-follow.sh` every 2 minutes. It reads the source tree of the image CapRover runs and pulls that tree's worker image. If the image's `io.monoscope.worker-inputs` differs from the running worker's, it swaps `:current` and restarts once no review is running, waiting at most 50 minutes. Equal inputs mean no restart. A deploy through CI therefore reaches the worker without CI having any access to the host.
+- `make worker-follow-install` installs or updates the timer (once per host). `make deploy-worker` builds the worker image for `HEAD` and runs the follower immediately.
+
+Run regular server mode because `CONSUMER_ONLY=True` skips odd-jobs. Dedicated job routing remains a follow-up. The runtime receives no Docker socket. Guest creation is a trusted operator build step; repository agents use the offline VM and approved tools.
+
+**Refreshing the guest.** `make deploy-worker` fingerprints the files that define the browser guest's toolchains and dependencies (`GUEST_INPUTS` in `scripts/ci/ci.sh`: the cabal files behind its seed store, `Dockerfile.browser`, `build-guest.mjs`, `proof-kit/`). When that differs from `/srv/monoscope/guest.inputs`, the worker rebuilds the guest in the transient unit `monoscope-guest-rebuild`, swaps it in as `/srv/monoscope/guest`, keeps the old one as `guest.prev` (mounted at `/guest.prev`, so runs pinned to the old build still resolve it), and restarts once no review runs. `guest.inputs` is written only after a swap, so a failed build retries on every deploy: read `journalctl -u monoscope-guest-rebuild`. Checkpoints are keyed by guest build, so each repository's next workspace build after a swap is cold. A bare minimal guest supports shell investigation; repositories needing GHC, Node or the Monoscope CLI need a prepared dependency profile.
+
+Current verification and limits are recorded in the [consolidated review](reviews/2026-11-01-agent-cross-module-review.md). Building this target does not deploy it.

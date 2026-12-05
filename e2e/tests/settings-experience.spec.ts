@@ -100,24 +100,27 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
     await page.context().addCookies([{ name: 'monoscope_session', value: sid, url: baseURL! }, { name: 'theme', value: theme, url: baseURL! }]);
     await page.setViewportSize({ width: 320, height: 800 });
     await page.goto(`/p/${pid}/byob_s3`);
-    await expect(page.locator('#secretKey')).toHaveValue('fixture-secret');
-    await page.locator('#secretKey').fill('rejected-secret');
+    // The saved secret is never rendered; a blank field keeps it.
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.getByText('Leave blank to keep the saved key.')).toBeVisible();
+    await expect(page.locator('#accessKey')).toHaveValue('fixture-access');
     await page.locator('#bucket').fill('INVALID_bucket');
     await page.getByRole('button', { name: 'Validate & Save', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('The saved connection is unchanged.');
     await expect(page.locator('#connectedInd')).toHaveText('Connected');
-    await expect(page.locator('#secretKey')).toHaveValue('rejected-secret');
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.locator('#bucket')).toHaveValue('INVALID_bucket');
     await expect(page.locator('#storage-connection-content')).toHaveCount(1);
-    expect(sql(`SELECT s3_bucket->>'bucket' FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('fixture-bucket');
+    expect(sql(`SELECT s3_bucket->>'bucket', s3_bucket->>'secretKey' FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('fixture-bucket|fixture-secret');
     await page.screenshot({ path: testInfo.outputPath('storage-rejected-replacement.png'), fullPage: true });
-    await page.locator('label[for="remove-modal"]').first().click();
+    await page.locator('#remove-modal-trigger').click();
     await page.getByRole('button', { name: 'Remove bucket', exact: true }).click();
     await expect(page.locator('#connectedInd')).toHaveText('Not connected');
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page.locator('#secretKey')).toHaveValue('');
     await expect(page.locator('#accessKey')).toHaveValue('');
     await expect(page.locator('#bucket')).toHaveValue('');
-    await expect(page.locator('label[for="remove-modal"]')).toHaveCount(0);
+    await expect(page.locator('#remove-modal-trigger')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Validate & Save', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Dismiss notification', exact: true }).click();
     await page.locator('#accessKey').fill('replacement-access');
@@ -128,7 +131,8 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
       page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith(`/p/${pid}/byob_s3`)),
       page.getByRole('button', { name: 'Validate & Save', exact: true }).click(),
     ]);
-    await expect(page.locator('#secretKey')).toHaveValue('replacement-secret');
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.locator('#accessKey')).toHaveValue('replacement-access');
     await expect(page.locator('#connectedInd')).toHaveText('Not connected');
     await expect(page.getByRole('alert')).toContainText('valid bucket name');
     expect(sql(`SELECT s3_bucket IS NULL FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('t');
@@ -137,7 +141,7 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
          UPDATE projects.project_members SET permission = 'view' WHERE project_id = '${pid}' AND user_id = '${uid}';`);
     await page.reload();
     await expect(page.getByText('fixture-bucket', { exact: true })).toBeVisible();
-    await expect(page.locator('#accessKey, #secretKey, label[for="remove-modal"]')).toHaveCount(0);
+    await expect(page.locator('#accessKey, #secretKey, #remove-modal-trigger')).toHaveCount(0);
     expect(await page.content()).not.toContain('fixture-secret');
     expect((await page.request.delete(`/p/${pid}/byob_s3`)).status()).toBe(403);
     expect((await page.request.post(`/p/${pid}/byob_s3`, { form: { accessKey: 'fixture', secretKey: 'fixture', region: 'us-east-1', bucket: 'INVALID_bucket', endpointUrl: '' } })).status()).toBe(403);
@@ -154,6 +158,7 @@ test('notification settings remain clean until the user changes a value', async 
   await page.locator('#include-user-identity-in-alerts').click();
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
   await page.reload();
+  await expect.poll(() => page.locator('#emails_input').evaluate(element => Boolean((element as any)._tagifyInstance))).toBe(true);
   await page.waitForLoadState('networkidle');
   await page.locator('#notifsForm .tagify__tag__removeBtn').first().click();
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
@@ -163,13 +168,15 @@ test('plan comparison stays usable on a narrow screen', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto(`${project}/manage_billing`);
   await page.getByText('Change plan', { exact: true }).click();
-  const box = page.locator('#pricing-modal + .modal .modal-box');
+  const box = page.locator('#pricing-modal .modal-box');
   await expect(box).toBeVisible();
   await expect(box.getByRole('slider', { name: 'Total events', exact: true })).toBeVisible();
   await expect.poll(() => box.evaluate(element => {
     const bounds = element.getBoundingClientRect();
     return bounds.left >= 0 && bounds.right <= innerWidth && element.scrollWidth <= element.clientWidth;
   })).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(box).toBeHidden();
 });
 
 test('Prometheus target form fits a narrow screen with advanced fields open', async ({ page }) => {

@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { DEMO_PROJECT, sql } from "./helpers";
+import { DEMO_PROJECT, mirrorToTf, sql } from "./helpers";
 
 const CONTAINER = "e2e-duplicate-container";
 const CLUSTER = "8b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
@@ -17,6 +17,7 @@ test.beforeAll(() => {
   INSERT INTO otel_metrics (project_id,id,series_id,timestamp,metric_name,metric_type,value,resource___k8s___container___name,resource___k8s___pod___name,resource___k8s___namespace___name,resource)
   VALUES ('${DEMO_PROJECT}',gen_random_uuid(),'e2e-container-${index}','2024-12-31T23:59:00Z','container.cpu.usage','GAUGE',${index + 1},'${CONTAINER}','${pod}','${namespace}',
     '${JSON.stringify({ k8s: { container: { name: CONTAINER }, pod: { name: pod }, namespace: { name: namespace }, cluster: { uid: cluster }, node: { name: node } } })}');`).join(""));
+  mirrorToTf("otel_metrics", `project_id='${DEMO_PROJECT}' AND resource->'k8s'->'container'->>'name'='${CONTAINER}'`);
 });
 test.afterAll(() => {
   if (process.env.E2E_BASE_URL) sql(cleanup);
@@ -61,7 +62,7 @@ test("navbar refresh menu applies Off and interval options", async ({ page }) =>
   }
 });
 
-for (const width of [390, 1280, 1920]) {
+for (const width of [390, 1280, 1440, 1920]) {
   test(`duplicate containers expose their identity before opening a drawer at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(`/p/${DEMO_PROJECT}/infrastructure/containers?from=2024-12-31T23:00:00Z&to=2025-01-01T00:00:00Z`, { waitUntil: "domcontentloaded" });
@@ -76,10 +77,24 @@ for (const width of [390, 1280, 1920]) {
         return value ? value.getClientRects().length > 0 : null;
       });
     }));
-    expect(visible).toEqual(Array(identities.length * 4).fill(width < 1536));
+    // The Node column takes over at 1400px; Pod, Namespace and Cluster columns only at 1800px.
+    expect(visible).toEqual(Array.from({ length: identities.length }, () => [width < 1800, width < 1800, width < 1800, width < 1400]).flat());
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });
 }
+
+test("the container name stays pinned while a wide table scrolls", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`/p/${DEMO_PROJECT}/infrastructure/containers?from=2024-12-31T23:00:00Z&to=2025-01-01T00:00:00Z`, { waitUntil: "domcontentloaded" });
+  await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
+  const grid = page.locator("#containersForm_grid");
+  const name = page.locator(`tr[role="button"][data-hx-get*="container=${CONTAINER}"]`).first().locator("td").first();
+  await grid.evaluate(element => { element.style.width = "360px"; });
+  expect(await grid.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  const before = (await name.boundingBox())!.x;
+  await grid.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+  expect((await name.boundingBox())!.x).toBe(before);
+});
 
 test("a Kubernetes namespace drilldown keeps containers within its cluster", async ({ page }) => {
   await page.goto(`/p/${DEMO_PROJECT}/infrastructure/kubernetes?resource=namespaces&from=2024-12-31T23:00:00Z&to=2025-01-01T00:00:00Z`, { waitUntil: "domcontentloaded" });
@@ -203,6 +218,8 @@ test("mobile container search remains reachable and preserves drawer identity", 
   const cpu = rows.filter({ hasText: "Node / host: identity-node-b" }).locator("td").nth(4).locator("span");
   await expect(cpu).toHaveText("4.000");
   await expect(cpu).toBeInViewport({ ratio: 0.95 });
+  // The active tab names the page on a phone; a title squeezed beside the tabs read "I…".
+  await expect(page.locator("#pageTitleText")).toBeHidden();
   const search = page.getByPlaceholder("Search containers", { exact: true });
   await expect(search).toBeVisible();
   expect(await search.evaluate(input => parseFloat(getComputedStyle(input).fontSize))).toBeGreaterThanOrEqual(16);
@@ -238,6 +255,7 @@ for (const width of [390, 1280]) {
     sql(cleanup + [["container.cpu.usage", 4], ["k8s.container.ready", 1]].map(([metric, value]) => `
       INSERT INTO otel_metrics (project_id,id,series_id,timestamp,metric_name,metric_type,value,resource___k8s___container___name,resource___k8s___pod___name,resource___k8s___namespace___name,resource)
       VALUES ('${DEMO_PROJECT}',gen_random_uuid(),'e2e-collector-${metric}','2024-12-31T23:59:00Z','${metric}','GAUGE',${value},'${name}','monoscope-agent-opentelemetry-collector-agent-2d4kw','default','${resource}');`).join(""));
+    mirrorToTf("otel_metrics", `project_id='${DEMO_PROJECT}' AND resource->'k8s'->'cluster'->>'uid'='${cluster}' AND resource->'k8s'->'container'->>'name'='${name}'`);
     try {
       await page.setViewportSize({ width, height: 900 });
       await page.goto(`/p/${DEMO_PROJECT}/infrastructure/containers?cluster=${cluster}&from=2024-12-31T23:00:00Z&to=2025-01-01T00:01:00Z`, { waitUntil: "domcontentloaded" });

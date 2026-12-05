@@ -34,6 +34,8 @@ const replayers: any[] = [];
 vi.mock('@rrweb/replay', () => {
   class FakeReplayer {
     added: any[] = [];
+    destroyed = false;
+    position = 0;
     constructor(
       public initial: any[],
       public opts: any
@@ -50,11 +52,11 @@ vi.mock('@rrweb/replay', () => {
       return { startTime: 0, endTime: n * 1000, totalTime: n * 1000 };
     }
     getCurrentTime() {
-      return 0;
+      return this.position;
     }
-    play() {}
-    pause() {}
-    destroy() {}
+    play(time = 0) { this.position = time; }
+    pause(time?: number) { if (time !== undefined) this.position = time; }
+    destroy() { this.destroyed = true; }
     setConfig() {}
     get iframe() {
       return document.createElement('iframe');
@@ -94,6 +96,8 @@ describe('session-replay progressive shard loading', () => {
   });
   afterEach(() => {
     document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -122,16 +126,16 @@ describe('session-replay progressive shard loading', () => {
 
   // 390px RUM workspace: the toolbar wrapped "Speed 1×"/"Skip idle" onto two lines and a
   // fixed 550px frame letterboxed a 1117x927 recording. Inline embeds fit the frame to the
-  // recording's aspect and collapse toolbar labels to 44px-wide icon targets.
+  // recording's aspect and collapse toolbar labels to compact icon targets.
   test.each([
     [390, true, 324],
-    [1440, false, window.innerHeight - 220], // viewport-clamped, not letterboxed
+    [1440, false, window.innerHeight - 228], // viewport-clamped, not letterboxed
   ])('at %ipx fullWidth compact=%s frame height %i', async (width, compact, frameH) => {
     const el = await mountPlayer({ fullWidth: 'true', getBoundingClientRect: () => ({ width }) });
     await el.updateComplete;
     const skip = el.querySelector('button[aria-label="Skip idle"]');
     expect(skip.textContent.includes('Skip idle')).toBe(!compact);
-    expect(skip.classList.contains('min-w-11')).toBe(compact);
+    expect(skip.classList.contains('min-w-9')).toBe(compact);
     expect(el.querySelector('#playerWrapper').style.height).toBe(`${frameH}px`);
   });
 
@@ -177,7 +181,7 @@ describe('session-replay progressive shard loading', () => {
 
     const el = await mountPlayer();
     el.fetchNewSessionData('sess-1');
-    await until(() => el.loadedSegments === 3);
+    await until(() => replayers[0]?.added.length === 3);
 
     // Manifest is requested first; then the three shards, strictly in order.
     expect(calls[0]).toContain('/p/proj-1/replay_session/sess-1/manifest');
@@ -224,10 +228,10 @@ describe('session-replay progressive shard loading', () => {
     // started with both events and nothing was left to stream.
     expect(replayers[0].initial.length).toBe(2);
     expect(replayers[0].added.length).toBe(0);
-    expect(el.loadedSegments).toBe(2);
+    expect(calls.filter(url => url.includes('/shard?key='))).toHaveLength(2);
   });
 
-  test('resumes when a later shard streams in after reaching the end of loaded shards (no premature finish)', async () => {
+  test.each([false, true])('a later shard clears the loaded boundary and preserves pause=%s', async paused => {
     const manifest = {
       meta: null,
       errorMsg: null,
@@ -242,15 +246,14 @@ describe('session-replay progressive shard loading', () => {
     await until(() => replayers.length === 1);
 
     // Simulate playback having hit the end of the initially-loaded shard.
-    el.finished = true;
-    el.paused = false;
-    el.currentTime = 0;
-    const playSpy = vi.spyOn(el, 'play').mockImplementation(() => {});
+    el.goTo(el.metaData.totalTime, paused);
+    const playSpy = vi.spyOn(el, 'play');
     // A later shard arrives (as prefetch would deliver it).
-    el.appendEvents([ev(50), ev(51)]);
+    await el.appendEvents([ev(50), ev(51)]);
 
     expect(el.finished).toBe(false); // no longer "ended" — more content exists
-    expect(playSpy).toHaveBeenCalled(); // playback resumed rather than stopping at the boundary
+    expect(playSpy).toHaveBeenCalledTimes(paused ? 0 : 1);
+    expect(el.paused).toBe(paused);
   });
 
   test('a failing shard is skipped after retries; the rest still load and partialLoad is flagged', async () => {
@@ -271,7 +274,7 @@ describe('session-replay progressive shard loading', () => {
     });
     const el = await mountPlayer();
     el.fetchNewSessionData('s3');
-    await until(() => el.loadedSegments === 3, 6000);
+    await until(() => replayers[0]?.added.some((event: any) => event.timestamp === 3), 6000);
 
     expect(el.partialLoad).toBe(true); // the failure was surfaced, not silently swallowed
     // shard-3 still loaded despite shard-2 failing — the tail wasn't truncated.
@@ -303,5 +306,193 @@ describe('session-replay progressive shard loading', () => {
     expect(calls[0]).toContain('/share/r/abc/replay_session/sess-9');
     expect(replayers[0].initial.length).toBe(3);
     expect(el.userEmail).toBe('shared@x');
+  });
+
+  test.each(['manifest', 'share'])('%s: selecting another session during loading replaces the pending load', async mode => {
+    let reply!: (body: unknown) => void;
+    let requests = 0;
+    globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200,
+      json: () => ++requests === 1 ? new Promise(resolve => { reply = resolve; })
+        : Promise.resolve(mode === 'share' ? { events: [ev(20), ev(21)], userEmail: 'new@example.com' }
+          : { segments: [], errorMsg: 'new recording unavailable', meta: { userEmail: 'new@example.com' } }),
+    })) as any;
+    const el = await mountPlayer(mode === 'share' ? { sessionUrl: '/shared/session' } : {});
+    el.fetchNewSessionData('old');
+    await until(() => !!reply);
+    el.fetchNewSessionData('new');
+    expect(el.currentSessionId).toBe('new');
+    expect((globalThis.fetch as any).mock.calls[0][1].signal.aborted).toBe(true);
+    await until(() => !el.isLoading);
+    reply(mode === 'share' ? { events: [ev(1), ev(2)], userEmail: 'old@example.com' }
+      : { segments: [], errorMsg: 'obsolete error', meta: { userEmail: 'old@example.com' } });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(el.userEmail).toBe('new@example.com');
+    expect(el.loadError).not.toBe('obsolete error');
+    expect(replayers).toHaveLength(mode === 'share' ? 1 : 0);
+  });
+
+  test.each(['close', 'disconnect'])('%s invalidates a pending replay and allows the same session to load again', async stop => {
+    let reply!: (body: unknown) => void;
+    let requests = 0;
+    globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200,
+      json: () => ++requests === 1 ? new Promise(resolve => { reply = resolve; })
+        : Promise.resolve({ events: [ev(20), ev(21)], userEmail: 'new@example.com' }),
+    })) as any;
+    const el = await mountPlayer({ sessionUrl: '/shared/session', containerId: 'replay-host' });
+    el.fetchNewSessionData('same');
+    await until(() => !!reply);
+    if (stop === 'close') el.closePlayerWindow();
+    else el.remove();
+    expect(el.isLoading).toBe(false);
+    expect((globalThis.fetch as any).mock.calls[0][1].signal.aborted).toBe(true);
+    if (stop === 'disconnect') document.body.appendChild(el);
+    el.fetchNewSessionData('same');
+    await until(() => replayers.length === 1);
+    reply({ events: [ev(1), ev(2)], userEmail: 'obsolete@example.com' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replayers).toHaveLength(1);
+    expect(el.userEmail).toBe('new@example.com');
+  });
+
+  test('reloading the same session rejects the old streamed shard and its progress update', async () => {
+    let reply!: (response: unknown) => void;
+    let tails = 0;
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.includes('/manifest')) return { ok: true, json: async () => ({ segments: [{ key: 'initial' }, { key: 'tail' }] }) };
+      if (url.includes('initial')) return { ok: true, json: async () => [ev(1), ev(2)] };
+      if (++tails === 1) return new Promise(resolve => { reply = resolve; });
+      return { ok: true, json: async () => [ev(20)] };
+    }) as any;
+    const el = await mountPlayer();
+    el.fetchNewSessionData('same');
+    await until(() => !!reply);
+    const old = replayers[0];
+    el.fetchNewSessionData('same');
+    await until(() => replayers.length === 2 && el.loadState.session.source.loaded === 2);
+    reply({ ok: true, json: async () => [ev(999)] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(old.destroyed).toBe(true);
+    old.opts.plugins[0].handler({ type: 6, timestamp: 999, data: { plugin: 'rrweb/console@1' } });
+    expect(el.currentEventTime).not.toBe(999);
+    expect(replayers[1].added.map((event: any) => event.timestamp)).toEqual([20]);
+    expect(el.loadState.session.source.loaded).toBe(2);
+  });
+
+  test('changing playback speed preserves a user pause', async () => {
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ events: [ev(1), ev(2)] }) })) as any;
+    const el = await mountPlayer({ sessionUrl: '/shared/session' });
+    el.fetchNewSessionData('s');
+    await until(() => replayers.length === 1);
+    await el.updateComplete;
+    el.querySelector('button[aria-label="Pause"]').click();
+    await el.updateComplete;
+    const play = vi.spyOn(replayers[0], 'play');
+    el.playSpeed = 2;
+    await el.updateComplete;
+    expect(play).not.toHaveBeenCalled();
+    expect(el.querySelector('button[aria-label="Play"]')).not.toBeNull();
+  });
+
+  test('disconnect after a morph removed the main player still releases its preview and key listener', async () => {
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ events: [ev(1), ev(2)] }) })) as any;
+    const el = await mountPlayer({ sessionUrl: '/shared/session' });
+    el.fetchNewSessionData('s');
+    await until(() => replayers.length === 1);
+    el.handleTrickPlay(new MouseEvent('mouseover', { clientX: 20 }));
+    vi.spyOn(replayers[0], 'destroy').mockImplementation(() => { throw new DOMException('not a child', 'NotFoundError'); });
+    const destroyPreview = vi.spyOn(replayers[1], 'destroy');
+    const removed = vi.spyOn(document, 'removeEventListener');
+    el.remove();
+    expect(destroyPreview).toHaveBeenCalledOnce();
+    expect(removed).toHaveBeenCalledWith('keydown', expect.any(Function));
+  });
+
+  test('closing during shard retry cancels the delay and prevents another request', async () => {
+    vi.useFakeTimers();
+    let resize!: ResizeObserverCallback;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.includes('/manifest')) return { ok: true, json: async () => ({ segments: [{ key: 'initial' }, { key: 'tail' }] }) };
+      if (url.includes('initial')) return { ok: true, json: async () => [ev(1), ev(2)] };
+      throw new Error('offline');
+    }) as any;
+    const el = await mountPlayer({ containerId: 'replay-host' });
+    el.fetchNewSessionData('s');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    el.closePlayerWindow();
+    expect(vi.getTimerCount()).toBe(0);
+    resize([{ contentRect: { width: 400, height: 400 } }] as ResizeObserverEntry[], {} as ResizeObserver);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    expect(el.loadError).toBeNull();
+  });
+
+  test('preview timers belong to their player and cannot destroy a replacement preview', async () => {
+    vi.useFakeTimers();
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ events: [ev(1), ev(2)] }) })) as any;
+    const el = await mountPlayer({ sessionUrl: '/shared/session' });
+    el.fetchNewSessionData('s');
+    await vi.advanceTimersByTimeAsync(0);
+    const hover = () => el.handleTrickPlay(new MouseEvent('mouseover', { clientX: 20 }));
+    hover();
+    const preview = replayers[1];
+    el.retirePreview();
+    hover();
+    expect(replayers).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(preview.destroyed).toBe(false);
+    el.retirePreview();
+    el.fetchNewSessionData('s');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(preview.destroyed).toBe(true);
+    hover();
+    const replacement = replayers[3];
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(replacement.destroyed).toBe(false);
+    el.remove();
+    expect(replayers.every(player => player.destroyed)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('each replay owns its rendering container', async () => {
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ events: [ev(1), ev(2)] }) })) as any;
+    const first = await mountPlayer({ sessionUrl: '/first', fullWidth: 'true', getBoundingClientRect: () => ({ width: 400 }) });
+    const second = await mountPlayer({ sessionUrl: '/second', fullWidth: 'true', getBoundingClientRect: () => ({ width: 800 }) });
+    first.fetchNewSessionData('first');
+    second.fetchNewSessionData('second');
+    await until(() => replayers.length === 2);
+    expect(replayers[0].opts.root).toBe(first.querySelector('#playerWrapper'));
+    expect(replayers[1].opts.root).toBe(second.querySelector('#playerWrapper'));
+    expect(first.querySelector('.player-frame').style.width).toBe(`${first.containerWidth}px`);
+    expect(second.querySelector('.player-frame').style.width).toBe(`${second.containerWidth}px`);
+  });
+
+  test.each([{}, [], [ev(1)]])('invalid events %j fail the load and Retry starts a fresh owner', async events => {
+    let requests = 0;
+    globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({
+      events: ++requests === 1 ? events : [ev(1), ev(2)], userEmail: 'viewer@example.com',
+    }) })) as any;
+    const el = await mountPlayer({ sessionUrl: '/shared/session' });
+    el.fetchNewSessionData('s');
+    await until(() => !!el.loadError);
+    await el.updateComplete;
+    expect(el.isLoading).toBe(false);
+    expect(el.querySelector('[role="alert"]')).not.toBeNull();
+    expect(el.userEmail).toBe('viewer@example.com');
+    expect(replayers).toHaveLength(0);
+    const previous = (globalThis.fetch as any).mock.calls[0][1].signal;
+    expect(previous.aborted).toBe(true);
+    el.querySelector('button[title="Retry loading this session"]').click();
+    await until(() => replayers.length === 1);
+    await el.updateComplete;
+    expect((globalThis.fetch as any).mock.calls[1][1].signal).not.toBe(previous);
+    expect(el.querySelector('[role="alert"]')).toBeNull();
+    expect(el.querySelector('button[aria-label="Pause"]')).not.toBeNull();
   });
 });

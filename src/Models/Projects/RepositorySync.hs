@@ -9,9 +9,11 @@ module Models.Projects.RepositorySync (
   Reconciliation (..),
   reconcile,
   resources,
+  detach,
   adoptDashboards,
   normalizeDefinition,
   localDefinition,
+  localDefinitions,
   importDefinition,
   resourceSnapshot,
   decodeDefinition,
@@ -25,9 +27,8 @@ module Models.Projects.RepositorySync (
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
-import Data.Char (isAsciiLower, isDigit)
 import Data.Effectful.Hasql qualified as Hasql
-import Data.List (lookup)
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
@@ -41,26 +42,24 @@ import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction.Sessions qualified as TxS
-import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
+import Models.Apis.MonitorDefinitions (MonitorInput (..), monitorConfig, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
+import Models.Ids qualified as Projects
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as Members
-import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
+import Pkg.MonitorConfig (encodeMonitorConfig)
 import Relude hiding (local)
+import Relude.Extra.Tuple (fmapToFst)
 import System.Types (DB)
-import Web.HttpApiData (FromHttpApiData (..))
+import Web.HttpApiData (FromHttpApiData)
 
 
 data ResourceKind = Dashboard | Query | Uptime | Cron
   deriving stock (Eq, Generic, Read, Show)
-  deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ResourceKind
-
-
-instance FromHttpApiData ResourceKind where
-  parseUrlPiece value = maybeToRight "Choose dashboard, query, uptime, or cron." $ lookup value [("dashboard", Dashboard), ("query", Query), ("uptime", Uptime), ("cron", Cron)]
+  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ResourceKind
 
 
 data FolderCandidate = FolderCandidate {kind :: ResourceKind, localId :: UUID.UUID, title :: Text}
@@ -92,6 +91,7 @@ data Resource = Resource
   , remoteDefinition :: Maybe AE.Value
   , conflicted :: Bool
   , localBaseline :: Maybe AE.Value
+  , detachedAt :: Maybe UTCTime
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
@@ -151,7 +151,7 @@ reconcile (remoteBase, localBase) local remote
 
 
 resources :: DB es => Projects.ProjectId -> GitSync.GitHubSyncId -> Eff es [Resource]
-resources pid sid = Hasql.interp [HI.sql| SELECT id, project_id, sync_id, kind, local_id, file_path, merged_definition, remote_definition, conflicted, local_baseline FROM projects.repository_resources WHERE project_id = #{pid} AND sync_id = #{sid} ORDER BY file_path |]
+resources pid sid = Hasql.interp [HI.sql| SELECT id, project_id, sync_id, kind, local_id, file_path, merged_definition, remote_definition, conflicted, local_baseline, detached_at FROM projects.repository_resources WHERE project_id = #{pid} AND sync_id = #{sid} ORDER BY file_path |]
 
 
 adoptDashboards :: DB es => GitSync.GitHubSync -> Eff es ()
@@ -173,7 +173,7 @@ normalizeDefinition resource = \case
     pure $ DashboardDefinition $ GitSync.buildSchemaWithMeta (Just schema) title (fold schema.tags) handles
   QueryDefinition input -> do
     now <- Time.currentTime
-    pure $ QueryDefinition $ monitorToInput $ monitorFromInput resource.projectId now (Monitors.QueryMonitorId resource.localId) Nothing input
+    pure $ QueryDefinition $ either (const input) monitorToInput $ monitorFromInput resource.projectId now (Monitors.QueryMonitorId resource.localId) Nothing input
   value -> pure value
 
 
@@ -185,16 +185,28 @@ registerResource pid sid kind localId path =
     ON CONFLICT (project_id, kind, local_id) DO NOTHING |]
 
 
+-- | Ends a resource's sync and keeps it in Monoscope; its file stays in the repository, untouched.
+detach :: DB es => Resource -> Eff es ()
+detach resource = do
+  Hasql.interpExecute_ [HI.sql| UPDATE projects.repository_resources SET detached_at = now(), conflicted = false, remote_definition = NULL WHERE id = #{resource.id} AND project_id = #{resource.projectId} |]
+  when (resource.kind == Dashboard) $ Hasql.interpExecute_ [HI.sql| UPDATE projects.dashboards SET git_sync_id = NULL, file_path = NULL, file_sha = NULL WHERE id = #{resource.localId} AND project_id = #{resource.projectId} |]
+
+
 saveBaseline :: DB es => Resource -> Maybe AE.Value -> Maybe AE.Value -> Eff es ()
 saveBaseline resource remote local = Hasql.interpExecute_ $ baselineSql resource remote local
 
 
 baselineSql :: Resource -> Maybe AE.Value -> Maybe AE.Value -> HI.Sql
-baselineSql resource remote local = [HI.sql| UPDATE projects.repository_resources SET merged_definition = #{remote}, local_baseline = #{local}, remote_definition = NULL, conflicted = false WHERE id = #{resource.id} AND project_id = #{resource.projectId} |]
+baselineSql resource remote local =
+  [HI.sql| UPDATE projects.repository_resources SET merged_definition = #{remote}, local_baseline = #{local}, remote_definition = NULL, conflicted = false
+           WHERE id = #{resource.id} AND project_id = #{resource.projectId}
+             AND (merged_definition IS DISTINCT FROM #{remote} OR local_baseline IS DISTINCT FROM #{local} OR remote_definition IS NOT NULL OR conflicted) |]
 
 
+-- | Every sync tick re-derives the same conflict; an unchanged one is left alone rather than
+-- rewritten (35 UPDATEs per sync in prod).
 markConflict :: DB es => Resource -> Maybe AE.Value -> Eff es ()
-markConflict resource value = Hasql.interpExecute_ [HI.sql| UPDATE projects.repository_resources SET remote_definition = #{value}, conflicted = true WHERE id = #{resource.id} AND project_id = #{resource.projectId} |]
+markConflict resource value = Hasql.interpExecute_ [HI.sql| UPDATE projects.repository_resources SET remote_definition = #{value}, conflicted = true WHERE id = #{resource.id} AND project_id = #{resource.projectId} AND (NOT conflicted OR remote_definition IS DISTINCT FROM #{value}) |]
 
 
 decodeDefinition :: Text -> ByteString -> Either Text Definition
@@ -209,24 +221,36 @@ decodeDefinition path body
 encodeDefinition :: Definition -> ByteString
 encodeDefinition = \case
   DashboardDefinition schema -> Yaml.encode schema
-  QueryDefinition input -> Yaml.encode input
+  QueryDefinition input -> encodeMonitorConfig (monitorConfig input)
   value@UptimeDefinitionConfig{} -> Yaml.encode value
   value@CronDefinitionConfig{} -> Yaml.encode value
 
 
 localDefinition :: DB es => Resource -> Eff es (Maybe Definition)
-localDefinition resource = case resource.kind of
-  Dashboard ->
-    Dashboards.getDashboardByProjectId resource.projectId (UUIDId resource.localId)
-      >>= traverse
-        ( \dash -> do
-            teams <- Members.getTeamsById resource.projectId dash.teams
-            pure $ DashboardDefinition $ GitSync.buildSchemaWithMeta dash.schema dash.title (V.toList dash.tags) (map (.handle) teams)
-        )
-      . mfilter (isJust . (.schema))
-  Query -> fmap (QueryDefinition . monitorToInput) . mfilter (isNothing . (.deletedAt)) <$> Monitors.queryMonitorByProjectId resource.projectId (Monitors.QueryMonitorId resource.localId)
-  Uptime -> fmap (\config -> UptimeDefinitionConfig $ UptimeDefinition config.name config.url config.scrapeIntervalSeconds (fromMaybe 200 config.expectedStatus) config.enabled) <$> PromCfg.getConfigByProject resource.projectId (UUIDId resource.localId)
-  Cron -> fmap (\monitor -> CronDefinitionConfig $ CronDefinition monitor.slug monitor.name monitor.intervalSecs monitor.graceSecs) . find ((== resource.localId) . (.id)) <$> Monitors.cronMonitorsByProject resource.projectId
+localDefinition resource = (snd <=< listToMaybe) <$> localDefinitions resource.projectId [resource]
+
+
+-- | 'localDefinition' for a set of resources, each kind's rows loaded once for the whole set
+-- rather than per file.
+localDefinitions :: DB es => Projects.ProjectId -> [Resource] -> Eff es [(Resource, Maybe Definition)]
+localDefinitions pid rs = do
+  let has k = any ((== k) . (.kind)) rs
+      byId f = Map.fromList . fmapToFst f
+  dashes <- Dashboards.getDashboardsByIds pid (V.fromList [UUIDId r.localId | r <- rs, r.kind == Dashboard])
+  teams <- Members.getTeamsById pid (V.concat (map (.teams) dashes))
+  queries <- byId (.id) <$> if has Query then Monitors.queryMonitorsAll pid else pure []
+  uptimes <- byId (.id) . toList <$> if has Uptime then PromCfg.configsByProjectId pid PromCfg.CKUptime else pure mempty
+  crons <- byId (.id) <$> if has Cron then Monitors.cronMonitorsByProject pid else pure []
+  let dashById = byId (.id) dashes
+  pure $ rs <&> \r -> (r,) $ case r.kind of
+    Dashboard -> dashboardDefinition teams <$> mfilter (isJust . (.schema)) (Map.lookup (UUIDId r.localId) dashById)
+    Query -> QueryDefinition . monitorToInput <$> Map.lookup (Monitors.QueryMonitorId r.localId) queries
+    Uptime -> (\config -> UptimeDefinitionConfig $ UptimeDefinition config.name config.url config.scrapeIntervalSeconds (fromMaybe 200 config.expectedStatus) config.enabled) <$> Map.lookup (UUIDId r.localId) uptimes
+    Cron -> (\monitor -> CronDefinitionConfig $ CronDefinition monitor.slug monitor.name monitor.intervalSecs monitor.graceSecs) <$> Map.lookup r.localId crons
+  where
+    -- Teams in the order the query returns them, as the one-dashboard lookup did, so an
+    -- unchanged dashboard serialises identically and never reads as a local edit.
+    dashboardDefinition teams dash = DashboardDefinition $ GitSync.buildSchemaWithMeta dash.schema dash.title (V.toList dash.tags) [t.handle | t <- teams, t.id `V.elem` dash.teams]
 
 
 -- | Row snapshots include runtime fields. If either an editor or evaluator changed the row,
@@ -271,23 +295,26 @@ importDefinition resource observed definition = runExceptT do
           teams <- lift $ Members.getTeamsVM resource.projectId
           unless (all (`elem` map (.id) teams) input.teams) $ hoistEither $ Left "Monitor teams must belong to this project."
           existing <- lift $ Monitors.queryMonitorByProjectId resource.projectId (Monitors.QueryMonitorId resource.localId)
-          let monitor = (monitorFromInput resource.projectId now (Monitors.QueryMonitorId resource.localId) existing input){Monitors.lastEvaluated = existing >>= (.lastEvaluated)}
-          when (T.null $ compileAlertSql resource.projectId input.timeWindowMins input.environment input.service input.query "") $ hoistEither $ Left "The monitor query could not be compiled."
+          monitor <- hoistEither $ first ("The monitor query could not be compiled: " <>) $ monitorFromInput resource.projectId now (Monitors.QueryMonitorId resource.localId) existing input
           pure (Monitors.queryMonitorUpsertSql monitor, QueryDefinition $ monitorToInput monitor)
         UptimeDefinitionConfig input -> do
-          unless (PromCfg.safeScrapeUrl input.url && not (T.null $ T.strip input.name) && input.intervalSeconds >= 60 && input.expectedStatus >= 100 && input.expectedStatus <= 599) $ hoistEither $ Left "Uptime checks require a name, public HTTP URL, interval of at least 60 seconds, and HTTP status 100–599."
+          let name = T.strip input.name
+              url = T.strip input.url
+          unless (PromCfg.safeScrapeUrl url && not (T.null name) && input.intervalSeconds >= 60 && input.expectedStatus >= 100 && input.expectedStatus <= 599) $ hoistEither $ Left "Uptime checks require a name, public HTTP URL, interval of at least 60 seconds, and HTTP status 100–599."
           pure
             ( [HI.sql| INSERT INTO apis.prometheus_scrape_configs (id, project_id, kind, name, url, scrape_interval_seconds, extra_labels, expected_status, enabled)
-              VALUES (#{resource.localId}, #{resource.projectId}, 'uptime', #{input.name}, #{input.url}, #{input.intervalSeconds}, '{}', #{input.expectedStatus}, #{input.enabled})
+              VALUES (#{resource.localId}, #{resource.projectId}, 'uptime', #{name}, #{url}, #{input.intervalSeconds}, '{}', #{input.expectedStatus}, #{input.enabled})
               ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, url = EXCLUDED.url, scrape_interval_seconds = EXCLUDED.scrape_interval_seconds, expected_status = EXCLUDED.expected_status, enabled = EXCLUDED.enabled, updated_at = #{now}
               WHERE apis.prometheus_scrape_configs.project_id = EXCLUDED.project_id |]
             , incoming
             )
         CronDefinitionConfig input -> do
-          unless (not (T.null input.slug || T.null (T.strip input.name)) && T.all (\c -> isAsciiLower c || isDigit c || T.any (== c) "_.-") input.slug && input.intervalSeconds >= 60 && input.graceSeconds >= 60) $ hoistEither $ Left "Cron monitors require a name, a slug using a-z, 0-9, _, . or -, and intervals of at least 60 seconds."
+          let slug = T.toLower (T.strip input.slug)
+              name = T.strip input.name
+          unless (Monitors.isValidCronSlug slug && not (T.null name) && input.intervalSeconds >= 60 && input.graceSeconds >= 60) $ hoistEither $ Left "Cron monitors require a name, a slug using a-z, 0-9, _, . or -, and intervals of at least 60 seconds."
           pure
             ( [HI.sql| INSERT INTO apis.cron_monitors (id, project_id, slug, name, interval_secs, grace_secs, created_at)
-              VALUES (#{resource.localId}, #{resource.projectId}, #{input.slug}, #{input.name}, #{input.intervalSeconds}, #{input.graceSeconds}, #{now})
+              VALUES (#{resource.localId}, #{resource.projectId}, #{slug}, #{name}, #{input.intervalSeconds}, #{input.graceSeconds}, #{now})
               ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name, interval_secs = EXCLUDED.interval_secs, grace_secs = EXCLUDED.grace_secs
               WHERE apis.cron_monitors.project_id = EXCLUDED.project_id |]
             , incoming
@@ -295,7 +322,7 @@ importDefinition resource observed definition = runExceptT do
       pure ([sql] <> [[HI.sql| UPDATE monitors.query_monitors SET deleted_at = NULL WHERE project_id = #{resource.projectId} AND id = #{resource.localId} |] | resource.kind == Query], Just $ AE.toJSON value)
   ExceptT $ handleCollision $ Hasql.transaction TxS.ReadCommitted TxS.Write $ runExceptT do
     -- Serialize imports/conflict resolution even when the local row does not exist yet.
-    present <- lift $ Hasql.queryTx @(Maybe Resource) [HI.sql| SELECT id, project_id, sync_id, kind, local_id, file_path, merged_definition, remote_definition, conflicted, local_baseline FROM projects.repository_resources WHERE id = #{resource.id} AND project_id = #{resource.projectId} FOR UPDATE |]
+    present <- lift $ Hasql.queryTx @(Maybe Resource) [HI.sql| SELECT id, project_id, sync_id, kind, local_id, file_path, merged_definition, remote_definition, conflicted, local_baseline, detached_at FROM projects.repository_resources WHERE id = #{resource.id} AND project_id = #{resource.projectId} FOR UPDATE |]
     fresh <- hoistEither $ maybeToRight "This resource is no longer in the repository folder." present
     unless ((fresh.mergedDefinition, fresh.remoteDefinition, fresh.conflicted, fresh.localBaseline) == (resource.mergedDefinition, resource.remoteDefinition, resource.conflicted, resource.localBaseline)) $ hoistEither $ Left "Sync state changed during import. Refresh and retry."
     current <- lift $ fmap (\(HI.OneColumn value) -> value) <$> Hasql.queryTx @(Maybe (HI.OneColumn AE.Value)) (snapshotSql resource <> [HI.sql| FOR UPDATE |])

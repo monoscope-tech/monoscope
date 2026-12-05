@@ -1,4 +1,4 @@
-module Pkg.Components.LogQueryBox (logQueryBox_, VizType (..), VizSurface (..), visTypes, queryLibraryContent_, enrichSchemaWithFacets, LogQueryBoxConfig (..)) where
+module Pkg.Components.LogQueryBox (logQueryBox_, queryLibraryContent_, enrichSchemaWithFacets, LogQueryBoxConfig (..)) where
 
 import Data.Aeson qualified as AE
 import Data.HashMap.Strict qualified as HM
@@ -15,11 +15,12 @@ import Models.Apis.LogPatterns (knownPatternFields)
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
-import NeatInterpolation (text)
 import Pages.Components (dialogField_, filterInputAttr_, floatingDialog_, keyboardActivateAttr_, options_, searchInput_)
-import Pkg.SchemaLearning.Catalog (FacetData (..), FacetValue (..))
+import Pkg.Components.Widget (VizType (..), vizIsChart, vizWidget)
+import Pkg.SchemaLearning (FacetData (..), FacetValue (..))
 import Relude
-import Utils (copyToClipboardAttr_, displayTimestamp, faSprite_, formatUTC, onpointerdown_)
+import Utils (copyToClipboardAttr_, displayTimestamp, faSprite_, formatUTC, onpointerdown_, scriptJson, uiToggle_)
+import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), urls)
 
 
 data LogQueryBoxConfig = LogQueryBoxConfig
@@ -28,7 +29,8 @@ data LogQueryBoxConfig = LogQueryBoxConfig
   , source :: Maybe Text
   , targetSpan :: Maybe Text
   , query :: Maybe Text
-  , vizType :: Maybe Text
+  , vizType :: Maybe VizType
+  -- ^ The checked tab; none when the widget being edited is a type no tab offers
   , updateUrl :: Bool
   -- ^ Whether to update the URL when the query changes
   , alert :: Bool
@@ -53,20 +55,17 @@ logQueryBox_ config = do
     "Save query"
     ("Save", ["↵"])
     [ id_ "saveQueryForm"
-    , hxPost_ $ "/p/" <> config.pid.toText <> "/log_explorer/queries"
+    , hxPost_ (urls.logExplorer config.pid).saveQueryPost
     , hxVals_ "js:{query: document.getElementById('saveQueryMdl').dataset.pendingQuery || window.getQueryFromEditor()}"
     , hxTarget_ "#queryLibraryPopover"
     , hxSwap_ "innerHTML"
     , hxPushUrl_ "false"
     , [__|on htmx:after:request
-        set :status to event.detail.ctx.response.status
-        if :status >= 200 and :status < 300
+        if event.detail.ctx.response.status >= 200 and event.detail.ctx.response.status < 300
           set #saveQueryMdl.dataset.pendingQuery to null
           call #saveQueryMdl.close()
-          set #query-title.value to ''
-          set #queryLibId.value to ''
-        end
-      |]
+          call me.reset()
+        end|]
     ]
     (input_ [type_ "hidden", value_ "", name_ "queryLibId", id_ "queryLibId"] >> dialogField_ "query-title" "queryTitle" "Query name" "Checkout errors" [])
     "Save query"
@@ -82,9 +81,8 @@ logQueryBox_ config = do
         -- attribute instead of toggling classes on three elements across two
         -- files (which had drifted to two different border colours).
         div_ [class_ "group/qbox px-1 py-0.5 flex-1 flex flex-col gap-0.5 bg-bgRaised rounded-lg border border-strokeWeak focus-within:ring-2 focus-within:ring-strokeBrand-weak data-[query-state=error]:border-strokeError-strong has-[.ai-search:focus-visible]:ring-2 has-[.ai-search:focus-visible]:ring-strokeBrand-strong", id_ "queryBox", data_ "query-state" (bool "ok" "error" (isJust config.parseError))] do
-          input_
+          uiToggle_
             $ [ class_ "sr-only ai-search"
-              , type_ "checkbox"
               , id_ "ai-search-chkbox"
               , Aria.label_ "Ask in plain English with AI search"
               , -- Every path that opens or collapses AI search routes through `change`, so
@@ -120,7 +118,7 @@ logQueryBox_ config = do
               , id_ "ai-search-input"
               , name_ "input"
               , Aria.label_ "Describe the events to find"
-              , hxPost_ $ "/p/" <> config.pid.toText <> "/log_explorer/ai_search"
+              , hxPost_ (urls.logExplorer config.pid).aiSearchPost
               , -- `htmx:trigger` is not special-cased by htmx; it only fires a request because
                 -- it is listed here. Enter and the Generate query button both dispatch it to skip the debounce.
                 hxTrigger_ "input[this.value.trim().length > 0] changed delay:1s, htmx:trigger"
@@ -144,13 +142,13 @@ logQueryBox_ config = do
               [ type_ "button"
               , id_ "ai-search-submit"
               , Aria.label_ "Generate query"
-              , Aria.disabled_ "true"
+              , disabled_ ""
               , data_ "tippy-content" "Generate query"
               , -- Disabled follows the prompt box reactively (hx-live re-runs on every
                 -- input event), replacing hand-rolled attribute flipping in hyperscript.
-                term "hx-live:aria-disabled" "!q('#ai-search-input').value.trim()"
-              , class_ "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-iconNeutral aria-disabled:cursor-not-allowed aria-disabled:text-textDisabled aria-[disabled=false]:cursor-pointer aria-[disabled=false]:text-iconBrand aria-[disabled=false]:hover:bg-fillBrand-weak aria-[disabled=false]:active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-1 transition-transform"
-              , onclick_ "if(this.getAttribute('aria-disabled')!=='true') htmx.trigger('#ai-search-input', 'htmx:trigger')"
+                term "hx-live:disabled" "!q('#ai-search-input').value.trim()"
+              , class_ "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-iconNeutral disabled:cursor-not-allowed disabled:text-textDisabled enabled:cursor-pointer enabled:text-iconBrand enabled:hover:bg-fillBrand-weak enabled:active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-1 transition-transform"
+              , onclick_ "htmx.trigger('#ai-search-input', 'htmx:trigger')"
               ]
               $ faSprite_ "arrow-right" "regular" "h-4 w-4"
             label_
@@ -207,7 +205,7 @@ logQueryBox_ config = do
                     , name_ "target-spans"
                     , id_ "spans-toggle"
                     , Aria.label_ "Search scope"
-                    , onchange_ "this.form.dispatchEvent(new Event('submit', {bubbles: true}))"
+                    , onchange_ "this.form.requestSubmit()"
                     ]
                     $ options_ (Just $ fromMaybe "all-spans" config.targetSpan) [("all-spans", "All spans"), ("root-spans", "Root spans"), ("service-entry-spans", "Service entry spans")]
 
@@ -283,12 +281,11 @@ logQueryBox_ config = do
         -- Explorer-only: the widget editor has no timeline, and its Monitors tab owns alerts.
         whenNothing_ config.targetWidgetPreview $ div_ [class_ "flex shrink-0 items-center justify-end gap-3 whitespace-nowrap max-md:w-full"] do
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong"] do
-            input_ [type_ "checkbox", class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init if window.innerWidth < 768 set my.checked to true|]]
+            uiToggle_ [class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init if window.innerWidth < 768 set my.checked to true|]]
             span_ "Hide timeline"
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong group-has-[#viz-patterns:checked]/pg:hidden group-has-[#viz-sessions:checked]/pg:hidden"] do
-            input_
-              $ [ type_ "checkbox"
-                , id_ "create-alert-toggle"
+            uiToggle_
+              $ [ id_ "create-alert-toggle"
                 , class_ "checkbox checkbox-sm rounded-sm"
                 , -- The #create-alert-toggle hash deep-link replays this element's own change
                   -- handler rather than duplicating the force-switch body on an ancestor init.
@@ -296,10 +293,7 @@ logQueryBox_ config = do
                    on change if me.checked
                      set #viz-timeseries.checked to true
                      call updateVizTypeInUrl('timeseries', true)
-                     if window.widgetJSON
-                       set widgetJSON.type to 'timeseries'
-                       send 'update-widget' to #visualization-widget-container
-                     end
+                     send 'update-widget' to #visualization-widget-container
                    end|]
                 ]
               <> [checked_ | config.alert]
@@ -327,44 +321,50 @@ logQueryBox_ config = do
     visualizationTabs_ =
       div_ [class_ "tabs tabs-box tabs-outline tabs-xs shrink-0 flex-nowrap bg-fillWeak p-1 rounded-lg", id_ "visualizationTabs", role_ "radiogroup", Aria.label_ "Visualization type"] do
         let
-          -- A dashboard widget starts as a chart. Logs is a full log table — the most
-          -- expensive thing on a dashboard and the wrong thing to drop on one by default.
-          defaultVizType = fromMaybe (bool "logs" "timeseries" (config.alert || inWidgetEditor)) config.vizType
-          -- An 'ExplorerOnly' tab offered in the widget editor was a tab that simply did not
+          -- An explorer-only tab offered in the widget editor was a tab that simply did not
           -- work — the widget could not decode on save. Sessions is additionally not a valid
           -- alerting surface, which is a separate fact from whether a dashboard can hold it.
-          hiddenHere v = (inWidgetEditor && v.surface == ExplorerOnly) || (config.alert && v.key == "sessions")
+          hiddenHere v = (inWidgetEditor && isNothing (vizWidget v)) || (config.alert && v == VizSessions)
           -- Same reason Logs is not the default here: on a dashboard the chart types are
           -- what the reader wants, so they lead the strip and Logs moves to the end. The log
           -- explorer keeps Logs first, where it is the view the page is named after.
           visible =
-            bool id (sortOn ((== "logs") . (.key))) inWidgetEditor
-              $ filter (not . hiddenHere) visTypes
+            bool id (sortOn (== VizLogs)) inWidgetEditor
+              $ filter (not . hiddenHere) [minBound ..]
         forM_ visible \v -> do
-          let vizType = v.key
-          label_ [data_ "value" vizType, class_ "tab !shadow-none !border-strokeWeak flex gap-1 whitespace-nowrap"] do
+          let vizType = display v
+              (label, emoji) = case v of
+                VizLogs -> ("Logs", "📋")
+                VizTimeseries -> ("Bar", "📊")
+                VizTimeseriesLine -> ("Line", "📈")
+                VizTopList -> ("Top", "🏆")
+                VizHeatmap -> ("Heatmap", "🟧")
+                VizPatterns -> ("Patterns", "🔍")
+                VizSessions -> ("Sessions", "👥")
+          label_ [data_ "value" vizType, class_ "tab !shadow-none !border-strokeWeak has-[:checked]:bg-fillBrand-weak! has-[:checked]:border-strokeBrand-strong! has-[:checked]:text-textBrand! flex gap-1 whitespace-nowrap"] do
             input_
               $ [ type_ "radio"
-                , name_ "visualization"
+                , -- `type`: the explorer's chart container includes the checked tab as its widget type.
+                  name_ "type"
                 , id_ $ "viz-" <> vizType
-                , class_ $ bool "no-chart" "default-chart" (v.surface /= Chart)
+                , class_ $ bool "default-chart" "no-chart" (vizIsChart v)
                 , value_ vizType
                 , data_ "update-url" (bool "false" "true" config.updateUrl)
                 , data_ "container-id" containerSelector
                 , -- Whether the widget container is what renders this tab, and so whether the
                   -- viz radio should ask it to refetch. In the editor every offered tab is.
-                  data_ "widgetable" (bool "false" "true" (inWidgetEditor || v.surface == Chart))
+                  data_ "widgetable" (bool "false" "true" (inWidgetEditor || vizIsChart v))
                 , -- swapSessionsRegionIfNeeded (defined in queryEditorInitializationCode) refetches
                   -- #page-summary-region when a viz change crosses the sessions boundary, since
                   -- sessions renders a different server region than other viz types.
                   [__| on change if my.checked
                               set prevViz to window.currentVisualizationType
                               call updateVizTypeInUrl(my.value, @data-update-url === 'true', me.closest('form').querySelector('query-editor'))
-                              if window.widgetJSON and @data-widgetable is 'true'
-                                set widgetJSON.type to my.value
+                              if @data-widgetable is 'true'
+                                -- The widget editor's preview posts its own widgetJSON copy.
+                                if window.widgetJSON then set widgetJSON.type to my.value end
                                 -- A container still holding its placeholder has `intersect once`
-                                -- pending; hx-vals spreads widgetJSON when that fires, so it
-                                -- already carries the new type and a send here only races it.
+                                -- pending, which reads the new type when it fires; a send here only races it.
                                 set preview to #{@data-container-id}
                                 if preview.innerHTML is not '' then send 'update-widget' to preview end
                               end
@@ -378,9 +378,9 @@ logQueryBox_ config = do
                             end
                          |]
                 ]
-              <> [checked_ | vizType == defaultVizType]
-            when inWidgetEditor $ span_ [class_ "text-iconNeutral leading-none"] $ toHtml v.emoji
-            span_ $ toHtml v.label
+              <> [checked_ | Just v == config.vizType]
+            when inWidgetEditor $ span_ [class_ "text-iconNeutral leading-none"] $ toHtml @Text emoji
+            span_ $ toHtml @Text label
 
     -- Popular search chips + query library dropdown, unified as one component.
     -- When no query is active, shows "Try:" chips inline. "more" opens the full library dropdown.
@@ -412,7 +412,7 @@ logQueryBox_ config = do
           , class_ "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-fillWeaker px-2 text-textWeak hover:bg-fillWeak hover:text-textStrong focus-visible:outline-2 focus-visible:outline-offset-2 active:scale-[0.96] transition-[color,background-color,scale]"
           , term "popovertarget" "queryLibraryPopover"
           , style_ "anchor-name: --querylib-anchor"
-          , hxGet_ $ "/p/" <> config.pid.toText <> "/log_explorer/queries"
+          , hxGet_ (urls.logExplorer config.pid).queryLibraryGet
           , hxTrigger_ "click once"
           , hxTarget_ "#queryLibraryPopover"
           , hxSwap_ "innerHTML"
@@ -470,7 +470,7 @@ queryLibraryContent_ queryLibSaved queryLibRecent =
       searchInput_ "h-9 flex-1 border-0 bg-fillWeaker" ("Search " <> T.toLower label <> " queries") [filterInputAttr_ $ ".dataLibContent" <> label <> " .query-item"]
       when (label == "Saved")
         $ label_ [class_ "tabs tabs-sm tabs-box tabs-outline bg-fillWeak text-textWeak shrink items-center h-8 cursor-pointer has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2"] do
-          input_ [class_ "sr-only", type_ "checkbox", id_ "queryLibraryGroup", Aria.label_ "Show all team queries"]
+          uiToggle_ [class_ "sr-only", id_ "queryLibraryGroup", Aria.label_ "Show all team queries"]
           span_ [Aria.hidden_ "true", class_ "tab h-full bg-fillWeaker group-has-[#queryLibraryGroup:checked]/pg:bg-transparent px-2", data_ "tippy-content" "My queries"] $ faSprite_ "user" "regular" "w-3 h-3"
           span_ [Aria.hidden_ "true", class_ "tab h-full group-has-[#queryLibraryGroup:checked]/pg:bg-fillWeaker px-2", data_ "tippy-content" "All team queries"] $ faSprite_ "users" "regular" "w-3 h-3"
 
@@ -506,7 +506,7 @@ queryLibraryContent_ queryLibSaved queryLibRecent =
                   actionBtn_
                     "Delete query"
                     "trash"
-                    [ hxDelete_ $ "/p/" <> qli.projectId.toText <> "/log_explorer/queries/" <> qli.id.toText
+                    [ hxDelete_ $ (urls.logExplorer qli.projectId).deleteQueryPost qli.id.toText
                     , hxTarget_ "#queryLibraryPopover"
                     , hxSwap_ "innerHTML"
                     , hxPushUrl_ "false"
@@ -534,39 +534,6 @@ popularQueries =
   , ("status_code == \"ERROR\" | summarize count(*) by bin_auto(timestamp), resource.service.name", "Errors by service", Just "Bar chart — error rate per service over time")
   , ("| summarize count(*) by bin_auto(timestamp), level", "Volume by level", Just "Bar chart — log volume breakdown")
   , ("| summarize percentiles(duration, 50, 90, 99) by bin_auto(timestamp)", "Latency percentiles", Just "Line chart — p50/p90/p99 over time")
-  ]
-
-
--- | Where a visualization's result is rendered, which is what decides whether the widget
--- container owns it and whether a dashboard can hold it. Spelling this per tab keeps the
--- three call sites reading one declared fact instead of repeating the same key list.
-data VizSurface
-  = -- | Drawn by the widget container: the dashboard editor can offer it.
-    Chart
-  | -- | The explorer's own log table, and also a legitimate dashboard widget.
-    LogTable
-  | -- | Explorer-only region with no 'Widget.WidgetType' — a widget set to it can't decode.
-    ExplorerOnly
-  deriving stock (Eq)
-
-
--- | A visualization the query box can switch to. @key@ is the wire value shared with
--- @viz_type@ in the URL, the radio ids, and 'WidgetType'; @emoji@ is shown in the
--- dashboard widget editor only.
-data VizType = VizType {label :: Text, key :: Text, emoji :: Text, surface :: VizSurface}
-
-
--- | Visualization types used across the application.
---
--- TODO: Support the other viz types: Pie (pie_chart), Scatter (distribution),
--- Number (stat), Gauge and Text.
-visTypes :: [VizType]
-visTypes =
-  [ VizType "Logs" "logs" "📋" LogTable
-  , VizType "Bar" "timeseries" "📊" Chart
-  , VizType "Line" "timeseries_line" "📈" Chart
-  , VizType "Patterns" "patterns" "🔍" ExplorerOnly
-  , VizType "Sessions" "sessions" "👥" ExplorerOnly
   ]
 
 
@@ -609,192 +576,13 @@ enrichSchemaWithFacets schema (FacetData facetMap) =
        in Map.insertWith (\_ fi -> fi{Schema.examples = vals}) dotKey (Schema.FieldInfo "string" "" vals) acc
 
 
--- | Initialization code for the query editor that sets up schema data, query library, and popular searches
-queryEditorInitializationCode :: Maybe Text -> Html ()
-queryEditorInitializationCode vizTypeM = do
-  let
-    popularQueriesJson = decodeUtf8 $ AE.encode Schema.popularOtelQueriesJson
-    vizType = fromMaybe "logs" vizTypeM
-    chartVizTypes = decodeUtf8 $ AE.encode [v.key | v <- visTypes, v.surface == Chart]
-  script_
-    [text|
-    window.currentVisualizationType = "$vizType";
-    // Views the widget draws instead of the log list; the list skips fetching while one is active.
-    window.chartVizTypes = $chartVizTypes;
-    
-    // Function to update viz type in URL without reloading the page
-    // Resolves once the query is rewritten, so a caller's refetch sees the new query.
-    window.updateVizTypeInUrl = function(vizType, shouldUpdateUrl = true, editor = document.getElementById('filterElement')) {
-      window.currentVisualizationType = vizType;
-      return new Promise(resolve => requestAnimationFrame(() => {
-        // Only update URL if we're not in widget mode and shouldUpdateUrl is true
-        const isWidgetMode = editor && editor.hasAttribute('target-widget-preview');
-        
-        if (shouldUpdateUrl && !isWidgetMode) {
-          const url = new URL(window.location);
-          url.searchParams.set('viz_type', vizType);
-          history.replaceState({}, '', url.toString());
-        }
-        
-        // Call the query editor's handleVisualizationChange method to update the query
-        const vizTypeMap = { 'bar': 'timeseries', 'line': 'timeseries_line' };
-        Promise.resolve(window.queryEditorCallFor?.(editor, 'handleVisualizationChange', vizTypeMap[vizType] || vizType)).finally(resolve);
-      }));
-    };
-
-    // Called by the AI-search response handler and query-builder.ts to switch viz type.
-    // Click the owning editor's radio so its change handler remains the single owner of
-    // query, widget and preview state; document-global lookup can target a hidden drawer.
-    window.handleVisualizationUpdate = function(vizType, widgetId) {
-      window.requestAnimationFrame(() => {
-        const preview = document.getElementById(widgetId || 'visualization-widget-container');
-        const root = preview?.closest('[class~="group/wgtexp"]') || document;
-        const radio = root.querySelector(`#visualizationTabs input[value='$${vizType}']`);
-        if (radio && !radio.checked) radio.click();
-      });
-    };
-
-    // Single owner for "apply this query to the editor". The query library closes AI search
-    // on the way out (picking a saved query ends the AI interaction), but an AI response
-    // keeps the panel and its prompt on screen so the phrasing can be refined and re-run —
-    // collapsing it there reads as the app having thrown the question away.
-    window.applyQuery = function(q, replace = true, closeAiSearch = true, editor = document.getElementById('filterElement')) {
-      const chk = editor?.closest('form')?.querySelector('.ai-search');
-      if (chk && closeAiSearch) chk.checked = false;
-      window.queryEditorCallFor(editor, 'handleAddQuery', q, replace);
-    };
-
-    // Routes one /ai_search response into the subsystems it can touch. Lives here, not
-    // inline on the input, because every arm is a call into a JS global defined above —
-    // the element keeps a one-expression hook and this stays readable and testable.
-    window.applyAiSearchResult = function(evt, el) {
-      const ctx = evt.detail && evt.detail.ctx;
-      const text = (ctx && ctx.text) || '';
-      if (!ctx || !(ctx.response && ctx.response.status < 400)) {
-        if (text.includes('INVALID_QUERY_ERROR')) {
-          document.body.dispatchEvent(new CustomEvent('errorToast', { bubbles: true,
-            detail: { value: ['Could not generate a query. Try being more specific, e.g. "show errors from payment-service in the last 2 hours"'] } }));
-        }
-        return;
-      }
-      let result;
-      try { result = JSON.parse(text); } catch (e) { return; }
-      if (result.time_range) window.updateTimePicker(result.time_range);
-      const editor = el.closest('form')?.querySelector('query-editor');
-      if (result.query) window.applyQuery(result.query, true, false, editor);
-      // Native dispatch, not htmx.trigger: both listeners (log-list.ts, widgets.ts) are
-      // plain addEventListener('submit'), so this needs no htmx API surface.
-      else if (result.time_range) el.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      // A widget editor has an explicit visualization control beside the query. AI search
-      // edits its query only; otherwise a filter-only prompt can silently replace that choice.
-      if (result.visualization_type && !el.closest('form')?.querySelector('query-editor[target-widget-preview]')) {
-        window.handleVisualizationUpdate(result.visualization_type, el.dataset.containerId || 'visualization-widget-container');
-      }
-    };
-
-    // Initialise after the interaction-triggered query-editor chunk upgrades the element.
-    customElements.whenDefined('query-editor').then(function initEditor() {
-      const editor = document.getElementById('filterElement');
-      if (!editor || !window.schemaManager?.setSchemaData) return;
-      editor.setQueryLibrary?.(window.queryLibraryData || []);
-      if (editor.setPopularSearches) editor.setPopularSearches($popularQueriesJson);
-    });
-
-    // Bucket-bar click handler for the sessions header. Defined here (not in the
-    // header markup) so the header stays script-free and can be injected via
-    // innerHTML from the sessions data response. Dispatches the same update-query
-    // event the log-list uses for chart-zoom so the table refetches.
-    window.__sessionsBucketFilter = function(fromEpoch, toEpoch) {
-      if (!Number.isFinite(fromEpoch) || !Number.isFinite(toEpoch) || fromEpoch <= 0) return;
-      const from = new Date(fromEpoch * 1000).toISOString();
-      const to = new Date(toEpoch * 1000).toISOString();
-      if (window.updateTimePicker) {
-        window.updateTimePicker({ from, to }, { skipSetParams: true });
-      } else {
-        console.warn('[sessions-header] updateTimePicker missing; picker UI will not reflect filter');
-      }
-      const p = new URLSearchParams(window.location.search);
-      p.set('from', from); p.set('to', to); p.delete('since');
-      const url = window.location.pathname + '?' + p.toString() + window.location.hash;
-      window.history.replaceState({}, '', url);
-      document.dispatchEvent(new CustomEvent('update-query', { bubbles: true, detail: { source: 'sessions-header-bar', timeRange: from + ' \u2192 ' + to } }));
-    };
-
-    // Fill the over-time chart's per-bar tooltips (sessions + patterns) in the
-    // browser's local timezone, so they match the table and time picker. Runs
-    // after the header HTML is injected into #page-summary-region. Reads
-    // data-bucket-start/width off the container and data-bi/data-count off each
-    // bar. Axis labels are server-rendered <local-time> elements — only the
-    // tippy tooltip strings need JS (attributes can't host an element).
-    window.formatSummaryChart = function(root) {
-      const chart = root && root.querySelector('[data-summary-chart]');
-      if (!chart) return;
-      const start = +chart.dataset.bucketStart, width = +chart.dataset.bucketWidth;
-      if (!Number.isFinite(start) || !Number.isFinite(width) || width <= 0) return;
-      const bars = Array.prototype.slice.call(chart.querySelectorAll('[data-bi]'));
-      if (!bars.length) return;
-      const firstEpoch = start + (+bars[0].dataset.bi) * width;
-      const endEpoch = start + ((+bars[bars.length - 1].dataset.bi) + 1) * width;
-      const spanDays = (endEpoch - firstEpoch) / 86400;
-      const opts = spanDays >= 1
-        ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-        : { hour: '2-digit', minute: '2-digit' };
-      const fmt = e => new Date(e * 1000).toLocaleString([], opts);
-      // A single bar means the range fits one bucket (e.g. patterns' hourly
-      // rollup at <1h); append the container note so a hover explains why.
-      const note = bars.length === 1 ? (chart.dataset.note || '') : '';
-      bars.forEach(bar => {
-        const from = start + (+bar.dataset.bi) * width;
-        const base = bar.getAttribute('data-count') || '';
-        const label = fmt(from) + ' \u2013 ' + fmt(from + width) + (base ? ' \u00b7 ' + base : '') + (note ? ' \u00b7 ' + note : '');
-        bar.setAttribute('data-tippy-content', label);
-        bar.setAttribute('aria-label', label);
-      });
-    };
-
-    // Swap the #page-summary-region when the viz tab change crosses the summary
-    // boundary. Sessions and patterns both render a data-injected summary header
-    // (skeleton now, real HTML delivered with the data refetch — no extra scan);
-    // every other viz type renders the chart+latency region via HTMX.
-    window.swapSessionsRegionIfNeeded = function(newViz, prevViz) {
-      const isSummary = v => v === 'sessions' || v === 'patterns';
-      if (!isSummary(newViz) && !isSummary(prevViz)) return;
-      const region = document.getElementById('page-summary-region');
-      if (!region) return;
-      const tpl = document.getElementById(isSummary(newViz) ? 'sessions-summary-skeleton' : 'chart-summary-skeleton');
-      if (tpl) { region.setAttribute('aria-busy', 'true'); region.innerHTML = tpl.innerHTML; }
-      if (isSummary(newViz)) return; // summary arrives with the data refetch; don't scan again
-      if (!window.htmx) return;
-      const url = new URL(window.location);
-      url.searchParams.set('viz_type', newViz);
-      window.htmx.ajax('GET', url.pathname + url.search, {
-        target: '#page-summary-region',
-        select: '#page-summary-region',
-        swap: 'outerHTML'
-      });
-    };
-
-    // Inline parse error: the markup (icon + message span) is rendered by Lucid;
-    // JS only fills the text and toggles visibility.
-    // Sets one attribute; the border and the message row follow from it in CSS.
-    // A repeated set of the same message is a no-op so a refetch can't twitch the page.
-    window.showQueryParseError = function(msg) {
-      msg = msg || '';
-      const el = document.getElementById('query-parse-error');
-      if (!el || el.dataset.msg === msg) return;
-      el.dataset.msg = msg;
-      const m = document.getElementById('query-parse-error-msg');
-      if (m) m.textContent = msg;
-      document.getElementById('queryBox')?.setAttribute('data-query-state', msg ? 'error' : 'ok');
-    };
-    window.clearQueryParseError = () => window.showQueryParseError('');
-    // The editor re-validates right after this event and re-asserts a still-valid
-    // error, so clearing here would only flash the strip off and on.
-    window.addEventListener('update-query', () => window.clearQueryParseError());
-    // Listen for server-sent parse error events (via HX-Trigger header)
-    document.body.addEventListener('showParseError', (e) => {
-      const detail = e.detail;
-      const msg = Array.isArray(detail) ? detail[0] : (detail?.value || detail || 'Invalid query syntax');
-      window.showQueryParseError(msg);
-    });
-    |]
+-- | Initialization data for the query editor (consumed automatically by web-components/src/log-query-box.ts).
+queryEditorInitializationCode :: Maybe VizType -> Html ()
+queryEditorInitializationCode vizTypeM =
+  script_ [type_ "application/json", data_ "log-query-box-init" ""]
+    $ scriptJson
+    $ AE.object
+      [ "vizType" AE..= foldMap display vizTypeM
+      , "chartVizTypes" AE..= filter vizIsChart [minBound :: VizType ..]
+      , "popularQueries" AE..= Schema.popularOtelQueriesJson
+      ]

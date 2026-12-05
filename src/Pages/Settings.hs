@@ -1,6 +1,11 @@
 {-# LANGUAGE OrPatterns #-}
 
 module Pages.Settings (
+  billingUrl,
+  -- Audit log
+  auditLogGetH,
+  auditLogCsvGetH,
+  AuditLogGet (..),
   -- S3
   bringS3GetH,
   brings3PostH,
@@ -10,28 +15,33 @@ module Pages.Settings (
   apiGetH,
   apiPostH,
   apiActivateH,
+  apiRestrictH,
   apiDeleteH,
   GenerateAPIKeyForm (..),
   ApiGet (..),
   ApiKeySettings (..),
   ApiMut (..),
+  ApiKeyNotFound (..),
   -- Prometheus
   prometheusGetH,
   prometheusPostH,
   prometheusUpdateH,
   prometheusTestH,
+  ScrapeProbe (..),
   prometheusDeleteH,
   prometheusToggleH,
   PrometheusForm (..),
   PrometheusGet (..),
   PrometheusMut (..),
   PrometheusSettings (..),
+  ScrapeRejection (..),
   safeScrapeUrl,
   parseLabelsText,
   -- Integrations
   TestForm (..),
   TestChannel (..),
   TestStatus (..),
+  TestOutcome (..),
   notificationsTestPostH,
   notificationsTestHistoryGetH,
   TestHistory (..),
@@ -57,7 +67,6 @@ module Pages.Settings (
   lemonSqueezyOpts,
   verifyLemonSqueezySignature,
   notifyPlanChange,
-  billingUrl,
 ) where
 
 import Control.Lens ((.~), (?~), (^.))
@@ -65,7 +74,6 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
-import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
 import Data.Default
@@ -74,17 +82,19 @@ import Data.Effectful.Notify qualified as Notify
 import Data.List (lookup)
 import Data.Text qualified as T
 import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, utc, utcToZonedTime)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (throwError)
-import Effectful.Log qualified as Log
 import Hasql.Interpolate qualified as HI
+import System.Logging qualified as Log
+import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 
-import BackgroundJobs (errorTrendChartUrl)
+import BackgroundJobs (errorTrendChartUrl, notifyPlanChange)
 import BackgroundJobs qualified as BJ
+import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Effectful.UUID qualified as UUIDEff
@@ -93,38 +103,37 @@ import Data.Text.Display (Display, display)
 import Effectful.Exception (throwIO, try, trySync)
 import Effectful.Reader.Static (ask, asks)
 import Effectful.Time qualified as Time
-import Fmt (commaizeF, fmt)
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxIndicator_, hxPatch_, hxPost_, hxSwapOob_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.PrometheusScrapeConfigs (safeScrapeUrl)
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Projects.Activation qualified as Activation
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (Team (..), getTeamsById, resolveTeamEmails)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (urlEncode)
 import Network.Minio qualified as Minio
 import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsContentTarget)
-import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), ModalCfg (..), callout_, connectionBadge_, copyField_, copySourceAttr_, dangerAction_, disclosure_, emptyState_, filterInputAttr_, formActionsModal_, formCheckbox_, formField_, grantsTrial, headerRow_, iconBadge_, keyboardActivateAttr_, localTimeFmt_, modalWith_, options_, paymentPlanPicker, searchInput_, sectionLabel_, settingsH2_, settingsSection_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), ResourceRow (..), callout_, connectionBadge_, copyField_, copySourceAttr_, dangerAction_, dialogTrigger_, disclosure_, emptyState_, formField_, formSelectFieldWith_, grantsTrial, headerRow_, keyboardActivateAttr_, localTimeFmt_, nativeDialog_, options_, paymentPlanPicker, resourceList_, sectionLabel_, settingsH2_, settingsSection_, tonePill_)
 import Pkg.Components.Table qualified as Table
-import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..))
+import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
-import Pkg.Mail (NotificationAlerts (..), sampleAlertByIssueTypeText, sampleReport, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendWhatsAppAlert)
+import Pkg.Mail (NotificationAlerts (..), sampleAlertByIssueTypeText, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendWhatsAppAlert)
+import Pkg.Minio qualified as Storage
 import Pkg.Prometheus qualified as Prom
 import Relude hiding (ask, asks)
-import Servant (FromHttpApiData (..), err400, err503, errBody)
+import Servant (FromHttpApiData (..), Header, Headers, addHeader, err400, err503, errBody)
 import System.Config
-import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addErrorToast, addRespHeaders, addReswap, addSuccessToast, addTriggerEvent)
-import Text.Printf (printf)
-import Utils (LoadingSize (..), calculateCycleStartDate, countNoun, faSprite_, fmtDate, formatBytes, htmxIndicator_)
+import System.Types (ATAuthCtx, ATBaseCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addReswap, addSuccessToast, addTriggerEvent, done, successToast)
+import Utils (LoadingSize (..), calculateCycleStartDate, countNoun, faSprite_, fmtDate, fmtInt, formatBytes, formatFixedCommas, formatUTC, freshWebhookTimestamp, hmacSha256, hostPath, htmxIndicator_, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
-import "cryptonite" Crypto.Hash (SHA256)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import Web.Links
 
 
 ----------------------------------------------------------------------
@@ -170,22 +179,32 @@ data StorageGet = StorageGet
 storagePage :: Projects.ProjectId -> ATAuthCtx (PageCtx StorageGet)
 storagePage pid = do
   (session, project, bw) <- mkPageCtx pid
-  permission <- ProjectMembers.getUserPermission pid session.user.id
+  permission <- ProjectMembers.getSessionPermission pid session.user.id
   pure $ PageCtx bw{pageTitle = "Storage", isSettingsPage = True} $ StorageGet pid project.s3Bucket Nothing permission
 
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
-brings3PostH pid s3Form = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+brings3PostH pid submitted = do
+  -- ...AtLeastMember: probes a tenant S3 endpoint and stores creds; keep the demo guest out.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  ctx <- ask @AuthContext
   page <- storagePage pid
-  let connectInfo =
+  -- The page never shows the saved secret: left blank, it is kept for the same key and endpoint.
+  let s3Form = case page.content.savedBucket of
+        Just saved | T.null submitted.secretKey && (saved.accessKey, saved.endpointUrl) == (submitted.accessKey, submitted.endpointUrl) -> submitted{Projects.secretKey = saved.secretKey}
+        _ -> submitted
+      endpoint = s3Form.endpointUrl
+      connectInfo =
         Minio.setCreds (Minio.CredentialValue (Minio.AccessKey s3Form.accessKey) (fromString $ toString s3Form.secretKey) Nothing)
           $ Minio.setRegion s3Form.region
-          $ bool (fromString $ toString s3Form.endpointUrl) Minio.awsCI (T.null s3Form.endpointUrl)
-  res <- liftIO $ Minio.runMinio connectInfo $ Minio.bucketExists s3Form.bucket
-  let validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+          $ bool (fromString $ toString endpoint) Minio.awsCI (T.null endpoint)
+      validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+  res <-
+    if T.null endpoint || ctx.config.environment == Dev || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
+      then first humanizeMinioErr <$> liftIO (Storage.runMinio ctx.tenantManager connectInfo $ Minio.bucketExists s3Form.bucket)
+      else pure $ Left "The custom endpoint must be a public https:// URL."
   case res of
-    Left err -> validationFailed $ humanizeMinioErr err
+    Left msg -> validationFailed msg
     Right False -> validationFailed "Bucket does not exist"
     Right True -> do
       void $ Projects.updateProjectS3Bucket pid $ Just s3Form
@@ -196,7 +215,7 @@ brings3PostH pid s3Form = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -205,7 +224,7 @@ brings3RemoveH pid = do
 
 
 bringS3GetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx StorageGet))
-bringS3GetH pid = addRespHeaders =<< storagePage pid
+bringS3GetH pid = ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid *> (addRespHeaders =<< storagePage pid)
 
 
 instance ToHtml StorageGet where
@@ -225,10 +244,10 @@ instance ToHtml StorageGet where
           when (isJust page.savedBucket) $ p_ [class_ "text-sm text-textStrong"] "The saved connection is unchanged."
         p_ [class_ "text-sm text-textWeak max-w-2xl"] "Connect your own S3-compatible bucket to store telemetry in your infrastructure. Validate the connection before saving."
 
-        form_ [class_ "space-y-4", hxPost_ ("/p/" <> pid.toText <> "/byob_s3"), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content", hxIndicator_ "#indicator"] do
+        form_ [class_ "space-y-4", hxPost_ (urls.bringS3Post pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content", hxIndicator_ "#indicator"] do
           div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] do
             formField_ FieldSm def{value = form.accessKey, placeholder = "Access Key ID"} "Access Key ID" "accessKey" True Nothing
-            formField_ FieldSm def{inputType = "password", value = form.secretKey, placeholder = "Secret Access Key"} "Secret Access Key" "secretKey" True Nothing
+            formField_ FieldSm def{inputType = "password", placeholder = "Secret Access Key", hint = "Leave blank to keep the saved key." <$ page.savedBucket} "Secret Access Key" "secretKey" (isNothing page.savedBucket) Nothing
             formField_ FieldSm def{value = form.region, placeholder = "us-east-1", extraAttrs = [term "list" "aws-regions"]} "Region" "region" True Nothing
             formField_ FieldSm def{value = form.bucket, placeholder = "Bucket Name"} "Bucket Name" "bucket" True Nothing
           datalist_ [id_ "aws-regions"] $ options_ Nothing awsRegions
@@ -239,7 +258,7 @@ instance ToHtml StorageGet where
               button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-1"] do
                 "Validate & Save"
                 htmxIndicator_ "indicator" LdXS
-            when (isJust page.savedBucket) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket." [hxDelete_ ("/p/" <> pid.toText <> "/byob_s3"), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
+            when (isJust page.savedBucket) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
     where
       pid = page.projectId
       canEdit = maybe False (>= ProjectMembers.PEdit) page.permission
@@ -274,69 +293,90 @@ instance ToHtml StorageGet where
 data GenerateAPIKeyForm = GenerateAPIKeyForm
   { title :: Text
   , from :: Maybe Text
+  , scope :: Maybe ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
 
-apiPostH :: Projects.ProjectId -> GenerateAPIKeyForm -> ATAuthCtx (RespHeaders ApiMut)
+apiPostH :: Projects.ProjectId -> GenerateAPIKeyForm -> ATAuthCtx (RespHeaders (Done ApiMut))
 apiPostH pid apiKeyForm = do
-  sess <- requireSettingsWrite pid
+  sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
-  let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
-  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title encryptedKeyB64
+  encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
+  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title (fromMaybe ScopeIngest apiKeyForm.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid
   Projects.logAuditS pid Projects.AEApiKeyCreated sess
     $ Just
     $ AE.object ["key_title" AE..= apiKeyForm.title]
-  addSuccessToast "Created API Key successfully" Nothing
   addTriggerEvent "closeModal" ""
   let newKey = (pApiKey, encryptedKeyB64)
-  addRespHeaders $ maybe (ApiPost pid apiKeys (Just newKey)) (const $ ApiPostCopy newKey) apiKeyForm.from
+  done $ maybe (ApiPost pid apiKeys (Just newKey)) (const $ ApiPostCopy newKey) apiKeyForm.from
 
 
-apiDeleteH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (RespHeaders ApiMut)
+apiDeleteH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
 apiDeleteH pid = apiKeySetActive pid RevokeApiKey
 
 
-apiActivateH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (RespHeaders ApiMut)
+apiActivateH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
 apiActivateH pid = apiKeySetActive pid ActivateApiKey
 
 
-data ApiKeyMutation = ActivateApiKey | RevokeApiKey
+apiRestrictH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
+apiRestrictH pid = apiKeySetActive pid RestrictToIngest
 
 
-apiKeySetActive :: Projects.ProjectId -> ApiKeyMutation -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (RespHeaders ApiMut)
-apiKeySetActive pid mutation keyid = do
-  sess <- requireSettingsWrite pid
+data ApiKeyMutation = ActivateApiKey | RevokeApiKey | RestrictToIngest
+
+
+data ApiKeyNotFound = ApiKeyNotFound
+  deriving stock (Eq, Generic, Show)
+  deriving (Refusal) via Says "API key not found" ApiKeyNotFound
+
+
+apiKeySetActive :: Projects.ProjectId -> ApiKeyMutation -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
+apiKeySetActive pid mutation keyid = act do
+  sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   currentKeys <- ProjectApiKeys.projectApiKeysByProjectId pid
   let ownedKey = find ((== keyid) . (.id)) currentKeys
-      (act, event, verb, cachedProject) = case mutation of
-        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, "Activated", Just pid)
-        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, "Revoked", Nothing)
-  res <- maybe (pure 0) (const $ act keyid) ownedKey
-  apikeys <- apiKeysForProject pid
+      (apply, event, cached) = case mutation of
+        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, \key -> Just (pid, key.keyScope))
+        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, const Nothing)
+        RestrictToIngest -> (ProjectApiKeys.restrictToIngest, Projects.AEApiKeyRestricted, const $ Just (pid, ScopeIngest))
+  res <- maybe (pure 0) (const $ apply keyid) ownedKey
   if res > 0
     then do
       appCtx <- ask @AuthContext
-      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix cachedProject
+      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix (cached key)
       Projects.logAuditS pid event sess Nothing
-      addSuccessToast (verb <> " API Key Successfully") Nothing
-    else addErrorToast "Something went wrong" Nothing
-  addRespHeaders $ ApiPost pid apikeys Nothing
+      Right . ApiKeyToggled mutation pid <$> apiKeysForProject pid
+    else pure $ Left ApiKeyNotFound
 
 
 data ApiMut
   = ApiPost Projects.ProjectId (V.Vector ProjectApiKeys.ProjectApiKey) (Maybe (ProjectApiKeys.ProjectApiKey, Text))
   | ApiPostCopy (ProjectApiKeys.ProjectApiKey, Text)
+  | ApiKeyToggled ApiKeyMutation Projects.ProjectId (V.Vector ProjectApiKeys.ProjectApiKey)
 
 
 instance ToHtml ApiMut where
   toHtml (ApiPost pid apiKeys m) = toHtml $ apiMainContent pid True apiKeys m
   toHtml (ApiPostCopy k) = toHtml $ copyNewApiKey True k
+  toHtml (ApiKeyToggled _ pid apiKeys) = toHtml $ apiMainContent pid True apiKeys Nothing
   toHtmlRaw = toHtml
+
+
+instance Outcome ApiMut where
+  outcomeBody = toHtml
+  outcomeToast =
+    Just . \case
+      ApiPost{} -> "Created API Key successfully"
+      ApiPostCopy _ -> "Created API Key successfully"
+      ApiKeyToggled ActivateApiKey _ _ -> "Activated API Key Successfully"
+      ApiKeyToggled RevokeApiKey _ _ -> "Revoked API Key Successfully"
+      ApiKeyToggled RestrictToIngest _ _ -> "Restricted the API key to ingest"
 
 
 -- | apiGetH renders the api keys list page which includes a modal for creating the apikeys.
@@ -344,7 +384,8 @@ apiGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders ApiGet)
 apiGetH pid = do
   (session, _, bw) <- mkPageCtx pid
   apiKeys <- apiKeysForProject pid
-  permission <- ProjectMembers.getUserPermission pid session.user.id
+  -- The public demo guest edits the sandbox but never sees its credentials.
+  permission <- if Projects.isDemoGuest session.user then pure Nothing else ProjectMembers.getSessionPermission pid session.user.id
   addRespHeaders $ ApiGet $ PageCtx bw{pageTitle = "API Keys", isSettingsPage = True} (ApiKeySettings pid apiKeys permission)
 
 
@@ -372,23 +413,35 @@ apiKeysPage settings = do
   settingsSection_ do
     headerRow_ [] do
       settingsH2_ "API Keys"
-      when canEdit $ modalWith_ "apikey-modal" def{boxClass = "w-full max-w-md p-6"} (Just $ span_ [class_ "btn btn-sm btn-primary gap-1.5"] $ do faSprite_ "plus" "regular" "w-3 h-3"; "New Key") do
-        div_ [class_ "flex flex-col gap-3"] do
-          iconBadge_ IconLg BrandBadge "key"
-          div_ [class_ "flex flex-col gap-1"] do
-            h3_ [class_ "text-xl font-semibold text-textStrong"] "Generate an API key"
-            p_ [class_ "text-sm text-textWeak text-pretty"] "Keys authenticate the telemetry your services send to this project."
-        form_ [hxPost_ $ "/p/" <> pid.toText <> "/apis", class_ "flex flex-col gap-6 pt-4", hxTarget_ settingsContentTarget] do
-          div_ [class_ "flex flex-col gap-1.5"] do
-            label_ [Lucid.for_ "api-key-title", class_ "text-sm font-medium text-textStrong"] "Key title"
-            input_ [id_ "api-key-title", class_ "input w-full", type_ "text", placeholder_ "Production collector", name_ "title", required_ "true", maxlength_ "100", autocomplete_ "off", Aria.describedby_ "api-key-title-hint"]
-            p_ [id_ "api-key-title-hint", class_ "text-xs text-textWeak"] "Name it after the service or environment that uses it."
-          formActionsModal_ "apikey-modal" $ button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Create key"
+      when canEdit do
+        dialogTrigger_ "apikey-modal" [class_ "btn btn-sm btn-primary gap-1.5"] $ faSprite_ "plus" "regular" "w-3 h-3" >> "New Key"
+        nativeDialog_ "apikey-modal" "Generate an API key" "w-full max-w-md p-6" do
+          p_ [class_ "mt-1 text-sm text-textWeak text-pretty"] "Keys authenticate the telemetry your services send to this project."
+          form_ [hxPost_ $ urls.apiPost pid, class_ "flex flex-col gap-6 pt-4", hxTarget_ settingsContentTarget] do
+            formField_ FieldMd def{placeholder = "Production collector", hint = Just "Name it after the service or environment that uses it.", inputId = Just "api-key-title", extraAttrs = [maxlength_ "100", autocomplete_ "off"]} "Key title" "title" True Nothing
+            fieldset_ [class_ "flex flex-col gap-2"] do
+              legend_ [class_ "mb-1 text-sm font-medium text-textStrong"] "Access"
+              forM_ [minBound .. maxBound] \scope -> label_ [class_ "flex cursor-pointer items-start gap-3 rounded-lg border border-strokeWeak p-3 has-[:checked]:border-strokeBrand-strong"] do
+                input_ $ [type_ "radio", name_ "scope", value_ (display scope), class_ "radio radio-sm mt-0.5"] <> [checked_ | scope == ScopeIngest]
+                span_ [class_ "flex flex-col"] do
+                  span_ [class_ "text-sm text-textStrong"] $ toHtml $ fst $ scopeText scope
+                  span_ [class_ "text-xs text-textWeak text-pretty"] $ toHtml $ snd $ scopeText scope
+            div_ [class_ "mt-3 flex justify-end gap-2"] do
+              button_ [type_ "button", class_ "btn", onclick_ "this.closest('dialog').close()"] "Cancel"
+              button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Create key"
     unless canEdit $ p_ [class_ "text-sm text-textWeak mb-4"] "A project editor can create, reveal, and manage API keys."
     apiMainContent pid canEdit settings.keys Nothing
   where
     pid = settings.projectId
     canEdit = maybe False (>= ProjectMembers.PEdit) settings.permission
+
+
+-- | A scope's name and what a key with it may do, as the key form and list show them.
+scopeText :: ApiKeyScope -> (Text, Text)
+scopeText = \case
+  ScopeIngest -> ("Ingest only", "Sends telemetry and session replays. Use it in services and browser SDKs.")
+  ScopeRead -> ("Read only", "Queries telemetry through the API, CLI, or MCP. Cannot change anything.")
+  ScopeFull -> ("Full access", "Reads and changes monitors, dashboards, and settings. Keep it out of apps.")
 
 
 apiMainContent :: Projects.ProjectId -> Bool -> V.Vector ProjectApiKeys.ProjectApiKey -> Maybe (ProjectApiKeys.ProjectApiKey, Text) -> Html ()
@@ -417,6 +470,20 @@ makeApiKeysTable pid canEdit apiKeys elemId =
     apiKeyColumns =
       [ Table.col "Title" \apiKey ->
           span_ [class_ "text-textStrong font-semibold text-sm truncate min-w-0 block max-w-48"] $ toHtml apiKey.title
+      , Table.col "Access" \apiKey -> span_ [class_ "text-sm text-textWeak whitespace-nowrap"] $ toHtml $ fst $ scopeText apiKey.keyScope
+      , -- A full key that never called the API only ingests: offer to narrow it, saying since when.
+        Table.col "Last used" \apiKey -> div_ [class_ "flex flex-col gap-1 text-xs text-textWeak whitespace-nowrap"] do
+          forM_ ([("Ingest ", apiKey.lastIngestAt), ("API ", apiKey.lastApiAt)] :: [(Text, Maybe UTCTime)]) \(use, at) -> span_ $ toHtml use >> maybe "never" (localTimeFmt_ "MMM d") at
+          when (canEdit && apiKey.active && apiKey.keyScope == ScopeFull && isNothing apiKey.lastApiAt)
+            $ button_
+              [ type_ "button"
+              , class_ "btn btn-xs btn-ghost w-fit px-1 text-textBrand"
+              , hxPost_ $ urls.apiRestrict pid apiKey.id
+              , hxConfirm_ $ "Restrict " <> apiKey.title <> " to ingest? It will no longer read telemetry or change settings."
+              , hxTarget_ settingsContentTarget
+              , title_ $ "No API use recorded since " <> fmtDate "%b %-e, %Y" apiKey.usageSince
+              ]
+              "Restrict to ingest"
       , -- Titles repeat (two "js-sdk2"); the creation date is what tells such keys apart.
         Table.col "Created" \apiKey -> span_ [class_ "text-sm text-textWeak tabular-nums whitespace-nowrap"] $ localTimeFmt_ "MMM d, yyyy" apiKey.createdAt
       , Table.col "Key" \apiKey ->
@@ -427,17 +494,18 @@ makeApiKeysTable pid canEdit apiKeys elemId =
               -- Keyed by key id, not row index — the active and archived tables both index from 0.
               let revealId = "reveal-key-" <> apiKey.id.toText
               div_ [class_ "group whitespace-nowrap w-full flex items-center gap-2 text-sm text-textWeak"] do
-                input_ [type_ "checkbox", id_ revealId, class_ "hidden"]
+                uiToggle_ [id_ revealId, class_ "hidden"]
                 span_ [class_ "min-w-0 font-mono group-has-[:checked]:hidden"] do
                   span_ [class_ "text-textStrong"] $ toHtml $ T.take 8 apiKey.keyPrefix
                   span_ [class_ "text-textDisabled", Aria.hidden_ "true"] "••••••••"
                 span_ [id_ ("key-value-" <> apiKey.id.toText), class_ "min-w-0 font-mono text-textStrong hidden group-has-[:checked]:inline"] $ toHtml apiKey.keyPrefix
                 div_ [class_ "flex items-center gap-1.5 shrink-0 ml-auto"] do
                   -- Wrappers carry the toggle: .tap-target's display (custom layer) outranks `hidden`.
-                  forM_ [("group-has-[:checked]:hidden", "Show"), ("hidden group-has-[:checked]:inline", "Hide") :: (Text, Text)] \(wrapCls, verb) ->
-                    span_ [class_ wrapCls]
-                      $ label_ [Lucid.for_ revealId, role_ "button", tabindex_ "0", Aria.label_ $ verb <> " value for " <> apiKey.title, class_ "p-1 rounded hover:bg-fillWeaker cursor-pointer tooltip tooltip-left tap-target focus-visible:outline-2 focus-visible:outline-offset-2", data_ "tip" (verb <> " key"), keyboardActivateAttr_]
-                      $ faSprite_ "eye" "regular" "h-3.5 w-3.5 text-iconNeutral"
+                  let eyeLabel verb =
+                        label_ [Lucid.for_ revealId, role_ "button", tabindex_ "0", Aria.label_ $ verb <> " value for " <> apiKey.title, class_ "p-1 rounded hover:bg-fillWeaker cursor-pointer tooltip tooltip-left tap-target focus-visible:outline-2 focus-visible:outline-offset-2", data_ "tip" (verb <> " key"), keyboardActivateAttr_]
+                          $ faSprite_ "eye" "regular" "h-3.5 w-3.5 text-iconNeutral"
+                  span_ [class_ "group-has-[:checked]:hidden"] $ eyeLabel "Show"
+                  span_ [class_ "hidden group-has-[:checked]:inline"] $ eyeLabel "Hide"
                   button_
                     [ class_ "p-1 rounded hover:bg-fillWeaker cursor-pointer tooltip tooltip-left tap-target"
                     , type_ "button"
@@ -455,7 +523,7 @@ makeApiKeysTable pid canEdit apiKeys elemId =
                     [ class_ $ "group/act p-1 rounded cursor-pointer tooltip tooltip-left tap-target " <> bool "hover:bg-fillSuccess-weak" "hover:bg-fillError-weak" apiKey.active
                     , type_ "button"
                     , Aria.label_ $ bool "Activate " "Revoke " apiKey.active <> apiKey.title
-                    , hxMethod $ "/p/" <> pid.toText <> "/apis/" <> apiKey.id.toText
+                    , hxMethod $ bool urls.apiPatch urls.apiDelete apiKey.active pid apiKey.id
                     , hxConfirm_ confirmMsg
                     , hxTarget_ settingsContentTarget
                     , data_ "tip" tip
@@ -487,7 +555,6 @@ data PrometheusForm = PrometheusForm
   , scrapeInterval :: Maybe Int
   , authHeader :: Maybe Text
   , extraLabels :: Maybe Text
-  , clearAuth :: Maybe Text -- "on" when the "Clear saved token" box is ticked
   }
   deriving stock (Generic)
   deriving anyclass (FromForm)
@@ -508,12 +575,25 @@ instance ToHtml PrometheusGet where
   toHtmlRaw = toHtml
 
 
-data PrometheusMut = PrometheusMut PrometheusSettings | PrometheusRejected Text
+data PrometheusMut = PrometheusMut PrometheusSettings | PrometheusRejected ScrapeRejection
+
+
+data ScrapeRejection = ScrapeUrlRequired | ScrapeUrlNotPublic | ScrapeNameRequired | ScrapeTargetGone | ScrapeNameTaken Text
+  deriving stock (Eq, Show)
+
+
+instance Refusal ScrapeRejection where
+  refusalMessage = \case
+    ScrapeUrlRequired -> "A /metrics URL is required"
+    ScrapeUrlNotPublic -> "URL must be a public http:// or https:// endpoint"
+    ScrapeNameRequired -> "A name is required — it groups the scraped metrics under service.name"
+    ScrapeTargetGone -> "That Prometheus target no longer exists"
+    ScrapeNameTaken name -> "A target named “" <> name <> "” already exists"
 
 
 instance ToHtml PrometheusMut where
   toHtml (PrometheusMut settings) = toHtml $ prometheusTargetsList settings
-  toHtml (PrometheusRejected message) = div_ [hxSwapOob_ "innerHTML target:'dialog[open] .prom-save-result'"] $ div_ [role_ "alert", class_ "rounded-lg border border-strokeError-weak bg-fillError-weak p-3 text-sm text-textError break-words"] $ toHtml message
+  toHtml (PrometheusRejected rejection) = div_ [hxSwapOob_ "innerHTML target:'dialog[open] .prom-save-result'"] $ div_ [role_ "alert", class_ "rounded-lg border border-strokeError-weak bg-fillError-weak p-3 text-sm text-textError break-words"] $ toHtml $ refusalMessage rejection
   toHtmlRaw = toHtml
 
 
@@ -521,8 +601,93 @@ prometheusGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders PrometheusGet)
 prometheusGetH pid = do
   (session, _, bw) <- mkPageCtx pid
   cfgs <- PromCfg.configsByProjectId pid PromCfg.CKPrometheus
-  permission <- ProjectMembers.getUserPermission pid session.user.id
+  permission <- ProjectMembers.getSessionPermission pid session.user.id
   addRespHeaders $ PrometheusGet $ PageCtx bw{pageTitle = "Prometheus", isSettingsPage = True} (PrometheusSettings pid cfgs permission)
+
+
+-- Audit log
+
+newtype AuditLogGet = AuditLogGet (PageCtx (Projects.ProjectId, Maybe Projects.ActivitySource, Maybe Text, [Projects.ActivityEntry]))
+
+
+instance ToHtml AuditLogGet where
+  toHtml (AuditLogGet (PageCtx bwconf (pid, sourceM, actorM, entries))) = toHtml $ PageCtx bwconf $ auditLogPage_ pid sourceM actorM entries
+  toHtmlRaw = toHtml
+
+
+-- | Who did what in this project: people's changes, issue lifecycle, and AI agent operations, newest first.
+auditLogGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> ATAuthCtx (RespHeaders AuditLogGet)
+auditLogGetH pid sourceM actorM beforeM = do
+  (sess, _, bw) <- mkPageCtx pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM beforeM 100
+  addRespHeaders $ AuditLogGet $ PageCtx bw{pageTitle = "Audit log", isSettingsPage = True} (pid, sourceM, actorM, entries)
+
+
+auditLogCsvGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> ATAuthCtx (Headers '[Header "Content-Disposition" Text] Text)
+auditLogCsvGetH pid sourceM actorM = do
+  (sess, _) <- Projects.sessionAndProject pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM Nothing 10000
+  let row = T.intercalate "," . map (\t -> "\"" <> T.replace "\"" "\"\"" t <> "\"")
+      rows = row ["time", "source", "actor_kind", "actor", "event", "target_kind", "target", "target_id"] : [row [formatUTC e.at, display e.source, display e.actorKind, fold e.actor, e.event, fold e.targetKind, fold e.targetTitle, fold e.targetId] | e <- entries]
+  pure $ addHeader ("attachment; filename=\"audit-log-" <> pid.toText <> ".csv\"") $ unlines rows
+
+
+viewerActivity :: Projects.ProjectId -> Projects.UserId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> ATAuthCtx [Projects.ActivityEntry]
+viewerActivity pid uid sourceM actorM beforeM limit = do
+  role <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid uid
+  visible <- Investigations.visibleConversationIds pid role (Investigations.MemberViewer uid)
+  Projects.projectActivity pid visible sourceM actorM beforeM limit
+
+
+auditLogPage_ :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> [Projects.ActivityEntry] -> Html ()
+auditLogPage_ pid sourceM actorM entries = settingsSection_ do
+  div_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
+    div_ [class_ "flex flex-col gap-1"] do
+      settingsH2_ "Audit log"
+      p_ [class_ "text-sm text-textWeak text-pretty"] "Every change people, AI agents and Monoscope made in this project: settings, members, keys, dashboards, monitors, routines and issue status."
+    a_ [href_ $ urls.auditLogCsvGet pid sourceM actorM, class_ "btn btn-sm"] "Export CSV"
+  form_ [method_ "get", action_ $ urls.auditLogGet pid Nothing Nothing Nothing, class_ "flex flex-wrap items-end gap-2"] do
+    label_ [class_ "flex flex-col gap-1 text-xs text-textWeak"] do
+      "Source"
+      select_ [name_ "source", class_ "select select-sm"] do
+        option_ ([value_ ""] <> [selected_ "" | isNothing sourceM]) "Everything"
+        forM_ [minBound .. maxBound] \src -> option_ ([value_ $ display src] <> [selected_ "" | Just src == sourceM]) $ toHtml $ sourceLabel src
+    label_ [class_ "flex flex-col gap-1 text-xs text-textWeak"] do
+      "Actor"
+      input_ [type_ "search", name_ "actor", value_ (fold actorM), placeholder_ "name@company.com", class_ "input input-sm w-56"]
+    button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Filter"
+  toHtml
+    Table.Table
+      { config = def{Table.elemID = "audit-log", Table.renderAsTable = True}
+      , rows = V.fromList entries
+      , features = def{Table.zeroState = Just Table.ZeroState{icon = "clock-rotate-left", title = "No activity yet", description = "Changes to settings, members, dashboards, monitors and routines appear here as they happen.", action = Table.ESNone}}
+      , columns =
+          [ Table.col "Time" \e -> span_ [class_ "whitespace-nowrap text-textWeak tabular-nums"] $ localTimeFmt_ "MMM dd, HH:mm:ss" e.at
+          , Table.col "Actor" \e -> do
+              div_ [class_ "flex items-center gap-1.5"] do
+                faSprite_ (actorIcon e.actorKind) "regular" "w-3.5 h-3.5 shrink-0 text-iconNeutral"
+                span_ [class_ "text-textStrong break-words"] $ toHtml $ fromMaybe (actorLabel e.actorKind) e.actor
+              when (e.actorKind == Projects.AKAgent) $ span_ [class_ "text-xs text-textWeak"] "AI agent, on their behalf"
+          , Table.col "Event" $ span_ [class_ "text-textStrong"] . toHtml . humanize . (.event)
+          , Table.col "Target" \e -> span_ [class_ "text-textWeak"] $ toHtml $ T.intercalate ": " $ catMaybes [humanize <$> e.targetKind, e.targetTitle]
+          ]
+      }
+  whenJust (guarded ((>= 100) . length) entries >>= viaNonEmpty last) \lastE ->
+    a_ [href_ $ urls.auditLogGet pid sourceM actorM (Just lastE.at), class_ "self-start text-sm text-textBrand hover:underline"] "Show older activity"
+  where
+    humanize t = T.toUpper (T.take 1 h) <> T.drop 1 h where h = T.replace "_" " " t
+    sourceLabel = \case
+      Projects.ASAudit -> "People and settings"
+      Projects.ASIssue -> "Issues"
+      Projects.ASAgent -> "AI agents"
+    actorIcon = \case
+      Projects.AKUser -> "user"
+      Projects.AKAgent -> "sparkles"
+      Projects.AKSystem -> "gear"
+    actorLabel = \case
+      Projects.AKUser -> "Unknown user"
+      Projects.AKAgent -> "AI agent"
+      Projects.AKSystem -> "Monoscope"
 
 
 requireSettingsWrite :: Projects.ProjectId -> ATAuthCtx Projects.Session
@@ -541,10 +706,10 @@ data ScrapeTarget = ScrapeTarget
 
 -- | The URL guards shared by save-validation and the Test handler: non-empty + SSRF floor.
 -- Returns the stripped URL so callers don't re-strip or re-check.
-validateScrapeUrl :: Text -> Either Text Text
+validateScrapeUrl :: Text -> Either ScrapeRejection Text
 validateScrapeUrl raw
-  | T.null url = Left "A /metrics URL is required"
-  | not (safeScrapeUrl url) = Left "URL must be a public http:// or https:// endpoint"
+  | T.null url = Left ScrapeUrlRequired
+  | not (safeScrapeUrl url) = Left ScrapeUrlNotPublic
   | otherwise = Right url
   where
     url = T.strip raw
@@ -556,13 +721,8 @@ prometheusPostH pid form = promSave pid form "Added" \t -> PromCfg.insertConfig 
 
 prometheusUpdateH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusUpdateH pid cid form = promSave pid form "Updated" \t -> do
-  -- The edit form never echoes the saved token back into the password field, so a blank
-  -- auth field means "keep the existing token" — unless "Clear saved token" was ticked.
-  keptAuth <- case t.authHeader of
-    Just a -> pure (Just a)
-    Nothing | isJust form.clearAuth -> pure Nothing
-    Nothing -> PromCfg.getConfigByProject pid cid <&> (>>= (.authHeader))
-  PromCfg.updateConfig pid cid t.name t.url t.interval keptAuth t.labels
+  stored <- PromCfg.getConfigByProject pid cid <&> (>>= (.authHeader))
+  PromCfg.updateConfig pid cid t.name t.url t.interval (PromCfg.unmask stored =<< t.authHeader) t.labels
 
 
 -- | Shared create/edit flow. The DB UNIQUE(project_id, name) constraint (migration 0103)
@@ -578,23 +738,23 @@ promSave pid form verb persist = do
       try (persist target) >>= \case
         -- 0 rows means the edit targeted a row that no longer matches (concurrently deleted,
         -- or a cid that isn't this project's) — don't claim success for a write that did nothing.
-        Right 0 -> rejected "That Prometheus target no longer exists"
+        Right 0 -> rejected ScrapeTargetGone
         Right _ -> do
           addSuccessToast (verb <> " Prometheus target") Nothing
           addTriggerEvent "closeModal" ""
           prometheusMut pid
         Left e
-          | Hasql.isUniqueViolation e -> rejected ("A target named “" <> target.name <> "” already exists")
+          | Hasql.isUniqueViolation e -> rejected (ScrapeNameTaken target.name)
           | otherwise -> throwIO e
   where
-    rejected msg = addReswap "none" >> addRespHeaders (PrometheusRejected msg)
+    rejected e = addReswap "none" >> addRespHeaders (PrometheusRejected e)
     -- Validate + normalise the form. Name is required because it becomes the
     -- @service.name@ the scraped metrics are grouped under — blank names would silently
     -- collide multiple targets into one series namespace.
-    validatePrometheusForm :: Either Text ScrapeTarget
+    validatePrometheusForm :: Either ScrapeRejection ScrapeTarget
     validatePrometheusForm = do
       url <- validateScrapeUrl form.url
-      when (T.null name) $ Left "A name is required — it groups the scraped metrics under service.name"
+      when (T.null name) $ Left ScrapeNameRequired
       Right
         ScrapeTarget
           { name
@@ -610,23 +770,33 @@ promSave pid form verb persist = do
 -- | One-shot scrape used by the form's Test button: fetch + parse, no DB write, no ingest.
 -- Reports sample count + latency, or a (truncated) error, so a user validates a target
 -- before saving instead of saving blind and squinting at last_status a minute later.
-prometheusTestH :: Projects.ProjectId -> PrometheusForm -> ATAuthCtx (RespHeaders (Html ()))
+prometheusTestH :: Projects.ProjectId -> PrometheusForm -> ATAuthCtx (RespHeaders (Done ScrapeProbe))
 prometheusTestH pid form = do
   void $ requireSettingsWrite pid
-  case validateScrapeUrl form.url of
-    Left err -> addRespHeaders $ prometheusTestResult $ Just $ Left err
+  done =<< case validateScrapeUrl form.url of
+    Left err -> pure $ ProbeRefused err
     Right url -> do
-      let opts = PromCfg.prometheusScrapeOpts (mfilter (not . T.null) (T.strip <$> form.authHeader))
+      mgr <- asks @AuthContext (.scrapeManager)
+      -- An unedited saved token arrives as the mask; Test has no target id to look it up by.
+      let opts = PromCfg.prometheusScrapeOpts mgr (mfilter (`notElem` ["", PromCfg.mask]) (T.strip <$> form.authHeader))
       t0 <- Time.currentTime
       res <- trySync (W.getWith opts (toString url))
       t1 <- Time.currentTime
       let ms = round (realToFrac (diffUTCTime t1 t0) * 1000 :: Double) :: Int
-      addRespHeaders $ prometheusTestResult $ Just $ case res of
-        Left e -> Left (T.take 300 (show e))
+      pure $ case res of
+        Left e -> ProbeFailed (T.take 300 (show e))
         Right resp ->
           -- Count only the samples ingestScrapedBody would store (shared isFiniteSample).
           let finite = filter Prom.isFiniteSample (Prom.parsePrometheus (decodeUtf8 (resp ^. Wreq.responseBody)))
-           in Right (length finite, ms)
+           in ProbeScraped{samples = length finite, latencyMs = ms}
+
+
+-- | A scrape test's result, shown in the form beside the endpoint it tested.
+data ScrapeProbe = ProbeRefused ScrapeRejection | ProbeFailed Text | ProbeScraped {samples :: Int, latencyMs :: Int}
+  deriving stock (Eq, Show)
+
+
+instance Outcome ScrapeProbe where outcomeBody = prometheusTestResult . Just
 
 
 prometheusDeleteH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders PrometheusMut)
@@ -647,7 +817,7 @@ prometheusToggleH pid cid = do
 prometheusMut :: Projects.ProjectId -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusMut pid = do
   (session, _) <- Projects.sessionAndProject pid
-  permission <- ProjectMembers.getUserPermission pid session.user.id
+  permission <- ProjectMembers.getSessionPermission pid session.user.id
   cfgs <- PromCfg.configsByProjectId pid PromCfg.CKPrometheus
   addRespHeaders $ PrometheusMut (PrometheusSettings pid cfgs permission)
 
@@ -673,20 +843,12 @@ parseLabelsText t =
 
 
 prometheusPage :: PrometheusSettings -> Html ()
-prometheusPage settings = settingsSection_ $ div_
-  [ [__|on closeModal
-    set targetDialog to event.target.closest('dialog')
-    call targetDialog.close()
-    wait 0ms
-    call document.getElementById(targetDialog.id + '-trigger').focus()
-  |]
-  ]
-  do
-    headerRow_ [] do
-      settingsH2_ "Prometheus targets"
-      when canEdit $ promTargetModal_ settings.projectId Nothing
-    unless canEdit $ p_ [class_ "text-sm text-textWeak"] "A project editor can configure Prometheus targets."
-    prometheusTargetsList settings
+prometheusPage settings = settingsSection_ do
+  headerRow_ [] do
+    settingsH2_ "Prometheus targets"
+    when canEdit $ promTargetModal_ settings.projectId Nothing
+  unless canEdit $ p_ [class_ "text-sm text-textWeak"] "A project editor can configure Prometheus targets."
+  prometheusTargetsList settings
   where
     canEdit = maybe False (>= ProjectMembers.PEdit) settings.permission
 
@@ -694,57 +856,43 @@ prometheusPage settings = settingsSection_ $ div_
 -- | The saved config determines the dialog identity and save endpoint.
 promTargetModal_ :: Projects.ProjectId -> Maybe PromCfg.PrometheusScrapeConfig -> Html ()
 promTargetModal_ pid mcfg = do
-  button_ [id_ (modalId <> "-trigger"), type_ "button", class_ (if isNothing mcfg then "btn btn-sm btn-primary gap-1.5" else "btn btn-xs btn-ghost"), onclick_ $ "document.getElementById('" <> modalId <> "').showModal()"] do
+  dialogTrigger_ modalId [class_ (if isNothing mcfg then "btn btn-sm btn-primary gap-1.5" else "btn btn-xs btn-ghost")] do
     when (isNothing mcfg) $ faSprite_ "plus" "regular" "w-3 h-3"
     toHtml (if isNothing mcfg then "Add target" else "Edit" :: Text)
-  term "dialog" [id_ modalId, Aria.label_ heading, class_ "modal p-3 sm:p-8 overscroll-contain"] $ div_ [class_ "modal-box w-full max-w-2xl p-4 sm:p-6 flex flex-col gap-5"] do
-    div_ do
-      h2_ [class_ "text-textStrong text-xl font-semibold"] $ toHtml heading
-      p_ [class_ "text-sm text-textWeak mt-1"] $ toHtml desc
+  nativeDialog_ modalId heading "w-full max-w-2xl p-4 sm:p-6 flex flex-col gap-5" do
+    p_ [class_ "text-sm text-textWeak -mt-3"] $ toHtml desc
     form_
       [ hxPost_ action
       , class_ "flex flex-col gap-4"
       , hxTarget_ "#prometheus-targets"
       , hxSwap_ "outerMorph"
-      , [__|on htmx:after:request
-        if event.target is me and event.detail.ctx.response.status is 200 and event.detail.ctx.response.headers.get('HX-Reswap') is not 'none'
-          call me.closest('dialog').close()
-        end
-      |]
       ]
       do
         field_ "name" "Name" True def{placeholder = "api-gateway", value = maybe "" (.name) mcfg, extraAttrs = [autofocus_]}
         field_ "url" "Metrics URL" True def{inputType = "url", placeholder = "http://service:9090/metrics", value = maybe "" (.url) mcfg, hint = Just "Must be reachable from Monoscope and return the Prometheus text exposition format."}
-        label_ [class_ "flex flex-col gap-1 text-sm"] do
-          span_ [class_ "text-textWeak"] "Scrape interval"
-          -- No sub-minute options: the dispatcher ticks once per minute, so a shorter
-          -- interval can't be honoured. Always include the config's current value (even if
-          -- off-list) so editing an unrelated field never silently rewrites the interval.
-          let cur = maybe 60 (.scrapeIntervalSeconds) mcfg
-              presets = [(60, "1 minute"), (300, "5 minutes"), (900, "15 minutes"), (3600, "1 hour")] :: [(Int, Text)]
-              opts = if any ((== cur) . fst) presets then presets else sortWith fst ((cur, show cur <> "s") : presets)
-          select_ [class_ "select select-bordered w-full", name_ "scrapeInterval"] $ options_ (Just $ show cur) [(show v, l) | (v, l) <- opts]
+        -- No sub-minute options: the dispatcher ticks once per minute, so a shorter
+        -- interval can't be honoured. Always include the config's current value (even if
+        -- off-list) so editing an unrelated field never silently rewrites the interval.
+        let cur = maybe 60 (.scrapeIntervalSeconds) mcfg
+            presets = [(60, "1 minute"), (300, "5 minutes"), (900, "15 minutes"), (3600, "1 hour")] :: [(Int, Text)]
+            opts = if any ((== cur) . fst) presets then presets else sortWith fst ((cur, show cur <> "s") : presets)
+        formSelectFieldWith_ FieldMd def{inputId = Just (modalId <> "-scrapeInterval")} "Scrape interval" "scrapeInterval" False $ options_ (Just $ show cur) [(show v, l) | (v, l) <- opts]
         -- Optional fields stay collapsed until needed; auto-expanded when editing a target
         -- that already has them set, so existing values are never hidden behind the toggle.
         let hasAdvanced = maybe False (\c -> isJust c.authHeader || not (T.null (labelsToText c.extraLabels))) mcfg
         disclosure_ [open_ "" | hasAdvanced] "text-sm text-textWeak" "Advanced"
           $ div_ [class_ "flex flex-col gap-3 mt-3"] do
-            -- Never echo the saved token into the HTML (it would sit in the page source / proxy
-            -- caches): show an empty field, and on edit treat blank as "keep the saved token".
+            -- Never echo the saved token into the HTML (page source, proxy caches): a saved one shows
+            -- as the mask, which saves back as "keep it"; a cleared field removes it.
             let hasToken = maybe False (isJust . (.authHeader)) mcfg
-                (authPh, authHelp) =
-                  if hasToken
-                    then ("Leave blank to keep the saved token", "A token is saved. Enter a new value to replace it.")
-                    else ("Bearer <token>", "Sent as the Authorization header on every scrape.")
-            field_ "authHeader" "Authorization header" False def{inputType = "password", placeholder = authPh, hint = Just authHelp}
-            when hasToken $ formCheckbox_ FieldMd "Clear saved token" "clearAuth" []
+            field_ "authHeader" "Authorization header" False def{inputType = "password", placeholder = "Bearer <token>", value = bool "" PromCfg.mask hasToken, hint = Just $ bool "Sent as the Authorization header on every scrape." "A token is saved. Replace it, or clear the field to remove it." hasToken}
             field_ "extraLabels" "Static labels" False def{placeholder = "env=prod, team=core", value = maybe "" (labelsToText . (.extraLabels)) mcfg, hint = Just "Comma-separated key=value pairs, added to every series from this target."}
         div_ [class_ "prom-save-result"] ""
         div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
           button_
             [ type_ "button"
             , class_ "btn btn-ghost gap-1.5"
-            , hxPost_ (base <> "/test")
+            , hxPost_ (urls.prometheusSettingsTest pid)
             , term "hx-include" "closest form"
             , hxTarget_ "next .prom-test-result"
             , hxSwap_ "outerHTML"
@@ -755,11 +903,10 @@ promTargetModal_ pid mcfg = do
             button_ [type_ "submit", class_ "btn btn-primary"] (toHtml submitLabel)
         prometheusTestResult Nothing
   where
-    base = "/p/" <> pid.toText <> "/settings/prometheus"
     modalId, heading, desc, action, submitLabel :: Text
     (modalId, heading, desc, action, submitLabel) = case mcfg of
-      Nothing -> ("prometheus-modal", "Scrape a Prometheus endpoint", "We poll this endpoint on your schedule, parse the metrics exposition format, and ingest the samples as series you can chart and alert on.", base, "Add scrape target")
-      Just cfg -> ("prom-edit-" <> cfg.id.toText, "Edit Prometheus target", "Update how Monoscope scrapes this endpoint. Changes take effect on the next scrape.", base <> "/" <> cfg.id.toText <> "/edit", "Save changes")
+      Nothing -> ("prometheus-modal", "Scrape a Prometheus endpoint", "We poll this endpoint on your schedule, parse the metrics exposition format, and ingest the samples as series you can chart and alert on.", urls.prometheusSettingsPost pid, "Add scrape target")
+      Just cfg -> ("prom-edit-" <> cfg.id.toText, "Edit Prometheus target", "Update how Monoscope scrapes this endpoint. Changes take effect on the next scrape.", urls.prometheusSettingsEdit pid cfg.id, "Save changes")
     -- Inverse of 'parseLabelsText', to prefill the edit form.
     labelsToText :: AE.Value -> Text
     labelsToText (AE.Object o) = T.intercalate ", " [AEK.toText k <> "=" <> v | (k, AE.String v) <- AEKM.toList o]
@@ -770,10 +917,13 @@ promTargetModal_ pid mcfg = do
 
 
 -- | @Nothing@ is the not-yet-tested placeholder the form renders on first paint.
-prometheusTestResult :: Maybe (Either Text (Int, Int)) -> Html ()
+prometheusTestResult :: Maybe ScrapeProbe -> Html ()
 prometheusTestResult res = div_ [class_ "prom-test-result text-sm"] $ whenJust res \case
-  Right (n, ms) -> statusBadge_ True $ toHtml ("Scraped " <> show n <> " samples · " <> show ms <> "ms" :: Text)
-  Left err -> statusBadge_ False $ span_ [class_ "break-all"] (toHtml err)
+  ProbeScraped{samples, latencyMs} -> statusBadge_ True $ toHtml ("Scraped " <> countNoun samples "sample" <> " · " <> fmtInt latencyMs <> "ms")
+  ProbeRefused err -> failed $ refusalMessage err
+  ProbeFailed err -> failed err
+  where
+    failed err = statusBadge_ False $ span_ [class_ "break-all"] (toHtml err)
 
 
 -- | Success/error pill; the icon repeats the state so colour is never the only signal.
@@ -782,48 +932,40 @@ statusBadge_ ok = span_ [class_ $ "cbadge-sm inline-flex items-center gap-1 max-
 
 
 prometheusTargetsList :: PrometheusSettings -> Html ()
-prometheusTargetsList settings = div_ [id_ "prometheus-targets", class_ "mt-4"] do
-  if V.null cfgs
-    then emptyState_ def{icon = Just "objects-column"} "Scrape your Prometheus endpoints" $ if canEdit then "Add a /metrics endpoint to collect metrics on a schedule. Targets are grouped under the name you give them." else "A project editor can add a /metrics endpoint to collect metrics on a schedule."
-    else do
-      searchInput_ "w-full mb-3" "Filter targets…" [filterInputAttr_ "#prometheus-targets .itemsListItem"]
-      div_ [class_ "flex flex-col gap-2"] $ V.forM_ cfgs (prometheusTargetRow settings.projectId canEdit)
+prometheusTargetsList settings =
+  div_ [id_ "prometheus-targets", class_ "mt-4"]
+    $ resourceList_ "prometheus-targets" (Just "Filter targets…") (emptyState_ def{icon = Just "objects-column"} "Scrape your Prometheus endpoints" $ if canEdit then "Add a /metrics endpoint to collect metrics on a schedule. Targets are grouped under the name you give them." else "A project editor can add a /metrics endpoint to collect metrics on a schedule.")
+    $ map targetRow (V.toList settings.configs)
   where
-    cfgs = settings.configs
     canEdit = maybe False (>= ProjectMembers.PEdit) settings.permission
-
-
-prometheusTargetRow :: Projects.ProjectId -> Bool -> PromCfg.PrometheusScrapeConfig -> Html ()
-prometheusTargetRow pid canEdit cfg = div_ [class_ "itemsListItem flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between border border-strokeWeak rounded-md p-3"] do
-  div_ [class_ "flex flex-col min-w-0 gap-1"] do
-    div_ [class_ "flex items-center gap-2 flex-wrap"] do
-      healthBadge_
-      span_ [class_ "text-textStrong font-medium"] $ toHtml cfg.name
-      unless cfg.enabled $ span_ [class_ "cbadge-sm badge-neutral"] "paused"
-      when (isJust cfg.authHeader) $ faSprite_ "lock" "solid" "w-3 h-3 text-iconNeutral"
-    span_ [class_ "text-xs text-textWeak truncate"] $ toHtml cfg.url
-    div_ [class_ "text-xs text-textWeak flex items-center gap-1.5 flex-wrap"] do
-      toHtml ("every " <> show cfg.scrapeIntervalSeconds <> "s" :: Text)
-      whenJust cfg.lastScrapedAt \t -> span_ [] $ "· scraped " >> localTimeFmt_ "MMM dd, HH:mm" t
-      whenJust cfg.lastStatus \s -> span_ [class_ "truncate max-w-xs", title_ s] $ toHtml ("· " <> s)
-  div_ [class_ "flex flex-wrap items-center gap-1 shrink-0"] do
-    -- Filter the metrics explorer to this target's series (metric_source = service_name,
-    -- which sampleToMetricRecord sets to the config name).
-    a_ [class_ "btn btn-xs btn-ghost", href_ $ "/p/" <> pid.toText <> "/metrics?metric_source=" <> decodeUtf8 (urlEncode True (encodeUtf8 cfg.name))] "View metrics"
-    let cfgUrl = "/p/" <> pid.toText <> "/settings/prometheus/" <> cfg.id.toText
-        swapList = [hxTarget_ "#prometheus-targets", hxSwap_ "outerHTML"]
-    when canEdit do
-      promTargetModal_ pid (Just cfg)
-      button_ ([class_ "btn btn-xs btn-ghost", hxPatch_ cfgUrl] <> swapList) $ toHtml (bool "Resume" "Pause" cfg.enabled :: Text)
-      button_ ([class_ "btn btn-xs btn-ghost text-textError", hxDelete_ cfgUrl, hxConfirm_ "Remove this Prometheus target?"] <> swapList) "Delete"
-  where
-    -- Scrape health derived from last_status ("ok: …" / "error: …"). Distinct from the
-    -- on/off state so a target that's enabled-but-failing never shows a reassuring green.
-    healthBadge_ = case T.toLower . T.strip <$> cfg.lastStatus of
-      Just s
-        | "ok" `T.isPrefixOf` s -> statusBadge_ True "healthy"
-        | "error" `T.isPrefixOf` s -> statusBadge_ False "failing"
-      _ -> span_ [class_ "cbadge-sm badge-neutral"] "pending"
+    pid = settings.projectId
+    targetRow cfg =
+      ResourceRow
+        { -- From last_status ("ok: …" / "error: …"), apart from on/off, so an enabled-but-failing target never shows green.
+          health = case T.toLower . T.strip <$> cfg.lastStatus of
+            Just st | "ok" `T.isPrefixOf` st -> (SuccessBadge, "circle-check", "healthy")
+            Just st | "error" `T.isPrefixOf` st -> (ErrorBadge, "circle-exclamation", "failing")
+            _ -> (NeutralBadge, "clock", "pending")
+        , title = do
+            span_ [class_ "text-textStrong font-medium"] $ toHtml cfg.name
+            unless cfg.enabled $ span_ [class_ "cbadge-sm badge-neutral"] "paused"
+            when (isJust cfg.authHeader) $ faSprite_ "lock" "solid" "w-3 h-3 text-iconNeutral"
+        , details =
+            [ toHtml cfg.url
+            , div_ [class_ "flex items-center gap-1.5 flex-wrap"] do
+                toHtml ("every " <> show cfg.scrapeIntervalSeconds <> "s" :: Text)
+                whenJust cfg.lastScrapedAt \t -> span_ [] $ "· scraped " >> localTimeFmt_ "MMM dd, HH:mm" t
+                whenJust cfg.lastStatus \st -> span_ [class_ "truncate max-w-xs", title_ st] $ toHtml ("· " <> st)
+            ]
+        , actions = do
+            -- The metrics explorer filtered to this target's series (metric_source is the config name).
+            a_ [class_ "btn btn-xs btn-ghost", href_ $ (urls.traces pid).metricsOVGetH Nothing Nothing Nothing Nothing (Just cfg.name) Nothing Nothing Nothing Nothing Nothing Nothing] "View metrics"
+            let swapList = [hxTarget_ "#prometheus-targets", hxSwap_ "outerHTML"]
+            when canEdit do
+              promTargetModal_ pid (Just cfg)
+              button_ ([class_ "btn btn-xs btn-ghost", hxPatch_ $ urls.prometheusSettingsToggle pid cfg.id] <> swapList) $ toHtml (bool "Resume" "Pause" cfg.enabled :: Text)
+              button_ ([class_ "btn btn-xs btn-ghost text-textError", hxDelete_ $ urls.prometheusSettingsDelete pid cfg.id, hxConfirm_ "Remove this Prometheus target?"] <> swapList) "Delete"
+        }
 
 
 ----------------------------------------------------------------------
@@ -836,7 +978,7 @@ prometheusTargetRow pid canEdit cfg = div_ [class_ "itemsListItem flex flex-col 
 -- >>> map (display @TestChannel) [minBound .. maxBound]
 -- ["all","email","slack","discord","whatsapp","pagerduty"]
 -- >>> parseUrlPiece "sms" :: Either Text TestChannel
--- Left "Invalid TC value: sms"
+-- Left "Invalid value: sms"
 data TestChannel = TCAll | TCEmail | TCSlack | TCDiscord | TCWhatsapp | TCPagerduty
   deriving (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (AE.ToJSON, Display, FromHttpApiData, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "TC" TestChannel
@@ -847,7 +989,7 @@ data TestChannel = TCAll | TCEmail | TCSlack | TCDiscord | TCWhatsapp | TCPagerd
 -- >>> map (display @TestStatus) [TSSent, TSSkipped]
 -- ["sent","skipped"]
 -- >>> parseUrlPiece "delivered" :: Either Text TestStatus
--- Left "Invalid TS value: delivered"
+-- Left "Invalid value: delivered"
 data TestStatus = TSSent | TSSkipped
   deriving (Eq, Generic, Read, Show)
   deriving (AE.ToJSON, Display, FromHttpApiData, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "TS" TestStatus
@@ -885,16 +1027,28 @@ instance ToHtml NotificationTestHistoryGet where
   toHtmlRaw = toHtml
 
 
-notificationsTestPostH :: Projects.ProjectId -> TestForm -> ATAuthCtx (RespHeaders (Html ()))
+-- | A test send that reached its channel, or the reason it was skipped (recorded in the history either way).
+data TestOutcome = TestSent TestChannel | TestSkipped Text
+  deriving stock (Eq, Show)
+
+
+instance Outcome TestOutcome where
+  outcomeToast = \case
+    TestSent channel -> Just $ successToast $ bool ("Test " <> display channel <> " notification sent!") "Test notification sent to all channels!" (channel == TCAll)
+    TestSkipped _ -> Nothing
+
+
+notificationsTestPostH :: Projects.ProjectId -> TestForm -> ATAuthCtx (RespHeaders (Done TestOutcome))
 notificationsTestPostH pid TestForm{..} = do
+  -- Sends through operator accounts, so Editors only and never the demo guest.
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   -- Rate limit: check if test was sent in last 60 seconds
   now <- Time.currentTime
   recentCount <- fromMaybe (0 :: Int) <$> Hasql.interpOne [HI.sql|SELECT COUNT(*)::BIGINT FROM apis.notification_test_history WHERE project_id = #{pid} AND created_at > #{now}::timestamptz - interval '60 seconds'|]
   when (recentCount > 0)
     $ throwError err400{errBody = "Rate limit: Please wait 60 seconds between test notifications"}
 
-  (_, project) <- Projects.sessionAndProject pid
-  let baseAlert = bool (sampleAlertByIssueTypeText issueType project.title) sampleReport (issueType == "report")
+  let baseAlert = sampleAlertByIssueTypeText issueType project.title
   -- Build a real signed widget URL so the test exercises the same image path
   -- as production alerts (webhook transport lifts it into attachments.image_url).
   -- The chart may be empty for the sample hash; what matters is that signing,
@@ -905,17 +1059,16 @@ notificationsTestPostH pid TestForm{..} = do
       let errHash = (errorData :: ErrorPatterns.ATError).hash
       chartUrlM <- errorTrendChartUrl appCtx pid errHash (addUTCTime (-3600) now) now
       pure baseAlert{chartUrl = chartUrlM}
-    (EndpointAlert{}; ShapeAlert; ReportAlert{}; MonitorsAlert{}; LogPatternAlert{}; LogPatternRateChangeAlert{}; MonitorsRecoveryAlert{}) -> pure baseAlert
+    (EndpointAlert{}; ShapeAlert; RoutineReportAlert{}; MonitorsAlert{}; LogPatternAlert{}; LogPatternRateChangeAlert{}; MonitorsRecoveryAlert{}) -> pure baseAlert
 
   Log.logTrace "Sending test notification" (channel, pid, issueType)
 
-  let projectUrl = "/p/" <> pid.toText
-      fullProjectUrl = appCtx.env.hostUrl <> "p/" <> pid.toText
+  let projectUrl = urls.homeGet pid
+      issuesUrl = hostPath appCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []
       testTemplate
         | Just mk <- lookup issueType [("runtime_exception", ET.runtimeErrorsEmail), ("escalating_errors", ET.escalatingErrorsEmail), ("regressed_errors", ET.regressedErrorsEmail), ("error_spike", ET.errorSpikesEmail)] =
-            mk project.title fullProjectUrl (fullProjectUrl <> "/issues/") [] Nothing Nothing Nothing
-        | issueType == "report" = ET.sampleWeeklyReport "" ""
-        | otherwise = ET.anomalyEndpointEmail "Test User" project.title (fullProjectUrl <> "/issues") [ET.EndpointAlertRow "GET /api/v1/test" (Just "api.example.com") (Just "api-service") (Just "production")]
+            mk project.title (hostPath appCtx.config.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
+        | otherwise = ET.anomalyEndpointEmail "Test User" project.title issuesUrl [ET.EndpointAlertRow "GET /api/v1/test" (Just "api.example.com") (Just "api-service") (Just "production")]
       sendTestEmail email = let (subj, html) = testTemplate; subj' = "[Test] " <> subj in sendRenderedEmail email subj' (ET.renderEmail subj' html)
 
   -- The @everyone team is the single source of truth for project notification settings,
@@ -939,7 +1092,13 @@ notificationsTestPostH pid TestForm{..} = do
             )
         TCSlack -> Just (Just ProjectMembers.Slack, \t -> forM_ t.slack_channels (sendSlackAlert Nothing alert pid project.title . Just) $> V.length t.slack_channels)
         TCDiscord -> Just (Just ProjectMembers.Discord, \t -> forM_ t.discord_channels (sendDiscordAlert Nothing alert pid project.title . Just) $> V.length t.discord_channels)
-        TCWhatsapp -> Just (Just ProjectMembers.Phone, \t -> if V.null t.phone_numbers then pure 0 else sendWhatsAppAlert alert pid project.title t.phone_numbers $> V.length t.phone_numbers)
+        TCWhatsapp ->
+          Just
+            ( Just ProjectMembers.Phone
+            , \t -> do
+                phones <- Projects.projectPhoneRecipients pid (V.toList t.phone_numbers)
+                if null phones then pure 0 else sendWhatsAppAlert alert pid project.title (V.fromList phones) $> length phones
+            )
         TCPagerduty -> Just (Just ProjectMembers.Pagerduty, \t -> forM_ t.pagerduty_services (\k -> sendPagerdutyAlertToService k alert project.title projectUrl) $> V.length t.pagerduty_services)
 
   (attempts, skipReason) <- case senderFor channel of
@@ -957,10 +1116,9 @@ notificationsTestPostH pid TestForm{..} = do
   when (status == TSSent) $ Activation.recordActivationMilestone pid Activation.NotificationTestSent
 
   Log.logTrace "Test notification complete" (channel, pid, status, attempts)
-  case status of
-    TSSent -> addSuccessToast (bool ("Test " <> display channel <> " notification sent!") "Test notification sent to all channels!" (channel == TCAll)) Nothing
-    TSSkipped -> addErrorToast ("Test skipped: " <> fromMaybe "unknown" err) Nothing
-  addRespHeaders mempty
+  done =<< case status of
+    TSSent -> pure $ TestSent channel
+    TSSkipped -> let reason = fromMaybe "unknown" err in TestSkipped reason <$ addErrorToast ("Test skipped: " <> reason) Nothing
 
 
 notificationsTestHistoryGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders NotificationTestHistoryGet)
@@ -973,10 +1131,19 @@ notificationsTestHistoryGetH pid = do
 
 
 historyHtml_ :: [TestHistory] -> Html ()
-historyHtml_ [] = emptyState_ def{size = ESCompact} "No test notifications sent yet" "Test your integrations to see results here"
-historyHtml_ tests = div_ [class_ "bg-bgRaised rounded-lg border border-strokeWeak overflow-hidden"] $ table_ [class_ "table table-sm w-full"] (thead_ [class_ "text-xs text-left text-textStrong font-semibold uppercase bg-fillWeaker border-b border-strokeWeak"] (tr_ (th_ [class_ "p-3"] "Status" <> th_ [class_ "p-3"] "Channel" <> th_ [class_ "p-3"] "Alert Type" <> th_ [class_ "p-3 text-right"] "Time")) <> tbody_ [class_ "text-sm divide-y divide-strokeWeak"] (foldMap' renderRow tests))
-  where
-    renderRow t = tr_ [class_ "hover-only:hover:bg-fillWeaker transition-colors"] (td_ [class_ "p-3"] (case t.status of TSSent -> statusBadge_ True "Sent"; TSSkipped -> statusBadge_ False "Failed") <> td_ [class_ "p-3 capitalize font-medium"] (toHtml $ if t.channel == TCAll then "All channels" else display t.channel) <> td_ [class_ "p-3 text-textWeak"] (toHtml $ T.replace "_" " " t.issueType) <> td_ [class_ "p-3 text-right tabular-nums text-textWeak"] (localTimeFmt_ "MMM dd, HH:mm" t.createdAt))
+historyHtml_ tests =
+  toHtml
+    Table.Table
+      { config = def{Table.elemID = "notification-test-history", Table.renderAsTable = True, Table.zeroStateSize = ESCompact, Table.thClasses = "text-xs text-left text-textStrong font-semibold uppercase bg-fillWeaker border-b border-strokeWeak p-3 whitespace-nowrap"}
+      , rows = V.fromList tests
+      , features = def{Table.rowAttrs = Just $ const [class_ "hover-only:hover:bg-fillWeaker transition-colors"], Table.zeroState = Just Table.ZeroState{icon = "", title = "No test notifications sent yet", description = "Test your integrations to see results here", action = Table.ESNone}}
+      , columns =
+          [ Table.col "Status" (\t -> case t.status of TSSent -> statusBadge_ True "Sent"; TSSkipped -> statusBadge_ False "Failed") & Table.withAttrs [class_ "p-3"]
+          , Table.col "Channel" (\t -> toHtml $ if t.channel == TCAll then "All channels" else display t.channel) & Table.withAttrs [class_ "p-3 capitalize font-medium"]
+          , Table.col "Alert Type" (toHtml . T.replace "_" " " . (.issueType)) & Table.withAttrs [class_ "p-3 text-textWeak"]
+          , Table.col "Time" (localTimeFmt_ "MMM dd, HH:mm" . (.createdAt)) & Table.withAttrs [class_ "p-3 text-right tabular-nums text-textWeak"]
+          ]
+      }
 
 
 ----------------------------------------------------------------------
@@ -1028,10 +1195,13 @@ data LSEvent
   deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "LS" LSEvent
 
 
+-- | Subscription objects carry the item, plan and order (an expiry may null the item and order);
+-- invoice objects carry only @subscription_id@.
 data Attributes = Attributes
-  { firstSubscriptionItem :: FirstSubItem
-  , productName :: Text
-  , orderId :: Int
+  { firstSubscriptionItem :: Maybe FirstSubItem
+  , subscriptionId :: Maybe Int
+  , productName :: Maybe Text
+  , orderId :: Maybe Int
   , userEmail :: Text
   }
   deriving stock (Generic, Show)
@@ -1057,13 +1227,10 @@ data WebhookData = WebhookData
 -- | LS signs a hex-encoded HMAC-SHA256 of the raw body in the X-Signature header.
 --
 -- >>> import "monoscope" Pages.Settings qualified as PS
--- >>> import Data.ByteString.Base16 qualified as B16
--- >>> import Data.ByteArray qualified as BA
--- >>> import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
--- >>> import "cryptonite" Crypto.Hash (SHA256)
+-- >>> import "monoscope" Utils qualified as U
 -- >>> let body = "{\"event\":\"x\"}" :: ByteString
 -- >>> let secret = "s3cret" :: ByteString
--- >>> let sig = decodeUtf8 (B16.encode (BA.convert (HMAC.hmac secret body :: HMAC.HMAC SHA256) :: ByteString)) :: Text
+-- >>> let sig = U.hmacSha256Hex "s3cret" body
 -- >>> PS.verifyLemonSqueezySignature sig body secret
 -- True
 -- >>> PS.verifyLemonSqueezySignature sig body "wrong"
@@ -1076,26 +1243,20 @@ data WebhookData = WebhookData
 -- False
 verifyLemonSqueezySignature :: Text -> ByteString -> ByteString -> Bool
 verifyLemonSqueezySignature sigHeader payload secret =
-  maybe False (BA.constEq expected) $ rightToMaybe $ B16.decode $ encodeUtf8 sigHeader
-  where
-    expected = BA.convert (HMAC.hmac secret payload :: HMAC.HMAC SHA256) :: ByteString
+  maybe False (BA.constEq (hmacSha256 secret payload)) $ rightToMaybe $ B16.decode $ encodeUtf8 sigHeader
 
 
--- | Email every member about a billing change; @mk@ renders from the project title and billing URL
--- (e.g. @ET.planDowngradedEmail reason@).
-notifyPlanChange :: (DB es, Notify.Notify :> es) => EnvConfig -> Projects.Project -> (Text -> Text -> (Text, Html ())) -> Eff es ()
-notifyPlanChange envCfg project mk = do
-  let (subj, html) = mk project.title (billingUrl envCfg project.id)
-  Projects.usersByProjectId project.id >>= traverse_ \u -> sendRenderedEmail (CI.original u.email) subj (ET.renderEmail subj html)
-
-
-billingUrl :: EnvConfig -> Projects.ProjectId -> Text
-billingUrl envConfig pid = envConfig.hostUrl <> "p/" <> pid.toText <> "/manage_billing"
+-- | An HMAC under the empty key is anyone's to compute: an unset secret refuses every event.
+requireWebhookSecret :: Text -> Text -> ATBaseCtx ()
+requireWebhookSecret provider secret = when (T.null secret) do
+  Log.logAttention "Billing webhook signing secret unset; refusing event" provider
+  throwError err503
 
 
 webhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 webhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
+  requireWebhookSecret "lemon_squeezy" envConfig.lemonSqueezyWebhookSecret
   let secret = encodeUtf8 envConfig.lemonSqueezyWebhookSecret
       sigValid = maybe False (\h -> verifyLemonSqueezySignature h rawBody secret) sigHeaderM
   unless sigValid $ Log.logAttention "ls_webhook_sig_mismatch" (T.take 8 <$> sigHeaderM, BS.length rawBody)
@@ -1106,21 +1267,31 @@ webhookPostH sigHeaderM rawBody = do
     Left err -> do
       Log.logAttention "LS webhook invalid JSON" (err, decodeUtf8 @Text (BS.take 256 rawBody))
       throwError err400{errBody = "invalid json"}
-  let orderId = dat.dataVal.attributes.orderId
-      subItem = dat.dataVal.attributes.firstSubscriptionItem
-      plan = dat.dataVal.attributes.productName
+  let attrs = dat.dataVal.attributes
+      orderIdM = attrs.orderId
+      subItemM = attrs.firstSubscriptionItem
+      -- A subscription object's own id is the subscription id.
+      subIdM = (.subscriptionId) <$> subItemM <|> attrs.subscriptionId <|> readMaybe (toString dat.dataVal.id)
+      -- Found by order when the event names one, else by subscription.
+      target =
+        ((\o -> (Projects.projectByOrderId (show o), Projects.downgradeToFree o)) <$> orderIdM)
+          <|> ((\s -> (Projects.projectBySubId (show s), Projects.downgradeToFreeBySubId (show s))) <$> subIdM)
+      ids = (show orderIdM :: Text, show subIdM :: Text)
+      targetProject = maybe (pure Nothing) fst target
       downgrade reason = do
-        Projects.projectByOrderId (show orderId) >>= \case
-          Just project -> do
-            rows <- Projects.downgradeToFree orderId
-            when (rows == 0) $ Log.logAttention "LS downgrade touched 0 rows" (show orderId :: Text, reason)
-            when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (show orderId :: Text, rows)
-            Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
-          Nothing ->
-            Log.logAttention "LS downgrade: no project for order_id" (show orderId :: Text, dat.meta.eventName, reason)
+        case target of
+          Just (_, transition) -> do
+            rows <- Jobs.queuePlanChange (transition reason)
+            when (rows == 0) $ Log.logInfo "LS downgrade made no plan transition" (ids, reason)
+            when (rows > 1) $ Log.logAttention "LS downgrade touched multiple rows" (ids, rows)
+          Nothing -> Log.logAttention "LS downgrade: event names no order or subscription" (dat.meta.eventName, reason)
         pure "downgraded"
+      -- Created and upgrade events need the subscription object's item, order and plan.
+      withSubscription apply = case (subItemM, orderIdM, attrs.productName) of
+        (Just subItem, Just orderId, Just plan) -> apply subItem orderId plan
+        _ -> "" <$ Log.logInfo "LS event without its subscription's item, order or plan; nothing to apply" (dat.meta.eventName, ids)
   case parseUrlPiece dat.meta.eventName of
-    Right LSSubscriptionCreated -> do
+    Right LSSubscriptionCreated -> withSubscription \subItem orderId plan -> do
       currentTime <- utcToZonedTime utc <$> Time.currentTime
       subId <- Projects.LemonSubId <$> UUIDEff.genUUID
       let projectId = fromMaybe "" (dat.meta.customData >>= (.projectId))
@@ -1138,32 +1309,29 @@ webhookPostH sigHeaderM rawBody = do
               }
       _ <- Projects.addSubscription sub
       -- Safety net: update project billing if frontend checkout callback failed
-      whenJust (Projects.projectIdFromText projectId) \pid -> do
+      whenJust (Projects.projectIdFromText projectId) \pid -> ifM (Projects.subItemBilledElsewhere pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
         void $ Projects.updateProjectBilling pid (Projects.PlanName plan) (Projects.SubId $ show subItem.subscriptionId) (Projects.SubItemId $ show subItem.id) (Projects.OrderId $ show orderId)
         whenJustM (Projects.projectById pid) \project ->
           Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
       pure "subscription created"
-    Right LSSubscriptionCancelled -> downgrade "was cancelled"
-    Right LSSubscriptionExpired -> downgrade "has expired"
+    Right LSSubscriptionCancelled -> downgrade Projects.SubscriptionCancelled
+    Right LSSubscriptionExpired -> downgrade Projects.SubscriptionExpired
     -- Dunning retry: notify only, don't downgrade. Mirrors Stripe's invoice.payment_failed policy.
     -- subscription_expired/_cancelled will downgrade if retries ultimately fail.
     Right LSSubscriptionPaymentFailed -> do
-      whenJustM (Projects.projectByOrderId (show orderId)) \project ->
+      whenJustM targetProject \project ->
         Notify.runNotifyProduction $ notifyPlanChange envConfig project ET.paymentFailedEmail
-      Log.logAttention "LS subscription_payment_failed (no downgrade)" (show orderId :: Text, subItem.subscriptionId)
+      Log.logAttention "LS subscription_payment_failed (no downgrade)" ids
       pure "payment failed notified"
-    Right LSSubscriptionPaused -> downgrade "was paused"
-    Right LSSubscriptionPaymentRefunded -> downgrade "payment refunded"
-    Right (LSSubscriptionResumed; LSSubscriptionUnpaused; LSSubscriptionPaymentSuccess; LSSubscriptionPaymentRecovered; LSSubscriptionPlanChanged) -> do
-      rows <- Projects.upgradeToPaid orderId subItem.subscriptionId subItem.id (Projects.PlanName plan)
-      when (rows == 0) $ Log.logAttention "LS upgrade touched 0 rows" (show orderId :: Text, subItem.subscriptionId, plan)
+    Right LSSubscriptionPaused -> downgrade Projects.SubscriptionPaused
+    Right LSSubscriptionPaymentRefunded -> downgrade Projects.PaymentRefunded
+    Right (LSSubscriptionResumed; LSSubscriptionUnpaused; LSSubscriptionPaymentSuccess; LSSubscriptionPaymentRecovered; LSSubscriptionPlanChanged) -> withSubscription \subItem orderId plan -> do
+      rows <- Jobs.queuePlanChange $ Projects.upgradeToPaid orderId subItem.subscriptionId subItem.id (Projects.PlanName plan)
+      when (rows == 0) $ Log.logInfo "LS upgrade made no plan transition" (show orderId :: Text, subItem.subscriptionId, plan)
       when (rows > 1) $ Log.logAttention "LS upgrade touched multiple rows" (show orderId :: Text, rows)
-      Projects.projectBySubId (show subItem.subscriptionId) >>= \case
-        Just project -> Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
-        Nothing -> Log.logAttention "LS upgrade: no project for sub_id" (show orderId :: Text, subItem.subscriptionId, plan)
       pure "upgraded"
     Right LSSubscriptionUpdated -> do
-      Log.logInfo "LS subscription_updated (no-op)" (show orderId :: Text, subItem.subscriptionId, plan)
+      Log.logInfo "LS subscription_updated (no-op)" (ids, attrs.productName)
       pure "updated"
     Left _ -> do
       Log.logInfo "LS webhook unhandled event" dat.meta.eventName
@@ -1295,7 +1463,7 @@ data StripePeriods = StripePeriods
 
 stripeBillingPeriods :: (IOE :> es, Log.Log :> es, W.HTTP :> es) => EnvConfig -> Projects.Project -> Eff es (Maybe StripePeriods)
 stripeBillingPeriods envCfg project
-  | Projects.isFreeTier project.paymentPlan = pure Nothing
+  | Projects.isFreeTier project.paymentPlan || project.id == Projects.demoProjectId = pure Nothing
   | Projects.projectProvider project /= Projects.StripeProvider = pure Nothing
   | otherwise = case mfilter (not . T.null) project.subId of
       Nothing -> pure Nothing
@@ -1344,7 +1512,7 @@ billingPage d = div_ [] do
         span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml d.paymentPlan
         tonePill_ NeutralBadge "Active"
       div_ [class_ "flex items-baseline gap-0.5"] do
-        span_ [class_ "text-2xl text-textStrong font-bold tabular-nums"] $ toHtml $ "$" <> show @Text basePriceNum
+        span_ [class_ "text-2xl text-textStrong font-bold tabular-nums"] $ toHtml $ "$" <> fmtInt basePriceNum
         span_ [class_ "text-textWeak text-sm"] "/mo"
 
     -- Usage section
@@ -1356,14 +1524,13 @@ billingPage d = div_ [] do
         div_ [class_ "text-sm text-textWeak mt-0.5"] $ maybe "Estimated this cycle" (const "Stripe's current invoice total") d.currentInvoice
         let bytesSuffix = bool "" (" · " <> formatBytes d.totalBytes) (d.totalBytes > 0)
             usageLine =
-              fmt (commaizeF reqs)
-                <> " requests"
+              countNoun reqs "request"
                 <> bytesSuffix
-                <> bool "" (" · " <> fmt (commaizeF $ d.aiInputTokens + d.aiOutputTokens) <> " estimated AI tokens") (d.aiInputTokens + d.aiOutputTokens > 0)
+                <> bool "" (" · " <> fmtInt (d.aiInputTokens + d.aiOutputTokens) <> " estimated AI tokens") (d.aiInputTokens + d.aiOutputTokens > 0)
         div_ [class_ "text-xs text-textWeak mt-1 tabular-nums"] $ toHtml usageLine
         when (d.aiInputTokens + d.aiOutputTokens > 0) $ div_ [class_ "mt-3 grid grid-cols-2 gap-x-6 gap-y-1 max-w-md text-xs"] do
           span_ [class_ "text-textWeak"] "AI input / output"
-          span_ [class_ "text-right text-textStrong tabular-nums"] $ toHtml $ fmt (commaizeF d.aiInputTokens) <> " / " <> fmt (commaizeF d.aiOutputTokens)
+          span_ [class_ "text-right text-textStrong tabular-nums"] $ toHtml $ fmtInt d.aiInputTokens <> " / " <> fmtInt d.aiOutputTokens
           span_ [class_ "text-textWeak"] "AI usage charge"
           span_ [class_ "text-right text-textStrong tabular-nums"] $ toHtml $ bool (usd aiCost) "$0.00 on Free" isFree
       unless (T.null d.lastReported)
@@ -1372,9 +1539,9 @@ billingPage d = div_ [] do
 
     -- Actions (kept above the breakdown so they remain near the headline numbers)
     div_ [class_ "border-t border-strokeWeak pt-6 flex items-center gap-3"] do
-      label_ [Lucid.for_ "pricing-modal", class_ "btn btn-sm btn-primary cursor-pointer"] "Change plan"
+      dialogTrigger_ "pricing-modal" [class_ "btn btn-sm btn-primary cursor-pointer"] "Change plan"
       when (d.provider /= Projects.NoBillingProvider)
-        $ a_ [class_ "btn btn-sm btn-ghost text-textBrand", term "hx-preload" "false", hxGet_ $ "/p/" <> d.pid.toText <> "/manage_subscription"] "Manage subscription"
+        $ a_ [class_ "btn btn-sm btn-ghost text-textBrand", term "hx-preload" "false", hxGet_ $ urls.projects.manageSubscriptionGet d.pid] "Manage subscription"
 
     -- Daily breakdown
     dailyUsageBreakdown_ isFree d.cycleStart d.aiInputRate d.aiOutputRate d.dailyUsage
@@ -1382,16 +1549,14 @@ billingPage d = div_ [] do
     -- Past cycles
     pastCyclesSection_ isFree basePriceNum d.pastCycles
 
-  modalWith_ "pricing-modal" def{boxClass = "w-full max-w-6xl p-4 sm:p-8 lg:px-16 lg:py-12", wrapperClass = "p-3 sm:p-8"} Nothing do
-    div_ [class_ "text-center text-sm text-textWeak w-full mx-auto max-w-96"] do
-      span_ [class_ "text-textStrong text-2xl font-semibold"] "Compare Plans"
-      p_ [class_ "mt-2 mb-4"] "Drag the slider to estimate costs at different usage levels."
+  nativeDialog_ "pricing-modal" "Compare Plans" "w-full max-w-6xl p-4 sm:p-8 lg:px-16 lg:py-12" do
+    p_ [class_ "mt-1 mb-4 text-sm text-textWeak"] "Drag the slider to estimate costs at different usage levels."
     -- Free upgrades use Stripe; billing recovery keeps the existing provider.
     paymentPlanPicker d.pid d.lemonUrl d.critical d.paymentPlan d.enableFreetier d.basicAuthEnabled d.trialEligible False (bool d.provider Projects.NoBillingProvider isFree)
 
 
 usd :: Double -> Text
-usd n = "$" <> toText (printf "%.2f" n :: String)
+usd n = "$" <> formatFixedCommas (Just 2) n
 
 
 -- | Stripe reports money in the currency's minor unit.
@@ -1405,8 +1570,19 @@ overageReqs n = max 0 (n - 20_000_000)
 
 
 -- | Sticky table header cell: opaque background so scrolled rows can't show through.
-stickyTh_ :: Text -> Html () -> Html ()
-stickyTh_ cls = th_ [class_ ("font-medium px-3 py-2 sticky top-0 z-10 bg-fillWeak border-b border-strokeWeak " <> cls)]
+-- | A billing table: 'Table.Table' with a sticky header inside @scroll@ (the grid's y overflow).
+usageTable :: Text -> Text -> [Table.Column a] -> [a] -> (a -> [Attribute]) -> Table.Table a
+usageTable elemID scroll columns rows rowAttrs =
+  Table.Table
+    { config = def{Table.renderAsTable = True, Table.elemID, Table.noSurface = True, Table.gridClasses = "border border-strokeWeak rounded-md " <> scroll, Table.tableClasses = "w-full text-sm tabular-nums border-separate border-spacing-0", Table.thClasses = "font-medium px-3 py-2 sticky top-0 z-10 bg-fillWeak border-b border-strokeWeak text-textWeak text-xs uppercase tracking-wide", Table.containerClasses = "w-full"}
+    , columns
+    , rows = V.fromList rows
+    , features = def{Table.rowAttrs = Just rowAttrs}
+    }
+
+
+usageCol :: Text -> Text -> (a -> Html ()) -> Table.Column a
+usageCol cls name = Table.withAttrs [class_ $ "px-3 py-2 " <> cls] . Table.col name
 
 
 -- | Per-day usage table for the last 30 days. Cost shown is the marginal
@@ -1421,7 +1597,7 @@ dailyUsageBreakdown_ isFree cycleStartDay inputRate outputRate rows = div_ [clas
       totalReqs = sum (map (.requests) cycleRows)
       totalBytes = sum [u.eventBytes + u.metricBytes | u <- cycleRows]
       totalAITokens = sum [u.aiInputTokens + u.aiOutputTokens | u <- cycleRows]
-      summaryRight = fmt (commaizeF totalReqs) <> " rows" <> bool "" (" · " <> formatBytes totalBytes) (totalBytes > 0) <> bool "" (" · " <> fmt (commaizeF totalAITokens) <> " AI tokens") (totalAITokens > 0)
+      summaryRight = countNoun totalReqs "row" <> bool "" (" · " <> formatBytes totalBytes) (totalBytes > 0) <> bool "" (" · " <> fmtInt totalAITokens <> " AI tokens") (totalAITokens > 0)
   div_ [class_ "flex items-baseline justify-between"] do
     sectionLabel_ "Daily breakdown"
     span_ [class_ "text-xs text-textWeak tabular-nums"] $ toHtml @Text summaryRight
@@ -1438,40 +1614,24 @@ dailyUsageBreakdown_ isFree cycleStartDay inputRate outputRate rows = div_ [clas
           withRunning = reverse $ snd $ mapAccumL (\acc u -> let acc' = bool acc 0 (u.day < cycleStartDay) + u.requests in (acc', (u, acc' - u.requests, acc'))) (0 :: Int64) (sortWith (.day) rows)
       unless hasMetrics
         $ callout_ NeutralBadge (Just "No metric ingestion this cycle.") "Only logs and traces have been ingested."
-      div_ [class_ "border border-strokeWeak rounded-md overflow-hidden max-h-96 overflow-y-auto"] do
-        table_ [class_ "w-full text-sm tabular-nums border-separate border-spacing-0"] do
-          -- `border-separate` keeps the header's border-bottom from being clipped
-          -- by sticky positioning.
-          thead_ [class_ "text-textWeak text-xs uppercase tracking-wide"] do
-            tr_ do
-              stickyTh_ "text-left" "Date"
-              stickyTh_ "text-right" "Events"
-              stickyTh_ "text-right" "Metrics"
-              stickyTh_ "text-right" "AI tokens"
-              stickyTh_ "text-left w-1/4" ""
-              stickyTh_ "text-right" "Est. cost"
-          let countCell :: Int64 -> Int64 -> Bool -> Html ()
-              countCell bytes n0 strong = td_ [class_ "px-3 py-2 text-right whitespace-nowrap"] do
-                div_ [class_ (bool "text-textWeak" "text-textStrong" strong)]
-                  $ toHtml @Text
-                  $ bool (fmt (commaizeF n0)) "—" (n0 <= 0)
-                when (bytes > 0)
-                  $ div_ [class_ "text-2xs text-textWeak/80 leading-tight"]
-                  $ toHtml @Text (formatBytes bytes)
-          tbody_ do
-            forM_ withRunning \(u, prev, cur) -> do
-              let pct = max 1 $ min 100 $ (u.requests * 100) `div` maxDay
-                  preCycle = u.day < cycleStartDay
-                  dayOverage = overageReqs cur - overageReqs prev
-              tr_ [class_ $ "border-t border-strokeWeak align-top" <> bool "" " opacity-50" preCycle, title_ $ bool "" "Previous cycle — shown for context" preCycle] do
-                td_ [class_ $ "px-3 py-2 " <> bool "text-textStrong" "text-textWeak" preCycle] $ toHtml $ fmtDate "%a %b %e" u.day
-                countCell u.eventBytes (max 0 (u.requests - u.metrics)) True
-                countCell u.metricBytes u.metrics False
-                countCell 0 (u.aiInputTokens + u.aiOutputTokens) False
-                td_ [class_ "px-3 py-2"] do
-                  div_ [class_ "h-1.5 bg-fillWeak rounded-full overflow-hidden"] do
-                    div_ [class_ "h-full bg-fillBrand-strong", style_ ("width: " <> show pct <> "%")] mempty
-                td_ [class_ "px-3 py-2 text-right text-textWeak"] $ toHtml $ if isFree then "—" else usd (fromIntegral dayOverage / 1_000_000 + fromIntegral u.aiCostMicrousd / 1_000_000)
+      let countCell :: Bool -> (Int64, Int64) -> Html ()
+          countCell strong (bytes, n0) = do
+            div_ [class_ (bool "text-textWeak" "text-textStrong" strong)] $ toHtml @Text $ bool (fmtInt n0) "—" (n0 <= 0)
+            when (bytes > 0) $ div_ [class_ "text-2xs text-textWeak/80 leading-tight"] $ toHtml @Text (formatBytes bytes)
+          num = usageCol "text-right whitespace-nowrap"
+      toHtml
+        $ usageTable
+          "daily-usage"
+          "max-h-96 overflow-y-auto"
+          [ usageCol "text-left" "Date" \(u, _, _) -> span_ [class_ $ bool "text-textStrong" "text-textWeak" (u.day < cycleStartDay)] $ toHtml $ fmtDate "%a %b %e" u.day
+          , num "Events" \(u, _, _) -> countCell True (u.eventBytes, max 0 (u.requests - u.metrics))
+          , num "Metrics" \(u, _, _) -> countCell False (u.metricBytes, u.metrics)
+          , num "AI tokens" \(u, _, _) -> countCell False (0, u.aiInputTokens + u.aiOutputTokens)
+          , usageCol "w-1/4" "" \(u, _, _) -> div_ [class_ "h-1.5 bg-fillWeak rounded-full overflow-hidden"] $ div_ [class_ "h-full bg-fillBrand-strong", style_ ("width: " <> show (max 1 $ min 100 $ (u.requests * 100) `div` maxDay) <> "%")] mempty
+          , usageCol "text-right text-textWeak" "Est. cost" \(u, prev, cur) -> toHtml $ if isFree then "—" else usd (fromIntegral (overageReqs cur - overageReqs prev) / 1_000_000 + fromIntegral u.aiCostMicrousd / 1_000_000)
+          ]
+          withRunning
+          (\(u, _, _) -> let preCycle = u.day < cycleStartDay in [class_ $ "align-top" <> bool "" " opacity-50" preCycle, title_ $ bool "" "Previous cycle — shown for context" preCycle])
       when (activeDays < 30) $ div_ [class_ "text-xs text-textWeak"] $ toHtml $ countNoun activeDays "day" <> " with activity since " <> cycleStartText <> "."
       div_ [class_ "text-xs text-textWeak"] do
         if isFree
@@ -1503,31 +1663,24 @@ pastCyclesSection_ isFree basePrice cycles = div_ [class_ "border-t border-strok
   div_ [class_ "flex items-baseline justify-between"] do
     sectionLabel_ "Past cycles"
     span_ [class_ "text-xs text-textWeak"] $ toHtml $ countNoun (length cycles) "cycle"
-  div_ [class_ "border border-strokeWeak rounded-md overflow-hidden"] do
-    table_ [class_ "w-full text-sm tabular-nums border-separate border-spacing-0"] do
-      thead_ [class_ "text-textWeak text-xs uppercase tracking-wide"] do
-        tr_ do
-          stickyTh_ "text-left" "Cycle"
-          stickyTh_ "text-right" "Requests"
-          stickyTh_ "text-right" "Volume"
-          stickyTh_ "text-right" $ bool "Est. cost" "Charged" invoiced
-      tbody_ do
-        forM_ cycles \c -> do
-          -- end is exclusive; subtract 1 day for the human-facing label.
-          let endLabel = fmtDate "%b %-d" (addDays (-1) c.end)
-              startLabel = fmtDate "%b %-d, %Y" c.start
-              overage = overageReqs c.requests
-          tr_ [class_ "border-t border-strokeWeak"] do
-            td_ [class_ "px-3 py-2 text-textStrong"] $ toHtml @Text (startLabel <> " – " <> endLabel)
-            td_ [class_ "px-3 py-2 text-right text-textStrong"] $ toHtml @Text (fmt (commaizeF c.requests))
-            td_ [class_ "px-3 py-2 text-right text-textWeak"] $ toHtml @Text (bool "—" (formatBytes c.bytes) (c.bytes > 0))
-            td_ [class_ "px-3 py-2 text-right text-textWeak"] case c.invoice of
-              -- The amount is the link: an invoice the customer can open is the
-              -- only way to settle "why was I charged this".
-              Just inv ->
-                let amount = toHtml (usdCents inv.total)
-                 in maybe amount (\u -> a_ [class_ "link text-textBrand inline-flex items-center gap-1", href_ u, target_ "_blank", rel_ "noopener", title_ $ maybe "View this invoice on Stripe" ("Stripe invoice " <>) inv.number] $ amount <> faSprite_ "arrow-up-right-from-square" "regular" "w-3 h-3") inv.hostedUrl
-              Nothing -> toHtml $ bool (usd (fromIntegral basePrice + fromIntegral overage / 1_000_000 + fromIntegral c.aiCostMicrousd / 1_000_000)) "—" isFree
+  -- end is exclusive; subtract 1 day for the human-facing label.
+  toHtml
+    $ usageTable
+      "past-cycles"
+      "overflow-y-hidden"
+      [ usageCol "text-left text-textStrong" "Cycle" \c -> toHtml @Text (fmtDate "%b %-d, %Y" c.start <> " – " <> fmtDate "%b %-d" (addDays (-1) c.end))
+      , usageCol "text-right text-textStrong" "Requests" \c -> toHtml @Text (fmtInt c.requests)
+      , usageCol "text-right text-textWeak" "Volume" \c -> toHtml @Text (bool "—" (formatBytes c.bytes) (c.bytes > 0))
+      , usageCol "text-right text-textWeak" (bool "Est. cost" "Charged" invoiced) \c -> case c.invoice of
+          -- The amount is the link: an invoice the customer can open is the
+          -- only way to settle "why was I charged this".
+          Just inv ->
+            let amount = toHtml (usdCents inv.total)
+             in maybe amount (\u -> a_ [class_ "link text-textBrand inline-flex items-center gap-1", href_ u, target_ "_blank", rel_ "noopener", title_ $ maybe "View this invoice on Stripe" ("Stripe invoice " <>) inv.number] $ amount <> faSprite_ "arrow-up-right-from-square" "regular" "w-3 h-3") inv.hostedUrl
+          Nothing -> toHtml $ bool (usd (fromIntegral basePrice + fromIntegral (overageReqs c.requests) / 1_000_000 + fromIntegral c.aiCostMicrousd / 1_000_000)) "—" isFree
+      ]
+      cycles
+      (const [])
   unless isFree
     $ div_ [class_ "text-xs text-textWeak"]
     $ bool
@@ -1602,8 +1755,8 @@ createStripeCheckoutSession trialEligible customerM debts apiKey hostUrl pid pla
              , ("client_reference_id", encodeUtf8 pid.toText)
              , ("metadata[project_id]", encodeUtf8 pid.toText)
              , ("metadata[plan]", encodeUtf8 plan)
-             , ("success_url", encodeUtf8 $ hostUrl <> "p/" <> pid.toText <> "/manage_billing?stripe_success=1")
-             , ("cancel_url", encodeUtf8 $ hostUrl <> "p/" <> pid.toText <> "/manage_billing")
+             , ("success_url", encodeUtf8 $ billingUrl hostUrl pid <> "?stripe_success=1")
+             , ("cancel_url", encodeUtf8 $ billingUrl hostUrl pid)
              ]
   stripeSessionUrl apiKey "checkout/sessions" params
 
@@ -1649,7 +1802,8 @@ jsonField k = parseMaybe (AE.withObject "" (AE..: k))
 
 stripeWebhookPostH :: Maybe Text -> ByteString -> ATBaseCtx (Html ())
 stripeWebhookPostH sigHeaderM rawBody = do
-  envConfig <- asks env
+  envConfig <- asks @AuthContext (.config)
+  requireWebhookSecret "stripe" envConfig.stripeWebhookSecret
   now <- Time.currentTime
   case sigHeaderM of
     Nothing -> do
@@ -1669,7 +1823,7 @@ stripeWebhookPostH sigHeaderM rawBody = do
             handlers =
               [ ("checkout.session.completed", handleStripeCheckout envConfig)
               , ("checkout.session.async_payment_succeeded", handleStripeCheckout envConfig)
-              , ("customer.subscription.deleted", handleStripeDowngrade envConfig "subscription.deleted" "was cancelled")
+              , ("customer.subscription.deleted", handleStripeDowngrade "subscription.deleted" Projects.SubscriptionCancelled)
               , ("customer.subscription.updated", handleStripeSubUpdated envConfig)
               , ("invoice.payment_failed", handleStripePaymentFailed envConfig)
               , ("invoice.paid", handleStripeInvoicePaid envConfig)
@@ -1685,9 +1839,8 @@ stripeWebhookPostH sigHeaderM rawBody = do
     verifyStripeSignature now sigHeader secret = fromMaybe False do
       let parts = T.splitOn "," sigHeader
       ts <- listToMaybe $ mapMaybe (T.stripPrefix "t=") parts
-      epoch <- readMaybe @Integer (toString ts)
-      guard $ abs (round (utcTimeToPOSIXSeconds now) - epoch) <= 300
-      let expected = BA.convert (HMAC.hmac secret (encodeUtf8 ts <> "." <> rawBody) :: HMAC.HMAC SHA256) :: ByteString
+      guard $ freshWebhookTimestamp now ts
+      let expected = hmacSha256 secret (encodeUtf8 ts <> "." <> rawBody)
       pure $ any (BA.constEq expected) (rights $ B16.decode . encodeUtf8 <$> mapMaybe (T.stripPrefix "v1=") parts)
 
 
@@ -1745,17 +1898,14 @@ handleStripeCheckout envConfig obj = do
       pure "missing fields"
 
 
--- | Shared body of subscription.deleted / .paused: downgrade by sub_id, then notify.
--- @event@ names the Stripe event in logs, @reason@ is the user-facing wording.
-handleStripeDowngrade :: EnvConfig -> Text -> Text -> AE.Value -> ATBaseCtx (Html ())
-handleStripeDowngrade envConfig event reason obj =
+-- | Commit a stored subscription's downgrade and its notice together.
+handleStripeDowngrade :: Text -> Projects.DowngradeReason -> AE.Value -> ATBaseCtx (Html ())
+handleStripeDowngrade event reason obj =
   case jsonField "id" obj :: Maybe Text of
     Just subId -> do
-      rows <- Projects.downgradeToFreeBySubId subId
-      when (rows == 0) $ Log.logAttention ("Stripe " <> event <> ": no project for sub_id") subId
+      rows <- Jobs.queuePlanChange $ Projects.downgradeToFreeBySubId subId reason
+      when (rows == 0) $ Log.logInfo ("Stripe " <> event <> ": no plan transition") subId
       when (rows > 1) $ Log.logAttention ("Stripe " <> event <> " touched multiple rows") (subId, rows)
-      whenJustM (Projects.projectBySubId subId) \project ->
-        Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planDowngradedEmail reason)
       pure $ toHtml $ T.replace "." " " event
     Nothing -> do
       Log.logAttention ("Stripe " <> event <> ": missing sub id") ()
@@ -1773,13 +1923,12 @@ handleStripeSubUpdated envConfig obj = do
   case (jsonField "id" obj :: Maybe Text, itemIdM) of
     (Just subId, Just itemId) -> do
       void $ Projects.updateSubItemIdBySubId itemId subId
-      whenJustM (Projects.projectBySubId subId) \project -> case (jsonField "status" obj :: Maybe Text, Projects.isFreeTier project.paymentPlan) of
-        (Just "unpaid", False) -> void $ handleStripeDowngrade envConfig "subscription.unpaid" "is unpaid" obj
-        (Just "paused", False) -> void $ handleStripeDowngrade envConfig "subscription.paused" "was paused" obj
-        (Just status, True) | status `elem` ["active", "trialing"] -> do
-          let plan = bool "GraduatedPricing" "SystemsPricing" ((item0 >>= jsonField "price" >>= jsonField "id") == Just envConfig.stripePriceIdByos)
-          void $ Projects.setPlanBySubId (Projects.PlanName plan) (Projects.SubItemId itemId) (Projects.SubId subId)
-          Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
+      case jsonField "status" obj :: Maybe Text of
+        Just "unpaid" -> void $ handleStripeDowngrade "subscription.unpaid" Projects.SubscriptionUnpaid obj
+        Just "paused" -> void $ handleStripeDowngrade "subscription.paused" Projects.SubscriptionPaused obj
+        Just status | status `elem` ["active", "trialing"] -> do
+          let plan = Projects.PlanName $ bool "GraduatedPricing" "SystemsPricing" ((item0 >>= jsonField "price" >>= jsonField "id") == Just envConfig.stripePriceIdByos)
+          void $ Jobs.queuePlanChange $ Projects.setPlanBySubId plan (Projects.SubItemId itemId) (Projects.SubId subId)
         _ -> pass
     ids -> Log.logAttention "Stripe subscription.updated missing sub_id or item_id" ids
   pure "subscription updated"
@@ -1812,3 +1961,7 @@ handleStripePaymentFailed envConfig obj = do
       Log.logAttention "Stripe invoice.payment_failed" (project.id, attemptCount, nextAttempt)
       Notify.runNotifyProduction $ notifyPlanChange envConfig project ET.paymentFailedEmail
   pure "payment failed handled"
+
+
+billingUrl :: Text -> Projects.ProjectId -> Text
+billingUrl hostUrl = hostPath hostUrl . urls.manageBillingGet

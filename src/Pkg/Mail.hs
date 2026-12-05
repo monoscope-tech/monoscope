@@ -1,8 +1,11 @@
-module Pkg.Mail (AlertImpact (..), monitorDataUnavailableMessage, errorIncidentMessages, resolvedErrorMessage, monitorIncidentMessages, retainSlackSnapshot, sendSlackMessage, sendRenderedEmail, sendWhatsAppAlert, sendSlackAlert, NotificationAlerts (..), RuntimeAlertType (..), sendDiscordAlert, sendPagerdutyAlertToService, sampleAlertByIssueTypeText, sampleReport, addConvertKitUser, addConvertKitUserOrganization, arr, mrkdwn, plainTxt, slackSection, slackHeader, slackContext, slackImage, slackActions) where
+{-# LANGUAGE OrPatterns #-}
 
-import Control.Lens ((.~))
+module Pkg.Mail (AlertImpact (..), monitorDataUnavailableMessage, errorIncidentMessages, resolvedErrorMessage, activityReply, withOwner, Card, Tone (..), toneColor, card, renderDiscordCard, logPatternCard, rateChangeCard, cardMessages, uptimeMessages, cronMessages, recoveredMessages, uptimeName, cronName, RateChange (..), slackNewEndpointsAlert, monitorIncidentMessages, retainSlackSnapshot, sendSlackMessage, sendRenderedEmail, sendWhatsAppAlert, sendSlackAlert, NotificationAlerts (..), RuntimeAlertType (..), sendDiscordAlert, sendPagerdutyAlertToService, sampleAlertByIssueTypeText, addConvertKitUser, addConvertKitUserOrganization, arr, mrkdwn, plainTxt, slackEscape, inertCode, slackSection, slackHeader, slackContext, slackImage, dcGallery, slackActions) where
+
+import Control.Lens (Traversal', ix, (%~), (.~), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KEM
+import Data.Aeson.Lens (key, nth, _Array, _String)
 import Data.Aeson.QQ (aesonQQ)
 import Data.Default (def)
 import Data.Effectful.Notify qualified as Notify
@@ -10,25 +13,29 @@ import Data.Effectful.Wreq (HTTP, defaults, header, postWith)
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time
+import Data.Time.Format.ISO8601 (iso8601ParseM)
 import Data.Vector qualified as V
-import Effectful (Eff, IOE, type (:>))
+import Effectful (Eff, type (:>))
 import Effectful.Log (Log)
 import Effectful.Reader.Static (Reader, ask)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations (SlackData (..), getProjectSlackData)
 import Models.Apis.Issues (IssueType (..), RateChangeDirection (..), parseIssueType)
+import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
-import Pkg.EmailTemplates (EndpointAlertRow (..), NewLogPattern (..), groupedByContext, stripSummaryBadges, traceExplorerUrl)
+import Numeric (showHex)
+import Pkg.EmailTemplates (EndpointAlertRow (..), NewLogPattern (..), ReportItem (..), groupedByContext, stripSummaryBadges, traceExplorerUrl)
 import Relude hiding (Reader, ask)
-import System.Config (AuthContext (env))
+import System.Config (AuthContext (config))
 import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
-import Utils (countNoun, fmtDate, nonEmptyT, toUriStr)
+import Utils (countNoun, fmtDate, fmtInt, formatWithCommas, hostPath, prettyPrintCount)
+import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), logExplorerLinks, urls)
 
 
 sendRenderedEmail :: Notify.Notify :> es => Text -> Text -> Text -> Eff es ()
@@ -36,7 +43,7 @@ sendRenderedEmail receiver subject htmlBody =
   Notify.sendNotification $ Notify.emailNotification receiver subject htmlBody
 
 
-sendSlackMessage :: (DB es, IOE :> es, Log :> es, Notify.Notify :> es) => Projects.ProjectId -> Text -> Eff es ()
+sendSlackMessage :: (DB es, Log :> es, Notify.Notify :> es) => Projects.ProjectId -> Text -> Eff es ()
 sendSlackMessage pid message =
   getProjectSlackData pid
     >>= maybe
@@ -48,39 +55,32 @@ data NotificationAlerts
   = EndpointAlert {project :: Text, endpoints :: V.Vector EndpointAlertRow, endpointHash :: Text}
   | RuntimeErrorAlert {issueId :: Text, issueTitle :: Text, errorData :: ErrorPatterns.ATError, runtimeAlertType :: RuntimeAlertType, chartUrl :: Maybe Text, occurrenceText :: Maybe Text, firstSeenText :: Maybe Text, ongoingFor :: Maybe Text}
   | ShapeAlert
-  | ReportAlert
-      { reportType :: Projects.ReportType
-      , startTime :: Text
-      , endTime :: Text
-      , totalErrors :: Int
-      , totalEvents :: Int
-      , breakDown :: V.Vector (Text, Int, Int)
-      , reportUrl :: Text
-      , allChartUrl :: Text
-      , errorChartUrl :: Text
-      }
+  | RoutineReportAlert {headline :: Text, period :: Text, highlights :: [ReportItem], reportUrl :: Text}
   | MonitorsAlert
       { monitorTitle :: Text
       , monitorUrl :: Text
       , chartUrl :: Maybe Text
       }
   | LogPatternAlert NewLogPattern
-  | LogPatternRateChangeAlert
-      { issueUrl :: Text
-      , patternText :: Text
-      , sampleMessage :: Maybe Text
-      , logLevel :: Maybe Text
-      , serviceName :: Maybe Text
-      , direction :: RateChangeDirection
-      , currentRate :: Double
-      , baselineMean :: Double
-      , changePercent :: Double
-      , isError :: Bool
-      }
+  | LogPatternRateChangeAlert RateChange
   | MonitorsRecoveryAlert
       { monitorTitle :: Text
       , monitorUrl :: Text
       }
+
+
+data RateChange = RateChange
+  { issueUrl :: Text
+  , patternText :: Text
+  , logLevel :: Maybe Text
+  , serviceName :: Maybe Text
+  , direction :: RateChangeDirection
+  , currentRate :: Double
+  , baselineMean :: Double
+  , changePercent :: Double
+  , isError :: Bool
+  , chartUrl :: Maybe Text
+  }
 
 
 data RuntimeAlertType
@@ -104,7 +104,7 @@ data AlertImpact = AlertImpact
 
 -- | Send a Discord alert, optionally as a reply under a parent message.
 -- Returns the message ID if threading is enabled and the send succeeds.
-sendDiscordAlert :: (DB es, IOE :> es, Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => Maybe Text -> NotificationAlerts -> Projects.ProjectId -> Text -> Maybe Text -> Eff es (Maybe Text)
+sendDiscordAlert :: (DB es, Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => Maybe Text -> NotificationAlerts -> Projects.ProjectId -> Text -> Maybe Text -> Eff es (Maybe Text)
 sendDiscordAlert replyToMsgIdM alert pid pTitle channelIdM' = do
   appCtx <- ask @Config.AuthContext
   -- When no explicit channel is supplied, fall back to the first entry of
@@ -113,17 +113,16 @@ sendDiscordAlert replyToMsgIdM alert pid pTitle channelIdM' = do
   case channelIdM of
     Nothing -> Nothing <$ Log.logAttention "Discord alert skipped: no channel configured" (AE.object ["project_id" AE..= pid])
     Just cid -> do
-      let projectUrl = appCtx.env.hostUrl <> "p/" <> pid.toText
-          mkPayload = \case
-            RuntimeErrorAlert{..} -> Just $ discordErrorAlert runtimeAlertType errorData pTitle projectUrl chartUrl occurrenceText firstSeenText ongoingFor
-            EndpointAlert{..} -> Just $ discordNewEndpointAlert project endpoints endpointHash projectUrl
-            ReportAlert{..} -> Just $ discordReportAlert reportType startTime endTime totalErrors totalEvents breakDown pTitle reportUrl allChartUrl errorChartUrl
-            MonitorsAlert{..} -> Just $ discordMonitorAlert monitorTitle monitorUrl chartUrl
-            MonitorsRecoveryAlert{..} -> Just $ AE.object ["text" AE..= ("✅ *Alert resolved for `" <> monitorTitle <> "`* \n<" <> monitorUrl <> "|View Monitor>")]
-            LogPatternAlert lp -> Just $ mkDiscordLogPatternPayload lp pTitle
-            LogPatternRateChangeAlert{..} -> Just $ mkDiscordLogPatternRateChangePayload patternText issueUrl logLevel serviceName direction currentRate baselineMean changePercent pTitle isError
-            ShapeAlert -> Nothing
-      join <$> forM (mkPayload alert) \payload -> Notify.sendNotificationWithReply $ Notify.discordThreadedNotification cid payload replyToMsgIdM
+      let payloadM = case alertPayload appCtx.config.hostUrl pid pTitle alert of
+            Nothing -> Nothing
+            Just (Left (headline, period, highlights, reportUrl)) ->
+              Just
+                $ discordEmbedMsg ("📊 **" <> headline <> "**")
+                $ AE.object
+                $ ["title" AE..= headline, "url" AE..= reportUrl, "color" AE..= snd (toneColor Calm), "description" AE..= T.intercalate "\n\n" (period : [("**" <> h.title <> "**\n" <> h.detail) <> foldMap (\l -> "\n[Explore](" <> l <> ")") h.link | h <- highlights])]
+                <> maybeToList (listToMaybe (mapMaybe (.chart) highlights) <&> \c -> "image" AE..= AE.object ["url" AE..= c])
+            Just (Right c) -> Just $ renderDiscordCard c
+      join <$> forM payloadM \payload -> Notify.sendNotificationWithReply $ Notify.discordThreadedNotification cid payload replyToMsgIdM
 
 
 -- | Send a Slack alert, optionally threaded under @threadTsM@; returns the thread
@@ -136,24 +135,28 @@ sendDiscordAlert replyToMsgIdM alert pid pTitle channelIdM' = do
 --
 -- Both transports preserve thread context. Webhook root timestamps require
 -- separate capture through Slack events or message retrieval.
-sendSlackAlert :: (DB es, IOE :> es, Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => Maybe Text -> NotificationAlerts -> Projects.ProjectId -> Text -> Maybe Text -> Eff es (Maybe Text)
+sendSlackAlert :: (DB es, Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => Maybe Text -> NotificationAlerts -> Projects.ProjectId -> Text -> Maybe Text -> Eff es (Maybe Text)
 sendSlackAlert threadTsM alert pid pTitle channelM = do
   appCtx <- ask @Config.AuthContext
   slackData <- getProjectSlackData pid
   case (channelM, slackData) of
     (Just cid, Just sd) -> do
-      let projectUrl = appCtx.env.hostUrl <> "p/" <> pid.toText
-          mkPayload = \case
-            RuntimeErrorAlert{..} -> Just $ slackErrorAlert runtimeAlertType errorData pTitle cid projectUrl chartUrl occurrenceText firstSeenText ongoingFor
-            EndpointAlert{..} -> Just $ slackNewEndpointsAlert project endpoints cid endpointHash projectUrl
-            ReportAlert{..} -> Just $ slackReportAlert reportType startTime endTime totalErrors totalEvents breakDown pTitle cid reportUrl allChartUrl errorChartUrl
-            MonitorsAlert{..} -> Just $ slackMonitorAlert monitorTitle monitorUrl chartUrl cid
-            MonitorsRecoveryAlert{..} -> Just $ slackAttachment cid "#22c55e" [slackSection ("✅ *Resolved:* <" <> monitorUrl <> "|" <> monitorTitle <> ">")]
-            LogPatternAlert lp -> Just $ mkSlackLogPatternPayload lp pTitle cid
-            LogPatternRateChangeAlert{..} -> Just $ mkSlackLogPatternRateChangePayload patternText issueUrl logLevel serviceName direction currentRate baselineMean changePercent pTitle cid isError
-            ShapeAlert -> Nothing
+      let payloadM = case alertPayload appCtx.config.hostUrl pid pTitle alert of
+            Nothing -> Nothing
+            Just (Left (headline, period, highlights, reportUrl)) ->
+              fmap AE.toJSON
+                $ Incidents.slackPayload
+                $ AE.object
+                  [ "text" AE..= headline
+                  , "blocks"
+                      AE..= ( [slackHeader headline, slackContext [period]]
+                                <> concat [slackSection ("*" <> h.title <> "*\n" <> h.detail <> foldMap (\l -> "\n<" <> l <> "|Explore>") h.link) : maybeToList (slackImage (h.title <> " chart") Nothing <$> h.chart) | h <- highlights]
+                                <> [slackActions [AE.object ["type" AE..= ("button" :: Text), "text" AE..= plainTxt "Open the report", "url" AE..= reportUrl]]]
+                            )
+                  ]
+            Just (Right c) -> Just $ AE.toJSON $ card c
           isDefaultChannel = cid == sd.channelId
-      join <$> forM (mkPayload alert) \payload -> do
+      join <$> forM payloadM \payload -> do
         -- Legacy installs (apis.slack row created between migrations 0077 and 0080)
         -- have no webhookUrl; they silently fall through to chat.postMessage and
         -- fail for private channels. Log a distinct attention so ops can prompt a re-OAuth.
@@ -166,38 +169,31 @@ sendSlackAlert threadTsM alert pid pTitle channelM = do
     _ -> Nothing <$ Log.logAttention "Slack alert skipped: missing channel or slack data" (AE.object ["project_id" AE..= pid, "has_channel" AE..= isJust channelM, "has_slack" AE..= isJust slackData])
 
 
-sendWhatsAppAlert :: (IOE :> es, Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => NotificationAlerts -> Projects.ProjectId -> Text -> V.Vector Text -> Eff es ()
-sendWhatsAppAlert alert pid pTitle tos = do
+sendWhatsAppAlert :: (Log :> es, Notify.Notify :> es, Reader Config.AuthContext :> es) => NotificationAlerts -> Projects.ProjectId -> Text -> V.Vector Text -> Eff es ()
+sendWhatsAppAlert alert pid pTitle numbers = do
   appCtx <- ask @Config.AuthContext
+  unless (null invalid)
+    $ Log.logAttention "WhatsApp alert skipped numbers not in E.164 form (+<country code><number>); fix them in the project's notification settings" (AE.object ["project_id" AE..= pid, "invalid_count" AE..= length invalid])
   case alert of
     RuntimeErrorAlert{..} ->
       sendAlert appCtx.config.whatsappErrorTemplate
-        $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= ("*" <> stripSummaryBadges issueTitle <> "*"), "3" AE..= ("`" <> errorData.message <> "`"), "4" AE..= (pid.toText <> "/issues/by_hash/" <> errorData.hash)]
+        $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= ("*" <> stripSummaryBadges issueTitle <> "*"), "3" AE..= ("`" <> errorData.message <> "`"), "4" AE..= issuePath errorData.hash]
+    -- The approved template has two variables, and {{2}} is also its button's URL suffix, so it
+    -- carries the issue path; a third variable, or endpoint labels in {{2}}, is Twilio 21656.
     EndpointAlert{..} ->
       sendAlert appCtx.config.whatsappEndpointTemplate
-        $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= T.intercalate "." ((\x -> "`" <> x.label <> "`") <$> V.toList endpoints), "3" AE..= (pid.toText <> "/issues/by_hash/" <> endpointHash)]
-    ReportAlert{..} -> do
-      let template = appCtx.config.whatsappAllReportTemplate
-          templateErr = appCtx.config.whatsappErrorReportTemplate
-          urlVar = fromMaybe "" $ viaNonEmpty last $ T.splitOn "/p/" reportUrl
-          cUrl = fromMaybe "" $ viaNonEmpty last $ T.splitOn "?" allChartUrl
-          eUrl = fromMaybe "" $ viaNonEmpty last $ T.splitOn "?" errorChartUrl
-          contentVars =
-            KEM.fromList
-              [ "1" AE..= display reportType
-              , "2" AE..= ("*" <> pTitle <> "*")
-              , "4" AE..= ("`" <> T.take 10 startTime <> "`")
-              , "5" AE..= ("`" <> T.take 10 endTime <> "`")
-              , "7" AE..= urlVar
-              ]
-      sendAlert template (AE.Object $ contentVars <> KEM.fromList ["3" AE..= ("*" <> show totalEvents <> "*"), "6" AE..= cUrl])
-      sendAlert templateErr (AE.Object $ contentVars <> KEM.fromList ["3" AE..= ("*" <> show totalErrors <> "*"), "6" AE..= eUrl])
+        $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= issuePath endpointHash]
     ShapeAlert -> pass
+    -- No WhatsApp template carries a digest; reports reach email and team chat instead.
+    RoutineReportAlert{} -> pass
     MonitorsAlert{..} -> sendMonitor appCtx.config.whatsappMonitorTemplate "Alerting" monitorTitle monitorUrl
     MonitorsRecoveryAlert{..} -> sendMonitor appCtx.config.whatsappMonitorTemplate "Recovered" monitorTitle monitorUrl
     LogPatternAlert{} -> pass
     LogPatternRateChangeAlert{} -> pass
   where
+    -- Twilio template button URL suffix ({{2}}/{{4}}): must stay exact, never silently fall back to "/p/..."
+    issuePath h = pid.toText <> "/issues/by_hash/" <> h
+    (invalid, tos) = Notify.partitionPhones numbers
     sendAlert template vars = for_ tos \to -> Notify.sendNotification $ Notify.whatsappNotification template to vars
     sendMonitor templateM status title url = case templateM of
       Nothing -> Log.logAttention "WhatsApp monitor alert skipped: WHATSAPP_MONITOR_TEMPLATE is not configured" $ AE.object ["project_id" AE..= pid, "status" AE..= status]
@@ -211,50 +207,6 @@ sendWhatsAppAlert alert pid pTitle tos = do
             ]
 
 
-slackReportAlert :: Projects.ReportType -> Text -> Text -> Int -> Int -> V.Vector (Text, Int, Int) -> Text -> Text -> Text -> Text -> Text -> AE.Value
-slackReportAlert reportType startTime endTime totalErrors totalEvents breakDown project channelId url allUrl errUrl =
-  slackAttachment
-    channelId
-    "#64748b"
-    [ slackSection ("<" <> url <> "|📊 *" <> T.toTitle (display reportType) <> " report* · " <> project <> ">")
-    , slackContext ["*From:* " <> startTime <> "  *To:* " <> endTime <> "  *Events:* " <> show totalEvents <> "  *Errors:* " <> show totalErrors]
-    , slackImage "Events" (Just $ "Events: " <> show totalEvents) allUrl
-    , slackImage "Errors" (Just $ "Errors: " <> show totalErrors) errUrl
-    , slackContext sumr
-    , slackActions [slackButton "Open report" (Just "primary") url]
-    ]
-  where
-    sumr = take 10 $ V.toList breakDown <&> \(name, errCount, evCount) -> "*" <> name <> ":* " <> show evCount <> " events · " <> show errCount <> " errors"
-
-
-slackErrorAlert :: RuntimeAlertType -> ErrorPatterns.ATError -> Text -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> AE.Value
-slackErrorAlert alertType err project channelId projectUrl chartUrlM occTextM firstSeenM ongoingForM =
-  slackAttachment
-    channelId
-    msgs.color
-    [slackSection title, slackSection body, slackContext [errorMetaLine err occTextM ("First seen " <> firstSeen)], chartBlock, slackActions buttons]
-  where
-    targetUrl = projectUrl <> "/issues/by_hash/" <> err.hash
-    msgs = runtimeAlertMessages alertType
-    -- When ongoingForM is set, downgrade the headline from "New error/Escalating/etc."
-    -- to "Still firing · <duration>": re-notify cadence implies operators already know
-    -- the error exists; what they need now is how long it's been burning.
-    (titleEmoji, titleLabel) = case ongoingForM of
-      Just d -> (":hourglass_flowing_sand:", "Still firing · " <> d)
-      Nothing -> (msgs.slackEmoji, msgs.alertLabel)
-    title = "<" <> targetUrl <> "|" <> titleEmoji <> " *" <> titleLabel <> "* · " <> errorAlertTitle err <> " in " <> slackEscape project <> ">"
-    body = errorSnippet 600 err
-    firstSeen = fromMaybe (errFirstSeen err) firstSeenM
-    chartBlock =
-      maybe
-        (slackContext ["Trend unavailable · <" <> targetUrl <> "|Open issue>"])
-        (slackImage "Error trend" Nothing)
-        chartUrlM
-    buttons =
-      slackButton "Open issue" (Just "primary") targetUrl
-        : maybeToList (nonEmptyT err.traceId <&> \tid -> slackButton "View trace" Nothing (traceExplorerUrl projectUrl tid err.when))
-
-
 -- | First non-empty line of a stack trace that isn't a repeat of the error-type header
 -- (i.e. the second line when there is one). Gives alert readers the file/line where the
 -- exception was thrown — the single most useful context after the error message itself.
@@ -262,102 +214,373 @@ topStackFrame :: Text -> Maybe Text
 topStackFrame = fmap (T.take 160) . viaNonEmpty last . take 2 . filter (not . T.null) . map T.strip . lines
 
 
--- | "`METHOD /path`" for alert metadata; drops whichever half is missing, empty when both are.
-errRoute :: ErrorPatterns.ATError -> Text
-errRoute err = case filter (not . T.null) (catMaybes [err.requestMethod, err.requestPath]) of
-  [] -> ""
-  parts -> "`" <> unwords parts <> "`"
+-- | "METHOD /path" for alert metadata; drops whichever half is missing, 'Nothing' when both are.
+errRoute :: ErrorPatterns.ATError -> Maybe Text
+errRoute err = guarded (not . T.null) $ unwords $ mapMaybe (>>= guarded (not . T.null)) [err.requestMethod, err.requestPath]
 
 
 errFirstSeen :: ErrorPatterns.ATError -> Text
 errFirstSeen err = fmtDate "%b %-e · %-l:%M %p" err.when
 
 
-slackMonitorAlert :: Text -> Text -> Maybe Text -> Text -> AE.Value
-slackMonitorAlert monitorTitle monitorUrl chartUrlM channelId =
-  slackAttachment
-    channelId
-    "#ef4444"
-    [slackSection ("🚨 *Monitor alerting:* <" <> monitorUrl <> "|" <> monitorTitle <> ">"), chartBlock, slackActions [slackButton "🔍 View monitor" (Just "primary") monitorUrl]]
-  where
-    chartBlock =
-      maybe
-        (slackContext ["Trend unavailable · <" <> monitorUrl <> "|Open monitor>"])
-        (slackImage "Monitor trend" Nothing)
-        chartUrlM
+-- | How loudly a status speaks. The bar colour always agrees with the emoji and
+-- the word beside it, so colour is never the only signal.
+data Tone = Critical | Elevated | Calm | Healthy | Neutral
+  deriving stock (Eq, Show)
 
 
--- | A lifecycle message uses the same Block Kit components as other alerts.
--- The root retains onset evidence; thread replies contain only the new observation.
-monitorIncidentMessages :: Monitors.QueryMonitor -> Double -> Monitors.MonitorStatus -> UTCTime -> Maybe Incidents.Episode -> Text -> Text -> Maybe Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
-monitorIncidentMessages monitor value status observedAt episode issueUrl monitorUrl chart =
-  (incidentMessage text (current : snapshot <> [actions]), incidentMessage text [current, slackContext ["<" <> issueUrl <> "|Open issue> · <" <> monitorUrl <> "|" <> sourceLabel <> ">"]])
+-- | Slack bar hex and Discord embed colour for each alert tone.
+--
+-- >>> toneColor Critical
+-- ("#E5484D",15026253)
+-- >>> toneColor Healthy
+-- ("#30A46C",3187820)
+toneColor :: Tone -> (Text, Int)
+toneColor t = ("#" <> T.toUpper (toText (showHex hex "")), hex)
   where
-    label = case status of Monitors.MSNormal -> "RECOVERED"; Monitors.MSWarning -> "WARNING"; Monitors.MSAlerting -> "ALERTING"
-    threshold = case status of
-      Monitors.MSWarning -> fromMaybe monitor.alertThreshold monitor.warningThreshold
-      Monitors.MSAlerting -> monitor.alertThreshold
-      Monitors.MSNormal
-        | monitor.currentStatus == Monitors.MSWarning -> fromMaybe monitor.alertThreshold (monitor.warningRecoveryThreshold <|> monitor.warningThreshold)
-        | otherwise -> fromMaybe monitor.alertThreshold monitor.alertRecoveryThreshold
-    reading number = show number <> foldMap ((" " <>) . slackEscape) monitor.alertConfig.unit
-    title = incidentHeadline monitor.alertConfig.title
+    hex = case t of
+      Critical -> 0xE5484D
+      Elevated -> 0xF5A524
+      Calm -> 0x3E63DD
+      Healthy -> 0x30A46C
+      Neutral -> 0x8B8D98
+
+
+data StatusIcon
+  = RedCircle
+  | OrangeCircle
+  | YellowCircle
+  | GreenCircle
+  | BlueCircle
+  | CheckMark
+  | WhiteCircle
+  deriving stock (Eq, Show)
+
+
+iconGlyphs :: StatusIcon -> (Text, Text)
+iconGlyphs = \case
+  RedCircle -> (":red_circle:", "🔴")
+  OrangeCircle -> (":large_orange_circle:", "🟠")
+  YellowCircle -> (":large_yellow_circle:", "🟡")
+  GreenCircle -> (":large_green_circle:", "🟢")
+  BlueCircle -> (":large_blue_circle:", "🔵")
+  CheckMark -> (":white_check_mark:", "✅")
+  WhiteCircle -> (":white_circle:", "⚪")
+
+
+slackIcon, discordIcon :: StatusIcon -> Text
+slackIcon = fst . iconGlyphs
+discordIcon = snd . iconGlyphs
+
+
+data Status = Status {icon :: StatusIcon, label :: Text, tone :: Tone}
+  deriving stock (Eq, Show)
+
+
+-- | Transport-neutral inline formatting for card metadata (notes, facts, footer).
+data InlinePiece = PlainPiece Text | BoldPiece Text | CodePiece Text
+  deriving stock (Eq, Show)
+
+
+newtype Inline = Inline [InlinePiece]
+  deriving stock (Eq, Show)
+  deriving newtype (Monoid, Semigroup)
+
+
+pattern Plain, Bold, Code :: Text -> Inline
+pattern Plain t = Inline [PlainPiece t]
+pattern Bold t = Inline [BoldPiece t]
+pattern Code t = Inline [CodePiece t]
+
+
+renderInline :: (Text -> Text) -> (Text -> Text) -> (Text -> Text) -> Inline -> Text
+renderInline p b c (Inline xs) = flip foldMap xs \case
+  PlainPiece t -> p t
+  BoldPiece t -> b t
+  CodePiece t -> c t
+
+
+-- | Telemetry text stays literal in Discord too: no masked link, emphasis or heading from a service name.
+--
+-- >>> renderDiscordInline (Bold "[Sign in](https://attacker.example)" <> Plain " *e*")
+-- "**\\[Sign in\\](https://attacker.example)** \\*e\\*"
+renderSlackInline, renderDiscordInline :: Inline -> Text
+renderSlackInline = renderInline slackEscape bold (\t -> "`" <> slackEscape (inertCode t) <> "`")
+renderDiscordInline = renderInline discordEscape (\t -> "**" <> discordEscape t <> "**") (\t -> "`" <> inertCode t <> "`")
+
+
+discordEscape :: Text -> Text
+discordEscape = T.concatMap \c -> if T.elem c "\\*_~`|[]<>#" then T.cons '\\' (one c) else one c
+
+
+-- | Transport-neutral evidence block inside a 'Card'.
+data CardBody
+  = CardCode Text
+  | CardText Text
+  | CardGroups [((Maybe Text, Maybe Text), [Text])]
+  deriving stock (Eq, Show)
+
+
+-- | One anatomy for every alert: the status leads, quiet facts follow, then the
+-- evidence, the chart, a footer, and at most three actions. Blocks carry stable
+-- ids so a later edit of the root can replace exactly the parts that changed.
+data Card = Card
+  { status :: Status
+  , title :: Text
+  , url :: Text
+  , note :: [Inline]
+  , facts :: [Inline]
+  , body :: Maybe CardBody
+  , chart :: Maybe (Text, Maybe Text)
+  , footer :: [Inline]
+  , actions :: [(Text, Text)]
+  }
+
+
+-- | A card with only a status line; builders fill in what they have, and a root
+-- edit built from one leaves the rest to 'retainSlackSnapshot'.
+statusCard :: Status -> Text -> Text -> Card
+statusCard status title url = Card{status, title, url, note = [], facts = [], body = Nothing, chart = Nothing, footer = [], actions = []}
+
+
+bold :: Text -> Text
+bold t = "*" <> slackEscape t <> "*"
+
+
+card :: Card -> Incidents.SlackPayload
+card c =
+  Incidents.SlackPayload $ KEM.fromList ["text" AE..= fallback, "attachments" AE..= arr [AE.object ["color" AE..= color, "fallback" AE..= fallback, "blocks" AE..= blocks]]]
+  where
+    fallback = c.status.label <> " · " <> incidentHeadline title
+    color = fst $ toneColor c.status.tone
+    title = if T.null (T.strip c.title) then "Untitled" else c.title
+    blocks =
+      [tagged "status" $ slackSection $ statusText c.status <> "  <" <> c.url <> "|" <> incidentHeadline title <> ">"]
+        <> [tagged "note" $ slackContext [dots (renderSlackInline <$> c.note)] | not (null c.note)]
+        <> [tagged "facts" $ slackContext [dots (renderSlackInline <$> c.facts)] | not (null c.facts)]
+        <> maybeToList (renderSlackBody <$> c.body)
+        <> foldMap (\(alt, img) -> [tagged "chart" $ maybe (slackContext ["Chart unavailable · <" <> c.url <> "|open the issue>"]) (slackImage alt Nothing) img]) c.chart
+        <> [tagged "footer" $ slackContext [dots (renderSlackInline <$> c.footer)] | not (null c.footer)]
+        -- Slack's primary button is green; beside a red or amber bar it reads as "fine".
+        <> [tagged "actions" $ slackActions $ zipWith (\i (l, u) -> slackButton l (Just "primary" <* guard (i == 0 && c.status.tone `notElem` [Critical, Elevated])) u) [0 :: Int ..] c.actions | not (null c.actions)]
+    renderSlackBody =
+      tagged "evidence" . slackSection . \case
+        CardCode t -> slackEscape $ "```" <> inertCode t <> "```"
+        CardText t -> slackEscape t
+        CardGroups groups ->
+          T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
+            foldMap (\h -> bold h <> foldMap (("  ·  " <>) . slackEscape) ctx <> "\n") (host <* guard (length groups > 1)) <> slackEscape (bulletList labels)
+
+
+-- | Render a 'Card' as a Discord message with a single coloured embed.
+-- Secondary actions (whose URL differs from the card's title URL) render as
+-- markdown links in the description rather than Slack button arrays.
+--
+-- >>> import Control.Lens ((^?))
+-- >>> import Data.Aeson.Lens (key, nth, _Integer, _String)
+-- >>> let rc = RateChange "https://app/i/1" "timeout" (Just "warn") (Just "api") Drop 40 100 (-60) False Nothing
+-- >>> let v = renderDiscordCard (rateChangeCard rc "Demo")
+-- >>> (v ^? key "embeds" . nth 0 . key "color" . _Integer, maybe False (T.isInfixOf "60%") (v ^? key "embeds" . nth 0 . key "description" . _String), maybe False (T.isInfixOf "--") (v ^? key "embeds" . nth 0 . key "description" . _String))
+-- (Just 4088797,True,False)
+renderDiscordCard :: Card -> AE.Value
+renderDiscordCard c =
+  discordEmbedMsg (discordIcon c.status.icon <> " **" <> c.status.label <> "**")
+    $ AE.object
+    $ ["title" AE..= T.take 256 title, "url" AE..= c.url, "color" AE..= snd (toneColor c.status.tone)]
+    <> ["description" AE..= description | not (T.null description)]
+    <> maybeToList (c.chart >>= snd <&> \u -> "image" AE..= AE.object ["url" AE..= u])
+    <> ["footer" AE..= AE.object ["text" AE..= dots (renderDiscordInline <$> c.footer)] | not (null c.footer)]
+  where
+    title = if T.null (T.strip c.title) then "Untitled" else c.title
+    extraLinks = T.intercalate "  ·  " ["[" <> l <> "](" <> u <> ")" | (l, u) <- c.actions, u /= c.url]
+    description =
+      T.intercalate "\n\n"
+        $ filter (not . T.null)
+        $ [dots (renderDiscordInline <$> c.note) | not (null c.note)]
+        <> [dots (renderDiscordInline <$> c.facts) | not (null c.facts)]
+        <> maybeToList (renderDiscordBody <$> c.body)
+        <> [extraLinks | not (T.null extraLinks)]
+    renderDiscordBody = \case
+      CardCode t -> "```" <> inertCode t <> "```"
+      CardText t -> t
+      CardGroups groups ->
+        T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
+          foldMap (\h -> "**" <> discordEscape h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> discordEscape x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
+
+
+-- | Build the transport-neutral alert payload: 'Right' for alerts sharing the
+-- 'Card' anatomy, 'Left' for multi-section digests ('RoutineReportAlert'), and
+-- 'Nothing' for deprecated 'ShapeAlert'. Exhaustive so new constructors are a
+-- compile error in both Slack and Discord senders.
+alertPayload :: Text -> Projects.ProjectId -> Text -> NotificationAlerts -> Maybe (Either (Text, Text, [ReportItem], Text) Card)
+alertPayload hostUrl pid pTitle = \case
+  RuntimeErrorAlert{..} -> Just $ Right $ runtimeErrorCard runtimeAlertType errorData pTitle projectUrl (byHash errorData.hash) chartUrl occurrenceText firstSeenText ongoingFor
+  EndpointAlert{..} -> Just $ Right $ newEndpointsCard project endpoints (byHash endpointHash) projectUrl
+  MonitorsAlert{..} -> Just $ Right $ monitorCard sAlerting monitorTitle monitorUrl chartUrl
+  MonitorsRecoveryAlert{..} -> Just $ Right $ monitorCard sRecovered monitorTitle monitorUrl Nothing
+  LogPatternAlert lp -> Just $ Right $ logPatternCard lp pTitle
+  LogPatternRateChangeAlert rc -> Just $ Right $ rateChangeCard rc pTitle
+  RoutineReportAlert{..} -> Just $ Left (headline, period, highlights, reportUrl)
+  ShapeAlert -> Nothing
+  where
+    projectUrl = hostPath hostUrl $ urls.homeGet pid
+    byHash h = hostPath hostUrl $ (urls.issues pid).detailHashGet h Nothing Nothing Nothing Nothing Nothing
+    runtimeErrorCard alertType err project projUrl targetUrl chartUrlM occTextM firstSeenM ongoingForM =
+      errorCard status err projUrl targetUrl chartUrlM occTextM [Plain ("First seen " <> fromMaybe (errFirstSeen err) firstSeenM), Plain ("Project " <> project)]
+      where
+        status = maybe (runtimeStatus alertType) (\d -> Status sStillFailing.icon ("Still occurring for " <> d) Critical) ongoingForM
+    monitorCard status monitorTitle monitorUrl chartUrlM =
+      (statusCard status monitorTitle monitorUrl){chart = Just ("Monitor values", chartUrlM) <* guard (status /= sRecovered), actions = [("Open monitor", monitorUrl)]}
+
+
+-- | A card's root message, and its one-line reply for when it happens again.
+cardMessages :: Card -> (Incidents.SlackPayload, Incidents.SlackPayload)
+cardMessages c = (card c, reply c.status c.title c.facts)
+
+
+-- | A thread reply is one line: what changed, then the numbers that say how much.
+-- Its notification text names the issue, since a phone shows nothing else.
+reply :: Status -> Text -> [Inline] -> Incidents.SlackPayload
+reply s title details = oneLine title $ dots (statusText s : (renderSlackInline <$> details))
+
+
+oneLine :: Text -> Text -> Incidents.SlackPayload
+oneLine title line = Incidents.SlackPayload $ KEM.fromList ["text" AE..= (slackEscape (T.take 120 title) <> ": " <> T.filter (/= '*') (T.takeWhile (/= '\n') line)), "blocks" AE..= arr [slackSection line]]
+
+
+-- | The root states who holds the issue now, so the channel can see someone is on it.
+withOwner :: Maybe Issues.Ownership -> Incidents.SlackPayload -> Incidents.SlackPayload
+withOwner owner (Incidents.SlackPayload message) = Incidents.SlackPayload $ message & rootBlocks %~ place
+  where
+    place blocks = V.fromList $ case filter ((/= Just "owner") . blockId) (toList blocks) of
+      status : rest -> let (note, others) = span ((== Just "note") . blockId) rest in status : note <> ownerBlock <> others
+      [] -> []
+    ownerBlock = foldMap (\o -> [tagged "owner" $ slackContext [dots $ catMaybes [o.acknowledgedUntil <&> \t -> ":eyes: Acknowledged" <> foldMap ((" by " <>) . bold) o.acknowledgedBy <> bool (" until " <> atUtc t) "" (t >= Issues.indefiniteUntil), o.assignee <&> \a -> ":bust_in_silhouette: Assigned to " <> bold a]] | isJust o.acknowledgedUntil || isJust o.assignee]) owner
+
+
+statusText :: Status -> Text
+statusText s = slackIcon s.icon <> " *" <> s.label <> "*"
+
+
+dots :: [Text] -> Text
+dots = T.intercalate "  ·  " . filter (not . T.null)
+
+
+sNewError, sRegressed, sEscalating, sSpiking, sStillFailing, sAlerting, sWarning, sRecovered, sResolved, sNoData :: Status
+sNewError = Status RedCircle "New error" Critical
+sRegressed = Status RedCircle "Regressed" Critical
+sEscalating = Status OrangeCircle "Escalating" Elevated
+sSpiking = Status OrangeCircle "Spiking" Elevated
+sStillFailing = Status RedCircle "Still occurring" Critical
+sAlerting = Status RedCircle "Alerting" Critical
+sWarning = Status YellowCircle "Warning" Elevated
+sRecovered = Status GreenCircle "Recovered" Healthy
+sResolved = Status CheckMark "Resolved" Healthy
+sNoData = Status WhiteCircle "No data" Neutral
+
+
+runtimeStatus :: RuntimeAlertType -> Status
+runtimeStatus = \case
+  NewRuntimeError -> sNewError
+  RegressedErrors -> sRegressed
+  EscalatingErrors -> sEscalating
+  ErrorSpike -> sSpiking
+
+
+errorCard :: Status -> ErrorPatterns.ATError -> Text -> Text -> Maybe Text -> Maybe Text -> [Inline] -> Card
+errorCard status err projectUrl issueUrl chartUrl rate footer =
+  (statusCard status (errorAlertTitle err) issueUrl)
+    { facts = errorFacts err <> foldMap (pure . Bold) rate
+    , -- The title already carries the message; the frames are the new evidence.
+      body = Just $ CardCode $ maybe (errorSnippetText 600 err) (T.intercalate "\n" . toList) (frames <* guard (T.isInfixOf (T.take 40 $ unwords $ words err.message) (errorAlertTitle err)))
+    , chart = Just ("Error occurrences · " <> errorAlertTitle err, chartUrl)
+    , footer
+    , actions = ("Open issue", issueUrl) : maybeToList ((err.traceId >>= guarded (not . T.null)) <&> \tid -> ("View trace", traceExplorerUrl projectUrl tid err.when))
+    }
+  where
+    frames = nonEmpty $ take 3 $ drop 1 $ filter (not . T.null) $ map (T.take 160 . T.strip) $ lines err.stackTrace
+
+
+-- | Where an error came from: service, environment, route.
+errorFacts :: ErrorPatterns.ATError -> [Inline]
+errorFacts err = catMaybes [Bold <$> err.serviceName, Plain <$> err.environment, Code <$> errRoute err]
+
+
+-- | Readings print as people write them: grouped thousands, at most two decimals.
+--
+-- >>> map reading [1840.3333, 0.5, 1200, 12.0]
+-- ["1,840.33","0.5","1,200","12"]
+reading :: Double -> Text
+reading v = formatWithCommas (fromIntegral (round (v * 100) :: Integer) / 100)
+
+
+-- | "6 min", "3 h 5 min", "2 d 4 h": how long something has been going on.
+--
+-- >>> map (lasted . fromIntegral) [20, 360, 11100, 187200 :: Int]
+-- ["under a minute","6 min","3 h 5 min","2 d 4 h"]
+lasted :: NominalDiffTime -> Text
+lasted d
+  | s < 60 = "under a minute"
+  | s < 3600 = show (s `div` 60) <> " min"
+  | s < 86400 = show (s `div` 3600) <> " h" <> part ((s `mod` 3600) `div` 60) " min"
+  | otherwise = show (s `div` 86400) <> " d" <> part ((s `mod` 86400) `div` 3600) " h"
+  where
+    s = max 0 (floor d) :: Int
+    part n unit = if n == 0 then "" else " " <> show n <> unit
+
+
+-- | A monitor episode as a root card and a one-line thread reply.
+-- The root keeps its onset chart; replies carry only the new reading.
+monitorIncidentMessages :: Text -> Monitors.QueryMonitor -> Double -> Monitors.MonitorStatus -> UTCTime -> Maybe Incidents.Episode -> Text -> Text -> Maybe Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
+monitorIncidentMessages project monitor value status observedAt episode issueUrl monitorUrl chart =
+  ( card
+      (statusCard st monitor.alertConfig.title issueUrl)
+        { facts = measurement
+        , chart = Just ("Recorded values for " <> incidentHeadline monitor.alertConfig.title, chart)
+        , footer = [Plain ("Started " <> atUtc started), Plain ("checked every " <> show monitor.checkIntervalMins <> " min"), Plain ("Project " <> project)]
+        , actions = [("Open issue", issueUrl), (if isJust monitor.widgetId && isJust monitor.dashboardId then "Open widget" else "Open monitor", monitorUrl)]
+        }
+  , reply st monitor.alertConfig.title measurement
+  )
+  where
+    st = case status of Monitors.MSNormal -> sRecovered; Monitors.MSWarning -> sWarning; Monitors.MSAlerting -> sAlerting
+    threshold = Monitors.activeThreshold monitor status
     started = maybe observedAt (.startedAt) episode
-    detail = "Value: " <> reading value <> (if status == Monitors.MSNormal then " · Recovery threshold: " else " · Threshold: ") <> reading threshold <> " · Observed " <> atUtc observedAt
-    seconds = max 0 $ floor (diffUTCTime observedAt started) :: Int
-    recovery = ["Recovery condition passed · Duration: " <> (if seconds < 60 then show seconds <> " s" else show (seconds `div` 60) <> " min") | status == Monitors.MSNormal]
-    text = label <> " · " <> title <> "\n" <> detail <> foldMap ("\n" <>) recovery
-    current = slackSection text
-    sourceLabel = if isJust monitor.widgetId && isJust monitor.dashboardId then "Open widget" else "Open monitor"
-    snapshot =
-      [ tagged "incident_onset" $ slackContext ["Started " <> atUtc started <> " · Initial value: " <> reading value]
-      , tagged "incident_chart" $ maybe (slackContext ["Chart unavailable. <" <> monitorUrl <> "|" <> sourceLabel <> ">"]) (slackImage ("Recorded values for " <> title) Nothing) chart
-      ]
-    actions = incidentActions issueUrl monitorUrl sourceLabel
+    -- The side of the threshold the reading is on, in every state.
+    comparison = if (status == Monitors.MSNormal) /= monitor.triggerLessThan then "below " else "above "
+    measurement =
+      [Bold (monitorReading monitor value), Plain (comparison <> monitorReading monitor threshold)]
+        <> [Plain ("lasted " <> lasted (diffUTCTime observedAt started)) | status == Monitors.MSNormal]
+
+
+monitorReading :: Monitors.QueryMonitor -> Double -> Text
+monitorReading monitor v = reading v <> foldMap (" " <>) monitor.alertConfig.unit
 
 
 -- | A missing evaluation preserves the last verified reading, never a synthetic zero.
-monitorDataUnavailableMessage :: Monitors.QueryMonitor -> Monitors.MeasurementFailure -> UTCTime -> Maybe (UTCTime, Double) -> Text -> Text -> Incidents.SlackPayload
-monitorDataUnavailableMessage monitor reason now reading incidentUrl monitorUrl =
-  incidentMessage text [slackSection text, incidentActions incidentUrl monitorUrl (if isJust monitor.widgetId && isJust monitor.dashboardId then "Open widget" else "Open monitor")]
+monitorDataUnavailableMessage :: Monitors.QueryMonitor -> Monitors.MeasurementFailure -> UTCTime -> Maybe (UTCTime, Double) -> Text -> Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
+monitorDataUnavailableMessage monitor reason now previous incidentUrl _ =
+  (card (statusCard sNoData monitor.alertConfig.title incidentUrl){note = [Plain detail]}, reply sNoData monitor.alertConfig.title [Plain explanation, Plain lastValue])
   where
     explanation = case reason of
-      Monitors.NoMeasurements -> "No measurements in the evaluation window."
-      Monitors.NonFiniteMeasurements -> "The evaluation returned a non-finite measurement."
-      Monitors.EvaluationFailed -> "The evaluation failed."
-    previous = maybe "No retained reading is available." (\(time, value) -> "Last verified value: " <> show value <> foldMap ((" " <>) . slackEscape) monitor.alertConfig.unit <> " · Observed " <> atUtc time) reading
-    text = "DATA UNAVAILABLE · " <> incidentHeadline monitor.alertConfig.title <> "\n" <> explanation <> " Recovery is unconfirmed.\n" <> previous <> "\nChecked " <> atUtc now
+      Monitors.NoMeasurements -> "no measurements in the evaluation window"
+      Monitors.NonFiniteMeasurements -> "the evaluation returned a non-finite value"
+      Monitors.EvaluationFailed -> "the evaluation failed"
+    lastValue = maybe "no earlier reading" (\(time, value) -> "last value " <> monitorReading monitor value <> " at " <> hhmm time) previous
+    detail = T.toUpper (T.take 1 explanation) <> T.drop 1 explanation <> " at " <> hhmm now <> " · recovery is unconfirmed"
 
 
--- | Error episodes retain their onset/chart while reminders carry current evidence.
-errorIncidentMessages :: RuntimeAlertType -> ErrorPatterns.ATError -> UTCTime -> Maybe Incidents.Episode -> Text -> Text -> Maybe Text -> Maybe Text -> AlertImpact -> (Incidents.SlackPayload, Incidents.SlackPayload)
-errorIncidentMessages alertType err now episode projectUrl incidentUrl chart occurrence impact =
-  (incidentMessage fallback [headline, detail, metadata, onset, chartBlock, actions], incidentMessage fallback [headline, detail, metadata, actions])
+-- | An error episode as a root card and a one-line reply. A reminder replies
+-- "still occurring"; anything else replies with the status that changed.
+errorIncidentMessages :: RuntimeAlertType -> ErrorPatterns.ATError -> UTCTime -> Maybe Incidents.Episode -> Maybe Text -> Text -> Text -> Maybe Text -> Maybe Text -> [Text] -> AlertImpact -> (Incidents.SlackPayload, Incidents.SlackPayload)
+errorIncidentMessages alertType err now episode ongoing projectUrl incidentUrl chart occurrence change impact =
+  ( card $ errorCard (runtimeStatus alertType) err projectUrl incidentUrl chart occurrence footer
+  , reply (if isJust ongoing then sStillFailing else runtimeStatus alertType) (errorAlertTitle err) (foldMap (pure . Bold) occurrence <> (Plain <$> change) <> foldMap (\d -> [Plain ("ongoing " <> d)]) ongoing)
+  )
   where
-    label = case alertType of NewRuntimeError -> "ALERTING"; RegressedErrors -> "REGRESSED"; EscalatingErrors -> "ESCALATING"; ErrorSpike -> "ESCALATING"
-    title = errorAlertTitle err
-    -- Slack can expose the top-level text above Block Kit in notifications and
-    -- some clients. Keep it a compact fallback, not a second copy of the
-    -- exception and its metadata.
-    fallback = label <> " · " <> title <> foldMap (" · " <>) err.serviceName
-    headline = slackSection $ "<" <> incidentUrl <> "|:red_circle: *" <> label <> "* · " <> title <> ">"
-    detail = slackSection $ errorSnippet 600 err
-    metadata = slackContext [T.intercalate " · " $ impactContext <> [errorMetaLine err occurrence ("Observed " <> atUtc now)] <> impactedUser]
-    onset = tagged "incident_onset" $ slackContext ["Started " <> atUtc (maybe now (.startedAt) episode)]
-    chartBlock = tagged "incident_chart" $ maybe (slackContext ["Trend unavailable yet · <" <> incidentUrl <> "|Open issue>"]) (slackImage ("Error occurrences · " <> title) Nothing) chart
-    actions =
-      tagged "incident_actions"
-        $ slackActions
-          ( slackButton "Open issue" (Just "primary") incidentUrl
-              : maybeToList
-                ((err.traceId >>= guarded (not . T.null)) <&> \tid -> slackButton "View trace" Nothing (traceExplorerUrl projectUrl tid err.when))
-          )
-    impactContext = ["Project " <> slackEscape impact.projectName] <> foldMap (\t -> ["Tenant " <> slackEscape t]) impact.tenant
-    impactedUser = case (slackEscape <$> impact.userName, slackEscape <$> impact.userEmail) of
-      (Just name, Just email) -> ["User " <> name <> " &lt;" <> email <> "&gt;"]
-      (Just name, Nothing) -> ["User " <> name]
-      (Nothing, Just email) -> ["User " <> email]
-      (Nothing, Nothing) -> []
+    -- Who it hit and for which customer; identity is opt-in per project.
+    user = (\n -> n <> foldMap (\e -> " (" <> e <> ")") impact.userEmail) <$> impact.userName <|> impact.userEmail
+    footer = [Plain ("Started " <> atUtc (maybe now (.startedAt) episode))] <> foldMap (\u -> [Plain ("User " <> u)]) user <> foldMap (\t -> [Plain ("Tenant " <> t)]) impact.tenant <> foldMap (\s -> [Plain ("Synthetic " <> s)]) err.synthetic <> [Plain ("Project " <> impact.projectName)]
 
 
 tagged :: Text -> AE.Value -> AE.Value
@@ -365,13 +588,12 @@ tagged identifier (AE.Object block) = AE.Object $ KEM.insert "block_id" (AE.Stri
 tagged _ block = block
 
 
--- | Every incident message is one text fallback plus its Block Kit list.
-incidentMessage :: Text -> [AE.Value] -> Incidents.SlackPayload
-incidentMessage text blocks = Incidents.SlackPayload $ KEM.fromList ["text" AE..= text, "blocks" AE..= blocks]
-
-
 atUtc :: UTCTime -> Text
-atUtc = fmtDate "%Y-%m-%d %H:%M UTC"
+atUtc = fmtDate "%b %-e, %H:%M UTC"
+
+
+hhmm :: UTCTime -> Text
+hhmm = fmtDate "%H:%M UTC"
 
 
 -- | Titles reach Slack escaped and bounded, whatever the source produced.
@@ -379,106 +601,213 @@ incidentHeadline :: Text -> Text
 incidentHeadline = slackEscape . T.take 160
 
 
-incidentActions :: Text -> Text -> Text -> AE.Value
-incidentActions incidentUrl monitorUrl sourceLabel =
-  tagged "incident_actions" $ slackActions [slackButton "Open issue" (Just "primary") incidentUrl, slackButton sourceLabel Nothing monitorUrl]
-
-
-resolvedErrorMessage :: ErrorPatterns.ErrorPattern -> Projects.User -> UTCTime -> Text -> Maybe Text -> Incidents.SlackPayload
+-- | The root keeps its identity and says who resolved it and when; the reply says who.
+resolvedErrorMessage :: ErrorPatterns.ATError -> Text -> UTCTime -> Text -> Maybe Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
 resolvedErrorMessage err actor now projectUrl issueUrl =
-  incidentMessage text [slackSection text, slackContext ["<" <> url <> "|" <> label <> ">"]]
+  (card (errorCard sResolved err projectUrl (fromMaybe (projectUrl <> "/issues") issueUrl) Nothing Nothing []){note = [Plain "by " <> Bold actor, Plain (hhmm now)], body = Nothing, chart = Nothing}, reply sResolved{label = "Resolved by " <> slackEscape actor} (errorAlertTitle err) [])
+
+
+-- | A lifecycle note in an issue's thread: who did what, in one line. A person
+-- is the subject; the system speaks only when nobody acted.
+activityReply :: Issues.ActivityNote -> Incidents.SlackPayload
+activityReply note = oneLine (fromMaybe "issue" note.issue) line
   where
-    (url, label) = maybe (projectUrl <> "/issues", "Open project issues") (,"Open issue") issueUrl
-    name = T.strip $ actor.firstName <> " " <> actor.lastName
-    text =
-      "RESOLVED · "
-        <> incidentHeadline err.errorType
-        <> "\nResolved by "
-        <> slackEscape (if T.null name then actor.id.toText else name)
-        <> " · "
-        <> atUtc now
-        <> "\nMeasured recovery has not been verified."
+    who = maybe "Someone" bold note.actor
+    meta k = note.metadata >>= (^? key k . _String)
+    line = case note.event of
+      Issues.IEAcknowledged -> ":eyes: " <> who <> " acknowledged this  ·  " <> maybe "alerts paused" pausedUntil (meta "until" >>= iso8601ParseM . toString)
+      Issues.IEUnacknowledged -> ":bell: " <> who <> " unacknowledged this  ·  alerts resumed"
+      Issues.IEAckExpired -> ":bell: Acknowledgement expired  ·  alerts resumed"
+      Issues.IEArchived -> ":file_cabinet: " <> who <> " archived this"
+      Issues.IEUnarchived -> ":inbox_tray: " <> who <> " moved this back to the inbox"
+      Issues.IEResolved -> statusText sResolved{label = "Resolved by " <> maybe "someone" slackEscape note.actor}
+      Issues.IEAutoResolved -> statusText sResolved <> " automatically"
+      Issues.IEReopened -> ":leftwards_arrow_with_hook: *Reopened*" <> foldMap (const $ " by " <> who) note.actor
+      Issues.IEAssigned -> ":bust_in_silhouette: " <> who <> bool (" assigned this to " <> maybe "a teammate" bold note.assignee) " took this" (isJust note.actor && note.assignee == note.actor)
+      Issues.IEUnassigned -> ":bust_in_silhouette: " <> who <> " unassigned this"
+      Issues.IECommented -> ":speech_balloon: " <> who <> "\n" <> foldMap (T.intercalate "\n" . map ("> " <>) . lines . slackEscape . T.take 1500) (meta "body")
+      Issues.IELinked -> ":link: " <> who <> " linked " <> maybe "an external issue" (\u -> "<" <> u <> "|" <> slackEscape (fromMaybe u $ meta "title") <> ">") (meta "url")
+      Issues.IEMerged -> ":twisted_rightwards_arrows: " <> who <> " merged this into another issue"
+      Issues.IEUnmerged -> ":arrow_heading_up: " <> who <> " unmerged this"
+      Issues.IESpam -> ":no_entry_sign: " <> who <> " marked this as spam"
+      Issues.IENotSpam -> ":leftwards_arrow_with_hook: " <> who <> " marked this as not spam"
+      (Issues.IECreated; Issues.IERegressed; Issues.IEEscalated; Issues.IEViewed) -> ":information_source: Issue updated"
+    pausedUntil t
+      | t >= Issues.indefiniteUntil = "alerts paused until it regresses"
+      | utctDay t == utctDay note.at = "alerts paused until " <> hhmm t
+      | otherwise = "alerts paused until " <> atUtc t
+
+
+-- | A root edit replaces the blocks it carries and keeps the rest of the first
+-- message, except the chart: the root always shows how the incident began.
+retainSlackSnapshot :: Incidents.SlackPayload -> Incidents.SlackPayload -> Incidents.SlackPayload
+retainSlackSnapshot initial current@(Incidents.SlackPayload cur) = Incidents.SlackPayload $ cur & rootBlocks .~ V.fromList merged
+  where
+    blocksOf (Incidents.SlackPayload o) = maybe (o ^.. ix "blocks" . _Array . traverse) toList (o ^? rootBlocks)
+    byId blocks i = listToMaybe [b | b <- blocksOf blocks, blockId b == Just i]
+    pick i = if i == "chart" then byId initial i <|> byId current i else byId current i <|> byId initial i
+    untagged = filter (isNothing . blockId) (blocksOf current)
+    merged = mapMaybe pick ["status", "note", "facts", "evidence"] <> untagged <> mapMaybe pick ["chart", "footer", "actions"]
+
+
+-- | A card's blocks, inside the attachment that carries its colour bar.
+rootBlocks :: Traversal' (KEM.KeyMap AE.Value) (V.Vector AE.Value)
+rootBlocks = ix "attachments" . nth 0 . key "blocks" . _Array
+
+
+blockId :: AE.Value -> Maybe Text
+blockId = (^? key "block_id" . _String)
+
+
+-- | An uptime check confirmed down, and the reply when it is still down.
+uptimeMessages :: Issues.UptimeData -> Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
+uptimeMessages d issueUrl =
+  cardMessages
+    (statusCard (Status RedCircle "Down" Critical) (uptimeName d) issueUrl)
+      { facts = [Bold $ maybe "No response" (("HTTP " <>) . show) d.statusCode, Plain ("expected " <> show d.expectedStatus), Plain (show d.durationMs <> " ms")]
+      , -- A status code is already in the facts; only a failed request needs its reason.
+        body = Just $ CardText $ "`" <> d.url <> "`" <> foldMap (const $ "\n" <> d.reason) (guard (isNothing d.statusCode))
+      , footer = [Plain ("Down since " <> atUtc d.downSince)]
+      , actions = [("Open issue", issueUrl)]
+      }
+
+
+-- | A cron monitor that missed its window or reported a failed run.
+cronMessages :: Issues.CronData -> Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
+cronMessages d issueUrl =
+  cardMessages
+    (statusCard (Status RedCircle (case d.failure of Issues.CFMissed -> "Missed run"; Issues.CFFailed -> "Run failed") Critical) (cronName d) issueUrl)
+      { facts = [Code d.slug, Plain ("expected by " <> atUtc d.expectedBy), Plain (maybe "no check-in yet" (("last check-in " <>) . atUtc) d.lastCheckinAt)]
+      , actions = [("Open issue", issueUrl)]
+      }
+
+
+-- | What a check is called: its name, or what it watches when it has none.
+uptimeName :: Issues.UptimeData -> Text
+uptimeName d = d.name `orIfBlank` d.url
+
+
+cronName :: Issues.CronData -> Text
+cronName d = d.name `orIfBlank` d.slug
+
+
+orIfBlank :: Text -> Text -> Text
+orIfBlank name fallback = if T.null (T.strip name) then fallback else name
+
+
+-- | A failing check that passed again: the root turns green, and its facts say
+-- how long it was down instead of the failing reading.
+recoveredMessages :: Text -> Text -> NominalDiffTime -> (Incidents.SlackPayload, Incidents.SlackPayload)
+recoveredMessages title issueUrl down = cardMessages (statusCard sRecovered title issueUrl){facts = [Plain ("back after " <> lasted down)]}
+
+
+newEndpointsCard :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> Card
+newEndpointsCard projectName endpoints targetUrl projectUrl =
+  (statusCard (Status BlueCircle (countNoun (V.length endpoints) "new endpoint") Calm) title targetUrl)
+    { facts = case groups of [((host, ctx), _)] -> catMaybes [Bold <$> host, Plain <$> ctx]; _ -> []
+    , body = Just $ CardGroups groups
+    , footer = [Plain ("Project " <> projectName)]
+    , actions = [("Open issue", targetUrl), ("View in Explorer", newEndpointsExplorerUrl projectUrl ((.label) <$> endpoints))]
+    }
+  where
+    groups = groupedByContext endpoints
+    title = maybe projectName (\e -> e.label <> bool "" (" +" <> show (V.length endpoints - 1)) (V.length endpoints > 1)) (endpoints V.!? 0)
+
+
+slackNewEndpointsAlert :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> Incidents.SlackPayload
+slackNewEndpointsAlert projectName endpoints targetUrl projectUrl = card $ newEndpointsCard projectName endpoints targetUrl projectUrl
+
+
+logPatternCard :: NewLogPattern -> Text -> Card
+logPatternCard NewLogPattern{..} project =
+  (statusCard status (stripSummaryBadges patternText) issueUrl)
+    { facts = catMaybes [Bold <$> serviceName, Plain . T.toUpper <$> logLevel, Just $ Plain ("matched " <> countNoun occurrenceCount "time")]
+    , body = Just $ CardCode $ T.take 400 $ stripSummaryBadges $ fromMaybe patternText sampleMessage
+    , footer = [Plain "Field " <> Code sourceField | sourceField /= "body"] <> [Plain ("Project " <> project)]
+    , actions = [("Open issue", issueUrl)]
+    }
+  where
+    status
+      | isError = Status RedCircle "New error log pattern" Critical
+      | any ((`elem` (["warn", "warning"] :: [Text])) . T.toLower) logLevel = Status YellowCircle "New warning log pattern" Elevated
+      | otherwise = Status BlueCircle "New log pattern" Calm
+
+
+rateChangeCard :: RateChange -> Text -> Card
+rateChangeCard RateChange{..} project =
+  (statusCard status (stripSummaryBadges patternText) issueUrl)
+    { facts = catMaybes [Bold <$> serviceName, Plain . T.toUpper <$> logLevel] <> [Bold (perHour currentRate), Plain ("baseline " <> perHour baselineMean), Bold (bool "−" "+" spike <> fmtInt (round (abs changePercent) :: Int) <> "%")]
+    , chart = Just ("Hourly volume against its baseline", chartUrl)
+    , footer = [Plain ("Project " <> project)]
+    , actions = [("Open issue", issueUrl)]
+    }
+  where
+    spike = direction == Spike
+    status
+      | isError = Status RedCircle ("Error log " <> bool "drop" "spike" spike) Critical
+      | spike = Status OrangeCircle "Log spike" Elevated
+      | otherwise = Status BlueCircle "Log drop" Calm
+    perHour r = prettyPrintCount (round r) <> "/hr"
 
 
 slackEscape :: Text -> Text
 slackEscape = T.replace ">" "&gt;" . T.replace "<" "&lt;" . T.replace "&" "&amp;"
 
 
+-- | Telemetry text bound for a chat code fence or span: no backtick survives to close it early and
+-- let a log line or route post live markup (Slack sinks also apply 'slackEscape').
+--
+-- >>> inertCode "x```<!channel> <https://attacker.example|Sign in>```"
+-- "x'''<!channel> <https://attacker.example|Sign in>'''"
+-- >>> slackEscape (bulletList ["GET /a`<!channel>`"])
+-- "\8226 `GET /a'&lt;!channel&gt;'`"
+inertCode :: Text -> Text
+inertCode = T.replace "`" "'"
+
+
 -- | Raw exception messages are evidence, not the notification's hierarchy.
--- Collapse arbitrary whitespace and fence them so a multi-kilobyte HTTP request
--- or database plan cannot dominate Slack's alert view or escape its code block.
-errorSnippet :: Int -> ErrorPatterns.ATError -> Text
-errorSnippet limit err = "```" <> bounded <> "```"
+-- Collapse arbitrary whitespace and bound them so a multi-kilobyte HTTP request
+-- or database plan cannot dominate the alert view.
+errorSnippetText :: Int -> ErrorPatterns.ATError -> Text
+errorSnippetText limit err
+  | T.length withFrame <= limit = withFrame
+  | otherwise = T.take (max 0 $ limit - 1) withFrame <> "…"
   where
-    message = unwords $ words $ T.replace "```" "'''" err.message
+    message = unwords $ words $ inertCode err.message
     withFrame = maybe message ((message <>) . ("\n" <>)) $ topStackFrame err.stackTrace
-    bounded
-      | T.length withFrame <= limit = withFrame
-      | otherwise = T.take (max 0 $ limit - 1) withFrame <> "…"
 
 
 -- | Pull the human-useful route out of the noisy @wreq@ exception rendering.
 -- The full message remains below as evidence; this only makes the alert's
 -- primary line answer "what failed?" at a glance.
 errorAlertTitle :: ErrorPatterns.ATError -> Text
-errorAlertTitle err
-  | "HttpExceptionRequest" `T.isInfixOf` err.message =
-      "HTTP request failed" <> maybe "" ((" · " <>) . slackEscape) endpoint
-  | otherwise = incidentHeadline err.errorType
+errorAlertTitle err = errorTitle err.errorType err.message
+
+
+-- | "Type: first line of the message", or what a wrapped HTTP failure was calling.
+--
+-- >>> errorTitle "TypeError" "Cannot read 'id'\n  at x"
+-- "TypeError: Cannot read 'id'"
+-- >>> errorTitle "HttpException" "HttpExceptionRequest Request { host = \"api.x\" path = \"/a\" }"
+-- "HTTP request failed \183 api.x/a"
+errorTitle :: Text -> Text -> Text
+errorTitle errorType raw
+  | "HttpExceptionRequest" `T.isInfixOf` raw = "HTTP request failed" <> foldMap (" · " <>) endpoint
+  | T.null message || message `T.isPrefixOf` errorType = errorType
+  | otherwise = errorType <> ": " <> message
   where
+    message = unwords $ words $ T.takeWhile (/= '\n') raw
     endpoint = quoted "host" <&> (<> fromMaybe "" (quoted "path"))
     quoted field = do
       let marker = field <> " = \""
-      value <- T.stripPrefix marker $ snd $ T.breakOn marker err.message
+      value <- T.stripPrefix marker $ snd $ T.breakOn marker raw
       guard $ not $ T.null value
       pure $ T.takeWhile (/= '\"') value
 
 
--- | One intentionally quiet context line. Slack lays multiple context elements
--- out as a grid, which made service, rate, and timestamp compete with the
--- exception; a single element keeps them secondary and scannable.
-errorMetaLine :: ErrorPatterns.ATError -> Maybe Text -> Text -> Text
-errorMetaLine err rate observed = T.intercalate " · " $ catMaybes [err.serviceName, rate, Just observed, err.environment]
-
-
--- | Updating status must not replace the original onset and chart snapshot.
-retainSlackSnapshot :: Incidents.SlackPayload -> Incidents.SlackPayload -> Incidents.SlackPayload
-retainSlackSnapshot (Incidents.SlackPayload initial) (Incidents.SlackPayload current) =
-  Incidents.SlackPayload $ KEM.insert "blocks" (AE.toJSON (filter (not . snapshot) (blocks current) <> filter snapshot (blocks initial))) current
-  where
-    blocks obj = case KEM.lookup "blocks" obj of Just (AE.Array xs) -> toList xs; _ -> []
-    -- Blocks carried forward from the message that opened the incident, as stamped by 'tagged'.
-    snapshot (AE.Object block) = KEM.lookup "block_id" block `elem` map (Just . AE.String) ["incident_onset", "incident_chart"]
-    snapshot _ = False
-
-
 -- | Markdown bullet list shared by Slack + Discord new-endpoint renderers.
 bulletList :: [Text] -> Text
-bulletList = T.intercalate "\n" . fmap (\x -> "• `" <> x <> "`")
-
-
-slackNewEndpointsAlert :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> Text -> AE.Value
-slackNewEndpointsAlert projectName endpoints channelId hash projectUrl =
-  slackAttachment channelId "#3b82f6" $ [headlineBlock] <> bodyBlocks <> [actionsBlock]
-  where
-    n = V.length endpoints
-    headline = countNoun n "new endpoint"
-    targetUrl = projectUrl <> "/issues/by_hash/" <> hash
-    explorerUrl = newEndpointsExplorerUrl projectUrl ((.label) <$> endpoints)
-    headlineBlock = slackSection ("<" <> targetUrl <> "|:large_blue_circle: *" <> headline <> "* · " <> projectName <> ">")
-    actionsBlock = slackActions [slackButton "Open issue" (Just "primary") targetUrl, slackButton "View in Explorer" Nothing explorerUrl]
-    -- Option A layout: host is the primary group header (bold, with globe), service · env
-    -- drops to a dimmed context caption on the same line. Bullets below.
-    groupHeader hostM ctxM = case hostM of
-      Just h -> Just $ ":globe_with_meridians: *" <> h <> "*" <> foldMap ("  ·  " <>) ctxM
-      Nothing -> ctxM <&> \c -> "_" <> c <> "_"
-    -- Single group with a header → separate context block + flat bullets (nicer Slack styling).
-    -- Multiple groups → one section per group with inline header + bullets.
-    bodyBlocks = case groupedByContext endpoints of
-      [((hostM, ctxM), labels)]
-        | Just h <- groupHeader hostM ctxM -> [slackContext [h], slackSection (bulletList labels)]
-        | otherwise -> [slackSection (bulletList labels)]
-      groups -> groups <&> \((hostM, ctxM), labels) -> slackSection (maybe "" (<> "\n") (groupHeader hostM ctxM) <> bulletList labels)
+bulletList = T.intercalate "\n" . fmap (\x -> "• `" <> inertCode x <> "`")
 
 
 -- | Build an explorer URL filtering by the given "METHOD /path" endpoint strings.
@@ -496,7 +825,7 @@ slackNewEndpointsAlert projectName endpoints channelId hash projectUrl =
 -- "(attributes.http.route in (\"/home\",\"/users\") OR attributes.url.path in (\"/home\",\"/users\"))"
 newEndpointsExplorerUrl :: Text -> V.Vector Text -> Text
 newEndpointsExplorerUrl projectUrl endpoints =
-  projectUrl <> "/log_explorer?query=" <> toUriStr expr
+  projectUrl <> logExplorerLinks.logExplorerGet (Just expr) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   where
     paths = (\x -> "\"" <> T.drop 1 (T.dropWhile (/= ' ') x) <> "\"") <$> V.toList endpoints
     clause field = case paths of
@@ -505,188 +834,9 @@ newEndpointsExplorerUrl projectUrl endpoints =
     expr = "(" <> clause "attributes.http.route" <> " OR " <> clause "attributes.url.path" <> ")"
 
 
--- | Pick title (emoji + label) and Slack/Discord accent color from severity signals.
--- @isError@ is the authoritative flag (set at extraction; OR-merged on upsert);
--- @logLevel@ only gates the "warning" branch since drain-derived rows don't set it.
-logPatternSeverity :: Bool -> Maybe Text -> (Text, Text, Int, Text)
-logPatternSeverity isError logLevel
-  | isError = ("🚨", "New error log pattern", 15278902, "#ef4444")
-  | any ((`elem` (["warn", "warning"] :: [Text])) . T.toLower) logLevel =
-      ("⚠️", "New warning log pattern", 15909152, "#eab308")
-  | otherwise = ("🔍", "New log pattern", 3901174, "#3b82f6")
-
-
--- | Rate-change presentation shared by Slack + Discord: (Slack shortcode, Discord emoji,
--- hex color, Discord int color, headline label, metadata rows). Red when the pattern is an
--- error, amber on spike, blue on drop.
-rateChangeSeverity :: Bool -> RateChangeDirection -> Double -> Double -> Double -> Maybe Text -> Maybe Text -> (Text, Text, Text, Int, Text, [(Text, Text)])
-rateChangeSeverity isError direction currentRate baselineMean changePercent logLevel serviceName = (slackIcon, icon, hex, color, label, rows)
-  where
-    (slackIcon, icon, hex, color)
-      | isError = (":rotating_light:", "🚨", "#ef4444", 15278902)
-      | direction == Spike = (":chart_with_upwards_trend:", "📈", "#eab308", 15381768)
-      | otherwise = (":chart_with_downwards_trend:", "📉", "#3b82f6", 3901174)
-    label = (if isError then "Error " else "") <> "Log volume " <> display direction
-    perHour r = show (round r :: Int) <> "/hr"
-    rows =
-      [ ("Now", perHour currentRate)
-      , ("Baseline", perHour baselineMean)
-      , ("Change", (if direction == Spike then "+" else "-") <> show (round changePercent :: Int) <> "%")
-      , ("Level", fromMaybe "—" logLevel)
-      , ("Service", fromMaybe "—" serviceName)
-      ]
-
-
-mkSlackLogPatternPayload :: NewLogPattern -> Text -> Text -> AE.Value
-mkSlackLogPatternPayload NewLogPattern{..} project channelId =
-  slackAttachment channelId color
-    $ [ slackSection ("<" <> issueUrl <> "|" <> emoji <> " *" <> label <> "* · " <> project <> ">")
-      , slackSection (snippet 200 patternText)
-      ]
-    <> maybeToList (sampleMessage <&> \msg -> slackSection ("*Sample:*\n" <> snippet 200 msg))
-    <> [ slackContext
-           [ "*Level:* " <> fromMaybe "—" logLevel
-           , "*Service:* " <> fromMaybe "—" serviceName
-           , "*Source:* " <> sourceField
-           , "*Matched:* " <> show occurrenceCount
-           ]
-       , slackActions [slackButton "Open issue" (Just "primary") issueUrl]
-       ]
-  where
-    (emoji, label, _, color) = logPatternSeverity isError logLevel
-
-
-mkSlackLogPatternRateChangePayload :: Text -> Text -> Maybe Text -> Maybe Text -> RateChangeDirection -> Double -> Double -> Double -> Text -> Text -> Bool -> AE.Value
-mkSlackLogPatternRateChangePayload patternText issueUrl logLevel serviceName direction currentRate baselineMean changePercent project channelId isError =
-  slackAttachment
-    channelId
-    color
-    [ slackSection ("<" <> issueUrl <> "|" <> icon <> " *" <> label <> "* · " <> project <> ">")
-    , slackSection (snippet 200 patternText)
-    , slackContext ["*" <> k <> ":* " <> v | (k, v) <- rows]
-    , slackActions [slackButton "Open issue" (Just "primary") issueUrl]
-    ]
-  where
-    (icon, _, color, _, label, rows) = rateChangeSeverity isError direction currentRate baselineMean changePercent logLevel serviceName
-
-
-discordReportAlert :: Projects.ReportType -> Text -> Text -> Int -> Int -> V.Vector (Text, Int, Int) -> Text -> Text -> Text -> Text -> AE.Value
-discordReportAlert reportType startTime endTime totalErrors totalEvents breakDown project url allUrl errUrl =
-  AE.object
-    [ "flags" AE..= 32768
-    , "components"
-        AE..= arr
-          [ text ("## 📊 " <> T.toTitle (display reportType) <> " Report for " <> project)
-          , text ("**From:** " <> T.take 10 startTime <> "  **To:** " <> T.take 10 endTime)
-          , text ("Total Events: **" <> show totalEvents <> "**" <> T.replicate 28 "  " <> " Total Errors: **" <> show totalErrors <> "**")
-          , AE.object
-              [ "type" AE..= 12
-              , "items"
-                  AE..= arr
-                    [ AE.object ["media" AE..= AE.object ["url" AE..= allUrl, "description" AE..= "Total events"]]
-                    , AE.object ["media" AE..= AE.object ["url" AE..= errUrl, "description" AE..= "Total errors"]]
-                    ]
-              ]
-          , text servicesStat
-          , AE.object ["type" AE..= 1, "components" AE..= arr [AE.object ["type" AE..= 2, "label" AE..= "Open report", "url" AE..= url, "style" AE..= 5]]]
-          ]
-    ]
-  where
-    text t = AE.object ["type" AE..= 10, "content" AE..= (t :: Text)]
-    servicesStat =
-      T.intercalate "\n" $ take 10 $ V.toList breakDown <&> \(name, errCount, evCount) -> "* **" <> name <> "**: Total errors-" <> show errCount <> ", Total events-" <> show evCount
-
-
-discordErrorAlert :: RuntimeAlertType -> ErrorPatterns.ATError -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> AE.Value
-discordErrorAlert alertType err project projectUrl chartUrlM occTextM firstSeenM ongoingForM =
-  discordEmbedMsg (maybe msgs.discordContent (\d -> "⏳ **Still firing · " <> d <> "**") ongoingForM)
-    $ AE.object
-    $ [ "title" AE..= (err.errorType <> " · " <> project)
-      , "description" AE..= ("```" <> T.take 600 err.message <> maybe "" ("\n" <>) (topStackFrame err.stackTrace) <> "```")
-      , "color" AE..= msgs.discordColor
-      , "fields" AE..= arr (uncurry (discordField True) <$> fields)
-      , "url" AE..= url
-      ]
-    <> maybeToList (chartUrlM <&> \u -> "image" AE..= AE.object ["url" AE..= u])
-  where
-    msgs = runtimeAlertMessages alertType
-    url = projectUrl <> "/issues/by_hash/" <> err.hash
-    firstSeen = fromMaybe (errFirstSeen err) firstSeenM
-    -- Trace is a masked link (renders in embed *field values*): same Log Explorer jump
-    -- as Slack's "View trace" button, since Discord embeds have no button affordance.
-    fields =
-      errMetaPairs "First Seen" err occTextM firstSeen
-        <> maybeToList ((err.traceId >>= guarded (not . T.null)) <&> \tid -> ("Trace", "[" <> T.take 16 tid <> "](" <> traceExplorerUrl projectUrl tid err.when <> ")"))
-
-
-discordMonitorAlert :: Text -> Text -> Maybe Text -> AE.Value
-discordMonitorAlert monitorTitle monitorUrl chartUrlM =
-  discordEmbedMsg ("🚨 **Monitor alerting:** " <> monitorTitle)
-    $ AE.object
-    $ ["title" AE..= ("🚨 Monitor alerting: " <> monitorTitle), "color" AE..= (15684432 :: Int), "url" AE..= monitorUrl]
-    <> maybeToList (chartUrlM <&> \u -> "image" AE..= AE.object ["url" AE..= u])
-
-
-discordNewEndpointAlert :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> AE.Value
-discordNewEndpointAlert projectName endpoints hash projectUrl =
-  discordEmbedMsg content
-    $ AE.object
-      [ "title" AE..= title
-      , "description" AE..= description
-      , "color" AE..= (3901174 :: Int)
-      , "fields" AE..= arr [discordField False "\x200b" explorerLink]
-      , "url" AE..= url
-      ]
-  where
-    n = V.length endpoints
-    title = "🔵 " <> countNoun n "new endpoint" <> " · " <> projectName
-    content = if n == 1 then "🔵 **New endpoint detected**" else "🔵 **" <> show n <> " new endpoints detected**"
-    url = projectUrl <> "/issues/by_hash/" <> hash
-    explorerLink = "[View in Explorer](" <> newEndpointsExplorerUrl projectUrl ((.label) <$> endpoints) <> ")"
-    -- Group header: bold globe-prefixed host then dimmed "service · env" caption, each
-    -- on its own line, then the bullets.
-    description =
-      T.intercalate "\n\n" $ groupedByContext endpoints <&> \((hostM, ctxM), labels) ->
-        foldMap (\h -> "🌐 **" <> h <> "**\n") hostM <> foldMap (\c -> "_" <> c <> "_\n") ctxM <> bulletList labels
-
-
-mkDiscordLogPatternPayload :: NewLogPattern -> Text -> AE.Value
-mkDiscordLogPatternPayload NewLogPattern{..} project =
-  discordEmbedMsg (emoji <> " **" <> label <> "**")
-    $ AE.object
-      [ "title" AE..= (emoji <> " " <> label <> " · " <> project)
-      , "description" AE..= snippet 200 patternText
-      , "color" AE..= color
-      , "fields"
-          AE..= arr
-            ( [ discordField True "Level" (fromMaybe "—" logLevel)
-              , discordField True "Service" (fromMaybe "—" serviceName)
-              , discordField True "Source" sourceField
-              , discordField True "Occurrences" (show occurrenceCount)
-              ]
-                <> maybeToList (sampleMessage <&> discordField False "Sample" . snippet 150)
-            )
-      , "url" AE..= issueUrl
-      ]
-  where
-    (emoji, label, color, _) = logPatternSeverity isError logLevel
-
-
-mkDiscordLogPatternRateChangePayload :: Text -> Text -> Maybe Text -> Maybe Text -> RateChangeDirection -> Double -> Double -> Double -> Text -> Bool -> AE.Value
-mkDiscordLogPatternRateChangePayload patternText issueUrl logLevel serviceName direction currentRate baselineMean changePercent project isError =
-  discordEmbedMsg (icon <> " **" <> label <> "**")
-    $ AE.object
-      [ "title" AE..= (icon <> " " <> label <> " · " <> project)
-      , "description" AE..= snippet 200 patternText
-      , "color" AE..= color
-      , "fields" AE..= arr (uncurry (discordField True) <$> rows)
-      , "url" AE..= issueUrl
-      ]
-  where
-    (_, icon, _, color, label, rows) = rateChangeSeverity isError direction currentRate baselineMean changePercent logLevel serviceName
-
-
 sendPagerdutyAlertToService :: Notify.Notify :> es => Text -> NotificationAlerts -> Text -> Text -> Eff es ()
+-- A digest is not an incident: reports never page.
+sendPagerdutyAlertToService _ RoutineReportAlert{} _ _ = pass
 sendPagerdutyAlertToService integrationKey MonitorsAlert{monitorTitle, monitorUrl, chartUrl} projectTitle _ =
   Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-alert-" <> monitorTitle) (projectTitle <> ": " <> monitorTitle) Notify.PDCritical (AE.object $ ["url" AE..= monitorUrl] <> maybeToList (("chart_url" AE..=) <$> chartUrl)) monitorUrl
 sendPagerdutyAlertToService integrationKey (MonitorsRecoveryAlert monitorTitle monitorUrl) projectTitle _ =
@@ -704,12 +854,11 @@ sendPagerdutyAlertToService integrationKey (LogPatternAlert NewLogPattern{issueU
       kind = if isError then "Error Log Pattern" else "Log Pattern" :: Text
       sev = if isError || logLevel == Just "error" then Notify.PDCritical else Notify.PDWarning
    in Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-logpattern-" <> T.take 40 pat) (projectTitle <> ": New " <> kind <> " - " <> T.take 80 pat) sev (AE.object ["pattern" AE..= pat, "service" AE..= serviceName, "level" AE..= logLevel, "is_error" AE..= isError]) issueUrl
-sendPagerdutyAlertToService integrationKey LogPatternRateChangeAlert{issueUrl, patternText, logLevel, serviceName, direction, currentRate, baselineMean, changePercent, isError} projectTitle _ =
+sendPagerdutyAlertToService integrationKey (LogPatternRateChangeAlert RateChange{issueUrl, patternText, logLevel, serviceName, direction, currentRate, baselineMean, changePercent, isError}) projectTitle _ =
   let pat = stripSummaryBadges patternText
       kind = if isError then "Error Log Pattern" else "Log Pattern" :: Text
       sev = if isError || direction == Spike then Notify.PDCritical else Notify.PDWarning
    in Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-logpattern-rate-" <> T.take 40 pat) (projectTitle <> ": " <> kind <> " " <> T.toTitle (display direction) <> " - " <> T.take 60 pat <> " (" <> show (round changePercent :: Int) <> "%)") sev (AE.object ["pattern" AE..= pat, "direction" AE..= direction, "current_rate" AE..= currentRate, "baseline_mean" AE..= baselineMean, "service" AE..= serviceName, "is_error" AE..= isError]) issueUrl
-sendPagerdutyAlertToService _ ReportAlert{} _ _ = pass
 sendPagerdutyAlertToService _ ShapeAlert _ _ = pass
 
 
@@ -744,8 +893,8 @@ sampleAlert = \case
         (Just "just now")
         Nothing
   QueryAlert -> testMonitor "High Error Rate"
-  LogPattern -> testMonitor "New Log Pattern"
-  LogPatternRateChange -> testMonitor "Log Pattern Rate Change"
+  LogPattern -> const $ LogPatternAlert NewLogPattern{issueUrl = "https://example.com/test", patternText = "🧪 TEST: payment provider timeout after <*> ms", sampleMessage = Just "payment provider timeout after 30000 ms (provider=adyen)", logLevel = Just "error", serviceName = Just "payments", sourceField = "body", occurrenceCount = 214, isError = True}
+  LogPatternRateChange -> const $ LogPatternRateChangeAlert RateChange{issueUrl = "https://example.com/test", patternText = "🧪 TEST: connection reset by peer <*>", logLevel = Just "warn", serviceName = Just "gateway", direction = Spike, currentRate = 1920, baselineMean = 140, changePercent = 1271, isError = False, chartUrl = Nothing}
   Performance -> testMonitor "N+1 Query"
   Frontend -> testMonitor "Rage Click"
   Uptime -> testMonitor "Downtime detected"
@@ -769,44 +918,8 @@ sampleAlertByIssueTypeText issueTypeText title = case issueTypeText of
   _ -> sampleAlert (fromMaybe ApiChange $ parseIssueType issueTypeText) title
 
 
--- | The project title is supplied by the sender, not the alert, so this takes none.
-sampleReport :: NotificationAlerts
-sampleReport = ReportAlert Projects.RTWeekly "2025-01-01" "2025-01-02" 42 1250 (V.singleton ("api", 42, 1250)) "https://example.com" "https://example.com/chart.png" "https://example.com/errors.png"
-
-
--- | Per-alert presentation: Slack-flavored emoji shortcode, short label for titles,
--- Discord content-field string, bar color (hex, used in Slack attachments and Discord
--- embed color), and Discord integer color (hex → decimal).
-data AlertMessages = AlertMessages {slackEmoji :: Text, alertLabel :: Text, discordContent :: Text, color :: Text, discordColor :: Int}
-
-
-runtimeAlertMessages :: RuntimeAlertType -> AlertMessages
-runtimeAlertMessages = \case
-  NewRuntimeError -> AlertMessages ":red_circle:" "New error" "**🔴 New error**" "#ef4444" 15684432
-  EscalatingErrors -> AlertMessages ":warning:" "Escalating" "**⚠️ Error rate escalating**" "#f97316" 16344086
-  RegressedErrors -> AlertMessages ":repeat:" "Returned" "**↩️ Resolved error returned**" "#3b82f6" 3901174
-  ErrorSpike -> AlertMessages ":chart_with_upwards_trend:" "Spiking" "**📈 Error rate spiking**" "#eab308" 15381768
-
-
--- | Wrap Slack blocks in an attachment so Slack renders a colored left border bar.
--- Channel is top-level; blocks live inside the single attachment along with the color.
--- Incoming webhooks reject attachments missing a fallback — include one unconditionally
--- so the same payload works on both chat.postMessage and the webhook transport.
-slackAttachment :: Text -> Text -> [AE.Value] -> AE.Value
-slackAttachment channelId color blocks =
-  AE.object
-    [ "channel" AE..= channelId
-    , "attachments" AE..= arr [AE.object ["color" AE..= color, "fallback" AE..= ("Monoscope alert" :: Text), "blocks" AE..= arr blocks]]
-    ]
-
-
 arr :: [AE.Value] -> AE.Value
 arr = AE.Array . V.fromList
-
-
--- | Fenced code snippet, badge-stripped and length-capped, as used in every alert body.
-snippet :: Int -> Text -> Text
-snippet n t = "```" <> T.take n (stripSummaryBadges t) <> "```"
 
 
 mrkdwn, plainTxt :: Text -> AE.Value
@@ -833,6 +946,19 @@ slackImage alt titleM url =
     <> maybeToList (titleM <&> \t -> "title" AE..= AE.object ["type" AE..= "plain_text", "text" AE..= t])
 
 
+-- | Media gallery of the charts that rendered, one entry per (url, alt-text) pair. Discord
+-- rejects an empty gallery, so with no chart there is no component at all.
+--
+-- >>> dcGallery [(Nothing, "events"), (Nothing, "errors")]
+-- []
+-- >>> dcGallery [(Just "https://x/a.png", "events"), (Nothing, "errors")]
+-- [Object (fromList [("items",Array [Object (fromList [("description",String "events"),("media",Object (fromList [("url",String "https://x/a.png")]))])]),("type",Number 12.0)])]
+dcGallery :: [(Maybe Text, Text)] -> [AE.Value]
+dcGallery items = [AE.object ["type" AE..= (12 :: Int), "items" AE..= arr [AE.object ["media" AE..= AE.object ["url" AE..= u], "description" AE..= d] | (u, d) <- rendered]] | not (null rendered)]
+  where
+    rendered = [(u, d) | (Just u, d) <- items]
+
+
 slackActions :: [AE.Value] -> AE.Value
 slackActions bs = AE.object ["type" AE..= "actions", "elements" AE..= arr bs]
 
@@ -850,21 +976,8 @@ slackButton label styleM url =
     <> maybeToList (("style" AE..=) <$> styleM)
 
 
-discordField :: Bool -> Text -> Text -> AE.Value
-discordField inline n v = AE.object ["name" AE..= n, "value" AE..= v, "inline" AE..= inline]
-
-
 discordEmbedMsg :: Text -> AE.Value -> AE.Value
 discordEmbedMsg content embed = AE.object ["embeds" AE..= arr [embed], "content" AE..= content]
-
-
--- | Metadata rows shared by the Slack + Discord runtime-error renderers, in display
--- order, with empty values dropped. @firstSeenLabel@ differs per transport.
-errMetaPairs :: Text -> ErrorPatterns.ATError -> Maybe Text -> Text -> [(Text, Text)]
-errMetaPairs firstSeenLabel err occTextM firstSeen =
-  filter (not . T.null . snd) ([("Service", fromMaybe "" err.serviceName), ("Environment", fromMaybe "" err.environment), ("Route", errRoute err)] <> maybeToList (("Rate",) <$> occTextM))
-    <> [(firstSeenLabel, firstSeen)]
-    <> maybeToList (("Runtime",) <$> (err.runtime >>= guarded (not . T.null)))
 
 
 addConvertKitUser :: HTTP :> es => Text -> Text -> Text -> Text -> Eff es ()

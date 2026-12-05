@@ -11,13 +11,14 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('release.sh', import.meta.url));
 const digest = `sha256:${'c'.repeat(64)}`;
 const image = 'ghcr.io/monoscope-tech/monoscope';
+const masterSigner = 'https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master';
 let root, repo, env, sha;
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const builds = () => calls().filter(args => args[0] === 'buildx' && args[1] === 'build');
 const registry = () => JSON.parse(readFileSync(env.REGISTRY, 'utf8'));
-const release = (args, success = true) => {
-  const result = spawnSync('bash', [script, ...args], { cwd: repo, env, encoding: 'utf8' });
+const release = (args, success = true, overrides = {}) => {
+  const result = spawnSync('bash', [script, ...args], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
   assert.ifError(result.error);
   if (success) assert.equal(result.status, 0, result.stderr);
   else assert.notEqual(result.status, 0, result.stdout);
@@ -29,11 +30,13 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(join(repo, 'scripts/ci'), { recursive: true });
   copyFileSync(script, join(repo, 'scripts/ci/release.sh'));
-  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs') };
+  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '', COSIGN_KEY: join(root, 'cosign.key') };
   git('init', '-q');
   git('config', 'user.email', 'test@example.com');
   git('config', 'user.name', 'test');
   writeFileSync(join(repo, 'source'), 'original');
+  writeFileSync(join(repo, 'scripts/ci/cosign.pub'), 'public key');
+  writeFileSync(env.COSIGN_KEY, 'private key');
   git('add', '.');
   git('commit', '-qm', 'first');
   sha = git('rev-parse', 'HEAD');
@@ -42,6 +45,8 @@ beforeEach(() => {
   git('push', '-q', 'origin', 'HEAD:master');
   const bin = join(root, 'bin');
   mkdirSync(bin);
+  writeFileSync(join(bin, 'uname'), '#!/bin/sh\nif [ "$1" = -s ]; then printf "%s\\n" "${TEST_PLATFORM:-Darwin}"; else exec /usr/bin/uname "$@"; fi\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nprintf attempted > "$CALLS-ssh"\nexit 99\n', { mode: 0o755 });
   writeFileSync(join(bin, 'docker'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -49,31 +54,88 @@ fs.appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');
 const path = process.env.REGISTRY;
 const state = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : {};
 const is = (...prefix) => prefix.every((arg, i) => args[i] === arg);
-if (is('manifest', 'inspect')) process.exit(args[2] in state ? 0 : 1);
+if (is('context', 'inspect', 'orbstack')) console.log(process.env.TEST_DOCKER_ENDPOINT ?? 'unix:///Users/test/.orbstack/run/docker.sock');
+else if (is('buildx', 'inspect')) {
+  const name = args[2] === '--bootstrap' ? args[3] : args[2];
+  const created = fs.existsSync(process.env.CALLS + '-builder');
+  if (name !== 'monoscope-local-amd64' || (process.env.TEST_BUILDER_MISSING || fs.existsSync(process.env.CALLS + '-removed')) && !created) process.exit(1);
+  console.log('Name: monoscope-local-amd64');
+  console.log('Driver: docker-container');
+  for (const endpoint of (process.env.TEST_BUILDER_ENDPOINT ?? 'orbstack').split(',')) console.log('Endpoint: ' + endpoint);
+  // scripts/ci/buildkitd.toml's cache-mount rule, as buildx prints it.
+  if (created ? fs.readFileSync(process.env.CALLS + '-builder', 'utf8').includes('--buildkitd-config') : !process.env.TEST_BUILDER_DEFAULT_GC) console.log(' Filters:        type==exec.cachemount');
+}
+else if (is('buildx', 'create')) fs.writeFileSync(process.env.CALLS + '-builder', args.join(' '));
+else if (is('buildx', 'rm')) fs.writeFileSync(process.env.CALLS + '-removed', '');
+else if (is('manifest', 'inspect')) process.exit(args[2] in state ? 0 : 1);
 else if (is('buildx', 'imagetools', 'inspect')) {
   const ref = args[3];
-  const digest = ref === 'ghcr.io/monoscope-tech/monoscope-deps:latest' ? state.deps ?? 'sha256:' + 'a'.repeat(64)
+  const digest = ref.includes('@sha256:') ? ref.split('@')[1] : ref === 'ghcr.io/monoscope-tech/monoscope-deps:latest' ? state.deps ?? 'sha256:' + 'a'.repeat(64)
     : ref === 'debian:12-slim' ? 'sha256:' + 'b'.repeat(64) : state[ref];
   if (!digest) {
     if (process.env.FAIL_LOOKUP) console.error('registry unavailable');
     process.exit(1);
   }
-  console.log(args[args.indexOf('--format') + 1] === '{{.Manifest.Digest}}' ? digest : JSON.stringify({ digest }));
+  const format = args[args.indexOf('--format') + 1];
+  console.log(format === '{{.Manifest.Digest}}' ? digest : JSON.stringify(format === '{{json .Image}}' ? state.config : { digest }));
 } else if (is('buildx', 'build')) {
   fs.writeFileSync(process.env.CALLS + '-context.tar', fs.readFileSync(0));
   if (process.env.FAIL_BUILD) process.exit(2);
   const digest = 'sha256:' + 'c'.repeat(64);
   args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = digest; });
+  const labels = Object.fromEntries(args.flatMap((arg, i) => arg === '--label' ? [args[i + 1].split('=')] : []));
+  state.config = { os: 'linux', architecture: 'amd64', config: { Labels: labels } };
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('--metadata-file')) fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify({ 'containerimage.digest': digest }));
 } else if (is('buildx', 'imagetools', 'create')) {
-  state[args[args.indexOf('-t') + 1]] = args.at(-1).split('@')[1];
+  args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = args.at(-1).split('@')[1]; });
   fs.writeFileSync(path, JSON.stringify(state));
 } else process.exit(1);
+`, { mode: 0o755 });
+  // Signatures live in the fake registry, keyed by digest, as [signer, ...annotations]. The signer is the
+  // key, or keylessly the job's OIDC identity (TEST_OIDC_IDENTITY, else master's production-image
+  // workflow); verify matches the requested signer and every requested annotation.
+  writeFileSync(join(bin, 'cosign'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, ...args] = process.argv.slice(2);
+const state = fs.existsSync(process.env.REGISTRY) ? JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')) : {};
+const opt = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined, key = opt('--key');
+const digest = args.at(-1).split('@')[1], annotations = args.flatMap((arg, i) => arg === '-a' ? [args[i + 1]] : []);
+const signer = key ? fs.existsSync(key) && 'key'
+  : command === 'sign' ? process.env.ACTIONS_ID_TOKEN_REQUEST_URL && 'keyless:' + (process.env.TEST_OIDC_IDENTITY ?? '${masterSigner}')
+  : opt('--certificate-oidc-issuer') === 'https://token.actions.githubusercontent.com' && 'keyless:' + opt('--certificate-identity');
+if (!digest || !signer) process.exit(2);
+const signatures = (state.signatures ??= {})[digest] ??= [];
+if (command === 'sign') signatures.push([signer, ...annotations]), fs.writeFileSync(process.env.REGISTRY, JSON.stringify(state));
+else if (!signatures.some(([by, ...signed]) => by === signer && annotations.every(a => signed.includes(a)))) { console.error('no matching signatures'); process.exit(1); }
 `, { mode: 0o755 });
   env.PATH = `${bin}:${env.PATH}`;
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+test('e2e prepares missing or stale frontend assets before starting the server', () => {
+  const ci = join(repo, 'scripts/ci/ci.sh');
+  copyFileSync(join(dirname(script), 'ci.sh'), ci);
+  mkdirSync(join(repo, 'web-components'));
+  writeFileSync(join(root, 'bin/npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(root, 'bin/npx'), `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv[2] === 'tailwindcss') fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'current CSS');
+if (process.argv[2] === 'vite') fs.writeFileSync('../static/public/assets/web-components/dist/manifest.json', '{}');
+`, { mode: 0o755 });
+  writeFileSync(join(repo, 'scripts/e2e.sh'), '#!/bin/sh\n[ "$(cat static/public/assets/css/tailwind.min.css 2>/dev/null)" = "current CSS" ] && [ "$(cat static/public/assets/web-components/dist/manifest.json 2>/dev/null)" = "{}" ] || { echo "e2e received missing or stale frontend assets" >&2; exit 73; }\n', { mode: 0o755 });
+  for (const stale of [false, true]) {
+    if (stale) {
+      writeFileSync(join(repo, 'static/public/assets/css/tailwind.min.css'), 'old CSS');
+      writeFileSync(join(repo, 'static/public/assets/web-components/dist/manifest.json'), 'old manifest');
+    }
+    const result = spawnSync('bash', [ci, 'body', 'e2e'], {
+      cwd: repo, env: { ...env, E2E_SERVER_BIN: 'true', CI_BROWSER_PREPARED: 'true', CI_FRONTEND_PREPARED: '' }, encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+});
 
 test('installer recognizes an installed release without downloading it again', () => {
   const installed = join(root, 'installed');
@@ -81,7 +143,7 @@ test('installer recognizes an installed release without downloading it again', (
   writeFileSync(join(root, 'bin/curl'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
   for (const version of ['0.6.31', 'v0.6.31']) {
     writeFileSync(join(installed, 'monoscope'), `#!/bin/sh\necho 'monoscope ${version}'\n`, { mode: 0o755 });
-    const result = spawnSync('bash', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v0.6.31'], {
+    const result = spawnSync('sh', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v0.6.31'], {
       env: { ...env, MONOSCOPE_INSTALL_DIR: installed }, encoding: 'utf8',
     });
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -94,6 +156,8 @@ test('squash merge reuses digest without rebuilding or moving latest', () => {
   git('commit', '--allow-empty', '-qm', 'squash metadata');
   release(['build']);
   assert.equal(builds().length, 1);
+  for (const [flag, value] of [['--builder', 'monoscope-local-amd64'], ['--platform', 'linux/amd64']])
+    assert.equal(builds()[0][builds()[0].indexOf(flag) + 1], value);
   assert.ok(!builds().some(args => args.includes(`${image}:latest`)));
   assert.equal(registry()[`${image}:${git('rev-parse', 'HEAD')}`], digest);
 });
@@ -111,14 +175,150 @@ test('source and toolchain changes both rebuild', () => {
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${deps}`));
 });
 
-test('stale commit cannot publish latest', () => {
+test('only a build containing master writes back the shared compile cache', () => {
   release(['build']);
-  git('commit', '--allow-empty', '-qm', 'new master');
+  git('commit', '--allow-empty', '-qm', 'newer master');
   git('push', '-q', 'origin', 'HEAD:master');
-  release(['latest', sha, digest], false);
-  assert.ok(!calls().some(args => args.includes(`${image}:latest`)));
-  release(['latest', git('rev-parse', 'HEAD'), digest]);
-  assert.ok(calls().some(args => args.includes(`${image}:latest`)));
+  git('checkout', '-q', '-b', 'stale', sha);
+  writeFileSync(join(repo, 'source'), 'stale branch');
+  git('commit', '-qam', 'stale');
+  release(['build']);
+  assert.deepEqual(builds().map(args => args.includes('CACHE_WRITE_BACK=true')), [true, false]);
+});
+
+// A newer master commit whose image is promoted to latest; the old sha is then stale.
+const newerLatest = () => {
+  writeFileSync(join(repo, 'source'), 'newer');
+  git('commit', '-qam', 'new master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  const newer = `sha256:${'d'.repeat(64)}`;
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:tree-${git('rev-parse', 'HEAD^{tree}')}`]: newer, [`${image}:latest`]: newer }));
+};
+
+test('latest moves to an older master commit while newer ones wait, never backwards', () => {
+  release(['build']);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:latest`]: `sha256:${'0'.repeat(64)}` }));
+  git('commit', '--allow-empty', '-qm', 'same tree');
+  writeFileSync(join(repo, 'source'), 'imageless');
+  git('commit', '-qam', 'newer, no image yet');
+  git('push', '-q', 'origin', 'HEAD:master');
+  release(['latest', sha, digest]);
+  release(['current-master', sha]);
+  assert.equal(registry()[`${image}:latest`], digest);
+  newerLatest();
+  assert.match(release(['latest', sha, digest], false).stderr, /stale/);
+  assert.equal(registry()[`${image}:latest`], `sha256:${'d'.repeat(64)}`);
+});
+
+// Regression: 2026-11-26 prod sat ~7h on 7ae8ef9df because every run handed off to a newer push
+// before the Mac finished its image, and the Mac never built those newer pushes' images in time.
+test('CI waits for its own image unless a newer master commit already has one', () => {
+  release(['build']);
+  const tree = git('rev-parse', 'HEAD^{tree}'), own = { [`${image}:tree-${tree}`]: digest };
+  const state = registry();
+  delete state[`${image}:${sha}`];
+  delete state[`${image}:tree-${tree}`];
+  writeFileSync(env.REGISTRY, JSON.stringify(state));
+  writeFileSync(join(repo, 'source'), 'newer');
+  git('commit', '-qam', 'newer master, image not built');
+  git('push', '-q', 'origin', 'HEAD:master');
+  const newerTree = git('rev-parse', 'HEAD^{tree}');
+  git('checkout', '-q', '--detach', sha);
+  // The Mac finishes this commit's image during the first wait.
+  writeFileSync(join(root, 'bin/sleep'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')), ...JSON.parse(process.env.TEST_SLEEP_IMAGE) }));
+`, { mode: 0o755 });
+  Object.assign(env, { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '5', TEST_SLEEP_IMAGE: JSON.stringify(own) });
+  const waited = release(['build']);
+  assert.match(waited.stderr, /waiting for/);
+  assert.doesNotMatch(waited.stderr, /superseded/);
+  assert.equal(registry()[`${image}:${sha}`], digest);
+  delete env.TEST_SLEEP_IMAGE;
+  const state2 = registry();
+  delete state2[`${image}:${sha}`];
+  delete state2[`${image}:tree-${tree}`];
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
+  // Even where the runner may build, a commit that will never deploy gets no build.
+  assert.match(release(['build'], false, { IMAGE_BUILD_FALLBACK: 'true' }).stderr, /superseded/);
+  assert.equal(builds().length, 1);
+});
+
+test('GitHub builds and keylessly signs the image once the Mac misses the wait', () => {
+  // Master moved on during the wait; a shallow checkout could not see the ancestry either way.
+  git('commit', '--allow-empty', '-qm', 'newer master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  git('checkout', '-q', '--detach', sha);
+  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '0', IMAGE_BUILD_FALLBACK: 'true', TEST_PLATFORM: 'Linux',
+    DOCKER_CONTEXT: 'default', MONOSCOPE_BUILDER: '', COSIGN_KEY: join(root, 'absent.key'), ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
+  // The workflow's first step only resolves, leaving the build (and its compile cache) to the next.
+  release(['await'], true, gh);
+  assert.equal(builds().length, 0);
+  assert.ok(!existsSync(env.GITHUB_OUTPUT));
+  release(['build'], true, gh);
+  const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
+  assert.ok(!build.includes('--builder'));
+  assert.ok(build.includes(`type=registry,ref=${image}:buildcache,mode=max`));
+  assert.ok(build.includes('CACHE_WRITE_BACK=true'));
+  assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
+  assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`]]);
+  release(['verified', sha]);
+  release(['build'], true, gh);
+  assert.equal(builds().length, 1);
+});
+
+test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {
+  const tree = git('rev-parse', 'HEAD^{tree}'), candidate = `sha256:${'e'.repeat(64)}`;
+  const keyless = (signer, signedTree = tree) => [[`keyless:${signer}`, `io.monoscope.source-tree=${signedTree}`]];
+  for (const [name, signatures, ok] of [
+    ['master workflow', keyless(masterSigner), true],
+    ['pull request', keyless(masterSigner.replace('refs/heads/master', 'refs/pull/1/merge')), false],
+    ['other branch', keyless(masterSigner.replace('master', 'feature')), false],
+    ['other workflow', keyless(masterSigner.replace('production-image', 'pullrequest')), false],
+    ['other tree', keyless(masterSigner, 'f'.repeat(40)), false],
+    ['unsigned', [], false],
+  ]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ signatures: { [candidate]: signatures } }));
+    const result = release(['verified', sha, candidate], ok);
+    if (!ok) assert.match(result.stderr, /no image signed/, name);
+  }
+});
+
+// A tag and its labels are whatever the last pusher wrote; only the builder's signature for the
+// commit's tree may promote a digest, through CI's image lookup, latest, and a CapRover deploy.
+test('promotion refuses unsigned or other-tree digests and promotes the signed one', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`, signed = { ...registry(), [`${image}:latest`]: old }, planted = `sha256:${'e'.repeat(64)}`;
+  writeFileSync(join(repo, 'source'), 'next');
+  git('commit', '-qam', 'next master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  const next = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+  const labels = { 'io.monoscope.source-tree': tree, 'io.monoscope.build-inputs': 'f'.repeat(64) };
+  writeFileSync(join(root, 'bin/curl'), '#!/bin/sh\necho called > "$CALLS-caprover"\nexit 1\n', { mode: 0o755 });
+  const deploy = () => spawnSync('bash', [join(dirname(script), 'ci.sh'), 'deploy', next], {
+    cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
+  });
+  for (const [name, candidate] of [['unsigned', planted], ['signed for another tree', digest]]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ ...signed, [`${image}:${next}`]: candidate, [`${image}:tree-${tree}`]: candidate,
+      config: { os: 'linux', architecture: 'amd64', config: { Labels: labels } } }));
+    assert.match(release(['latest', next, candidate], false).stderr, /refusing/, name);
+    assert.match(deploy().stderr, /refusing/, name);
+    assert.ok(!existsSync(`${env.CALLS}-caprover`), name);
+    assert.match(release(['build'], false, { GITHUB_ACTIONS: 'true' }).stderr, /refusing/, name);
+    assert.equal(registry()[`${image}:latest`], old, name);
+  }
+  release(['verified', sha]);
+  release(['latest', sha, digest]);
+  assert.equal(registry()[`${image}:latest`], digest);
+});
+
+test('promotion fails closed without the committed public key', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`;
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:latest`]: old }));
+  rmSync(join(repo, 'scripts/ci/cosign.pub'));
+  assert.match(release(['latest', sha, digest], false).stderr, /cosign\.pub is missing/);
+  assert.equal(registry()[`${image}:latest`], old);
 });
 
 test('unreachable master and dirty tree fail closed', () => {
@@ -131,8 +331,7 @@ test('unreachable master and dirty tree fail closed', () => {
 
 test('stale local deploy never calls CapRover', () => {
   release(['build']);
-  git('commit', '--allow-empty', '-qm', 'new master');
-  git('push', '-q', 'origin', 'HEAD:master');
+  newerLatest();
   writeFileSync(join(root, 'bin/curl'), '#!/bin/sh\necho called > "$CALLS-caprover"\nexit 1\n', { mode: 0o755 });
   const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), 'deploy', sha], {
     cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
@@ -162,10 +361,101 @@ test('failed build keeps lookup diagnostics and does not publish a digest or pro
   assert.ok(!existsSync(env.GITHUB_OUTPUT));
 });
 
-test('unavailable native builder falls back', () => {
-  env.MONOSCOPE_BUILDER = 'missing';
+for (const [name, overrides] of [
+  ['missing builder', { MONOSCOPE_BUILDER: 'missing' }],
+  ['unset builder', { MONOSCOPE_BUILDER: '' }],
+  ['unavailable local builder', { TEST_BUILDER_MISSING: 'true' }],
+  ['wrong context', { DOCKER_CONTEXT: 'production' }],
+  ['remote Docker socket', { TEST_DOCKER_ENDPOINT: 'ssh://production.example' }],
+  ['remote builder node', { TEST_BUILDER_ENDPOINT: 'ssh://production.example' }],
+  ['extra remote node', { TEST_BUILDER_ENDPOINT: 'orbstack,ssh://production.example' }],
+  ['GitHub runner without build enabled', { GITHUB_ACTIONS: 'true' }],
+  ['Linux host', { TEST_PLATFORM: 'Linux' }],
+]) {
+  test(`image generation rejects ${name} without falling back`, () => {
+    const result = spawnSync('bash', [script, 'build'], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.doesNotMatch(result.stderr, /SyntaxError|ReferenceError/);
+    assert.notEqual(result.status, 0, `${name} must reject image generation`);
+    assert.equal(builds().length, 0, `${name} must not start a build`);
+  });
+}
+
+test('builder setup creates only the local OrbStack node and reuses it', () => {
+  env.TEST_BUILDER_MISSING = 'true';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), 'builder', 'setup'], { cwd: repo, env, encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const created = calls().filter(args => args[0] === 'buildx' && args[1] === 'create');
+  assert.equal(created.length, 1);
+  assert.equal(created[0].at(-1), 'orbstack');
+  assert.equal(existsSync(`${env.CALLS}-ssh`), false);
+});
+
+test('builder setup recreates a builder whose GC policy evicts the compile cache', () => {
+  env.TEST_BUILDER_DEFAULT_GC = 'true';
+  const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), 'builder', 'setup'], { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(calls().some(args => args[0] === 'buildx' && args[1] === 'rm'));
+  const created = calls().filter(args => args[0] === 'buildx' && args[1] === 'create');
+  assert.equal(created.length, 1);
+  assert.ok(created[0].includes('--buildkitd-config'));
+});
+
+test('legacy BUILD_HOST is rejected before any SSH or Docker operation', () => {
+  env.BUILD_HOST = 'ubuntu@production.example';
+  const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), 'builder', 'setup'], { cwd: repo, env, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /BUILD_HOST is prohibited/);
+  assert.equal(existsSync(`${env.CALLS}-ssh`), false);
+  assert.deepEqual(calls(), []);
+});
+
+test('CI can reuse a locally built image without generating another', () => {
   release(['build']);
-  assert.ok(!builds()[0].includes('--builder'));
+  git('commit', '--allow-empty', '-qm', 'merge metadata');
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: `sha256:${'d'.repeat(64)}` }));
+  const lookupStart = calls().length;
+  env.GITHUB_ACTIONS = 'true';
+  env.TEST_PLATFORM = 'Linux';
+  env.DOCKER_CONTEXT = 'default';
+  env.MONOSCOPE_BUILDER = '';
+  release(['build']);
+  assert.equal(builds().length, 1);
+  assert.equal(registry()[`${image}:${git('rev-parse', 'HEAD')}`], digest);
+  assert.ok(!calls().slice(lookupStart).some(args => args.includes('ghcr.io/monoscope-tech/monoscope-deps:latest') || args.includes('debian:12-slim')));
+});
+
+for (const [name, change] of [
+  ['different source tree', config => { config.config.Labels['io.monoscope.source-tree'] = 'wrong'; }],
+  ['wrong platform', config => { config.architecture = 'arm64'; }],
+  ['missing provenance', config => { delete config.config.Labels['io.monoscope.build-inputs']; }],
+]) {
+  test(`CI rejects a completed image with ${name}`, () => {
+    release(['build']);
+    const state = registry();
+    change(state.config);
+    writeFileSync(env.REGISTRY, JSON.stringify(state));
+    env.GITHUB_ACTIONS = 'true';
+    const result = release(['build'], false);
+    assert.match(result.stderr, /source tree|platform|provenance/);
+    assert.equal(builds().length, 1);
+  });
+}
+
+test('local builds can pin an immutable dependency image across tag changes', () => {
+  env.MONOSCOPE_DEPS_IMAGE = `ghcr.io/monoscope-tech/monoscope-deps@sha256:${'e'.repeat(64)}`;
+  release(['build']);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: `sha256:${'f'.repeat(64)}` }));
+  release(['build']);
+  assert.equal(builds().length, 1);
+  assert.ok(builds()[0].includes(`DEPS_IMAGE=${env.MONOSCOPE_DEPS_IMAGE}`));
+  assert.ok(!calls().some(args => args.includes('ghcr.io/monoscope-tech/monoscope-deps:latest')));
+  env.MONOSCOPE_DEPS_IMAGE = 'ghcr.io/monoscope-tech/monoscope-deps:latest';
+  assert.match(release(['build'], false).stderr, /immutable/);
 });
 
 test('requested revision must match checkout', () => {
@@ -176,23 +466,29 @@ test('requested revision must match checkout', () => {
 
 test('current master deploys by digest and explicit rollback preserves latest', () => {
   release(['build']);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:latest`]: `sha256:${'0'.repeat(64)}` }));
   writeFileSync(join(root, 'bin/curl'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+// Production's /status, polled after the deploy: it serves whatever TEST_SERVED names.
+if (!args.includes('-o')) { process.stdout.write(JSON.stringify({ git_hash: process.env.TEST_SERVED })); process.exit(0); }
 fs.writeFileSync(process.env.CALLS + '-caprover', args[args.indexOf('-d') + 1]);
 fs.writeFileSync(args[args.indexOf('-o') + 1], '{"status":100}');
 process.stdout.write('200');
 `, { mode: 0o755 });
-  const deploy = command => {
+  const deploy = (command, served = sha) => {
     const result = spawnSync('bash', [join(dirname(script), 'ci.sh'), command, sha], {
-      cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
+      cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test', TEST_SERVED: served, ROLLOUT_TIMEOUT: '2', ROLLOUT_POLL: '1' }, encoding: 'utf8',
     });
     assert.ifError(result.error);
+    if (served !== sha) return assert.match(result.stderr, /did not go live/);
     assert.equal(result.status, 0, result.stderr);
     const request = JSON.parse(readFileSync(`${env.CALLS}-caprover`, 'utf8'));
     assert.equal(JSON.parse(request.captainDefinitionContent).imageName, `${image}@${digest}`);
     assert.equal(request.gitHash, sha);
   };
+  // Accepted is not live: a release production never serves fails the deploy.
+  deploy('deploy', 'f'.repeat(40));
   deploy('deploy');
   assert.equal(registry()[`${image}:latest`], digest);
   git('commit', '--allow-empty', '-qm', 'new master');
@@ -207,13 +503,25 @@ test('cold Cabal cache preserves prebuilt dependencies and subsequent additions'
   const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
   const mounts = [...dockerfile.matchAll(/--mount=type=cache[^\s]*target=\/root\/\.cabal\/store[^\s]*/g)].map(([mount]) => `${mount},id=monoscope-seed-${root.split('/').at(-1)}`);
   assert.equal(mounts.length, 2);
+  copyFileSync(new URL('../../.dockerignore', import.meta.url), join(repo, '.dockerignore'));
+  writeFileSync(join(repo, 'cabal.project'), 'packages: .');
+  writeFileSync(join(repo, 'cabal.project.local'), 'unreviewed build flags');
   const fixture = `FROM debian:12-slim AS dependencies
 RUN mkdir -p /root/.cabal/store && printf 'prebuilt' > /root/.cabal/store/dependency
 FROM dependencies AS builder
-RUN ${mounts[0]} test "$(cat /root/.cabal/store/dependency)" = prebuilt && printf 'incremental' > /root/.cabal/store/addition
+COPY cabal.project* /inputs/
+RUN test ! -e /inputs/cabal.project.local
+RUN ${mounts[0]} test ! -e /root/.cabal/store/addition && test "$(cat /root/.cabal/store/dependency)" = prebuilt && printf 'incremental' > /root/.cabal/store/addition
 RUN ${mounts[1]} test "$(cat /root/.cabal/store/dependency)" = prebuilt && test "$(cat /root/.cabal/store/addition)" = incremental
 `;
-  const result = spawnSync('docker', ['buildx', 'build', '--no-cache', '--progress=plain', '-f', '-', repo], {
+  const builder = process.platform === 'darwin' ? ['--builder', 'monoscope-local-amd64'] : [];
+  if (process.platform === 'darwin') {
+    const checked = spawnSync('bash', [script, 'local-builder'], { env: process.env, encoding: 'utf8' });
+    assert.ifError(checked.error);
+    assert.equal(checked.status, 0, checked.stderr);
+  }
+  // The unique mount ID and first assertion establish coldness without resetting later mounts.
+  const result = spawnSync('docker', ['buildx', 'build', ...builder, '--progress=plain', '-f', '-', repo], {
     input: fixture, encoding: 'utf8', env: process.env,
   });
   assert.ifError(result.error);

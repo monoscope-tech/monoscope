@@ -5,7 +5,18 @@ import type { APTEvent, ChildrenForLatency, ColIdxMap, EventLine, ServerTraceEnt
 
 type Trace = { traceId: string; spans: APTEvent[]; startTime: number; duration: number; trace_start_time: Date | null };
 
-// Inline generateId to avoid importing log-list-utils (which has DOM dependencies)
+// The list page a /log_explorer body describes, for the worker, the early preload and the
+// main-thread fallback alike. The caller has already routed a body carrying `error`.
+export function toPage(data: any, expandedTraces: Record<string, boolean>, flipDirection: boolean) {
+  const { logsData, serviceColors, nextUrl, recentUrl, cols, count, traces, hasMore, queryResultCount, viz } = data;
+  const colIdxMap = data.colIdxMap ?? {};
+  const rows: any[][] = Array.isArray(logsData) ? logsData : [];
+  return {
+    tree: rows.length ? groupSpans(rows, colIdxMap, expandedTraces, flipDirection, traces || []) : [],
+    meta: { serviceColors, nextUrl: nextUrl ?? '', recentUrl, cols: cols ?? [], colIdxMap, count, traces: traces || [], hasMore: hasMore ?? rows.length > 0, queryResultCount: queryResultCount ?? rows.length, viz },
+  };
+}
+
 export function generateId() {
   return Math.random().toString(36).substring(2, 15);
 }
@@ -150,6 +161,13 @@ const MAX_SUBTREE_SEGMENTS = 64;
  */
 const MAX_TREE_DEPTH = 512;
 
+export function applySpanExpansion(rows: EventLine[], expanded: Record<string, boolean>): void {
+  for (const row of rows) {
+    row.expanded = expanded[row.id] ?? expanded[row.traceId] ?? false;
+    row.show = row.depth === 0 || row.parentIds.every((id) => expanded[id] ?? expanded[row.traceId] ?? false);
+  }
+}
+
 export function flattenSpanTree(traceArr: Trace[], expandedTraces: Record<string, boolean> = {}): EventLine[] {
   const result: EventLine[] = [];
   // One span belongs to one place in one trace, so visiting it twice means the adjacency is
@@ -242,5 +260,6 @@ export function flattenSpanTree(traceArr: Trace[], expandedTraces: Record<string
     });
   });
   if (truncatedAtDepth) console.warn(`[trace] ${truncatedAtDepth} span(s) below depth ${MAX_TREE_DEPTH} not nested — parent chain is cyclic or malformed`);
+  applySpanExpansion(result, expandedTraces);
   return result;
 }

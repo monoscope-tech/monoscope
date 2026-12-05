@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { DEMO_PROJECT, sql } from './helpers';
+import { DEMO_PROJECT, sql, tfSql } from './helpers';
 
 const url = `/p/${DEMO_PROJECT}/metrics`;
 const cleanup = `DELETE FROM otel_metrics WHERE project_id='${DEMO_PROJECT}' AND metric_name LIKE 'uxcatalog%';
@@ -20,7 +20,20 @@ test.describe('metrics catalog', () => {
       FROM otel_metrics_meta CROSS JOIN generate_series(1,20) n
       WHERE project_id='${DEMO_PROJECT}' AND metric_name LIKE 'uxcatalog%';`);
   });
-  test.afterAll(() => sql(cleanup));
+  // Charts read the points from TimeFusion (one statement per table: TF deletes nothing for an IN list).
+  const tfCleanup = `DELETE FROM otel_metrics WHERE project_id = '${DEMO_PROJECT}' AND metric_name LIKE 'uxcatalog%'`;
+  test.beforeAll(() => {
+    tfSql(tfCleanup);
+    tfSql(`INSERT INTO otel_metrics (project_id, id, series_id, timestamp, date, ingested_at, metric_name, metric_type, metric_unit,
+        flags, dropped_attributes_count, message_size_bytes, value, resource, resource___service___name)
+      SELECT '${DEMO_PROJECT}' AS p, concat(mn, '-', n) AS i, mn AS s,
+        to_timestamp_micros(CAST(extract(epoch from now()) * 1000000 AS BIGINT) - n * 60000000) AS t, CAST(now() AS DATE) AS d, now() AS ia,
+        mn, 'GAUGE' AS mt, '1' AS mu, 0 AS f, 0 AS dac, 0 AS msb, CAST(n AS DOUBLE) AS v, '{"service":{"name":"ux-checkout"}}' AS r, 'ux-checkout' AS sv
+      FROM (SELECT concat('uxcatalog', CASE WHEN fam = 1 THEN 'db' ELSE 'runtime' END, '.metric.', lpad(CAST(k AS VARCHAR), 2, '0')) AS mn
+            FROM generate_series(1, 2) AS f(fam) CROSS JOIN generate_series(1, 24) AS g(k)) AS names
+      CROSS JOIN generate_series(1, 20) AS b(n)`);
+  });
+  test.afterAll(() => { sql(cleanup); tfSql(tfCleanup); });
 
   test('search filters every page and survives view changes and reload', async ({ page }) => {
     await page.goto(url + '?q=uxcatalog&since=6H');
@@ -28,15 +41,17 @@ test.describe('metrics catalog', () => {
     await page.locator('#metric-filters').getByRole('button', { name: 'Search', exact: true }).click();
     await expect(page).toHaveURL(/q=uxcatalogruntime/);
     await expect(page.locator('#metrics-toolbar')).toContainText('24 matching metrics');
-    await expect(page.locator('.metric_filterble')).toHaveCount(12);
-    await page.locator('#metric-pagination').scrollIntoViewIfNeeded();
+    // The next page may already be swapping in: scroll the container, not a sentinel it replaces.
+    await page.locator('#main-content').evaluate(el => el.scrollTo(0, el.scrollHeight));
     await expect(page.locator('.metric_filterble')).toHaveCount(24);
     expect(await page.locator('.metric_filterble').evaluateAll(cards => cards.every(c => c.id.includes('uxcatalogruntime')))).toBe(true);
     await expect(page.getByText('All matching metrics loaded.')).toBeVisible();
     await page.goBack();
     await expect(page.locator('#search-input')).toHaveValue('uxcatalog');
     await page.goForward();
-    await expect(page.locator('#search-input')).toHaveValue('uxcatalogruntime');
+    // History restoration can go back to the server; under load that outlived the default 5s.
+    await expect(page).toHaveURL(/q=uxcatalogruntime/);
+    await expect(page.locator('#search-input')).toHaveValue('uxcatalogruntime', { timeout: 15_000 });
     await page.getByRole('tab', { name: 'Table', exact: true }).click();
     await expect(page).toHaveURL(/q=uxcatalogruntime/);
     expect(new URL(page.url()).searchParams.get('since')).toBe('6H');
@@ -49,12 +64,13 @@ test.describe('metrics catalog', () => {
 
   test('scroll loads ahead, preserves position, and keeps filters visible', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto(url + '?q=uxcatalog');
-    await expect(page.locator('.metric_filterble')).toHaveCount(12);
-    // Hold the actual server response to verify the loading and fallback controls.
+    // Hold the actual server response to verify the loading and fallback controls. The next page
+    // loads a screen ahead of the end, which on a short page is straight after the first.
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     await page.route('**/metrics?**append=true', async route => { await gate; await route.continue(); });
+    await page.goto(url + '?q=uxcatalog');
+    await expect(page.locator('.metric_filterble')).toHaveCount(12);
     await page.locator('#main-content').evaluate(el => { el.scrollTop = 420; });
     await expect(page.locator('#metric-pagination')).toHaveClass(/htmx-request/);
     const before = await page.locator('#main-content').evaluate(el => el.scrollTop);
@@ -72,8 +88,8 @@ test.describe('metrics catalog', () => {
     const servicePicker = page.getByRole('button', { name: 'Filter by service', exact: true });
     await servicePicker.focus();
     await page.keyboard.press('Enter');
-    const radio = page.getByRole('radio', { name: 'ux-checkout', exact: true });
-    await expect(radio).toBeVisible();
+    const searchbox = page.getByRole('searchbox', { name: 'Search services', exact: true });
+    await expect(page.getByRole('option', { name: 'ux-checkout', exact: true })).toBeVisible();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     await page.route('**/metrics/services?**', async route => {
@@ -81,16 +97,13 @@ test.describe('metrics catalog', () => {
       await gate;
       await route.fulfill({ response });
     });
-    await page.getByRole('searchbox', { name: 'Search services', exact: true }).fill('ux-checkout');
-    await expect(page.getByRole('searchbox', { name: 'Search services', exact: true })).toHaveClass(/htmx-request/);
-    await radio.focus();
-    await page.keyboard.press('Space');
+    await searchbox.fill('ux-checkout');
+    await expect(searchbox).toHaveClass(/htmx-request/);
+    while (!(await page.locator('#metric-service-options [role="option"].active').textContent())?.includes('ux-checkout')) {
+      await searchbox.press('ArrowDown');
+    }
+    await searchbox.press('Enter');
     release();
-    await page.waitForLoadState('networkidle');
-    await expect(radio).toBeChecked();
-    await servicePicker.focus();
-    await page.keyboard.press('Enter');
-    await page.locator('#metric-filters').getByRole('button', { name: 'Search', exact: true }).click();
     await expect(page).toHaveURL(/metric_source=ux-checkout/);
     await expect(servicePicker).toContainText('ux-checkout');
     await expect.poll(() => page.evaluate(() => {
@@ -98,7 +111,7 @@ test.describe('metrics catalog', () => {
       return (window as any).echarts?.getInstanceByDom(el)?.getOption()?.dataset?.[0]?.source?.length ?? 0;
     }), { timeout: 20000 }).toBeGreaterThan(1);
     const firstCard = page.locator('.metric_filterble').first();
-    await firstCard.locator('details summary').click();
+    await firstCard.getByRole('button', { name: /^Group by/ }).click();
     await firstCard.getByRole('button', { name: 'attributes.region', exact: true }).click();
     await expect(firstCard).toContainText('attributes.region');
     await expect.poll(() => page.evaluate(() => {
@@ -119,9 +132,9 @@ test.describe('metrics catalog', () => {
   });
 
   test('failed automatic pagination has a working manual retry', async ({ page }) => {
-    await page.goto(url + '?q=uxcatalog');
     await page.route('**/metrics?**append=true', route => route.fulfill({ status: 503, body: 'Temporarily unavailable' }), { times: 1 });
     const failed = page.waitForResponse(r => r.url().includes('append=true') && r.status() === 503);
+    await page.goto(url + '?q=uxcatalog');
     await page.locator('#metric-pagination').scrollIntoViewIfNeeded();
     await failed;
     const more = page.getByRole('link', { name: 'Load more metrics' });
@@ -143,11 +156,11 @@ test.describe('metrics catalog', () => {
 
   test('a new search cancels an older scroll request', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto(url + '?q=uxcatalog');
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     await page.route('**/metrics?**append=true', async route => { await gate; await route.continue().catch(() => {}); });
     const pending = page.waitForRequest(r => r.url().includes('append=true'));
+    await page.goto(url + '?q=uxcatalog');
     await page.locator('#main-content').evaluate(el => { el.scrollTop = 420; });
     await pending;
     await page.locator('#search-input').fill('uxcatalogruntime.metric.01');

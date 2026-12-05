@@ -1,5 +1,7 @@
 module Pkg.Queue (
   pubsubService,
+  pubsubBatchAcks,
+  BatchAcks (..),
   kafkaService,
   KafkaRole (..),
   decoupledLoop,
@@ -11,6 +13,8 @@ module Pkg.Queue (
   getOrInitKafkaProducer,
   kafkaSaslExtraProps,
   runSharedProducer,
+  runKafkaProducerWith,
+  runParkingReplayWith,
   closeSharedKafkaProducer,
   -- exposed for unit tests: the pure consumer logic
   chunksByBytes,
@@ -24,7 +28,6 @@ module Pkg.Queue (
 ) where
 
 import Control.Concurrent.STM (swapTVar)
-import Control.Concurrent.STM.TBQueue (TBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Control.Exception.Annotated (checkpoint)
 import Control.Lens ((^?), _Just)
 import Control.Lens qualified as L
@@ -38,7 +41,7 @@ import Data.ByteString.Lazy.Base64 qualified as LB64
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Generics.Product (field)
 import Data.HashMap.Strict qualified as HM
-import Data.List.Extra (lookup, minimum)
+import Data.List.Extra (lookup)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -64,17 +67,21 @@ import Log (LogLevel (..), Logger, runLogT)
 import Log qualified as LogBase
 import Models.Telemetry.Telemetry qualified as Telemetry
 import OpenTelemetry.Attributes qualified as OA
+import OpenTelemetry.Instrumentation.Kafka qualified as OKafka
 import OpenTelemetry.Trace (TracerProvider)
 import Pkg.IngestBudget qualified as IngestBudget
+import Pkg.Metrics qualified as Metrics
 import Relude
+import Relude.Extra.Foldable1 (minimum1)
 import System.Config
 import System.IO.Unsafe (unsafePerformIO)
-import System.Tracing (SpanStatus (..), addEvent, setStatus, withSpan)
+import System.Tracing (MessagingOp (Process), MessagingSystem (..), NotInstrumented, SpanKind (Consumer), SpanStatus (..), addEvent, batchSpanAttrs, messagingAttrs, setStatus, withSpanKind)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, runBackground)
 import UnliftIO (throwIO)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (tryAny)
-import UnliftIO.MVar (modifyMVar)
+import UnliftIO.Exception (mask, onException, tryAny)
+import UnliftIO.MVar (modifyMVar, withMVar)
+import UnliftIO.STM (newTBQueueIO, readTBQueue, writeTBQueue)
 
 
 -- | The SASL/SCRAM connection props shared by every Kafka client (consumer,
@@ -98,7 +105,7 @@ sharedKafkaProducer = unsafePerformIO (newMVar Nothing)
 {-# NOINLINE sharedKafkaProducer #-}
 
 
-getOrInitKafkaProducer :: EnvConfig -> IO KP.KafkaProducer
+getOrInitKafkaProducer :: EnvConfig -> NotInstrumented (IO KP.KafkaProducer)
 getOrInitKafkaProducer envCfg =
   -- Fast path: once initialized, every produce hits a lock-free readMVar rather
   -- than serializing on modifyMVar (librdkafka's produceMessage is already
@@ -108,6 +115,8 @@ getOrInitKafkaProducer envCfg =
     Nothing -> modifyMVar sharedKafkaProducer $ \case
       Just p -> pure (Just p, p)
       Nothing -> do
+        -- librdkafka builds a producer with no brokers and then silently drops what it enqueues.
+        when (all T.null envCfg.kafkaBrokers) $ throwIO (K.KafkaBadSpecification "no Kafka brokers configured")
         p <- either throwIO pure =<< KP.newProducer (kafkaProducerProps envCfg)
         pure (Just p, p)
   where
@@ -150,32 +159,85 @@ closeSharedKafkaProducer = modifyMVar sharedKafkaProducer $ \case
     pure (Nothing, ())
 
 
--- | Interpret kafka-effectful's 'KE.KafkaProducer' effect against the
--- process-wide cached producer, rather than creating one per scope (the
--- librdkafka producer is heavyweight; web handlers publish per-request). All
--- producers — consumer DLQ path, PubSub, replay — go through this; tests swap in
--- a no-op interpreter. ProduceMessage throws 'K.KafkaError' via the Error effect
--- on enqueue failure, so the caller refuses to advance the offset/ack.
+-- | Interpret kafka-effectful against the process-wide cached producer.
+-- Produces throw enqueue errors; flushing waits for this scope's delivery
+-- reports and throws delivery errors before callers advance offsets or acks.
 runSharedKafkaProducer :: (Error K.KafkaError :> es, IOE :> es) => AuthContext -> Eff (KE.KafkaProducer ': es) a -> Eff es a
-runSharedKafkaProducer appCtx = interpret \_ -> \case
-  KEP.ProduceMessage rec -> whenJustM (liftIO (getOrInitKafkaProducer appCtx.config >>= \p -> KP.produceMessage p rec)) throwError
-  KEP.FlushProducer -> liftIO (getOrInitKafkaProducer appCtx.config >>= KP.flushProducer)
-  KEP.AskProducerHandle -> liftIO (getOrInitKafkaProducer appCtx.config)
-  -- The remaining kafka-effectful ops are spelled out rather than caught by a
-  -- wildcard so that a library bump adding a twelfth constructor is a compile
-  -- error here, not a panic in production on whichever request first uses it.
-  -- (cabal.project carried an audit note asking for exactly this.)
-  KEP.ProduceMessage' _ _ -> unsupported "ProduceMessage'"
-  KEP.ProduceMessageSync _ -> unsupported "ProduceMessageSync"
-  KEP.ProduceMessageBatch _ -> unsupported "ProduceMessageBatch"
-  KEP.InitTransactions _ -> unsupported "InitTransactions"
-  KEP.BeginTransaction -> unsupported "BeginTransaction"
-  KEP.CommitTransaction _ -> unsupported "CommitTransaction"
-  KEP.AbortTransaction _ -> unsupported "AbortTransaction"
-  KEP.SendOffsetsToTransaction{} -> unsupported "SendOffsetsToTransaction"
+runSharedKafkaProducer appCtx = runKafkaProducerWith (getOrInitKafkaProducer appCtx.config)
+
+
+-- | Borrow a producer lazily; the caller owns its lifetime. Flush waits for
+-- this scope's delivery reports and preserves failures across repeated flushes.
+runKafkaProducerWith :: (Error K.KafkaError :> es, IOE :> es) => IO KP.KafkaProducer -> Eff (KE.KafkaProducer ': es) a -> Eff es a
+runKafkaProducerWith getProducer action = do
+  receipts <- newTVarIO []
+  flushing <- newMVar ()
+  let flush = withMVar flushing \_ -> mask \restore -> do
+        pending <- atomically $ swapTVar receipts []
+        let retain = atomically $ modifyTVar' receipts (pending <>)
+        failure <-
+          restore
+            ( do
+                producer <- getProducer
+                KP.flushProducer producer
+                reports <- atomically $ traverse readTMVar pending
+                pure $ asum $ reports <&> \case
+                  KP.DeliverySuccess{} -> Nothing
+                  KP.DeliveryFailure _ err -> Just err
+                  KP.NoMessageError err -> Just err
+            )
+            `onException` retain
+        when (isJust failure) retain
+        pure failure
+  interpret
+    ( \_ -> \case
+        KEP.ProduceMessage rec -> do
+          receipt <- newEmptyTMVarIO
+          queued <- liftIO $ getProducer >>= \producer -> OKafka.produceMessage' producer rec (atomically . void . tryPutTMVar receipt)
+          case queued of
+            Left (KP.ImmediateError err) -> throwError err
+            Right () -> atomically $ modifyTVar' receipts (receipt :)
+        KEP.FlushProducer -> whenJustM (liftIO flush) throwError
+        KEP.AskProducerHandle -> liftIO getProducer
+        -- Keep unsupported operations explicit so dependency additions fail compilation.
+        KEP.ProduceMessage' _ _ -> unsupported "ProduceMessage'"
+        KEP.ProduceMessageSync _ -> unsupported "ProduceMessageSync"
+        KEP.ProduceMessageBatch _ -> unsupported "ProduceMessageBatch"
+        KEP.InitTransactions _ -> unsupported "InitTransactions"
+        KEP.BeginTransaction -> unsupported "BeginTransaction"
+        KEP.CommitTransaction _ -> unsupported "CommitTransaction"
+        KEP.AbortTransaction _ -> unsupported "AbortTransaction"
+        KEP.SendOffsetsToTransaction{} -> unsupported "SendOffsetsToTransaction"
+    )
+    action
   where
     unsupported :: Text -> a
     unsupported op = error $ "runSharedKafkaProducer: " <> op <> " is not interpreted by the shared producer"
+
+
+-- | Re-drive parking messages with a fresh retry budget. The caller supplies
+-- connection properties and owns the producer's lifetime.
+runParkingReplayWith :: (Error K.KafkaError :> es, IOE :> es) => IO KP.KafkaProducer -> K.ConsumerProperties -> Text -> Int -> Eff es Int
+runParkingReplayWith getProducer props dlq cap =
+  runKafkaProducerWith getProducer $ KE.runKafkaConsumer props (K.topics [K.TopicName $ parkingTopicFor dlq] <> K.offsetReset K.Earliest) do
+    -- Delivery reports, not an empty producer queue, authorize advancing offsets.
+    let commit = KE.flushProducer >> KE.commitAllOffsets K.OffsetCommit
+        dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]
+        -- An empty poll before the group assigns a partition says nothing about the topic: a slow
+        -- rebalance once ended the replay having moved nothing. Waiting for an assignment has its own bound.
+        go n misses unassigned
+          | n >= cap || misses >= 3 || unassigned >= 12 = pure n
+          | otherwise =
+              KE.pollMessage (K.Timeout 5000) >>= \case
+                Nothing -> KE.assignment >>= \assigned -> if null assigned then go n misses (unassigned + 1) else go n (misses + 1) unassigned
+                Just rec -> do
+                  let headers = filter ((`notElem` dropHdrs) . fst) $ K.headersToList rec.crHeaders
+                  KE.produceMessage $ KP.ProducerRecord (K.TopicName dlq) KP.UnassignedPartition rec.crKey rec.crValue (K.headersFromList headers)
+                  when (n `mod` 200 == 199) commit
+                  go (n + 1) 0 unassigned
+    moved <- go 0 0 0
+    when (moved > 0) commit
+    pure moved
 
 
 -- | One-shot producer for callers not already in a producer scope (web
@@ -192,15 +254,19 @@ runSharedProducer appCtx act =
     Right r -> first (toText . show) r -- enqueue surfaced KafkaError via the Error effect
 
 
--- | Shared batch-processing span for both ingest paths: wraps the fn invocation
--- in a withSpan with batch.started/completed/write_failed events and Ok/Error
--- status. Only the span name and attribute list differ between pubsub and kafka.
+-- | Shared batch-processing span for both ingest paths: a Consumer span over the fn invocation
+-- with batch.started/completed/write_failed events and Ok/Error status. The attribute list carries
+-- what differs between pubsub and kafka.
 runBatchSpan
   :: Text
+  -> MessagingSystem
+  -> Text
+  -> Int
+  -> HM.HashMap Text Text
   -> [(Text, OA.Attribute)]
   -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
   -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
-runBatchSpan spanName attrs run = withSpan spanName attrs \sp -> do
+runBatchSpan spanName system topic n headers attrs run = withSpanKind Consumer spanName (batchSpanAttrs n headers <> messagingAttrs system topic Process <> attrs) \sp -> do
   addEvent sp "batch.started" []
   res <- run
   res <$ case res of
@@ -216,15 +282,13 @@ runBatchSpan spanName attrs run = withSpan spanName attrs \sp -> do
 -- pubsubService connects to the pubsub service and listens for  messages,
 -- then it calls the processMessage function to process the messages, and
 -- acknoleges the list message in one request.
-pubsubService :: Log.Logger -> AuthContext -> TracerProvider -> [Text] -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
+pubsubService :: Log.Logger -> AuthContext -> TracerProvider -> [Text] -> ([(Text, ByteString, Maybe Text)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
 pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
   let envConfig = appCtx.config
-  env <- case envConfig.googleServiceAccountB64 of
-    "" -> Google.newEnv <&> (Google.envScopes L..~ pubSubScope)
-    sa -> do
-      let creds = either (error . toText) id $ Google.fromJSONCredentials $ either error id $ LB64.decodeBase64Untyped (LT.encodeUtf8 sa)
-      managerG <- Google.newManager Google.tlsManagerSettings
-      Google.newEnvWith creds (\_ _ -> pass) managerG <&> (Google.envScopes L..~ pubSubScope)
+  creds <- case envConfig.googleServiceAccountB64 of
+    "" -> Google.getApplicationDefault appCtx.httpManager
+    sa -> pure $ either (error . toText) id $ Google.fromJSONCredentials $ either error id $ LB64.decodeBase64Untyped (LT.encodeUtf8 sa)
+  env <- Google.newEnvWith creds (\_ _ -> pass) appCtx.httpManager <&> (Google.envScopes L..~ pubSubScope)
 
   let pullReq = PubSub.newPullRequest & field @"maxMessages" L.?~ fromIntegral envConfig.messagesPerPubsubPullBatch
 
@@ -235,8 +299,15 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
         let subscription = "projects/past-3/subscriptions/" <> topic <> "-sub"
         pullResp <- Google.send env $ PubSub.newPubSubProjectsSubscriptionsPull pullReq subscription
         let messages = fromMaybe [] (pullResp L.^. field @"receivedMessages")
-        let !validMsgs = mapMaybe (\msg -> (,) <$> msg.ackId <*> msg ^? field @"message" . _Just . field @"data'" . _Just . _Base64) messages
-        let msgAttrs = maybeToMonoid $ messages ^? L.folded . field @"message" . _Just . field @"attributes" . _Just . field @"additional"
+        let !(unreadable, validMsgs) = readablePubsubMessages messages
+        -- Never acknowledged, so Pub/Sub redelivers them: say so instead of dropping them silently.
+        unless (null unreadable)
+          . liftIO
+          . runLogT "pubsub-service" appLogger LogAttention
+          $ LogBase.logAttention
+            "pubsubService: skipped messages with no ackId or data"
+            (AE.object ["topic" AE..= topic, "skipped" AE..= length unreadable, "received" AE..= length messages, "message_ids" AE..= mapMaybe (^? field @"message" . _Just . field @"messageId" . _Just) unreadable])
+        let msgAttrs = HM.delete pubsubKeyAttr . maybeToMonoid $ messages ^? L.folded . field @"message" . _Just . field @"attributes" . _Just . field @"additional"
 
         msgIds <-
           tryAny
@@ -244,17 +315,17 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
                 $ runBackground appLogger appCtx tp
                 $ runBatchSpan
                   "pubsub.process_batch"
-                  [ ("topic", OA.toAttribute topic)
-                  , ("message_count", OA.toAttribute (length validMsgs))
-                  , ("subscription", OA.toAttribute subscription)
-                  , ("ce-type", OA.toAttribute (HM.findWithDefault "" "ce-type" msgAttrs))
-                  ]
+                  GcpPubsub
+                  topic
+                  (length validMsgs)
+                  msgAttrs
+                  [("messaging.destination.subscription.name", OA.toAttribute subscription)]
                   (fn validMsgs msgAttrs)
             )
             >>= \batchRes ->
               liftIO
                 $ fromRight []
-                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (routeBatchOutcome appCtx.config.kafkaDeadLetterTopic "pubsub-service" topic validMsgs msgAttrs batchRes)))
+                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks appCtx.config.kafkaDeadLetterTopic topic [(a, b) | (a, b, _) <- validMsgs] msgAttrs batchRes)))
 
         unless (null msgIds)
           $ void
@@ -268,6 +339,25 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
   where
     pubSubScope :: Proxy '["https://www.googleapis.com/auth/pubsub"]
     pubSubScope = Proxy
+
+
+-- | Split a pull into the messages the pipeline can read and those it cannot: no ackId or no data.
+-- A readable message carries its 'pubsubKeyAttr' attribute, the API key it was published with.
+--
+-- >>> import Gogol.Data.Base64 (Base64 (..))
+-- >>> let msg ack body = PubSub.newReceivedMessage & field @"ackId" L..~ ack & field @"message" L..~ Just (PubSub.newPubsubMessage & field @"data'" L..~ (Base64 <$> body))
+-- >>> let keyed = msg (Just "a2") (Just "{}") & field @"message" . _Just . field @"attributes" L..~ Just (PubSub.newPubsubMessage_Attributes $ one (pubsubKeyAttr, "k2"))
+-- >>> bimap length (map \(a, _, k) -> (a, k)) $ readablePubsubMessages [msg (Just "a1") (Just "{}"), keyed, msg Nothing (Just "{}"), msg (Just "a3") Nothing]
+-- (2,[("a1",Nothing),("a2",Just "k2")])
+readablePubsubMessages :: [PubSub.ReceivedMessage] -> ([PubSub.ReceivedMessage], [(Text, ByteString, Maybe Text)])
+readablePubsubMessages = partitionWith \msg ->
+  maybeToRight msg $ (,,msg ^? field @"message" . _Just . field @"attributes" . _Just . field @"additional" . L.ix pubsubKeyAttr) <$> msg.ackId <*> msg ^? field @"message" . _Just . field @"data'" . _Just . _Base64
+
+
+-- | The Pub/Sub message attribute carrying the publisher's API key. Kept out of batch attributes,
+-- which reach span attributes and DLQ headers.
+pubsubKeyAttr :: Text
+pubsubKeyAttr = "x-api-key"
 
 
 -- | Publish a value to a Kafka topic verbatim, with the given headers. The
@@ -301,7 +391,6 @@ publishJSONToKafka topicName jsonData = publishRawToKafka topicName (BC.toStrict
 -- growing DLQ with rising attempt counts is the signal for an engineer to
 -- inspect and prune manually.
 data KafkaRole = KafkaPrimary | KafkaDlqReplay
-  deriving stock (Eq)
 
 
 -- | Greedy split of an offset-ordered group into sub-chunks whose serialized
@@ -309,16 +398,16 @@ data KafkaRole = KafkaPrimary | KafkaDlqReplay
 -- a single over-target record becomes its own chunk (no infinite loop, no
 -- dropped record). Strict byte accumulator — no thunk buildup over a large batch.
 --
--- >>> map (map fst) $ chunksByBytes 10 snd [('a',6),('b',5),('c',3),('d',20),('e',1)]
+-- >>> map (toList . fmap fst) $ chunksByBytes 10 snd [('a',6),('b',5),('c',3),('d',20),('e',1)]
 -- ["a","bc","d","e"]
 -- >>> chunksByBytes 10 id ([] :: [Int])
 -- []
-chunksByBytes :: Int -> (a -> Int) -> [a] -> [[a]]
+chunksByBytes :: Int -> (a -> Int) -> [a] -> [NonEmpty a]
 chunksByBytes target size = go [] 0
   where
-    go acc _ [] = [reverse acc | not (null acc)]
+    go acc _ [] = maybeToList (nonEmpty (reverse acc))
     go acc !n (x : xs)
-      | n + size x > target, not (null acc) = reverse acc : go [x] (size x) xs
+      | n + size x > target, Just chunk <- nonEmpty (reverse acc) = chunk : go [x] (size x) xs
       | otherwise = go (x : acc) (n + size x) xs
 
 
@@ -349,7 +438,7 @@ stallTicks :: Int
 stallTicks = 300
 
 
-data RetryRoute = RetryTier Text Int | Parking Text
+data RetryRoute = RetryTier Text Int | Parking Text | Drop
   deriving stock (Eq, Show)
 
 
@@ -366,21 +455,19 @@ parkingTopicFor :: Text -> Text
 parkingTopicFor base = base <> "-parking"
 
 
--- | Destination for a message that has now failed @attempt@ times (1-based):
--- the matching tier, or the parking topic once the tiers are exhausted.
+-- | Destination for a message that has now failed @attempt@ times (1-based) for @reason@:
+-- the matching tier, or once the tiers are exhausted the parking topic — unless this
+-- final pass re-read its identity as dead ('Telemetry.deadIdentityReason'): that is dropped.
 --
--- >>> retryDestination (retryTiers "dlq") (parkingTopicFor "dlq") 1
--- RetryTier "dlq" 5
--- >>> retryDestination (retryTiers "dlq") (parkingTopicFor "dlq") 2
--- RetryTier "dlq-retry-60s" 60
--- >>> retryDestination (retryTiers "dlq") (parkingTopicFor "dlq") 3
--- RetryTier "dlq-retry-600s" 600
--- >>> retryDestination (retryTiers "dlq") (parkingTopicFor "dlq") 4
--- Parking "dlq-parking"
--- >>> retryDestination (retryTiers "dlq") (parkingTopicFor "dlq") 99
--- Parking "dlq-parking"
-retryDestination :: [(Text, Int)] -> Text -> Int -> RetryRoute
-retryDestination tiers park attempt = maybe (Parking park) (uncurry RetryTier) (tiers !!? (attempt - 1))
+-- >>> let route = retryDestination (retryTiers "dlq") (parkingTopicFor "dlq")
+-- >>> map (route "unresolved project") [1, 2, 3, 4, 99]
+-- [RetryTier "dlq" 5,RetryTier "dlq-retry-60s" 60,RetryTier "dlq-retry-600s" 600,Parking "dlq-parking",Parking "dlq-parking"]
+-- >>> map (route "unknown api key: dummy") [1, 2, 3, 4, 99]
+-- [RetryTier "dlq" 5,RetryTier "dlq-retry-60s" 60,RetryTier "dlq-retry-600s" 600,Drop,Drop]
+retryDestination :: [(Text, Int)] -> Text -> Text -> Int -> RetryRoute
+retryDestination tiers park reason attempt = maybe exhausted (uncurry RetryTier) (tiers !!? (attempt - 1))
+  where
+    exhausted = if Telemetry.deadIdentityReason `T.isPrefixOf` reason then Drop else Parking park
 
 
 -- | Per-partition commit progress for the decoupled committer. @base@ is the
@@ -392,14 +479,21 @@ data PartProgress = PartProgress {base :: !Int64, ahead :: !(Set Int64)}
   deriving stock (Eq, Show)
 
 
+type PartKey = (Text, K.PartitionId)
+
+
+partitionAt :: (PartKey, Int64) -> K.TopicPartition
+partitionAt ((t, p), o) = K.TopicPartition (K.TopicName t) p (K.PartitionOffset o)
+
+
 -- | One unit of decoupled-consumer work: partition key, the header-bearing
 -- record (carries DLQ ce-type/headers), the chunk's payloads, its offsets, and
 -- its byte size (for the inflight/backpressure accounting).
 data WorkItem = WorkItem
-  { tpKey :: !(Text, K.PartitionId)
-  , recc :: !(K.ConsumerRecord (Maybe ByteString) (Maybe ByteString))
-  , payloads :: ![(Text, ByteString)]
-  , offsets :: ![Int64]
+  { tpKey :: !PartKey
+  , header :: !(K.ConsumerRecord (Maybe ByteString) (Maybe ByteString))
+  , payloads :: !(NonEmpty (Text, ByteString))
+  , offsets :: !(NonEmpty Int64)
   , bytes :: !Int
   }
 
@@ -441,14 +535,8 @@ completeOffsets offs (PartProgress base0 ahead0) = advance base0 (foldl' ins ahe
 -- >>> let tr = Map.fromList [(("t", K.PartitionId 0), PartProgress 5 mempty), (("t", K.PartitionId 1), PartProgress 0 mempty)]
 -- >>> [(t, o) | K.TopicPartition (K.TopicName t) _ (K.PartitionOffset o) <- fst (committableCommits tr mempty)]
 -- [("t",5)]
-committableCommits
-  :: Map (Text, K.PartitionId) PartProgress
-  -> Map (Text, K.PartitionId) Int64
-  -> ([K.TopicPartition], Map (Text, K.PartitionId) Int64)
-committableCommits tracker committed =
-  ( [K.TopicPartition (K.TopicName t) p (K.PartitionOffset b) | ((t, p), b) <- advanced]
-  , Map.fromList advanced <> committed
-  )
+committableCommits :: Map PartKey PartProgress -> Map PartKey Int64 -> ([K.TopicPartition], Map PartKey Int64)
+committableCommits tracker committed = (map partitionAt advanced, Map.fromList advanced <> committed)
   where
     -- b > 0 skips untouched partitions (base starts at 0 = nothing completed yet);
     -- b > last-committed skips partitions whose watermark hasn't moved since.
@@ -481,7 +569,7 @@ kafkaService appLogger appCtx tp role label dlqBase kafkaTopics batchSize fn = c
         -- Left from runErrorNoCallStack and is rethrown to the supervisor.
         liftIO
           $ either throwIO pure
-          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (decoupledLoop appLogger appCtx tp role batchSize clientId dlqBase fn))))
+          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (decoupledLoop appCtx role batchSize clientId dlqBase fn))))
   where
     groupId = case role of
       KafkaPrimary -> appCtx.config.kafkaGroupId
@@ -563,6 +651,13 @@ logKafkaFetchQueues logger clientId raw = runLogT "kafka-service" logger LogInfo
 
 
 -- | Decode a native sample into timestamp, byte count, message count, and partition count.
+--
+-- >>> parseKafkaFetchQueues "{\"time\":42,\"topics\":{\"first\":{\"partitions\":{\"0\":{\"fetchq_size\":1048576,\"fetchq_cnt\":2},\"1\":{\"fetchq_size\":7,\"fetchq_cnt\":1}}},\"second\":{\"partitions\":{\"3\":{\"fetchq_size\":9,\"fetchq_cnt\":4}}}},\"brokers\":{\"private-host\":{}}}"
+-- Right (42,1048592,7,3)
+-- >>> parseKafkaFetchQueues "{\"time\":43,\"topics\":{}}"
+-- Right (43,0,0,0)
+-- >>> all (isLeft . parseKafkaFetchQueues) ["not json", "{\"time\":42}", "{\"time\":42,\"topics\":{\"t\":{\"partitions\":{\"0\":{\"fetchq_size\":7}}}}}", "{\"time\":42,\"topics\":{\"t\":{\"partitions\":{\"0\":{\"fetchq_size\":-1,\"fetchq_cnt\":2}}}}}"]
+-- True
 parseKafkaFetchQueues :: ByteString -> Either String (Int64, Natural, Natural, Int)
 parseKafkaFetchQueues raw = do
   (sampleTime, queues) <- AE.eitherDecodeStrict' raw >>= AET.parseEither parseFetchQueues
@@ -611,20 +706,41 @@ consumerRecordBytes record =
     + sum [BC.length key + BC.length value | (key, value) <- K.headersToList record.crHeaders]
 
 
--- | The Kafka consumer loop (primary ingest + DLQ replay), over the
--- 'KE.KafkaConsumer' effect. Three Ki threads share one effect env: workers
--- drain a bounded queue and process sub-chunks; the poll thread never blocks on
--- the DB and pauses partitions when in-flight bytes are high (resumes when they
--- drain) so processing latency can't stall heartbeats into a rebalance; a 1s
--- committer drains the per-partition watermark and commits the contiguous offset
--- prefix across polls (consumer metrics ride the same tick). Decision logic is
--- pure (subChunksFor / chunksByBytes / completeOffsets / committableCommits);
--- only poll/commit/pause/assignment touch Kafka. Role differs only in how a poll
--- becomes sub-chunks (subChunksFor); everything downstream is shared.
+-- | Backpressure hysteresis on in-flight application bytes: pause at four ingest budgets, resume
+-- at one; 'Nothing' keeps the current state.
+--
+-- >>> import Pkg.IngestBudget qualified as IngestBudget
+-- >>> let mb n = n * IngestBudget.ingestByteLimit
+-- >>> map (uncurry pauseStep) [(mb 4, False), (mb 2, True), (mb 1, True), (mb 4, True)]
+-- [Just True,Nothing,Just False,Nothing]
+pauseStep :: Int -> Bool -> Maybe Bool
+pauseStep inflight paused
+  | not paused && inflight >= 4 * IngestBudget.ingestByteLimit = Just True
+  | paused && inflight <= IngestBudget.ingestByteLimit = Just False
+  | otherwise = Nothing
+
+
+-- | One committer tick of the wedge detector over (last in-flight bytes, consecutive stalled
+-- ticks). A worker parked in an uninterruptible libpq call (2026-07-04, twice on 2026-09-11)
+-- commits nothing while in-flight bytes stay frozen and starves the other consumer's
+-- 'IngestBudget' share; nothing paged, so the loop alerts once this reaches 'stallTicks'.
+--
+-- >>> scanl (\s i -> stallStep False i s) (0, 0) [7, 7, 7, 8, 0, 0]
+-- [(0,0),(7,0),(7,1),(7,2),(8,0),(0,0),(0,0)]
+-- >>> stallStep True 7 (7, 5)
+-- (7,0)
+stallStep :: Bool -> Int -> (Int, Int) -> (Int, Int)
+stallStep committed inflight (prev, n) = (inflight, if not committed && inflight > 0 && inflight == prev then n + 1 else 0)
+
+
+-- | The Kafka consumer loop (primary ingest + DLQ replay) over 'KE.KafkaConsumer'. Ki threads
+-- share one effect env: workers drain a bounded queue of sub-chunks; the poll thread never
+-- blocks on the DB and pauses partitions while in-flight bytes are high so processing can't
+-- stall heartbeats into a rebalance; a 1s committer commits each partition's contiguous
+-- completed prefix. Decisions are pure ('subChunksFor', 'completeOffsets',
+-- 'committableCommits', 'pauseStep', 'stallStep'); only poll/commit/seek/pause touch Kafka.
 decoupledLoop
-  :: Log.Logger
-  -> AuthContext
-  -> TracerProvider
+  :: AuthContext
   -> KafkaRole
   -> Int
   -> Text
@@ -632,163 +748,113 @@ decoupledLoop
   -- ^ dead-letter base topic (per-service: OTLP DLQ vs rrweb DLQ)
   -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg])))
   -> ConsumerEff ()
-decoupledLoop appLogger appCtx tp role batchSize clientId dlqBase fn = do
-  let highWaterBytes = 4 * IngestBudget.ingestByteLimit
-      lowWaterBytes = IngestBudget.ingestByteLimit
-  workQ <- liftIO (newTBQueueIO workQueueBound :: IO (TBQueue WorkItem))
-  trackerVar <- newTVarIO (Map.empty :: Map (Text, K.PartitionId) PartProgress)
-  committedVar <- newTVarIO (Map.empty :: Map (Text, K.PartitionId) Int64)
+decoupledLoop appCtx role batchSize clientId dlqBase fn = do
+  workQ <- newTBQueueIO workQueueBound
+  trackerVar <- newTVarIO (Map.empty :: Map PartKey PartProgress)
   inflightVar <- newTVarIO (0 :: Int)
-  pausedVar <- newTVarIO False
-  -- (last inflight_bytes seen by the committer, consecutive stalled ticks).
-  stallVar <- newTVarIO (0 :: Int, 0 :: Int)
-  -- Partitions a worker couldn't ack (transient failure): the poll thread reseeks
-  -- each back to the recorded base so its un-acked chunk is redelivered+retried.
-  reseekVar <- newTVarIO (Map.empty :: Map (Text, K.PartitionId) Int64)
+  -- Lowest offset per partition a worker couldn't ack (transient failure). The poll position
+  -- has already passed it and librdkafka never redelivers uncommitted offsets in-session, so
+  -- the base would pin forever (the 2026-06-25 DLQ commit-starvation wedge): the poll thread
+  -- seeks back here and re-seeds the tracker. Backward only, so the worst case is redelivery.
+  reseekVar <- newTVarIO (Map.empty :: Map PartKey Int64)
   let assigned = KE.assignment <&> \m -> [(t, p) | (t, ps) <- Map.toList m, p <- ps]
       worker = forever do
         w <- atomically (readTBQueue workQ)
         IngestBudget.withIngestBytes appCtx.ingestBudget (fromIntegral w.bytes) do
           let topic = fst w.tpKey
-              attrs = attrsFor topic w.recc
-          -- `inject` lifts the ATBackgroundCtx processing action into the
-          -- KafkaConsumer-extended stack; workers never touch the Kafka effect.
+              attrs = attrsFor topic w.header
+              payloads = toList w.payloads
           result <-
             tryAny
               $ inject
               $ runBatchSpan
                 "kafka.process_batch"
-                [("topic", OA.toAttribute topic), ("message_count", OA.toAttribute (length w.payloads)), ("client_id", OA.toAttribute clientId)]
-                (fn w.payloads attrs)
-          acks <- routeBatchOutcome dlqBase "kafka-service" topic w.payloads attrs result
+                Kafka
+                topic
+                (length payloads)
+                attrs
+                [("messaging.client.id", OA.toAttribute clientId)]
+                (fn payloads attrs)
+          completion <- routeBatchOutcome dlqBase "kafka-service" topic payloads attrs result
+          let acknowledged = S.fromList completion.ackIds
           atomically do
-            -- No-ack (transient write/DLQ failure → routeBatchOutcome []): the chunk's
-            -- offsets won't advance the commit base, yet the poll position has already
-            -- moved past them and librdkafka won't redeliver uncommitted offsets
-            -- in-session — so base pins forever (the 2026-06-25 DLQ commit-starvation
-            -- wedge). Record the lowest un-acked offset for the poll thread to reseek.
-            if null acks
-              then modifyTVar' reseekVar (Map.insertWith min w.tpKey (minimum w.offsets))
-              else modifyTVar' trackerVar (Map.adjust (completeOffsets w.offsets) w.tpKey)
+            -- A partial acknowledgement holds the whole chunk for replay.
+            if any ((`S.notMember` acknowledged) . fst) payloads
+              then modifyTVar' reseekVar (Map.insertWith min w.tpKey (minimum1 w.offsets))
+              else modifyTVar' trackerVar (Map.adjust (completeOffsets (toList w.offsets)) w.tpKey)
             modifyTVar' inflightVar (subtract w.bytes)
-      committer = forever do
+      committer = flip fix (mempty, (0, 0)) \next (committed, stall) -> do
         threadDelay 1_000_000
-        asg <- assigned
-        (commits, tracked, inflight) <- atomically do
-          (cs, committed') <- committableCommits <$> readTVar trackerVar <*> readTVar committedVar
-          writeTVar committedVar committed'
-          -- Drop partitions no longer assigned (rebalance) so tracker/committed
-          -- don't grow unbounded over the consumer's lifetime. Skip when assignment
-          -- momentarily reads empty mid-rebalance, to avoid wiping still-live work.
-          unless (null asg) do
-            let live = S.fromList [(t.unTopicName, p) | (t, p) <- asg]
-            modifyTVar' trackerVar (`Map.restrictKeys` live)
-            modifyTVar' committedVar (`Map.restrictKeys` live)
-            -- Drop reseeks for revoked partitions too, else the poll thread would
-            -- seek a partition this consumer no longer owns and re-seed a stale
-            -- tracker entry that the prune above can never reach again.
-            modifyTVar' reseekVar (`Map.restrictKeys` live)
-          (cs,,) . Map.size <$> readTVar trackerVar <*> readTVar inflightVar
-        -- Flush-before-commit durability gate: drain the shared producer
-        -- (KafkaProducer enqueues are async — linger.ms/batching) so every DLQ
-        -- or replay publish whose ack advanced the watermark above is broker-acked
-        -- before we commit its source offset. Closes the crash-loss window where
-        -- a SIGKILL between enqueue and delivery would lose the buffered poison
-        -- copy while the source offset is already committed. No-op on the happy
-        -- path (empty buffer ⇒ instant), so steady-state ingest is unaffected;
-        -- under broker degradation it blocks ≤ delivery.timeout.ms, stalling
-        -- commits (safe: redelivery) rather than processing.
-        --
-        -- Async commit: the throw only covers enqueue failure; a real commit
-        -- failure is delivered out-of-band, so committedVar is optimistic. The
-        -- cost of a silently-lost commit is redelivery from a stale offset on the
-        -- next rebalance (duplicates, never loss — downstream writes are
-        -- idempotent). Metrics emit on progress OR while work is in flight, so a
-        -- stall (commits dry up but inflight_bytes stays high) is visible.
+        -- Prune revoked partitions so state can't grow over the consumer's lifetime, but not
+        -- while the assignment reads empty mid-rebalance (that would wipe live work).
+        live <- assigned <&> \asg -> S.fromList [(t.unTopicName, p) | (t, p) <- asg]
+        let prune :: Map PartKey a -> Map PartKey a
+            prune = if S.null live then id else (`Map.restrictKeys` live)
+        (commits, committed', tracked, inflight) <- atomically do
+          (cs, c') <- (`committableCommits` committed) <$> readTVar trackerVar
+          modifyTVar' trackerVar prune
+          modifyTVar' reseekVar prune
+          (cs,prune c',,) . Map.size <$> readTVar trackerVar <*> readTVar inflightVar
+        -- Flush before commit: DLQ/replay publishes are async, so drain the producer before
+        -- committing their source offsets, or a SIGKILL between enqueue and delivery loses the
+        -- poison copy. Instant when the buffer is empty; under broker trouble it stalls commits,
+        -- never processing. Commits are async too, so `committed` is optimistic: a lost commit
+        -- means redelivery (idempotent downstream), never loss.
         unless (null commits) do
           KE.flushProducer
           KE.commitPartitionsOffsets K.OffsetCommitAsync commits
+        let stall'@(_, stalledFor) = stallStep (not (null commits)) inflight stall
         unless (null commits && inflight == 0)
           $ LogBase.logInfo "kafka.consumer.metrics"
           $ AE.object ["client_id" AE..= clientId, "committed_partitions" AE..= length commits, "tracked_partitions" AE..= tracked, "inflight_bytes" AE..= inflight]
-        -- Escalate the wedge signature. A worker parked in one uninterruptible
-        -- libpq call (2026-07-04, and twice again on 2026-09-11) commits
-        -- nothing while inflight_bytes stays frozen at the identical value
-        -- every tick — the consumer looks alive, logs no error, and holds its
-        -- IngestBudget reservation, which starves the other consumer sharing
-        -- this process (the budget is a FIFO QSemN). Both incidents were found
-        -- by reading `rpk group describe` by hand; nothing paged. The info line
-        -- above carries the same numbers but is far too noisy to alert on, so
-        -- assert the invariant here instead: no commits AND unchanged non-zero
-        -- inflight for 'stallTicks' consecutive 1s ticks is never healthy.
-        stalledFor <- atomically do
-          (prev, n) <- readTVar stallVar
-          let n' = if null commits && inflight > 0 && inflight == prev then n + 1 else 0
-          writeTVar stallVar (inflight, n') $> n'
-        -- Re-warn on the same period so a wedge that persists keeps paging
-        -- rather than scrolling away after one line.
+        -- Re-warn every period so a persisting wedge keeps paging.
         when (stalledFor >= stallTicks && stalledFor `mod` stallTicks == 0)
           $ LogBase.logAttention "kafka.consumer.stalled"
           $ AE.object ["client_id" AE..= clientId, "stalled_seconds" AE..= stalledFor, "inflight_bytes" AE..= inflight, "tracked_partitions" AE..= tracked]
-      pollOnce = do
-        -- Self-heal commit-starvation: redeliver chunks workers couldn't ack by
-        -- seeking each partition back to its recorded base, and reset that
-        -- partition's tracker (base ← reseek offset, ahead cleared) so the
-        -- re-fetched offsets re-fill cleanly. Seeking backward only — never past
-        -- the committed base — so this never skips (loss); worst case redelivers
-        -- already-processed offsets (idempotent downstream).
+        next (committed', stall')
+      pollOnce paused = do
         reseeks <- atomically $ swapTVar reseekVar Map.empty
         unless (Map.null reseeks) do
-          KE.seekPartitions [K.TopicPartition (K.TopicName t) p (K.PartitionOffset o) | ((t, p), o) <- Map.toList reseeks] (K.Timeout 5000)
+          KE.seekPartitions (map partitionAt (Map.toList reseeks)) (K.Timeout 5000)
           atomically $ modifyTVar' trackerVar \tk -> Map.map (`PartProgress` mempty) reseeks <> tk -- left-biased: reseek bases override
           LogBase.logInfo "kafka.consumer.reseek" $ AE.object ["client_id" AE..= clientId, "partitions" AE..= Map.size reseeks]
-        (inflight, paused) <- atomically $ (,) <$> readTVar inflightVar <*> readTVar pausedVar
-        let setPaused act flag = assigned >>= \ps -> unless (null ps) (act ps) >> atomically (writeTVar pausedVar flag)
-        when (inflight >= highWaterBytes && not paused) $ setPaused KE.pausePartitions True
-        when (inflight <= lowWaterBytes && paused) $ setPaused KE.resumePartitions False
-        -- Callback polling runs on kafka-client's dedicated async thread, so
-        -- heartbeats/rebalances continue while data admission is paused.
-        isPaused <- readTVarIO pausedVar
-        batch <- if isPaused then threadDelay 100_000 $> [] else pollKafkaBatch batchSize
+        paused' <-
+          readTVarIO inflightVar <&> (`pauseStep` paused) >>= \case
+            Nothing -> pure paused
+            Just p -> p <$ (assigned >>= \ps -> unless (null ps) ((if p then KE.pausePartitions else KE.resumePartitions) ps))
+        -- Heartbeats/rebalances run on kafka-client's callback thread, so they continue while paused.
+        batch <- if paused' then threadDelay 100_000 $> [] else pollKafkaBatch batchSize
         let (pollErrs, rs) = partitionEithers batch
         unless (null pollErrs) $ LogBase.logAttention "Kafka poll returned errors" (AE.object ["error_count" AE..= length pollErrs, "errors" AE..= map show pollErrs])
         nowEpoch <- floor . utcTimeToPOSIXSeconds <$> Time.currentTime
         let byTP = Map.fromListWith (<>) [((r.crTopic.unTopicName, r.crPartition), r :| []) | r <- rs]
-            -- Batch key = (ce-type, write-target): a chunk decodes under one
-            -- ce-type (processList) and rewrites one store-set. Sharing
-            -- 'writeTargetFor' with the writer keeps the leg semantics in one
-            -- place and batches both-failed/normal together (both → WriteBoth).
-            dlqGroupKey r = let h = consumerRecordHeadersToHashMap r in (ceTypeFor dlqBase r.crTopic.unTopicName h, Telemetry.writeTargetFor appCtx.env (HM.lookup "monoscope-write-failure" h >>= Telemetry.parseWriteFailureKind))
+            -- A chunk decodes under one ce-type.
+            dlqGroupKey r = ceTypeFor dlqBase r.crTopic.unTopicName (consumerRecordHeadersToHashMap r)
             subChunks = subChunksFor (kafkaChunkTargetBytes appCtx.config.kafkaGroupConcurrency) role dlqGroupKey nowEpoch byTP
         for_ subChunks \work ->
           atomically do
-            -- (const id) keeps the existing watermark if the partition is already
-            -- tracked; a fresh entry seeds base at this chunk's lowest offset. On
-            -- reassignment after a rebalance the partition was pruned from the
-            -- tracker (see committer), so it re-seeds rather than pinning a stale base.
-            modifyTVar' trackerVar (Map.insertWith (const id) work.tpKey (PartProgress (minimum work.offsets) mempty))
+            -- Keep a tracked partition's watermark; seed a fresh (or pruned-after-rebalance) one at this chunk.
+            modifyTVar' trackerVar (Map.insertWith (const id) work.tpKey (PartProgress (minimum1 work.offsets) mempty))
             modifyTVar' inflightVar (+ work.bytes)
             writeTBQueue workQ work
-        -- Never let the poll position pass an unprocessed record: seek back to
-        -- each partition's first not-yet-due offset so it is re-fetched once
-        -- due. Everything chunked above sits BEFORE that offset (due records
-        -- form a prefix), so nothing is double-processed; without the seek the
-        -- record is stranded until a rebalance and a later due chunk seeds the
-        -- commit base past it — silent loss (see 'notDueHold').
-        when (role == KafkaDlqReplay) do
-          let holds = [K.TopicPartition (K.TopicName t) p (K.PartitionOffset o) | ((t, p), recs) <- Map.toList byTP, Just o <- [notDueHold nowEpoch recs]]
-          unless (null holds) $ KE.seekPartitions holds (K.Timeout 5000)
-        -- DLQ backoff: records present but none due → avoid a 10Hz re-poll of
-        -- not-yet-due retries. Primary never hits this (chunks ≥1 when records
-        -- exist) and uses lag, not naps, as its outage signal.
-        when (role == KafkaDlqReplay && null subChunks && not (null rs)) (threadDelay 5_000_000)
+        case role of
+          KafkaPrimary -> pass
+          KafkaDlqReplay -> do
+            -- Seek back to each partition's first not-yet-due record (see 'notDueHold').
+            let holds = [partitionAt (tp, o) | (tp, recs) <- Map.toList byTP, Just o <- [notDueHold nowEpoch recs]]
+            unless (null holds) $ KE.seekPartitions holds (K.Timeout 5000)
+            -- Records present but none due: back off instead of re-polling at 10Hz.
+            when (null subChunks && not (null rs)) (threadDelay 5_000_000)
+        pure paused'
   Ki.scoped \scope -> do
     replicateM_ (max 1 appCtx.config.kafkaGroupConcurrency) (Ki.fork_ scope worker)
     Ki.fork_ scope committer
-    forever pollOnce
+    fix (\loop paused -> pollOnce paused >>= loop) False
   where
     attrsFor :: Text -> K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HM.HashMap Text Text
-    attrsFor topic r = let h = consumerRecordHeadersToHashMap r in HM.insert "ce-type" (ceTypeFor dlqBase topic h) h
+    attrsFor topic r =
+      let h = HM.insertWith (\_ old -> old) "original-topic" topic (consumerRecordHeadersToHashMap r)
+       in HM.insert "ce-type" (ceTypeFor dlqBase topic h) h
 
     consumerRecordHeadersToHashMap :: K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HashMap Text Text
     consumerRecordHeadersToHashMap record = HM.fromList $ map (bimap decodeUtf8 decodeUtf8) (K.headersToList record.crHeaders)
@@ -866,7 +932,7 @@ topicToCeType = \case
 --
 -- >>> let r off due = K.ConsumerRecord (K.TopicName "dlq") (K.PartitionId 0) (K.Offset off) K.NoTimestamp (K.headersFromList [("monoscope-next-due-at", BC.pack (show (due::Int)))]) Nothing (Just "x") :: K.ConsumerRecord (Maybe ByteString) (Maybe ByteString)
 -- >>> let m = Map.fromList [(("dlq", K.PartitionId 0), r 0 5 :| [r 1 9, r 2 99])]
--- >>> [w.offsets | w <- subChunksFor (kafkaChunkTargetBytes 4) KafkaDlqReplay (const "x") 10 m]
+-- >>> [toList w.offsets | w <- subChunksFor (kafkaChunkTargetBytes 4) KafkaDlqReplay (const "x") 10 m]
 -- [[0,1]]
 subChunksFor
   :: Ord k
@@ -874,63 +940,77 @@ subChunksFor
   -> KafkaRole
   -> (K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> k)
   -> Int
-  -> Map (Text, K.PartitionId) (NonEmpty (K.ConsumerRecord (Maybe ByteString) (Maybe ByteString)))
+  -> Map PartKey (NonEmpty (K.ConsumerRecord (Maybe ByteString) (Maybe ByteString)))
   -> [WorkItem]
 subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
-  [ WorkItem tpKey hdr ((\r -> (r.crTopic.unTopicName, fromMaybe "" r.crValue)) <$> chunk) (K.unOffset . (.crOffset) <$> chunk) (sum (consumerRecordBytes <$> chunk))
+  [ WorkItem tpKey hdr (message <$> chunk) (K.unOffset . (.crOffset) <$> chunk) (sum (consumerRecordBytes <$> chunk))
   | (tpKey, recs) <- Map.toList byTP
   , let sorted = sortOn (.crOffset) (toList recs)
   , grp <- case role of
       KafkaPrimary -> [sorted]
       KafkaDlqReplay -> sortOn (.crOffset) <$> Map.elems (Map.fromListWith (<>) [(dlqGroupKey r, [r]) | r <- takeWhile (isDue nowEpoch) sorted])
   , chunk <- chunksByBytes chunkTarget consumerRecordBytes grp
-  , -- headers come from the partition head (primary: one topic) or the chunk head
-  -- (DLQ: chunks are per-ce-type slices of interleaved source topics)
-  let hdr = case chunk of
-        r : _ | role == KafkaDlqReplay -> r
-        _ -> head recs
+  , -- DLQ chunks are per-ce-type slices of interleaved source topics, so they carry their own head's headers
+  let hdr = case role of
+        KafkaPrimary -> head recs
+        KafkaDlqReplay -> head chunk
   ]
+  where
+    -- The pipeline returns per-message acknowledgements, not topic names.
+    message record =
+      let K.PartitionId partition = record.crPartition
+          ackId = T.intercalate ":" [record.crTopic.unTopicName, show partition, show (K.unOffset record.crOffset)]
+       in (ackId, fromMaybe "" record.crValue)
 
 
--- | Publish failed messages to dead letter queue. Returns the first Left if
--- any individual publish failed so the caller can refuse to advance the
--- upstream offset/ack — otherwise a broken DLQ silently drops poison data.
+-- | A DB write or intentional drop is ready; an enqueued DLQ copy still needs
+-- delivery before its source can be acknowledged.
+data BatchAcks = AckReady {ackIds :: [Text]} | AckBuffered {ackIds :: [Text]}
+
+
+-- | Publish failed messages to the dead-letter queue, retaining whether their
+-- source acknowledgements still depend on Kafka delivery.
 --
--- Durability: a successful publish only means the record is queued in
--- librdkafka's async buffer (linger.ms/batching), not broker-acked. The Kafka
--- consumer path closes the gap by flushing the producer before committing source
--- offsets (see decoupledLoop's committer), so a crash can't lose a buffered
--- poison copy whose source offset was committed. The PubSub path (pubsubService)
--- acks to Google right after this returns, without a flush, so it retains that
--- SIGKILL/OOM window — acks=all + idempotence + retries cover broker hiccups, but
--- a hard crash before delivery can still drop the buffered copy there.
+-- The Kafka committer flushes before advancing source offsets. Pub/Sub resolves
+-- buffered acknowledgements with a flush before sending its source acknowledgement.
+-- Intentional drops require no Kafka delivery.
 --
 -- Partial-failure semantics: if N-1 messages publish and the last fails, this
--- returns Left and the caller holds the whole batch's offsets. On the next
+-- throws and the caller holds the whole batch's offsets. On the next
 -- poll librdkafka redelivers all N messages and the N-1 already-DLQ'd ones
 -- get DLQ'd again, duplicating in DLQ. The trade — duplicate DLQ entries
 -- vs. losing poison data — favors duplicates: DLQ is rare and replay tooling
 -- can dedupe by 'original-ack-id'.
-publishToDeadLetterQueue :: (KE.KafkaProducer :> es, Time.Time :> es) => Text -> [(Text, ByteString)] -> HM.HashMap Text Text -> Text -> Eff es ()
-publishToDeadLetterQueue base messages attributes errorReason = do
+--
+-- Each message routes by its own reason: one batch can mix a dead identity, which is
+-- dropped and counted at the parking attempt, with poison that must still park.
+publishToDeadLetterQueue :: (IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es BatchAcks
+publishToDeadLetterQueue base messages attributes = do
   let tiers = retryTiers base
       park = parkingTopicFor base
   currentTime <- Time.currentTime
   let nowEpoch = floor (utcTimeToPOSIXSeconds currentTime) :: Int
   -- Throws K.KafkaError on the first enqueue failure (via the producer
   -- interpreter); the caller catches it and refuses to advance offsets.
-  for_ messages \(origTopicOrAckId, msgData) -> do
-    -- dlqHeaders bumps monoscope-attempt-count; route by the *new* count to the
-    -- matching retry tier (or parking once exhausted) and stamp the per-message
-    -- due time so the replay consumer enforces the tier's backoff.
-    let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
-        attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
-        (topic, attrs) = case retryDestination tiers park attempt of
-          RetryTier t delay -> (t, HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
-          Parking t -> (t, baseAttrs)
-    -- Raw message bytes verbatim — NEVER via publishJSONToKafka, which would
-    -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
-    publishRawToKafka topic msgData attrs
+  dropped <-
+    catMaybes <$> forM messages \(origTopicOrAckId, msgData, errorReason) -> do
+      -- dlqHeaders bumps monoscope-attempt-count; route by the *new* count to the
+      -- matching retry tier (or parking once exhausted) and stamp the per-message
+      -- due time so the replay consumer enforces the tier's backoff.
+      let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
+          attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
+          -- Raw message bytes verbatim — NEVER via publishJSONToKafka, which would
+          -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
+          publish t attrs = Nothing <$ publishRawToKafka t msgData attrs
+      case retryDestination tiers park errorReason attempt of
+        RetryTier t delay -> publish t (HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
+        Parking t -> publish t baseAttrs
+        Drop -> pure $ Just (origTopicOrAckId, errorReason)
+  unless (null dropped) do
+    LogBase.logInfo "publishToDeadLetterQueue: dead identity exhausted its retries, dropped instead of parked"
+      $ AE.object ["dlq_base" AE..= base, "dropped_messages" AE..= length dropped, "ack_ids" AE..= map fst dropped, "reasons" AE..= ordNub (map snd dropped)]
+    Metrics.count Metrics.deadIdentityDropped (length dropped) [("cloudevents.event_type", OA.toAttribute t) | t <- maybeToList (HM.lookup "ce-type" attributes)]
+  pure $ (if length dropped == length messages then AckReady else AckBuffered) [ackId | (ackId, _, _) <- messages]
   where
     -- \| Headers stamped on every DLQ publish. Left-biased '<>' keeps first-failure
     -- forensics (original-topic, original-ack-id, failed-at) intact across
@@ -959,8 +1039,23 @@ publishToDeadLetterQueue base messages attributes errorReason = do
           ]
 
 
+-- | Source acknowledgements selected by the Pub/Sub batch path.
+pubsubBatchAcks
+  :: (Error K.KafkaError :> es, IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
+  => Text
+  -> Text
+  -> [(Text, ByteString)]
+  -> HM.HashMap Text Text
+  -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
+  -> Eff es [Text]
+pubsubBatchAcks dlqBase topic messages attrs outcome =
+  routeBatchOutcome dlqBase "pubsub-service" topic messages attrs outcome >>= \case
+    AckReady ids -> pure ids
+    AckBuffered ids -> ids <$ KE.flushProducer
+
+
 -- | Decide which source-topic acks to commit given a batch's outcome.
--- Returns an empty list when nothing should be committed (broker redelivers).
+-- An empty ready result holds all source records for redelivery.
 --
 -- Semantics:
 --   * Right (writeAcks, []) — happy path; commit writeAcks.
@@ -971,7 +1066,7 @@ publishToDeadLetterQueue base messages attributes errorReason = do
 --   * Left SomeException (non-write) — Hasql-transient: no commit, broker redelivers.
 --     Otherwise: DLQ the whole batch as opaque poison; commit only if DLQ accepted.
 routeBatchOutcome
-  :: (Error K.KafkaError :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
+  :: (Error K.KafkaError :> es, IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
   => Text
   -- ^ dead-letter base topic (per-service: OTLP DLQ vs rrweb DLQ)
   -> Text
@@ -983,28 +1078,29 @@ routeBatchOutcome
   -> HM.HashMap Text Text
   -- ^ base attrs (ce-type etc.)
   -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
-  -> Eff es [Text]
+  -> Eff es BatchAcks
 routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
-  Right (Right (writeAcks, [])) -> pure writeAcks
+  Right (Right (writeAcks, [])) -> pure $ AckReady writeAcks
   Right (Right (writeAcks, poison)) -> do
     let firstReason = maybe "" (\(_, _, r) -> r) (listToMaybe poison)
     LogBase.logAttention "routeBatchOutcome: poison messages → DLQ"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "poison_count" AE..= length poison, "write_acks" AE..= length writeAcks]
-    dlqThen [(ackId, raw) | (ackId, raw, _) <- poison] (attrs <> one ("monoscope-poison-reason", firstReason)) firstReason (writeAcks <> [ackId | (ackId, _, _) <- poison])
+    dlqThen poison (attrs <> one ("monoscope-poison-reason", firstReason)) (writeAcks <> [ackId | (ackId, _, _) <- poison])
   Right (Left wf) -> do
     let summary = Telemetry.writeFailureSummary wf
     LogBase.logAttention "routeBatchOutcome: write failure → DLQ"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "write_failure" AE..= summary, "message_count" AE..= length validMsgs]
-    dlqThen validMsgs (attrs <> Telemetry.writeFailureDlqHeaders wf) summary (map fst validMsgs)
+    dlqThen (withReason summary validMsgs) (attrs <> Telemetry.writeFailureDlqHeaders wf) (map fst validMsgs)
   Left e -> do
     let errText = toText (show e)
     LogBase.logAttention "routeBatchOutcome: non-write exception"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "error" AE..= errText, "message_count" AE..= length validMsgs]
     if Hasql.isTransientException e
-      then pure []
-      else dlqThen validMsgs attrs errText (map fst validMsgs)
+      then pure $ AckReady []
+      else dlqThen (withReason errText validMsgs) attrs (map fst validMsgs)
   where
     -- DLQ publish throws KafkaError on enqueue failure; on failure commit nothing
     -- → broker redelivers (writes repeated on retry; need idempotency downstream).
-    dlqThen msgs dlqAttrs reason acks =
-      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs reason) <&> either (const []) (const acks)
+    dlqThen msgs dlqAttrs acks =
+      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const $ AckReady []) (\completion -> completion{ackIds = acks})
+    withReason reason = map \(ackId, raw) -> (ackId, raw, reason)

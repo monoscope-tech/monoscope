@@ -9,6 +9,7 @@ module Pkg.QueryCache (
   newQueryFlights,
   coalesceQuery,
   withSharedCache,
+  sharedCacheKey,
   cachedRawQuery,
   lookupRawCache,
   updateRawCache,
@@ -18,7 +19,6 @@ module Pkg.QueryCache (
   mergeTimeseriesData,
   trimToRange,
   trimOldData,
-  hasSummarizeWithBin,
   rewriteBinAutoToFixed,
   cleanupExpiredCache,
   slidingWindowSeconds,
@@ -29,6 +29,16 @@ module Pkg.QueryCache (
   nextBucketStart,
   chunkIntervalSupported,
   replaceTimeseriesRange,
+  SeriesSummary (..),
+  summarizeSeries,
+
+  -- * Trace session identity
+  TraceSessionInfo (..),
+  TraceSessionKey,
+  TraceSessionCache,
+  newTraceSessionCache,
+  lookupAndStamp,
+  evictStaleEntries,
 ) where
 
 import Control.Concurrent.STM qualified as STM
@@ -38,10 +48,12 @@ import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as M
-import Data.Time (UTCTime, addUTCTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Vector qualified as V
+import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 
 -- Merge, not Intro: the sort MUST be stable. 'mergeTimeseriesData' dedupes keeping the last
 -- occurrence, and the delta is appended after the cached rows, so stability is
@@ -52,10 +64,11 @@ import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTime)
 import Hasql.Interpolate qualified as HI
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
+import Models.Telemetry.Telemetry (Context (..), OtelLogsAndSpans (..), atMapText, generateSummary)
 import OpenTelemetry.Attributes qualified as OA
 import Pages.Charts.Types (DataType, MetricsData (..), MetricsStats (..))
-import Pkg.DeriveUtils (AesonText (..), DB, unAesonText)
+import Pkg.DeriveUtils (AesonText (..), DB, unAesonText, unAesonTextMaybe)
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser (RangeEnd (..), SqlQueryCfg (..), autoBinWidth, fixedUTCTime, intervalSeconds)
 import Pkg.Parser.Expr (ToQueryText (..), display, kqlTimespanToTimeBucket, resolveWildcardTimes)
@@ -63,13 +76,24 @@ import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sour
 import Relude
 import UnliftIO (withRunInIO)
 import UnliftIO.Exception (onException)
-import Utils (encodeText, toXXHash)
+import Utils (encodeText, jsonToMap, nestedJsonFromDotNotation, toXXHash)
 
 
 -- $setup
+-- >>> import Data.Default (def)
 -- >>> import Data.Time (UTCTime (..))
 -- >>> import Data.Time.Calendar (fromGregorian)
+-- >>> import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+-- >>> import Data.Vector qualified as V
+-- >>> import Pages.Charts.Types (MetricsData (..))
+-- >>> import Pkg.Parser (RangeEnd (..), SqlQueryCfg (..), defPid, defSqlQueryCfg, fixedUTCTime)
+-- >>> import Pkg.Parser.Expr (Subject (..))
+-- >>> import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
+-- >>> import Relude
 -- >>> :set -XOverloadedStrings
+-- >>> let mkTime :: Int -> UTCTime; mkTime = posixSecondsToUTCTime . fromIntegral
+-- >>> let emptyMetrics :: MetricsData; emptyMetrics = def
+-- >>> let mkMetrics :: [(Double, Double)] -> MetricsData; mkMetrics rows = emptyMetrics{dataset = V.fromList [V.fromList [Just ts, Just val] | (ts, val) <- rows], headers = V.fromList ["timestamp", "value"], rowsCount = fromIntegral (length rows), from = floor . fst <$> viaNonEmpty head rows, to = floor . fst <$> viaNonEmpty last rows}
 
 
 data CacheKey = CacheKey
@@ -247,13 +271,6 @@ updateRawCache now key value
         |]
 
 
--- | Check if query has a summarize command with time binning (bin or bin_auto)
-hasSummarizeWithBin :: [Section] -> Bool
-hasSummarizeWithBin = any \case
-  SummarizeCommand _ (Just (SummarizeByClause items)) -> any (\case ByBinFunc _ -> True; _ -> False) items
-  _ -> False
-
-
 -- | Rewrite bin_auto to fixed bin interval for delta fetches
 rewriteBinAutoToFixed :: Text -> [Section] -> [Section]
 rewriteBinAutoToFixed interval = map \case
@@ -329,6 +346,13 @@ deltaOverlapSeconds binInterval = min 3600 $ max 900 (parseBinIntervalToSeconds 
 
 
 -- | Epoch-aligned start of a fixed-width bucket, including dates before 1970.
+--
+-- >>> bucketStart "1 hour" (mkTime (-1)) == mkTime (-3600)
+-- True
+-- >>> bucketStart "1w" (mkTime 700000) == mkTime 604800
+-- True
+-- >>> bucketStart "700ms" (mkTime 1) == posixSecondsToUTCTime 0.7
+-- True
 bucketStart :: Text -> UTCTime -> UTCTime
 bucketStart interval timestamp =
   let width = intervalWidth interval
@@ -350,6 +374,14 @@ replaceTimeseriesRange cached fresh start end =
 -- | Recent buckets first. Grow to six hours of work, or one wider bucket, per
 -- query. Adjacent chunks have exclusive upper bounds, so boundary events occur
 -- exactly once. The original request keeps its inclusive final endpoint.
+--
+-- >>> chartChunks "1 hour" (mkTime 17, mkTime 20000) == [(mkTime 14400, mkTime 20000, InclusiveEnd), (mkTime 17, mkTime 14400, ExclusiveEnd)]
+-- True
+-- >>> chartChunks "1 hour" (mkTime 0, mkTime 0)
+-- []
+-- >>> let ok iv = let cs = chartChunks iv (mkTime 17, mkTime 864000) in all (\(lo, hi, _) -> (lo == mkTime 17 || bucketStart iv lo == lo) && (hi == mkTime 864000 || bucketStart iv hi == hi)) cs && map (\(lo, _, _) -> lo) (take (length cs - 1) cs) == map (\(_, hi, _) -> hi) (drop 1 cs)
+-- >>> all ok (["5h", "7h"] :: [Text])
+-- True
 chartChunks :: Text -> (UTCTime, UTCTime) -> [(UTCTime, UTCTime, RangeEnd)]
 chartChunks interval (start, end) = go 1 end InclusiveEnd
   where
@@ -362,7 +394,16 @@ chartChunks interval (start, end) = go 1 end InclusiveEnd
            in (lower, upper, endMode) : go next lower ExclusiveEnd
 
 
--- | Generate a cache key from query components
+-- | Generate a cache key from query components.
+--
+-- >>> let cfg = defSqlQueryCfg defPid fixedUTCTime Nothing Nothing
+-- >>> let secs :: Text -> [Section]; secs iv = [SummarizeCommand [] (Just $ SummarizeByClause [ByBinFunc $ Bin (Subject "timestamp" "timestamp" []) iv])]
+-- >>> (generateCacheKey defPid Nothing (secs "5m") cfg).queryHash == (generateCacheKey defPid Nothing (secs "5m") cfg).queryHash
+-- True
+-- >>> (generateCacheKey defPid Nothing (secs "10m") cfg).binInterval
+-- "10m"
+-- >>> (generateCacheKey defPid Nothing (secs "10m") cfg{environment = Just "production"}).queryHash /= (generateCacheKey defPid Nothing (secs "10m") cfg{environment = Just "staging"}).queryHash
+-- True
 generateCacheKey :: Projects.ProjectId -> Maybe Sources -> [Section] -> SqlQueryCfg -> CacheKey
 generateCacheKey pid sourceM sections sqlCfg =
   -- Scope changes the generated WHERE clause while leaving the user's KQL untouched.
@@ -443,7 +484,21 @@ updateCache key (fromTime, toTime) metricsData originalQuery = do
   |]
 
 
--- | Merge two MetricsData by timestamp, handling different column structures
+-- | Merge two MetricsData by timestamp, handling different column structures.
+-- Empty data is a two-sided identity, merging is idempotent, rows are sorted by
+-- timestamp, and overlapping timestamps are right-biased (fresh data wins).
+--
+-- >>> let a = mkMetrics [(1000, 10), (2000, 20)]
+-- >>> (mergeTimeseriesData emptyMetrics a).dataset == a.dataset && (mergeTimeseriesData a emptyMetrics).dataset == a.dataset
+-- True
+-- >>> (mergeTimeseriesData a a).dataset == a.dataset
+-- True
+-- >>> let sorted = mergeTimeseriesData (mkMetrics [(1000, 10), (3000, 30)]) (mkMetrics [(2000, 20), (4000, 40)])
+-- >>> V.toList $ V.mapMaybe (join . V.headM) sorted.dataset
+-- [1000.0,2000.0,3000.0,4000.0]
+-- >>> let deduped = mergeTimeseriesData a (mkMetrics [(2000, 25), (3000, 30)])
+-- >>> V.toList $ V.mapMaybe (join . V.headM . V.drop 1) deduped.dataset
+-- [10.0,25.0,30.0]
 mergeTimeseriesData :: MetricsData -> MetricsData -> MetricsData
 mergeTimeseriesData cached new
   | V.null cached.dataset = new
@@ -472,43 +527,64 @@ mergeTimeseriesData cached new
 
 -- | Replace the dataset and recompute every figure derived from it.
 withRows :: MetricsData -> V.Vector (V.Vector (Maybe Double)) -> MetricsData
-withRows metrics rows = metrics{dataset = rows, rowsCount = sum $ V.concatMap (V.catMaybes . V.drop 1) rows, rowsPerMin = Just $ timeseriesRate rows, stats = Just $ recalculateStats rows}
+withRows metrics rows =
+  let s = summarizeSeries rows
+   in metrics{dataset = rows, rowsCount = s.rowsCount, rowsPerMin = Just s.rowsPerMin, stats = Just s.stats}
 
 
--- | Recalculate stats from dataset - processes all value columns and calculates maxGroupSum
-recalculateStats :: V.Vector (V.Vector (Maybe Double)) -> MetricsStats
-recalculateStats rows =
-  let
-    -- Extract all non-null values from value columns (skip timestamp at index 0)
+data SeriesSummary = SeriesSummary
+  { rowsCount :: Double
+  , rowsPerMin :: Double
+  , stats :: MetricsStats
+  }
+  deriving stock (Show)
+
+
+-- | Compute 'SeriesSummary' over pivoted timeseries rows (@[timestamp, series1, ...]@).
+-- Gap-only rows are ignored for 'maxGroupSum' and leave a trailing 'last' as 'Nothing'.
+--
+-- Empty datasets and gap-only rows yield zero totals and 'def' stats ('last' is 'Nothing'):
+--
+-- >>> summarizeSeries V.empty
+-- SeriesSummary {rowsCount = 0.0, rowsPerMin = 0.0, stats = MetricsStats {min = 0.0, max = 0.0, sum = 0.0, count = 0, mean = 0.0, mode = 0.0, maxGroupSum = 0.0, last = Nothing}}
+-- >>> summarizeSeries (V.fromList [V.fromList [Just 60, Nothing]])
+-- SeriesSummary {rowsCount = 0.0, rowsPerMin = 0.0, stats = MetricsStats {min = 0.0, max = 0.0, sum = 0.0, count = 0, mean = 0.0, mode = 0.0, maxGroupSum = 0.0, last = Nothing}}
+--
+-- A trailing gap row leaves 'last' as 'Nothing' rather than fabricating @Just 0@:
+--
+-- >>> let st = (summarizeSeries (V.fromList [V.fromList [Just 0, Just 5], V.fromList [Just 60, Nothing]])).stats
+-- >>> (st.maxGroupSum, st.last)
+-- (5.0,Nothing)
+--
+-- >>> let s = summarizeSeries (V.fromList [V.fromList [Just 0, Just 2, Just 3], V.fromList [Just 60, Just 4, Nothing]])
+-- >>> (s.rowsCount, s.rowsPerMin, s.stats.min, s.stats.max, s.stats.count, s.stats.maxGroupSum, s.stats.last)
+-- (9.0,3.0,2.0,4.0,3,5.0,Just 4.0)
+summarizeSeries :: V.Vector (V.Vector (Maybe Double)) -> SeriesSummary
+summarizeSeries rows = case V.uncons allValues of
+  Nothing -> SeriesSummary 0 0 def
+  Just (h, rest) ->
+    let (!minV, !maxV, !sumV, !cnt, !freq) =
+          V.foldl'
+            ( \(!mn, !mx, !s, !c, !f) x ->
+                let f' = if M.size f < maxFreqEntries || M.member x f then M.insertWith (+) x 1 f else f
+                 in (min mn x, max mx x, s + x, c + 1, f')
+            )
+            (h, h, h, 1, one (h, 1))
+            rest
+        maxGroupSum = V.foldl' max 0 (V.catMaybes rowSums)
+        lastRowSum = snd =<< V.unsnoc rowSums
+        -- first (smallest) value wins ties, hence the strict `>`
+        mode = fst $ M.foldlWithKey' (\acc@(_, cnt') k c -> if c > cnt' then (k, c) else acc) (h, 0) freq
+        rate = case V.uncons (V.mapMaybe rowTimestamp rows) of
+          Nothing -> 0
+          Just (t0, ts) ->
+            let (!lo, !hi) = V.foldl' (\(!a, !b) t -> (min a t, max b t)) (t0, t0) ts
+             in if hi <= lo then 0 else fromIntegral cnt * 60 / (hi - lo)
+     in SeriesSummary sumV rate $ MetricsStats minV maxV sumV cnt (sumV / fromIntegral cnt) mode maxGroupSum lastRowSum
+  where
+    maxFreqEntries = 1000 -- cap frequency map to prevent memory issues with high-cardinality data
     allValues = V.concatMap (V.catMaybes . V.drop 1) rows
-    rowSums = V.map (sum . V.catMaybes . V.drop 1) rows
-   in
-    if V.null allValues
-      then def
-      else
-        let h = V.head allValues
-            maxFreqEntries = 1000 -- cap frequency map to prevent memory issues with high-cardinality data
-            -- Calculate min, max, sum, count and mode frequency in single pass (capped freq map)
-            (!minV, !maxV, !sumV, !cnt, !freq) =
-              V.foldl'
-                ( \(!mn, !mx, !s, !c, !f) x ->
-                    let f' = if M.size f < maxFreqEntries || M.member x f then M.insertWith (+) x 1 f else f
-                     in (min mn x, max mx x, s + x, c + 1, f')
-                )
-                (h, h, h, 1, one (h, 1))
-                (V.tail allValues)
-            maxGroupSum = if V.null rowSums then 0 else V.maximum rowSums
-            mode = fst $ M.foldlWithKey' (\acc@(_, cnt') k c -> if c > cnt' then (k, c) else acc) (h, 0) freq
-         in MetricsStats minV maxV sumV cnt (sumV / fromIntegral cnt) mode maxGroupSum (snd <$> V.unsnoc rowSums)
-
-
-timeseriesRate :: V.Vector (V.Vector (Maybe Double)) -> Double
-timeseriesRate rows =
-  let timestamps = V.mapMaybe rowTimestamp rows
-      count = V.length $ V.concatMap (V.catMaybes . V.drop 1) rows
-   in if V.null timestamps || V.maximum timestamps <= V.minimum timestamps
-        then 0
-        else fromIntegral count * 60 / (V.maximum timestamps - V.minimum timestamps)
+    rowSums = V.map (\r -> let vs = V.catMaybes (V.drop 1 r) in V.sum vs <$ guard (not $ V.null vs)) rows
 
 
 -- | Filter dataset rows by timestamp predicate and recalculate stats
@@ -516,14 +592,24 @@ filterByTimestamp :: (Int -> Bool) -> MetricsData -> MetricsData
 filterByTimestamp p metrics = withRows metrics $ V.filter (maybe False (p . floor) . rowTimestamp) metrics.dataset
 
 
--- | Trim data to a specific time range
+-- | Trim data to a specific time range.
+--
+-- >>> let r = trimToRange (mkMetrics [(1000, 10), (2000, 20), (3000, 30), (4000, 40)]) (mkTime 1500) (mkTime 3500)
+-- >>> (V.length r.dataset, r.from, r.to)
+-- (2,Just 1500,Just 3500)
+-- >>> V.length (trimToRange (mkMetrics [(1000, 10), (2000, 20)]) (mkTime 5000) (mkTime 6000)).dataset
+-- 0
 trimToRange :: MetricsData -> UTCTime -> UTCTime -> MetricsData
 trimToRange metrics fromTime toTime =
   let (fromE, toE) = (toPosix fromTime, toPosix toTime)
    in (filterByTimestamp (\ts -> ts >= fromE && ts <= toE) metrics){from = Just fromE, to = Just toE}
 
 
--- | Trim old data outside the sliding window
+-- | Trim old data outside the sliding window.
+--
+-- >>> let r = trimOldData (mkTime 2000) (mkMetrics [(1000, 10), (2000, 20), (3000, 30)])
+-- >>> (V.length r.dataset, join $ V.headM $ V.head r.dataset)
+-- (2,Just 2000.0)
 trimOldData :: UTCTime -> MetricsData -> MetricsData
 trimOldData windowStart = filterByTimestamp (>= toPosix windowStart)
 
@@ -553,7 +639,7 @@ withSharedCache :: (AE.FromJSON a, AE.ToJSON a, DB es) => Text -> Int64 -> Eff e
 withSharedCache rawKey ttl compute =
   Hasql.interpOne [HI.sql|SELECT payload FROM rum_panel_cache WHERE cache_key = #{key} AND expires_at > now()|] >>= maybe publish (pure . unAesonText . HI.getOneColumn)
   where
-    key = toXXHash rawKey
+    key = sharedCacheKey rawKey
     publish = do
       fresh <- compute
       Hasql.interpExecute_
@@ -562,3 +648,128 @@ withSharedCache rawKey ttl compute =
           ON CONFLICT (cache_key) DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at|]
       Hasql.interpExecute_ [HI.sql|DELETE FROM rum_panel_cache WHERE expires_at < now() - interval '12 hours'|]
       pure fresh
+
+
+-- | The shared cache table is fleet-wide with no project column, so the key is a full SHA-256:
+-- a short hash would let a member grind @rawKey@ text into another project's row.
+--
+-- >>> import Data.Text qualified as T
+-- >>> T.length (sharedCacheKey "endpointStats:(a,q)")
+-- 64
+-- >>> sharedCacheKey "endpointStats:(a,q)" == sharedCacheKey "endpointStats:(b,q)"
+-- False
+sharedCacheKey :: Text -> Text
+sharedCacheKey rawKey = show (hash (encodeUtf8 rawKey :: ByteString) :: Digest SHA256)
+
+
+-- In-memory cache for propagating session/user identity across all spans in a trace.
+
+data TraceSessionInfo = TraceSessionInfo
+  { sessionId :: !(Maybe Text)
+  , userId :: !(Maybe Text)
+  , userEmail :: !(Maybe Text)
+  , userName :: !(Maybe Text)
+  , userFullName :: !(Maybe Text)
+  , lastAccessedAt :: !UTCTime
+  }
+
+
+-- | Merge: keep first non-Nothing per field, latest access time.
+--
+-- >>> import Data.Time.Clock (UTCTime(..))
+-- >>> import Data.Time.Calendar (fromGregorian)
+-- >>> let t = UTCTime (fromGregorian 2025 1 1) 0
+-- >>> let a = TraceSessionInfo (Just "s1") Nothing Nothing Nothing Nothing t
+-- >>> let b = TraceSessionInfo Nothing (Just "u1") Nothing Nothing Nothing t
+-- >>> (a <> b).sessionId
+-- Just "s1"
+-- >>> (a <> b).userId
+-- Just "u1"
+instance Semigroup TraceSessionInfo where
+  a <> b =
+    TraceSessionInfo
+      { sessionId = a.sessionId <|> b.sessionId
+      , userId = a.userId <|> b.userId
+      , userEmail = a.userEmail <|> b.userEmail
+      , userName = a.userName <|> b.userName
+      , userFullName = a.userFullName <|> b.userFullName
+      , lastAccessedAt = max a.lastAccessedAt b.lastAccessedAt
+      }
+
+
+type TraceSessionKey = (Text, Text) -- (project_id, trace_id)
+type TraceSessionCache = IORef (HM.HashMap TraceSessionKey TraceSessionInfo)
+
+
+newTraceSessionCache :: IO TraceSessionCache
+newTraceSessionCache = newIORef HM.empty
+
+
+extractSessionInfo :: UTCTime -> OtelLogsAndSpans -> Maybe TraceSessionInfo
+extractSessionInfo now span_ =
+  let am = unAesonTextMaybe span_.attributes
+      sId = atMapText "session.id" am
+      uId = atMapText "user.id" am
+      uEmail = atMapText "user.email" am
+      uName = atMapText "user.name" am
+      uFull = atMapText "user.full_name" am
+      info = TraceSessionInfo{sessionId = sId, userId = uId, userEmail = uEmail, userName = uName, userFullName = uFull, lastAccessedAt = now}
+   in info <$ (sId <|> uId <|> uEmail <|> uName <|> uFull)
+
+
+traceKey :: OtelLogsAndSpans -> Maybe TraceSessionKey
+traceKey span_ = (span_.project_id,) <$> (span_.context >>= (.trace_id))
+
+
+-- | Insert session/user attributes into the span's attribute Map without overwriting existing keys.
+-- Uses nestedJsonFromDotNotation so dotted keys (e.g. "session.id") become nested JSON
+-- matching the structure produced by OTLP ingestion, which atMapText expects for lookup.
+stampSpan :: TraceSessionInfo -> OtelLogsAndSpans -> OtelLogsAndSpans
+stampSpan info span_ =
+  let am = fromMaybe M.empty (unAesonTextMaybe span_.attributes)
+      pairs =
+        catMaybes
+          [ ("session.id",) . AE.String <$> info.sessionId
+          , ("user.id",) . AE.String <$> info.userId
+          , ("user.email",) . AE.String <$> info.userEmail
+          , ("user.name",) . AE.String <$> info.userName
+          , ("user.full_name",) . AE.String <$> info.userFullName
+          ]
+      inserts = fromMaybe M.empty $ jsonToMap $ nestedJsonFromDotNotation pairs
+      stamped = span_{attributes = Just (AesonText (am `M.union` inserts))}
+   in -- Conversion builds the display summary before this trace-wide stamping
+      -- pass. Rebuild it from the inherited attributes so collapsed parents
+      -- expose the same session/user identity as the child that supplied it.
+      stamped{summary = generateSummary stamped}
+
+
+-- | Two-pass: (1) collect session info from spans, upsert cache; (2) stamp spans missing info.
+lookupAndStamp :: (IOE :> es, Time.Time :> es) => TraceSessionCache -> V.Vector OtelLogsAndSpans -> Eff es (V.Vector OtelLogsAndSpans)
+lookupAndStamp cache spans = do
+  now <- Time.currentTime
+  -- Pass 1: collect and upsert
+  let infos = V.mapMaybe (\s -> (,) <$> traceKey s <*> extractSessionInfo now s) spans
+  unless (V.null infos)
+    $ atomicModifyIORef' cache \m ->
+      (V.foldl' (\acc (k, v) -> HM.insertWith (<>) k v acc) m infos, ())
+  -- Pass 2: stamp from cache
+  cached <- readIORef cache
+  let stamp s = case traceKey s >>= (`HM.lookup` cached) of
+        Nothing -> s
+        Just info -> stampSpan info s
+  pure $ V.map stamp spans
+
+
+-- | Evict entries idle > maxIdleSecs, then LRU down to maxEntries cap. Returns eviction count.
+evictStaleEntries :: TraceSessionCache -> Int -> Int -> UTCTime -> IO Int
+evictStaleEntries cache maxIdleSecs maxEntries now =
+  atomicModifyIORef' cache \m ->
+    let threshold = fromIntegral maxIdleSecs :: NominalDiffTime
+        fresh = HM.filter (\info -> diffUTCTime now info.lastAccessedAt <= threshold) m
+        before = HM.size m
+     in if HM.size fresh <= maxEntries
+          then (fresh, before - HM.size fresh)
+          else
+            let sorted = sortOn ((.lastAccessedAt) . snd) (HM.toList fresh)
+                kept = HM.fromList $ drop (HM.size fresh - maxEntries) sorted
+             in (kept, before - HM.size kept)

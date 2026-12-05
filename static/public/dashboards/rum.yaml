@@ -1,4 +1,6 @@
 title: Real User Monitoring
+tags: [rum, browser, frontend, web-vitals]
+read_only: true
 icon: web
 preview: /public/assets/svgs/screens/http-stats.svg
 description: Browser experience, Core Web Vitals, frontend errors, and user sessions from OpenTelemetry
@@ -30,10 +32,36 @@ variables:
         LIMIT 100
     multi: false
 
+  - key: browser
+    title: Browser
+    type: values
+    multi: false
+    options: [[Chrome], [Edge], [Firefox], [Opera], [Safari], [Samsung Internet], [Other], [Unknown]]
+
+  - key: os
+    title: Operating system
+    type: values
+    multi: false
+    options: [[Windows], [iOS], [macOS], [Android], [ChromeOS], [Linux], [Other], [Unknown]]
+
+  - key: device
+    title: Device
+    type: values
+    multi: false
+    options: [[Desktop], [Mobile], [Tablet], [Other], [Unknown]]
+
+  - key: errors
+    title: Session health
+    type: values
+    multi: false
+    options: [["false", All sessions], ["true", Sessions with errors]]
+    value: "false"
+
 widgets: []
 
 tabs:
   - name: Overview
+    variables: [app]
     icon: web
     widgets:
       - type: group
@@ -128,8 +156,33 @@ tabs:
               ROUND((approx_percentile(0.75, percentile_agg(duration)) / 1000000.0)::numeric, 1)::text AS p75_ms,
               replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(page, '"', ''), '\', ''),
                 '.', '[.]'), '+', '[+]'), '*', '[*]'), '(', '[(]'), ')', '[)]'), '$', '[$]'), '|', '[|]'), '{', '[{]'), ':id', '[^/]+') AS rx
-            FROM pages GROUP BY page ORDER BY COUNT(*) DESC LIMIT 20
-          ) AS top ORDER BY n DESC
+            FROM pages GROUP BY page ORDER BY COUNT(*) DESC, page LIMIT 20
+          ) AS top ORDER BY n DESC, page
+
+      - type: heatmap
+        title: Page load distribution
+        description: Every page load in a log-scaled duration bucket, failed loads in red. The P75 hides a slow minority; a second band here shows it.
+        query: |
+          {{browser_kql}} and (name == "documentLoad" or name startswith "Pageview ") and duration > 0 and ("{{var-app}}" == "" or resource.service.name == "{{var-app}}")
+          | summarize count() by bin_auto(timestamp), log_bin(duration), iff(status_code == "ERROR", "error", "ok")
+        unit: ns
+        layout: { w: 12, h: 4 }
+
+      # Ingest places a browser by the address it sent from (OtlpServer.placeRecords); unplaced views are left out.
+      - type: geomap
+        title: Page views by country
+        description: Where real users load pages from, located from their IP address. Shades are log-scaled.
+        query: &by_country |
+          {{browser_kql}} and (name == "documentLoad" or name startswith "Pageview ") and attributes.geo.country.iso_code != null and ("{{var-app}}" == "" or resource.service.name == "{{var-app}}")
+          | summarize count() by attributes.geo.country.iso_code
+          | order by count_ desc
+        unit: views
+        layout: { w: 8, h: 5 }
+
+      - type: top_list
+        title: Top countries
+        query: *by_country
+        layout: { w: 4, h: 5 }
 
       - type: table
         title: Recent sessions
@@ -168,6 +221,7 @@ tabs:
           GROUP BY attributes___session___id ORDER BY MAX(timestamp) DESC LIMIT 50
 
   - name: Web Vitals
+    variables: [app]
     icon: gauge
     widgets:
       - type: table
@@ -233,13 +287,13 @@ tabs:
             LEFT JOIN p75 AS p ON p.vital = t.vital
           )
           SELECT upper(vital) AS vital,
-            CASE WHEN total IS NULL OR (verdict IS NULL AND NOT estimable AND le IS NOT NULL) THEN '—' WHEN value IS NULL THEN '> ' || lo::text
+            CASE WHEN total IS NULL OR (verdict IS NULL AND NOT estimable AND le IS NOT NULL) THEN '—' WHEN value IS NULL THEN '> ' || regexp_replace(lo::text, '\.0$', '')
               ELSE CASE WHEN verdict IS NULL THEN '≈ ' ELSE '' END || CASE WHEN vital = 'cls' THEN ROUND(value::numeric, 3)::text ELSE ROUND(value::numeric)::text || ' ms' END END AS p75,
             CASE WHEN total IS NULL THEN 'rating;info-weak⇒No observations in this window' WHEN verdict = 'Good' THEN 'rating;success-strong⇒Good'
               WHEN verdict = 'Poor' THEN 'rating;error-strong⇒Poor' WHEN verdict = 'Needs improvement' THEN 'rating;warning-strong⇒Needs improvement'
               WHEN NOT estimable THEN 'rating;info-weak⇒Buckets too coarse to rate' WHEN value <= good THEN 'rating;success-weak⇒Likely good'
               WHEN value > poor THEN 'rating;error-weak⇒Likely poor' ELSE 'rating;warning-weak⇒Likely needs improvement' END AS rating,
-            CASE WHEN total IS NULL THEN '' ELSE COALESCE(lo, 0)::text || ' – ' || COALESCE(le::text, '∞') END AS bucket,
+            CASE WHEN total IS NULL THEN '' ELSE regexp_replace(COALESCE(lo, 0)::text, '\.0$', '') || ' – ' || COALESCE(regexp_replace(le::text, '\.0$', ''), '∞') END AS bucket,
             COALESCE(total, 0)::text AS samples,
             about
           FROM rated ORDER BY ord
@@ -324,7 +378,7 @@ tabs:
             FROM cdf WHERE total > 0 AND cum >= 0.75 * total AND cum - n < 0.75 * total
           ), shown AS (
             -- Too coarse to place against the thresholds: wider than twice the needs-improvement band, as in Core Web Vitals.
-            SELECT p.page, p.vital, p.total, CASE WHEN p.le - COALESCE(p.lo, 0) > 2 * (t.poor - t.good) THEN '—' WHEN p.le IS NULL THEN '> ' || p.lo::text
+            SELECT p.page, p.vital, p.total, CASE WHEN p.le - COALESCE(p.lo, 0) > 2 * (t.poor - t.good) THEN '—' WHEN p.le IS NULL THEN '> ' || regexp_replace(p.lo::text, '\.0$', '')
                 WHEN p.vital = 'cls' THEN ROUND(p.value::numeric, 3)::text ELSE ROUND(p.value::numeric)::text || ' ms' END AS value
             FROM p75 AS p JOIN (VALUES ('lcp', 1, 2500.0, 4000.0, 'Largest Contentful Paint: when the main content becomes visible. Good ≤ 2.5 s, poor > 4 s.'),
               ('inp', 2, 200.0, 500.0, 'Interaction to Next Paint: how quickly the page responds to clicks, taps and keys. Good ≤ 200 ms, poor > 500 ms.'),
@@ -335,16 +389,182 @@ tabs:
           )
           SELECT page, MAX(CASE WHEN vital = 'lcp' THEN value END) AS lcp, MAX(CASE WHEN vital = 'inp' THEN value END) AS inp,
             MAX(CASE WHEN vital = 'cls' THEN value END) AS cls, SUM(total)::text AS samples
-          FROM shown GROUP BY page ORDER BY SUM(total) DESC LIMIT 50
+          FROM shown GROUP BY page ORDER BY SUM(total) DESC, page LIMIT 50
+
+  # Fetch and XHR calls the browser made, timed from the user's side ({{client_request_filter}}).
+  - name: Network
+    variables: [app]
+    icon: globe
+    widgets:
+      - type: group
+        title: Requests from the browser
+        description: Fetch and XHR calls timed in the user's browser, so they include the network and any queueing the backend never sees.
+        layout: { w: 12, h: 4 }
+        children:
+          - type: timeseries_stat
+            title: Requests
+            icon: globe
+            query: *app
+            sql: |
+              SELECT extract(epoch from time_bucket('{{rollup_interval}}', timestamp))::integer, 'value', count(*)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}} GROUP BY time_bucket('{{rollup_interval}}', timestamp) ORDER BY time_bucket('{{rollup_interval}}', timestamp) DESC
+            unit: requests
+            summarize_by: sum
+            layout: { w: 3, h: 2 }
+
+          - type: stat
+            title: Failed requests
+            icon: triangle-exclamation
+            description: Responses with a 4xx or 5xx status, or requests that never completed.
+            query: *app
+            sql: |
+              SELECT (100.0 * count(*) FILTER (WHERE attributes___http___response___status_code >= 400 OR status_code = 'ERROR') / NULLIF(count(*), 0))::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}}
+            unit: '%'
+            layout: { w: 3, h: 2 }
+
+          - type: stat
+            title: P75 request duration
+            icon: gauge
+            query: *app
+            sql: |
+              SELECT (approx_percentile(0.75, percentile_agg(duration)) / 1000000)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}} AND duration IS NOT NULL
+            unit: ms
+            layout: { w: 3, h: 2 }
+
+          - type: stat
+            title: P95 request duration
+            icon: gauge
+            query: *app
+            sql: |
+              SELECT (approx_percentile(0.95, percentile_agg(duration)) / 1000000)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}} AND duration IS NOT NULL
+            unit: ms
+            layout: { w: 3, h: 2 }
+
+      - type: timeseries
+        title: Requests by response
+        description: 4xx and 5xx are the server's answer; "No response" is a request the browser gave up on or that was blocked.
+        layout: { w: 6, h: 5 }
+        query: *app
+        sql: |
+          SELECT t, class, count(*)::float FROM (
+            SELECT extract(epoch from time_bucket('{{rollup_interval}}', timestamp))::integer AS t,
+              CASE
+                WHEN attributes___http___response___status_code >= 500 THEN '5xx'
+                WHEN attributes___http___response___status_code >= 400 THEN '4xx'
+                WHEN attributes___http___response___status_code >= 300 THEN '3xx'
+                WHEN attributes___http___response___status_code >= 200 THEN '2xx'
+                ELSE 'No response'
+              END AS class
+            FROM otel_logs_and_spans
+            WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}}
+          ) r GROUP BY t, class ORDER BY t DESC
+
+      - type: heatmap
+        title: Request latency distribution
+        description: Every request in a log-scaled latency bucket over time, failures in red. A second band is usually one slow endpoint or a cold cache.
+        query: |
+          {{browser_kql}} and kind == "client" and duration > 0 and ("{{var-app}}" == "" or resource.service.name == "{{var-app}}")
+          | summarize count() by bin_auto(timestamp), log_bin(duration), iff(status_code == "ERROR", "error", "ok")
+        unit: ns
+        layout: { w: 6, h: 5 }
+
+      - type: table
+        title: Endpoints
+        description: Each API the frontend calls, with ids masked. Sorted by volume; the tail of a busy endpoint hurts more users than a slow rare one.
+        layout: { w: 12, h: 7 }
+        columns:
+          - field: endpoint
+            title: Endpoint
+            link: /p/{{project_id}}/log_explorer?query={{row.kql}}{{time_range}}
+          - field: host
+            title: Host
+          - field: requests
+            title: Requests
+            column_type: number
+            progress: column_percent
+          - field: p75_ms
+            title: P75
+            column_type: duration
+            unit: ms
+          - field: p95_ms
+            title: P95
+            column_type: duration
+            unit: ms
+          - field: failed
+            title: Failed
+            description: Share of requests answered 4xx or 5xx, or that never completed.
+            unit: '%'
+            column_type: number
+          - field: kql
+            title: Explorer query
+            hidden: true
+        query: *app
+        sql: |
+          WITH reqs AS (
+            SELECT COALESCE(attributes___http___request___method, 'GET') AS method,
+              COALESCE(attributes___server___address, '') AS host,
+              COALESCE(NULLIF(regexp_replace(regexp_replace(regexp_replace(
+                  COALESCE(NULLIF(attributes___url___path, ''), regexp_replace(COALESCE(attributes___url___full, ''), '^[A-Za-z][A-Za-z0-9+.-]*://[^/]+', '')),
+                  '[?#].*$', ''), '/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[^/]*', '/:id', 'g'), '/[0-9][^/]*', '/:id', 'g'), ''), '/') AS path,
+              duration,
+              (attributes___http___response___status_code >= 400 OR status_code = 'ERROR') AS failed
+            FROM otel_logs_and_spans
+            WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{client_request_filter}} AND duration IS NOT NULL
+          )
+          SELECT method || ' ' || path AS endpoint, host, n::text AS requests, p75_ms, p95_ms, failed,
+            'kind == "client" and attributes.http.request.method == "' || method || '" and attributes.url.path matches regex "^' || rx || '$"' AS kql
+          FROM (
+            SELECT method, host, path, COUNT(*) AS n,
+              ROUND((approx_percentile(0.75, percentile_agg(duration)) / 1000000.0)::numeric, 1)::text AS p75_ms,
+              ROUND((approx_percentile(0.95, percentile_agg(duration)) / 1000000.0)::numeric, 1)::text AS p95_ms,
+              ROUND(100.0 * COUNT(*) FILTER (WHERE failed) / COUNT(*), 1)::text AS failed,
+              replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(path, '"', ''), '\', ''),
+                '.', '[.]'), '+', '[+]'), '*', '[*]'), '(', '[(]'), ')', '[)]'), '$', '[$]'), '|', '[|]'), '{', '[{]'), ':id', '[^/]+') AS rx
+            FROM reqs GROUP BY method, host, path ORDER BY COUNT(*) DESC LIMIT 25
+          ) AS top ORDER BY n DESC
+
+      - type: table
+        title: Slowest static assets
+        description: Scripts, styles, images and fonts the page loaded, slowest first. Each was fetched before the page could finish rendering.
+        layout: { w: 12, h: 6 }
+        columns:
+          - field: asset
+            title: Asset
+          - field: loads
+            title: Loads
+            column_type: number
+          - field: p75_ms
+            title: P75
+            column_type: duration
+            unit: ms
+            progress: column_percent
+          - field: p95_ms
+            title: P95
+            column_type: duration
+            unit: ms
+        query: *app
+        sql: |
+          SELECT asset, COUNT(*)::text AS loads,
+            ROUND((approx_percentile(0.75, percentile_agg(duration)) / 1000000.0)::numeric, 1)::text AS p75_ms,
+            ROUND((approx_percentile(0.95, percentile_agg(duration)) / 1000000.0)::numeric, 1)::text AS p95_ms
+          FROM (
+            SELECT regexp_replace(regexp_replace(COALESCE(attributes___url___full, ''), '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[?#].*$', '') AS asset, duration
+            FROM otel_logs_and_spans
+            WHERE {{query_ast_filters}} AND {{browser_filter}} AND name = 'resourceFetch' AND duration IS NOT NULL
+          ) a
+          -- A file extension the replacement strips: regexp_replace is the regex both stores share.
+          WHERE regexp_replace(asset, '[.](js|mjs|css|png|jpe?g|gif|svg|webp|avif|woff2?|ttf|ico)$', '') <> asset
+          GROUP BY asset ORDER BY approx_percentile(0.75, percentile_agg(duration)) DESC LIMIT 20
 
   - name: Errors
+    variables: [app, browser, os, device, errors]
     icon: triangle-exclamation
     widgets:
       - type: timeseries_stat
         title: Browser error volume
         icon: triangle-exclamation
         query: *app
-        sql: *browser_error_series
+        sql: |
+          SELECT extract(epoch from time_bucket('{{rollup_interval}}', timestamp))::integer, 'value', count(*)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}} AND {{audience_filter}} GROUP BY time_bucket('{{rollup_interval}}', timestamp) ORDER BY time_bucket('{{rollup_interval}}', timestamp) DESC
         unit: errors
         summarize_by: sum
         series_intent: error
@@ -355,7 +575,7 @@ tabs:
         icon: users
         query: *app
         sql: |
-          SELECT COUNT(DISTINCT attributes___session___id)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}}
+          SELECT COUNT(DISTINCT attributes___session___id)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}} AND {{audience_filter}}
         unit: sessions
         layout: { w: 4, h: 3 }
 
@@ -364,7 +584,7 @@ tabs:
         icon: user
         query: *app
         sql: |
-          SELECT COUNT(DISTINCT COALESCE(attributes___user___id, attributes___user___email))::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}}
+          SELECT COUNT(DISTINCT COALESCE(attributes___user___id, attributes___user___email))::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}} AND {{audience_filter}}
         unit: users
         layout: { w: 4, h: 3 }
 
@@ -401,50 +621,178 @@ tabs:
               LEFT(regexp_replace(COALESCE(NULLIF(attributes___exception___message, ''), NULLIF(status_message, ''), name, 'No error message'), '[0-9a-fA-F-]{8,}|[0-9]+', '<n>', 'g'), 300) AS message,
               MIN(name) AS span_name, COUNT(*) AS n, COUNT(DISTINCT attributes___session___id)::text AS sessions, MAX(timestamp)::text AS last_seen
             FROM otel_logs_and_spans
-            WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}}
+            WHERE {{query_ast_filters}} AND {{browser_filter}} AND {{error_filter}} AND {{audience_filter}}
             GROUP BY 1, 2, 3 ORDER BY COUNT(*) DESC LIMIT 50
           ) AS groups ORDER BY n DESC
 
-  # User-agent families, coarse on purpose. Arm order matters: Edge and Opera embed "Chrome",
-  # Chrome embeds "Safari", iOS says "like Mac OS X", Android embeds "Linux".
   - name: Audience
+    variables: [app, browser, os, device, errors]
     icon: users
     widgets:
+      - type: group
+        title: Audience in this window
+        description: Each session counts once. Unknown means no user agent was supplied; identified users exclude anonymous sessions.
+        layout: { w: 12, h: 3 }
+        children:
+          - type: stat
+            title: Audience sessions
+            query: *app
+            sql: "{{audience_sessions}} SELECT COUNT(*)::float FROM audience_sessions"
+            unit: sessions
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Identified audience users
+            query: *app
+            sql: "{{audience_sessions}} SELECT COUNT(DISTINCT COALESCE('id:' || user_id, 'email:' || email))::float FROM audience_sessions"
+            unit: users
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Sessions with errors
+            query: *app
+            sql: "{{audience_sessions}} SELECT COALESCE(SUM(errored), 0)::float FROM audience_sessions"
+            unit: sessions
+            series_intent: error
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Session error rate
+            description: Sessions with at least one browser error divided by all sessions in the selected audience.
+            query: *app
+            sql: "{{audience_sessions}} SELECT (100.0 * SUM(errored) / NULLIF(COUNT(*), 0))::float FROM audience_sessions"
+            unit: '%'
+            series_intent: error
+            layout: { w: 3, h: 2 }
+
       - type: table
-        title: Browsers, systems and devices
-        description: Sessions per user-agent family; errored counts sessions with at least one browser error.
-        layout: { w: 12, h: 7 }
+        title: Browsers
+        description: Select a row to filter this audience. Share is within the current filters; error rate is within each group.
+        layout: { x: 0, w: 4, h: 5, min_width: 500 }
+        on_row_click:
+          set_variable: browser
+          navigate_to_tab: Audience
         columns:
-          - field: dimension
-            title: Dimension
           - field: name
-            title: Name
+            title: Browser
           - field: sessions
             title: Sessions
             column_type: number
-            progress: column_percent
-          - field: errored
-            title: Errored
+          - field: share
+            title: Share
+            unit: '%'
+            column_type: number
+          - field: affected
+            title: Affected
             description: Sessions with at least one browser error.
+            column_type: number
+          - field: error_rate
+            title: Error rate
+            unit: '%'
             column_type: number
         query: *app
         sql: |
-          WITH sessions AS (
-            SELECT COALESCE(NULLIF(attributes___user_agent___original, ''), resource___user_agent___original) AS ua, attributes___session___id AS session,
-              MAX(CASE WHEN {{error_filter}} THEN 1 ELSE 0 END) AS errored
-            FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{browser_filter}}
-            GROUP BY 1, 2
-          ), families AS (
-            SELECT session, errored,
-              CASE WHEN ua LIKE '%Edg/%' OR ua LIKE '%Edge/%' THEN 'Edge' WHEN ua LIKE '%OPR/%' OR ua LIKE '%Opera%' THEN 'Opera' WHEN ua LIKE '%SamsungBrowser%' THEN 'Samsung Internet'
-                WHEN ua LIKE '%Firefox/%' THEN 'Firefox' WHEN ua LIKE '%Chrome/%' OR ua LIKE '%CriOS/%' THEN 'Chrome' WHEN ua LIKE '%Safari/%' THEN 'Safari' ELSE 'Other' END AS browser,
-              CASE WHEN ua LIKE '%Windows%' THEN 'Windows' WHEN ua LIKE '%iPhone%' OR ua LIKE '%iPad%' OR ua LIKE '%iPod%' THEN 'iOS' WHEN ua LIKE '%Mac OS X%' OR ua LIKE '%Macintosh%' THEN 'macOS'
-                WHEN ua LIKE '%Android%' THEN 'Android' WHEN ua LIKE '%CrOS%' THEN 'ChromeOS' WHEN ua LIKE '%Linux%' OR ua LIKE '%X11%' THEN 'Linux' ELSE 'Other' END AS os,
-              CASE WHEN ua LIKE '%iPad%' OR (ua LIKE '%Android%' AND ua NOT LIKE '%Mobile%') THEN 'Tablet' WHEN ua LIKE '%Mobile%' OR ua LIKE '%iPhone%' THEN 'Mobile' ELSE 'Desktop' END AS device
-            FROM sessions WHERE ua IS NOT NULL
-          ), counted AS (
-            SELECT 1 AS d, 'Browser' AS dimension, browser AS name, COUNT(DISTINCT session) AS n, SUM(errored) AS errored FROM families GROUP BY browser
-            UNION ALL SELECT 2, 'Operating system', os, COUNT(DISTINCT session), SUM(errored) FROM families GROUP BY os
-            UNION ALL SELECT 3, 'Device', device, COUNT(DISTINCT session), SUM(errored) FROM families GROUP BY device
-          )
-          SELECT dimension, name, n::text AS sessions, errored::text AS errored FROM counted ORDER BY d, n DESC
+          {{audience_sessions}}
+          SELECT browser AS name, COUNT(*)::text AS sessions,
+            ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0), 1)::text AS share,
+            SUM(errored)::text AS affected,
+            ROUND(100.0 * SUM(errored) / NULLIF(COUNT(*), 0), 1)::text AS error_rate
+          FROM audience_sessions GROUP BY browser ORDER BY COUNT(*) DESC, browser
+
+      - type: table
+        title: Operating systems
+        description: Select a row to filter this audience. Share is within the current filters; error rate is within each group.
+        layout: { x: 4, w: 4, h: 5, min_width: 500 }
+        on_row_click:
+          set_variable: os
+          navigate_to_tab: Audience
+        columns:
+          - field: name
+            title: Operating system
+          - field: sessions
+            title: Sessions
+            column_type: number
+          - field: share
+            title: Share
+            unit: '%'
+            column_type: number
+          - field: affected
+            title: Affected
+            description: Sessions with at least one browser error.
+            column_type: number
+          - field: error_rate
+            title: Error rate
+            unit: '%'
+            column_type: number
+        query: *app
+        sql: |
+          {{audience_sessions}}
+          SELECT os AS name, COUNT(*)::text AS sessions,
+            ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0), 1)::text AS share,
+            SUM(errored)::text AS affected,
+            ROUND(100.0 * SUM(errored) / NULLIF(COUNT(*), 0), 1)::text AS error_rate
+          FROM audience_sessions GROUP BY os ORDER BY COUNT(*) DESC, os
+
+      - type: table
+        title: Devices
+        description: Select a row to filter this audience. Share is within the current filters; error rate is within each group.
+        layout: { x: 8, w: 4, h: 5, min_width: 500 }
+        on_row_click:
+          set_variable: device
+          navigate_to_tab: Audience
+        columns:
+          - field: name
+            title: Device
+          - field: sessions
+            title: Sessions
+            column_type: number
+          - field: share
+            title: Share
+            unit: '%'
+            column_type: number
+          - field: affected
+            title: Affected
+            description: Sessions with at least one browser error.
+            column_type: number
+          - field: error_rate
+            title: Error rate
+            unit: '%'
+            column_type: number
+        query: *app
+        sql: |
+          {{audience_sessions}}
+          SELECT device AS name, COUNT(*)::text AS sessions,
+            ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0), 1)::text AS share,
+            SUM(errored)::text AS affected,
+            ROUND(100.0 * SUM(errored) / NULLIF(COUNT(*), 0), 1)::text AS error_rate
+          FROM audience_sessions GROUP BY device ORDER BY COUNT(*) DESC, device
+
+      - type: table
+        title: Identified users
+        description: Search all identified users in this audience by name, email or id. Shows up to 200 matches, most recently active first.
+        searchable: true
+        layout: { w: 12, h: 7 }
+        columns:
+          - field: user
+            title: User
+            link: /p/{{project_id}}/log_explorer?viz_type=sessions&query={{row.kql}}{{time_range}}
+          - field: sessions
+            title: Sessions
+            column_type: number
+          - field: affected
+            title: Affected sessions
+            column_type: number
+          - field: last_seen
+            title: Last seen
+          - field: kql
+            title: Session query
+            hidden: true
+        query: *app
+        sql: |
+          {{audience_sessions}}
+          SELECT COALESCE(MAX(email), MAX(full_name), MAX(user_id)) AS "user", COUNT(*)::text AS sessions,
+            SUM(errored)::text AS affected, MAX(last_seen)::text AS last_seen,
+            '{{browser_kql}}' || CASE WHEN {{audience_kql_literal}} = '' THEN '' ELSE ' and ' || {{audience_kql_literal}} END ||
+              CASE WHEN MAX(user_id) IS NOT NULL THEN ' and attributes.user.id == "' || replace(replace(MAX(user_id), '\', '\\'), '"', '\"') || '"'
+                ELSE ' and attributes.user.email == "' || replace(replace(MAX(email), '\', '\\'), '"', '\"') || '"' END AS kql
+          FROM audience_sessions WHERE user_id IS NOT NULL OR email IS NOT NULL
+          GROUP BY COALESCE('id:' || user_id, 'email:' || email)
+          HAVING {{table_search}} = '' OR strpos(lower(COALESCE(MAX(email), '') || ' ' || COALESCE(MAX(full_name), '') || ' ' || COALESCE(MAX(user_id), '')), lower({{table_search}})) > 0
+          ORDER BY 4 DESC LIMIT 200

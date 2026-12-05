@@ -6,11 +6,13 @@
 -- hasql. Those instances stay in 'Pkg.DeriveUtils', which re-exports this
 -- module so no call site has to care.
 module Pkg.Deriving (
+  UUIDId (..),
   CamelSchema (..),
   JsonValueSchema (..),
   KnownMaybeSymbol (..),
   SnakeSchema (..),
   WrappedEnumSC (..),
+  constructorName,
   decodeEnumSC,
   encodeEnumSC,
   escapeRegex,
@@ -32,13 +34,29 @@ import Data.Text.Lazy qualified as TL
 import Data.Time (UTCTime, ZonedTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
-import GHC.Generics (Rep)
+import GHC.Generics (C, Constructor (conName), D, M1 (..), Rep, from, (:+:) (..))
+import GHC.Records (HasField (getField))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
+import Language.Haskell.TH.Syntax qualified as TH
 import Relude
 import Relude.Unsafe qualified as Unsafe
 import System.Envy (Var (..))
 import Text.Casing (fromSnake, quietSnake, toPascal)
-import Web.HttpApiData (FromHttpApiData (..))
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
+
+
+-- | A typed identifier shared by native workers, CLI and server.
+newtype UUIDId (name :: Symbol) = UUIDId {unUUIDId :: UUID.UUID}
+  deriving stock (Generic, Read, Show, TH.Lift)
+  deriving newtype (AE.FromJSON, AE.ToJSON, Default, Eq, FromHttpApiData, Hashable, NFData, Ord, ToHttpApiData, ToParamSchema, ToSchema)
+
+
+instance HasField "toText" (UUIDId name) Text where
+  getField = UUID.toText . unUUIDId
+
+
+instance HasField "unwrap" (UUIDId name) UUID.UUID where
+  getField = coerce
 
 
 -- | DerivingVia wrapper for snake-case-stringified enums.
@@ -83,6 +101,44 @@ splitQualType qn = case T.break (== '.') qn of
   _ -> (Nothing, qn)
 
 
+-- | Constructor name, including for constructors with fields (which 'encodeEnumSC''s 'show' would print).
+--
+-- >>> constructorName (Just 'x')
+-- "Just"
+constructorName :: (GConstructorName (Rep a), Generic a) => a -> String
+constructorName = gconstructorName . from
+
+
+type GConstructorName :: (Type -> Type) -> Constraint
+class GConstructorName f where
+  gconstructorName :: f p -> String
+
+
+instance GConstructorName f => GConstructorName (M1 D d f) where
+  gconstructorName (M1 x) = gconstructorName x
+
+
+instance (GConstructorName f, GConstructorName g) => GConstructorName (f :+: g) where
+  gconstructorName = \case
+    L1 x -> gconstructorName x
+    R1 x -> gconstructorName x
+
+
+instance Constructor c => GConstructorName (M1 C c f) where
+  gconstructorName = conName
+
+
+-- | Strip @prefix@ and snake_case a constructor name; 'decodeEnumSC' is its
+-- case-insensitive inverse.
+--
+-- >>> import Relude
+-- >>> data Sample = SAlpha | SBetaGamma deriving stock (Bounded, Enum, Eq, Read, Show)
+-- >>> all (\x -> decodeEnumSC @"S" (encodeEnumSC @"S" x) == Just x) ([minBound .. maxBound] :: [Sample])
+-- True
+-- >>> map (encodeEnumSC @"S") ([minBound .. maxBound] :: [Sample])
+-- ["alpha","beta_gamma"]
+-- >>> (decodeEnumSC @"S" @Sample "ALPHA", decodeEnumSC @"S" @Sample "unknown")
+-- (Just SAlpha,Nothing)
 encodeEnumSC :: forall prefix a. (KnownSymbol prefix, Show a) => a -> String
 encodeEnumSC = quietSnake . fromString . drop (length $ symbolVal (Proxy @prefix)) . show
 
@@ -105,7 +161,11 @@ instance (KnownSymbol prefix, Read a, Show a) => AE.FromJSON (WrappedEnumSC qual
 
 
 instance (KnownSymbol prefix, Read a, Show a) => FromHttpApiData (WrappedEnumSC qualType prefix a) where
-  parseUrlPiece t = maybe (Left $ "Invalid " <> fromString (symbolVal (Proxy @prefix)) <> " value: " <> t) (Right . WrappedEnumSC) $ decodeEnumSC @prefix (toString @Text t)
+  parseUrlPiece t = maybe (Left $ "Invalid value: " <> t) (Right . WrappedEnumSC) $ decodeEnumSC @prefix (toString @Text t)
+
+
+instance (KnownSymbol prefix, Show a) => ToHttpApiData (WrappedEnumSC qualType prefix a) where
+  toUrlPiece (WrappedEnumSC a) = toText $ encodeEnumSC @prefix a
 
 
 -- | envy env-var (de)serialization. 'decodeEnumSC' normalizes case via
@@ -163,6 +223,11 @@ instance Typeable a => ToSchema (JsonValueSchema a) where
 
 -- | Backslash-escape POSIX-regex metacharacters so a literal substring can be
 -- embedded safely in a regex pattern.
+--
+-- >>> escapeRegex "a.b[0]+(c|d)?^$*\\{1}"
+-- "a\\.b\\[0\\]\\+\\(c\\|d\\)\\?\\^\\$\\*\\\\\\{1\\}"
+-- >>> escapeRegex "plain_text-123"
+-- "plain_text-123"
 escapeRegex :: Text -> Text
 escapeRegex = T.concatMap \c -> if c `elem` (".^$*+?()[]{}|\\" :: [Char]) then "\\" <> one c else one c
 

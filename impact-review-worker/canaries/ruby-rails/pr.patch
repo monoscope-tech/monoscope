@@ -1,0 +1,12 @@
+diff --git a/config.ru b/config.ru
+--- a/config.ru
++++ b/config.ru
+@@ -19,7 +19,7 @@
+   def show
+     session = Session.find_by(id: cookies[:sid].to_s)
+     return redirect_to "/login" unless session
+-    render html: "<title>Canary</title><main style=\"width:600px\"><h1>Orders</h1><p>Signed in as #{ERB::Util.h(session.name)}</p></main>".html_safe
++    render html: "<title>Canary</title><main style=\"width:600px\"><h1>Recent orders</h1><p>Signed in as #{ERB::Util.h(session.name)}</p></main>".html_safe
+   end
+ 
+   def login = render(html: "<title>Sign in</title><main><h1>Sign in</h1></main>".html_safe)

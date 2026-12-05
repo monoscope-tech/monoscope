@@ -61,6 +61,7 @@ common warnings
     OverloadedLabels
     OverloadedRecordDot
     OverloadedStrings
+    PackageImports
     PatternSynonyms
     QuasiQuotes
     RecordWildCards
@@ -76,17 +77,33 @@ library
     Data.Effectful.Wreq
     Models.Telemetry.Schema
     Pages.Charts.Types
+    Data.Effectful.AgentWorkspace
+    Data.Effectful.AgentWorkspace.Guest
     Pkg.CLIFormat
     Pkg.Deriving
+    Pkg.Duration
+    Pkg.GitCommand
+    Pkg.MonitorConfig
     Pkg.Parser.Eval
     Pkg.Parser.Expr
     Pkg.Parser.Stats
+    Web.Operations
     Web.Wire
 
   build-depends:
     , aeson
     , base                  >=4.7 && <5
+    , cryptonite
+    , conduit
+    , http-client-tls
+    , minio-hs
+    , network-uri
+    , filelock
+    , temporary
+    , typed-process
+    , unix
     , bytestring
+    , base64
     , case-insensitive
     , containers
     , data-default
@@ -110,6 +127,7 @@ library
     , scientific
     , template-haskell
     , text
+    , text-metrics
     , casing
     , text-builder-linear
     , text-display
@@ -119,3 +137,4 @@ library
     , uuid
     , vector
     , wreq
+    , yaml

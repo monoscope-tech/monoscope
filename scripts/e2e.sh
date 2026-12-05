@@ -33,12 +33,23 @@ fi
 psql -h "$PGHOST" -p "$PGPORT" -U postgres -tAc 'SELECT 1' >/dev/null || {
   echo "No postgres on $PGHOST:$PGPORT. Start it with: make timescaledb-docker" >&2; exit 1; }
 
+# The e2e server keeps the real clock, so a skewed postgres fails every spec comparing a DB timestamp
+# with it (a sync lease's expires_at, say) as if the feature were broken.
+skew=$(psql -h "$PGHOST" -p "$PGPORT" -U postgres -tAc "SELECT abs(extract(epoch FROM now()) - $(date +%s))::int")
+[ "$skew" -lt 300 ] || {
+  echo "postgres on $PGHOST:$PGPORT is ${skew}s off this machine's clock (faketime?). Point E2E_PGPORT at a real-clock postgres." >&2; exit 1; }
+
 psql -h "$PGHOST" -p "$PGPORT" -U postgres -tAc \
   "SELECT 1 FROM pg_database WHERE datname='$DB'" | grep -q 1 ||
   psql -h "$PGHOST" -p "$PGPORT" -U postgres -q -c "CREATE DATABASE \"$DB\""
 
 BIN=${E2E_SERVER_BIN:-$(cabal list-bin monoscope-server 2>/dev/null || true)}
 [ -x "$BIN" ] || { echo "monoscope-server not built. Run: cabal build monoscope-server" >&2; exit 1; }
+# Nothing here rebuilds the server, so a binary older than the source silently tests old
+# code. An explicit E2E_SERVER_BIN is taken as-is.
+if [ -z "${E2E_SERVER_BIN:-}" ] && stale=$(find "$ROOT/src" "$ROOT/app" "$ROOT/shared/src" -name '*.hs' -newer "$BIN" -print -quit 2>/dev/null) && [ -n "$stale" ]; then
+  echo "monoscope-server is older than $stale. Run: cabal build monoscope-server" >&2; exit 1
+fi
 
 # The server's working directory. Built from .env.example so no real credential is ever
 # copied here; the overrides below are what make it an e2e box rather than a dev one.
@@ -59,6 +70,8 @@ ln -s "$ROOT/static" "$RUNDIR/static"
   echo "ENABLE_PUBSUB_SERVICE=False"
   echo "ENABLE_BACKGROUND_JOBS=False"
   echo "MIGRATE_AND_INITIALIZE_ON_START=True" # builds the schema, and migration 0001
+  # Charts read TimeFusion whatever the read flag says; point them at CI's real one when it is up.
+  [ -z "${TIMEFUSION_PG_TEST_URL:-}" ] || echo "TIMEFUSION_PG_URL=$TIMEFUSION_PG_TEST_URL"
 } > "$RUNDIR/.env"                            # seeds the demo project the specs use
 
 echo "starting monoscope-server on :$PORT against $DB"

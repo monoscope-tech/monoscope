@@ -60,12 +60,12 @@ const unadopted = (page: Page) =>
 
 async function openDashboard(page: Page, title: string) {
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
-  const link = page.locator(`a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: title });
+  const link = page.locator(`#main-content a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: title });
   if ((await link.count()) === 0) {
-    await page.locator('label[for="newDashboardMdl"]').first().click();
+    await page.locator('#newDashboardMdl-trigger').first().click();
     await page.getByText("Blank dashboard").click();
-    await page.locator('input[name="title"]').fill(title);
-    await page.getByRole("button", { name: "Create" }).click();
+    await page.locator('input[name="title"]').first().fill(title);
+    await page.getByRole("button", { name: "Create" }).first().click();
     await page.waitForURL(/\/dashboards\/[0-9a-f-]{36}/i, { timeout: 60000 });
   } else {
     await link.first().click();

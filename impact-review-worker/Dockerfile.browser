@@ -1,0 +1,68 @@
+# The review guest: the same stack-neutral toolchains for every repository, Monoscope's included.
+# GHC/cabal, Rust, Go, Node 24 with corepack, Python with uv and poetry, the native libraries common
+# packages build against, mise for whatever else a repository pins, and the proof kit at /opt/proof-kit.
+# Nothing here knows a repository: services (Postgres, MySQL, …) install on demand through
+# `proof-service`, and prepare.sh builds each checkout from its own lockfiles.
+ARG DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps:latest
+FROM ${DEPS_IMAGE} AS cabal-store
+FROM node:24-bookworm-slim AS node
+FROM golang:1.24-bookworm AS go
+
+FROM haskell:9.12.2
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends bash git ripgrep ca-certificates asciinema curl udhcpc xz-utils unzip fonts-liberation fonts-noto-color-emoji \
+    build-essential pkg-config protobuf-compiler postgresql-client default-mysql-client python3 python3-dev python3-venv python3-pip \
+    libssl-dev libffi-dev libpq-dev default-libmysqlclient-dev libsqlite3-dev libxml2-dev libxslt1-dev libyaml-dev libreadline-dev zlib1g-dev \
+    libvips-dev libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
+    librdkafka-dev libsnappy-dev libgrpc-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev \
+  && rm -rf /var/lib/apt/lists/*
+# A seed cabal store: GHC 9.12.2's compiled Hackage packages from CI's dependency image. Store entries
+# are keyed by package, version and flags, so any repository on this compiler reuses each one its plan
+# picks and builds the rest from Hackage; nothing in the guest refers to the project it came from.
+COPY --from=cabal-store /root/.cabal /root/.cabal
+COPY --from=go /usr/local/go /usr/local/go
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+# Commands run with a reset environment (PATH=/usr/local/bin:/bin:/usr/bin), so toolchains link there.
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
+  && ln -s /opt/ghc/*/bin/* /opt/cabal/*/bin/* /usr/local/go/bin/* /opt/rustup/toolchains/*/bin/* /usr/local/bin/ 2>/dev/null; ls /usr/local/bin/ghc /usr/local/bin/cabal /usr/local/bin/cargo /usr/local/bin/go
+# Rust repositories commonly test with nextest; agents reach for `cargo nextest` first.
+RUN curl -fsSL https://get.nexte.st/latest/linux | tar -xz -C /usr/local/bin cargo-nextest && cargo nextest --version
+COPY --from=node /usr/local/bin/node /usr/local/bin/
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+# pnpm and yarn come from corepack at the version a repository's packageManager names; without a
+# terminal, corepack's download prompt would wait forever.
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+  && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+  && for tool in pnpm pnpx yarn yarnpkg; do printf '#!/bin/sh\nCOREPACK_ENABLE_DOWNLOAD_PROMPT=0 exec corepack %s "$@"\n' "$tool" > /usr/local/bin/$tool && chmod 755 /usr/local/bin/$tool; done
+RUN pip install --no-cache-dir --break-system-packages uv==0.13.12 poetry==2.5.2 && uv --version && poetry --version
+# mise installs what a repository pins (.tool-versions, mise.toml, .nvmrc, .python-version, …) and the
+# services proof-service starts, into the agent's home, which workspace checkpoints keep.
+RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.12.2 MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+  && mkdir -p /etc/mise && printf '%s\n' '[settings]' 'yes = true' 'trusted_config_paths = ["/workspace"]' \
+    'idiomatic_version_file_enable_tools = ["node", "python", "ruby", "go", "java"]' > /etc/mise/config.toml && mise --version
+
+# The proof kit runs on the guest's Node by absolute path, with its own node_modules and Chromium, so a
+# repository's pinned Node or packages never reach it.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/proof-kit/browsers
+COPY proof-kit /opt/proof-kit
+RUN cd /opt/proof-kit && npm ci --omit=dev --no-audit --no-fund && npx playwright install --with-deps chromium \
+  && for bin in browser service stub; do printf '#!/bin/sh\nexec /usr/local/bin/node /opt/proof-kit/%s.mjs "$@"\n' $bin > /usr/local/bin/proof-$bin && chmod 755 /usr/local/bin/proof-$bin; done \
+  && rm -rf /opt/proof-kit/test /root/.npm /var/lib/apt/lists/* && chmod -R a+rX /opt/proof-kit
+# Setups saved before the kit import playwright from the checkout or /tmp; Node's resolution walks up
+# to /node_modules, which exposes the kit's Playwright and so matches its browsers.
+RUN mkdir /node_modules && ln -s /opt/proof-kit/node_modules/playwright /opt/proof-kit/node_modules/playwright-core /node_modules/
+# Headless Chromium hints fonts in full by default, which spaces glyphs unevenly ("Surve ys") in every
+# screenshot; old setups launch the browser themselves, so the flag lives in a wrapper around each binary.
+RUN for b in /opt/proof-kit/browsers/chromium-*/chrome-linux64/chrome /opt/proof-kit/browsers/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do \
+  mv "$b" "$b.real" && printf '#!/bin/sh\nexec "$0.real" --font-render-hinting=none "$@"\n' > "$b" && chmod 755 "$b"; done
+
+# The agent owns the package index: `cabal update` rewrites it, and dependencies outside the seed
+# store come from Hackage (a root-owned index failed the update, and downloads fell back to a dead mirror).
+RUN useradd --create-home --uid 1000 --user-group --shell /bin/bash review-agent \
+  && install -d -o review-agent -g review-agent /home/review-agent/.cache && ln -s /opt/proof-kit/browsers /home/review-agent/.cache/ms-playwright \
+  && chmod o+x /root && find /root/.cabal -type d -exec chown review-agent:review-agent {} + \
+  && find /root/.cabal/store -path '*/package.db/*' -type f -exec chown review-agent:review-agent {} + && ln -s /root/.cabal /home/review-agent/.cabal \
+  && mkdir -p /root/.cabal/logs && chown -R review-agent:review-agent /root/.cabal/logs /root/.cabal/packages \
+  && printf '\nprogram-default-options\n  ghc-options: -j\n' >> /root/.cabal/config
+# Proof setups rebuild the PR's changed modules; GHC compiles a package's modules one at a time unless told
+# otherwise. -j is left out of cabal's build hash, so prepared workspaces stay warm (Talstack: 344 s → 194 s).

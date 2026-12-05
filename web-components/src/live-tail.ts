@@ -10,6 +10,7 @@
 import '@lit-labs/virtualizer';
 import { LitElement, html, nothing, PropertyValues, TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
+import { guard } from 'lit/directives/guard.js';
 import { faSprite_ } from './assets';
 import { LiveStream, LiveState } from './live-stream';
 import { atBottom, classifyLevel, getStyleClass, parseSummaryElement, type LevelSeverity } from './log-list-utils';
@@ -30,15 +31,37 @@ type LiveRow = {
   truncated: boolean;
 };
 
-type PreparedRow = LiveRow & {
+// Parity is fixed on arrival so evicting the oldest rows cannot restripe every mounted one.
+type ArrivedRow = LiveRow & { odd: boolean };
+
+type PreparedRow = ArrivedRow & {
   displayFields: Record<string, FieldValue>;
   parsedBody: JsonValue | null;
   bodyPrefix: string;
   bodyFields: Array<[string, FieldValue]>;
 };
 
+type LoadingDetail = { kind: 'loading'; row: PreparedRow; controller: AbortController };
+type DetailState =
+  | { kind: 'closed' }
+  | LoadingDetail
+  | { kind: 'ready'; row: PreparedRow; record: Record<string, JsonValue> }
+  | { kind: 'preview' | 'unavailable'; row: PreparedRow };
+type CopyState =
+  | { kind: 'idle' }
+  | { kind: 'writing'; detail: Exclude<DetailState, { kind: 'closed' }> }
+  | { kind: 'copied'; timer: number };
+type AiSearchState =
+  | { kind: 'closed' }
+  | { kind: 'editing'; error: string }
+  | { kind: 'request'; controller: AbortController }
+  | { kind: 'applying'; query: string };
+
 const MAX_ROWS = 1000;
 const MAX_MOUNTED_ROWS = 100;
+// The server drains every 250ms; publishing faster re-renders the list once per 100-row frame.
+const PUBLISH_MS = 250;
+const MAX_FIELD_OPTIONS = 200;
 const DEFAULT_FIELDS: Record<string, string[]> = {
   logs: ['level', 'body'],
   spans: ['summary'],
@@ -63,6 +86,14 @@ const STATE_LABEL: Record<LiveState, string> = {
 
 const displayFieldName = (name: string): string => name.replaceAll('___', '.');
 
+// The pin index is clamped to the last row on every reflow, so it follows appends and holds
+// the bottom while rows remeasure; the virtualizer drops it on a reader's scroll.
+const PIN_TO_END = { pin: { index: Number.MAX_SAFE_INTEGER, block: 'end' as const } };
+const UNPINNED = {};
+const isVirtualized = (list: HTMLElement) => list.tagName === 'LIT-VIRTUALIZER';
+
+const rowKey = (row: ArrivedRow) => `${row.id}:${row.timestamp}`;
+
 const formatValue = (value: FieldValue): string => {
   if (value === undefined) return '—';
   if (typeof value === 'string') return JSON.stringify(value);
@@ -82,18 +113,24 @@ const findJson = (body: string): { value: JsonValue | null; prefix: string } => 
   return { value: null, prefix: '' };
 };
 
-const flattenJson = (value: JsonValue, prefix: string, out: Record<string, FieldValue>, depth = 0): Record<string, FieldValue> => {
-  if (Object.keys(out).length >= 100) return out;
-  if (value !== null && !Array.isArray(value) && typeof value === 'object' && depth < 5) {
-    for (const [key, child] of Object.entries(value)) flattenJson(child, prefix ? `${prefix}.${key}` : key, out, depth + 1);
-  } else {
-    out[prefix] = value;
-  }
+const isObject = (value: JsonValue | null): value is { [key: string]: JsonValue } =>
+  value !== null && !Array.isArray(value) && typeof value === 'object';
+
+const flattenJson = (value: JsonValue): Record<string, FieldValue> => {
+  const out: Record<string, FieldValue> = {};
+  let room = 100;
+  const walk = (node: JsonValue, path: string, depth: number) => {
+    if (!isObject(node) || depth >= 5) {
+      if (room-- > 0) out[path] = node;
+    } else for (const [key, child] of Object.entries(node)) if (room > 0) walk(child, path ? `${path}.${key}` : key, depth + 1);
+  };
+  walk(value, '', 0);
   return out;
 };
 
-const prepareRow = (row: LiveRow): PreparedRow => {
+const prepareRow = (row: ArrivedRow): PreparedRow => {
   const { value: parsedBody, prefix: bodyPrefix } = findJson(row.body);
+  const bodyFields = isObject(parsedBody) ? Object.entries(flattenJson(parsedBody)) : [];
   const displayFields: Record<string, FieldValue> = {
     timestamp: row.timestamp,
     level: row.level ?? undefined,
@@ -104,11 +141,8 @@ const prepareRow = (row: LiveRow): PreparedRow => {
     body: row.body,
     ...(row.fields ?? {}),
   };
-  if (parsedBody !== null) flattenJson(parsedBody, 'body', displayFields);
-  const bodyFields =
-    parsedBody !== null && !Array.isArray(parsedBody) && typeof parsedBody === 'object'
-      ? Object.entries(flattenJson(parsedBody, '', {}))
-      : [];
+  if (parsedBody !== null && !isObject(parsedBody)) displayFields.body = parsedBody;
+  for (const [key, value] of bodyFields) displayFields[`body.${key}`] = value;
   return { ...row, displayFields, parsedBody, bodyPrefix, bodyFields };
 };
 
@@ -179,7 +213,7 @@ const logBodyTemplate = (row: PreparedRow): TemplateResult => {
   if (row.body.length > BODY_PREVIEW_CHARS)
     return html`<span class="min-w-0 whitespace-pre-wrap break-words text-textStrong">${row.body.slice(0, BODY_PREVIEW_CHARS)}</span
       ><span class="text-textWeak">…</span>${truncated}`;
-  if (row.parsedBody !== null && !Array.isArray(row.parsedBody) && typeof row.parsedBody === 'object') {
+  if (isObject(row.parsedBody)) {
     return html`${row.bodyPrefix ? html`<span class="text-textWeak">${row.bodyPrefix}</span>` : nothing}${row.bodyFields.map(
       ([field, value]) =>
         html`<span class="min-w-0 break-words"><span class="text-textWeak">${field}=</span>${scalarTemplate(value)}</span>`
@@ -206,7 +240,7 @@ const logBodyTemplate = (row: PreparedRow): TemplateResult => {
 export class LiveTail extends LitElement {
   @state() private streamState: LiveState = 'idle';
   @state() private paused = false;
-  @state() private rows: PreparedRow[] = [];
+  @state() private rows: ArrivedRow[] = [];
   @state() private droppedServer = 0;
   @state() private droppedClient = 0;
   @state() private statusMessage = '';
@@ -215,31 +249,37 @@ export class LiveTail extends LitElement {
   @state() private schemaFields: string[] = [];
   @state() private selectedFields: string[] = DEFAULT_FIELDS.logs;
   @state() private fieldSearch = '';
-  @state() private selectedRow: PreparedRow | null = null;
-  @state() private fullRecord: Record<string, JsonValue> | null = null;
-  @state() private detailLoading = false;
-  @state() private detailError = '';
-  @state() private copied = false;
+  @state() private fieldsOpen = false;
+  @state() private detailState: DetailState = { kind: 'closed' };
+  private get selectedRow() { return this.detailState.kind === 'closed' ? null : this.detailState.row; }
+  private get fullRecord() { return this.detailState.kind === 'ready' ? this.detailState.record : null; }
+  private get detailLoading() { return this.detailState.kind === 'loading'; }
+  private get detailError() { return this.detailState.kind === 'unavailable' ? 'The complete stored record is not available yet. Showing the streamed preview.' : ''; }
+  @state() private copyState: CopyState = { kind: 'idle' };
+  private get copied() { return this.copyState.kind === 'copied'; }
   @state() private stickToBottom = true;
-  @state() private aiSearchOpen = false;
+  @state() private aiSearch: AiSearchState = { kind: 'closed' };
   @state() private aiPrompt = '';
-  @state() private aiLoading = false;
-  @state() private aiError = '';
+  private get aiSearchOpen() { return this.aiSearch.kind === 'editing' || this.aiSearch.kind === 'request'; }
+  private get aiLoading() { return this.aiSearch.kind === 'request' || this.aiSearch.kind === 'applying'; }
+  private get aiError() { return this.aiSearch.kind === 'editing' ? this.aiSearch.error : ''; }
 
   private service = '';
   private environment = '';
   private kind = 'logs';
   private query = '';
-  private buffer: PreparedRow[] = [];
-  private fieldCounts = new Map<string, number>();
+  private buffer: ArrivedRow[] = [];
+  // Prepared when first rendered, so only the mounted window is parsed until the field picker opens.
+  private prepared = new WeakMap<ArrivedRow, PreparedRow>();
+  private arrivals = 0;
+  // Snapshot taken while the picker is open, so arriving rows cannot churn the list under the cursor.
+  private fieldOptions: string[] = [];
   private stream: LiveStream | null = null;
   private projectId = '';
+  private facetLoad: AbortController | null = null;
   private leaseSecs = 45;
-  private detailRequestSeq = 0;
-  private followFrame: number | null = null;
-  private followPending = false;
-  private followPinned = false;
-  private rowFrame: number | null = null;
+  private publishTimer: ReturnType<typeof setTimeout> | null = null;
+  private renderRow: (row: ArrivedRow) => unknown = () => nothing;
 
   createRenderRoot() {
     return this;
@@ -258,32 +298,49 @@ export class LiveTail extends LitElement {
     this.selectedFields = this.fieldsForKind();
     this.classList.add('group/lt');
     document.addEventListener('visibilitychange', this.onVisibility);
+    if (this.hasUpdated) this.activate();
   }
 
   disconnectedCallback() {
+    this.cancelFacetLoad();
+    this.services = [];
+    this.environments = [];
+    this.schemaFields = [];
+    this.closeDetails();
+    this.retireAiSearch();
     document.removeEventListener('visibilitychange', this.onVisibility);
     this.teardown();
-    if (this.rowFrame !== null) cancelAnimationFrame(this.rowFrame);
-    this.rowFrame = null;
+    if (this.publishTimer !== null) clearTimeout(this.publishTimer);
+    this.publishTimer = null;
     super.disconnectedCallback();
   }
 
   firstUpdated() {
+    if (this.isConnected) this.activate();
+  }
+
+  private activate() {
     this.restart();
     void this.loadFacets();
     this.dispatchEvent(new CustomEvent('arm-deferred-components', { bubbles: true }));
+  }
+
+  willUpdate(changed: PropertyValues) {
+    // Stable between field changes so a publish re-renders only rows the guard has not seen;
+    // a new function is what tells the virtualizer its mounted rows are stale.
+    if (changed.has('selectedFields')) this.renderRow = (row) => guard([row, this.selectedFields], () => this.rowTemplate(row));
+    // Opening scans the buffer once; a toggle only re-sorts what is already listed.
+    if (this.fieldsOpen && (changed.has('fieldsOpen') || changed.has('schemaFields')))
+      this.fieldOptions = this.sortFields([...this.schemaFields, ...this.buffer.flatMap((row) => Object.keys(this.prepare(row).displayFields))]);
+    else if (this.fieldsOpen && changed.has('selectedFields')) this.fieldOptions = this.sortFields(this.fieldOptions);
   }
 
   updated(changed: PropertyValues) {
     this.dataset.state = this.streamState;
     this.dataset.paused = String(this.paused);
     const list = this.querySelector<HTMLElement>('[data-rows]');
-    if (list?.tagName === 'LIT-VIRTUALIZER') {
-      const follow = this.followPending || this.stickToBottom;
-      this.followPending = false;
-      if (follow) this.scheduleFollow();
-    } else if (this.stickToBottom && list) list.scrollTop = list.scrollHeight;
-    if (changed.has('selectedRow') && this.selectedRow) {
+    if (this.stickToBottom && list && !isVirtualized(list)) list.scrollTop = list.scrollHeight;
+    if (changed.has('detailState') && this.selectedRow) {
       const dialog = this.querySelector<HTMLDialogElement>('[data-details]');
       if (dialog && !dialog.open) {
         if (typeof dialog.showModal === 'function') dialog.showModal();
@@ -312,8 +369,8 @@ export class LiveTail extends LitElement {
     return this.streamState === 'live' || this.streamState === 'connecting' || this.streamState === 'reconnecting';
   }
 
-  private get availableFields(): string[] {
-    return [...new Set([...BASE_FIELDS, ...this.selectedFields, ...this.schemaFields, ...this.fieldCounts.keys()])]
+  private sortFields(fields: string[]): string[] {
+    return [...new Set([...BASE_FIELDS, ...this.selectedFields, ...fields])]
       .filter((field) => !PINNED_FIELDS.includes(field))
       .sort((a, b) => {
         const ai = this.selectedFields.indexOf(a);
@@ -324,21 +381,36 @@ export class LiveTail extends LitElement {
   }
 
   private onVisibility = () => {
-    if (!document.hidden && this.streamState === 'live') void this.stream?.renew();
+    if (document.hidden) return;
+    if (this.streamState === 'live') void this.stream?.renew();
+    if (!this.paused) this.publish();
   };
 
+  private cancelFacetLoad() {
+    const controller = this.facetLoad;
+    this.facetLoad = null;
+    controller?.abort();
+  }
+
   private async loadFacets() {
+    this.cancelFacetLoad();
+    const controller = new AbortController();
+    this.facetLoad = controller;
     try {
-      const response = await fetch(`/p/${this.projectId}/log_explorer/schema`);
+      const response = await fetch(`/p/${this.projectId}/log_explorer/schema`, { signal: controller.signal });
       const fields = (await response.json())?.fields ?? {};
+      if (this.facetLoad !== controller) return;
       const examples = (key: string): string[] => fields[key]?.examples ?? [];
       this.services = examples('resource.service.name');
       this.environments = examples('resource.deployment.environment.name');
       this.schemaFields = Object.keys(fields);
     } catch {
+      if (this.facetLoad !== controller) return;
       this.services = [];
       this.environments = [];
       this.schemaFields = [];
+    } finally {
+      if (this.facetLoad === controller) this.facetLoad = null;
     }
   }
 
@@ -351,9 +423,9 @@ export class LiveTail extends LitElement {
     if (clearRows) {
       this.buffer = [];
       this.rows = [];
-      this.fieldCounts.clear();
       this.droppedClient = 0;
-      this.selectedRow = null;
+      this.closeDetails();
+      this.retireAiSearch();
     }
     this.droppedServer = 0;
     const url = new URL(location.href);
@@ -389,91 +461,89 @@ export class LiveTail extends LitElement {
   private teardown() {
     this.stream?.stop();
     this.stream = null;
-    if (this.followFrame !== null) cancelAnimationFrame(this.followFrame);
-    this.followFrame = null;
-    this.followPending = false;
-    this.followPinned = false;
+  }
+
+  private prepare(row: ArrivedRow): PreparedRow {
+    let prepared = this.prepared.get(row);
+    if (!prepared) this.prepared.set(row, (prepared = prepareRow(row)));
+    return prepared;
+  }
+
+  private publish() {
+    this.rows = [...this.buffer];
   }
 
   private appendRows(batch: LiveRow[]) {
     if (!batch.length) return;
-    const prepared = batch.map(prepareRow);
-    prepared.forEach((row) =>
-      Object.keys(row.displayFields).forEach((field) => this.fieldCounts.set(field, (this.fieldCounts.get(field) ?? 0) + 1))
-    );
-    this.buffer.push(...prepared);
-    if (this.buffer.length > MAX_ROWS) {
-      const evicted = this.buffer.splice(0, this.buffer.length - MAX_ROWS);
-      this.droppedClient += evicted.length;
-      evicted.forEach((row) =>
-        Object.keys(row.displayFields).forEach((field) => {
-          const count = (this.fieldCounts.get(field) ?? 1) - 1;
-          if (count) this.fieldCounts.set(field, count);
-          else this.fieldCounts.delete(field);
-        })
-      );
-    }
+    this.buffer.push(...batch.map((row) => ({ ...row, odd: this.arrivals++ % 2 === 1 })));
+    if (this.buffer.length > MAX_ROWS) this.droppedClient += this.buffer.splice(0, this.buffer.length - MAX_ROWS).length;
     if (this.paused) return;
-    if (this.buffer.length < MAX_MOUNTED_ROWS) this.rows = [...this.buffer];
-    else if (this.rowFrame === null) {
-      this.rowFrame = requestAnimationFrame(() => {
-        this.rowFrame = null;
-        if (!this.paused) {
-          this.followPending = this.stickToBottom;
-          this.rows = [...this.buffer];
-        }
-      });
+    if (this.buffer.length < MAX_MOUNTED_ROWS) this.publish();
+    else if (this.publishTimer === null) {
+      this.publishTimer = setTimeout(() => {
+        this.publishTimer = null;
+        if (!this.paused && !document.hidden) this.publish();
+      }, PUBLISH_MS);
     }
   }
 
   private togglePause() {
     this.paused = !this.paused;
     if (!this.paused) {
-      this.rows = [...this.buffer];
+      this.publish();
       this.stickToBottom = true;
     }
   }
 
   private openAiSearch = async () => {
-    this.aiError = '';
-    this.aiSearchOpen = true;
+    if (this.aiSearch.kind !== 'request') this.aiSearch = { kind: 'editing', error: '' };
+    const owner = this.aiSearch;
     await this.updateComplete;
-    this.querySelector<HTMLInputElement>('[aria-label="AI search prompt"]')?.focus();
+    if (this.aiSearch === owner && this.isConnected) this.querySelector<HTMLInputElement>('[aria-label="AI search prompt"]')?.focus();
   };
 
+  private retireAiSearch() {
+    const previous = this.aiSearch;
+    this.aiSearch = { kind: 'closed' };
+    if (previous.kind === 'request') previous.controller.abort();
+  }
+
   private closeAiSearch = () => {
-    if (this.aiLoading) return;
-    this.aiSearchOpen = false;
-    this.aiError = '';
+    if (!this.aiLoading) this.retireAiSearch();
   };
 
   private submitAiSearch = async () => {
     const input = this.aiPrompt.trim();
-    if (!input || this.aiLoading) return;
-    this.aiLoading = true;
-    this.aiError = '';
+    if (!input || this.aiSearch.kind !== 'editing') return;
+    const controller = new AbortController();
+    let owner: AiSearchState = { kind: 'request', controller };
+    this.aiSearch = owner;
     try {
       const response = await fetch(`/p/${this.projectId}/log_explorer/ai_search`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ input, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+        signal: controller.signal,
       });
       const result = (await response.json()) as { query?: string; error?: string };
+      if (this.aiSearch !== owner) return;
       const query = result.query?.trim();
       if (!response.ok || !query) throw new Error(result.error || 'AI search did not return a query.');
 
-      this.aiSearchOpen = false;
+      this.aiSearch = owner = { kind: 'applying', query };
       await this.updateComplete;
+      if (this.aiSearch !== owner) return;
       const editor = this.querySelector<HTMLElement & { handleAddQuery?: (query: string, replace: boolean) => void }>('query-editor');
-      if (editor?.handleAddQuery) editor.handleAddQuery(query, true);
+      if (editor?.handleAddQuery) editor.handleAddQuery(owner.query, true);
       else {
-        this.query = query;
+        this.query = owner.query;
         this.restart();
       }
+      if (this.aiSearch === owner) this.aiSearch = { kind: 'closed' };
     } catch (error) {
-      this.aiError = error instanceof Error ? error.message : 'AI search failed. Try again.';
+      if (this.aiSearch === owner) this.aiSearch = { kind: 'editing', error: error instanceof Error ? error.message : 'AI search failed. Try again.' };
     } finally {
-      this.aiLoading = false;
+      controller.abort();
     }
   };
 
@@ -490,24 +560,31 @@ export class LiveTail extends LitElement {
     this.restart(false);
   }
 
-  private openDetails(row: PreparedRow) {
-    this.copied = false;
-    this.fullRecord = null;
-    this.detailError = '';
-    this.detailLoading = true;
-    this.selectedRow = row;
-    void this.loadFullRecord(row, ++this.detailRequestSeq);
+  private replaceDetail(next: DetailState) {
+    this.retireCopy();
+    const previous = this.detailState;
+    this.detailState = next;
+    if (previous.kind === 'loading') previous.controller.abort();
   }
 
-  private async loadFullRecord(row: PreparedRow, seq: number) {
+  private openDetails(raw: ArrivedRow) {
+    const row = this.prepare(raw);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.id)) {
-      this.detailLoading = false;
+      this.replaceDetail({ kind: 'preview', row });
       return;
     }
+    const loading: LoadingDetail = { kind: 'loading', row, controller: new AbortController() };
+    this.replaceDetail(loading);
+    void this.loadFullRecord(loading);
+  }
+
+  private async loadFullRecord(loading: LoadingDetail) {
+    const { row } = loading;
     for (const delay of [0, 400]) {
+      if (this.detailState !== loading) return;
       if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
-      if (seq !== this.detailRequestSeq) return;
-      const controller = new AbortController();
+      if (this.detailState !== loading) return;
+      const controller = delay ? (loading.controller = new AbortController()) : loading.controller;
       const timeout = window.setTimeout(() => controller.abort(), 4000);
       try {
         const response = await fetch(
@@ -516,10 +593,7 @@ export class LiveTail extends LitElement {
         );
         if (response.ok) {
           const record = (await response.json()) as Record<string, JsonValue>;
-          if (seq === this.detailRequestSeq) {
-            this.fullRecord = record;
-            this.detailLoading = false;
-          }
+          if (this.detailState === loading) this.replaceDetail({ kind: 'ready', row, record });
           return;
         }
         if (response.status !== 404) break;
@@ -527,45 +601,25 @@ export class LiveTail extends LitElement {
         if (delay === 400) break;
       } finally {
         window.clearTimeout(timeout);
+        controller.abort();
       }
     }
-    if (seq === this.detailRequestSeq) {
-      this.detailLoading = false;
-      this.detailError = 'The complete stored record is not available yet. Showing the streamed preview.';
-    }
+    if (this.detailState === loading) this.replaceDetail({ kind: 'unavailable', row });
   }
 
   private closeDetails() {
-    ++this.detailRequestSeq;
+    this.replaceDetail({ kind: 'closed' });
     const dialog = this.querySelector<HTMLDialogElement>('[data-details]');
     if (dialog?.open && typeof dialog.close === 'function') dialog.close();
     else dialog?.removeAttribute('open');
-    this.selectedRow = null;
-    this.fullRecord = null;
-    this.detailLoading = false;
-    this.detailError = '';
-  }
-
-  private scheduleFollow() {
-    this.followPinned = true;
-    if (this.followFrame !== null) return;
-    this.followFrame = requestAnimationFrame(async () => {
-      const frame = this.followFrame;
-      const list = this.querySelector<HTMLElement & { layoutComplete?: Promise<void> }>('[data-rows]');
-      if (list?.layoutComplete) {
-        await Promise.race([list.layoutComplete, new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))]);
-      }
-      if (this.followFrame !== frame) return;
-      if (this.followPinned && list?.isConnected) list.scrollTop = list.scrollHeight;
-      this.followFrame = null;
-      this.followPinned = false;
-    });
   }
 
   private trackScrollPosition = (event: Event) => {
     const list = event.currentTarget as HTMLElement;
-    if (list.tagName === 'LIT-VIRTUALIZER' && this.followFrame !== null) return;
-    this.stickToBottom = atBottom(list, 40);
+    // The virtualizer scrolls itself while remeasuring rows, so only its `unpinned` event means
+    // the reader left the bottom; reaching the bottom again still re-engages following.
+    const bottom = atBottom(list, 40);
+    if (bottom || !isVirtualized(list)) this.stickToBottom = bottom;
   };
 
   private jumpToLive(event: MouseEvent) {
@@ -575,17 +629,30 @@ export class LiveTail extends LitElement {
     event.stopPropagation();
     this.stickToBottom = true;
     const list = this.querySelector<HTMLElement>('[data-rows]');
-    if (list) list.scrollTop = list.scrollHeight;
+    if (list && !isVirtualized(list)) list.scrollTop = list.scrollHeight;
+  }
+
+  private retireCopy() {
+    const previous = this.copyState;
+    this.copyState = { kind: 'idle' };
+    if (previous.kind === 'copied') window.clearTimeout(previous.timer);
   }
 
   private async copyRecord() {
-    if (!this.selectedRow) return;
+    const detail = this.detailState;
+    if (detail.kind === 'closed') return;
+    this.retireCopy();
+    const writing: CopyState = { kind: 'writing', detail };
+    this.copyState = writing;
     try {
-      await navigator.clipboard.writeText(JSON.stringify(this.rawRecord(this.selectedRow), null, 2));
-      this.copied = true;
-      window.setTimeout(() => (this.copied = false), 1200);
+      await navigator.clipboard.writeText(JSON.stringify(this.rawRecord(writing.detail.row), null, 2));
+      if (this.copyState !== writing) return;
+      const feedback: CopyState = { kind: 'copied', timer: window.setTimeout(() => {
+        if (this.copyState === feedback) this.retireCopy();
+      }, 1200) };
+      this.copyState = feedback;
     } catch {
-      this.copied = false;
+      if (this.copyState === writing) this.retireCopy();
     }
   }
 
@@ -638,14 +705,16 @@ export class LiveTail extends LitElement {
               class="flex-1 min-h-0 overflow-y-auto c-scroll font-mono text-xs"
               data-rows
               .items=${this.rows}
-              .keyFunction=${(row: PreparedRow) => `${row.id}:${row.timestamp}`}
-              .renderItem=${(row: PreparedRow, index: number) => this.rowTemplate(row, index)}
+              .keyFunction=${rowKey}
+              .renderItem=${this.renderRow}
               .scroller=${true}
+              .layout=${this.stickToBottom ? PIN_TO_END : UNPINNED}
+              @unpinned=${() => (this.stickToBottom = false)}
               @scroll=${this.trackScrollPosition}
             ></lit-virtualizer>`
           : html`<div class="flex-1 min-h-0 overflow-y-auto c-scroll font-mono text-xs" data-rows @scroll=${this.trackScrollPosition}>
               ${this.rows.length
-                ? this.rows.map((row, index) => this.rowTemplate(row, index))
+                ? this.rows.map(this.renderRow)
                 : html`<div class="min-h-48 flex flex-col items-center justify-center gap-1 px-6 text-center font-sans">
                     <span class="text-sm font-medium text-textStrong">
                       ${this.streamState === 'live' ? 'Waiting for matching records' : STATE_LABEL[this.streamState]}
@@ -663,8 +732,6 @@ export class LiveTail extends LitElement {
   }
 
   private toolbarTemplate(): TemplateResult {
-    const query = this.fieldSearch.trim().toLowerCase();
-    const fields = this.availableFields.filter((field) => displayFieldName(field).toLowerCase().includes(query));
     return html`
       <div class="flex flex-wrap items-center gap-2 px-4 py-1 border-b border-strokeWeak bg-bgRaised">
         <select
@@ -703,14 +770,16 @@ export class LiveTail extends LitElement {
         >
           ${KINDS.map(([value, label]) => html`<option value=${value}>${label}</option>`)}
         </select>
-        <div class="flex-1 basis-72 min-w-64 max-md:order-last max-md:basis-full">
+        <div class="flex-1 basis-48 min-w-48 max-md:order-last max-md:basis-full">
           <query-editor
             class=${`${this.aiSearchOpen ? 'hidden' : 'flex'} w-full items-center min-h-[38px]`}
             project-id=${this.projectId}
             default-value=${this.query}
             standalone-ai-search
             @open-ai-search=${this.openAiSearch}
-            @update-query=${(event: CustomEvent<{ value: string }>) => {
+            @update-query=${(event: CustomEvent<{ value: string; source?: string }>) => {
+              // A restart clears the rows; restart on a submitted query, not every typing pause.
+              if (event.detail?.source === 'typing') return;
               const next = (event.detail?.value ?? '').trim();
               if (next === this.query) return;
               this.query = next;
@@ -763,7 +832,7 @@ export class LiveTail extends LitElement {
             : nothing}
         </div>
 
-        <details class="relative group/fields">
+        <details class="relative group/fields" @toggle=${(event: Event) => (this.fieldsOpen = (event.currentTarget as HTMLDetailsElement).open)}>
           <summary
             class="list-none cursor-pointer inline-flex items-center gap-1.5 min-h-8 px-2.5 rounded-field border border-strokeWeak bg-bgBase text-xs font-medium hover:bg-fillWeaker active:scale-[0.96] transition-transform focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-strokeBrand-strong"
           >
@@ -785,9 +854,17 @@ export class LiveTail extends LitElement {
               />
             </div>
             <div class="overflow-y-auto c-scroll p-1" aria-label="Visible live-tail fields">
-              ${fields.length
-                ? fields.map((field) => this.fieldToggleTemplate(field))
-                : html`<p class="px-2 py-4 text-center text-xs text-textWeak">No fields match “${this.fieldSearch}”.</p>`}
+              ${guard([this.fieldsOpen, this.fieldOptions, this.fieldSearch], () => {
+                if (!this.fieldsOpen) return nothing;
+                const query = this.fieldSearch.trim().toLowerCase();
+                const fields = this.fieldOptions.filter((field) => displayFieldName(field).toLowerCase().includes(query));
+                if (!fields.length) return html`<p class="px-2 py-4 text-center text-xs text-textWeak">No fields match “${this.fieldSearch}”.</p>`;
+                // Laying out thousands of labels stalls a weak machine for a second; search reaches the rest.
+                const hidden = fields.length - MAX_FIELD_OPTIONS;
+                return html`${fields.slice(0, MAX_FIELD_OPTIONS).map((field) => this.fieldToggleTemplate(field))}${hidden > 0
+                  ? html`<p class="px-2 py-2 text-xs text-textWeak">${hidden.toLocaleString()} more. Search to find the other fields.</p>`
+                  : nothing}`;
+              })}
             </div>
           </div>
         </details>
@@ -807,7 +884,6 @@ export class LiveTail extends LitElement {
           @click=${() => {
             this.buffer = [];
             this.rows = [];
-            this.fieldCounts.clear();
             this.droppedServer = 0;
             this.droppedClient = 0;
           }}
@@ -835,18 +911,17 @@ export class LiveTail extends LitElement {
     </label>`;
   }
 
-  private rowTemplate(row: PreparedRow, index: number): TemplateResult {
+  private rowTemplate(raw: ArrivedRow): TemplateResult {
+    const row = this.prepare(raw);
     return html`<button
       type="button"
       data-row
       aria-label=${`Inspect record from ${row.service ?? 'unknown service'} at ${row.timestamp}`}
       aria-haspopup="dialog"
-      class="group/row flex w-full cursor-pointer items-start gap-1.5 min-h-8 px-2 py-1.5 text-left border-b border-strokeWeak/50 ${index %
-        2 ===
-      0
-        ? 'bg-bgBase'
-        : 'bg-bgAlternate/50'} hover:bg-fillWeaker focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-strokeBrand-strong"
-      @click=${() => this.openDetails(row)}
+      class="group/row flex w-full cursor-pointer items-start gap-1.5 min-h-8 px-2 py-1.5 text-left border-b border-strokeWeak/50 ${row.odd
+        ? 'bg-bgAlternate/50'
+        : 'bg-bgBase'} hover:bg-fillWeaker focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-strokeBrand-strong"
+      @click=${() => this.openDetails(raw)}
     >
       <span
         aria-hidden="true"
@@ -864,7 +939,7 @@ export class LiveTail extends LitElement {
           >${row.service ?? 'Unknown service'}</span
         >
         <time data-time class="shrink-0 tabular-nums text-textWeak" datetime=${row.timestamp} title=${row.timestamp}
-          >${row.timestamp.slice(11, 23)}</time
+          >${new Date(row.timestamp).toISOString().slice(11, 23)}</time
         >
         <div data-message class="col-span-2 md:col-span-1 min-w-0 flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
           ${this.selectedFields.length
@@ -913,7 +988,7 @@ export class LiveTail extends LitElement {
     const row = this.selectedRow;
     const detailFields: Record<string, FieldValue> = row
       ? this.fullRecord
-        ? { ...row.displayFields, ...flattenJson(this.fullRecord, '', {}) }
+        ? { ...row.displayFields, ...flattenJson(this.fullRecord) }
         : row.displayFields
       : {};
     const fields = Object.entries(detailFields).sort(([a], [b]) => {
@@ -926,7 +1001,7 @@ export class LiveTail extends LitElement {
       aria-labelledby="live-tail-detail-title"
       class="fixed inset-y-0 right-0 left-auto m-0 h-dvh w-[min(46rem,100vw)] max-h-none max-w-none overflow-hidden rounded-none border-0 border-l border-strokeWeak p-0 bg-bgBase text-textStrong shadow-lg backdrop:bg-black/35 backdrop:backdrop-blur-[1px] max-md:w-full"
       style="left:auto;right:0;height:100dvh;max-height:100dvh"
-      @close=${() => (this.selectedRow = null)}
+      @close=${(event: Event) => { if (!(event.currentTarget as HTMLDialogElement).open) this.closeDetails(); }}
       @click=${(event: MouseEvent) => {
         if (event.target === event.currentTarget) this.closeDetails();
       }}

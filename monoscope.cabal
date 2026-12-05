@@ -14,18 +14,8 @@ maintainer:     hello@monoscope.tech
 copyright:      2021-2026 Monoscope
 license:        AGPL-3.0-only
 license-file:   LICENSE
-build-type:     Custom
+build-type:     Simple
 extra-source-files:
-    proto/opentelemetry/proto/collector/logs/v1/logs_service.proto
-    proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto
-    proto/opentelemetry/proto/collector/profiles/v1development/profiles_service.proto
-    proto/opentelemetry/proto/collector/trace/v1/trace_service.proto
-    proto/opentelemetry/proto/common/v1/common.proto
-    proto/opentelemetry/proto/logs/v1/logs.proto
-    proto/opentelemetry/proto/metrics/v1/metrics.proto
-    proto/opentelemetry/proto/profiles/v1development/profiles.proto
-    proto/opentelemetry/proto/resource/v1/resource.proto
-    proto/opentelemetry/proto/trace/v1/trace.proto
     auto-instrument-config.toml
     static/migrations/0001_create_monoscope_tables.sql
     static/migrations/0002_logs_traces_metrics.sql
@@ -269,7 +259,94 @@ extra-source-files:
     static/migrations/0252_project_memory_page_identity.sql
     static/migrations/0253_project_memory_legacy_writes.sql
     static/migrations/0254_ingest_sampling.sql
+    static/migrations/0254_rum_segments.sql
+    static/migrations/0255_api_change_recorded_service.sql
+    static/migrations/0255_dashboard_saved_views.sql
+    static/migrations/0256_ai_artifacts.sql
+    static/migrations/0257_ad_attribution.sql
+    static/migrations/0258_app_now_inlinable_created_at_defaults.sql
+    static/migrations/0259_native_agent_records.sql
+    static/migrations/0260_shared_agent_runs.sql
+    static/migrations/0261_slack_agent_delivery.sql
+    static/migrations/0262_legacy_slack_evidence.sql
+    static/migrations/0263_native_agent_runs.sql
+    static/migrations/0264_incident_thread_continuity.sql
+    static/migrations/0265_dashboard_icon_names.sql
+    static/migrations/0266_read_only_builtin_dashboards.sql
+    static/migrations/0267_slack_issue_activity.sql
+    static/migrations/0268_pr_review_triggers.sql
+    static/migrations/0269_pr_review_proofs.sql
+    static/migrations/0270_pr_review_proof_recipes.sql
+    static/migrations/0271_review_scheduling.sql
+    static/migrations/0272_otel_geo_country_column.sql
+    static/migrations/0273_pr_review_proof_screenshots.sql
+    static/migrations/0274_issue_fix_routines.sql
+    static/migrations/0275_pr_review_proof_progress.sql
+    static/migrations/0276_pr_review_run_base.sql
+    static/migrations/0277_read_only_rum_dashboard.sql
+    static/migrations/0278_pr_review_rating.sql
+    static/migrations/0279_any_results_monitors_count_one.sql
+    static/migrations/0280_error_pattern_synthetic.sql
+    static/migrations/0281_routine_email_destination.sql
+    static/migrations/0282_drop_old_reports.sql
+    static/migrations/0283_ai_run_page_context.sql
+    static/migrations/0284_ai_conversation_dock_dismissed.sql
+    static/migrations/0285_llm_signals.sql
+    static/migrations/0286_promote_gen_ai_columns.sql
+    static/migrations/0287_uptime_history_status_pages.sql
+    static/migrations/0288_check_results_unique.sql
+    static/migrations/0290_usage_submissions_rejected.sql
+    static/migrations/0291_uptime_request_and_teams.sql
+    static/migrations/0292_instance_telemetry.sql
+    static/migrations/0293_repository_resource_detach.sql
+    static/migrations/0294_home_highlights_and_slack_connect.sql
+    static/migrations/0295_recent_views_and_audit_targets.sql
+    static/migrations/0296_project_activity_view.sql
+    static/migrations/0297_slack_connect_invite_status.sql
+    static/migrations/0298_dashboards_project_index.sql
+    static/migrations/0299_slack_connect_invite_attempts.sql
+    static/migrations/0300_llm_unit_hours.sql
+    static/migrations/0301_routine_report_writes.sql
+    static/migrations/0302_issue_fix_blocked.sql
+    static/migrations/0302_issues_nav_index.sql
+    static/migrations/0303_promote_gen_ai_text_columns.sql
+    static/migrations/0304_drop_llm_unit_hours.sql
+    static/migrations/0305_pr_review_proof_scripts.sql
+    static/migrations/0306_onboarding_redesign.sql
+    static/migrations/0306_repository_visibility.sql
+    static/migrations/0307_review_workers.sql
+    static/migrations/0308_onboarding_run_root_path.sql
+    static/migrations/0309_proof_recipe_progress.sql
+    static/migrations/0310_proof_setup_tried.sql
+    static/migrations/0311_drop_safety_net_reprocess_jobs.sql
+    static/migrations/0312_review_dismissal.sql
+    static/migrations/0313_drop_postgres_telemetry_tables.sql
+    static/migrations/0314_sustained_monitor_state.sql
+    static/migrations/0315_monitor_generation_identity.sql
+    static/migrations/0316_review_lease_tokens.sql
+    static/migrations/0317_request_stop_ownership.sql
+    static/migrations/0318_endpoint_hash_tenant_scope.sql
+    static/migrations/0319_api_key_scope.sql
+    static/migrations/0320_ai_usage_mcp_signal_sources.sql
+    static/migrations/0321_api_key_last_use.sql
+    static/migrations/0322_device_auth_requester.sql
+    static/migrations/0323_require_bound_pubsub.sql
+    static/migrations/0324_pr_review_environments.sql
+    static/migrations/0325_slack_event_redaction.sql
+    test/fixtures/fix-review-agent.mjs
+    test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
+    test/fixtures/impact-review-agent.mjs
+    test/fixtures/issue-fix-agent.mjs
+    test/fixtures/kafka-delivery-broker.py
+    test/fixtures/native-checkout-agent.mjs
+    test/fixtures/native-child-lifetime.mjs
+    test/fixtures/native-publication-gh.mjs
+    test/fixtures/native-regression-caller.mjs
+    test/fixtures/native-sandbox.sh
+    test/fixtures/regression-admission-agent.mjs
+    test/fixtures/review-image.png
+    test/fixtures/stage-recovery-bridge.sh
     test/fixtures/wiki-browser.mjs
     static/public/assets/web-components/dist/manifest.json
     static/public/dashboards/_overview.yaml
@@ -284,6 +361,7 @@ extra-source-files:
     static/public/dashboards/http-stats.yaml
     static/public/dashboards/kitchensink.yaml
     static/public/dashboards/kubernetes.yaml
+    static/public/dashboards/llm-observability.yaml
     static/public/dashboards/minio.yaml
     static/public/dashboards/mysql.yaml
     static/public/dashboards/nginx.yaml
@@ -294,16 +372,13 @@ extra-source-files:
     static/public/dashboards/redis.yaml
     static/public/dashboards/rum.yaml
     static/public/dashboards/timefusion.yaml
+    static/public/dashboards/uptime.yaml
+    static/model_prices.json
+    src/Data/Effectful/CodeReview/proof.sh
 
 source-repository head
   type: git
   location: https://github.com/monoscope-tech/monoscope
-
-custom-setup
-  setup-depends:
-      Cabal
-    , base
-    , proto-lens-setup
 
 flag devtest
   description: Build the test-dev GHCi target. Off in CI (-f-devtest).
@@ -314,9 +389,21 @@ library
   exposed-modules:
       BackgroundJobs
       BackgroundJobs.Types
+      Data.Effectful.AgentArtifacts
+      Data.Effectful.CodeReview
+      Data.Effectful.CodeReview.Artifacts
+      Data.Effectful.CodeReview.Checkout
+      Data.Effectful.CodeReview.Explanation
+      Data.Effectful.CodeReview.Outbox
+      Data.Effectful.CodeReview.Policy
+      Data.Effectful.CodeReview.Types
+      Data.Effectful.GitPublication
+      Data.Effectful.GitPublication.Native
+      Data.Effectful.GitPublication.Types
       Data.Effectful.Hasql
       Data.Effectful.LLM
       Data.Effectful.Notify
+      Data.Effectful.ReviewEvaluation
       Data.Effectful.Sleep
       Data.Effectful.UUID
       Devel
@@ -327,6 +414,7 @@ library
       Models.Apis.Integrations
       Models.Apis.Investigations
       Models.Apis.IssueEnhancement
+      Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
@@ -336,12 +424,19 @@ library
       Models.Apis.PrometheusScrapeConfigs
       Models.Apis.SchemaCatalog
       Models.Apis.ShareEvents
+      Models.Apis.Uptime
+      Models.Ids
       Models.Projects.Activation
+      Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
       Models.Projects.GitSync
       Models.Projects.ImpactReviews
+      Models.Projects.IssueFixes
+      Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory
@@ -350,7 +445,6 @@ library
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
-      Models.Telemetry.Report
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
@@ -368,9 +462,12 @@ library
       Pages.Containers
       Pages.Dashboards
       Pages.Endpoints
+      Pages.GenAIMessages
       Pages.GitSync
+      Pages.Home
       Pages.Infrastructure
       Pages.Issues
+      Pages.LLM
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -379,14 +476,15 @@ library
       Pages.Onboarding
       Pages.Projects
       Pages.Replay
-      Pages.Reports
       Pages.ServiceMap
       Pages.Settings
       Pages.Share
       Pages.Telemetry
+      Pages.Uptime
+      Pkg.AdConversions
+      Pkg.AgentCatalog
       Pkg.AI
       Pkg.AssetManifestFingerprint
-      Pkg.Components.Facets
       Pkg.Components.LogQueryBox
       Pkg.Components.ServiceMap
       Pkg.Components.Table
@@ -396,33 +494,26 @@ library
       Pkg.Drain
       Pkg.EmailTemplates
       Pkg.ErrorFingerprint
-      Pkg.ErrorMetrics
       Pkg.ExtractionWorker
+      Pkg.GenAI
       Pkg.Git
-      Pkg.Icons
-      Pkg.Icons.TH
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail
       Pkg.Mail
       Pkg.Metrics
       Pkg.Minio
+      Pkg.OnboardingDiscovery
+      Pkg.OnboardingInstrument
       Pkg.OpenApi
       Pkg.Parser
-      Pkg.PatternMerge
       Pkg.Prometheus
       Pkg.QueryCache
       Pkg.Queue
-      Pkg.Sampling
-      Pkg.SchemaLearning.Catalog
-      Pkg.SchemaLearning.Hot
-      Pkg.SchemaLearning.Worker
-      Pkg.SlackRateLimit
-      Pkg.StackTrace
-      Pkg.TestClock
-      Pkg.TestUtils
-      Pkg.TraceSessionCache
-      Pkg.UUID
+      Pkg.SchemaLearning
+      Pkg.Slack
+      Pkg.UsageTelemetry
+      Pkg.ViteAsset
       ProcessMessage
       Start
       System.Config
@@ -436,49 +527,9 @@ library
       Web.Auth
       Web.FacetsFallback
       Web.I18n
+      Web.Links
       Web.MCP
       Web.Routes
-      Proto.Opentelemetry.Proto.Common.V1.Common
-      Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-      Proto.Opentelemetry.Proto.Resource.V1.Resource
-      Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-      Proto.Opentelemetry.Proto.Trace.V1.Trace
-      Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-      Proto.Opentelemetry.Proto.Logs.V1.Logs
-      Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
-  autogen-modules:
-      Proto.Opentelemetry.Proto.Common.V1.Common
-      Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-      Proto.Opentelemetry.Proto.Resource.V1.Resource
-      Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-      Proto.Opentelemetry.Proto.Trace.V1.Trace
-      Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-      Proto.Opentelemetry.Proto.Logs.V1.Logs
-      Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
   hs-source-dirs:
       src
   default-extensions:
@@ -504,26 +555,24 @@ library
       UndecidableInstances
       ViewPatterns
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fplugin AutoInstrument
-  build-tool-depends:
-      proto-lens-protoc:proto-lens-protoc
+  ghc-prof-options: -O1
   build-depends:
-      PyF
+      Diff ==1.0.*
+    , JuicyPixels
+    , PyF
     , Unique
     , aeson
     , aeson-extra
     , aeson-pretty
     , aeson-qq
     , annotated-exception
-    , ansi-terminal
     , async
     , attoparsec
     , attoparsec-aeson
-    , barbies
     , base
     , base16-bytestring
     , base64
     , binary-parser
-    , brick
     , bytestring
     , cache >=0.1.3.0
     , case-insensitive
@@ -536,7 +585,7 @@ library
     , containers
     , cookie
     , cryptohash-md5
-    , crypton
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite
@@ -546,12 +595,12 @@ library
     , dotenv
     , effectful
     , effectful-core
-    , effectful-postgresql
     , effectful-th
     , envy
     , errors
     , extra
     , file-embed
+    , filelock >=0.1.1.7 && <0.2
     , filepath
     , fmt
     , generic-lens
@@ -571,13 +620,15 @@ library
     , hs-opentelemetry-api
     , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-instrumentation-http-client
+    , hs-opentelemetry-instrumentation-hw-kafka-client
+    , hs-opentelemetry-instrumentation-postgresql-simple
     , hs-opentelemetry-instrumentation-wai
     , hs-opentelemetry-sdk
-    , hspec
     , http-api-data
     , http-client
     , http-client-tls
-    , http-media
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable
@@ -602,79 +653,69 @@ library
     , mime-mail
     , minio-hs
     , mmark
+    , modern-uri
     , monad-time-effectful
-    , monoscope-cli
+    , monoidal-containers
+    , monoscope-proto
     , monoscope-shared
     , mtl
     , neat-interpolation
+    , network
     , network-uri
     , odd-jobs
     , openai
     , openapi3
-    , optparse-applicative
-    , parallel
     , parsec ==3.1.*
-    , parser-combinators
     , pg-entity
-    , pg-transact
     , postgresql-binary
     , postgresql-libpq
     , postgresql-migration
     , postgresql-simple
     , pretty-relative-time
-    , process
     , proto-lens
-    , proto-lens-runtime
     , random
+    , refined
     , regex
     , regex-tdfa
     , relude >=1.2.0.0
     , resource-pool
     , resourcet
     , retry
-    , safe
     , safe-exceptions
     , scientific
-    , scotty
     , servant
+    , servant-client
     , servant-htmx
     , servant-lucid
     , servant-openapi3
     , servant-queryparam-core
     , servant-queryparam-server
     , servant-server
-    , silently
     , slugify
     , smtp-mail
     , stm
+    , tagsoup
     , template-haskell
     , temporary
     , text
-    , text-builder-linear
     , text-display
-    , these
     , time
     , time-manager
-    , tmp-postgres
     , transformers
     , typed-process
     , tz
     , unix
     , unliftio
-    , unliftio-pool
     , unordered-containers
     , uuid
     , uuid-quasi
     , valor >=1.0.0.0
     , vector
     , vector-algorithms
-    , vector-split
-    , vty
     , wai
     , wai-cors
     , wai-extra
     , wai-log
-    , wai-middleware-static
     , warp
     , wreq
     , xss-sanitize >=0.3.7.2 && <0.4
@@ -710,8 +751,6 @@ executable monoscope-server
       UndecidableInstances
       ViewPatterns
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -fplugin AutoInstrument -rtsopts "-with-rtsopts=-N8 -M14G -A32m -I5 -Iw60 -Fd2"
-  build-tool-depends:
-      proto-lens-protoc:proto-lens-protoc
   build-depends:
       hs-opentelemetry-instrumentation-auto
     , monoscope
@@ -749,15 +788,18 @@ test-suite doctests
       UndecidableInstances
       ViewPatterns
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fno-write-ide-info -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
-  build-tool-depends:
-      proto-lens-protoc:proto-lens-protoc
   build-depends:
-      base
+      async
+    , base
+    , directory
     , doctest >=0.20
+    , filepath
     , hs-opentelemetry-instrumentation-auto
     , monoscope
     , monoscope-cli
+    , monoscope-proto
     , monoscope-shared
+    , process
     , relude >=1.2.0.0
   default-language: GHC2024
 
@@ -765,79 +807,41 @@ test-suite integration-tests
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
-      BackgroundJobs.DailyScheduleSpec
-      BackgroundJobs.DashboardAutoProvisionSpec
-      BackgroundJobs.DigestFlushSpec
-      BackgroundJobs.ExpirySpec
-      BackgroundJobs.NotificationsSpec
-      BackgroundJobs.ReportUsageSpec
-      CLI.CLIBinarySpec
-      CLI.CLIE2ESpec
-      CLI.CLILifecycleSpec
+      BackgroundJobsSpec
+      BillingSpec
       CLI.CLISpec
       CLI.Harness
       Data.Effectful.HasqlGuardSpec
-      EndpointDiscoverySpec
+      EndpointsSpec
       ErrorFingerprintStabilitySpec
       EvalConformanceSpec
-      ExtractionWorkerSpec
-      FacetsSpec
-      IncidentDeliverySpec
-      Lifecycle.LogPatternIncidentSpec
-      LiveTailSpec
       MinioManagerSpec
       MonitoringSpec
-      Opentelemetry.GrpcIngestionSpec
-      Opentelemetry.StandardOtelSpansSpec
-      Opentelemetry.TimefusionWriteFailureSpec
-      Opentelemetry.TraceSessionPropagationSpec
-      Pages.ApiSpec
-      Pages.Bots.AgenticSpec
-      Pages.Bots.BotFixtures
-      Pages.Bots.BotTestHelpers
-      Pages.Bots.DiscordSpec
-      Pages.Bots.SeedTestData
-      Pages.Bots.SlackSpec
-      Pages.Bots.WhatsappSpec
-      Pages.Bots.WorkflowsSpec
-      Pages.BusinessFlowsSpec
+      Opentelemetry.GenAISpec
+      Opentelemetry.IngestionSpec
+      Pages.BotsSpec
       Pages.CodeContextSpec
-      Pages.ContainersSpec
-      Pages.DashboardsSpec
       Pages.DashboardWidgetsSpec
-      Pages.Endpoints.ApiCatalogSpec
-      Pages.Endpoints.ApiDocsSpec
       Pages.ErrorPatternsSpec
-      Pages.ExemplarsSpec
-      Pages.GitSyncSpec
+      Pages.HomeSpec
       Pages.ImpactReviewsSpec
+      Pages.InfrastructureSpec
       Pages.IssuesSpec
       Pages.LogExplorer.LogSpec
       Pages.LogPatternsSpec
-      Pages.MonitorsSpec
-      Pages.Projects.EveryoneSyncSpec
-      Pages.Projects.IntegrationsSpec
-      Pages.Projects.ManageMembersSpec
+      Pages.OnboardingSpec
       Pages.Projects.ProjectsSpec
-      Pages.PrometheusSpec
-      Pages.QueryCacheSpec
-      Pages.ReportsSpec
-      Pages.ServiceMapSpec
-      Pages.ShareSpec
-      Pages.TelemetrySpec
+      Pages.UptimeSpec
       Pkg.EmbeddingFairnessSpec
-      Pkg.KafkaConsumerSpec
-      Pkg.KqlSeriesSpec
-      ProcessMessageSpec
+      Pkg.TestUtils
       ReplaySpec
-      SchemaLearningPerfSpec
-      SchemaLearningSpec
       Spec
       SpecHook
+      System.LoggingSpec
       System.MigrationRunnerSpec
+      System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
-      Web.ClientMetadataSpec
   hs-source-dirs:
       test/integration
   default-extensions:
@@ -865,7 +869,6 @@ test-suite integration-tests
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m -T" -O0
   build-tool-depends:
       hspec-discover:hspec-discover
-    , proto-lens-protoc:proto-lens-protoc
   build-depends:
       aeson
     , aeson-pretty
@@ -883,18 +886,30 @@ test-suite integration-tests
     , cryptonite
     , data-default
     , directory
+    , dotenv
     , effectful
     , effectful-core
     , effectful-postgresql
+    , envy
+    , extra
+    , filelock
+    , filepath
     , generic-lens
+    , geoip2
     , grapesy
     , hasql
     , hasql-interpolate
     , hasql-pool
     , hasql-transaction
+    , hs-opentelemetry-api
+    , hs-opentelemetry-exporter-in-memory
+    , hs-opentelemetry-exporter-otlp
     , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-propagator-w3c
+    , hs-opentelemetry-sdk
     , hspec
+    , http-api-data
     , http-client
     , http-client-tls
     , http-types
@@ -906,14 +921,18 @@ test-suite integration-tests
     , lens
     , lens-aeson
     , log-base
+    , log-effectful
     , lucid
     , memory
     , minio-hs
     , monad-time-effectful
     , monoscope
     , monoscope-cli
+    , monoscope-proto
     , monoscope-shared
+    , network
     , odd-jobs
+    , openai
     , openapi3
     , optparse-applicative
     , pg-entity
@@ -922,6 +941,7 @@ test-suite integration-tests
     , postgresql-simple
     , process
     , proto-lens
+    , regex
     , relude >=1.2.0.0
     , resource-pool
     , safe-exceptions
@@ -935,8 +955,8 @@ test-suite integration-tests
     , temporary
     , text
     , text-display
-    , these
     , time
+    , tmp-postgres
     , transformers
     , typed-process
     , unix
@@ -959,9 +979,21 @@ test-suite test-dev
   other-modules:
       BackgroundJobs
       BackgroundJobs.Types
+      Data.Effectful.AgentArtifacts
+      Data.Effectful.CodeReview
+      Data.Effectful.CodeReview.Artifacts
+      Data.Effectful.CodeReview.Checkout
+      Data.Effectful.CodeReview.Explanation
+      Data.Effectful.CodeReview.Outbox
+      Data.Effectful.CodeReview.Policy
+      Data.Effectful.CodeReview.Types
+      Data.Effectful.GitPublication
+      Data.Effectful.GitPublication.Native
+      Data.Effectful.GitPublication.Types
       Data.Effectful.Hasql
       Data.Effectful.LLM
       Data.Effectful.Notify
+      Data.Effectful.ReviewEvaluation
       Data.Effectful.Sleep
       Data.Effectful.UUID
       Devel
@@ -972,6 +1004,7 @@ test-suite test-dev
       Models.Apis.Integrations
       Models.Apis.Investigations
       Models.Apis.IssueEnhancement
+      Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
@@ -981,12 +1014,19 @@ test-suite test-dev
       Models.Apis.PrometheusScrapeConfigs
       Models.Apis.SchemaCatalog
       Models.Apis.ShareEvents
+      Models.Apis.Uptime
+      Models.Ids
       Models.Projects.Activation
+      Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
       Models.Projects.GitSync
       Models.Projects.ImpactReviews
+      Models.Projects.IssueFixes
+      Models.Projects.OnboardingInstrument
+      Models.Projects.OnboardingInstrument.Types
       Models.Projects.ProjectApiKeys
       Models.Projects.ProjectMembers
       Models.Projects.ProjectMemory
@@ -995,7 +1035,6 @@ test-suite test-dev
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
-      Models.Telemetry.Report
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
@@ -1013,9 +1052,12 @@ test-suite test-dev
       Pages.Containers
       Pages.Dashboards
       Pages.Endpoints
+      Pages.GenAIMessages
       Pages.GitSync
+      Pages.Home
       Pages.Infrastructure
       Pages.Issues
+      Pages.LLM
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -1024,14 +1066,15 @@ test-suite test-dev
       Pages.Onboarding
       Pages.Projects
       Pages.Replay
-      Pages.Reports
       Pages.ServiceMap
       Pages.Settings
       Pages.Share
       Pages.Telemetry
+      Pages.Uptime
+      Pkg.AdConversions
+      Pkg.AgentCatalog
       Pkg.AI
       Pkg.AssetManifestFingerprint
-      Pkg.Components.Facets
       Pkg.Components.LogQueryBox
       Pkg.Components.ServiceMap
       Pkg.Components.Table
@@ -1041,33 +1084,26 @@ test-suite test-dev
       Pkg.Drain
       Pkg.EmailTemplates
       Pkg.ErrorFingerprint
-      Pkg.ErrorMetrics
       Pkg.ExtractionWorker
+      Pkg.GenAI
       Pkg.Git
-      Pkg.Icons
-      Pkg.Icons.TH
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail
       Pkg.Mail
       Pkg.Metrics
       Pkg.Minio
+      Pkg.OnboardingDiscovery
+      Pkg.OnboardingInstrument
       Pkg.OpenApi
       Pkg.Parser
-      Pkg.PatternMerge
       Pkg.Prometheus
       Pkg.QueryCache
       Pkg.Queue
-      Pkg.Sampling
-      Pkg.SchemaLearning.Catalog
-      Pkg.SchemaLearning.Hot
-      Pkg.SchemaLearning.Worker
-      Pkg.SlackRateLimit
-      Pkg.StackTrace
-      Pkg.TestClock
-      Pkg.TestUtils
-      Pkg.TraceSessionCache
-      Pkg.UUID
+      Pkg.SchemaLearning
+      Pkg.Slack
+      Pkg.UsageTelemetry
+      Pkg.ViteAsset
       ProcessMessage
       Start
       System.Config
@@ -1081,122 +1117,44 @@ test-suite test-dev
       Web.Auth
       Web.FacetsFallback
       Web.I18n
+      Web.Links
       Web.MCP
       Web.Routes
-      BackgroundJobs.DailyScheduleSpec
-      BackgroundJobs.DashboardAutoProvisionSpec
-      BackgroundJobs.DigestFlushSpec
-      BackgroundJobs.ExpirySpec
-      BackgroundJobs.NotificationsSpec
-      BackgroundJobs.ReportUsageSpec
-      CLI.CLIBinarySpec
-      CLI.CLIE2ESpec
-      CLI.CLILifecycleSpec
+      BackgroundJobsSpec
+      BillingSpec
       CLI.CLISpec
       CLI.Harness
       Data.Effectful.HasqlGuardSpec
-      EndpointDiscoverySpec
+      EndpointsSpec
       ErrorFingerprintStabilitySpec
       EvalConformanceSpec
-      ExtractionWorkerSpec
-      FacetsSpec
-      IncidentDeliverySpec
-      Lifecycle.LogPatternIncidentSpec
-      LiveTailSpec
       MinioManagerSpec
       MonitoringSpec
-      Opentelemetry.GrpcIngestionSpec
-      Opentelemetry.StandardOtelSpansSpec
-      Opentelemetry.TimefusionWriteFailureSpec
-      Opentelemetry.TraceSessionPropagationSpec
-      Pages.ApiSpec
-      Pages.Bots.AgenticSpec
-      Pages.Bots.BotFixtures
-      Pages.Bots.BotTestHelpers
-      Pages.Bots.DiscordSpec
-      Pages.Bots.SeedTestData
-      Pages.Bots.SlackSpec
-      Pages.Bots.WhatsappSpec
-      Pages.Bots.WorkflowsSpec
-      Pages.BusinessFlowsSpec
+      Opentelemetry.GenAISpec
+      Opentelemetry.IngestionSpec
+      Pages.BotsSpec
       Pages.CodeContextSpec
-      Pages.ContainersSpec
-      Pages.DashboardsSpec
       Pages.DashboardWidgetsSpec
-      Pages.Endpoints.ApiCatalogSpec
-      Pages.Endpoints.ApiDocsSpec
       Pages.ErrorPatternsSpec
-      Pages.ExemplarsSpec
-      Pages.GitSyncSpec
+      Pages.HomeSpec
       Pages.ImpactReviewsSpec
+      Pages.InfrastructureSpec
       Pages.IssuesSpec
       Pages.LogExplorer.LogSpec
       Pages.LogPatternsSpec
-      Pages.MonitorsSpec
-      Pages.Projects.EveryoneSyncSpec
-      Pages.Projects.IntegrationsSpec
-      Pages.Projects.ManageMembersSpec
+      Pages.OnboardingSpec
       Pages.Projects.ProjectsSpec
-      Pages.PrometheusSpec
-      Pages.QueryCacheSpec
-      Pages.ReportsSpec
-      Pages.ServiceMapSpec
-      Pages.ShareSpec
-      Pages.TelemetrySpec
+      Pages.UptimeSpec
       Pkg.EmbeddingFairnessSpec
-      Pkg.KafkaConsumerSpec
-      Pkg.KqlSeriesSpec
-      ProcessMessageSpec
+      Pkg.TestUtils
       ReplaySpec
-      SchemaLearningPerfSpec
-      SchemaLearningSpec
       Spec
       SpecHook
+      System.LoggingSpec
       System.MigrationRunnerSpec
+      System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
-      Web.ClientMetadataSpec
-      Proto.Opentelemetry.Proto.Common.V1.Common
-      Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-      Proto.Opentelemetry.Proto.Resource.V1.Resource
-      Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-      Proto.Opentelemetry.Proto.Trace.V1.Trace
-      Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-      Proto.Opentelemetry.Proto.Logs.V1.Logs
-      Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
-  autogen-modules:
-      Proto.Opentelemetry.Proto.Common.V1.Common
-      Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-      Proto.Opentelemetry.Proto.Resource.V1.Resource
-      Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-      Proto.Opentelemetry.Proto.Trace.V1.Trace
-      Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-      Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-      Proto.Opentelemetry.Proto.Logs.V1.Logs
-      Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-      Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-      Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-      Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-      Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-      Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
   hs-source-dirs:
       src
       test/integration
@@ -1225,25 +1183,23 @@ test-suite test-dev
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fno-write-ide-info -rtsopts "-with-rtsopts=-N -A64m -T" -O0
   build-tool-depends:
       hspec-discover:hspec-discover
-    , proto-lens-protoc:proto-lens-protoc
   build-depends:
-      PyF
+      Diff ==1.0.*
+    , JuicyPixels
+    , PyF
     , Unique
     , aeson
     , aeson-extra
     , aeson-pretty
     , aeson-qq
     , annotated-exception
-    , ansi-terminal
     , async
     , attoparsec
     , attoparsec-aeson
-    , barbies
     , base
     , base16-bytestring
     , base64
     , binary-parser
-    , brick
     , bytestring
     , cache >=0.1.3.0
     , case-insensitive
@@ -1256,7 +1212,7 @@ test-suite test-dev
     , containers
     , cookie
     , cryptohash-md5
-    , crypton
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite
@@ -1266,12 +1222,12 @@ test-suite test-dev
     , dotenv
     , effectful
     , effectful-core
-    , effectful-postgresql
     , effectful-th
     , envy
     , errors
     , extra
     , file-embed
+    , filelock >=0.1.1.7 && <0.2
     , filepath
     , fmt
     , generic-lens
@@ -1291,13 +1247,15 @@ test-suite test-dev
     , hs-opentelemetry-api
     , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-instrumentation-http-client
+    , hs-opentelemetry-instrumentation-hw-kafka-client
+    , hs-opentelemetry-instrumentation-postgresql-simple
     , hs-opentelemetry-instrumentation-wai
     , hs-opentelemetry-sdk
-    , hspec
     , http-api-data
     , http-client
     , http-client-tls
-    , http-media
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable
@@ -1322,79 +1280,69 @@ test-suite test-dev
     , mime-mail
     , minio-hs
     , mmark
+    , modern-uri
     , monad-time-effectful
-    , monoscope-cli
+    , monoidal-containers
+    , monoscope-proto
     , monoscope-shared
     , mtl
     , neat-interpolation
+    , network
     , network-uri
     , odd-jobs
     , openai
     , openapi3
-    , optparse-applicative
-    , parallel
     , parsec ==3.1.*
-    , parser-combinators
     , pg-entity
-    , pg-transact
     , postgresql-binary
     , postgresql-libpq
     , postgresql-migration
     , postgresql-simple
     , pretty-relative-time
-    , process
     , proto-lens
-    , proto-lens-runtime
     , random
+    , refined
     , regex
     , regex-tdfa
     , relude >=1.2.0.0
     , resource-pool
     , resourcet
     , retry
-    , safe
     , safe-exceptions
     , scientific
-    , scotty
     , servant
+    , servant-client
     , servant-htmx
     , servant-lucid
     , servant-openapi3
     , servant-queryparam-core
     , servant-queryparam-server
     , servant-server
-    , silently
     , slugify
     , smtp-mail
     , stm
+    , tagsoup
     , template-haskell
     , temporary
     , text
-    , text-builder-linear
     , text-display
-    , these
     , time
     , time-manager
-    , tmp-postgres
     , transformers
     , typed-process
     , tz
     , unix
     , unliftio
-    , unliftio-pool
     , unordered-containers
     , uuid
     , uuid-quasi
     , valor >=1.0.0.0
     , vector
     , vector-algorithms
-    , vector-split
-    , vty
     , wai
     , wai-cors
     , wai-extra
     , wai-log
-    , wai-middleware-static
     , warp
     , wreq
     , xss-sanitize >=0.3.7.2 && <0.4
@@ -1404,24 +1352,33 @@ test-suite test-dev
   default-language: GHC2024
   if !flag(devtest)
     buildable: False
+  if flag(devtest)
+    build-depends:
+        brick
+      , hs-opentelemetry-exporter-in-memory
+      , hs-opentelemetry-exporter-otlp
+      , hs-opentelemetry-propagator-w3c
+      , hspec
+      , monoscope-cli
+      , optparse-applicative
+      , pg-transact
+      , process
+      , silently
+      , tmp-postgres
+      , vty
 
 test-suite unit-tests
   type: exitcode-stdio-1.0
   main-is: Main.hs
   other-modules:
-      BackgroundJobs.SpikeDetectionSpec
       Data.Effectful.HasqlSpec
       Data.Effectful.LLMSpec
       Models.DashboardTemplatesSpec
       Models.Telemetry.DeterministicIdSpec
-      Models.Telemetry.MetricServiceNameSpec
-      Models.Telemetry.TimestampMicrosSpec
       Pages.BodyWrapperSpec
       Pages.OnboardingSpec
       Pkg.DrainSpec
-      Pkg.GitSpec
       Pkg.IngestBudgetSpec
-      Pkg.KafkaMetricsSpec
       Pkg.ParserSpec
       Pkg.QueryCacheSpec
       Pkg.WidgetLazySpec
@@ -1456,7 +1413,7 @@ test-suite unit-tests
       ViewPatterns
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
   build-tool-depends:
-      proto-lens-protoc:proto-lens-protoc
+      hspec-discover:hspec-discover
   build-depends:
       aeson
     , aeson-qq
@@ -1472,7 +1429,7 @@ test-suite unit-tests
     , hasql-pool
     , hs-opentelemetry-instrumentation-auto
     , hspec
-    , http-client
+    , http-api-data
     , http-types
     , langchain-hs
     , lens
@@ -1522,8 +1479,6 @@ benchmark utils-bench
       UndecidableInstances
       ViewPatterns
   ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts -with-rtsopts=-N
-  build-tool-depends:
-      proto-lens-protoc:proto-lens-protoc
   build-depends:
       base
     , bytestring

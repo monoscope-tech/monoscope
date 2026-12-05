@@ -11,19 +11,20 @@ import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
+import Lucid.Hyperscript (__)
 import Models.Apis.ShareEvents qualified as ShareEvents
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
-import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), ModalCfg (..), emptyState_, fieldLabel_, modalWith_, sectionLabel_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), emptyState_, fieldLabel_, nativeDialogWith_, sectionLabel_, tonePill_)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Replay qualified as Replay
 import Pages.Telemetry qualified as PTelemetry
-import Pkg.DeriveUtils (unAesonTextMaybe)
+import Pkg.DeriveUtils (liveProjectSql, unAesonTextMaybe)
 import Relude
 import Servant (err404)
 import System.Config (AuthContext (..))
-import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addRespHeaders, useTfReads)
+import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addRespHeaders)
 import Utils (copyToClipboardAttr_)
 
 
@@ -41,14 +42,14 @@ data ShareView
 
 shareLinkPostH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> Maybe ShareEvents.ShareKind -> ATAuthCtx (RespHeaders ShareLinkPost)
 shareLinkPostH pid eventId createdAt reqTypeM = do
-  _ <- Projects.sessionAndProject pid
-  useTf <- useTfReads
-  _ <- Telemetry.otelRecordByProjectAndId useTf pid createdAt eventId `whenNothingM` throwError err404
+  (sess, _) <- Projects.sessionAndProject pid
+  _ <- Telemetry.otelRecordByProjectAndId pid createdAt eventId `whenNothingM` throwError err404
   -- Random on purpose, not genUUID: the test interpreter restarts its static sequence per
   -- effect run, and ShareSpec creates a second link via apiShareLinkCreate — the same
   -- deterministic id twice is a share_events pkey collision.
   shareId <- liftIO UUIDV4.nextRandom
   ShareEvents.createShareLink shareId pid eventId (fromMaybe ShareEvents.ShareRequest reqTypeM) createdAt
+  Projects.logAudit pid Projects.AEShareLinkCreated sess (Just $ Projects.AuditTarget Projects.ATShareLink (UUID.toText shareId) (UUID.toText eventId)) Nothing
   addRespHeaders $ ShareLinkPost $ UUID.toText shareId
 
 
@@ -57,8 +58,7 @@ newtype ShareLinkPost = ShareLinkPost Text
 
 instance ToHtml ShareLinkPost where
   toHtml (ShareLinkPost rid) = toHtml @(Html ()) $ div_ [id_ "invite-modal-container"] do
-    modalWith_ "shareModal" def{autoOpen = True, boxClass = "max-w-md p-6"} Nothing do
-      h3_ [class_ "text-textStrong text-lg font-semibold"] "Share link"
+    nativeDialogWith_ [[__|init call me.showModal()|]] "shareModal" "Share link" "max-w-md p-6 space-y-2" do
       p_ [class_ "text-textWeak text-sm"] "Anyone with this link can view the event. Expires in 48 hours."
       div_ [class_ "flex items-center gap-2 pt-2"] do
         input_
@@ -93,7 +93,7 @@ resolveShare :: UUID.UUID -> UTCTime -> ATBaseCtx (Maybe ShareRow)
 resolveShare sid now =
   Hasql.interpOne
     [HI.sql|SELECT project_id, event_id, event_type, event_created_at, created_at
-            FROM apis.share_events WHERE id=#{sid} LIMIT 1|]
+            FROM apis.share_events se WHERE id=#{sid} AND ^{liveProjectSql "se.project_id"} LIMIT 1|]
     <&> fmap \(pid, eid, ty, eca, createdAt :: UTCTime) ->
       ShareRow pid eid ty eca (ceiling (diffUTCTime (addUTCTime (48 * 3600) createdAt) now / 3600))
 
@@ -117,14 +117,13 @@ shareLinkGetH sid = do
   where
     resolveBody :: UTCTime -> ShareRow -> ATBaseCtx ShareView
     resolveBody now row = do
-      useTf <- useTfReads
-      Telemetry.otelRecordByProjectAndId useTf row.pid row.eventCreatedAt row.eventId >>= \case
+      Telemetry.otelRecordByProjectAndId row.pid row.eventCreatedAt row.eventId >>= \case
         Nothing -> pure ShareMissing
         Just anchor -> do
           let isTrace = row.eventType /= ShareEvents.ShareLog
           breakdownM <- runMaybeT do
             tid <- hoistMaybe $ guard isTrace *> Telemetry.traceIdOf anchor
-            (traceItem, spans) <- MaybeT $ Telemetry.getTraceDetails useTf row.pid tid (Just row.eventCreatedAt) now
+            (traceItem, spans) <- MaybeT $ Telemetry.getTraceDetails row.pid tid (Just row.eventCreatedAt) now
             pure $ PTelemetry.tracePage row.pid traceItem (V.mapMaybe Telemetry.convertOtelLogsAndSpansToSpanRecord (V.fromList spans)) Nothing
           pure $ ShareLive row.hoursLeft breakdownM (LogItem.expandedItemView row.pid anchor Nothing Nothing) (guard isTrace *> sessionIdOf anchor <&> (sid,row.pid,))
 
@@ -142,8 +141,7 @@ shareReplaySessionGetH sid sessionId = do
   now <- Time.currentTime
   row <- resolveShare sid now `whenNothingM` throwError err404
   when (row.hoursLeft <= 0 || row.eventType == ShareEvents.ShareLog) $ throwError err404
-  useTf <- useTfReads
-  anchor <- Telemetry.otelRecordByProjectAndId useTf row.pid row.eventCreatedAt row.eventId `whenNothingM` throwError err404
+  anchor <- Telemetry.otelRecordByProjectAndId row.pid row.eventCreatedAt row.eventId `whenNothingM` throwError err404
   when (sessionIdOf anchor /= Just sessionId) $ throwError err404
   -- Unauthenticated surface: a share link must die with its project, so this
   -- asks for an ACTIVE one rather than any row bearing the id.
@@ -182,18 +180,18 @@ instance ToHtml ShareView where
       ShareExpired -> blank "clock" "Link expired" "This share link was valid for 48 hours and has passed its expiry. Ask the sender for a fresh link."
       ShareMissing -> blank "empty" "Event not found" "This share link doesn't exist or the underlying event is no longer available."
     where
-      blank i = emptyState_ def{icon = Just i, action = ESLink "https://monoscope.tech" "Learn about Monoscope"}
+      blank i = emptyState_ def{icon = Just i, action = ESLink "https://monoscopehq.com" "Learn about Monoscope"}
       shareTopBar :: Maybe Int -> Html ()
       shareTopBar hoursLeftM =
         nav_ [class_ "sticky top-0 z-20 h-12 w-full border-b border-strokeWeak bg-bgBase/90 backdrop-blur-sm"] do
           div_ [class_ "max-w-6xl mx-auto h-full px-4 flex items-center justify-between gap-4 flex-nowrap"] do
             div_ [class_ "flex items-center gap-3 min-w-0 flex-nowrap"] do
-              a_ [href_ "https://monoscope.tech", target_ "_blank", class_ "flex items-center shrink-0"] do
+              a_ [href_ "https://monoscopehq.com", target_ "_blank", class_ "flex items-center shrink-0"] do
                 img_ [class_ "h-5 w-auto dark:hidden", src_ "/public/assets/svgs/logo_black.svg"]
                 img_ [class_ "h-5 w-auto hidden dark:block", src_ "/public/assets/svgs/logo_white.svg"]
               span_ [class_ "hidden sm:inline-block h-4 w-px bg-strokeWeak shrink-0"] ""
               fieldLabel_ "whitespace-nowrap shrink-0" "Shared event"
               whenJust hoursLeftM \h -> tonePill_ (bool NeutralBadge ErrorBadge (h <= 6)) ("Expires in " <> show h <> "h")
             a_
-              [href_ "https://monoscope.tech", target_ "_blank", class_ "text-xs font-medium text-textBrand hover:underline shrink-0 whitespace-nowrap"]
+              [href_ "https://monoscopehq.com", target_ "_blank", class_ "text-xs font-medium text-textBrand hover:underline shrink-0 whitespace-nowrap"]
               "About Monoscope ↗"

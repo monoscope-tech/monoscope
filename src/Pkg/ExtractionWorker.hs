@@ -2,18 +2,21 @@
 -- shard fibers for eager derivation + drain-track pattern tagging.
 module Pkg.ExtractionWorker (
   WorkerState (..),
+  WorkerPhase (..),
   ShardState (..),
+  WorkQueue,
+  enqueueWork,
+  withNextWork,
+  workQueueDrained,
   ExtractionBatch (..),
   ServiceBuffer (..),
   BufferedSpan (..),
   ServiceDrainTree (..),
   DrainFlushTask (..),
-  CircuitState (..),
   CircuitBreaker,
+  CircuitResult (..),
   newCircuitBreaker,
-  shouldAttemptCircuit,
-  recordCircuitSuccess,
-  recordCircuitFailure,
+  runCircuitBreaker,
   initWorkerState,
   runRehydrationWorker,
   submitBatch,
@@ -27,66 +30,135 @@ module Pkg.ExtractionWorker (
   allQueuesDrained,
 ) where
 
-import Control.Concurrent.STM (stateTVar)
-import Control.Concurrent.STM.TBQueue (TBQueue, isEmptyTBQueue, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
+import Control.Concurrent.STM (orElse, stateTVar)
+import Control.Concurrent.STM qualified as STM
+import Control.Concurrent.STM.TBQueue (TBQueue, isEmptyTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HashSet
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
+import Effectful (Eff, IOE, type (:>))
+import Effectful.Time qualified as Time
 import Models.Projects.Projects qualified as Projects
 import Pkg.Drain qualified as Drain
-import Pkg.SchemaLearning.Hot qualified as SchemaLearning
+import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude
-import UnliftIO (tryAny)
+import System.Tracing (NotInstrumented)
+import UnliftIO (bracket, mask, onException, tryAny)
 
 
 -- | Simple STM circuit breaker for best-effort writes (e.g. TimeFusion).
 -- Opens after 5 consecutive failures; stays open 60s then half-opens.
-data CircuitState = CircuitClosed !Int | CircuitOpen !UTCTime
+data CircuitState = CircuitClosed !Natural | CircuitOpen !UTCTime | CircuitHalfOpen
 
 
-type CircuitBreaker = TVar CircuitState
+-- The generation invalidates writes admitted before a trip or completed probe.
+newtype CircuitBreaker = CircuitBreaker (TVar (Natural, CircuitState))
+
+
+data CircuitResult a = CircuitSkipped | CircuitSucceeded a | CircuitFailed !SomeException | CircuitTripped !SomeException
+
+
+data CircuitCompletion = CircuitSuccess | CircuitFailure | CircuitCancelled
 
 
 newCircuitBreaker :: IO CircuitBreaker
-newCircuitBreaker = newTVarIO (CircuitClosed 0)
+newCircuitBreaker = CircuitBreaker <$> newTVarIO (0, CircuitClosed 0)
 
 
-shouldAttemptCircuit :: CircuitBreaker -> UTCTime -> IO Bool
-shouldAttemptCircuit cb now =
-  atomically $ readTVar cb >>= \case
-    CircuitClosed _ -> pure True
-    CircuitOpen openedAt -> pure (diffUTCTime now openedAt >= 60)
+-- | Admit one recovery probe after cooldown. Settle at completion time, including
+-- cancellation, and ignore completions from an obsolete generation.
+runCircuitBreaker :: (IOE :> es, Time.Time :> es) => CircuitBreaker -> Eff es a -> NotInstrumented (Eff es (CircuitResult a))
+runCircuitBreaker (CircuitBreaker cb) action = mask \restore -> do
+  now <- Time.currentTime
+  admitted <- liftIO $ atomically do
+    (generation, phase) <- readTVar cb
+    case phase of
+      CircuitClosed _ -> pure $ Just generation
+      CircuitOpen openedAt
+        | diffUTCTime now openedAt >= 60 -> writeTVar cb (generation, CircuitHalfOpen) $> Just generation
+        | otherwise -> pure Nothing
+      CircuitHalfOpen -> pure Nothing
+  case admitted of
+    Nothing -> pure CircuitSkipped
+    Just generation ->
+      ( do
+          result <- tryAny (restore action)
+          tripped <- complete generation (either (const CircuitFailure) (const CircuitSuccess) result)
+          pure $ case result of
+            Right value -> CircuitSucceeded value
+            Left err -> if tripped then CircuitTripped err else CircuitFailed err
+      )
+        `onException` void (complete generation CircuitCancelled)
+  where
+    complete ticket completion = do
+      now <- Time.currentTime
+      liftIO $ atomically $ stateTVar cb \current@(generation, phase) ->
+        let unchanged = (False, current)
+            opened = (True, (generation + 1, CircuitOpen now))
+         in if ticket /= generation
+              then unchanged
+              else case phase of
+                CircuitClosed failures -> case completion of
+                  CircuitSuccess -> (False, (generation, CircuitClosed 0))
+                  CircuitFailure
+                    | failures >= 4 -> opened
+                    | otherwise -> (False, (generation, CircuitClosed (failures + 1)))
+                  CircuitCancelled -> unchanged
+                CircuitOpen _ -> unchanged
+                CircuitHalfOpen -> case completion of
+                  CircuitSuccess -> (False, (generation + 1, CircuitClosed 0))
+                  CircuitFailure -> opened
+                  CircuitCancelled -> opened
 
 
-recordCircuitSuccess :: CircuitBreaker -> IO ()
-recordCircuitSuccess cb = atomically $ writeTVar cb (CircuitClosed 0)
-
-
--- | Record a failure; returns True if the circuit just opened (caller should log).
-recordCircuitFailure :: CircuitBreaker -> UTCTime -> IO Bool
-recordCircuitFailure cb now = atomically $ stateTVar cb \case
-  CircuitClosed n | n >= 4 -> (True, CircuitOpen now)
-  CircuitClosed n -> (False, CircuitClosed (n + 1))
-  st -> (False, st)
+-- | Intake opens after startup and closes before draining.
+data WorkerPhase = Starting | Accepting | Draining
+  deriving stock (Eq, Show)
 
 
 -- | Top-level worker handle owned by `AuthContext`. Parameterized on the span
 -- row type; see `ExtractionBatch` for the cycle-avoidance rationale.
 data WorkerState s = WorkerState
   { shards :: !(V.Vector (ShardState s))
-  , acceptingBatches :: !(TVar Bool)
+  , lifecycle :: !(TVar WorkerPhase)
   , droppedBatches :: !(IORef Int)
   , droppedFlushTasks :: !(IORef Int)
   }
 
 
+-- | Dequeuing acquires the single writer until its callback finishes.
+data WorkQueue a = WorkQueue !(TBQueue a) !(STM.TMVar ())
+
+
+newWorkQueue :: Natural -> IO (WorkQueue a)
+newWorkQueue capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO ()
+
+
+enqueueWork :: WorkQueue a -> a -> STM Bool
+enqueueWork queue item = (True <$ writeWork queue item) `orElse` pure False
+
+
+writeWork :: WorkQueue a -> a -> STM ()
+writeWork (WorkQueue queue _) = writeTBQueue queue
+
+
+withNextWork :: WorkQueue a -> (a -> IO b) -> NotInstrumented (IO b)
+withNextWork (WorkQueue queue available) =
+  bracket
+    (atomically $ STM.takeTMVar available >> readTBQueue queue)
+    (const $ atomically $ STM.putTMVar available ())
+
+
+workQueueDrained :: WorkQueue a -> STM Bool
+workQueueDrained (WorkQueue queue available) = (&&) <$> isEmptyTBQueue queue <*> (not <$> STM.isEmptyTMVar available)
+
+
 data ShardState s = ShardState
-  { ingressQ :: !(TBQueue (ExtractionBatch s))
-  , drainFlushQ :: !(TBQueue DrainFlushTask)
-  , rehydrationQ :: !(TBQueue (IO ()))
-  , queueDepth :: !(TVar Int)
+  { ingressQ :: !(WorkQueue (ExtractionBatch s))
+  , drainFlushQ :: !(WorkQueue DrainFlushTask)
+  , rehydrationQ :: !(WorkQueue (IO ()))
   , drainBuffers :: !(IORef (HashMap (Projects.ProjectId, Text) ServiceBuffer))
   , drainTrees :: !(IORef (HashMap (Projects.ProjectId, Text) ServiceDrainTree))
   , pendingRehydrations :: !(IORef (HashSet (Projects.ProjectId, Text)))
@@ -147,37 +219,30 @@ initWorkerState :: Int -> Int -> IO (WorkerState s)
 initWorkerState numShards queueCapacity = do
   shards <-
     V.replicateM (max 1 numShards) do
-      ingressQ <- newTBQueueIO (fromIntegral (max 1 queueCapacity))
-      drainFlushQ <- newTBQueueIO 32
-      rehydrationQ <- newTBQueueIO 8
-      queueDepth <- newTVarIO 0
+      ingressQ <- newWorkQueue (fromIntegral (max 1 queueCapacity))
+      drainFlushQ <- newWorkQueue 32
+      rehydrationQ <- newWorkQueue 8
       drainBuffers <- newIORef HM.empty
       drainTrees <- newIORef HM.empty
       pendingRehydrations <- newIORef HashSet.empty
       schemaState <- newIORef SchemaLearning.emptySchemaShardState
-      pure ShardState{ingressQ, drainFlushQ, rehydrationQ, queueDepth, drainBuffers, drainTrees, pendingRehydrations, schemaState}
-  acceptingBatches <- newTVarIO False
+      pure ShardState{ingressQ, drainFlushQ, rehydrationQ, drainBuffers, drainTrees, pendingRehydrations, schemaState}
+  lifecycle <- newTVarIO Starting
   droppedBatches <- newIORef 0
   droppedFlushTasks <- newIORef 0
-  pure WorkerState{shards, acceptingBatches, droppedBatches, droppedFlushTasks}
+  pure WorkerState{shards, lifecycle, droppedBatches, droppedFlushTasks}
 
 
 -- | Non-blocking hand-off. Returns False if disabled/full (safety-net retries).
 submitBatch :: WorkerState s -> ExtractionBatch s -> STM Bool
 submitBatch st batch = do
-  accepting <- readTVar st.acceptingBatches
-  if not accepting || V.null st.shards
+  phase <- readTVar st.lifecycle
+  if phase /= Accepting || V.null st.shards
     then pure False
     else do
       let shardIx = hashProjectId batch.projectId `mod` V.length st.shards
           shard = V.unsafeIndex st.shards shardIx
-      full <- isFullTBQueue shard.ingressQ
-      if full
-        then pure False
-        else do
-          writeTBQueue shard.ingressQ batch
-          modifyTVar' shard.queueDepth (+ 1)
-          pure True
+      enqueueWork shard.ingressQ batch
 
 
 -- | Stable XOR hash of ProjectId UUID bytes for shard routing. Must stay
@@ -196,21 +261,16 @@ runShardWorker
   -> (ExtractionBatch s -> ShardState s -> IO ())
   -- ^ eager-track processor — receives the batch and its owning shard
   -> ShardState s
-  -> IO ()
-runShardWorker logWarn processor shard = forever do
-  batch <- atomically do
-    b <- readTBQueue shard.ingressQ
-    modifyTVar' shard.queueDepth (subtract 1)
-    pure b
+  -> NotInstrumented (IO ())
+runShardWorker logWarn processor shard = forever $ withNextWork shard.ingressQ \batch -> do
   tryAny (processor batch shard) >>= \case
     Right () -> pass
     Left e -> logWarn $ "extraction-worker batch failed: " <> show e
 
 
 -- | Dedicated rehydration worker per shard: drains rehydrationQ sequentially.
-runRehydrationWorker :: (Text -> IO ()) -> ShardState s -> IO ()
-runRehydrationWorker logWarn shard = forever do
-  job <- atomically $ readTBQueue shard.rehydrationQ
+runRehydrationWorker :: (Text -> IO ()) -> ShardState s -> NotInstrumented (IO ())
+runRehydrationWorker logWarn shard = forever $ withNextWork shard.rehydrationQ \job -> do
   tryAny job >>= \case
     Right () -> pass
     Left e -> logWarn $ "rehydration job failed: " <> show e
@@ -228,7 +288,7 @@ appendBufferedSpans
   -- ^ droppedFlushTasks counter to bump on queue-full
   -> [(Text, BufferedSpan)]
   -- ^ per-span (serviceName, BufferedSpan) — summary must already be `T.copy`'d.
-  -> IO ()
+  -> NotInstrumented (IO ())
 appendBufferedSpans shard pid flushBatchSize now droppedCounter incoming = do
   toFlush <- atomicModifyIORef' shard.drainBuffers \buffers0 ->
     let (buffers1, flushAcc) = foldl' stepInsert (buffers0, []) incoming
@@ -247,25 +307,25 @@ appendBufferedSpans shard pid flushBatchSize now droppedCounter incoming = do
                 else (HM.insert key merged bufs, acc)
      in (buffers1, flushAcc)
   for_ toFlush \(svcName, sb) -> do
-    ok <- enqueueFlush shard pid svcName sb now
+    ok <- enqueueFlush (enqueueWork shard.drainFlushQ) pid svcName sb now
     unless ok $ atomicModifyIORef' droppedCounter \n -> (n + 1, ())
 
 
 -- | Evict every buffer matching `p` across all shards into their drainFlushQ.
-flushBuffersWhere :: WorkerState s -> (ServiceBuffer -> Bool) -> UTCTime -> IO ()
-flushBuffersWhere st p now =
+flushBuffersWhere :: WorkerState s -> (WorkQueue DrainFlushTask -> DrainFlushTask -> STM Bool) -> (ServiceBuffer -> Bool) -> UTCTime -> IO ()
+flushBuffersWhere st admit p now =
   V.forM_ st.shards \shard -> do
     evicted <- atomicModifyIORef' shard.drainBuffers \bufs ->
       let hit = HM.filter p bufs in (HM.difference bufs hit, hit)
     for_ (HM.toList evicted) \((pid, svcName), sb) -> do
-      ok <- enqueueFlush shard pid svcName sb now
+      ok <- enqueueFlush (admit shard.drainFlushQ) pid svcName sb now
       unless ok $ atomicModifyIORef' st.droppedFlushTasks \n -> (n + 1, ())
 
 
 -- | Evict buffers older than `maxAgeSecs` into drainFlushQ.
 collectAgedFlushes :: WorkerState s -> Int -> UTCTime -> IO ()
 collectAgedFlushes st maxAgeSecs now =
-  flushBuffersWhere st (\sb -> diffUTCTime now sb.oldestAt >= fromIntegral @Int @NominalDiffTime maxAgeSecs) now
+  flushBuffersWhere st enqueueWork (\sb -> diffUTCTime now sb.oldestAt >= fromIntegral @Int @NominalDiffTime maxAgeSecs) now
 
 
 -- | Force-flush largest buffers until total spans are under `maxSpans`.
@@ -286,7 +346,7 @@ enforceBufferBound st maxSpans now = go
                   Nothing -> (bufs, Nothing)
                   Just sb -> (HM.delete key bufs, Just sb)
           for_ evicted \sb -> do
-            ok <- enqueueFlush shard pid svcName sb now
+            ok <- enqueueFlush (enqueueWork shard.drainFlushQ) pid svcName sb now
             if ok
               then go
               else do
@@ -314,34 +374,17 @@ evictStaleTrees st maxTrees now = do
 -- | Force-flush every drain buffer across all shards into their drainFlushQ.
 -- Used during graceful shutdown so buffered spans get pattern-tagged before exit.
 forceFlushAllBuffers :: WorkerState s -> UTCTime -> IO ()
-forceFlushAllBuffers st = flushBuffersWhere st (const True)
+forceFlushAllBuffers st = flushBuffersWhere st (\queue task -> True <$ writeWork queue task) (const True)
 
 
--- | Non-blocking enqueue of a buffer into its shard's drainFlushQ.
--- Returns False if the queue is full (caller may bump drop metric).
-enqueueFlush :: ShardState s -> Projects.ProjectId -> Text -> ServiceBuffer -> UTCTime -> IO Bool
-enqueueFlush shard pid svcName sb now = atomically do
-  full <- isFullTBQueue shard.drainFlushQ
-  if full
-    then pure False
-    else do
-      writeTBQueue
-        shard.drainFlushQ
-        DrainFlushTask
-          { projectId = pid
-          , serviceName = svcName
-          , spans = reverse sb.pendingSpans
-          , flushedAt = now
-          }
-      pure True
+-- | Enqueue a buffer with the caller's backpressure policy.
+enqueueFlush :: (DrainFlushTask -> STM Bool) -> Projects.ProjectId -> Text -> ServiceBuffer -> UTCTime -> NotInstrumented (IO Bool)
+enqueueFlush send pid svcName sb now = atomically $ send DrainFlushTask{projectId = pid, serviceName = svcName, spans = reverse sb.pendingSpans, flushedAt = now}
 
 
--- | Check if all ingress + drain-flush queues are empty across shards.
-allQueuesDrained :: WorkerState s -> IO Bool
+-- | Every queue is empty and every claimed callback has finished.
+allQueuesDrained :: WorkerState s -> STM Bool
 allQueuesDrained st =
-  atomically
-    $ V.and
+  V.and
     <$> V.forM st.shards \shard -> do
-      depth <- readTVar shard.queueDepth
-      drainEmpty <- isEmptyTBQueue shard.drainFlushQ
-      pure (depth == 0 && drainEmpty)
+      andM [workQueueDrained shard.ingressQ, workQueueDrained shard.drainFlushQ, workQueueDrained shard.rehydrationQ]

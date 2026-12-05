@@ -22,8 +22,10 @@ module CLI.Commands (
   EventsContextOpts (..),
   -- Metrics
   runMetricsQuery,
+  runMetricsList,
   runMetricsChart,
   MetricsQueryOpts (..),
+  MetricsListOpts (..),
   MetricsChartOpts (..),
   -- Charts and dashboards in the terminal
   runChart,
@@ -51,26 +53,24 @@ module CLI.Commands (
 import Relude
 
 import CLI.Chart qualified as Chart
-import CLI.Config (CLIConfig (..), ConfigKey (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
-import CLI.Core (Ingestion, OutputMode (..), apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
+import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
+import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView (EventRow (..), LogFormat (..), eventRows, parseLogFormat, renderEventLine, renderLogfmt, renderWaterfall)
 import CLI.Resource qualified as CLIResource
 import CLI.Table (termWidth)
 import CLI.UI (Picker, inputForm, selectFromList, withSpinner)
-import CLI.Validate (validateAndNormalizeKind, validateDurationOrDie, validateOrDie, validateQueryOrDie)
+import CLI.Validate (EventKind (..), validateDurationOrDie, validateKindOrDie, validateOrDie, validateQueryOrDie, validateSinceOrDie)
 import Control.Exception (bracket)
 import Control.Lens ((%~), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AL
-import Data.ByteString qualified as BS
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
+import Data.Char (isHexDigit, isSpace)
 import Data.Default (def)
 import Data.Effectful.Wreq (HTTP, runHTTPWreq)
 import Data.HashMap.Strict qualified as HM
-import Data.List.Extra (chunksOf)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -83,7 +83,8 @@ import Effectful
 import Effectful.Environment (Environment)
 import Effectful.Environment qualified as Env
 import Effectful.FileSystem (FileSystem)
-import Numeric (showHex)
+import Network.HTTP.Client qualified as HTTP
+import Network.HTTP.Types qualified as HT
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context.ThreadLocal qualified as OtelCtx
 import OpenTelemetry.Exporter.InMemory.Span (inMemoryListExporter)
@@ -96,8 +97,11 @@ import OpenTelemetry.Trace qualified as Trace
 import OpenTelemetry.Trace.Id.Generator.Default (defaultIdGenerator)
 import Options.Applicative (Parser, help, long, maybeReader, metavar, option)
 import Pages.Charts.Types (MetricsData (..))
-import Pkg.CLIFormat (cleanSummaryValue, evalCond, extractColIdxMap, extractInt, extractRawRows, extractRows, extractTextArray, renderSummaryCell, valToText)
+import Pkg.CLIFormat (cleanSummaryValue, escapeControls, evalCond, extractColIdxMap, extractInt, extractRawRows, extractRows, extractTextArray, renderSummaryCell, valToText)
 import Pkg.Deriving (decodeEnumSC)
+import Pkg.Duration qualified as Duration
+import Pkg.Parser.Expr (kqlQuoted)
+import Pkg.Parser.Stats (parseQueryToAST, rowFiltersOnly)
 import System.IO (hPutStrLn)
 import System.Process (spawnProcess)
 import UnliftIO.Concurrent (threadDelay)
@@ -137,13 +141,15 @@ runAuth = \case
     -- input.
     whenM isJsonOutput $ dieWith "non-interactive output mode (--json/--yaml or piped stdout): pass --token; interactive login is disabled"
     cfg <- resolveConfig
+    -- The login is saved for every later command: never take it from a server a cloned repo chose.
+    whenJust cfg.untrustedBy \file -> dieWith $ file <> " sets api_url to " <> cfg.apiUrl <> ". Set MONOSCOPE_API_URL=" <> cfg.apiUrl <> " to log in there if you trust it."
     let baseUrl = cfg.apiUrl
     result <- runExceptT $ do
       bs <- ExceptT $ first show <$> apiPostUnauth baseUrl "/api/device/code" []
       resp <- hoistEither $ first toText $ AE.eitherDecode @DeviceCodeResponse bs
-      putTextLn $ "\nYour authorization code: " <> resp.userCode
-      putTextLn $ "Opening browser to: " <> resp.verificationUri
-      liftIO $ tryOpenBrowser (toString resp.verificationUri)
+      putTextLn $ "\nYour authorization code: " <> escapeControls resp.userCode
+      putTextLn $ "Opening browser to: " <> escapeControls resp.verificationUri
+      liftIO $ tryOpenBrowser resp.verificationUri
       tty <- lift isInteractiveTTY
       tokenResp <-
         ExceptT
@@ -176,6 +182,11 @@ runAuth = \case
           putTextLn $ "API URL: " <> cfg.apiUrl
           whenJust cfg.projectId $ \p -> putTextLn $ "Project: " <> p
   AuthLogout -> do
+    cfg <- resolveConfig
+    -- Deleting the local file alone left a copied token valid on the server.
+    whenJust cfg.credential \case
+      Session _ -> whenLeftM_ (apiDelete cfg "/api/device/session") $ printError . ("Could not end the session on the server: " <>) . renderAPIError
+      ApiKey _ -> pass
     removeToken
     putTextLn "Logged out"
 
@@ -272,7 +283,7 @@ newtype ServicesListOpts = ServicesListOpts
 -- of fetching 10k events to aggregate client-side.
 runServicesList :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> ServicesListOpts -> OutputMode -> Eff es ()
 runServicesList cfg opts mode = do
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   let params = [("since", fromMaybe "24H" opts.since), ("field", "resource.service.name")]
   withAPIResult cfg "/api/v1/facets" params $ \val -> do
     let services = parseServiceFacets val
@@ -280,7 +291,7 @@ runServicesList cfg opts mode = do
     renderWith mode normalized
       $ if null services
         then putTextLn "No services found"
-        else renderTable ["service", "events"] [[s.name, show s.events] | s <- services]
+        else renderTable ["service", "events"] [[escapeControls s.name, show s.events] | s <- services]
 
 
 -- | One row of @services list@ output.
@@ -389,10 +400,25 @@ runEventsSearch :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Ev
 runEventsSearch cfg opts mode = do
   -- D5: Validate user input client-side so agents get a clear, actionable
   -- error instead of an opaque server-side HTTP 400.
-  validatedOpts <- validateEventsOpts opts
-  case planChunks validatedOpts of
-    [] -> withAPIResult cfg "/api/v1/events" (buildSearchParams validatedOpts) (renderSearchResult validatedOpts mode)
-    chunks -> runChunkedSearch cfg validatedOpts mode chunks
+  kindM <- validateEventsOpts opts
+  case slices of
+    [] -> withAPIResult cfg "/api/v1/events" (buildSearchParams opts kindM) (renderSearchResult opts mode)
+    chunks -> runChunkedSearch cfg opts kindM mode chunks
+  where
+    -- Only raw filtered rows can be merged by concatenation and deduplication.
+    -- Return newest-first relative windows; global query operations stay in one request.
+    slices :: [(NominalDiffTime, NominalDiffTime)]
+    slices
+      | chunkH <= 0 || isJust opts.from || isJust opts.to = []
+      | Just total <- toInteger <$> (parseDurationSecs =<< opts.since)
+      , total > chunk
+      , Right sections <- parseQueryToAST (rewriteBareQuery $ T.strip opts.query)
+      , rowFiltersOnly sections =
+          [(fromInteger $ min total ((i + 1) * chunk), fromInteger $ i * chunk) | i <- [0 .. (total - 1) `div` chunk]]
+      | otherwise = []
+      where
+        chunkH = fromMaybe 1 opts.chunkHours
+        chunk = toInteger chunkH * 3600
 
 
 -- | Shared rendering tail for single and chunked searches — the output
@@ -423,10 +449,11 @@ data ChunkMerge = ChunkMerge
   -- ^ merged raw logsData rows, newest slice first
   , seen :: Set Text
   -- ^ event ids already kept (dedupes slice-boundary overlap)
-  , more :: Bool
-  , cur :: AE.Value
-  , stopped :: Bool
+  , continuation :: SearchContinuation
   }
+
+
+data SearchContinuation = SearchComplete | SearchMore (Maybe AE.Value)
 
 
 -- | Chunked search. Slices are an internal transport detail — one HTTP
@@ -440,121 +467,61 @@ data ChunkMerge = ChunkMerge
 -- following the cursor continues into them without duplicates.
 runChunkedSearch
   :: (Environment :> es, HTTP :> es, IOE :> es)
-  => CLIConfig -> EventsSearchOpts -> OutputMode -> [(Text, Text)] -> Eff es ()
-runChunkedSearch cfg validatedOpts mode slices = do
-  printDebug $ "auto-chunk: " <> show (length slices `div` 2) <> " slices (use --chunk-hours 0 to disable)"
-  -- Resolve sentinel offsets ("Nh") to absolute ISO 8601 strings anchored on
-  -- one clock so a slow first request can't nudge later slice boundaries.
+  => CLIConfig -> EventsSearchOpts -> Maybe EventKind -> OutputMode -> [(NominalDiffTime, NominalDiffTime)] -> Eff es ()
+runChunkedSearch cfg validatedOpts kindM mode slices = do
+  printDebug $ "auto-chunk: " <> show (length slices) <> " slices (use --chunk-hours 0 to disable)"
+  -- Anchor every slice to one clock so slow requests cannot shift boundaries.
   now <- liftIO Data.Time.getCurrentTime
   let firstOnly = validatedOpts.firstOnly || validatedOpts.idOnly
-      -- sliceOffsets emits slices newest-first already (i counts down)
-      newestFirst = map (resolveOffsetPair now) (chunksOf 2 slices)
+      timestamp offset = toText $ iso8601Show $ addUTCTime (negate offset) now
+      newestFirst = [[("from", timestamp older), ("to", timestamp newer)] | (older, newer) <- slices]
       baseOpts :: EventsSearchOpts
       baseOpts = validatedOpts{since = Nothing, from = Nothing, to = Nothing}
-      baseParams = filter (\(k, _) -> k `notElem` ["since", "from", "to", "limit"]) (buildSearchParams baseOpts)
-  ref <- newIORef (ChunkMerge Nothing [] mempty False AE.Null False)
-  forM_ newestFirst $ \chunkParams -> do
-    st <- readIORef ref
-    let remaining = validatedOpts.limit <&> subtract (length st.rows)
-    if st.stopped || (firstOnly && not (null st.rows))
-      then pass
-      else case remaining of
-        Just r | r <= 0 -> writeIORef ref st{stopped = True, more = True}
-        _ -> do
-          let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
-          withAPIResult cfg "/api/v1/events" params $ \val ->
-            whenJust (decodeEvents val) $ \d -> do
-              st' <- readIORef ref
-              -- Server contract: /api/v1/events rows carry an id column. If it's
-              -- missing, fall back to whole-row JSON as the dedup key (correct
-              -- but O(rowSize) per row) and surface the violation in debug output.
-              let idIdxM = Map.lookup "id" d.idxMap
-                  keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
-                  fresh = filter (\r -> keyOf r `S.notMember` st'.seen) d.rawRows
-                  sliceMore = d.hasMore == AE.Bool True
-              when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
-              writeIORef
-                ref
-                st'
-                  { template = st'.template <|> Just val
-                  , rows = st'.rows <> fresh
-                  , seen = st'.seen <> S.fromList (map keyOf fresh)
-                  , more = st'.more || sliceMore
-                  , cur = if sliceMore then d.cursor else st'.cur
-                  , stopped = sliceMore || (firstOnly && not (null fresh))
-                  }
-  final <- readIORef ref
+      baseParams = filter (\(k, _) -> k `notElem` ["since", "from", "to", "limit"]) (buildSearchParams baseOpts kindM)
+  let gather st [] = pure st
+      gather st (chunkParams : rest) =
+        case validatedOpts.limit <&> subtract (length st.rows) of
+          Just remaining | remaining <= 0 -> pure st{continuation = SearchMore Nothing}
+          remaining -> do
+            let params = baseParams <> chunkParams <> maybe [] (\r -> [("limit", show r)]) remaining
+            withAPIResult cfg "/api/v1/events" params \val -> case decodeEvents val of
+              Nothing -> gather st rest
+              Just d -> do
+                -- Server contract: /api/v1/events rows carry an id column. If it's
+                -- missing, fall back to whole-row JSON as the dedup key (correct
+                -- but O(rowSize) per row) and surface the violation in debug output.
+                let idIdxM = Map.lookup "id" d.idxMap
+                    keyOf r = maybe (decodeUtf8 (AE.encode r)) valToText (idIdxM >>= \i -> listToMaybe (drop i r))
+                    fresh = [(key, r) | r <- d.rawRows, let key = keyOf r, key `S.notMember` st.seen]
+                    sliceMore = d.hasMore == AE.Bool True
+                    next =
+                      st
+                        { template = st.template <|> Just val
+                        , rows = st.rows <> map snd fresh
+                        , seen = st.seen <> S.fromList (map fst fresh)
+                        , continuation = if sliceMore then SearchMore (d.cursor <$ guard (d.cursor /= AE.Null)) else SearchComplete
+                        }
+                when (isNothing idIdxM) $ printDebug "auto-chunk: response has no 'id' column; deduping by full-row JSON"
+                if sliceMore || (firstOnly && not (null fresh)) then pure next else gather next rest
+  final <- gather (ChunkMerge Nothing [] mempty SearchComplete) newestFirst
   let keptRows = maybe final.rows (`take` final.rows) validatedOpts.limit
+      (hasMore, cursor) = case final.continuation of
+        SearchComplete -> (False, AE.Null)
+        SearchMore next -> (True, fromMaybe AE.Null next)
       patch =
         KM.insert "logsData" (AE.toJSON keptRows)
           . KM.insert "count" (AE.toJSON (length keptRows))
-          . KM.insert "hasMore" (AE.Bool final.more)
-          . KM.insert "cursor" final.cur
+          . KM.insert "hasMore" (AE.Bool hasMore)
+          . KM.insert "cursor" cursor
       merged = case final.template of
         Just (AE.Object o) -> AE.Object (patch o)
         _ -> AE.Object (patch mempty)
   renderSearchResult validatedOpts mode merged
 
 
--- | Decide whether to chunk. Returns:
---
--- - @[]@ when chunking is off, --from/--to are explicit, or --since is short.
--- - Otherwise a flat list of @("from", iso), ("to", iso), ...@ pairs, one
---   pair per slice, newest first. Timestamps are computed client-side so the
---   server endpoint can stay on its native ISO-8601 from/to parsing.
---
--- The planner stays pure by emitting *duration-relative offsets*; the caller
--- resolves them against one 'getCurrentTime' anchor.
-planChunks :: EventsSearchOpts -> [(Text, Text)]
-planChunks opts
-  | chunkH <= 0 = []
-  | isJust opts.from || isJust opts.to = []
-  | otherwise = case parseDurationHours =<< opts.since of
-      Just totalHours
-        | totalHours > chunkH -> sliceOffsets totalHours chunkH
-      _ -> []
-  where
-    chunkH = fromMaybe 1 opts.chunkHours
-
-
 -- | @"<n><unit>"@ → seconds; units @s@/@m@/@h@/@d@, case-insensitive.
 parseDurationSecs :: Text -> Maybe Int
-parseDurationSecs (T.toLower . T.strip -> t) =
-  asum
-    [ (* mult) <$> (readMaybe . toString =<< T.stripSuffix sfx t)
-    | (sfx, mult) <- [("s", 1), ("m", 60), ("h", 3600), ("d", 86400)]
-    ]
-
-
-parseDurationHours :: Text -> Maybe Int
-parseDurationHours = fmap (`div` 3600) . parseDurationSecs
-
-
--- | Emit @[("from", "Xh"), ("to", "Yh"), …]@ sentinel pairs that the
--- chunked runner converts to absolute ISO 8601 timestamps using
--- 'getCurrentTime'. Format: @"<hours>h"@ means "now minus that many
--- hours"; this is a CLI-internal protocol, never sent to the server as-is.
-sliceOffsets :: Int -> Int -> [(Text, Text)]
-sliceOffsets totalH chunkH =
-  let nSlices = (totalH + chunkH - 1) `div` chunkH
-      upper i = totalH - i * chunkH
-      lower i = max 0 (totalH - (i + 1) * chunkH)
-   in concat
-        [ [("from", show (upper i) <> "h"), ("to", show (lower i) <> "h")]
-        | i <- [nSlices - 1, nSlices - 2 .. 0]
-        ]
-
-
--- | Resolve a sentinel @"<N>h"@ offset pair to absolute ISO 8601 timestamps
--- anchored on the given 'now'. Slices use the same @now@ so a slow first
--- request can't drift boundaries on later slices.
-resolveOffsetPair :: UTCTime -> [(Text, Text)] -> [(Text, Text)]
-resolveOffsetPair now = map (second resolve)
-  where
-    resolve t = fromMaybe t $ do
-      hours <- readMaybe @Int . toString =<< T.stripSuffix "h" t
-      -- negate so the offset lands in the past
-      pure $ toText $ iso8601Show $ addUTCTime (fromIntegral (negate hours * 3600) :: NominalDiffTime) now
+parseDurationSecs = fmap (round . Duration.durationToSeconds) . Duration.parseDuration Duration.CaseInsensitive Duration.sinceUnits
 
 
 -- | Trim an envelope to its first array element under key @k@, preserving
@@ -574,16 +541,15 @@ emitFirstEventId v =
     ^? AL.key "events" . AL.nth 0 . AL.key "id" . AL._String
 
 
--- | Validate every flag on 'EventsSearchOpts' in one pass and apply
--- 'normalizeKind' so the wire-level @source@ value is always @log@/@span@
--- (D2). Failures print a clear message and exit non-zero (D5).
+-- | Validate every flag on 'EventsSearchOpts' in one pass and parse @--kind@
+-- into 'EventKind' (D2). Failures print a clear message and exit non-zero (D5).
 --
 -- Note: EventsTailOpts and EventsContextOpts do not carry a user-supplied KQL
 -- query (tail uses structured --service/--level flags; context uses --at +
 -- structured flags), so validateQueryOrDie is not needed for those commands.
-validateEventsOpts :: IOE :> es => EventsSearchOpts -> Eff es EventsSearchOpts
+validateEventsOpts :: IOE :> es => EventsSearchOpts -> Eff es (Maybe EventKind)
 validateEventsOpts opts = do
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   for_ opts.limit \n -> when (n <= 0) $ dieWith "--limit must be positive"
   -- Validate the text that will actually be sent. 'buildSearchParams' rewrites a
   -- bare term into a body/summary full-text predicate, so validating the raw
@@ -591,13 +557,7 @@ validateEventsOpts opts = do
   -- validation landed, `monoscope logs search POISON_ROW_DROPPED` started dying
   -- with `Unknown field "POISON_ROW_DROPPED"` before the rewrite ever ran.
   validateQueryOrDie (rewriteBareQuery (T.strip opts.query))
-  kindNorm <- validateAndNormalizeKind opts.kind
-  -- DuplicateRecordFields makes record-update on @kind@ ambiguous
-  -- (also a field on EventsTailOpts/EventsContextOpts) — bind to a typed let
-  -- so GHC resolves which record we're updating.
-  let opts' :: EventsSearchOpts
-      opts' = opts{kind = kindNorm}
-  pure opts'
+  validateKindOrDie opts.kind
 
 
 -- | 'events get ID' — fetch one event (or full trace tree with --tree).
@@ -608,7 +568,7 @@ validateEventsOpts opts = do
 -- error instead of a slow range-scan fallback that hides the typo.
 runEventsGet :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> EventsGetOpts -> OutputMode -> Eff es ()
 runEventsGet cfg opts mode = do
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   case opts.at of
     Nothing -> rangeScan Nothing
     Just raw -> case iso8601ParseM (toString raw) :: Maybe UTCTime of
@@ -627,10 +587,10 @@ runEventsGet cfg opts mode = do
     isTraceId = T.length opts.eventId == 32 && T.all isHexDigit opts.eventId
     rangeScan at = do
       -- Fallback scan, also matching trace_id so bare trace IDs work.
-      let eid = T.replace "\"" "\\\"" (T.replace "\\" "\\\\" opts.eventId)
+      let eid = kqlQuoted opts.eventId
           q
-            | opts.showTree = "context.trace_id==\"" <> eid <> "\""
-            | otherwise = "(id==\"" <> eid <> "\") or (context.trace_id==\"" <> eid <> "\")"
+            | opts.showTree = "context.trace_id==" <> eid
+            | otherwise = "(id==" <> eid <> ") or (context.trace_id==" <> eid <> ")"
           bounds = case at of
             Nothing -> [("since", fromMaybe "90d" opts.since)]
             Just t -> [("from", toText $ iso8601Show t), ("to", toText $ iso8601Show t)]
@@ -665,9 +625,9 @@ runEventsTail :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Even
 runEventsTail cfg opts kindOverride = do
   -- D2/D5: validate + normalize kind before entering the poll loop so a
   -- typo doesn't burn HTTP requests every 2 seconds.
-  kindNorm <- validateAndNormalizeKind (opts.kind <|> kindOverride)
+  kindNorm <- validateKindOrDie (opts.kind <|> kindOverride)
   validateDurationOrDie "--interval" opts.interval
-  validateDurationOrDie "--since" opts.backfill
+  validateSinceOrDie opts.backfill
   fmt <- resolveFormat opts.format
   (w, color) <- chartCanvas
   let pollMs = maybe 2000 parseDurationMs opts.interval
@@ -675,9 +635,9 @@ runEventsTail cfg opts kindOverride = do
       -- land a row a second or two after its timestamp, and a gapless window
       -- would skip it forever.
       windowSecs = max 5 ((pollMs `div` 1000) * 2)
-      q = foldFiltersIntoQuery "" (maybeToList opts.service) opts.level
+      q = foldFiltersIntoQuery "" (maybeToList opts.service) opts.level kindNorm
       poll since =
-        apiGet cfg "/api/v1/events" (catMaybes [guarded (not . T.null) q <&> ("query",), Just ("since", since), ("source",) <$> kindNorm])
+        apiGet cfg "/api/v1/events" (catMaybes [guarded (not . T.null) q <&> ("query",), Just ("since", since)])
       emit r
         | not (all (`T.isInfixOf` haystack) opts.grep) = pass
         | otherwise = putTextLn $ if fmt == FmtLogfmt then renderLogfmt r else renderEventLine color w r
@@ -705,18 +665,17 @@ runEventsContext :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> E
 runEventsContext cfg opts kindOverride mode = do
   validateDurationOrDie "--window" opts.window
   center <- validateOrDie $ maybeToRight "--at: invalid ISO-8601 timestamp" (iso8601ParseM (toString opts.timestamp))
-  kindNorm <- validateAndNormalizeKind (opts.kind <|> kindOverride)
+  kindNorm <- validateKindOrDie (opts.kind <|> kindOverride)
   let halfWindow = realToFrac (parseDurationMs (fromMaybe "5m" opts.window)) / 2000 :: NominalDiffTime
       windowStart = renderTime (negate halfWindow)
       windowEnd = renderTime halfWindow
       renderTime = toText . iso8601Show . (`addUTCTime` center)
-      q = foldFiltersIntoQuery "" (maybeToList opts.service) Nothing
+      q = foldFiltersIntoQuery "" (maybeToList opts.service) Nothing kindNorm
       params =
         catMaybes
           [ if T.null q then Nothing else Just ("query", q)
           , Just ("from", windowStart)
           , Just ("to", windowEnd)
-          , ("source",) <$> kindNorm
           ]
   fmt <- resolveFormat opts.format
   withAPIResult cfg "/api/v1/events" params $ \val -> do
@@ -787,9 +746,9 @@ data TraceSummary = TraceSummary
 -- the platform's TimePicker default ('Pkg.Components.TimePicker.parseTimeRange').
 -- When --from/--to are explicit, send since="" so the server uses the absolute
 -- range instead of its own 1H fallback.
-buildSearchParams :: EventsSearchOpts -> [(Text, Text)]
-buildSearchParams opts =
-  let q = foldFiltersIntoQuery opts.query opts.service opts.level
+buildSearchParams :: EventsSearchOpts -> Maybe EventKind -> [(Text, Text)]
+buildSearchParams opts mKind =
+  let q = foldFiltersIntoQuery opts.query opts.service opts.level mKind
       includeAttributes = maybe False (any ((\field -> field == "attributes" || "attributes." `T.isPrefixOf` field) . T.strip) . T.splitOn ",") opts.fields
       sinceParam = fromMaybe (if isJust opts.from || isJust opts.to then "" else "1H") opts.since
    in catMaybes
@@ -797,7 +756,6 @@ buildSearchParams opts =
         , Just ("since", sinceParam)
         , ("from",) <$> opts.from
         , ("to",) <$> opts.to
-        , ("source",) <$> opts.kind
         , ("limit",) . show <$> opts.limit
         , ("cursor",) <$> opts.cursor
         , ("with_children", "true") <$ guard opts.withChildren
@@ -824,24 +782,26 @@ buildSearchParams opts =
 -- --level uses the stored severity field and normalizes its enum value to
 -- lower-case, so @--level error@ and @--level ERROR@ select the same rows.
 --
--- >>> foldFiltersIntoQuery "" [] Nothing
+-- >>> foldFiltersIntoQuery "" [] Nothing Nothing
 -- ""
--- >>> foldFiltersIntoQuery "errors > 0" [] Nothing
+-- >>> foldFiltersIntoQuery "errors > 0" [] Nothing Nothing
 -- "errors > 0"
--- >>> foldFiltersIntoQuery "" ["web"] Nothing
+-- >>> foldFiltersIntoQuery "" ["web"] Nothing Nothing
 -- "resource.service.name==\"web\""
--- >>> foldFiltersIntoQuery "" ["web", "worker"] Nothing
+-- >>> foldFiltersIntoQuery "" ["web", "worker"] Nothing Nothing
 -- "resource.service.name in (\"web\", \"worker\")"
--- >>> map (foldFiltersIntoQuery "" []) [Just "warn", Just "WARN"]
+-- >>> map (\l -> foldFiltersIntoQuery "" [] l Nothing) [Just "warn", Just "WARN"]
 -- ["severity.severity_text==\"warn\"","severity.severity_text==\"warn\""]
--- >>> foldFiltersIntoQuery "errors > 0" ["web"] (Just "error")
+-- >>> map (foldFiltersIntoQuery "" [] Nothing . Just) [EKLog, EKSpan]
+-- ["kind==\"log\"","kind!=\"log\""]
+-- >>> foldFiltersIntoQuery "errors > 0" ["web"] (Just "error") Nothing
 -- "resource.service.name==\"web\" and severity.severity_text==\"error\" | errors > 0"
--- >>> foldFiltersIntoQuery "POISON_ROW_DROPPED" [] Nothing
+-- >>> foldFiltersIntoQuery "POISON_ROW_DROPPED" [] Nothing Nothing
 -- "body has \"POISON_ROW_DROPPED\" or summary has \"POISON_ROW_DROPPED\""
 --
 -- Shorthand filters must run before the user's pipeline, including a leading pipe.
 -- >>> import Pkg.Parser.Stats (parseQueryToAST)
--- >>> let withError q = parseQueryToAST (foldFiltersIntoQuery q [] (Just "error"))
+-- >>> let withError q = parseQueryToAST (foldFiltersIntoQuery q [] (Just "error") Nothing)
 -- >>> let expected = parseQueryToAST "severity.severity_text==\"error\" | summarize count()"
 -- >>> map withError ["summarize count()", "| summarize count()"] == replicate 2 expected && isRight expected
 -- True
@@ -849,19 +809,24 @@ buildSearchParams opts =
 -- True
 -- >>> and [withError ("| " <> stage) == parseQueryToAST ("severity.severity_text==\"error\" | " <> stage) | stage <- ["take 10", "sort by timestamp"]]
 -- True
-foldFiltersIntoQuery :: Text -> [Text] -> Maybe Text -> Text
-foldFiltersIntoQuery query services mLevel
+-- >>> all (isRight . parseQueryToAST . foldFiltersIntoQuery "" [] Nothing . Just) [EKLog, EKSpan]
+-- True
+foldFiltersIntoQuery :: Text -> [Text] -> Maybe Text -> Maybe EventKind -> Text
+foldFiltersIntoQuery query services mLevel mKind
   | T.null prefix = rewritten
   | T.null rewritten = prefix
   | otherwise = prefix <> " | " <> T.stripStart (fromMaybe rewritten $ T.stripPrefix "|" rewritten)
   where
-    q v = "\"" <> T.replace "\"" "\\\"" v <> "\""
-    eq field val = field <> "==" <> q val
+    eq field val = field <> "==" <> kqlQuoted val
     serviceFilter = case services of
       [] -> Nothing
       [s] -> Just (eq "resource.service.name" s)
-      ss -> Just ("resource.service.name in (" <> T.intercalate ", " (map q ss) <> ")")
-    filters = catMaybes [serviceFilter, eq "severity.severity_text" . T.toLower <$> mLevel]
+      ss -> Just ("resource.service.name in (" <> T.intercalate ", " (map kqlQuoted ss) <> ")")
+    kindFilter =
+      mKind <&> \case
+        EKLog -> "kind==\"log\""
+        EKSpan -> "kind!=\"log\""
+    filters = catMaybes [kindFilter, serviceFilter, eq "severity.severity_text" . T.toLower <$> mLevel]
     prefix = T.intercalate " and " filters
     rewritten = rewriteBareQuery (T.strip query)
 
@@ -897,8 +862,8 @@ rewriteBareQuery t
   | T.null t = t
   | hasOperator t = t
   | otherwise =
-      let escaped = T.replace "\"" "\\\"" t
-       in "body has \"" <> escaped <> "\" or summary has \"" <> escaped <> "\""
+      let quoted = kqlQuoted t
+       in "body has " <> quoted <> " or summary has " <> quoted
   where
     -- Operators / grouping disable the rewrite; multi-word phrases ("foo
     -- bar") are still rewritten so a phrase search Just Works.
@@ -989,8 +954,8 @@ renderEventsTable val mFields = case val of
         picked = [(c, i) | c <- filteredCols, Just i <- [Map.lookup c idxMap]]
         cell c i r =
           let v = fromMaybe "" $ listToMaybe (drop i r)
-           in if c `elem` (["summary", "latency_breakdown"] :: [Text]) then renderSummaryCell v else v
-    renderTable (map fst picked) [[cell c i r | (c, i) <- picked] | r <- rows]
+           in if c `elem` (["summary", "latency_breakdown"] :: [Text]) then renderSummaryCell v else escapeControls v
+    renderTable (map (escapeControls . fst) picked) [[cell c i r | (c, i) <- picked] | r <- rows]
     putTextLn $ "\n" <> show count <> " results"
   _ -> renderJSON val
 
@@ -1036,6 +1001,16 @@ data MetricsQueryOpts = MetricsQueryOpts
   deriving stock (Show)
 
 
+data MetricsListOpts = MetricsListOpts
+  { service :: Maybe Text
+  , search :: Maybe Text
+  , limit :: Maybe Int
+  , offset :: Maybe Int
+  , inactive :: Bool
+  }
+  deriving stock (Show)
+
+
 data MetricsChartOpts = MetricsChartOpts
   { expression :: Text
   , since :: Maybe Text
@@ -1048,12 +1023,34 @@ data MetricsChartOpts = MetricsChartOpts
 
 runMetricsQuery :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> MetricsQueryOpts -> OutputMode -> Eff es ()
 runMetricsQuery cfg opts mode = do
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   let params = metricsParams opts.expression opts.since opts.from opts.to
   withAPIResult cfg "/api/v1/metrics" params $ \val ->
-    withMetricsData val (renderJSON val) $ \md -> do
+    withMetricsData val (renderJSON val >> whenJust opts.assert (const $ dieWith "--assert could not be evaluated: the response is not a metrics result (rerun with --debug for the decode error)")) $ \md -> do
       renderWith mode val (renderMetricsTable md)
       whenJust opts.assert $ checkAssertion md
+
+
+runMetricsList :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> MetricsListOpts -> OutputMode -> Eff es ()
+runMetricsList cfg opts mode =
+  withAPIResult
+    cfg
+    "/api/v1/metrics/catalog"
+    ( catMaybes
+        [ ("service",) <$> opts.service
+        , ("search",) <$> opts.search
+        , (\value -> ("limit", show value)) <$> opts.limit
+        , (\value -> ("offset", show value)) <$> opts.offset
+        , guard opts.inactive $> ("active", "false")
+        ]
+    )
+    \val ->
+      renderWith mode val $ case val ^? AL.key "metrics" . AL._Array of
+        Nothing -> renderJSON val
+        Just metrics -> do
+          renderTable ["metric", "type", "unit", "last seen"] (metricCatalogRow <$> V.toList metrics)
+          when (val ^? AL.key "hasMore" . AL._Bool == Just True)
+            $ putTextLn "More metrics are available; use --offset to read the next page."
 
 
 runMetricsChart :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> MetricsChartOpts -> OutputMode -> Eff es ()
@@ -1091,7 +1088,7 @@ runChart :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> ChartCmdO
 runChart cfg opts mode = do
   -- Validate --watch up front so a typo doesn't silently fall back to 5s.
   validateDurationOrDie "--watch" opts.watch
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   let params = metricsParams opts.query opts.since opts.from opts.to <> maybe [] (\s -> [("source", s)]) opts.source
       run = withAPIResult cfg "/api/v1/metrics" params \val ->
         withMetricsData val (renderJSON val) \md -> do
@@ -1132,7 +1129,7 @@ drawMetrics opts md = do
 -- | @(label, value)@ pairs for a bar chart: first column labels, second sizes.
 labelledRows :: MetricsData -> [(Text, Double)]
 labelledRows md =
-  [ (fromMaybe "" (r V.!? 0), fromMaybe 0 (readMaybe . toString =<< r V.!? 1))
+  [ (maybe "" escapeControls (r V.!? 0), fromMaybe 0 (readMaybe . toString =<< r V.!? 1))
   | r <- V.toList md.dataText
   ]
 
@@ -1157,7 +1154,7 @@ newtype StatusOpts = StatusOpts {since :: Maybe Text}
 -- terminal, and it is four requests rather than four commands.
 runStatus :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> StatusOpts -> OutputMode -> Eff es ()
 runStatus cfg opts mode = do
-  validateDurationOrDie "--since" opts.since
+  validateSinceOrDie opts.since
   let since = fromMaybe "1h" opts.since
       -- One panel failing shouldn't take the overview down, but it must not
       -- look like "nothing happened" either: the reason is reported inline.
@@ -1195,13 +1192,13 @@ runStatus cfg opts mode = do
       Left err -> Chart.colorize color (Chart.seriesColor 6) ("  unavailable: " <> renderAPIError err)
       Right page -> case mapMaybe (^? AL.key "title" . AL._String) page.items of
         [] -> Chart.dim color "  none"
-        ts -> unlines ["  " <> Chart.ellipsize (w - 2) t | t <- ts]
+        ts -> unlines ["  " <> Chart.ellipsize (w - 2) (escapeControls t) | t <- ts]
     let alerting = alertingMonitors monitors
     section "Monitors"
     putTextLn
       $ if null alerting
         then Chart.dim color "  all quiet"
-        else unlines ["  " <> Chart.colorize color (Chart.seriesColor 6) ("ALERTING  " <> t) | t <- alerting]
+        else unlines ["  " <> Chart.colorize color (Chart.seriesColor 6) ("ALERTING  " <> escapeControls t) | t <- alerting]
 
 
 -- | Titles of monitors currently in an alerting state.
@@ -1281,10 +1278,7 @@ uiPath pid target argM sinceM =
 -- >>> urlEncode "trace_id==\"a b\""
 -- "trace_id%3D%3D%22a%20b%22"
 urlEncode :: Text -> Text
-urlEncode = T.concatMap \c ->
-  if isAsciiUpper c || isAsciiLower c || isDigit c || c `elem` ("-_.~" :: [Char])
-    then one c
-    else T.concat ["%" <> T.justifyRight 2 '0' (T.toUpper (toText (showHex b ""))) | b <- BS.unpack (encodeUtf8 (one c :: Text))]
+urlEncode = decodeUtf8 . HT.urlEncode True . encodeUtf8
 
 
 data OpenOpts = OpenOpts
@@ -1308,7 +1302,7 @@ runOpen cfg opts = do
     AE.Success me -> do
       let url = T.dropWhileEnd (== '/') me.hostUrl <> uiPath me.projectId target opts.arg opts.since
       putTextLn url
-      unless opts.printOnly $ liftIO (tryOpenBrowser (toString url))
+      unless opts.printOnly $ liftIO (tryOpenBrowser url)
 
 
 -- | Just the fields of @/api/v1/me@ the CLI uses.
@@ -1338,8 +1332,8 @@ data DashboardRenderOpts = DashboardRenderOpts
 runDashboardRender :: (Environment :> es, HTTP :> es, IOE :> es, Picker :> es) => CLIConfig -> DashboardRenderOpts -> OutputMode -> Eff es ()
 runDashboardRender cfg opts mode = do
   validateDurationOrDie "--watch" opts.watch
-  validateDurationOrDie "--since" opts.since
-  dashboardId <- CLIResource.selectResourceId cfg CLIResource.Dashboards mode opts.dashboardId
+  validateSinceOrDie opts.since
+  dashboardId <- CLIResource.selectResourceId cfg "dashboards" mode opts.dashboardId
   let params =
         catMaybes
           [ ("tab",) <$> opts.tab
@@ -1354,6 +1348,14 @@ runDashboardRender cfg opts mode = do
         mapM_ putTextLn (Dash.renderDashboard color w d)
       (_, AE.Success _) -> renderJSON val
       (_, AE.Error msg) -> printDebug ("dashboard decode failed: " <> toText msg) >> renderJSON val
+
+
+-- | A catalog row: metric names, types and units are ingested telemetry, so they reach the terminal inert.
+--
+-- >>> metricCatalogRow (AE.object ["metricName" AE..= ("m\ESC]0;x\a" :: Text), "metricUnit" AE..= ("ms" :: Text)])
+-- ["m\\ESC]0;x\\a","","ms",""]
+metricCatalogRow :: AE.Value -> [Text]
+metricCatalogRow metric = [escapeControls $ fromMaybe "" $ metric ^? AL.key k . AL._String | k <- ["metricName", "metricType", "metricUnit", "lastSeen"]]
 
 
 metricsParams :: Text -> Maybe Text -> Maybe Text -> Maybe Text -> [(Text, Text)]
@@ -1394,7 +1396,7 @@ withMetricsData val onFail onOk = case AE.fromJSON val of
 renderMetricsTable :: IOE :> es => MetricsData -> Eff es ()
 renderMetricsTable md@MetricsData{headers, dataText}
   | V.null headers = renderJSON md
-  | otherwise = renderTable (V.toList headers) (V.toList (V.toList <$> dataText))
+  | otherwise = renderTable (escapeControls <$> V.toList headers) (V.toList (V.toList . fmap escapeControls <$> dataText))
 
 
 checkAssertion :: IOE :> es => MetricsData -> Text -> Eff es ()
@@ -1408,9 +1410,7 @@ checkAssertion MetricsData{dataFloat} cond = case dataFloat of
 -- if the suffix is missing or unparseable; bare numbers are NOT accepted
 -- as seconds (validateDurationFor would have rejected them at flag parse).
 parseDurationMs :: Text -> Int
-parseDurationMs (T.toLower . T.strip -> t)
-  | Just n <- T.stripSuffix "ms" t = fromMaybe 5000 (readMaybe $ toString n)
-  | otherwise = maybe 5000 (* 1000) (parseDurationSecs t)
+parseDurationMs = maybe 5000 Duration.durationToMs . Duration.parseDuration Duration.CaseInsensitive Duration.durationUnits
 
 
 -- Device auth helpers
@@ -1440,8 +1440,20 @@ pollForToken baseUrl deviceCode remaining = do
     _ -> pollForToken baseUrl deviceCode (remaining - 1)
 
 
-tryOpenBrowser :: String -> IO ()
-tryOpenBrowser url =
+-- | Only a web page reaches the system opener: a server-chosen file path or custom scheme could
+-- launch a local program. Plain http is for a local install.
+--
+-- >>> map openableUrl ["https://app.monoscope.tech/device?code=AB", "http://localhost:8080/device", "./x.command", "file:///tmp/x", "javascript:alert(1)", "http://evil.example/x", "GET https://a.b"]
+-- [Just "https://app.monoscope.tech/device?code=AB",Just "http://localhost:8080/device",Nothing,Nothing,Nothing,Nothing,Nothing]
+openableUrl :: Text -> Maybe Text
+openableUrl u = do
+  guard $ not (T.any isSpace u)
+  req <- HTTP.parseRequest (toString u)
+  u <$ guard (HTTP.secure req || HTTP.host req `elem` ["localhost", "127.0.0.1"])
+
+
+tryOpenBrowser :: Text -> IO ()
+tryOpenBrowser u = whenJust (toString <$> openableUrl u) \url ->
   void
     $ tryAny
     $ void (spawnProcess "open" [url])

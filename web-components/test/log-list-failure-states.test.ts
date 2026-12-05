@@ -6,6 +6,7 @@
 // screen. Getting that split wrong during an incident either hides the cause or throws away
 // the evidence. None of these paths were tested.
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
+import { ShownFailure } from '../src/fetch-failures';
 import { serverTransport, logPage, deferredTransport, mountList, ids, treeFromLogs } from './log-list-harness';
 
 // The two channels the component reports on: a parse error routed to the query box, and a
@@ -38,12 +39,37 @@ let events: ReturnType<typeof listen>;
 beforeEach(() => (events = listen()));
 afterEach(() => {
   events.stop();
+  document.body.replaceChildren();
   vi.restoreAllMocks();
 });
 
 describe('a query the server rejects', () => {
   // It belongs under the query box, beside the editor's client-side squiggles — the same
   // channel the server's HX-Trigger uses — not only in the row area.
+  test('an obsolete preload cannot publish a query error', async () => {
+    const el = await mountList();
+    let resolve!: (data: unknown) => void;
+    window.logDataPromise = new Promise((done) => { resolve = done; });
+    const stale = el.fetchData('obsolete', true);
+    el.transport = serverTransport(logPage(['current']));
+    await el.fetchData('current', true);
+    resolve({ error: 'unknown field in obsolete query' });
+    await stale;
+    expect(events.parseErrors).toEqual([]);
+    expect(ids(el)).toEqual(['current']);
+  });
+
+  test('changing result mode clears the previous mode failure', async () => {
+    const el = await mountList();
+    el.transport = async () => { throw new Error('log query failed'); };
+    await el.fetchData('failed-logs', true);
+    expect((el as any).fetchError).toBe('log query failed');
+    el.mode = 'sessions';
+    await el.updateComplete;
+    expect((el as any).fetchError).toBeNull();
+    expect(el.textContent).not.toContain('log query failed');
+  });
+
   test('is routed to the query box', async () => {
     const el = await mountList();
     (window as any).logDataPromise = Promise.resolve({ error: 'unknown field: srvice.name' });
@@ -172,6 +198,21 @@ describe('a superseded request', () => {
   });
 });
 
+test('a delayed session response cannot replace the current query summary', async () => {
+  const region = document.createElement('div');
+  region.id = 'page-summary-region';
+  document.body.appendChild(region);
+  const el = await mountList({ mode: 'sessions' } as any);
+  let resolve!: (data: unknown) => void;
+  window.logDataPromise = new Promise((done) => { resolve = done; });
+  const stale = el.fetchData('obsolete', true);
+  window.logDataPromise = Promise.resolve({ logsData: [], summaryHtml: '<b>Current summary</b>' });
+  await el.fetchData('current', true);
+  resolve({ logsData: [], summaryHtml: '<b>Obsolete summary</b>' });
+  await stale;
+  expect(region.textContent).toBe('Current summary');
+});
+
 describe('an empty result', () => {
   test('widens the time range while keeping the active query', async () => {
     const query = 'level == "ERROR"';
@@ -249,5 +290,42 @@ describe('an empty result', () => {
 
     expect((el as any).expandTimeRange).toBe(false);
     expect((el as any).hasNewer).toBe(false);
+  });
+});
+
+// The browser SDK files every console.error as a runtime exception, so a failure the reader is
+// already shown is only warned — that is how "Database temporarily unavailable" became an issue.
+describe('console reporting', () => {
+  test.each([
+    ['a fetch failure is only warned', new ShownFailure('Database temporarily unavailable'), 'warn'],
+    ['a code bug is still an error', new TypeError('x is undefined'), 'error'],
+  ] as const)('%s', async (_, error, level) => {
+    const spies = { warn: vi.spyOn(console, 'warn').mockImplementation(() => {}), error: vi.spyOn(console, 'error').mockImplementation(() => {}) };
+    const el = await mountList();
+    el.transport = async () => {
+      throw error;
+    };
+    await el.fetchData('bad', true);
+    expect((el as any).fetchError).toBe(error.message);
+    expect(spies[level]).toHaveBeenCalledWith(error);
+    expect(spies[level === 'warn' ? 'error' : 'warn']).not.toHaveBeenCalledWith(error);
+  });
+});
+
+// Regression: a log worker whose script never loads ("[Worker] Error: the log worker failed to load",
+// a chunk gone after a deploy or a page tearing down) was filed as an issue and left requests waiting.
+describe('a log worker that fails to load', () => {
+  test('falls back to fetching on the main thread, including requests already waiting', async () => {
+    const el = await mountList();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ logsData: [], cols: [], colIdxMap: {}, count: 0, hasMore: false })));
+    (el as any).initWorker();
+    const waiting = (el as any).workerFetch('/p/x/log_explorer/data');
+    (el as any).workerState.worker.onerror(new ErrorEvent('error'));
+    await expect(waiting).resolves.toMatchObject({ tree: [], meta: { hasMore: false } });
+    expect((el as any).workerState.kind).toBe('fallback');
+    expect(errors).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });

@@ -2,11 +2,13 @@ module Models.DashboardTemplatesSpec (spec) where
 
 import Data.Effectful.Hasql (SqlSource (..))
 import Data.List qualified as L (isSuffixOf)
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Models.Projects.DashboardTemplates (dashboardTemplatesCompiled)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Pkg.Components.Widget qualified as Widget
-import Pkg.Parser (browserKql, parseQueryToAST)
+import Pkg.Parser (BinDensity (BarDensity), TemplateLang (..), browserKql, fillQueryTemplate, fixedUTCTime, kqlConstants, parseQueryToAST, requestKql, variablePresets)
 import Relude
 import System.Directory (listDirectory)
 import Test.Hspec (Spec, describe, expectationFailure, it, runIO, shouldBe, shouldSatisfy)
@@ -18,7 +20,7 @@ templatesDir = "static/public/dashboards"
 
 -- | Replace {{placeholder}} spans with a literal so template queries parse standalone.
 stripPlaceholders :: Text -> Text
-stripPlaceholders t = case T.splitOn "{{" $ T.replace "{{browser_kql}}" browserKql $ T.replace "{{const-endpointFilter}}" "hashes[*] == \"x\"" t of
+stripPlaceholders t = case T.splitOn "{{" $ Map.foldrWithKey (\k v -> T.replace ("{{" <> k <> "}}") v) (T.replace "{{const-endpointFilter}}" "hashes[*] == \"x\"" t) kqlConstants of
   (prefix : rest) -> prefix <> mconcat [(\(_, after) -> "x" <> T.drop 2 after) (T.breakOn "}}" seg) | seg <- rest]
   [] -> t
 
@@ -36,6 +38,7 @@ spec = describe "dashboard templates" do
 
   it "every template YAML parses into a Dashboard" do
     map (.file) templates `shouldBe` map (Just . fromString) files
+    map (.file) dashboardTemplatesCompiled `shouldBe` map (.file) templates
 
   it "every KQL widget query parses" do
     let broken =
@@ -76,8 +79,9 @@ spec = describe "dashboard templates" do
       Nothing -> expectationFailure "missing template: rum.yaml"
       Just d -> do
         let sqlWidgets = [w | w <- Dashboards.allWidgets d, isJust w.sql]
+            expand = fillQueryTemplate SqlTemplate $ variablePresets BarDensity "project" Nothing Nothing [] fixedUTCTime
         sqlWidgets `shouldSatisfy` (not . null)
-        forM_ sqlWidgets \w -> (w.title, any (T.isInfixOf "{{query_ast_filters}}") w.sql, any (T.isInfixOf "{{var-app}}") w.query) `shouldBe` (w.title, True, True)
+        forM_ sqlWidgets \w -> (w.title, any (T.isInfixOf "{{query_ast_filters}}" . expand) w.sql, any (T.isInfixOf "{{var-app}}") w.query) `shouldBe` (w.title, True, True)
 
   it "endpoint latency summaries average percentile buckets and declare milliseconds" $ withEndpointTemplate \d -> do
     let flatten w = w : maybe [] (concatMap flatten) w.children

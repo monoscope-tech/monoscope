@@ -1,8 +1,10 @@
-module Pages.BodyWrapper (bodyWrapper, BWConfig (..), OnboardingStep (..), stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, checkFreeTierStatus) where
+module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
 
+import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
 import Data.Default (Default, def)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.UUID qualified as UUID
 import Data.HashMap.Strict qualified as HM
 import Data.List (lookup, partition)
 import Data.Text qualified as T
@@ -19,30 +21,26 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxIndicator_, hxPost_, hxPushUrl_, hxSelect_, hxSwap_, hxTarget_, hxTrigger_, hxVals_)
 import Lucid.Hyperscript (__)
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects (OnboardingStep (..))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Pages.CommandPalette qualified as CommandPalette
 import Pages.Components qualified as Components
-import Pkg.DeriveUtils (DB, UUIDId, WrappedEnumShow (..), assetUrl, viteAssetFile)
+import Pages.LogExplorer.LogItem qualified as LogItem
+import Pkg.DeriveUtils (DB, UUIDId (..), assetUrl)
+import Pkg.ViteAsset (viteAssetFile)
 import PyF
 import Relude hiding (ask)
 import System.Config (AuthContext (..), DeploymentEnv (Dev), EnvConfig (..))
-import System.Types (ATAuthCtx)
-import Utils (FieldMenuCtx (..), FreeTierStatus (..), LoadingSize (..), LoadingType (..), explorerTabs, faSprite_, fieldContextMenuItems_, fieldMenuActions, freeTierUsageBanner, freeTierUsageStatus, infrastructureTabs, loadingIndicatorWith_, navTabAttrs, popoverPanel_, popoverTrigger_)
-import Web.HttpApiData (FromHttpApiData)
+import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
+import Utils (FieldMenuCtx (..), FreeTierStatus (..), LoadingSize (..), LoadingType (..), faSprite_, fieldContextMenuItems_, fieldMenuActions, fmtInt, freeTierUsageBanner, freeTierUsageStatus, loadingIndicatorWith_, navTabAttrs, popoverPanel_, popoverTrigger_, scriptJson, uiToggle_)
 import Web.I18n qualified as I18n
-
-
--- | Constructor names are the @?step=@ URL values and the stored @onboarding_steps_completed@ entries.
-data OnboardingStep = Info | Survey | NotifChannel | Integration | Pricing | Complete
-  deriving stock (Eq, Read, Show)
-  deriving (FromHttpApiData) via WrappedEnumShow OnboardingStep
-
-
-stepUrl :: Projects.ProjectId -> OnboardingStep -> Text
-stepUrl pid step = "/p/" <> pid.toText <> "/onboarding?step=" <> show step
+import Web.Links
 
 
 -- | Page-handler bootstrap. Loads (session, project), reads AuthContext, and seeds
@@ -60,16 +58,23 @@ mkProjectPageCtx = mkPageCtxWithScope False
 mkPageCtxWithScope :: Bool -> Projects.ProjectId -> ATAuthCtx (Projects.Session, Projects.Project, BWConfig)
 mkPageCtxWithScope withScope pid = do
   (sess, project, bw) <- mkAIPageCtx pid
+  viewerPermission <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid sess.user.id
   let now = bw.shellNow
-  (facetsM, (activationProgressM, conversations)) <-
+  ((facetsM, (navDashboards, navIssues)), (activationProgressM, conversations)) <-
     concurrently
-      (if withScope then SchemaCatalog.getFacetSummary (Just [envField, serviceField]) pid "otel_logs_and_spans" now now else pure Nothing)
+      ( concurrently
+          (if withScope then SchemaCatalog.getFacetSummary (Just [envField, serviceField]) pid "otel_logs_and_spans" now now else pure Nothing)
+          ( concurrently
+              (Dashboards.searchNavDashboards pid Nothing (navFlyoutLimit + 1))
+              (Issues.searchNavIssues pid Nothing (navFlyoutLimit + 1))
+          )
+      )
       ( concurrently
           (if V.elem "checklist_dismissed" project.onboardingStepsCompleted then pure Nothing else Just <$> activationProgress pid (V.elem (show Integration) project.onboardingStepsCompleted))
-          (Issues.listConversations pid)
+          (Issues.listVisibleConversations pid viewerPermission (Investigations.MemberViewer sess.user.id))
       )
   let options field = V.fromList $ sort [v.value | SchemaCatalog.FacetData m <- (.facetJson) <$> maybeToList facetsM, v <- HM.findWithDefault [] field m, not (T.null v.value)]
-  pure (sess, project, bw{activationProgressM, conversations, envOptions = options envField, serviceOptions = options serviceField, needsTagify = True})
+  pure (sess, project, bw{activationProgressM, conversations, navDashboards, navIssues, envOptions = options envField, serviceOptions = options serviceField})
   where
     envField = "resource.deployment.environment.name"
     serviceField = "resource.service.name"
@@ -84,7 +89,8 @@ mkAIPageCtx pid = do
   (sess, project) <- Projects.sessionAndProject pid
   appCtx <- EffReader.ask @AuthContext
   now <- Time.currentTime
-  pure (sess, project, def{sessM = Just sess, currProject = Just project, config = appCtx.config, shellNow = now})
+  requestId <- UUIDId <$> UUID.genUUID
+  pure (sess, project, def{sessM = Just sess, currProject = Just project, config = appCtx.config, shellNow = now, composerRequestId = Just requestId})
 
 
 -- | The checklist is a statement of customer value, not of which links someone clicked.
@@ -108,7 +114,8 @@ activationProgress pid ingestionVerified = do
         [HI.sql|
         SELECT
           EXISTS (SELECT 1 FROM projects.dashboards WHERE project_id = #{pid}),
-          EXISTS (SELECT 1 FROM monitors.query_monitors WHERE project_id = #{pid} AND deleted_at IS NULL),
+          EXISTS (SELECT 1 FROM monitors.query_monitors WHERE project_id = #{pid} AND deleted_at IS NULL)
+            OR EXISTS (SELECT 1 FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime'),
           EXISTS (SELECT 1 FROM apis.notification_test_history WHERE project_id = #{pid} AND status = 'sent')
       |]
   pure ActivationProgress{..}
@@ -121,29 +128,46 @@ tippyRight_ content = [term "data-tippy-placement" "right", term "data-tippy-con
 
 menu :: I18n.Language -> Projects.ProjectId -> [(Text, Text, Text)]
 menu lang pid =
-  [ (I18n.t lang "nav.dashboards", p "/dashboards", "dashboard")
-  , (I18n.t lang "nav.explorer", p "/log_explorer", "explore")
-  , (I18n.t lang "nav.issues", p "/issues", "bug")
-  , (I18n.t lang "nav.monitors", p "/monitors", "list-check")
-  , ("Real User Monitoring", p "/rum", "web")
-  , (I18n.t lang "nav.infrastructure", p "/infrastructure/hosts", "server")
-  , (I18n.t lang "nav.api_catalog", p "/api_catalog", "swap")
-  , ("Repositories", p "/repositories", "code-branch")
-  , (I18n.t lang "nav.reports", p "/reports", "chart-simple")
+  [ ("Home", urls.homeGet pid, "house")
+  , (I18n.t lang "nav.dashboards", dashboardsUrl pid, "dashboard")
+  , (I18n.t lang "nav.explorer", Components.logExplorerUrl pid, "explore")
+  , (I18n.t lang "nav.issues", issuesUrl pid Nothing, "bug")
+  , (I18n.t lang "nav.monitors", (urls.monitors pid).listGet Nothing Nothing, "list-check")
+  , ("Real User Monitoring", urls.rumRedirect pid [] [], "web")
+  , (I18n.t lang "nav.infrastructure", (urls.traces pid).hostsGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "server")
+  , ("LLM & Agents", (urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "sparkles")
+  , (I18n.t lang "nav.api_catalog", apiCatalogUrl pid Nothing, "swap")
+  , ("Repositories", urls.repositoriesGet pid Nothing Nothing, "code-branch")
   ]
-  where
-    p path = "/p/" <> pid.toText <> path
+
+
+-- | Every GenAI span in the Explorer (charts, facets, columns, the span drawer), filtered on the
+-- promoted @gen_ai.operation.name@ column.
+llmCallsUrl :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Text
+llmCallsUrl pid since from to = (urls.logExplorer pid).logExplorerGet (Just "attributes.gen_ai.operation.name != null") Nothing since from to Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+
+
+dashboardsUrl :: Projects.ProjectId -> Text
+dashboardsUrl pid = urls.dashboardsGetList pid Nothing Nothing Nothing Nothing Nothing Nothing def
+
+
+issuesUrl :: Projects.ProjectId -> Maybe Text -> Text
+issuesUrl pid tabM = (urls.issues pid).listGet tabM Nothing Nothing Nothing Nothing Nothing Nothing [] []
+
+
+apiCatalogUrl :: Projects.ProjectId -> Maybe Text -> Text
+apiCatalogUrl pid requestTypeM = urls.apiCatalogGet pid Nothing Nothing requestTypeM Nothing Nothing Nothing Nothing
 
 
 -- | Onboarding checklist widget for the sidenav
 onboardingChecklist_ :: Projects.Project -> ActivationProgress -> Html ()
 onboardingChecklist_ project progressState = do
-  let pid = project.id.toText
+  let pid = project.id
       items =
-        [ (progressState.ingestionVerified, ("Verify ingestion", stepUrl project.id Integration, "paper-plane"))
-        , (progressState.hasDashboard, ("Create a dashboard", "/p/" <> pid <> "/dashboards", "dashboard"))
-        , (progressState.hasMonitor, ("Create a monitor", "/p/" <> pid <> "/monitors", "bell"))
-        , (progressState.hasTestNotification, ("Send a test notification", "/p/" <> pid <> "/settings/integrations", "envelope"))
+        [ (progressState.ingestionVerified, ("Instrument your stack", stepUrl pid Instrument, "paper-plane"))
+        , (progressState.hasMonitor, ("Add uptime or alert monitor", stepUrl pid MonitorUrl, "heart-pulse"))
+        , (progressState.hasDashboard, ("Create a dashboard", dashboardsUrl pid, "dashboard"))
+        , (progressState.hasTestNotification, ("Connect alert channel", urls.projects.integrationGet pid, "envelope"))
         ]
           :: [(Bool, (Text, Text, Text))]
       doneCount = length $ filter fst items
@@ -153,7 +177,7 @@ onboardingChecklist_ project progressState = do
     $ div_ [id_ "onboarding-checklist", class_ "mt-5 pt-3 border-t border-strokeWeak"] do
       -- Collapsed state: rocket icon
       div_ [class_ "flex justify-center group-has-[#sidenav-toggle:checked]/pg:hidden"] do
-        a_ ([href_ $ "/p/" <> pid <> "/onboarding", class_ "relative tap-target"] <> tippyRight_ ("Getting Started (" <> progress <> ")")) do
+        a_ ([href_ $ urls.projects.onboading pid Nothing, class_ "relative tap-target"] <> tippyRight_ ("Getting Started (" <> progress <> ")")) do
           faSprite_ "rocket" "regular" "w-4 h-4 text-textWeak"
       -- Expanded state: full checklist
       div_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block bg-fillWeaker rounded-lg p-2.5"] do
@@ -166,7 +190,7 @@ onboardingChecklist_ project progressState = do
             button_
               [ class_ "text-textWeak opacity-50 hover:opacity-100 hover:text-textStrong tap-target cursor-pointer"
               , Aria.label_ "Dismiss getting started checklist"
-              , hxPost_ $ "/p/" <> pid <> "/onboarding/dismiss-checklist"
+              , hxPost_ $ urls.projects.onboardingDismissChecklist pid
               , hxTarget_ "#onboarding-checklist"
               , hxSwap_ "delete"
               ]
@@ -224,15 +248,39 @@ navigationResponse hxRequest page fragment =
   maybe (NavigationFull page) (const $ NavigationPartial page.content fragment) hxRequest
 
 
+-- | A library pages load on first use. The shell's @<head>@ is the same on every page because a
+-- boosted link swaps #main-content only: whatever a page put in its own head never reached a page
+-- entered by link (dashboards rendered un-hydrated until a hard refresh).
+data Dep = GridStack | HighlightJs | SqlFormatter | SwaggerUi | Tagify
+  deriving stock (Bounded, Enum, Eq, Show)
+
+
+-- | Loaded in order: a language pack registers on the core that precedes it.
+depAssets :: Dep -> [Text]
+depAssets = \case
+  GridStack -> ["/public/assets/deps/gridstack/gridstack-all.js"]
+  HighlightJs -> ["/public/assets/deps/highlightjs/highlight.min.js", "/public/assets/deps/highlightjs/elixir.min.js"]
+  SqlFormatter -> ["/public/assets/deps/highlightjs/sql-formatter.min.js"]
+  SwaggerUi -> ["/public/assets/deps/swagger-ui/swagger-ui.css", "/public/assets/css/swagger-ui-theme.css", "/public/assets/deps/swagger-ui/swagger-ui-bundle.js"]
+  Tagify -> ["/public/assets/css/thirdparty/tagify.min.css", "/public/assets/deps/tagify/tagify.min.js"]
+
+
+-- | A JS promise that settles once the DOM is parsed and every dep has loaded; each dep loads once.
+loadDeps :: [Dep] -> Text
+loadDeps ds = "window.loadDeps(" <> T.intercalate ", " ["'" <> show d <> "'" | d <- ds] <> ")"
+
+
 -- TODO: Rename to pageCtx
 data BWConfig = BWConfig
   { sessM :: Maybe Projects.Session
   , currProject :: Maybe Projects.Project
   , prePageTitle :: Maybe Text
   , pageTitle :: Text
+  , pageTitleUrl :: Maybe Text -- Link for a parent breadcrumb with a dynamic route.
   , pageTitleSuffix :: Maybe Text -- Additional breadcrumb after pageTitle (e.g., tab name)
   , pageTitleModalId :: Maybe Text -- Modal ID for renaming page title
   , pageTitleSuffixModalId :: Maybe Text -- Modal ID for renaming suffix (e.g., tab)
+  , pageTitleSwitcherUrl :: Maybe Text -- The title opens a list of its siblings, fetched on first open, to switch to
   , menuItem :: Maybe Text -- Use PageTitle if menuItem is not set
   , navTabs :: Maybe (Html ())
   , pageActions :: Maybe (Html ())
@@ -240,9 +288,7 @@ data BWConfig = BWConfig
   , isSettingsPage :: Bool
   , freeTierStatus :: FreeTierStatus
   , hideNavbar :: Bool -- When True, hides the entire navbar
-  , needsGridStack :: Bool
-  , needsTagify :: Bool
-  , headContent :: Maybe (Html ()) -- Optional HTML content to include in the head
+  , pageProvidesLogDetails :: Bool -- Explorer supplies its resizable panel; other project pages use the shell drawer.
   , globalDrawerContent :: Maybe (Html ())
   , config :: EnvConfig -- Environment configuration for telemetry
   , envOptions :: V.Vector Text
@@ -251,12 +297,22 @@ data BWConfig = BWConfig
   -- Explorer's facet sidebar offers.
   , serviceOptions :: V.Vector Text
   , activationProgressM :: Maybe ActivationProgress
+  , navDashboards :: [Dashboards.NavDashboard]
+  , navIssues :: [Issues.NavIssue]
   , conversations :: [Issues.ConversationSummary]
   , activeConversationId :: Maybe (UUIDId "conversation")
+  , composerRequestId :: Maybe (UUIDId "ai_routine_run")
   , shellNow :: UTCTime
+  , guestTheme :: Maybe Text -- Theme for pages without a session (the session's theme wins otherwise)
   }
   deriving stock (Generic, Show)
   deriving anyclass (Default)
+
+
+-- | The frontend bundle this server serves. Every response carries it (System.Server), so a tab
+-- still running an earlier bundle notices on its next request and reloads once.
+frontendBuild :: Text
+frontendBuild = $(viteAssetFile "index.html")
 
 
 bodyWrapper :: BWConfig -> Html () -> Html ()
@@ -266,17 +322,20 @@ bodyWrapper bcfg child = do
       -- different conditions, and the constructor's omitted `isProd`: any non-prod deploy
       -- carrying a telemetry key rendered `new Monoscope(...)` with nothing having loaded it.
       browserMonitoring = isProd && bcfg.config.enableBrowserMonitoring && bcfg.config.telemetryApiKey /= ""
-      initialTheme = maybe "dark" (.theme) bcfg.sessM
-      themeColor = bool "#fbfcfd" "#060708" (initialTheme == "dark")
+      initialTheme = maybe (fromMaybe "dark" bcfg.guestTheme) (.theme) bcfg.sessM
+      themeColor = bool "#fbfcfd" "#111316" (initialTheme == "dark")
       projectTimeZone = mfilter (not . T.null) $ (.timeZone) <$> bcfg.currProject
   doctype_
-  html_ ([lang_ "en"] <> [data_ "timezone" tz | tz <- maybeToList projectTimeZone]) do
+  -- The theme is on <html> too: overscroll reveals html's background, which sits outside body's tokens.
+  html_ ([lang_ "en", term "data-theme" initialTheme] <> [data_ "timezone" tz | tz <- maybeToList projectTimeZone]) do
     head_ do
       title_ $ toHtml bcfg.pageTitle
       meta_ [charset_ "UTF-8"]
       meta_ [name_ "viewport", content_ "width=device-width, initial-scale=1.0"]
       meta_ [name_ "description", content_ $ "Monoscope — " <> bcfg.pageTitle]
       meta_ [httpEquiv_ "X-UA-Compatible", content_ "ie=edge"]
+      -- Before first paint, so a resized sidebar never flashes its default width.
+      script_ "try{const w=localStorage.getItem('resizer-sidenav_width');if(w)document.documentElement.style.setProperty('--sidenav-w',w)}catch{}"
       -- Keep htmx 4's explicit inheritance instead of letting htmx-2-compat switch the
       -- implicit model back on. Attributes meant to inherit say so (`hx-preload:inherited`
       -- on body / settings nav / dashboard tabs); everything else stays local, which also
@@ -291,6 +350,7 @@ bodyWrapper bcfg child = do
       link_ [rel_ "mask-icon", href_ "/public/safari-pinned-tab.svg", term "color" "#5bbad5"]
       meta_ [name_ "msapplication-TileColor", content_ "#da532c"]
       meta_ [name_ "theme-color", content_ themeColor, id_ "theme-color-meta"]
+      meta_ [name_ "monoscope-build", content_ frontendBuild]
 
       -- Resource hints. Avatars are served from /api/avatar (same origin) and easepick's
       -- CSS is self-hosted now, so only the origins actually contacted are listed — an
@@ -316,52 +376,53 @@ bodyWrapper bcfg child = do
         """
 
       let css href = link_ [rel_ "stylesheet", type_ "text/css", href_ href]
-          -- Toasts and the session replayer are post-interaction UI. Tagify is not:
-          -- dashboard filters are above the fold, and upgrading them before their CSS
-          -- arrives produces an unstyled wrapper followed by a visible resize.
+          -- Toasts and the session replayer are post-interaction UI.
           deferredCss href =
             link_ [rel_ "preload", term "as" "style", href_ href, onload_ "this.onload=null;this.rel='stylesheet'"]
           -- A late extension must bind the DOM that HTMX may already have processed.
           deferScript src = script_ ([src_ src, defer_ "true"] <> [onload_ "htmx.process(document.body)" | src == assetUrl "/public/assets/deps/htmx/hx-live-4.js"]) ("" :: Text)
-          gridStackScript src = do
-            void $ script_ "window.gridStackReady = new Promise(resolve => { window.__resolveGridStack = resolve; });"
-            script_ [src_ src, defer_ "true", onload_ "window.__resolveGridStack?.(window.GridStack)"] ("" :: Text)
       deferredCss $ assetUrl "/public/assets/css/thirdparty/rrweb.css"
-      -- main.ts fetches Tagify on demand or retries if the deferred script fails.
-      meta_ [name_ "tagify-js", content_ $ assetUrl "/public/assets/deps/tagify/tagify.min.js"]
-      meta_ [name_ "tagify-css", content_ $ assetUrl "/public/assets/css/thirdparty/tagify.min.css"]
-      mapM_ css
-        $ [assetUrl "/public/assets/css/thirdparty/tagify.min.css" | bcfg.needsTagify]
-        <> [assetUrl "/public/assets/deps/gridstack/gridstack.min.css" | bcfg.needsGridStack]
-        <> [ assetUrl "/public/assets/css/tailwind.min.css"
-           , assetUrl "/public/assets/web-components/dist/css/index.css"
-           ]
-
-      fold bcfg.headContent
+      mapM_
+        css
+        [ assetUrl "/public/assets/deps/gridstack/gridstack.min.css" -- every rule is scoped under .grid-stack
+        , assetUrl "/public/assets/css/tailwind.min.css"
+        , assetUrl "/public/assets/web-components/dist/css/index.css"
+        ]
 
       mapM_
         deferScript
-        $ [ assetUrl "/public/assets/deps/htmx/htmx-4.0.0.min.js"
-          , -- Must load immediately after htmx: restores implicit attribute inheritance
-            -- (v4 requires `:inherited` otherwise) and 4xx/5xx no-swap. The app's own
-            -- listeners use v4 event names directly, so the shim's legacy-name replay is
-            -- only load-bearing for third-party code (hyperscript binds the legacy load event).
-            assetUrl "/public/assets/deps/htmx/htmx-2-compat.js"
-          , assetUrl "/public/assets/deps/htmx/hx-preload-4.js"
-          , -- Reactive DOM bindings (`:checked="…"`, `:class`, …) so UI state that CSS
-            -- can't derive on its own stays declarative instead of scripted.
-            assetUrl "/public/assets/deps/htmx/hx-live-4.js"
-          , assetUrl "/public/assets/js/main.js"
-          , -- Dropped with the htmx 4 upgrade: multi-swap and response-targets had no
-            -- users (no `multi:` swaps, no hx-target-4xx/5xx) and no v4 port; idiomorph
-            -- is superseded by built-in outerMorph; preload.js and json-enc-2.js call the
-            -- removed defineExtension API (v4 preload ships above; json-enc and
-            -- forward-page-params are re-registered in main.ts via registerExtension).
-            assetUrl "/public/assets/js/thirdparty/_hyperscript_web0_9_93.min.js"
-          ]
-        <> [assetUrl "/public/assets/deps/tagify/tagify.min.js" | bcfg.needsTagify]
+        [ assetUrl "/public/assets/deps/htmx/htmx-4.0.0.min.js"
+        , -- Must load immediately after htmx: restores implicit attribute inheritance
+          -- (v4 requires `:inherited` otherwise) and 4xx/5xx no-swap. The app's own
+          -- listeners use v4 event names directly, so the shim's legacy-name replay is
+          -- only load-bearing for third-party code (hyperscript binds the legacy load event).
+          assetUrl "/public/assets/deps/htmx/htmx-2-compat.js"
+        , assetUrl "/public/assets/deps/htmx/hx-preload-4.js"
+        , -- Reactive DOM bindings (`:checked="…"`, `:class`, …) so UI state that CSS
+          -- can't derive on its own stays declarative instead of scripted.
+          assetUrl "/public/assets/deps/htmx/hx-live-4.js"
+        , assetUrl "/public/assets/js/main.js"
+        , -- Dropped with the htmx 4 upgrade: multi-swap and response-targets had no
+          -- users (no `multi:` swaps, no hx-target-4xx/5xx) and no v4 port; idiomorph
+          -- is superseded by built-in outerMorph; preload.js and json-enc-2.js call the
+          -- removed defineExtension API (v4 preload ships above; json-enc and
+          -- forward-page-params are re-registered in main.ts via registerExtension).
+          assetUrl "/public/assets/js/thirdparty/_hyperscript_web0_9_93.min.js"
+        ]
       script_ [src_ (assetUrl "/public/assets/deps/lit/lit-html.js"), type_ "module", defer_ "true"] ("" :: Text)
-      when bcfg.needsGridStack $ gridStackScript $ assetUrl "/public/assets/deps/gridstack/gridstack-all.js"
+      let deps = decodeUtf8 $ AE.encode $ HM.fromList [(show @Text d, map assetUrl $ depAssets d) | d <- universe @Dep]
+      script_
+        [text|
+        {
+          const urls = ${deps}, loading = {};
+          const dom = new Promise(r => document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', r, {once: true}) : r());
+          const inject = url => new Promise((onload, onerror) => document.head.append(Object.assign(document.createElement(url.endsWith('.css') ? 'link' : 'script'), url.endsWith('.css') ? {rel: 'stylesheet', href: url} : {src: url}, {onload, onerror})));
+          // One retry per asset: a deploy or a flaky network fails single requests.
+          const load = url => inject(url).catch(() => inject(url));
+          const dep = name => loading[name] ??= urls[name].reduce((p, url) => p.then(() => load(url)), dom).catch(e => { delete loading[name]; throw e; });
+          window.loadDeps = (...names) => Promise.all(names.map(dep));
+        }
+        |]
       mapM_
         deferScript
         [ assetUrl "/public/assets/deps/easepick/bundle.min.js"
@@ -373,7 +434,7 @@ bodyWrapper bcfg child = do
       -- Vendored (not unpkg): a third-party CDN must never sit on our critical path — a
       -- slow or unreachable CDN stalled first paint for every visitor. defer keeps even
       -- the local copy off the parser.
-      when browserMonitoring $ script_ [src_ $ assetUrl "/public/assets/deps/monoscope/monoscope-0.13.0.min.js", defer_ ""] ("" :: Text)
+      when browserMonitoring $ script_ [src_ $ assetUrl "/public/assets/deps/monoscope/monoscope-0.13.3.min.js", defer_ ""] ("" :: Text)
 
       -- Hashed URLs for assets the TS bundle references by path (see web-components/src/assets.ts).
       -- Those references can't carry a compile-time hash of their own, and /public/assets/* is
@@ -383,13 +444,14 @@ bodyWrapper bcfg child = do
           echartsThemeURL = assetUrl "/public/assets/roma-echarts.js" :: Text
           spriteSolidURL = assetUrl "/public/assets/svgs/fa-sprites/solid.svg" :: Text
           spriteRegularURL = assetUrl "/public/assets/svgs/fa-sprites/regular.svg" :: Text
+          worldMapURL = assetUrl "/public/assets/deps/world-110m.json" :: Text
       script_
         [text|window.assetUrls = {
           echarts: "${echartsURL}", echartsTheme: "${echartsThemeURL}",
-          spriteSolid: "${spriteSolidURL}", spriteRegular: "${spriteRegularURL}"
+          spriteSolid: "${spriteSolidURL}", spriteRegular: "${spriteRegularURL}", worldMap: "${worldMapURL}"
         };|]
 
-      script_ [type_ "module", src_ $(viteAssetFile "index.html")] ("" :: Text)
+      script_ [type_ "module", src_ frontendBuild] ("" :: Text)
 
       when isProd
         $ script_
@@ -467,10 +529,13 @@ bodyWrapper bcfg child = do
             $ section_ [class_ "flex-1 overflow-y-auto"] child
         Just sess -> do
           -- Command palette (shell rendered inline, dynamic items lazy-loaded)
-          whenJust bcfg.currProject \p -> CommandPalette.paletteShell_ p.id >> aiComposerShell_ p.id >> aiThreadRenameShell_
+          whenJust bcfg.currProject \p -> do
+            CommandPalette.paletteShell_ p.id >> aiComposerShell_ p.id >> aiThreadRenameShell_
+            -- Outside #main-content, so the assistant and its running sessions survive navigation.
+            div_ [id_ "ai-dock", hxGet_ $ urls.aiDockGet p.id Nothing Nothing, hxTrigger_ "load", hxSwap_ "outerMorph"] ""
           -- Mobile nav toggle (CSS-only sidebar control, only rendered when sidebar exists)
           when (isJust bcfg.currProject)
-            $ input_ [type_ "checkbox", class_ "hidden", id_ "mobile-nav-toggle", [__|on load if window.innerWidth < 768 then set #sidenav-toggle.checked to true|]]
+            $ uiToggle_ [class_ "hidden", id_ "mobile-nav-toggle", [__|on load if window.innerWidth < 768 then set #sidenav-toggle.checked to true|]]
           section_ [class_ "flex h-screen flex-col"] do
             forM_ bcfg.currProject \project -> do
               when (sess.user.isSudo && project.id /= Projects.demoProjectId && not (V.any ((== project.id) . (.id)) sess.persistentSession.projects.getProjects))
@@ -480,10 +545,10 @@ bodyWrapper bcfg child = do
               when (Projects.isFreeTier project.paymentPlan && Projects.projectProvider project /= Projects.NoBillingProvider)
                 $ div_ [id_ "billing-downgrade-banner", role_ "alert", class_ "flex shrink-0 flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b border-strokeWarning-strong bg-fillWarning-weak px-4 py-2 text-xs text-textStrong"] do
                   span_ "Your paid subscription is no longer active. This project has been downgraded to Free."
-                  a_ [href_ $ "/p/" <> project.id.toText <> "/manage_billing", class_ "font-medium text-textBrand underline underline-offset-2"] "Review billing or change plan"
+                  a_ [href_ $ urls.manageBillingGet project.id, class_ "font-medium text-textBrand underline underline-offset-2"] "Review billing or change plan"
                   -- A cancelled Stripe sub can't be revived from the portal; checkout starts a new one and collects what's owed.
                   let stripe = Projects.projectProvider project == Projects.StripeProvider
-                  a_ ([href_ $ "/p/" <> project.id.toText <> "/manage_billing", class_ "font-medium text-textBrand underline underline-offset-2"] <> bool [hxGet_ $ "/p/" <> project.id.toText <> "/manage_subscription", term "hx-preload" "false"] [] stripe)
+                  a_ ([href_ $ urls.manageBillingGet project.id, class_ "font-medium text-textBrand underline underline-offset-2"] <> bool [hxGet_ $ urls.projects.manageSubscriptionGet project.id, term "hx-preload" "false"] [] stripe)
                     $ bool "Update payment method" "Reactivate subscription" stripe
             -- Keep fixed fullscreen panels and drawers below the project notices.
             section_ [class_ "relative flex flex-row flex-1 min-h-0 overflow-hidden", style_ "contain: layout"] do
@@ -497,42 +562,67 @@ bodyWrapper bcfg child = do
                   then nav_ [id_ "main-navbar", class_ "hidden"] ""
                   else navbar bcfg (foldMap (\p -> menu sess.lang p.id) bcfg.currProject)
                 main_ [id_ "main-content", class_ "overflow-y-auto h-full grow"] do
-                  whenJust bcfg.currProject (\p -> freeTierUsageBanner p.id.toText bcfg.freeTierStatus)
+                  whenJust bcfg.currProject (\p -> freeTierUsageBanner (urls.manageBillingGet p.id) bcfg.freeTierStatus)
                   if bcfg.isSettingsPage
                     then maybe child (\p -> settingsWrapper p.id bcfg.pageTitle child) bcfg.currProject
                     else child
+                  unless bcfg.pageProvidesLogDetails $ forM_ bcfg.currProject \p -> do
+                    LogItem.detailsPanel_ p.id Nothing LogItem.DrawerPanel
+                    LogItem.traceOverlay_ p.id.toText LogItem.DrawerPanel Nothing
                 div_ [class_ "h-0 shrink"] do
                   Components.drawer_ "global-data-drawer" (isJust bcfg.globalDrawerContent) Nothing bcfg.globalDrawerContent ""
-                  -- Modal for copying widgets to other dashboards
-                  Components.modalWith_ "dashboards-modal" def Nothing do
-                    input_ [type_ "hidden", id_ "dashboards-modal-widget-id", name_ "widget_id"]
-                    input_ [type_ "hidden", id_ "dashboards-modal-source-dashboard-id", name_ "source_dashboard_id"]
-                    -- Only set for a widget that lives on no dashboard, whose definition
-                    -- exists solely on the client; the picker rows PUT it as the new widget.
-                    input_ [type_ "hidden", id_ "dashboards-modal-widget-json", name_ "widget_json"]
-                    div_
+                  -- Picks the dashboard a widget is added (from the explorer) or copied (from a dashboard) to.
+                  Components.floatingDialogShell_ "dashboards-modal"
+                    $ div_ [class_ "modal-box !w-full !max-w-lg !overflow-visible !rounded-none !border-0 !bg-transparent !p-0 !shadow-none"]
+                    $ Components.pickerCard_
+                      def
+                        { Components.cardClass = "w-full max-w-lg"
+                        , Components.placeholder = "Search dashboards\x2026"
+                        , Components.inputAttrs = [id_ "dashboards-modal-search", autofocus_]
+                        , Components.inputTrailing = do
+                            span_ [class_ "badge badge-ghost badge-xs max-w-48 shrink-0 gap-1 truncate text-2xs text-textWeak"] do
+                              span_ [id_ "dashboards-modal-title"] "Add to dashboard"
+                              span_ [id_ "dashboards-modal-widget-title", class_ "truncate before:me-1 before:content-['\xb7'] empty:hidden"] ""
+                            button_ [type_ "button", [__|on click call (closest <dialog/>).close()|], Aria.label_ "Close", class_ "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-iconNeutral transition-colors hover:bg-fillHover hover:text-textStrong"]
+                              $ faSprite_ "xmark" "regular" "h-3.5 w-3.5"
+                        , Components.afterList =
+                            forM_ bcfg.currProject \p -> details_ [class_ "group/new border-t border-strokeWeak", [__|on toggle if my.open call #dashboards-modal-new-title.focus() end|]] do
+                              summary_ [class_ "flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-sm text-textStrong hover:bg-fillHover focus-visible:bg-fillWeak focus-visible:outline-none [&::-webkit-details-marker]:hidden"] do
+                                Components.pickerIcon_ "plus"
+                                span_ [class_ "flex-1"] "New dashboard with this widget"
+                                faSprite_ "chevron-down" "regular" "size-3 text-iconNeutral transition-transform duration-150 group-open/new:rotate-180"
+                              form_ [hxPost_ (urls.dashboardsPost p.id), class_ "flex gap-2 px-3 pb-2.5 pt-1"] do
+                                input_ [type_ "hidden", name_ "file", value_ ""]
+                                input_ [type_ "hidden", id_ "dashboards-modal-widget-id", name_ "copyWidgetId"]
+                                input_ [type_ "hidden", id_ "dashboards-modal-source-dashboard-id", name_ "sourceDashboardId"]
+                                -- Only set for a widget that lives on no dashboard, whose definition
+                                -- exists solely on the client; the picker rows PUT it as the new widget.
+                                input_ [type_ "hidden", id_ "dashboards-modal-widget-json", name_ "widgetJson"]
+                                input_ [type_ "text", id_ "dashboards-modal-new-title", name_ "title", required_ "", autocomplete_ "off", placeholder_ "Dashboard name", Aria.label_ "New dashboard name", class_ "input input-sm min-w-0 grow max-md:text-base"]
+                                button_ [type_ "submit", class_ "btn btn-sm btn-primary shrink-0", term "hx-disable" "this"] "Create"
+                        , Components.hints = Components.pickerHints_ "Select" True
+                        }
+                    $ Components.PickerSlot
+                    $ div_
                       [ id_ "dashboards-modal-content"
-                      , class_ "dashboards-list space-y-3 max-h-160 overflow-y-auto"
-                      , hxGet_ ("/p/" <> foldMap (.id.toText) bcfg.currProject <> "/dashboards?embedded=true")
+                      , hxGet_ (foldMap (\p -> urls.dashboardsGetList p.id Nothing (Just "true") Nothing Nothing Nothing Nothing def) bcfg.currProject)
                       , hxTrigger_ "loadDashboards"
-                      , hxSelect_ "#itemsListPage"
+                      , hxSelect_ "#dashboard-picker"
                       , hxSwap_ "innerHTML"
                       , -- The source id is spread in only when set: a widget that lives on no
                         -- dashboard would otherwise send `source_dashboard_id=`, which is not
                         -- a UUID, and the whole request 400s.
                         hxVals_ "js:{copy_widget_id: document.getElementById('dashboards-modal-widget-id').value, ...(document.getElementById('dashboards-modal-source-dashboard-id').value ? {source_dashboard_id: document.getElementById('dashboards-modal-source-dashboard-id').value} : {})}"
                       ]
-                      $ replicateM_ 3 (div_ [class_ "skeleton h-16 w-full"] "")
+                    $ div_ [class_ "space-y-1 p-2", Aria.label_ "Loading dashboards", role_ "status"]
+                    $ replicateM_ 4 (div_ [class_ "skeleton h-9 w-full rounded-lg"] "")
 
       when isProd $ externalHeadScripts_ bcfg.config
       globalTemplates_
-      when isProd $ script_ [async_ "true", src_ "https://www.googletagmanager.com/gtag/js?id=AW-11285541899"] ("" :: Text)
       script_
         [text|
           window.dataLayer = window.dataLayer || [];
           function gtag(){dataLayer.push(arguments);}
-          gtag('js', new Date());
-          gtag('config', 'AW-11285541899');
 
           // These two stay inline rather than moving to the bundle with the rest of the page
           // chrome: the theme block below calls getCookie while the document is still
@@ -565,8 +655,8 @@ bodyWrapper bcfg child = do
           }
 
           function applyTheme(theme) {
-            document.body.setAttribute('data-theme', theme);
-            document.getElementById('theme-color-meta').content = theme === 'dark' ? '#060708' : '#fbfcfd';
+            [document.documentElement, document.body].forEach(el => el.setAttribute('data-theme', theme));
+            document.getElementById('theme-color-meta').content = theme === 'dark' ? '#111316' : '#fbfcfd';
           }
 
           // Suppresses transitions across the swap so the theme change doesn't flash.
@@ -583,23 +673,25 @@ bodyWrapper bcfg child = do
             syncThemeToggles(newTheme);
           }
 
-          // Match the server default: dark until the user explicitly chooses light.
+          // Match the server default: keep SSR data-theme unless a cookie explicitly overrides it.
           // OS theme changes must not override the dashboard's theme.
-          applyTheme(getCookie('theme') === 'light' ? 'light' : 'dark');
+          applyTheme(getCookie('theme') || document.documentElement.getAttribute('data-theme') || 'dark');
 
           window.addEventListener('DOMContentLoaded', () => syncThemeToggles(document.body.getAttribute('data-theme')));
       |]
       let userM = (.persistentSession.user.getUser) <$> bcfg.sessM
-          email = show $ maybe "" (.email) userM
-          name = maybe "" (\u -> u.firstName <> " " <> u.lastName) userM
+          -- Spliced into inline scripts: a project title holding </script> or a quote ran as
+          -- code on every page of the project, for every member and for sudo staff.
+          email = scriptJson $ maybe "" (CI.original . (.email)) userM
+          name = scriptJson $ maybe "" (\u -> u.firstName <> " " <> u.lastName) userM
           pidT = foldMap (.id.toText) bcfg.currProject
-          pTitle = foldMap (.title) bcfg.currProject
+          pTitle = scriptJson $ foldMap (.title) bcfg.currProject
           telemetryApiKey = bcfg.config.telemetryApiKey
           telemetryServiceName = bcfg.config.telemetryServiceName
       script_
         [text| window.addEventListener("load", (event) => {
                   if (typeof posthog !== 'undefined' && posthog && posthog.people && posthog.people.set_once) {
-                    posthog.people.set_once({email: ${email}, name: "${name}", projectId: "${pidT}", projectTitle: "${pTitle}"});
+                    posthog.people.set_once({email: ${email}, name: ${name}, projectId: "${pidT}", projectTitle: ${pTitle}});
                   }
                   // echarts.connect('default');
                 });
@@ -617,11 +709,12 @@ bodyWrapper bcfg child = do
                     window.monoscope = new Monoscope({
                       apiKey: "${telemetryApiKey}",
                       serviceName: "${telemetryServiceName}",
+                      exporterEndpoint: "https://otel.monoscopehq.com/v1/traces",
                       debug: undefined,
                       sessionReplay: ${enableReplay},
                       user: {
                         email: ${email},
-                        name: "${name}"
+                        name: ${name}
                       }
                     });
                   });
@@ -636,8 +729,9 @@ bodyWrapper bcfg child = do
         "ai-composer-modal"
         (span_ [class_ "group-has-[#ai-composer-routine:checked]/dialog:hidden"] "New chat" >> span_ [class_ "hidden group-has-[#ai-composer-routine:checked]/dialog:inline"] "New routine")
         ("Start", ["⌘/Ctrl", "↵"])
-        [id_ "ai-composer-panel", hxPost_ $ "/p/" <> pid.toText <> "/ai", hxSwap_ "none", term "hx-disabled-elt" "find button[type='submit']"]
+        [id_ "ai-composer-panel", hxPost_ $ urls.aiThreadsPost pid, hxSwap_ "none", term "hx-disabled-elt" "find button[type='submit']"]
         do
+          forM_ bcfg.composerRequestId $ \requestId -> input_ [type_ "hidden", name_ "requestId", value_ requestId.toText]
           Components.segmented_ "m-2 grid w-fit grid-cols-2 rounded-lg bg-fillWeak p-0.5 text-xs" "Conversation type" "mode" "ai-composer-" [("chat", "Chat"), ("routine", "Routine")]
           div_ [class_ "border-b border-base-300 px-3"] do
             textarea_
@@ -647,17 +741,19 @@ bodyWrapper bcfg child = do
               , maxlength_ "4000"
               , required_ "required"
               , autofocus_
+              , data_ "submit-on-mod-enter" ""
               , placeholder_ "Describe what you want Monoscope to investigate…"
               , Aria.label_ "Instructions"
-              , class_ "no-focus-ring min-h-24 w-full resize-none bg-transparent py-3 text-sm leading-5 text-textStrong outline-none placeholder:text-textDisabled"
+              , class_ "no-focus-ring min-h-24 w-full resize-none bg-transparent py-3 text-base leading-6 text-textStrong outline-none placeholder:text-textWeak sm:text-sm sm:leading-5"
               ]
               ""
           div_ [class_ "hidden group-has-[#ai-composer-routine:checked]/dialog:flex items-center justify-between gap-3 border-b border-base-300 px-4 py-3"] do
             label_ [Lucid.for_ "ai-routine-interval", class_ "text-xs font-medium text-textStrong"] "Run every"
-            select_ [id_ "ai-routine-interval", name_ "intervalMinutes", class_ "select select-sm h-8 min-h-8 border-strokeWeak bg-bgRaised text-xs text-textStrong"] do
+            select_ [id_ "ai-routine-interval", name_ "intervalMinutes", disabled_ "disabled", term "hx-live:disabled" "!q('#ai-composer-routine').checked", class_ "select select-sm h-8 min-h-8 border-strokeWeak bg-bgRaised text-base text-textStrong sm:text-xs"] do
               option_ [value_ "60", class_ "bg-bgRaised text-textStrong"] "Hour"
               option_ [value_ "1440", selected_ "selected", class_ "bg-bgRaised text-textStrong"] "Day"
               option_ [value_ "10080", class_ "bg-bgRaised text-textStrong"] "Week"
+          p_ [class_ "hidden group-has-[#ai-composer-routine:checked]/dialog:block px-4 py-3 text-xs text-textWeak"] "New routines act automatically within your current role, including requested project changes, knowledge updates, and publications. You can switch to Observe or pause the routine from its conversation."
         do
           span_ [class_ "group-has-[#ai-composer-routine:checked]/dialog:hidden"] "Start chat"
           span_ [class_ "hidden group-has-[#ai-composer-routine:checked]/dialog:inline"] "Start routine"
@@ -669,38 +765,60 @@ bodyWrapper bcfg child = do
 
 
 projectsDropDown :: Projects.Project -> V.Vector Projects.Project -> Html ()
-projectsDropDown currProject projects = do
-  let pidTxt = currProject.id.toText
-  div_
-    [ term "data-menu" "true"
-    , class_ "origin-top-right z-40 bg-bgRaised p-2 w-[18rem] rounded-xl shadow-lg border border-strokeWeak"
-    ]
-    do
-      when (V.length projects > 1)
-        $ div_ [class_ "p-1 pb-2"] do
-          Components.searchInput_ "w-full bg-fillWeak border-0" "Search projects" [Components.filterInputAttr_ "#projectsContainer .project_item"]
-      div_ [class_ "space-y-0.5 max-h-[50vh] overflow-y-auto", id_ "projectsContainer"] do
-        projects & mapM_ \project -> do
-          let isActive = currProject.id == project.id
-          a_ [class_ $ "flex justify-between items-center py-2 px-2.5 rounded-lg transition-colors duration-100 project_item min-w-0" <> bool " hover:bg-fillHover" " bg-fillWeak font-medium" isActive, href_ $ "/p/" <> project.id.toText] do
-            span_ [class_ "truncate"] $ toHtml project.title
-            when isActive $ faSprite_ "check" "regular" "h-3.5 w-3.5 text-textBrand shrink-0"
-        p_ [class_ "hidden text-textWeak text-sm text-center py-4", term "hx-live:.hidden" "q('.project_item:not(.hidden) in #projectsContainer').count > 0"] "No matching projects"
-      let actionLink attrs icon label = a_ (class_ "flex items-center gap-2 py-2 px-2.5 rounded-lg hover:bg-fillHover cursor-pointer text-sm" : attrs) $ faSprite_ icon "regular" "h-3.5 w-3.5 text-textWeak" >> span_ label
-      div_ [class_ "border-t border-strokeWeak mt-1 pt-1"] do
-        actionLink [href_ "/"] "grid" "All projects"
-        actionLink [href_ "/p/new"] "plus" "New project"
-        when (currProject.paymentPlan `elem` ["UsageBased", "GraduatedPricing"])
-          $ actionLink [term "hx-preload" "false", hxGet_ [text| /p/$pidTxt/manage_subscription |]] "dollar-sign" "Manage billing"
+projectsDropDown currProject projects =
+  Components.pickerCard_
+    def
+      { Components.cardClass = "w-full"
+      , Components.cardAttrs = [term "data-menu" "true"]
+      , Components.placeholder = "Search projects\x2026"
+      , Components.hints = Components.pickerHints_ "Open" True
+      }
+    $ Components.PickerItems "max-h-72" [id_ "projectsContainer"] do
+      forM_ (zip [0 :: Int ..] $ V.toList projects) \(idx, project) -> do
+        let isActive = currProject.id == project.id
+        Components.pickerItem_
+          a_
+          def
+            { Components.extraClass = "project_item"
+            , Components.active = idx == 0
+            , Components.selected = isActive
+            , Components.leading = span_ [class_ "flex size-4 shrink-0 items-center justify-center rounded bg-fillBrand-weak text-2xs font-semibold text-textBrand"] $ toHtml $ T.take 1 project.title
+            }
+          project.title
+          ([href_ $ urls.homeGet project.id, data_ "search" (T.toLower project.title)] <> [term "aria-current" "page" | isActive])
+      Components.pickerSeparator_
+      let actionLink attrs icon label =
+            Components.pickerItem_ a_ def{Components.leading = Components.pickerIcon_ icon} label (data_ "search" (T.toLower label) : attrs)
+      actionLink [href_ urls.projects.listGet] "grid" "All projects"
+      actionLink [href_ urls.projects.onboardingProject] "plus" "New project"
+      when (currProject.paymentPlan `elem` ["UsageBased", "GraduatedPricing"])
+        $ actionLink [term "hx-preload" "false", hxGet_ $ urls.projects.manageSubscriptionGet currProject.id] "dollar-sign" "Manage billing"
+      Components.pickerEmpty_ "No matching projects"
 
 
 sideNav :: Projects.Session -> Projects.Project -> BWConfig -> Html ()
-sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeaker max-md:bg-bgBase text-sm max-md:fixed max-md:z-50 max-md:w-60 max-md:h-full max-md:-translate-x-full max-md:transition-transform group-has-[#mobile-nav-toggle:checked]/pg:max-md:translate-x-0 md:min-w-13 md:w-13 md:shrink-0 group-has-[#sidenav-toggle:checked]/pg:md:w-60 h-full md:transition-[width] duration-200 ease-out flex flex-col justify-between", id_ "side-nav-menu"] do
-  span_ [Aria.hidden_ "true", class_ "pointer-events-none absolute inset-x-0 bottom-0 h-64 bg-gradient-to-t from-fillBrand-weak/30 via-fillBrand-weak/10 to-transparent"] ""
-  -- Right border resize handle (desktop only)
-  label_ [term "for" "sidenav-toggle", class_ "max-md:hidden absolute right-0 top-0 bottom-0 w-1 border-r border-strokeWeak cursor-e-resize group-has-[#sidenav-toggle:checked]/pg:cursor-w-resize hover:border-strokeBrand-strong hover:w-1 transition-colors z-10", Aria.label_ "Toggle sidebar"] ""
+sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeaker max-md:bg-bgBase text-sm max-md:fixed max-md:z-50 max-md:w-60 max-md:h-full max-md:-translate-x-full max-md:transition-transform group-has-[#mobile-nav-toggle:checked]/pg:max-md:translate-x-0 md:min-w-13 md:w-13 md:shrink-0 group-has-[#sidenav-toggle:checked]/pg:md:w-[var(--sidenav-w,15rem)] h-full md:transition-[width] duration-200 ease-out flex flex-col justify-between", id_ "side-nav-menu"] do
+  -- Right edge (desktop): collapsed it expands on click; expanded it drags to resize (resizer.ts), double-click collapses.
+  label_ [term "for" "sidenav-toggle", class_ "max-md:hidden group-has-[#sidenav-toggle:checked]/pg:hidden absolute right-0 top-0 bottom-0 w-1 border-r border-strokeWeak cursor-e-resize hover:border-strokeBrand-strong transition-colors z-10", Aria.label_ "Expand sidebar"] ""
+  div_
+    [ class_ "max-md:hidden hidden group-has-[#sidenav-toggle:checked]/pg:block absolute -right-1 inset-y-0 z-10 w-2 cursor-col-resize touch-none after:absolute after:inset-y-0 after:left-1/2 after:w-px after:-translate-x-1/2 after:bg-strokeWeak after:transition-[background-color,width] after:duration-100 hover:after:w-0.5 hover:after:bg-strokeBrand-strong focus-visible:outline-none focus-visible:after:w-0.5 focus-visible:after:bg-strokeFocus"
+    , role_ "separator"
+    , tabindex_ "0"
+    , Aria.label_ "Resize sidebar"
+    , title_ "Drag to resize · double-click to collapse"
+    , term "aria-orientation" "vertical"
+    , term "aria-valuemin" "200"
+    , term "aria-controls" "side-nav-menu"
+    , data_ "resize-target" "side-nav-menu"
+    , data_ "resize-key" "sidenav_width"
+    , data_ "resize-var" "--sidenav-w"
+    , data_ "min" "200"
+    , data_ "max" "420"
+    , [__|on dblclick set #sidenav-toggle.checked to false then trigger change on #sidenav-toggle|]
+    ]
+    ""
   div_ [class_ "relative z-[1] px-1 group-has-[#sidenav-toggle:checked]/pg:px-2 flex flex-col grow min-h-0 overflow-hidden"] do
-    input_ ([type_ "checkbox", class_ "hidden", id_ "sidenav-toggle", [__|on change call setCookie("isSidebarClosed", `${me.checked}`) then send "toggle-sidebar" to <body/>|]] <> [checked_ | sess.isSidebarClosed])
+    uiToggle_ ([class_ "hidden", id_ "sidenav-toggle", [__|on change call setCookie("isSidebarClosed", `${me.checked}`) then send "toggle-sidebar" to <body/>|]] <> [checked_ | sess.isSidebarClosed])
     -- Project picker + Toggle (context + sidebar control)
     div_ [class_ "pt-2 flex flex-col group-has-[#sidenav-toggle:checked]/pg:flex-row items-center gap-1 group-has-[#sidenav-toggle:checked]/pg:gap-2 group/ctx"] do
       div_ [class_ "block group-has-[#sidenav-toggle:checked]/pg:flex-1 group-has-[#sidenav-toggle:checked]/pg:min-w-0"] do
@@ -717,13 +835,17 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
             span_ [class_ "w-8 h-8 group-has-[#sidenav-toggle:checked]/pg:w-6 group-has-[#sidenav-toggle:checked]/pg:h-6 rounded-lg group-has-[#sidenav-toggle:checked]/pg:rounded-md bg-fillBrand-weak text-textBrand text-sm group-has-[#sidenav-toggle:checked]/pg:text-xs font-semibold flex items-center justify-center shrink-0"] $ toHtml $ T.take 1 project.title
             span_ [class_ "grow hidden group-has-[#sidenav-toggle:checked]/pg:block overflow-x-hidden whitespace-nowrap truncate"] $ toHtml project.title
             span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:flex shrink-0"] $ faSprite_ "angles-up-down" "regular" "w-4 text-textWeak"
-        div_ ([class_ "dropdown group-has-[#sidenav-toggle:not(:checked)]/pg:dropdown-right group-has-[#sidenav-toggle:not(:checked)]/pg:ml-2", role_ "dialog", Aria.label_ "Project switcher"] <> popoverPanel_ "project-picker-pop") $ projectsDropDown project (Projects.getProjects $ Projects.projects sess.persistentSession)
+        Components.pickerPopover_
+          "project-picker-pop"
+          "group-has-[#sidenav-toggle:not(:checked)]/pg:dropdown-right group-has-[#sidenav-toggle:not(:checked)]/pg:ml-2 w-72"
+          [role_ "dialog", Aria.label_ "Project switcher"]
+          $ projectsDropDown project (Projects.getProjects $ Projects.projects sess.persistentSession)
       -- Toggle sidebar (desktop: toggles sidenav-toggle, mobile: closes mobile-nav-toggle)
       label_
         ( [ term "for" "sidenav-toggle"
           , role_ "button"
           , tabindex_ "0"
-          , class_ "max-md:hidden cursor-pointer text-textWeak hover:text-textStrong flex items-center justify-center group-has-[#sidenav-toggle:checked]/pg:text-strokeStrong transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2"
+          , class_ "max-md:hidden size-6 cursor-pointer text-textWeak hover:text-textStrong flex items-center justify-center group-has-[#sidenav-toggle:checked]/pg:text-strokeStrong transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2"
           , Aria.label_ "Toggle sidebar"
           , Aria.expanded_ (bool "true" "false" sess.isSidebarClosed)
           , Aria.controls_ "side-nav-menu"
@@ -746,24 +868,56 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
       -- Collapsed: search icon
       button_ ([class_ "group-has-[#sidenav-toggle:checked]/pg:hidden flex items-center justify-center p-2 rounded-lg hover:bg-fillHover text-textWeak hover:text-textStrong cursor-pointer transition-colors duration-100", searchScript, Aria.label_ "Search"] <> tippyRight_ "Search (\x2318K)") do
         faSprite_ "sidebar-search" "regular" "w-4 h-4"
-    Components.segmented_ "hidden group-has-[#sidenav-toggle:checked]/pg:grid grid-cols-2 rounded-lg bg-fillWeak p-0.5 text-xs" "Sidebar view" "nav-view" "nav-view-" [("menu", "Navigate"), ("ai", "Assistant")]
+    let defaultView = bool "menu" "ai" (bcfg.menuItem == Just "AI") :: Text
+    Components.segmentedWith_
+      [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:grid grid-cols-2 rounded-lg bg-fillWeak p-0.5 text-xs"]
+      "Sidebar view"
+      "nav-view"
+      "nav-view-"
+      [ (view, label, [checked_ | view == defaultView] <> [term "hx-live" ("if (!this.dataset.seeded) { this.dataset.seeded = '1'; this.checked = this.value === (sessionStorage.getItem('sidebar-view') || '" <> defaultView <> "') }"), [__|on input call sessionStorage.setItem('sidebar-view', my.value)|]])
+      | (view, label) <- [("menu", "Navigate"), ("ai", "Agents")]
+      ]
     nav_ [id_ "main-sidenav", class_ "mt-2 min-h-0 overflow-x-hidden overflow-y-auto flex flex-col gap-1 text-textWeak group-has-[#nav-view-ai:checked]/nav:hidden [&_.main-nav-link.active]:bg-fillBrand-weak [&_.main-nav-link.active]:text-textStrong [&_.main-nav-link.active]:font-medium [&_.main-nav-link.active]:border-l-strokeBrand-strong [&_.main-nav-link.active]:border-y-transparent [&_.main-nav-link.active]:border-r-transparent [&_.main-nav-link.active_.nav-icon]:text-textBrand", [__|on click set #mobile-nav-toggle.checked to false end|]] do
-      let pidTxt = project.id.toText
-          flyoutLink (linkText, link) =
-            a_ ([href_ link, class_ "flex gap-2.5 items-center px-3 py-2 text-sm text-textWeak hover:bg-fillWeak hover:text-textStrong whitespace-nowrap"] <> navTabAttrs)
-              $ span_ [] (toHtml linkText)
+      let flyoutLink (label, link) =
+            a_ ([href_ link, class_ "flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-textWeak hover:bg-fillWeak hover:text-textStrong whitespace-nowrap transition-colors duration-75"] <> navTabAttrs) label
+          searchableFlyoutBody kind listId placeholder footerLabel footerHref beforeList initialRows = do
+            div_ [class_ "flex items-center gap-2 border-b border-strokeWeak px-2.5"] do
+              faSprite_ "sidebar-search" "regular" "size-3.5 shrink-0 text-textWeak"
+              input_
+                [ type_ "search"
+                , name_ "q"
+                , data_ "picker-input" ""
+                , autocomplete_ "off"
+                , placeholder_ placeholder
+                , Aria.label_ (T.dropWhileEnd (== '…') placeholder)
+                , class_ "no-focus-ring min-w-0 flex-1 bg-transparent py-2 text-xs text-textStrong outline-none placeholder:text-textWeak"
+                , hxGet_ $ urls.navSearchGet project.id (Just kind) Nothing
+                , hxTrigger_ "input changed delay:150ms, search"
+                , hxTarget_ $ "#" <> listId
+                , hxSwap_ "innerHTML"
+                , term "hx-preload" "false"
+                , [__|on keydown[key is 'Escape'] if my value set my value to '' then send input to me else call me.blur() end|]
+                ]
+            beforeList
+            div_ [id_ listId, role_ "listbox", Aria.label_ footerLabel, class_ "max-h-72 overflow-y-auto overscroll-contain p-1 flex flex-col gap-0.5"] initialRows
+            div_ [class_ "border-t border-strokeWeak p-1"]
+              $ flyoutLink (faSprite_ "grid" "regular" "size-3 shrink-0 text-iconNeutral" >> span_ (toHtml footerLabel), footerHref)
           renderNavItem mTitle mUrl fIcon = do
             -- Page handlers name the section in English; labels may be translated.
             let sectionTitle = fromMaybe mTitle $ lookup mUrl [(url, title) | (title, url, _) <- menu I18n.En project.id]
                 isActive = fromMaybe pageTitle menuItem == sectionTitle
                 activeCls = bool "" " active" isActive
-                flyoutItems = navFlyoutItems pidTxt sectionTitle
-                hasFlyout = not (null flyoutItems)
+                isDashboards = sectionTitle == "Dashboards"
+                isIssues = sectionTitle == "Issues"
+                isSearchable = isDashboards || isIssues
+                standardItems = navFlyoutItems project.id sectionTitle
+                hasFlyout = if isDashboards then not (null bcfg.navDashboards) else isIssues || not (null standardItems)
             ( if hasFlyout
                 then
                   div_
                     [ class_ "relative group/flyout"
                     , [__|on mouseenter
+                        if document.activeElement and document.activeElement.closest('.nav-flyout') and not my.contains(document.activeElement) call document.activeElement.blur() end
                         set flyout to my.querySelector('.nav-flyout')
                         set sidebarBounds to my.closest('aside').getBoundingClientRect()
                         set workspaceBounds to my.closest('aside').parentElement.getBoundingClientRect()
@@ -771,6 +925,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                         set flyoutTop to Math.max(workspaceBounds.top + 8, Math.min(my.getBoundingClientRect().top, workspaceBounds.bottom - flyout.offsetHeight - 8)) - workspaceBounds.top
                         set flyout.style.left to `${flyoutLeft}px`
                         set flyout.style.top to `${flyoutTop}px`
+                        set flyout.dataset.placed to ''
                       end|]
                     ]
                 else id
@@ -792,18 +947,40 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                     faSprite_ fIcon "regular" "nav-icon w-4 h-4 shrink-0"
                     span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block whitespace-nowrap truncate"] $ toHtml mTitle
                     when hasFlyout $ span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block ml-auto text-textWeak"] $ faSprite_ "chevron-right" "regular" "w-3 h-3"
+                -- Shown only once placed: a morph after clicking a link resets the inline position while the
+                -- pointer is still over the item, which used to flash the flyout at the viewport's corner.
                 when hasFlyout
-                  $ div_ [class_ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:visible group-hover/flyout:opacity-100 fixed top-0 left-0 z-50 min-w-44 bg-bgRaised border border-strokeWeak rounded-lg shadow-md py-1.5 transition-[opacity,visibility] duration-100"]
-                  $ mapM_ flyoutLink flyoutItems
-      let (primary, secondary) = splitAt 4 $ menu sess.lang project.id
+                  $ div_
+                    ( [class_ $ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:data-placed:visible group-hover/flyout:data-placed:opacity-100 [&:focus-within]:data-placed:visible [&:focus-within]:data-placed:opacity-100 max-h-[70vh] flex flex-col fixed top-0 left-0 z-50 bg-bgOverlay border border-strokeWeak rounded-xl shadow-lg transition-[opacity,visibility] duration-100 before:content-[''] before:absolute before:-left-2 before:inset-y-0 before:w-2 " <> bool "min-w-48" "picker-card w-68" isSearchable]
+                        <> [Components.listboxNavAttr_ | isSearchable]
+                    )
+                  $ if
+                    | isDashboards ->
+                        searchableFlyoutBody "dashboards" "nav-dashboards-list" "Filter dashboards\x2026" "All dashboards" (dashboardsUrl project.id) mempty (navDashboardRows_ project.id bcfg.navDashboards)
+                    | isIssues ->
+                        searchableFlyoutBody
+                          "issues"
+                          "nav-issues-list"
+                          "Filter issues\x2026"
+                          "All issues"
+                          (issuesUrl project.id Nothing)
+                          ( div_ [class_ "flex items-center gap-1 border-b border-strokeWeak px-1.5 py-1"]
+                              $ forM_ ["Inbox", "Acknowledged", "Archived"] \tab ->
+                                a_ ([href_ $ issuesUrl project.id (Just tab), class_ "flex-1 rounded-md px-1.5 py-1 text-center text-2xs font-medium text-textWeak hover:bg-fillWeak hover:text-textStrong transition-colors"] <> navTabAttrs) $ toHtml tab
+                          )
+                          (navIssueRows_ project.id bcfg.navIssues)
+                    | otherwise -> do
+                        div_ [class_ "px-3 pt-2 pb-1 text-2xs font-medium text-textWeak"] $ toHtml mTitle
+                        div_ [class_ "overflow-y-auto overscroll-contain p-1 pt-0.5 flex flex-col gap-0.5"] $ mapM_ (flyoutLink . first toHtml) standardItems
+      let (primary, secondary) = splitAt 5 $ menu sess.lang project.id
       mapM_ (uncurry3 renderNavItem) primary
       div_ [class_ "border-t border-strokeWeak/50 my-1.5 mx-2"] ""
       mapM_ (uncurry3 renderNavItem) secondary
       whenJust bcfg.activationProgressM $ onboardingChecklist_ project
       div_ [class_ "border-t border-strokeWeak my-2"] ""
-      renderNavItem "Settings" ("/p/" <> pidTxt <> "/settings") "gear"
+      renderNavItem "Settings" (urls.projects.settingsGet project.id) "gear"
       a_
-        ( [ href_ "https://monoscope.tech/docs/"
+        ( [ href_ "https://monoscopehq.com/docs/"
           , target_ "blank"
           , Aria.label_ "Docs"
           , class_ "main-nav-link relative group-has-[#sidenav-toggle:checked]/pg:px-4 gap-3 py-2 flex no-wrap shrink-0 justify-center group-has-[#sidenav-toggle:checked]/pg:justify-start items-center rounded-lg overflow-x-hidden overflow-y-hidden hover:bg-fillWeak hover:text-textStrong transition-colors duration-100"
@@ -822,8 +999,8 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
               faSprite_ icon "regular" $ bool "w-3 h-3 shrink-0" "w-3.5 h-3.5 shrink-0" active
               span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block"] $ toHtml label
       div_ [class_ "flex flex-col gap-px group-has-[#sidenav-toggle:checked]/pg:px-1"] do
-        newAIAction True "plus" "New chat" [__|on click set #ai-composer-input.value to '' then set #ai-composer-chat.checked to true then call #ai-composer-modal.showModal()|]
-        newAIAction False "clock-rotate-left" "New routine" [__|on click set #ai-composer-input.value to '' then set #ai-composer-routine.checked to true then call #ai-composer-modal.showModal()|]
+        newAIAction True "plus" "New chat" (openAiComposerAttr_ ComposerChat)
+        newAIAction False "clock-rotate-left" "New routine" (openAiComposerAttr_ ComposerRoutine)
       div_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block border-t border-strokeWeak/40 my-1 mx-2"] ""
       when (length bcfg.conversations > 15) $ div_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block px-1 pb-1"] do
         div_ [class_ "relative"] do
@@ -836,12 +1013,13 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
             , Components.filterInputAttr_ "#ai-conversation-nav .ai-thread-item"
             ]
         p_ [class_ "hidden px-2 py-2 text-xs text-textWeak", term "hx-live:.hidden" "q('.ai-thread-item:not(.hidden) in #ai-conversation-nav').count > 0"] "No matching conversations"
-      let (routines, chats) = partition (isJust . (.routineInterval)) bcfg.conversations
-          conversationHref c = "/p/" <> project.id.toText <> "/ai/" <> c.conversationId.toText
+      let routines = filter (isJust . (.routineKind)) bcfg.conversations
+          chats = filter Issues.isPersonConversation bcfg.conversations
+          conversationHref c = urls.aiThreadGet project.id c.conversationId Nothing
           scheduleLabel c
             | isJust c.routineRunningSince = "Running now"
             | not c.routineActive = "Paused"
-            | otherwise = maybe "Waiting to be scheduled" (\t -> "Next " <> toText (formatTime defaultTimeLocale "%-d %b, %H:%M UTC" t)) c.routineNextRunAt
+            | otherwise = maybe (foldMap Issues.routineKindLabel c.routineKind) (\t -> "Next " <> toText (formatTime defaultTimeLocale "%-d %b, %H:%M UTC" t)) c.routineNextRunAt
           relativeTime t =
             let seconds = max 0 $ floor (diffUTCTime bcfg.shellNow t) :: Int
              in if
@@ -853,7 +1031,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
           sectionLink :: Text -> Text -> Int -> Html ()
           sectionLink href label count = a_ [href_ href, class_ "hidden group-has-[#sidenav-toggle:checked]/pg:flex items-center justify-between rounded-md px-2 py-1.5 text-2xs font-medium text-textWeak hover:bg-fillWeak hover:text-textStrong focus-visible:outline-2 focus-visible:outline-offset-1 transition-colors"] do
             span_ [] $ toHtml label
-            span_ [class_ "text-2xs tabular-nums text-textDisabled"] $ toHtml $ show count
+            span_ [class_ "text-2xs tabular-nums text-textDisabled"] $ toHtml $ fmtInt count
           timeGroupLabel label = div_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block px-2 pb-0.5 pt-1 text-2xs font-medium text-textDisabled"] $ toHtml label
           threadLink c =
             let isActive = bcfg.activeConversationId == Just c.conversationId
@@ -865,34 +1043,36 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                     span_ [class_ $ "hidden group-has-[#sidenav-toggle:checked]/pg:block me-2 h-1 w-1 shrink-0 rounded-full " <> bool "bg-transparent" "bg-fillBrand-strong" isActive, Aria.hidden_ "true"] ""
                     span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block min-w-0 flex-1 truncate leading-5"] $ toHtml c.title
                   span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block shrink-0 pe-2 text-2xs tabular-nums text-textDisabled group-hover/thread:opacity-0 group-focus-within/thread:opacity-0 transition-opacity duration-100", title_ $ toText $ formatTime defaultTimeLocale "%e %b %Y, %H:%M UTC" c.updatedAt] $ toHtml $ relativeTime c.updatedAt
-                  button_
-                    ( [ type_ "button"
-                      , Aria.label_ $ "Actions for " <> c.title
-                      , class_ "absolute end-0.5 hidden h-6 w-6 items-center justify-center rounded text-textWeak opacity-0 hover:bg-fillHover hover:text-textStrong group-has-[#sidenav-toggle:checked]/pg:flex group-hover/thread:opacity-100 group-focus-within/thread:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 transition-[color,background-color,opacity] duration-100"
-                      ]
-                        <> popoverTrigger_ actionsId
-                    )
-                    $ faSprite_ "ellipsis" "regular" "h-3.5 w-3.5"
-                  ul_ ([class_ "dropdown dropdown-end menu menu-sm z-50 w-44 rounded-lg border border-strokeWeak bg-bgRaised p-1 shadow-lg", [__|on click call me.hidePopover()|]] <> popoverPanel_ actionsId) do
-                    li_ [] $ a_ [href_ href] "Open chat"
-                    li_ []
-                      $ button_
-                        [ type_ "button"
-                        , data_ "thread-title" c.title
-                        , data_ "thread-url" href
-                        , [__|on click
+                  Components.actionMenu_
+                    actionsId
+                    True
+                    [ Aria.label_ $ "Actions for " <> c.title
+                    , class_ "absolute end-0.5 hidden h-6 w-6 items-center justify-center rounded text-textWeak opacity-0 hover:bg-fillHover hover:text-textStrong group-has-[#sidenav-toggle:checked]/pg:flex group-hover/thread:opacity-100 group-focus-within/thread:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 transition-[color,background-color,opacity] duration-100"
+                    ]
+                    (faSprite_ "ellipsis" "regular" "h-3.5 w-3.5")
+                    [class_ "menu-sm w-44 rounded-lg p-1"]
+                    do
+                      li_ [] $ a_ [href_ href] "Open chat"
+                      li_ []
+                        $ button_
+                          [ type_ "button"
+                          , data_ "thread-title" c.title
+                          , data_ "title-url" $ urls.aiThreadTitlePost project.id c.conversationId
+                          , [__|on click
                             set #ai-thread-rename-input.value to my.dataset.threadTitle
-                            set the @hx-post of #ai-thread-rename-form to `${my.dataset.threadUrl}/title`
+                            set the @hx-post of #ai-thread-rename-form to my.dataset.titleUrl
                             call #ai-thread-rename-modal.showModal()|]
-                        ]
-                        "Rename"
-                    when (c.conversationType == Issues.CTWeb && isNothing c.routineInterval) $ li_ [] $ form_ [class_ "w-full", hxPost_ $ href <> "/routine", hxSwap_ "none", hxConfirm_ "Turn this chat into a daily routine?"] do
-                      input_ [type_ "hidden", name_ "intervalMinutes", value_ "1440"]
-                      button_ [type_ "submit", class_ "w-full text-start"] "Make daily routine"
-                    li_ [] $ button_ [type_ "button", class_ "text-textError", hxDelete_ href, hxSwap_ "none", hxConfirm_ "Delete this chat and its message history? This cannot be undone."] "Delete chat"
+                          ]
+                          "Rename"
+                      when (c.conversationType == Issues.CTWeb && isNothing c.routineKind) $ li_ [] $ form_ [class_ "w-full", hxPost_ $ urls.aiRoutinePost project.id c.conversationId, hxSwap_ "none", hxConfirm_ "Turn this chat into a daily routine?"] do
+                        input_ [type_ "hidden", name_ "intervalMinutes", value_ "1440"]
+                        button_ [type_ "submit", class_ "w-full text-start"] "Make daily routine"
+                      li_ [] $ button_ [type_ "button", class_ "text-textError", hxDelete_ $ urls.aiThreadDelete project.id c.conversationId, hxSwap_ "none", hxConfirm_ "Delete this chat and its message history? This cannot be undone."] "Delete chat"
+          activeType = (.conversationType) <$> find ((== bcfg.activeConversationId) . Just . (.conversationId)) bcfg.conversations
           routineCard c = do
-            let isActive = bcfg.activeConversationId == Just c.conversationId
-                cadenceLabel = foldMap Issues.routineCadence c.routineInterval
+            -- A PR thread is listed under its routine, so the routine marks where you are.
+            let isActive = bcfg.activeConversationId == Just c.conversationId || (activeType == Just Issues.CTPullRequest && c.routineKind == Just Issues.SchedulePullRequest)
+                cadenceLabel = foldMap Issues.routineKindLabel c.routineKind
                 statusLabel = scheduleLabel c
                 stateLabel
                   | isJust c.routineRunningSince = "Running"
@@ -939,9 +1119,9 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                     span_ [Aria.hidden_ "true"] "·"
                     span_ [class_ "truncate"] $ toHtml cadenceLabel
                     whenJust nextRunLabel $ span_ [class_ "ms-auto shrink-0 tabular-nums text-textDisabled", title_ statusLabel] . toHtml
-      sectionLink ("/p/" <> project.id.toText <> "/ai/routines") "Routines" (length routines)
+      sectionLink (urls.aiRoutinesGet project.id) "Routines" (length routines)
       unless (null routines) $ div_ [class_ "flex flex-col gap-px px-0.5 group-has-[#sidenav-toggle:not(:checked)]/pg:px-0"] $ mapM_ routineCard routines
-      sectionLink ("/p/" <> project.id.toText <> "/ai") "Conversations" (length chats)
+      sectionLink (urls.aiThreadsGet project.id) "Conversations" (length chats)
       unless (null chats) do
         let ageInDays c = diffDays (utctDay bcfg.shellNow) (utctDay c.updatedAt)
             (today, beforeToday) = partition ((<= 0) . ageInDays) chats
@@ -958,7 +1138,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
         userIdentifier = bool (CI.original currUser.email) (currUser.firstName <> " " <> currUser.lastName) (currUser.firstName /= "" || currUser.lastName /= "")
     label_ [class_ "flex group-has-[#sidenav-toggle:not(:checked)]/pg:hidden cursor-pointer gap-2 items-center px-2 py-2 rounded-lg hover:bg-fillWeak transition-colors duration-100", Aria.label_ "Toggle dark mode"] do
       faSprite_ "sun-bright" "regular" "h-4 w-4 shrink-0 text-textWeak"
-      input_ [type_ "checkbox", class_ "toggle toggle-sm theme-controller", id_ "dark-mode-toggle", Aria.label_ "Use dark appearance", onclick_ "toggleDarkMode()"]
+      uiToggle_ [class_ "toggle toggle-sm theme-controller", id_ "dark-mode-toggle", Aria.label_ "Use dark appearance", onclick_ "toggleDarkMode()"]
       faSprite_ "moon-stars" "regular" "h-4 w-4 shrink-0 text-textWeak"
     button_ ([type_ "button", class_ "group-has-[#sidenav-toggle:checked]/pg:hidden flex justify-center items-center py-2 rounded-lg hover:bg-fillWeak cursor-pointer transition-colors duration-100", Aria.label_ "Toggle dark mode", onclick_ "toggleDarkMode()"] <> tippyRight_ "Toggle dark mode") do
       span_ [class_ "dark:hidden"] $ faSprite_ "sun-bright" "regular" "h-4 w-4 text-textWeak"
@@ -1024,17 +1204,44 @@ navbar bcfg menuL =
             toHtml pt
           faSprite_ "chevron-right" "regular" "w-3 h-3 max-md:hidden"
         h1_ [class_ "flex min-w-0 items-center text-textStrong"] do
-          let targetPageM = Components.getTargetPage bcfg.pageTitle <* bcfg.pageTitleSuffix
-          case targetPageM of
-            Just targetPage -> whenJust bcfg.currProject \p -> a_ ([class_ "max-w-48 truncate rounded-md p-1 py-2 text-xl font-semibold leading-none text-textStrong hover:bg-fillWeak max-md:max-w-24 max-md:text-sm", href_ $ "/p/" <> p.id.toText <> targetPage, id_ "pageTitleText"] <> navTabAttrs) $ toHtml bcfg.pageTitle
-            Nothing -> case bcfg.pageTitleModalId of
-              Just modalId -> label_ [class_ "max-w-48 truncate rounded-md p-1 py-2 text-xl font-semibold leading-none text-textStrong cursor-pointer hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-2 max-md:max-w-24 max-md:text-sm", Lucid.for_ modalId, id_ "pageTitleText", role_ "button", tabindex_ "0", Aria.label_ $ "Rename " <> bcfg.pageTitle, Components.keyboardActivateAttr_] $ toHtml bcfg.pageTitle
-              Nothing -> span_ [class_ "max-w-48 truncate p-1 py-2 text-xl font-semibold leading-none text-textStrong max-md:max-w-24 max-md:text-sm", id_ "pageTitleText"] $ toHtml bcfg.pageTitle
+          -- On phones the active nav tab names the page, so the title gives the row to the tabs.
+          let cap = bool "" " max-md:hidden" (isJust bcfg.navTabs)
+              targetPageM = bcfg.pageTitleUrl <|> ((\p link -> link p.id) <$> bcfg.currProject <*> (Components.getTargetPage bcfg.pageTitle <* bcfg.pageTitleSuffix))
+          case bcfg.pageTitleSwitcherUrl of
+            Just switcherUrl -> do
+              button_
+                ( [ type_ "button"
+                  , class_ "inline-flex min-w-0 items-center gap-1.5 rounded-md p-1 py-2 text-xl font-semibold leading-none text-textStrong cursor-pointer hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-2 max-md:text-sm"
+                  , Aria.haspopup_ "dialog"
+                  , Aria.label_ $ "Switch from " <> bcfg.pageTitle
+                  , title_ bcfg.pageTitle
+                  ]
+                    <> popoverTrigger_ "page-title-switcher"
+                )
+                do
+                  span_ [id_ "pageTitleText", class_ $ "max-w-[40ch] truncate" <> cap] $ toHtml bcfg.pageTitle
+                  faSprite_ "chevron-down" "regular" "size-3.5 shrink-0 text-iconNeutral"
+              Components.pickerPopover_
+                "page-title-switcher"
+                "mt-1 w-80"
+                [ role_ "dialog"
+                , Aria.label_ (fromMaybe "Page" bcfg.prePageTitle <> " switcher")
+                , hxGet_ switcherUrl
+                , hxTrigger_ "toggle once"
+                , hxSwap_ "innerHTML"
+                ]
+                $ div_ [class_ "flex justify-center rounded-xl border border-strokeWeak bg-bgOverlay py-8 shadow-2xl"]
+                $ loadingIndicatorWith_ LdSM LdDots ""
+            Nothing -> case targetPageM of
+              Just targetPage -> a_ ([class_ $ "max-w-[40ch] truncate rounded-md p-1 py-2 text-xl font-semibold leading-none text-textStrong hover:bg-fillWeak max-md:text-sm" <> cap, href_ targetPage, id_ "pageTitleText", title_ bcfg.pageTitle] <> navTabAttrs) $ toHtml bcfg.pageTitle
+              Nothing -> case bcfg.pageTitleModalId of
+                Just modalId -> Components.dialogTrigger_ modalId [class_ $ "max-w-[40ch] truncate rounded-md p-1 py-2 text-xl font-semibold leading-none text-textStrong cursor-pointer hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-2 max-md:text-sm" <> cap, id_ "pageTitleText", title_ bcfg.pageTitle, Aria.label_ $ "Rename " <> bcfg.pageTitle] $ toHtml bcfg.pageTitle
+                Nothing -> span_ [class_ $ "max-w-[40ch] truncate p-1 py-2 text-xl font-semibold leading-none text-textStrong max-md:text-sm" <> cap, id_ "pageTitleText", title_ bcfg.pageTitle] $ toHtml bcfg.pageTitle
           -- Show tab/suffix in breadcrumbs if present (with ID for htmx out-of-band updates)
           span_ [id_ "pageTitleSuffix", class_ "max-md:hidden flex items-center gap-1"] $ whenJust bcfg.pageTitleSuffix \suffix -> do
             faSprite_ "chevron-right" "regular" "w-3 h-3"
             case bcfg.pageTitleSuffixModalId of
-              Just modalId -> label_ [class_ "font-medium text-xl p-1 leading-none text-textWeak cursor-pointer hover:bg-fillWeak rounded-md focus-visible:outline-2 focus-visible:outline-offset-2", Lucid.for_ modalId, id_ "pageTitleSuffixText", role_ "button", tabindex_ "0", Aria.label_ $ "Rename " <> suffix, Components.keyboardActivateAttr_] $ toHtml suffix
+              Just modalId -> Components.dialogTrigger_ modalId [class_ "font-medium text-xl p-1 leading-none text-textWeak cursor-pointer hover:bg-fillWeak rounded-md focus-visible:outline-2 focus-visible:outline-offset-2", id_ "pageTitleSuffixText", Aria.label_ $ "Rename " <> suffix] $ toHtml suffix
               Nothing -> span_ [class_ "font-medium text-xl p-1 leading-none text-textWeak", id_ "pageTitleSuffixText"] $ toHtml suffix
         whenJust bcfg.docsLink \link -> a_ ([class_ "-ms-0.5 max-md:hidden inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-iconBrand hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-2", href_ link, term "hx-preload" "false", target_ "_blank", rel_ "noopener", Aria.label_ "Open documentation for this page"] <> tippyRight_ "Open documentation for this page") $ faSprite_ "circle-question" "regular" "w-4 h-4"
       when (isJust bcfg.navTabs) headerDivider_
@@ -1094,27 +1301,38 @@ scopePicker_ scope selected options =
         span_ [class_ "hidden group-aria-busy:block"] $ faSprite_ "spinner" "regular" "w-3.5 h-3.5 animate-spin text-iconBrand"
         span_ [class_ "max-w-32 truncate font-normal text-textWeak max-md:hidden", id_ $ popId <> "-label"] $ toHtml $ fromMaybe shortFallback selected
         faSprite_ "chevron-down" "regular" "w-3 h-3 text-iconNeutral"
-    ul_ (popoverPanel_ popId <> [class_ "dropdown menu flex flex-col bg-bgBase border border-strokeWeak w-56 p-1 text-sm rounded-lg shadow"])
+    Components.pickerPopover_ popId "dropdown-end mt-1 w-72" []
+      $ Components.pickerCard_
+        def
+          { Components.cardClass = "w-full"
+          , Components.placeholder = searchPlaceholder
+          , Components.hints = Components.pickerHints_ "Select" True
+          }
       -- Nothing (all) is always offered: a scope value that has gone quiet must not be able
       -- to strand a reader in a view with no data and no way out.
       -- The URL is the scope store. The dataset carries arbitrary service/environment names
       -- without embedding them in executable text; the one-line handler preserves every other
       -- query parameter through the shared URL helper.
-      $ forM_ (Nothing : (Just <$> V.toList options)) \option ->
-        li_ []
-          $ button_
-            [ class_ $ "w-full text-left cursor-pointer rounded-md px-2 py-1 hover:bg-fillWeak " <> bool "" "font-semibold text-textBrand" (option == selected)
-            , type_ "button"
-            , term "aria-pressed" (bool "false" "true" (option == selected))
+      $ Components.PickerItems "max-h-72" [] do
+        forM_ (zip [0 :: Int ..] $ Nothing : (Just <$> V.toList options)) \(idx, option) -> do
+          let isSelected = option == selected
+              label = fromMaybe fallback option
+          Components.pickerItem_
+            button_
+            def{Components.active = idx == 0, Components.selected = isSelected, Components.leading = Components.pickerIcon_ icon}
+            label
+            [ type_ "button"
+            , term "aria-pressed" (bool "false" "true" isSelected)
             , data_ "scope-key" key
             , data_ "scope-value" (fromMaybe "" option)
+            , data_ "search" (T.toLower label)
             , [__|on click call window.setQueryParamAndReload(my.dataset.scopeKey, my.dataset.scopeValue)|]
             ]
-          $ toHtml (fromMaybe fallback option)
+        Components.pickerEmpty_ "No matching results"
   where
-    (popId, icon, noun, key, fallback, shortFallback) = case scope of
-      EnvScope -> ("env-picker", "layer-group", "deployment environment", "environment", "All environments", "All envs")
-      ServiceScope -> ("service-picker", "cube", "service", "service_scope", "All services", "All services")
+    (popId, icon, noun, key, fallback, shortFallback, searchPlaceholder) = case scope of
+      EnvScope -> ("env-picker", "layer-group", "deployment environment", "environment", "All environments", "All envs", "Search environments\x2026")
+      ServiceScope -> ("service-picker", "cube", "service", "service_scope", "All services", "All services", "Search services\x2026")
 
 
 globalTemplates_ :: Html ()
@@ -1127,11 +1345,14 @@ globalTemplates_ = do
         template_ [id_ tmplId]
           $ div_ ([class_ "toast-animate flex items-center gap-3 p-2 ps-4 rounded-box bg-bgRaised text-textStrong shadow-toast max-md:w-full md:w-96"] <> if isError then [role_ "alert"] else [[__|init wait 8s then remove me|]]) do
             span_ [Aria.hidden_ "true", class_ $ "grid size-8 shrink-0 place-items-center rounded-full " <> bool "bg-fillSuccess-weak text-textSuccess" "bg-fillError-weak text-textError" isError] $ faSprite_ icon "regular" "size-4"
-            span_ [class_ "title min-w-0 flex-1 break-words text-pretty text-sm leading-normal"] fallback
+            span_ [class_ "min-w-0 flex-1 text-sm leading-normal"] do
+              span_ [class_ "title block break-words text-pretty"] fallback
+              span_ [class_ "detail block break-words text-pretty text-xs text-textWeak empty:hidden"] ""
+            a_ [class_ "link hidden shrink-0 rounded-lg px-2 py-1.5 text-sm font-medium text-textBrand no-underline hover:bg-fillHover focus-visible:outline-2 focus-visible:outline-textBrand [&[href]]:inline-flex"] "Open"
             button_ [type_ "button", Aria.label_ "Dismiss notification", class_ "grid size-10 max-md:size-11 shrink-0 place-items-center rounded-lg text-iconNeutral hover:bg-fillHover hover:text-textStrong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-textBrand transition-colors", [__|on click remove closest .toast-animate|]] $ faSprite_ "xmark" "regular" "size-3"
   toastTmpl "successToastTmpl" False "circle-check" "Something succeeded"
   toastTmpl "errorToastTmpl" True "circle-exclamation" "Something failed"
-  section_ [class_ "fixed bottom-0 right-0 z-50 p-4 max-md:left-0 space-y-2 pointer-events-none [&>*]:pointer-events-auto", id_ "toastsParent", Aria.live_ "polite", term "aria-relevant" "additions"] ""
+  section_ [class_ "fixed bottom-0 right-0 z-[70] p-4 max-md:left-0 space-y-2 pointer-events-none [&>*]:pointer-events-auto", id_ "toastsParent", Aria.live_ "polite", term "aria-relevant" "additions"] ""
   script_
     [type_ "text/javascript"]
     [text|
@@ -1143,6 +1364,10 @@ globalTemplates_ = do
             const template = document.getElementById(toastEvent[0].toLowerCase()+'ToastTmpl');
             const clone = document.importNode(template.content, true);
             clone.querySelector('.title').textContent = toastEvent[1];
+            clone.querySelector('.detail').textContent = toastEvent[2] || '';
+            // No link to the page the reader is already on.
+            const href = toastEvent[3];
+            if (href && new URL(href, location.href).pathname !== location.pathname) clone.querySelector('.link').href = href;
             document.getElementById("toastsParent").appendChild(clone);
             _hyperscript.processNode(document.querySelector("#toastsParent"));
           })
@@ -1160,9 +1385,9 @@ loginBanner = do
       span_ [class_ "font-medium text-textStrong"] "Demo Project"
       span_ [class_ "hidden sm:inline text-textWeak"] "· Explore Monoscope's features"
     div_ [class_ "flex items-center gap-2 max-md:gap-1.5 max-md:ml-auto"] do
-      a_ [class_ "text-textBrand hover:underline underline-offset-2 max-md:hidden", href_ "https://monoscope.tech/docs/onboarding/"] "Docs"
+      a_ [class_ "text-textBrand hover:underline underline-offset-2 max-md:hidden", href_ "https://monoscopehq.com/docs/onboarding/"] "Docs"
       a_ [class_ "py-1 px-2.5 rounded-lg bg-fillWeak hover:bg-fillHover text-textStrong border border-strokeWeak text-xs font-medium max-md:hidden", href_ "https://calendar.app.google/1a4HG5GZYv1sjjZG6"] "Book Demo"
-      a_ [class_ "py-1 px-2.5 rounded-lg bg-fillBrand-strong hover:opacity-90 text-textInverse-strong text-xs font-medium", href_ "/login"] "Start Free Trial"
+      a_ [class_ "py-1 px-2.5 rounded-lg bg-fillBrand-strong hover:opacity-90 text-textInverse-strong text-xs font-medium", href_ "/login?screen_hint=signup"] "Start Free Trial"
 
 
 settingsWrapper :: Projects.ProjectId -> Text -> Html () -> Html ()
@@ -1174,20 +1399,18 @@ settingsWrapper pid current pageHtml =
         li_ [class_ "md:hidden shrink-0"]
           $ label_ [term "for" "mobile-nav-toggle", role_ "button", tabindex_ "0", class_ "flex items-center px-2.5 py-2 rounded-lg cursor-pointer text-strokeStrong hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-2", Aria.label_ "Open menu", Components.keyboardActivateAttr_]
           $ faSprite_ "side-chevron-left-in-box" "regular" "shrink-0 h-4.5 w-4.5 rotate-180"
-        forM_ (navBottomList pid.toText) \(linkText, link, iconName) ->
+        forM_ (navBottomList pid) \(linkText, link, iconName) ->
           li_ []
             $ a_
               ( [ class_ $ "settings-nav-link flex gap-2 md:gap-3 items-center px-2.5 md:px-3 py-2 rounded-lg whitespace-nowrap" <> bool "" " active" (current == linkText)
                 , href_ link
                 , hxGet_ link
-                , hxTarget_ settingsContentTarget
-                , hxSelect_ settingsContentTarget
                 , term "hx-select-oob" "#settings-nav:outerMorph"
-                , hxSwap_ "outerMorph"
                 , hxPushUrl_ "true"
                 , hxIndicator_ "#settings-loading"
                 , [__|on click set my.preloadState to 'DONE'|]
                 ]
+                  <> Components.morphTarget_ "settings-content"
                   <> tippyRight_ linkText
               )
               do
@@ -1201,32 +1424,92 @@ settingsWrapper pid current pageHtml =
 
 -- | Settings nav entries as @(title, url, icon)@ — the same shape as 'menu', so a
 -- reader never has to check which of the three strings is which.
-navBottomList :: Text -> [(Text, Text, Text)]
-navBottomList pidTxt =
-  [ ("Project", "/p/" <> pidTxt <> "/settings", "gear")
-  , ("API Keys", "/p/" <> pidTxt <> "/apis", "key")
-  , ("Team", "/p/" <> pidTxt <> "/manage_members", "users")
-  , ("Integrations", "/p/" <> pidTxt <> "/settings/integrations", "arrows-turn-right")
-  , ("Prometheus", "/p/" <> pidTxt <> "/settings/prometheus", "objects-column")
-  , ("Storage", "/p/" <> pidTxt <> "/byob_s3", "bucket")
-  , ("Billing", "/p/" <> pidTxt <> "/manage_billing", "dollar")
+navBottomList :: Projects.ProjectId -> [(Text, Text, Text)]
+navBottomList pid =
+  [ ("Project", urls.projects.settingsGet pid, "gear")
+  , ("API Keys", urls.apiGet pid, "key")
+  , ("Team", urls.projects.membersManageGet pid, "users")
+  , ("Integrations", urls.projects.integrationGet pid, "arrows-turn-right")
+  , ("Prometheus", urls.prometheusSettingsGet pid, "objects-column")
+  , ("Storage", urls.bringS3 pid, "bucket")
+  , ("Billing", urls.manageBillingGet pid, "dollar")
+  , ("Audit log", urls.auditLogGet pid Nothing Nothing Nothing, "clock-rotate-left")
   ]
 
 
-navFlyoutItems :: Text -> Text -> [(Text, Text)]
-navFlyoutItems pidTxt = \case
-  "Explorer" -> [(label, p path) | (label, path) <- explorerTabs]
-  "Infrastructure" -> [(label, p path) | (label, path) <- infrastructureTabs]
-  "Real User Monitoring" -> [("Dashboard", p "/rum"), ("Sessions", p "/rum/sessions")]
+navFlyoutLimit :: Int
+navFlyoutLimit = 20
+
+
+navDashboardRows_ :: Projects.ProjectId -> [Dashboards.NavDashboard] -> Html ()
+navDashboardRows_ pid ds
+  | null ds = Components.pickerNoMatches_ "No matching dashboards"
+  | otherwise = do
+      forM_ (take navFlyoutLimit ds) \d -> do
+        let title = Dashboards.dashTitle d.title
+        Components.pickerItem_
+          a_
+          def
+            { Components.extraClass = "!py-1.5 !px-2.5"
+            , Components.filterable = False
+            , Components.leading = if d.starred then faSprite_ "star" "solid" "size-3 shrink-0 text-iconWarning" else faSprite_ "dashboard" "regular" "size-3 shrink-0 text-iconNeutral"
+            }
+          title
+          (href_ (urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing []) : title_ title : navTabAttrs)
+      when (length ds > navFlyoutLimit)
+        $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
+
+
+navIssueRows_ :: Projects.ProjectId -> [Issues.NavIssue] -> Html ()
+navIssueRows_ pid is
+  | null is = Components.pickerNoMatches_ "No matching issues"
+  | otherwise = do
+      forM_ (take navFlyoutLimit is) \i ->
+        Components.pickerItem_
+          a_
+          def
+            { Components.extraClass = "!py-1.5 !px-2.5"
+            , Components.filterable = False
+            , Components.leading = faSprite_ "bug" "regular" $ "size-3 shrink-0 " <> bool "text-iconNeutral" "text-iconError" i.critical
+            , Components.trailing = maybe mempty (span_ [class_ "max-w-20 shrink-0 truncate text-2xs text-textWeak"] . toHtml) (mfilter (not . T.null) i.service)
+            }
+          i.title
+          (href_ ((urls.issues pid).detailGet i.id Nothing Nothing Nothing Nothing Nothing) : title_ i.title : navTabAttrs)
+      when (length is > navFlyoutLimit)
+        $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
+
+
+navSearchGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+navSearchGetH pid kindM qM = do
+  _ <- Projects.sessionAndProject pid
+  addRespHeaders =<< case kindM of
+    Just "dashboards" -> navDashboardRows_ pid <$> Dashboards.searchNavDashboards pid qM (navFlyoutLimit + 1)
+    Just "issues" -> navIssueRows_ pid <$> Issues.searchNavIssues pid qM (navFlyoutLimit + 1)
+    _ -> pure mempty
+
+
+navFlyoutItems :: Projects.ProjectId -> Text -> [(Text, Text)]
+navFlyoutItems pid = \case
+  "Explorer" -> [(label, link pid) | (label, link) <- Components.explorerTabs]
+  "Infrastructure" -> [(label, link pid Nothing Nothing Nothing) | (label, link) <- Components.infrastructureTabs]
+  "Real User Monitoring" -> [("Dashboard", urls.rumRedirect pid [] []), ("Sessions", urls.rumRedirect pid ["sessions"] [])]
+  "LLM & Agents" -> [(label, (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) | (label, view) <- [("Conversations", "conversations"), ("Topics", "topics"), ("Signals", "signals")]] <> [("LLM calls", llmCallsUrl pid Nothing Nothing Nothing), ("Dashboard", urls.llmDashboardRedirect pid [])]
   -- API Docs carries no host: it is the whole project's learned spec. The
   -- per-host and per-endpoint scopes are reached from the catalog rows.
-  "API Catalog" -> [("Incoming", p "/api_catalog?request_type=Incoming"), ("Outgoing", p "/api_catalog?request_type=Outgoing"), ("API Docs", p "/api_catalog/docs?request_type=Incoming")]
-  "Issues" -> [("Inbox", p "/issues?filter=Inbox"), ("Acknowledged", p "/issues?filter=Acknowledged"), ("Archived", p "/issues?filter=Archived")]
-  "Monitors" -> [("Active", p "/monitors?filter=Active"), ("Inactive", p "/monitors?filter=Inactive"), ("New Monitor", p "/log_explorer#create-alert-toggle")]
-  "Settings" -> [(t, l) | (t, l, _) <- navBottomList pidTxt]
+  "API Catalog" -> [("Incoming", apiCatalogUrl pid (Just "Incoming")), ("Outgoing", apiCatalogUrl pid (Just "Outgoing")), ("API Docs", urls.apiCatalogDocs pid Nothing (Just "Incoming") Nothing)]
+  "Monitors" -> [("Uptime checks", (urls.monitors pid).uptimeGet), ("Cron monitors", (urls.monitors pid).cronGet), ("Status pages", (urls.monitors pid).statusPagesGet), ("Alerts", (urls.monitors pid).listGet Nothing Nothing), ("New alert", Components.logExplorerUrl pid <> "#create-alert-toggle")]
+  "Settings" -> [(t, l) | (t, l, _) <- navBottomList pid]
   _ -> []
-  where
-    p path = "/p/" <> pidTxt <> path
+
+
+data AiComposerMode = ComposerChat | ComposerRoutine
+
+
+-- | Opens @#ai-composer-modal@ with the chosen mode radio selected.
+openAiComposerAttr_ :: AiComposerMode -> Attribute
+openAiComposerAttr_ = \case
+  ComposerChat -> [__|on click set #ai-composer-input.value to '' then set #ai-composer-chat.checked to true then call #ai-composer-modal.showModal()|]
+  ComposerRoutine -> [__|on click set #ai-composer-input.value to '' then set #ai-composer-routine.checked to true then call #ai-composer-modal.showModal()|]
 
 
 settingsContentTarget :: Text
@@ -1235,13 +1518,20 @@ settingsContentTarget = "#settings-content"
 
 externalHeadScripts_ :: EnvConfig -> Html ()
 externalHeadScripts_ config = do
+  -- Ad and analytics tags load only with consent, by the landing site's rule (its consent.liquid): the
+  -- visitor's ms_consent choice on the shared domain wins, else consent outside the EEA/UK/CH by time
+  -- zone, an unreadable zone counting as inside. No noscript pixels: without JS there is no consent.
+  script_
+    [raw|window.msConsent = (function () { var c = (document.cookie.match(/(?:^|; )ms_consent=(granted|denied)/) || [])[1]; if (c) return c === 'granted'; var tz = ''; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {} return !!tz && !/^(Europe|Arctic)\/|^Atlantic\/(Reykjavik|Canary|Madeira|Azores|Faroe)|^Asia\/(Nicosia|Famagusta)/.test(tz); })();|]
+  let withConsent :: Text -> Html ()
+      withConsent js = script_ ("if (window.msConsent) {" <> js <> "}")
   -- Google Ads
-  whenJust config.googleAdsConversionId $ \conversionId -> do
-    script_ [async_ "true", src_ $ "https://www.googletagmanager.com/gtag/js?id=" <> conversionId] ("" :: Text)
-    script_
+  whenJust config.googleAdsConversionId $ \conversionId ->
+    withConsent
       [fmt|
+            var g = document.createElement('script'); g.async = true; g.src = 'https://www.googletagmanager.com/gtag/js?id={conversionId}'; document.head.appendChild(g);
             window.dataLayer = window.dataLayer || [];
-            function gtag(){{dataLayer.push(arguments);}}
+            window.gtag = function(){{dataLayer.push(arguments);}};
             gtag('js', new Date());
             gtag('config', '{conversionId}'); |]
 
@@ -1249,27 +1539,25 @@ externalHeadScripts_ config = do
   when (isJust config.facebookPixelId1 || isJust config.facebookPixelId2) $ do
     let fbInit pixelId = [fmt|fbq('init', '{pixelId}'); fbq('track', 'PageView');|]
         pixelInitScript = foldMap fbInit $ catMaybes [config.facebookPixelId1, config.facebookPixelId2]
-    script_
+    -- The fbq queue exists at once and only the library download waits, so a conversion tracked
+    -- in the first 3s is queued rather than dropped.
+    withConsent
       [fmt|
-          setTimeout(function(){{
       !function(f,b,e,v,n,t,s)
     {{if(f.fbq)return;n=f.fbq=function(){{n.callMethod?
     n.callMethod.apply(n,arguments):n.queue.push(arguments)}};
     if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
     n.queue=[];t=b.createElement(e);t.async=!0;
     t.src=v;s=b.getElementsByTagName(e)[0];
-    s.parentNode.insertBefore(t,s)}}(window,document,'script',
+    setTimeout(function(){{s.parentNode.insertBefore(t,s)}},3000)}}(window,document,'script',
     'https://connect.facebook.net/en_US/fbevents.js');
       {pixelInitScript}
-      }},3000);
       |]
-    whenJust config.facebookPixelId2 $ \pixelId ->
-      noscript_ $ img_ [height_ "1", width_ "1", src_ $ "https://www.facebook.com/tr?id=" <> pixelId <> "&ev=PageView&noscript=1"]
   -- End Facebook Pixel Code
 
   -- Google Tag Manager
-  whenJust config.googleTagManagerId $ \gtmId -> do
-    script_
+  whenJust config.googleTagManagerId $ \gtmId ->
+    withConsent
       [fmt|
     (function(w,d,s,l,i){{w[l]=w[l]||[];w[l].push({{'gtm.start':
     new Date().getTime(),event:'gtm.js'}});var f=d.getElementsByTagName(s)[0],
@@ -1277,29 +1565,27 @@ externalHeadScripts_ config = do
     'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
     }})(window,document,'script','dataLayer','{gtmId}');
       |]
-    noscript_ $ iframe_ [height_ "0", width_ "0", style_ "display:none;visibility:hidden", src_ $ "https://www.googletagmanager.com/ns.html?id=" <> gtmId] ""
   -- End Google Tag Manager
 
   -- LinkedIn pixel
   whenJust config.linkedInPartnerId $ \partnerId -> do
-    script_
+    withConsent
       [fmt|
     _linkedin_partner_id = "{partnerId}"; window._linkedin_data_partner_ids = window._linkedin_data_partner_ids || [];
     window._linkedin_data_partner_ids.push(_linkedin_partner_id);
       |]
-    script_
+    withConsent
       [raw|
     setTimeout(function(){
     (function(l) { if (!l){window.lintrk = function(a,b){window.lintrk.q.push([a,b])}; window.lintrk.q=[]} var s = document.getElementsByTagName("script")[0]; var b = document.createElement("script"); b.type = "text/javascript";b.async = true; b.src = "https://snap.licdn.com/li.lms-analytics/insight.min.js"; s.parentNode.insertBefore(b, s);})(window.lintrk);
                   },3000);
       |]
-    noscript_ $ img_ [height_ "0", width_ "0", style_ "display:none;visibility:hidden", src_ $ "https://px.ads.linkedin.com/collect/?pid=" <> partnerId <> "&fmt=gif"]
   -- End LinkedIn
 
   -- PostHog
   whenJust config.postHogApiKey $ \apiKey -> do
     let apiHost = fromMaybe "https://eu.i.posthog.com" config.postHogApiHost
-    script_
+    withConsent
       [fmt|
 (function() {{
     !function(t,e){{var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){{function g(t,e){{var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){{t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){{var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e}},u.people.toString=function(){{return u.toString(1)+".people (stub)"}},o="init Ce Ls Ns Te As js capture Xe calculateEventProperties qs register register_once register_for_session unregister unregister_for_session Gs getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSurveysLoaded onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey canRenderSurveyAsync identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty Hs Us createPersonProfile Ws Os Js opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing get_explicit_consent_status is_capturing clear_opt_in_out_capturing zs debug L Bs getPageViewId captureTraceFeedback captureTraceMetric".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])}},e.__SV=1)}}(document,window.posthog||[]);
@@ -1310,6 +1596,28 @@ externalHeadScripts_ config = do
     }})
 }})();
         |]
+  -- Ad conversions. Signup fires on the first page after the auth callback created the account
+  -- (its one-shot cookie); activation arrives as an @adConversion@ HX-Trigger. The event id is the
+  -- one Pkg.AdConversions sends to Meta's Conversions API and the Google offline-upload order id.
+  let sendTo labelM = fromMaybe "" $ (\aw label -> aw <> "/" <> label) <$> config.googleAdsConversionId <*> labelM
+      signupTo = sendTo config.googleAdsSignupLabel
+      activatedTo = sendTo config.googleAdsActivationLabel
+      purchaseTo = sendTo config.googleAdsPurchaseLabel
+  script_
+    [text|
+      window.adConversion = function(name, id) {
+        var eventId = name + '-' + id, sendTo = {signup: '${signupTo}', activated: '${activatedTo}'}[name];
+        if (sendTo && window.gtag) gtag('event', 'conversion', {send_to: sendTo, transaction_id: eventId});
+        if (window.fbq) name === 'signup' ? fbq('track', 'CompleteRegistration', {}, {eventID: eventId}) : fbq('trackCustom', 'Activated', {}, {eventID: eventId});
+        if (window.posthog) posthog.capture(name);
+      };
+      window.adPurchaseSendTo = '${purchaseTo}';
+      document.addEventListener('adConversion', function(e) { e.detail.value.forEach(function(c) { adConversion(c.name, c.id); }); });
+      (function() {
+        var signup = document.cookie.match(/(?:^|; )monoscope_signup=([^;]+)/);
+        if (signup) { document.cookie = 'monoscope_signup=; Max-Age=0; path=/; secure'; adConversion('signup', signup[1]); }
+      })();
+    |]
   -- Crisp chat. Unset or empty CRISP_WEBSITE_ID disables the widget.
   whenJust (mfilter (not . T.null) config.crispWebsiteId) $ \websiteId ->
     script_
@@ -1323,3 +1631,7 @@ checkFreeTierStatus pid paymentPlan = do
   case Projects.freeTierDailyLimit enabled paymentPlan of
     Nothing -> pure NotFreeTier
     Just limit -> freeTierUsageStatus limit <$> (Projects.samplingToday pid =<< Time.currentTime)
+
+
+stepUrl :: Projects.ProjectId -> OnboardingStep -> Text
+stepUrl pid = urls.projects.onboading pid . Just

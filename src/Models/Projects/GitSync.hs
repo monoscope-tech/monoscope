@@ -13,6 +13,7 @@ module Models.Projects.GitSync (
   AnalysisSuggestions (..),
   RepositoryAnalysis (..),
   getRepositoryAnalysis,
+  repositoryServices,
   getRepositories,
   getRepository,
   connectRepository,
@@ -59,6 +60,7 @@ module Models.Projects.GitSync (
   buildSyncPlan,
   dashboardToYaml,
   yamlToDashboard,
+  DashboardYamlError (..),
   titleToFilePath,
   buildSchemaWithMeta,
   getDashboardsPath,
@@ -74,6 +76,7 @@ module Models.Projects.GitSync (
   createInstallationAttempt,
   consumeInstallationAttempt,
   InstallationError (..),
+  InstallationOwner (..),
   installationErrorMessage,
   authorizeGitHubInstallation,
   -- Re-exported from "Pkg.Git" so a caller needs one import, not two
@@ -90,7 +93,6 @@ module Models.Projects.GitSync (
 import Control.Lens (toListOf, (.~), (?~), (^.), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, values, _Integer, _String)
-import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
 import Data.Default (Default (..), def)
@@ -104,6 +106,7 @@ import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime)
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Data.UUID qualified as UUID
+import Data.Vector qualified as V
 import Data.Yaml qualified as Yaml
 import Database.PostgreSQL.Entity.Types (CamelToSnake, Entity, FieldModifiers, GenericEntity, PrimaryKey, Schema, TableName)
 import Database.PostgreSQL.Simple (FromRow, ToRow)
@@ -113,7 +116,9 @@ import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAES
 import Effectful (Eff, IOE, (:>))
+import Effectful.Exception (throwIO)
 import Effectful.Log (Log)
+import Effectful.Reader.Static (Reader)
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -122,17 +127,21 @@ import Hasql.Transaction.Sessions qualified as TxS
 import Jose.Jwa (JwsAlg (RS256))
 import Jose.Jws qualified as Jws
 import Jose.Jwt (Jwt (..))
+import Models.Projects.DashboardTemplates (Editable, askTemplates, editableIn)
 import Models.Projects.Dashboards (Dashboard, DashboardId)
 import Models.Projects.Dashboards qualified as Dashboards
-import Models.Projects.ProjectApiKeys (decryptAPIKey, encryptAPIKey)
+import Models.Projects.ProjectApiKeys (decryptAPIKey, decryptSecret, encryptSecret)
 import Models.Projects.Projects (PersistentSessionId, ProjectId)
+import Network.HTTP.Client (Manager)
+import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), selectFrom)
 import Pkg.Git qualified as Git
-import Relude
+import Relude hiding (Reader)
 import Relude.Extra.Bifunctor (bimapF)
+import System.Config (AuthContext)
 import System.IO (hClose)
 import System.IO.Temp (withSystemTempFile)
-import System.Logging (logWarn)
+import System.Logging (logAttention)
 import Text.Casing (fromAny, toKebab)
 import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton-x509" Data.X509 (PrivKey (..))
@@ -159,6 +168,7 @@ data Repository = Repository
   , createdAt :: UTCTime
   , credentialId :: Maybe GitHubCredentialId
   , sourceEnabled :: Bool
+  , private :: Maybe Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData, ToRow)
@@ -174,6 +184,16 @@ data AnalysisSuggestions = AnalysisSuggestions {services :: [Text], matchedServi
 data RepositoryAnalysis = RepositoryAnalysis {suggestions :: Maybe AnalysisSuggestions, analyzedAt :: UTCTime, error :: Maybe Text}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
+
+
+-- | The observed services a repository builds: its own name, or its name plus a component
+-- (`talstack-web`, `talstack_api`). Exact-name matching alone left a repository's other
+-- services unlinked, so their errors and pull requests got no source context.
+--
+-- >>> repositoryServices "talstack" ["talstack", "talstack-web", "Talstack_API", "talstack.worker", "talstacker", "web-talstack", "other"]
+-- ["talstack","talstack-web","Talstack_API","talstack.worker"]
+repositoryServices :: Text -> [Text] -> [Text]
+repositoryServices repo = filter $ maybe False ((`elem` ["", "-", "_", "."]) . T.take 1) . T.stripPrefix (T.toLower repo) . T.toLower
 
 
 getRepositoryAnalysis :: DB es => ProjectId -> RepositoryId -> Eff es (Maybe RepositoryAnalysis)
@@ -195,10 +215,10 @@ connectRepository :: DB es => ProjectId -> GitHubCredentialId -> Git.GitRepo -> 
 connectRepository pid cid repository =
   let (owner, repo) = Git.splitFullName repository.fullName
    in Hasql.interp
-        [HI.sql| INSERT INTO projects.repositories (project_id, host, api_base, owner, repo, credential_id)
-                 SELECT project_id, host, api_base, projects.git_identity_name(host, #{owner}), projects.git_identity_name(host, #{repo}), id FROM projects.git_credentials
+        [HI.sql| INSERT INTO projects.repositories (project_id, host, api_base, owner, repo, credential_id, private)
+                 SELECT project_id, host, api_base, projects.git_identity_name(host, #{owner}), projects.git_identity_name(host, #{repo}), id, #{repository.private} FROM projects.git_credentials
                  WHERE project_id = #{pid} AND id = #{cid}
-                 ON CONFLICT (project_id, host, api_base, owner, repo) DO UPDATE SET credential_id = EXCLUDED.credential_id
+                 ON CONFLICT (project_id, host, api_base, owner, repo) DO UPDATE SET credential_id = EXCLUDED.credential_id, private = EXCLUDED.private
                  RETURNING * |]
 
 
@@ -215,11 +235,11 @@ removeRepository pid rid = do
     sync <- lift $ Hasql.queryTx @(Maybe (HI.OneColumn GitHubSyncId)) [HI.sql| SELECT id FROM projects.git_sync WHERE project_id = #{pid} AND host = #{repository.host} AND api_base IS NOT DISTINCT FROM #{repository.apiBase} AND owner = #{repository.owner} AND repo = #{repository.repo} FOR UPDATE |]
     for_ sync \(HI.OneColumn sid) -> ExceptT $ deleteSync sid now
     lift do
+      -- Reviews stop with the code mappings deleted below. The settings go too, so reconnecting
+      -- starts on the defaults: a "when asked" row left here kept a reconnected repository's
+      -- automatic reviews off with nothing on the page saying why.
       when (repository.host == Git.GitHub && isNothing repository.apiBase)
-        $ Hasql.executeTx
-          [HI.sql| INSERT INTO projects.pr_review_settings (project_id, owner, repo, enabled, include_evidence)
-            VALUES (#{pid}, lower(#{repository.owner}), lower(#{repository.repo}), false, false)
-            ON CONFLICT (project_id, owner, repo) DO UPDATE SET enabled = false |]
+        $ Hasql.executeTx [HI.sql| DELETE FROM projects.pr_review_settings WHERE project_id = #{pid} AND owner = lower(#{repository.owner}) AND repo = lower(#{repository.repo}) |]
       Hasql.executeTx
         [HI.sql| DELETE FROM projects.code_mappings m USING projects.git_credentials c
           WHERE m.project_id = #{pid} AND m.credential_id = c.id AND c.project_id = m.project_id
@@ -299,7 +319,7 @@ instance Default GitHubSync where
 -- >>> import Pkg.DeriveUtils (UUIDId(..))
 
 
--- | Persisted operation names are explicit so constructor renames cannot change old rows.
+-- | Stored as aeson's default tagged encoding; renaming a constructor needs a migration that rewrites @tag@.
 --
 -- >>> AE.eitherDecode @SyncOperation "{\"tag\":\"ImportDashboards\"}"
 -- Right ImportDashboards
@@ -311,28 +331,12 @@ instance Default GitHubSync where
 -- Right ExportDashboards
 -- >>> traverse (AE.eitherDecode @SyncOperation . AE.encode) ([ImportDashboards, ExportDashboard (UUIDId UUID.nil), ExportDashboards] :: [SyncOperation]) == Right [ImportDashboards, ExportDashboard (UUIDId UUID.nil), ExportDashboards]
 -- True
--- >>> AE.eitherDecode @SyncOperation "{\"tag\":\"Unknown\"}"
--- Left "Error in $: Unknown repository sync operation"
+-- >>> isLeft $ AE.eitherDecode @SyncOperation "{\"tag\":\"Unknown\"}"
+-- True
 data SyncOperation = ImportDashboards | ExportDashboard DashboardId | ExportDashboards
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (NFData)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, NFData)
   deriving (FromField, HI.DecodeValue, HI.EncodeValue, ToField) via Aeson SyncOperation
-
-
-instance AE.ToJSON SyncOperation where
-  toJSON = \case
-    ImportDashboards -> AE.object ["tag" AE..= ("ImportDashboards" :: Text)]
-    ExportDashboard did -> AE.object ["tag" AE..= ("ExportDashboard" :: Text), "contents" AE..= did]
-    ExportDashboards -> AE.object ["tag" AE..= ("ExportDashboards" :: Text)]
-
-
-instance AE.FromJSON SyncOperation where
-  parseJSON = AE.withObject "SyncOperation" \o ->
-    o AE..: "tag" >>= \(tag :: Text) -> case tag of
-      "ImportDashboards" -> pure ImportDashboards
-      "ExportDashboard" -> ExportDashboard <$> o AE..: "contents"
-      "ExportDashboards" -> pure ExportDashboards
-      _ -> fail "Unknown repository sync operation"
 
 
 data SyncFailure = SyncFailure {operation :: SyncOperation, message :: Text}
@@ -351,16 +355,18 @@ data SyncAction
 
 
 -- Token encryption helpers
-encryptToken :: ByteString -> Text -> Text
-encryptToken encKey = extractBase64 . B64.encodeBase64 . encryptAPIKey encKey . encodeUtf8
+encryptToken :: UUIDEff.UUIDEff :> es => ByteString -> Text -> Eff es Text
+encryptToken encKey token = encryptSecret encKey (encodeUtf8 token) >>= either throwIO pure
 
 
 -- | Decrypt an access token. Returns Left with error description if decryption fails.
 -- SECURITY: Never falls back to plaintext - callers must handle Left appropriately.
 decryptToken :: ByteString -> Text -> Either Text Text
-decryptToken encKey encryptedB64 =
-  bimap ("Base64 decode failed: " <>) (decodeUtf8 . decryptAPIKey encKey)
-    $ B64.decodeBase64Untyped (encodeUtf8 encryptedB64)
+decryptToken encKey encryptedB64
+  | ":" `T.isInfixOf` encryptedB64 = decodeUtf8 <$> first show (decryptSecret encKey encryptedB64)
+  | otherwise =
+      bimap ("Base64 decode failed: " <>) (decodeUtf8 . decryptAPIKey encKey)
+        $ B64.decodeBase64Untyped (encodeUtf8 encryptedB64)
 
 
 -- | Decrypt a row's stored PAT in place. A row with no token is a GitHub App installation
@@ -376,8 +382,8 @@ decryptAccessToken encKey row = case row ^. GL.field' @"accessToken" of
 
 -- | Drop a row whose PAT would not decrypt, rather than returning it with the ciphertext
 -- still in place — that ciphertext would be sent to GitHub as a password.
-decryptedOr :: (IOE :> es, Log :> es) => Text -> ProjectId -> Either Text a -> Eff es (Maybe a)
-decryptedOr what pid = either (\err -> logWarn ("GitHub " <> what <> " token decryption failed") (pid, err) $> Nothing) (pure . Just)
+decryptedOr :: Log :> es => Text -> ProjectId -> Either Text a -> Eff es (Maybe a)
+decryptedOr what pid = either (\err -> logAttention ("GitHub " <> what <> " token decryption failed") (pid, err) $> Nothing) (pure . Just)
 
 
 -- | How to authenticate against an account. The App installation covers every repo in the
@@ -416,12 +422,12 @@ syncCreds s = mkGitCreds s.installationId s.accessToken
 -- The token is resolved separately — for GitHub it may be minted from an App installation,
 -- which is an HTTP round trip — so this stays pure and total: given the token, either the row
 -- describes a reachable host or it says why not.
-syncConn :: GitHubSync -> Text -> Either Text Git.GitConn
-syncConn s = Git.mkGitConn s.host s.apiBase
+syncConn :: Manager -> GitHubSync -> Text -> Either Git.GitConnError Git.GitConn
+syncConn mgr s = Git.mkGitConn mgr s.host s.apiBase
 
 
-credentialConn :: GitHubCredential -> Text -> Either Text Git.GitConn
-credentialConn c = Git.mkGitConn c.host c.apiBase
+credentialConn :: Manager -> GitHubCredential -> Text -> Either Git.GitConnError Git.GitConn
+credentialConn mgr c = Git.mkGitConn mgr c.host c.apiBase
 
 
 -- | A grant to read an account's repositories, held per project.
@@ -457,7 +463,7 @@ getGitHubCredentials pid = Hasql.interp (selectFrom @GitHubCredential <> [HI.sql
 
 
 -- | One credential, with its PAT decrypted.
-getGitHubCredential :: (DB es, IOE :> es, Log :> es) => ByteString -> ProjectId -> GitHubCredentialId -> Eff es (Maybe GitHubCredential)
+getGitHubCredential :: (DB es, Log :> es) => ByteString -> ProjectId -> GitHubCredentialId -> Eff es (Maybe GitHubCredential)
 getGitHubCredential encKey pid cid =
   Hasql.interp (selectFrom @GitHubCredential <> [HI.sql| WHERE project_id = #{pid} AND id = #{cid} |])
     >>= maybe (pure Nothing) (decryptedOr "credential" pid . decryptAccessToken encKey)
@@ -467,31 +473,34 @@ getGitHubCredential encKey pid cid =
 -- because the same installation arriving twice is the same grant, not a second one.
 --
 -- Keyed on project, host, server origin and account.
-upsertGitHubCredential :: DB es => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Maybe Int64 -> Maybe Text -> Eff es (Maybe GitHubCredential)
-upsertGitHubCredential encKey pid host apiBase account instId token =
+upsertGitHubCredential :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Maybe Int64 -> Maybe Text -> Eff es (Maybe GitHubCredential)
+upsertGitHubCredential encKey pid host apiBase account instId token = do
+  encrypted <- traverse (encryptToken encKey) token
   Hasql.interp
     [HI.sql| INSERT INTO projects.git_credentials (project_id, host, api_base, account, installation_id, access_token)
-             VALUES (#{pid}, #{host}, #{apiBase}, projects.git_identity_name(#{host}, #{account}), #{instId}, #{encryptToken encKey <$> token})
+             VALUES (#{pid}, #{host}, #{apiBase}, projects.git_identity_name(#{host}, #{account}), #{instId}, #{encrypted})
              ON CONFLICT (project_id, host, api_base, account)
              DO UPDATE SET installation_id = EXCLUDED.installation_id, access_token = COALESCE(EXCLUDED.access_token, projects.git_credentials.access_token), updated_at = now()
              RETURNING id, project_id, account, installation_id, access_token, created_at, updated_at, host, api_base |]
 
 
 -- | Create a token grant or replace the exact grant the editor inspected.
-saveTokenCredential :: DB es => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Text -> Maybe GitHubCredential -> Eff es (Maybe GitHubCredential)
-saveTokenCredential encKey pid host origin account token = \case
-  Nothing ->
-    Hasql.interp
-      [HI.sql| INSERT INTO projects.git_credentials (project_id, host, api_base, account, access_token)
-             VALUES (#{pid}, #{host}, #{origin}, projects.git_identity_name(#{host}, #{account}), #{encryptToken encKey token})
-             ON CONFLICT (project_id, host, api_base, account) DO NOTHING
-             RETURNING id, project_id, account, installation_id, access_token, created_at, updated_at, host, api_base |]
-  Just observed ->
-    Hasql.interp
-      [HI.sql| UPDATE projects.git_credentials SET access_token = #{encryptToken encKey token}, updated_at = now()
-             WHERE project_id = #{pid} AND id = #{observed.id} AND host = #{host} AND api_base IS NOT DISTINCT FROM #{origin} AND account = projects.git_identity_name(host, #{account})
-               AND installation_id IS NULL AND updated_at = #{observed.updatedAt} AND access_token IS NOT DISTINCT FROM #{observed.accessToken}
-             RETURNING id, project_id, account, installation_id, access_token, created_at, updated_at, host, api_base |]
+saveTokenCredential :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Text -> Maybe GitHubCredential -> Eff es (Maybe GitHubCredential)
+saveTokenCredential encKey pid host origin account token observedM = do
+  encrypted <- encryptToken encKey token
+  case observedM of
+    Nothing ->
+      Hasql.interp
+        [HI.sql| INSERT INTO projects.git_credentials (project_id, host, api_base, account, access_token)
+               VALUES (#{pid}, #{host}, #{origin}, projects.git_identity_name(#{host}, #{account}), #{encrypted})
+               ON CONFLICT (project_id, host, api_base, account) DO NOTHING
+               RETURNING id, project_id, account, installation_id, access_token, created_at, updated_at, host, api_base |]
+    Just observed ->
+      Hasql.interp
+        [HI.sql| UPDATE projects.git_credentials SET access_token = #{encrypted}, updated_at = now()
+               WHERE project_id = #{pid} AND id = #{observed.id} AND host = #{host} AND api_base IS NOT DISTINCT FROM #{origin} AND account = projects.git_identity_name(host, #{account})
+                 AND installation_id IS NULL AND updated_at = #{observed.updatedAt} AND access_token IS NOT DISTINCT FROM #{observed.accessToken}
+               RETURNING id, project_id, account, installation_id, access_token, created_at, updated_at, host, api_base |]
 
 
 -- DB Operations
@@ -503,15 +512,15 @@ getGitSyncById :: DB es => ProjectId -> GitHubSyncId -> Eff es (Maybe GitHubSync
 getGitSyncById pid sid = Hasql.interp (selectFrom @GitHubSync <> [HI.sql| WHERE project_id = #{pid} AND id = #{sid} |])
 
 
-getGitSyncsDecrypted :: (DB es, IOE :> es, Log :> es) => ByteString -> ProjectId -> Eff es [GitHubSync]
+getGitSyncsDecrypted :: (DB es, Log :> es) => ByteString -> ProjectId -> Eff es [GitHubSync]
 getGitSyncsDecrypted encKey pid = getGitSyncs pid >>= fmap catMaybes . traverse (\sync -> decryptSync encKey (maybe ImportDashboards (.operation) sync.lastError) sync)
 
 
-getGitSyncByIdDecrypted :: (DB es, IOE :> es, Log :> es) => ByteString -> ProjectId -> GitHubSyncId -> SyncOperation -> Eff es (Maybe GitHubSync)
+getGitSyncByIdDecrypted :: (DB es, Log :> es) => ByteString -> ProjectId -> GitHubSyncId -> SyncOperation -> Eff es (Maybe GitHubSync)
 getGitSyncByIdDecrypted encKey pid sid operation = getGitSyncById pid sid >>= maybe (pure Nothing) (decryptSync encKey operation)
 
 
-decryptSync :: (DB es, IOE :> es, Log :> es) => ByteString -> SyncOperation -> GitHubSync -> Eff es (Maybe GitHubSync)
+decryptSync :: (DB es, Log :> es) => ByteString -> SyncOperation -> GitHubSync -> Eff es (Maybe GitHubSync)
 decryptSync encKey operation sync = case decryptAccessToken encKey sync of
   Left err -> recordSyncError sync.id operation ("Reconnect this repository: " <> err) >> decryptedOr "sync" sync.projectId (Left err)
   Right plain -> pure $ Just plain
@@ -528,17 +537,17 @@ getGitSyncsByRepo host owner repo = Hasql.interp (selectFrom @GitHubSync <> [HI.
 -- | Split the two auth states back into the two nullable columns that denote them. The sum
 -- type is what makes the row's @installation_id IS NOT NULL OR access_token IS NOT NULL@
 -- check hold by construction rather than by every caller remembering to fill one in.
-credColumns :: ByteString -> GitCreds -> (Maybe Int64, Maybe Text)
+credColumns :: UUIDEff.UUIDEff :> es => ByteString -> GitCreds -> Eff es (Maybe Int64, Maybe Text)
 credColumns encKey = \case
-  AppInstallation i -> (Just i, Nothing)
-  PersonalToken t -> (Nothing, Just (encryptToken encKey t))
+  AppInstallation i -> pure (Just i, Nothing)
+  PersonalToken t -> (Nothing,) . Just <$> encryptToken encKey t
 
 
 -- | Insert a sync config, authenticated either by a GitHub App installation or by a token the
 -- user created — the only option on every host except GitHub, and still available there.
-insertGitHubSync :: DB es => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Text -> Text -> GitCreds -> Maybe Text -> Text -> Eff es (Maybe GitHubSync)
+insertGitHubSync :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> ProjectId -> Git.GitHost -> Maybe Text -> Text -> Text -> Text -> GitCreds -> Maybe Text -> Text -> Eff es (Maybe GitHubSync)
 insertGitHubSync encKey pid host apiBase ownerVal repoVal branchVal creds webhookSecretVal prefix = do
-  let (instM, tokenM) = credColumns encKey creds
+  (instM, tokenM) <- credColumns encKey creds
   Hasql.interp
     [HI.sql| WITH registered AS (
                INSERT INTO projects.repositories (project_id, host, api_base, owner, repo)
@@ -552,8 +561,9 @@ insertGitHubSync encKey pid host apiBase ownerVal repoVal branchVal creds webhoo
 -- | Re-point a sync row at a repository. 'Nothing' keeps what is stored: a form that left the
 -- token box empty must not blank the credential, and the App path has no folder field to send.
 -- Saving always re-enables sync, matching the column default a fresh connection gets.
-updateGitHubSync :: (DB es, Time :> es) => ByteString -> GitHubSyncId -> Text -> Text -> Text -> Maybe Text -> Maybe Text -> Eff es (Maybe GitHubSync)
+updateGitHubSync :: (DB es, Time :> es, UUIDEff.UUIDEff :> es) => ByteString -> GitHubSyncId -> Text -> Text -> Text -> Maybe Text -> Maybe Text -> Eff es (Maybe GitHubSync)
 updateGitHubSync encKey sid ownerVal repoVal branchVal tokenM prefixM = do
+  encrypted <- traverse (encryptToken encKey) tokenM
   now <- Time.currentTime
   Hasql.interp
     [HI.sql| WITH registered AS (
@@ -570,7 +580,7 @@ updateGitHubSync encKey sid ownerVal repoVal branchVal tokenM prefixM = do
              )
              UPDATE projects.git_sync
              SET owner = projects.git_identity_name(host, #{ownerVal}), repo = projects.git_identity_name(host, #{repoVal}), branch = #{branchVal}, sync_enabled = true, updated_at = #{now}
-               , access_token = COALESCE(#{encryptToken encKey <$> tokenM}, access_token)
+               , access_token = COALESCE(#{encrypted}, access_token)
                , path_prefix = COALESCE(#{prefixM}, path_prefix)
              WHERE id = #{sid} RETURNING * |]
 
@@ -679,18 +689,23 @@ getRepositoryDashboardState pid sid =
     <$> Hasql.interp [HI.sql| SELECT id, file_path, file_sha FROM projects.dashboards WHERE project_id = #{pid} AND git_sync_id = #{sid} AND file_path IS NOT NULL |]
 
 
-data DashboardRepositoryError = DashboardMissing | RepositoryMissing | OwnedByRepository GitHubSyncId | FileOwnedByDashboard DashboardId
+data DashboardRepositoryError = DashboardMissing | RepositoryMissing | OwnedByRepository GitHubSyncId | FileOwnedByDashboard DashboardId | BuiltInReadOnly
   deriving stock (Eq, Show)
 
 
-assignDashboardRepository :: DB es => ProjectId -> DashboardId -> GitHubSyncId -> Eff es (Either DashboardRepositoryError ())
-assignDashboardRepository pid did sid = Hasql.transaction TxS.ReadCommitted TxS.Write do
-  repositories <- Hasql.queryTx @[GitHubSync] (selectFrom @GitHubSync <> [HI.sql| WHERE project_id = #{pid} AND id = #{sid} FOR UPDATE |])
-  dashboards <- Hasql.queryTx @[Dashboards.DashboardVM] (selectFrom @Dashboards.DashboardVM <> [HI.sql| WHERE project_id = #{pid} AND id = #{did} FOR UPDATE |])
-  case (listToMaybe repositories, listToMaybe dashboards) of
-    (Nothing, _) -> pure $ Left RepositoryMissing
-    (_, Nothing) -> pure $ Left DashboardMissing
-    (Just sync, Just dash) -> case dash.gitSyncId of
+-- | Linking hands every later write to git, so a built-in read-only dashboard is refused here;
+-- a linked one comes back with its write proof.
+assignDashboardRepository :: (DB es, IOE :> es, Reader AuthContext :> es) => ProjectId -> DashboardId -> GitHubSyncId -> Eff es (Either DashboardRepositoryError Editable)
+assignDashboardRepository pid did sid =
+  askTemplates >>= \templates -> Hasql.transaction TxS.ReadCommitted TxS.Write do
+    repositories <- Hasql.queryTx @[GitHubSync] (selectFrom @GitHubSync <> [HI.sql| WHERE project_id = #{pid} AND id = #{sid} FOR UPDATE |])
+    dashboards <- Hasql.queryTx @[Dashboards.DashboardVM] (selectFrom @Dashboards.DashboardVM <> [HI.sql| WHERE project_id = #{pid} AND id = #{did} FOR UPDATE |])
+    case (listToMaybe repositories, listToMaybe dashboards) of
+      (Nothing, _) -> pure $ Left RepositoryMissing
+      (_, Nothing) -> pure $ Left DashboardMissing
+      (Just sync, Just dash) -> whenRight (Left BuiltInReadOnly) (editableIn templates dash) (link sync dash)
+  where
+    link sync dash ed = case dash.gitSyncId of
       Just other | other /= sid -> pure $ Left $ OwnedByRepository other
       _ -> do
         let rawPath = fromMaybe (titleToFilePath dash.title) dash.filePath
@@ -698,13 +713,20 @@ assignDashboardRepository pid did sid = Hasql.transaction TxS.ReadCommitted TxS.
         conflicts <- Hasql.queryTx @[HI.OneColumn DashboardId] [HI.sql| SELECT id FROM projects.dashboards WHERE git_sync_id = #{sid} AND file_path = #{path} AND id <> #{did} LIMIT 1 |]
         case conflicts of
           HI.OneColumn other : _ -> pure $ Left $ FileOwnedByDashboard other
-          [] -> Right () <$ Hasql.executeTx [HI.sql| UPDATE projects.dashboards SET git_sync_id = #{sid}, file_path = #{path}, file_sha = CASE WHEN git_sync_id IS NULL THEN NULL ELSE file_sha END WHERE project_id = #{pid} AND id = #{did} |]
+          [] -> Right ed <$ Hasql.executeTx [HI.sql| UPDATE projects.dashboards SET git_sync_id = #{sid}, file_path = #{path}, file_sha = CASE WHEN git_sync_id IS NULL THEN NULL ELSE file_sha END WHERE project_id = #{pid} AND id = #{did} |]
 
 
-updateDashboardGitInfo :: (DB es, Time :> es) => DashboardId -> Text -> Text -> Eff es Int64
-updateDashboardGitInfo did path fsha = do
+-- | Record dashboards' Git paths and blob shas in one statement. Rows already current are
+-- left alone, so a sync that changed nothing does not bump their @updated_at@.
+updateDashboardGitInfo :: (DB es, Time :> es) => [(DashboardId, Text, Text)] -> Eff es Int64
+updateDashboardGitInfo [] = pure 0
+updateDashboardGitInfo rows = do
   now <- Time.currentTime
-  Hasql.interpExecute [HI.sql| UPDATE projects.dashboards SET file_path = #{path}, file_sha = #{fsha}, updated_at = #{now} WHERE id = #{did} |]
+  let (ids, paths, shas) = V.unzip3 $ V.fromList rows
+  Hasql.interpExecute
+    [HI.sql| UPDATE projects.dashboards d SET file_path = u.path, file_sha = u.sha, updated_at = #{now}
+             FROM unnest(#{ids}::uuid[], #{paths}::text[], #{shas}::text[]) AS u(id, path, sha)
+             WHERE d.id = u.id AND (d.file_path, d.file_sha) IS DISTINCT FROM (u.path, u.sha) |]
 
 
 -- | Get the dashboards folder path including prefix
@@ -745,8 +767,13 @@ dashboardToYaml :: Dashboard -> ByteString
 dashboardToYaml = Yaml.encode
 
 
-yamlToDashboard :: ByteString -> Either Text Dashboard
-yamlToDashboard bytes = first (toText . show) (Yaml.decodeEither' bytes) >>= Dashboards.validateDashboard
+-- | Why YAML did not become a dashboard: it did not parse, or the dashboard it describes is invalid.
+data DashboardYamlError = YamlUnparseable Text | DashboardInvalid Text
+  deriving stock (Eq, Show)
+
+
+yamlToDashboard :: ByteString -> Either DashboardYamlError Dashboard
+yamlToDashboard bytes = first (YamlUnparseable . show) (Yaml.decodeEither' bytes) >>= first DashboardInvalid . Dashboards.validateDashboard
 
 
 -- | Convert dashboard title to a kebab-case file path.
@@ -814,8 +841,8 @@ data InstallationToken = InstallationToken
 -- GitHub App flow, which no other host has. Every host's 'PersonalToken' path is the identity
 -- function, which is exactly why the abstraction downstream takes a resolved token.
 githubToken :: (IOE :> es, W.HTTP :> es) => Text -> Text -> GitCreds -> Eff es (Either Text Text)
-githubToken appId privateKeyB64 = \case
-  AppInstallation instId -> bimapF ("Failed to get installation token: " <>) (.token) $ getInstallationToken appId privateKeyB64 instId
+githubToken appId privateKey = \case
+  AppInstallation instId -> bimapF ("Failed to get installation token: " <>) (.token) $ getInstallationToken appId privateKey instId
   PersonalToken token -> pure $ Right token
 
 
@@ -833,7 +860,7 @@ githubAppOpts jwt =
 
 
 generateAppJWT :: Text -> Text -> IO (Either Text Text)
-generateAppJWT appId privateKeyB64 = do
+generateAppJWT appId privateKey = do
   now <- round <$> getPOSIXTime :: IO Int64
   let iat = now - 60
       expTime = now + 300
@@ -845,29 +872,27 @@ generateAppJWT appId privateKeyB64 = do
             , "iss" AE..= appId
             ]
 
-  case B64.decodeBase64Untyped (encodeUtf8 privateKeyB64) of
-    Left err -> pure $ Left $ "Failed to decode base64: " <> err
-    Right pemBytes ->
-      withSystemTempFile "github-key.pem" $ \tmpPath h -> do
-        BS.hPut h pemBytes
-        hClose h
-        readKeyFile tmpPath >>= \case
-          (PrivKeyRSA rsaKey : _) ->
-            bimapF (("Failed to sign JWT: " <>) . toText . show) (\(Jwt jwtBytes) -> decodeUtf8 jwtBytes)
-              $ Jws.rsaEncode RS256 rsaKey (toStrict payload)
-          [] -> pure $ Left "No private key found in PEM"
-          _ -> pure $ Left "Unsupported key type (expected RSA)"
+  let pemBytes = fromRight (encodeUtf8 privateKey) $ B64.decodeBase64Untyped (encodeUtf8 privateKey)
+  withSystemTempFile "github-key.pem" $ \tmpPath h -> do
+    BS.hPut h pemBytes
+    hClose h
+    readKeyFile tmpPath >>= \case
+      (PrivKeyRSA rsaKey : _) ->
+        bimapF (("Failed to sign JWT: " <>) . toText . show) (\(Jwt jwtBytes) -> decodeUtf8 jwtBytes)
+          $ Jws.rsaEncode RS256 rsaKey (toStrict payload)
+      [] -> pure $ Left "No private key found in PEM"
+      _ -> pure $ Left "Unsupported key type (expected RSA)"
 
 
 getInstallationToken :: (IOE :> es, W.HTTP :> es) => Text -> Text -> Int64 -> Eff es (Either Text InstallationToken)
-getInstallationToken appId privateKeyB64 installationId =
-  liftIO (generateAppJWT appId privateKeyB64) >>= either (pure . Left) \jwt -> do
+getInstallationToken appId privateKey installationId =
+  liftIO (generateAppJWT appId privateKey) >>= either (pure . Left) \jwt -> do
     let url = "https://api.github.com/app/installations/" <> show @Text installationId <> "/access_tokens"
     Git.tryHttp (W.postWith (githubAppOpts jwt) (toString url) ("" :: ByteString))
       <&> (>>= first (\err -> "Failed to parse token response: " <> toText err) . AE.eitherDecode . (^. W.responseBody))
 
 
-data InstallDest = InstallCode | InstallSync
+data InstallDest = InstallCode | InstallSync | InstallOnboarding
   deriving stock (Eq, Generic, Read, Show)
   deriving (FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Install" InstallDest
 
@@ -909,22 +934,38 @@ consumeInstallationAttempt session nonce = do
   pure $ row <&> \(projectId, destination, iid) -> InstallationAttempt projectId destination (maybe InstallApp AuthorizeApp iid)
 
 
-data InstallationError = InstallationConfigurationMissing | InstallationAuthorizationFailed | InstallationVerificationFailed | InstallationOwnershipRequired | InstallationAccountMissing | InstallationProjectMissing
+data InstallationError
+  = InstallationConfigurationMissing
+  | InstallationAuthorizationFailed
+  | InstallationVerificationFailed
+  | InstallationNotVisible
+  | InstallationOwnershipRequired InstallationOwner
+  | InstallationMembersPermissionMissing
+  | InstallationAccountMissing
+  | InstallationProjectMissing
+  deriving stock (Eq, Show)
+
+
+-- | The account an installation belongs to: only it, or an owner of that organization, may bind it.
+data InstallationOwner = PersonalOwner Text | OrganizationOwner Text
   deriving stock (Eq, Show)
 
 
 installationErrorMessage :: InstallationError -> Text
 installationErrorMessage = \case
-  InstallationConfigurationMissing -> "An administrator must configure a valid GitHub App ID."
+  InstallationConfigurationMissing -> "GITHUB_APP_ID must be the GitHub App's numeric App ID, shown at the top of the App's settings page."
   InstallationAuthorizationFailed -> "GitHub did not authorize this account. Connect the account again."
   InstallationVerificationFailed -> "Could not verify your GitHub account. Connect the account again."
-  InstallationOwnershipRequired -> "Connect this account as its personal-account owner or an active GitHub organization owner."
+  InstallationNotVisible -> "Your GitHub account cannot see this installation. Sign in to GitHub as the account or organization owner that installed the App, then connect again."
+  InstallationOwnershipRequired (PersonalOwner account) -> "Only @" <> account <> " can connect this installation. Sign in to GitHub as @" <> account <> ", then connect again."
+  InstallationOwnershipRequired (OrganizationOwner account) -> "Only an owner of the @" <> account <> " organization can connect this installation. Sign in to GitHub as an owner, then connect again."
+  InstallationMembersPermissionMissing -> "GitHub refused to show your organization role. The GitHub App needs the Organization \"Members\" read permission, and the organization must accept that permission update under Settings → GitHub Apps."
   InstallationAccountMissing -> "GitHub returned an installation without an account."
   InstallationProjectMissing -> "This project is no longer available."
 
 
 -- | GitHub's setup ID is untrusted until its user-token installation listing confirms it.
-authorizeGitHubInstallation :: (DB es, W.HTTP :> es) => ByteString -> ProjectId -> Text -> Text -> Text -> Text -> Text -> Int64 -> Eff es (Either InstallationError ())
+authorizeGitHubInstallation :: (DB es, UUIDEff.UUIDEff :> es, W.HTTP :> es) => ByteString -> ProjectId -> Text -> Text -> Text -> Text -> Text -> Int64 -> Eff es (Either InstallationError ())
 authorizeGitHubInstallation encKey pid appId clientId secret code callback iid = runExceptT do
   expectedApp <- hoistEither $ maybeToRight InstallationConfigurationMissing $ readMaybe @Integer $ toString appId
   response <-
@@ -937,46 +978,29 @@ authorizeGitHubInstallation encKey pid appId clientId secret code callback iid =
             (AE.object ["client_id" AE..= clientId, "client_secret" AE..= secret, "code" AE..= code, "redirect_uri" AE..= callback])
         )
   token <- hoistEither $ maybeToRight InstallationAuthorizationFailed $ response ^? W.responseBody . key "access_token" . _String
-  installation <-
-    ExceptT
-      $ findPage
-        token
-        "user/installations"
-        (toListOf $ key "installations" . values)
-        (\value -> value ^? key "id" . _Integer == Just (fromIntegral iid) && value ^? key "app_id" . _Integer == Just expectedApp)
-        1
+  let github opts path = ExceptT $ first (const InstallationVerificationFailed) <$> Git.tryHttp (W.getWith (opts $ githubAppOpts token) (toString $ "https://api.github.com/" <> path))
+      findInstallation page = do
+        entries <- toListOf (W.responseBody . key "installations" . values) <$> github Relude.id ("user/installations?per_page=100&page=" <> show @Text page)
+        case find (\value -> value ^? key "id" . _Integer == Just (fromIntegral iid) && value ^? key "app_id" . _Integer == Just expectedApp) entries of
+          Just entry -> pure entry
+          Nothing | length entries == 100 -> findInstallation (page + 1)
+          Nothing -> hoistEither $ Left InstallationNotVisible
+  installation <- findInstallation (1 :: Int)
   account <- hoistEither $ maybeToRight InstallationAccountMissing $ installation ^? key "account" . key "login" . _String
-  case installation ^? key "account" . key "type" . _String of
-    Just "User" -> do
-      user <- ExceptT $ first (const InstallationVerificationFailed) <$> Git.tryHttp (W.getWith (githubAppOpts token) "https://api.github.com/user")
-      unless ((T.toLower <$> (user ^? W.responseBody . key "login" . _String)) == Just (T.toLower account)) $ hoistEither $ Left InstallationOwnershipRequired
-    Just "Organization" ->
-      void
-        $ ExceptT
-        $ findPage
-          token
-          "user/memberships/orgs"
-          (toListOf values)
-          ( \membership ->
-              (membership ^? key "state" . _String, membership ^? key "role" . _String, T.toLower <$> (membership ^? key "organization" . key "login" . _String))
-                == (Just "active", Just "admin", Just (T.toLower account))
-          )
-          1
-    _ -> hoistEither $ Left InstallationOwnershipRequired
+  let owner = if installation ^? key "account" . key "type" . _String == Just "Organization" then OrganizationOwner account else PersonalOwner account
+  owns <- case owner of
+    PersonalOwner _ -> (\user -> (T.toLower <$> user ^? W.responseBody . key "login" . _String) == Just (T.toLower account)) <$> github Relude.id "user"
+    OrganizationOwner _ -> do
+      membership <- github (Wreq.checkResponse ?~ \_ _ -> pass) ("user/memberships/orgs/" <> account)
+      -- GitHub answers 403 when the App lacks the Members permission, 404 when the user is no member.
+      case membership ^. Wreq.responseStatus . Wreq.statusCode of
+        200 -> pure $ (membership ^? W.responseBody . key "state" . _String, membership ^? W.responseBody . key "role" . _String) == (Just "active", Just "admin")
+        403 -> hoistEither $ Left InstallationMembersPermissionMissing
+        404 -> pure False
+        _ -> hoistEither $ Left InstallationVerificationFailed
+  unless owns $ hoistEither $ Left $ InstallationOwnershipRequired owner
   credential <- lift $ upsertGitHubCredential encKey pid Git.GitHub Nothing account (Just iid) Nothing
   hoistEither $ maybeToRight InstallationProjectMissing $ void credential
-  where
-    findPage token path extract matches page = runExceptT do
-      response <-
-        ExceptT
-          $ first (const InstallationVerificationFailed)
-          <$> Git.tryHttp
-            (W.getWith (githubAppOpts token) (toString $ "https://api.github.com/" <> path <> "?per_page=100&page=" <> show @Text page))
-      let entries = extract (response ^. W.responseBody)
-      case find matches entries of
-        Just entry -> pure entry
-        Nothing | length entries == 100 -> ExceptT $ findPage token path extract matches (page + 1)
-        Nothing -> hoistEither $ Left InstallationOwnershipRequired
 
 
 -- | GitHub's own "Repository access" screen for an installation.

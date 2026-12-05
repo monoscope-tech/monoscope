@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from 'vitest';
+import { describe, test, expect, afterEach, vi } from 'vitest';
 import '../src/live-tail';
 
 // The Live Tail component owns exactly two things `LiveStream` does not: the capped row buffer
@@ -55,6 +55,8 @@ const settle = async () => {
 };
 
 const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+/** Past the component's publish window, so a busy buffer has reached `rows`. */
+const published = () => new Promise<void>(resolve => setTimeout(resolve, 300));
 
 const mount = async () => {
   stubServer();
@@ -84,6 +86,7 @@ const logRow = (n: number) => ({
 const pushed = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => ({ shape: 'log', log: logRow(from + i) }));
 
 afterEach(() => {
+  vi.restoreAllMocks();
   document.body.innerHTML = '';
   localStorage.clear();
   window.history.replaceState({}, '', '/p/p1/live_tail');
@@ -94,19 +97,68 @@ describe('Live Tail row buffer', () => {
   test('keeps the full buffer but mounts only a viewport-sized row window', async () => {
     const el = await mount();
     el.appendRows(pushed(0, 1000).map((r: any) => r.log));
-    await nextFrame();
+    await published();
     await el.updateComplete;
 
     expect(el.rows).toHaveLength(1000);
     expect(el.querySelectorAll('[data-row]').length).toBeLessThan(100);
+  });
 
-    const list = el.querySelector('[data-rows]') as HTMLElement;
+  // Tall rows broke following for good: the virtualizer's remeasure scrolled the list short
+  // of the bottom, and that scroll read as the reader leaving. Pinning the last row keeps the
+  // bottom through remeasures, and the virtualizer itself reports a reader's scroll.
+  test('liveTail_virtualizedFollow_survivesRemeasureAndYieldsToTheReader', async () => {
+    const el = await mount();
+    el.appendRows(pushed(0, 200).map((r: any) => r.log));
+    await published();
+    await el.updateComplete;
+    const list = el.querySelector('lit-virtualizer') as any;
+    Object.defineProperty(list, 'clientHeight', { value: 400, configurable: true });
     Object.defineProperty(list, 'scrollHeight', { value: 4000, configurable: true });
-    // Render, virtualizer layout, then the follow-scroll frame.
-    await nextFrame();
-    await nextFrame();
-    await nextFrame();
-    expect(list.scrollTop).toBe(4000);
+    expect(list.layout).toEqual({ pin: { index: Number.MAX_SAFE_INTEGER, block: 'end' } });
+
+    // Handler called directly: in jsdom the virtualizer reads any dispatched scroll as the reader's.
+    list.scrollTop = 1000;
+    el.trackScrollPosition({ currentTarget: list });
+    await el.updateComplete;
+    expect(el.stickToBottom).toBe(true);
+
+    list.dispatchEvent(new Event('unpinned'));
+    await el.updateComplete;
+    expect(el.stickToBottom).toBe(false);
+    expect(list.layout).toEqual({});
+  });
+
+  // lit-virtualizer re-renders mounted rows only when handed a new items array or renderItem;
+  // jsdom mounts none, so assert the hand-off itself.
+  test('liveTail_virtualizedRows_reRenderWhenAFieldIsToggled', async () => {
+    const el = await mount();
+    el.appendRows(pushed(0, 200).map((r: any) => r.log));
+    await published();
+    await el.updateComplete;
+    const list = el.querySelector('lit-virtualizer') as any;
+    const before = list.renderItem;
+
+    el.toggleField('attributes.order.id', true);
+    await el.updateComplete;
+    expect(list.renderItem).not.toBe(before);
+  });
+
+  // lit-virtualizer rejects `layoutComplete` with 'disconnected' when torn down; Clear, a
+  // restart or navigating away mid-follow left that rejection unhandled.
+  test('liveTail_virtualizerRemovedMidFollow_leavesNoUnhandledRejection', async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+    const el = await mount();
+    el.appendRows(pushed(0, 200).map((r: any) => r.log));
+    await published();
+    await el.updateComplete;
+    el.remove();
+    for (let i = 0; i < 3; i++) await nextFrame();
+    await new Promise(r => setTimeout(r, 20));
+    process.off('unhandledRejection', onRejection);
+    expect(rejections).toEqual([]);
   });
 
   test('caps the buffer and counts what it dropped', async () => {
@@ -114,7 +166,7 @@ describe('Live Tail row buffer', () => {
     // no number attached is indistinguishable from a filter that stopped matching.
     const el = await mount();
     el.appendRows(pushed(0, 1200).map((r: any) => r.log));
-    await nextFrame();
+    await published();
     await el.updateComplete;
 
     expect(el.rows).toHaveLength(1000);
@@ -122,6 +174,39 @@ describe('Live Tail row buffer', () => {
     // Drops the oldest, so the live edge is what survives — showing the start of a burst while
     // discarding what is happening now would be worse than showing fewer rows.
     expect(el.rows[el.rows.length - 1].body).toBe('row 1199');
+  });
+
+  // Customer report 2026-10-28: the page and its query editor froze on weaker machines. Each
+  // 100-row SSE frame re-rendered the list; at 4x CPU those frames land in separate tasks.
+  test('liveTail_burstyFrames_publishRowsAtMostFourTimesASecond', async () => {
+    const el = await mount();
+    vi.useFakeTimers();
+    el.appendRows(pushed(0, 100).map((r: any) => r.log));
+    let publishes = 0;
+    let last = el.rows;
+    for (let n = 100; n < 100 + 63 * 10; n += 10) {
+      el.appendRows(pushed(n, n + 10).map((r: any) => r.log));
+      vi.advanceTimersByTime(16);
+      if (el.rows !== last) (publishes++, (last = el.rows));
+    }
+    vi.useRealTimers();
+    expect(publishes).toBeGreaterThan(0);
+    expect(publishes).toBeLessThanOrEqual(4);
+  });
+
+  test('liveTail_hiddenTab_publishesNothingUntilShownAgain', async () => {
+    const el = await mount();
+    el.appendRows(pushed(0, 99).map((r: any) => r.log));
+    const shown = el.rows;
+    expect(shown).toHaveLength(99);
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    el.appendRows(pushed(99, 200).map((r: any) => r.log));
+    await published();
+    expect(el.rows).toBe(shown);
+
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(el.rows).toHaveLength(200);
   });
 
   test('pause freezes the display without stopping the stream', async () => {
@@ -142,6 +227,29 @@ describe('Live Tail row buffer', () => {
     await el.updateComplete;
     expect(el.rows).toHaveLength(10);
     expect(el.rows[el.rows.length - 1].body).toBe('row 9');
+  });
+});
+
+describe('Live Tail query edits', () => {
+  // A restart clears the rows, so restarting on every typing pause wiped the stream while the
+  // reader was still mid-query. Only a submitted query (Enter, AI search, a facet) restarts.
+  test('liveTail_typingPause_doesNotRestartTheStream', async () => {
+    const el = await mount();
+    await settle();
+    el.appendRows(pushed(0, 5).map((r: any) => r.log));
+    const editor = el.querySelector('query-editor') as HTMLElement;
+    const registrations = posted.length;
+    const send = (detail: object) => editor.dispatchEvent(new CustomEvent('update-query', { detail, bubbles: true }));
+
+    send({ value: 'level == "err', source: 'typing' });
+    await settle();
+    expect(posted).toHaveLength(registrations);
+    expect(el.rows).toHaveLength(5);
+
+    send({ value: 'level == "error"' });
+    await settle();
+    expect(posted).toHaveLength(registrations + 1);
+    expect(posted.at(-1).query).toBe('level == "error"');
   });
 });
 
@@ -275,6 +383,51 @@ describe('Live Tail fields and details', () => {
     expect((el as any).selectedFields).toEqual(['level', 'body', 'attributes.order.id']);
     expect(el.querySelector('input[aria-label*="service in each row"]')).toBeNull();
     expect(el.querySelector('input[aria-label*="timestamp in each row"]')).toBeNull();
+  });
+
+  // The server trims trailing zeros (…48.18Z), so slicing the string showed "17:51:48.18Z".
+  test('liveTail_timestamp_keepsMillisecondsWhenTheServerTrimsZeros', async () => {
+    const el = await mount();
+    el.appendRows([{ ...logRow(1), timestamp: '2026-11-10T17:51:48.18Z' }, { ...logRow(2), timestamp: '2026-11-10T17:51:49Z' }]);
+    await el.updateComplete;
+    expect([...el.querySelectorAll('[data-time]')].map((t: Element) => t.textContent!.trim())).toEqual(['17:51:48.180', '17:51:49.000']);
+  });
+
+  // With the picker open, every row batch re-sorted and re-rendered ~2,000 field labels:
+  // 87% of the main thread at 4x CPU (customer report 2026-10-28).
+  test('liveTail_fieldPicker_rendersOnlyWhileOpenAndHoldsStillUnderLoad', async () => {
+    const el = await mount();
+    el.appendRows([{ ...logRow(1), fields: { 'attributes.order.id': 'ord-42' } }]);
+    await el.updateComplete;
+    const toggles = () => [...el.querySelectorAll('[aria-label="Visible live-tail fields"] input')].map((i: Element) => i.getAttribute('aria-label'));
+    expect(toggles()).toEqual([]);
+
+    const picker = el.querySelector('details') as HTMLDetailsElement;
+    picker.open = true;
+    picker.dispatchEvent(new Event('toggle'));
+    await el.updateComplete;
+    const opened = toggles();
+    expect(opened).toContain('Show attributes.order.id in each row');
+
+    el.appendRows([{ ...logRow(2), fields: { 'attributes.cart.size': 3 } }]);
+    await el.updateComplete;
+    expect(toggles()).toEqual(opened);
+  });
+
+  test('liveTail_fieldPicker_rendersAWindowAndSearchesTheRest', async () => {
+    const el = await mount();
+    el.schemaFields = Array.from({ length: 500 }, (_, i) => `attributes.f${i}`);
+    const picker = el.querySelector('details') as HTMLDetailsElement;
+    picker.open = true;
+    picker.dispatchEvent(new Event('toggle'));
+    await el.updateComplete;
+    const list = () => el.querySelector('[aria-label="Visible live-tail fields"]')!;
+    expect(list().querySelectorAll('input').length).toBe(200);
+    expect(list().textContent).toContain('Search to find the other');
+
+    el.fieldSearch = 'attributes.f499';
+    await el.updateComplete;
+    expect(list().querySelector('input[aria-label="Show attributes.f499 in each row"]')).not.toBeNull();
   });
 
   test('renders structured bodies as readable key-value pairs in the message column', async () => {
@@ -600,5 +753,234 @@ describe('Live Tail follows the edge only while the reader is at it', () => {
     expect(window.location.href).toBe(url);
     expect(posted).toHaveLength(registrations);
     expect(list.scrollTop).toBe(GEOM.scrollHeight);
+  });
+});
+
+
+describe('Live Tail request ownership', () => {
+  const deferred = (route: string) => {
+    const base = globalThis.fetch;
+    const requests: { signal?: AbortSignal; resolve: (body: unknown) => void; reject: (error: Error) => void }[] = [];
+    (globalThis as any).fetch = (url: string, init?: any) => url.includes(route)
+      ? new Promise((resolve, reject) => requests.push({ signal: init?.signal, resolve: body => resolve({ ok: true, status: 200, json: async () => body }), reject }))
+      : base(url, init);
+    return requests;
+  };
+
+  test.each(['success', 'failure'] as const)('obsolete facet loads cannot replace the current service options (%s)', async outcome => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    if (outcome === 'success') requests[0].resolve({ fields: { 'resource.service.name': { examples: ['obsolete-service'] } } });
+    else requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('obsolete facet cleanup cannot retire a still-pending replacement', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    const current = el.loadFacets();
+    requests[0].reject(new Error('obsolete schema failure'));
+    await old;
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['current-service'] } } });
+    await current;
+    await el.updateComplete;
+    expect(el.querySelector('select[aria-label="Service"]').textContent).toContain('current-service');
+  });
+
+  test('a reconnected element takes its stream and facets from the new project', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    el.dataset.projectId = 'p2';
+    window.history.replaceState({}, '', '/p/p2/live_tail');
+    document.body.appendChild(el);
+    expect(el.services).toEqual([]);
+    requests[1].resolve({ fields: { 'resource.service.name': { examples: ['new-project-service'] } } });
+    await settle();
+    requests[0].resolve({ fields: { 'resource.service.name': { examples: ['old-project-service'] } } });
+    await old;
+    await el.updateComplete;
+    expect(el.stream.opts.projectId).toBe('p2');
+    expect(el.services).toEqual(['new-project-service']);
+  });
+
+  test('disconnect retires pending facet metadata', async () => {
+    const el = await mount();
+    const requests = deferred('/schema');
+    const old = el.loadFacets();
+    el.remove();
+    requests[0].resolve({ fields: { obsolete_field: {} } });
+    await old;
+    expect(el.schemaFields).not.toContain('obsolete_field');
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  test('an element removed before its first render waits for reconnection to start', async () => {
+    stubServer();
+    const el = document.createElement('live-tail') as any;
+    el.dataset.projectId = 'p1';
+    document.body.appendChild(el);
+    el.remove();
+    try {
+      await el.updateComplete;
+      await settle();
+      expect(posted).toHaveLength(0);
+      document.body.appendChild(el);
+      await settle();
+      expect(posted).toHaveLength(1);
+    } finally { el.teardown(); el.remove(); }
+  });
+
+  test('reconnecting an existing element starts a fresh stream', async () => {
+    const el = await mount();
+    await settle();
+    const source = FakeEventSource.last;
+    const registrations = posted.length;
+    el.remove();
+    document.body.appendChild(el);
+    await settle();
+    expect(posted).toHaveLength(registrations + 1);
+    expect(FakeEventSource.last).not.toBe(source);
+    expect(source?.closed).toBe(true);
+  });
+
+  test.each(['close', 'disconnect', 'query'] as const)('retiring the detail drawer aborts its request (%s)', async (retire) => {
+    const el = await mount();
+    const requests = deferred('/live_tail/records/');
+    el.appendRows([{ ...logRow(1), id: '00000000-0000-4000-8000-000000000001' }]);
+    el.openDetails(el.rows[0]);
+    await el.updateComplete;
+    if (retire === 'close') {
+      const dialog = el.querySelector('dialog');
+      dialog.open = false;
+      dialog.dispatchEvent(new Event('close'));
+    } else if (retire === 'disconnect') el.remove();
+    else el.restart();
+    expect(requests[0].signal?.aborted).toBe(true);
+    requests[0].resolve({ body: 'obsolete complete record' });
+    await settle();
+    expect(el.selectedRow).toBeNull();
+    expect(el.fullRecord).toBeNull();
+  });
+
+  test('a replacement drawer aborts its predecessor and owns the stored record', async () => {
+    const el = await mount();
+    const requests = deferred('/live_tail/records/');
+    el.appendRows([1, 2].map(n => ({ ...logRow(n), id: `00000000-0000-4000-8000-00000000000${n}` })));
+    el.openDetails(el.rows[0]);
+    el.openDetails(el.rows[1]);
+    expect(requests[0].signal?.aborted).toBe(true);
+    requests[0].resolve({ body: 'obsolete complete record' });
+    requests[1].resolve({ body: 'current complete record' });
+    await settle();
+    expect(el.querySelector('dialog').textContent).toContain('current complete record');
+    expect(el.querySelector('dialog').textContent).not.toContain('obsolete complete record');
+  });
+
+  test('an AI result loses authority while waiting for the editor to render', async () => {
+    const el = await mount();
+    const requests = deferred('/ai_search');
+    await el.openAiSearch();
+    let finishRender!: (ready: boolean) => void;
+    const rendering = new Promise<boolean>(resolve => { finishRender = resolve; });
+    Object.defineProperty(el, 'updateComplete', { configurable: true, get: () => rendering });
+    try {
+      el.aiPrompt = 'old prompt';
+      const old = el.submitAiSearch();
+      requests[0].resolve({ query: 'level == "OLD"' });
+      await settle();
+      el.query = 'level == "NEW"';
+      el.restart();
+      finishRender(true);
+      await old;
+      expect(el.query).toBe('level == "NEW"');
+    } finally { delete el.updateComplete; }
+  });
+
+  test.each([true, false])('stored-record retry settles with its own outcome (%s)', async available => {
+    const el = await mount();
+    const base = globalThis.fetch;
+    let attempts = 0;
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      if (!url.includes('/live_tail/records/')) return base(url, init);
+      const ok = ++attempts === 2 && available;
+      return { ok, status: ok ? 200 : 404, json: async () => ({ body: 'stored after retry' }) };
+    };
+    vi.useFakeTimers();
+    try {
+      el.appendRows([{ ...logRow(1), id: '00000000-0000-4000-8000-000000000001' }]);
+      el.openDetails(el.rows[0]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(attempts).toBe(2);
+      expect(el.detailLoading).toBe(false);
+      expect(el.querySelector('dialog').textContent).toContain(available ? 'stored after retry' : 'not available yet');
+    } finally { vi.useRealTimers(); }
+  });
+
+  test.each(['disconnect', 'query'] as const)('a retired AI search cannot apply its query (%s)', async (retire) => {
+    const el = await mount();
+    const requests = deferred('/ai_search');
+    await el.openAiSearch();
+    el.aiPrompt = 'old prompt';
+    const old = el.submitAiSearch();
+    if (retire === 'disconnect') el.remove();
+    else { el.query = 'level == "NEW"'; el.restart(); }
+    const restart = vi.spyOn(el, 'restart');
+    requests[0].resolve({ query: 'level == "OLD"' });
+    await old;
+    expect(restart).not.toHaveBeenCalled();
+    expect(el.query).toBe(retire === 'query' ? 'level == "NEW"' : '');
+  });
+});
+
+
+describe('Live Tail clipboard feedback ownership', () => {
+  const clipboard = () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    return writeText;
+  };
+  afterEach(() => { delete (navigator as any).clipboard; });
+  test.each(['success', 'failure'] as const)('a previous drawer cannot settle the current copy feedback (%s)', async outcome => {
+    const el = await mount();
+    let resolve!: () => void;
+    let reject!: () => void;
+    clipboard()
+      .mockImplementationOnce(() => new Promise<void>((yes, no) => { resolve = yes; reject = no; }))
+      .mockResolvedValue(undefined);
+    el.appendRows([logRow(1), logRow(2)]);
+    el.openDetails(el.rows[0]);
+    const previous = el.copyRecord();
+    el.openDetails(el.rows[1]);
+    if (outcome === 'success') resolve();
+    else { await el.copyRecord(); reject(); }
+    await previous;
+    expect(el.copied).toBe(outcome === 'failure');
+  });
+
+  test('a repeated copy owns its full feedback interval', async () => {
+    const el = await mount();
+    clipboard().mockResolvedValue(undefined);
+    el.appendRows([logRow(1)]);
+    el.openDetails(el.rows[0]);
+    vi.useFakeTimers();
+    try {
+      await el.copyRecord();
+      vi.advanceTimersByTime(1000);
+      await el.copyRecord();
+      vi.advanceTimersByTime(200);
+      expect(el.copied).toBe(true);
+      vi.advanceTimersByTime(1000);
+      expect(el.copied).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 });

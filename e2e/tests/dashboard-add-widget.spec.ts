@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { DEMO_PROJECT, Dash, makeDashboard, deleteDashboard } from "./helpers";
+import { DEMO_PROJECT, Dash, asDemoAdmin, makeDashboard, deleteDashboard } from "./helpers";
 
 // Covers getting a widget *onto* a dashboard, which dashboard-grid.spec.ts assumes has
 // already happened. Three routes in:
@@ -22,9 +22,9 @@ const FIXTURE = "E2E Add Widget Fixture";
 /** Open this spec's own blank dashboard, creating it the first time. */
 async function openFixture(page: Page): Promise<string> {
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
-  const links = page.locator(`a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: FIXTURE });
+  const links = page.locator(`#main-content a[href^="/p/${DEMO_PROJECT}/dashboards/"]`, { hasText: FIXTURE });
   if ((await links.count()) === 0) {
-    await page.locator('label[for="newDashboardMdl"]').first().click();
+    await page.locator('#newDashboardMdl-trigger').first().click();
     // Blank, not a template: these tests count widgets, and a template's own widgets
     // would make "did one get added?" a question about arithmetic rather than behaviour.
     await page.getByText("Blank dashboard").click();
@@ -44,6 +44,9 @@ async function openWidgetDrawer(page: Page) {
   await page.locator('[aria-label="Add a new widget"]').first().click();
   await expect(page.locator("#visualizationTabs")).toBeVisible({ timeout: 20000 });
   await expect(page.getByRole("textbox", { name: "Query", exact: true })).toBeVisible();
+  // "Add widget" submits a form htmx turns into a PUT built from the drawer's widgetJSON. Clicked
+  // before htmx powered the swapped-in form, under load the click sent nothing and the save timed out.
+  await page.waitForFunction(() => !!document.querySelector('form[data-form-mode][data-htmx-powered]') && "widgetJSON" in window);
 }
 
 test("a slow avatar does not block dashboard initialization", async ({ page }) => {
@@ -69,10 +72,10 @@ test("dashboard templates load on opening, prefill the name and preview their ow
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
   await expect(page.locator("#dashboardTemplatePreviews")).toHaveCount(0);
   const formResponse = page.waitForResponse((r) => r.url().endsWith(`/p/${DEMO_PROJECT}/dashboards/new`));
-  await page.locator('label[for="newDashboardMdl"]').first().click();
+  await page.locator('#newDashboardMdl-trigger').first().click();
   expect(await (await formResponse).text()).not.toContain("<!DOCTYPE");
   await expect(page.locator("#dashboardTemplatePreviews")).toBeVisible();
-  const modal = page.locator("#newDashboardMdl + .modal .modal-box");
+  const modal = page.locator("#newDashboardMdl .modal-box");
   const preview = page.locator("#dashboardTemplatePreviews");
   const create = page.getByRole("button", { name: "Create", exact: true });
   // Measure after the open transition (scale .95 → 1), not mid-way through it.
@@ -96,8 +99,8 @@ test("dashboard templates load on opening, prefill the name and preview their ow
   await expect(name).toHaveValue("My infrastructure");
   await expect(page.locator('#dashboardTemplatePreviews [data-template="redis.yaml"]')).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.locator("#newDashboardMdl")).not.toBeChecked();
-  await page.locator('label[for="newDashboardMdl"]').first().click();
+  await expect(page.locator("#newDashboardMdl")).toBeHidden();
+  await page.locator('#newDashboardMdl-trigger').first().click();
   await expect(name).toHaveValue("My infrastructure");
 });
 
@@ -177,7 +180,10 @@ test.describe("adding widgets to a dashboard", () => {
       return heading && header ? heading.y - (header.y + header.height) : -1;
     }).toBeGreaterThan(0);
     await drawer.locator('[name="alertThreshold"]').fill("7");
-    await drawer.getByRole("checkbox", { name: "Create a monitor" }).uncheck();
+    // Keyboard, not a click: scrolling the drawer compacts its sticky preview, and a click aimed
+    // before that layout shift can land beside the toggle (a sign-off flake).
+    await drawer.getByRole("checkbox", { name: "Create a monitor" }).press("Space");
+    await expect(drawer.getByRole("checkbox", { name: "Create a monitor" })).not.toBeChecked();
     await expect(drawer.getByRole("button", { name: "Add widget", exact: true })).toBeVisible();
     await expect(drawer.locator('form[id$="-alert-form"]')).toBeHidden();
     await expect(drawer.locator('#widgetAlertThreshold')).toHaveValue("7");
@@ -186,6 +192,7 @@ test.describe("adding widgets to a dashboard", () => {
   });
 
   test("a new widget saves its monitor from the same form", async ({ page }) => {
+    test.slow(); // Monitor retry, reopen, and UI teardown share the same deadline.
     const dash = await makeDashboard(page, `E2E New Widget Monitor ${Date.now()}`);
     try {
       await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
@@ -206,10 +213,9 @@ test.describe("adding widgets to a dashboard", () => {
       const alertRequest = (url: URL) => url.pathname.endsWith("/alert") && url.pathname.includes("/widgets/");
       await page.route(alertRequest, route => route.fulfill({ status: 503, body: "Temporary failure" }));
       await drawer.getByRole("button", { name: "Add widget and monitor" }).click();
-      await expect(drawer.getByRole("button", { name: "Retry monitor" })).toBeVisible();
-      await expect(page.locator(ROOT_ITEMS).filter({ hasText: "New widget errors" })).toHaveCount(1);
+      await expect(page.locator(ROOT_ITEMS).filter({ hasText: "New widget errors" })).toHaveCount(0);
       await page.unroute(alertRequest);
-      await drawer.getByRole("button", { name: "Retry monitor" }).click();
+      await drawer.getByRole("button", { name: "Add widget and monitor" }).click();
       await expect(page.getByText("Widget monitor configured successfully")).toBeVisible();
       await expect(page.locator("#page-data-drawer")).not.toBeChecked();
       await page.goto(`/p/${DEMO_PROJECT}/monitors`);
@@ -348,7 +354,7 @@ test.describe("adding widgets to a dashboard", () => {
     const row = page.locator("#dashboards-modal-content").getByText(dash.title).first();
     await expect(row).toBeVisible({ timeout: 20000 });
     await expect(
-      page.locator("#dashboards-modal-content").getByText("Select a dashboard"),
+      page.locator('#dashboards-modal-content [role="listbox"]'),
       "the modal opened as a plain list, so picking a dashboard just navigates away",
     ).toBeVisible();
 
@@ -407,6 +413,7 @@ test.describe("adding widgets to a dashboard", () => {
   });
 
   test("a widget is saved from the drawer, then copied to another dashboard", async ({ page }) => {
+    test.slow(); // Two dashboard lifecycles plus a drawer save; ran out of time while sign-off built the image.
     // The other half of the picker: a widget that already lives on a dashboard is copied
     // across by id rather than sent as JSON. Both branches render from the same rowAttrs,
     // so this is what stops a change to one from silently breaking the other.
@@ -419,13 +426,17 @@ test.describe("adding widgets to a dashboard", () => {
     await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`, { timeout: 20000 });
     await openWidgetDrawer(page);
     const widgetTitle = "Copied Widget";
-    await page.locator('input[placeholder="Throughput"]').fill(widgetTitle);
+    const titleInput = page.locator('input[placeholder="Throughput"]');
+    await titleInput.fill(widgetTitle);
+    await expect(titleInput).toHaveValue(widgetTitle);
+    const submitButton = page.locator('button[type="submit"][form]').filter({ hasText: "Add widget" }).first();
+    await expect(submitButton).toBeVisible();
     await Promise.all([
       page.waitForResponse(
         (r) => r.request().method() === "PUT" && r.url().includes(source.id) && r.status() < 400,
-        { timeout: 20000 },
+        { timeout: 60000 },
       ),
-      page.getByRole("button", { name: "Add widget" }).first().click(),
+      submitButton.click(),
     ]);
 
     // The PUT returns a complete grid item. It must be adopted directly rather than
@@ -499,7 +510,7 @@ test("a dashboard needing a variable asks for it instead of covering itself", as
   // time range". Dismissing it left that as the entire page.
   const title = `E2E Variable Prompt ${Date.now()}`;
   await page.goto(`/p/${DEMO_PROJECT}/dashboards`);
-  await page.locator('label[for="newDashboardMdl"]').first().click();
+  await page.locator('#newDashboardMdl-trigger').first().click();
   await page.getByText("Endpoint Analytics").first().click();
   await page.locator('input[name="title"]').first().fill(title);
   await page.getByRole("button", { name: "Create" }).first().click();
@@ -525,7 +536,9 @@ test("a dashboard needing a variable asks for it instead of covering itself", as
 });
 
 
-test("dashboard teams default to @everyone and support bulk add and removal", async ({ page }) => {
+test("dashboard teams default to @everyone and support bulk add and removal", async ({ page, baseURL }) => {
+  test.slow(); // Two dashboard lifecycles plus three bulk team changes; ran out of time under sign-off load.
+  await asDemoAdmin(page, baseURL!);
   const title = `E2E Teams ${Date.now()}`;
   for (const suffix of ["A", "B"]) await makeDashboard(page, `${title} ${suffix}`);
   const team = `e2e-team-${Date.now()}`;
@@ -683,6 +696,7 @@ async function openWidgetMonitor(page: Page, dash: Dash) {
 }
 
 test("widget thresholds save from Edit and remain visible in Monitors", async ({ page }) => {
+  test.slow(); // Two saves, each followed by a full reload of the drawer.
   const dash = await makeDashboard(page, `E2E Widget Thresholds ${Date.now()}`, "Apache HTTP Server");
   try {
     await page.goto(`/p/${DEMO_PROJECT}/dashboards/${dash.id}`);
@@ -762,6 +776,7 @@ test("widget preview stays visible and compacts as the mobile drawer scrolls", a
 });
 
 test("widget preview compacts when a desktop drawer has a short scroll range", async ({ page }) => {
+  test.slow(); // The scroll range only exists once the drawer's widget data has rendered.
   const dash = await makeDashboard(page, `E2E Desktop Sticky Widget ${Date.now()}`, "Overview");
   try {
     await page.setViewportSize({ width: 2048, height: 700 });
@@ -770,8 +785,8 @@ test("widget preview compacts when a desktop drawer has a short scroll range", a
     const editor = page.locator(".widget-editor");
     const panel = page.locator("#global-data-drawer-panel");
     await expect(editor).toBeVisible();
-    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0);
-    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThan(180);
+    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight), { timeout: 20000 }).toBeGreaterThan(0);
+    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight), { timeout: 20000 }).toBeLessThan(180);
     await panel.evaluate(el => { el.scrollTop = 500; });
     await expect(editor).toHaveClass(/is-compact/);
     await expect(editor.locator(".widget-preview-heading")).toHaveJSProperty("offsetHeight", 0);
@@ -779,7 +794,7 @@ test("widget preview compacts when a desktop drawer has a short scroll range", a
     await panel.evaluate(el => { el.scrollTop = 0; });
     await expect(editor).not.toHaveClass(/is-compact/);
     await page.setViewportSize({ width: 2048, height: 900 });
-    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0);
+    await expect.poll(async () => panel.evaluate(el => el.scrollHeight - el.clientHeight), { timeout: 20000 }).toBeGreaterThan(0);
     await panel.evaluate(el => { el.scrollTop = 500; });
     await expect(editor).toHaveClass(/is-compact/);
     await expect.poll(async () => panel.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
@@ -796,7 +811,9 @@ test("widget preview compacts when a desktop drawer has a short scroll range", a
 });
 
 test("widget monitors persist independently across dashboards and reopen with saved settings", async ({ page }) => {
-  test.slow(); // Two dashboard lifecycles, including repeated navigation to verify persistence.
+  // Two dashboard lifecycles with repeated navigation to verify persistence; exceeded even slow()'s
+  // 90s while sign-off compiled the image alongside.
+  test.setTimeout(180_000);
   const dashboards: Dash[] = [];
   for (const suffix of ["A", "B"]) {
     const title = `E2E Widget Monitor ${Date.now()} ${suffix}`;
@@ -812,7 +829,7 @@ test("widget monitors persist independently across dashboards and reopen with sa
     ]);
     const form = await openWidgetMonitor(page, dash);
     await expect(form.locator('[name="title"]')).toHaveCount(0);
-    await expect(form.locator(".tagify__tag")).toContainText("@everyone");
+    await expect(form.locator('label:has-text("@everyone") input[name="teams"]')).toBeChecked();
     await expect(form.getByRole("checkbox", { name: "Send to all team members" })).toHaveCount(0);
     await expect(form.locator('[name="alertThreshold"]')).toHaveValue("10.0");
     await form.getByText("Notification Settings", { exact: true }).click();
@@ -831,7 +848,7 @@ test("widget monitors persist independently across dashboards and reopen with sa
   await expect(page.getByText("Active monitor", { exact: true })).toBeVisible();
   await expect(form.getByRole("button", { name: "Save monitor", exact: true })).toBeVisible();
   await expect(form.locator('[name="title"]')).toHaveCount(0);
-  await expect(form.locator(".tagify__tag")).toContainText("@everyone");
+  await expect(form.locator('label:has-text("@everyone") input[name="teams"]')).toBeChecked();
   await expect(form.locator('[name="alertThreshold"]')).toHaveValue("10.0");
   await expect(form.locator('[name="notifyAfterCheck"]')).toBeChecked();
   await expect(form.locator('[name="notifyAfter"]')).toHaveValue("10m");
@@ -874,10 +891,10 @@ test("a tabbed dashboard lists its widgets and keeps a rename made in the widget
   await expect.poll(async () => (await lastRow.boundingBox())!.y + (await lastRow.boundingBox())!.height).toBeLessThanOrEqual(360);
 
   // Escape used to be heard only by the hidden toggle, never by the focused modal content.
-  await page.locator('label[for="newDashboardMdl"]').first().click();
-  await expect(page.locator("#newDashboardMdl")).toBeChecked();
+  await page.locator('#newDashboardMdl-trigger').first().click();
+  await expect(page.locator("#newDashboardMdl")).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.locator("#newDashboardMdl")).not.toBeChecked();
+  await expect(page.locator("#newDashboardMdl")).toBeHidden();
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/p/${DEMO_PROJECT}/dashboards/${dash.id}`);

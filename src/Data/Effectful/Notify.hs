@@ -30,12 +30,14 @@ module Data.Effectful.Notify (
   slackWebhookNotification,
   withSlackContext,
   whatsappNotification,
+  parsePhoneE164,
+  partitionPhones,
   discordNotification,
   discordThreadedNotification,
+  discordNoMentions,
   pagerdutyNotification,
 ) where
 
-import Control.Exception (try)
 import Control.Lens ((.~), (^?))
 import Control.Lens.Getter ((^.))
 import Control.Lens.Setter ((?~))
@@ -44,6 +46,9 @@ import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as AEK
 import Data.Aeson.Lens (key, _String)
 import Data.Aeson.QQ (aesonQQ)
+import Data.Char (isDigit)
+import Data.Effectful.Wreq (HTTP, postWith)
+import Data.Ix (inRange)
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
 import Data.Vector qualified as V
@@ -55,12 +60,14 @@ import Effectful.TH
 import Network.HTTP.Types (statusCode, statusIsSuccessful)
 import Network.Mail.Mime (Address (..), Mail (..), htmlPart)
 import Network.Mail.SMTP (sendMailWithLoginSTARTTLS', sendMailWithLoginTLS')
-import Network.Wreq (FormParam ((:=)), auth, basicAuth, checkResponse, defaults, header, postWith, responseBody, responseHeader, responseStatus)
+import Network.Wreq (FormParam ((:=)), auth, basicAuth, checkResponse, defaults, header, responseBody, responseHeader, responseStatus)
 import Pkg.DeriveUtils (WrappedEnumSC (..))
 import Relude hiding (Reader, State, ask, get, modify, put, runState)
 import System.Config qualified as Config
+import System.IO.Error (userError)
 import System.Logging qualified as Log
-import System.Timeout (timeout)
+import UnliftIO.Exception (throwIO, tryAny)
+import UnliftIO.Timeout (timeout)
 
 
 -- Notification data types
@@ -217,19 +224,70 @@ discordNotification :: Text -> AE.Value -> Notification
 discordNotification channelId payload = discordThreadedNotification channelId payload Nothing
 
 
+-- | Discord messages carry telemetry text, so the bot never pings @everyone, roles or users from them.
+--
+-- >>> AE.encode $ discordNoMentions $ AE.object ["content" AE..= ("@everyone" :: Text)]
+-- "{\"allowed_mentions\":{\"parse\":[]},\"content\":\"@everyone\"}"
+discordNoMentions :: AE.Value -> AE.Value
+discordNoMentions = \case
+  AE.Object o -> AE.Object $ AEK.insert "allowed_mentions" (AE.object ["parse" AE..= ([] :: [Text])]) o
+  other -> other
+
+
 discordThreadedNotification :: Text -> AE.Value -> Maybe Text -> Notification
 discordThreadedNotification channelId payload replyToMessageId =
   DiscordNotification DiscordData{..}
 
 
+-- | Twilio rejects a content variable holding a newline, a tab or 4+ spaces, or an empty one,
+-- and a message whose rendered body passes WhatsApp's 1024-char limit (both error 21656). A
+-- multi-line exception failed every error alert; then a 3KB HTTP-exception dump in {{3}} did,
+-- and each failure was itself an error that alerted again. 200 chars keeps four variables plus
+-- the template's own text under the limit.
+--
+-- >>> let varsOf = \case WhatsAppNotification (WhatsAppData _ vars _) -> vars; _ -> AE.Null
+-- >>> varsOf $ whatsappNotification "t" "+1" (AE.object ["3" AE..= ("`boom\nCallStack:\n    at x`" :: Text), "4" AE..= ("" :: Text)])
+-- Object (fromList [("3",String "`boom CallStack: at x`"),("4",String "-")])
+-- >>> case varsOf (whatsappNotification "t" "+1" (AE.object ["3" AE..= T.replicate 3000 "x"])) of AE.Object o -> (\case Just (AE.String t) -> T.length t; _ -> 0) (AEK.lookup "3" o); _ -> 0
+-- 200
 whatsappNotification :: Text -> Text -> AE.Value -> Notification
-whatsappNotification template to contentVariables =
-  WhatsAppNotification WhatsAppData{..}
+whatsappNotification template to vars =
+  WhatsAppNotification WhatsAppData{contentVariables = clean vars, ..}
+  where
+    clean = \case
+      AE.Object o -> AE.Object (clean <$> o)
+      AE.String t -> AE.String $ fromMaybe "-" $ nonEmptyText $ cap $ unwords $ words t
+      v -> v
+    cap t = if T.compareLength t 200 == GT then T.take 199 t <> "…" else t
+    nonEmptyText t = t <$ guard (not $ T.null t)
 
 
+-- | E.164 — @+@, then 8–15 digits not starting with 0 — ignoring spaces, dashes, dots and
+-- parens. Twilio refuses anything else (21211), so a number saved in local format
+-- (@01786322266@) failed every alert sent to it.
+--
+-- >>> map parsePhoneE164 ["+234 816-111-5653", "01786322266", "+12", "+1 (555) 000.1234", "+0123456789"]
+-- [Just "+2348161115653",Nothing,Nothing,Just "+15550001234",Nothing]
+parsePhoneE164 :: Text -> Maybe Text
+parsePhoneE164 raw = do
+  digits <- T.stripPrefix "+" $ T.filter (not . (`T.elem` " -.()")) raw
+  guard $ T.all isDigit digits && inRange (8, 15) (T.length digits) && not ("0" `T.isPrefixOf` digits)
+  pure $ "+" <> digits
+
+
+-- | (rejected as written, accepted as E.164).
+partitionPhones :: Foldable f => f Text -> ([Text], [Text])
+partitionPhones ns = partitionEithers [maybeToRight n (parsePhoneE164 n) | n <- toList ns]
+
+
+-- | PagerDuty rejects the whole event when @summary@ passes 1024 chars or @dedup_key@ 255 (400
+-- "Event object is invalid"); an HTTP-exception issue title did that to every error page.
+--
+-- >>> case pagerdutyNotification "k" PDTrigger (T.replicate 300 "d") (T.replicate 3000 "s") PDError AE.Null "u" of PagerdutyNotification d -> (T.length d.dedupKey, T.length d.summary); _ -> (0, 0)
+-- (255,1024)
 pagerdutyNotification :: Text -> PagerdutyAction -> Text -> Text -> PagerdutySeverity -> AE.Value -> Text -> Notification
-pagerdutyNotification integrationKey eventAction dedupKey summary severity customDetails monitorUrl =
-  PagerdutyNotification PagerdutyData{..}
+pagerdutyNotification integrationKey eventAction dedupKey' summary' severity customDetails monitorUrl =
+  PagerdutyNotification PagerdutyData{dedupKey = T.take 255 dedupKey', summary = T.take 1024 summary', ..}
 
 
 -- | Rewrite every Block Kit block list in a Slack message — the top-level
@@ -289,7 +347,7 @@ dropChannel v = v
 
 
 -- Production interpreter
-runNotifyProduction :: (IOE :> es, Log :> es, Reader Config.AuthContext :> es) => Eff (Notify ': es) a -> Eff es a
+runNotifyProduction :: (HTTP :> es, IOE :> es, Log :> es, Reader Config.AuthContext :> es) => Eff (Notify ': es) a -> Eff es a
 runNotifyProduction = interpret $ \_ -> \case
   SendNotification notification -> case notification of
     EmailNotification EmailData{..} -> do
@@ -298,8 +356,7 @@ runNotifyProduction = interpret $ \_ -> \case
           via = if cfg.smtpHost == "" then "api" :: Text else "smtp"
       Log.logTrace "Sending email notification" (AE.object ["to" AE..= receiver, "subject" AE..= subject, "via" AE..= via])
       result <-
-        liftIO
-          $ try @SomeException
+        tryAny
           $ timeout 30_000_000
           $ if cfg.smtpHost == ""
             then do
@@ -308,14 +365,14 @@ runNotifyProduction = interpret $ \_ -> \case
                   reqPayload = [aesonQQ|{ "From": #{fromAddress}, "Subject": #{subject}, "To": #{receiver}, "HtmlBody": #{htmlBody}, "MessageStream": "outbound" }|]
                   opts = defaults & header "Content-Type" .~ ["application/json"] & header "Accept" .~ ["application/json"] & header "X-Postmark-Server-Token" .~ [apiKey]
               re <- postWith opts "https://api.postmarkapp.com/email" reqPayload
-              unless (statusIsSuccessful (re ^. responseStatus)) $ fail $ "Postmark returned " <> show (re ^. responseStatus)
+              unless (statusIsSuccessful (re ^. responseStatus)) $ throwIO $ userError $ "Postmark returned " <> show (re ^. responseStatus)
             else do
               let from = Address Nothing cfg.smtpSender
                   to = Address Nothing receiver
                   mail = Mail from [to] [] [] [("Subject", subject)] [[htmlPart (toLazy htmlBody)]]
                   port = fromIntegral cfg.smtpPort
                   sendMail = if cfg.smtpTls then sendMailWithLoginTLS' else sendMailWithLoginSTARTTLS'
-              sendMail (toString cfg.smtpHost) port (toString cfg.smtpUsername) (toString cfg.smtpPassword) mail
+              liftIO $ sendMail (toString cfg.smtpHost) port (toString cfg.smtpUsername) (toString cfg.smtpPassword) mail
       case result of
         Right (Just ()) -> Log.logTrace "Email sent successfully" (AE.object ["to" AE..= receiver, "via" AE..= via])
         Right Nothing -> Log.logAttention "Email send timed out after 30s" (AE.object ["to" AE..= receiver, "subject" AE..= subject, "via" AE..= via])
@@ -337,8 +394,10 @@ runNotifyProduction = interpret $ \_ -> \case
             , "ContentVariables" := variables
             ]
               :: [FormParam]
-      resp <- liftIO $ postWith opts url payload
-      pass
+      -- A failed send must not abort the rest of the team fan-out (PagerDuty, email) behind it.
+      tryAny (postWith opts url payload) >>= \case
+        Left e -> Log.logAttention "WhatsApp send failed" (AE.object ["to" AE..= to, "template" AE..= template, "error" AE..= displayException e])
+        Right _ -> pass
     PagerdutyNotification PagerdutyData{..} -> do
       let actionText = display eventAction
           severityText = display severity
@@ -365,7 +424,7 @@ runNotifyProduction = interpret $ \_ -> \case
             }|]
           opts = defaults & header "Content-Type" .~ ["application/json"]
           policy = exponentialBackoff 1000000 <> limitRetries 3
-      re <- liftIO $ retrying policy (\_ r -> pure $ not $ statusIsSuccessful (r ^. responseStatus)) \_ -> postWith opts "https://events.pagerduty.com/v2/enqueue" payload
+      re <- retrying policy (\_ r -> pure $ not $ statusIsSuccessful (r ^. responseStatus)) \_ -> postWith opts "https://events.pagerduty.com/v2/enqueue" payload
       unless (statusIsSuccessful (re ^. responseStatus)) $ Log.logAttention "PagerDuty notification failed" (dedupKey, show $ re ^. responseStatus)
   SendNotificationWithReply notification -> case notification of
     SlackNotification slackData -> sendSlack slackData
@@ -395,7 +454,7 @@ runNotifyProduction = interpret $ \_ -> \case
             authenticated = if isJust webhook then opts else opts & header "Authorization" .~ [encodeUtf8 $ "Bearer " <> sd.botToken]
             context = AE.object ["project_id" AE..= sd.projectIdCtx, "team_id" AE..= sd.teamIdCtx, "channel_id" AE..= sd.channelId, "transport" AE..= if isJust webhook then "webhook" else apiMethod]
             post payload = do
-              response <- liftIO $ try @SomeException $ timeout 30_000_000 $ postWith authenticated (toString url) payload
+              response <- tryAny $ timeout 30_000_000 $ postWith authenticated (toString url) payload
               pure $ case response of
                 Right (Just re)
                   | statusCode (re ^. responseStatus) == 429 ->
@@ -427,22 +486,24 @@ runNotifyProduction = interpret $ \_ -> \case
         pure result
       _ -> pure $ SlackRejected "invalid_payload"
 
-    sendDiscord :: (IOE :> es, Log :> es, Reader Config.AuthContext :> es) => DiscordData -> Eff es (Maybe Text)
+    sendDiscord :: (HTTP :> es, IOE :> es, Log :> es, Reader Config.AuthContext :> es) => DiscordData -> Eff es (Maybe Text)
     sendDiscord DiscordData{..} = do
       appCtx <- ask @Config.AuthContext
       let url = toString $ "https://discord.com/api/v10/channels/" <> channelId <> "/messages"
-          opts = defaults & header "Content-Type" .~ ["application/json"] & header "Authorization" .~ [encodeUtf8 $ "Bot " <> appCtx.config.discordBotToken]
-          payloadWithReply = case (replyToMessageId, payload) of
+          -- A rejection is answered, not thrown: wreq's exception dumped the whole request and
+          -- response (cookies included) and hid Discord's reason, e.g. 50001 Missing Access.
+          opts = defaults & header "Content-Type" .~ ["application/json"] & header "Authorization" .~ [encodeUtf8 $ "Bot " <> appCtx.config.discordBotToken] & checkResponse ?~ (\_ _ -> pass)
+          payloadWithReply = case (replyToMessageId, discordNoMentions payload) of
             (Just msgId, AE.Object obj) ->
               AE.Object $ AEK.insert "message_reference" (AE.object ["message_id" AE..= msgId]) obj
-            _ -> payload
-      result <- liftIO $ try @SomeException $ postWith opts url payloadWithReply
+            (_, quiet) -> quiet
+      result <- tryAny $ postWith opts url payloadWithReply
       case result of
         Right re
           | statusIsSuccessful (re ^. responseStatus) ->
               pure $ (AE.decode (re ^. responseBody) :: Maybe AE.Value) >>= (^? key "id" . _String)
         Right re -> do
-          Log.logAttention "Discord notification failed" (channelId, show $ re ^. responseStatus)
+          Log.logAttention "Discord notification failed" (channelId, statusCode (re ^. responseStatus), T.take 500 $ decodeUtf8 @Text (re ^. responseBody))
           pure Nothing
         Left ex -> do
           Log.logAttention "Discord notification failed" (channelId, displayException ex)
@@ -476,7 +537,12 @@ runNotifyTest ref = interpret \_ -> \case
           _ -> sd
     idx <- liftIO $ atomicModifyIORef' ref (\notifications -> (SlackNotification captured : notifications, length notifications + 1))
     let timestamp = "1788900000." <> T.justifyRight 6 '0' (show idx)
+    -- A channel whose id starts with "PRIVATE" stands for one the bot has not joined, and one
+    -- starting "RATELIMITED" for a workspace Slack is throttling.
     pure $ case operation of
+      _ | "RATELIMITED" `T.isPrefixOf` sd.channelId -> SlackRateLimited 30
       SlackUpdate ts -> SlackSent ts
-      SlackPost -> maybe (SlackSent timestamp) (const SlackAccepted) sd.webhookUrl
+      SlackPost
+        | isNothing sd.webhookUrl && "PRIVATE" `T.isPrefixOf` sd.channelId -> SlackRejected "not_in_channel"
+        | otherwise -> maybe (SlackSent timestamp) (const SlackAccepted) sd.webhookUrl
   GetNotifications -> liftIO $ reverse <$> readIORef ref

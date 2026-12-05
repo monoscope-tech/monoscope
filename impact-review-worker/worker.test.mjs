@@ -1,0 +1,392 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { jsonLines } from './jsonl.mjs';
+import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
+import { runToolCall } from '@earendil-works/pi-agent-core';
+import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
+import { AssistantMessageEventStream } from '@earendil-works/pi-ai';
+
+const exec = promisify(execFile);
+const records = (chunks, limit) => Array.fromAsync(jsonLines(Readable.from(chunks.map((chunk) => Buffer.from(chunk))), limit));
+
+test('research submissions obey the supplied host schema, including changed limits and strict nested objects', () => {
+  const finding = { type: 'object', properties: { line: { type: 'integer', minimum: 1 }, message: { type: 'string', minLength: 1, maxLength: 4 } }, required: ['line', 'message'], additionalProperties: false };
+  const parameters = { type: 'object', properties: { findings: { type: 'array', items: finding, maxItems: 1 } }, required: ['findings'], additionalProperties: false };
+  const checkout = { policy: { tools: [{ name: 'submit_findings', parameters }] } };
+  const valid = { findings: [{ line: 1, message: 'bug' }] };
+  assert.equal(parseSubmission(checkout, 'submit_findings', valid), valid);
+  for (const draft of [{}, { ...valid, extra: true }, { findings: [...valid.findings, ...valid.findings] }, ...[{ line: 0, message: 'bug' }, { line: 1.5, message: 'bug' }, { line: 1, message: '' }, { line: 1, message: 'large' }, { line: 1, message: 'bug', extra: true }].map((item) => ({ findings: [item] }))]) assert.throws(() => parseSubmission(checkout, 'submit_findings', draft));
+  parameters.properties.findings.maxItems = 0;
+  assert.throws(() => parseSubmission(checkout, 'submit_findings', valid));
+  assert.throws(() => parseSubmission(checkout, 'submit_review', valid), /Host policy does not define submit_review/);
+});
+
+test('native bash timeouts reject invalid bounds before the guest and keep the next call usable', async () => {
+  const requests = [];
+  const tools = hostTools({ policy: { builtins: [] } }, '/unused', async operation => {
+    requests.push(operation);
+    return { Right: { exitCode: 0, timedOut: false, truncated: false, log: '/run/command.log', output: Buffer.from('ok').toString('base64') } };
+  });
+  const invoke = async timeout => {
+    const call = { type: 'toolCall', id: 'timeout-boundary', name: 'bash', arguments: { command: 'printf ok', ...(timeout === undefined ? {} : { timeout }) } };
+    return runToolCall(call, { tools, assistantMessage: { role: 'assistant', content: [call] }, context: { systemPrompt: '', messages: [], tools } });
+  };
+  for (const timeout of [-1, 0, 2 ** 32, NaN, Infinity]) {
+    const outcome = await invoke(timeout);
+    assert.equal(outcome.isError, true, String(timeout));
+    assert.deepEqual(requests, []);
+  }
+  for (const timeout of [undefined, 0.01, 1, 2 ** 32 - 1]) assert.equal((await invoke(timeout)).isError, false, String(timeout));
+  assert.deepEqual(requests.map(operation => operation.contents.timeout), [null, 0.01, 1, 2 ** 32 - 1]);
+});
+
+// A fix's one cold build with no timeout ran 49 minutes and used its whole budget before it could submit.
+test('native bash calls end by the agent deadline, whatever timeout they ask for', async () => {
+  const requests = [];
+  const tools = hostTools({ policy: { builtins: [] } }, '/unused', async operation => {
+    requests.push(operation);
+    return { Right: { exitCode: 0, timedOut: false, truncated: false, log: '/run/command.log', output: Buffer.from('ok').toString('base64') } };
+  }, Date.now() + 90_000);
+  for (const timeout of [undefined, 2 ** 32 - 1, 30]) {
+    const call = { type: 'toolCall', id: 'deadline', name: 'bash', arguments: { command: 'cabal build', ...(timeout === undefined ? {} : { timeout }) } };
+    await runToolCall(call, { tools, assistantMessage: { role: 'assistant', content: [call] }, context: { systemPrompt: '', messages: [], tools } });
+  }
+  const [unset, huge, small] = requests.map(operation => operation.contents.timeout);
+  // Each call reads the clock, so two calls may straddle a second and differ by one.
+  assert.ok([unset, huge].every(t => t <= 90 && t >= 85) && Math.abs(huge - unset) <= 1, `${unset} ${huge}`);
+  assert.equal(small, 30);
+});
+
+test('oversized JSONL records are rejected regardless of newline or chunk boundaries', async () => {
+  for (const chunks of [['12345'], ['12345\n'], ['123', '45'], ['123', '45\n'], ['ok\n12345\n'], ['1234', '5\n']]) {
+    await assert.rejects(records(chunks, 4), /Protocol record exceeds its size limit/);
+  }
+  await assert.rejects(records([Buffer.alloc(16 * 1024 * 1024 + 1, 97)]), /Protocol record exceeds its size limit/);
+});
+
+test('JSONL preserves valid records at the byte limit and LF-only framing', async () => {
+  assert.deepEqual(await records(['1234\n\n12', '34\n1234'], 4), ['1234', '', '1234', '1234']);
+  assert.deepEqual(await records(['abc\r', '\n'], 4), ['abc']);
+  assert.deepEqual(await records(['"\u2028\u2029"\n'], 8), ['"\u2028\u2029"']);
+  assert.deepEqual(await records(['é', 'é\n'], 4), ['éé']);
+  await assert.rejects(records(['ééé\n'], 4), /Protocol record exceeds its size limit/);
+});
+
+test('guest builds use one available or explicitly selected engine through asset export', async (t) => {
+  for (const { engines, preferred, profile = 'minimal', selected } of [
+    { engines: ['podman'], selected: 'podman', profile: 'monoscope' },
+    { engines: ['docker', 'podman'], selected: 'docker', profile: 'monoscope' },
+    { engines: ['docker'], selected: 'docker', profile: 'browser' },
+    { engines: ['docker', 'podman'], preferred: 'podman', selected: 'podman' },
+    { engines: ['docker'], preferred: 'podman' },
+    { engines: [] },
+  ]) await t.test(JSON.stringify({ engines, preferred, profile }), async () => {
+    const root = await mkdtemp(join(tmpdir(), 'impact-guest-test-'));
+    try {
+      // Run the real builder with fake engine executables and only SDK asset export replaced.
+      for (const engine of engines) {
+        const path = join(root, engine);
+        await writeFile(path, `#!${process.execPath}
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
+const args = process.argv.slice(2);
+appendFileSync(process.env.ENGINE_LOG, JSON.stringify([basename(process.argv[1]), ...args]) + '\\n');
+if (args[0] === 'image') console.log('sha256:fixture');
+if (args[0] === 'build') writeFileSync(args[args.indexOf('--iidfile') + 1], 'sha256:built');
+`);
+        await chmod(path, 0o755);
+      }
+      const sdk = 'data:text/javascript,' + encodeURIComponent(`
+import { writeFileSync } from 'node:fs';
+export const getDefaultBuildConfig = () => ({});
+export const buildAssets = async (config) => writeFileSync(process.env.ASSET_CONFIG, JSON.stringify(config));
+`);
+      const hook = join(root, 'sdk.mjs');
+      await writeFile(hook, `import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, next) {
+  return specifier === '@earendil-works/gondolin' ? { url: ${JSON.stringify(sdk)}, shortCircuit: true } : next(specifier, context);
+} });`);
+      const env = { ...process.env, PATH: root, ENGINE_LOG: join(root, 'engine.jsonl'), ASSET_CONFIG: join(root, 'assets.json') };
+      delete env.IMPACT_REVIEW_CONTAINER_ENGINE;
+      if (preferred) env.IMPACT_REVIEW_CONTAINER_ENGINE = preferred;
+      const build = () => exec(process.execPath, ['--import', hook, fileURLToPath(new URL('./build-guest.mjs', import.meta.url)), profile, join(root, 'output')], { env, timeout: 30000 });
+      if (!selected) {
+        await assert.rejects(build(), /No usable container engine/);
+        return;
+      }
+      await build();
+      const commands = (await readFile(env.ENGINE_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.ok(commands.every(([engine]) => engine === selected));
+      assert.deepEqual(commands.map(([, command]) => command), profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
+      const config = JSON.parse(await readFile(env.ASSET_CONFIG, 'utf8'));
+      assert.deepEqual(config.oci, { image: 'sha256:built', pullPolicy: 'never', runtime: selected });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+});
+
+test('native sessions preserve events, recoverable RPC errors and cleanup on EOF or abort', { timeout: 10000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'impact-native-session-'));
+  const previous = process.env.IMPACT_REVIEW_NATIVE_CLI;
+  try {
+    const cli = join(root, 'native.mjs');
+    await writeFile(cli, `#!${process.execPath}
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+assert.equal(args[0], 'workspace');
+const request = JSON.parse(readFileSync(args[args.indexOf('--request') + 1], 'utf8'));
+assert.equal(request.ownerPid, process.ppid);
+if (args[1] === 'check') {
+  assert.ok(args.includes('--bridge'));
+  console.log(JSON.stringify(request));
+  process.exit(0);
+}
+assert.equal(args[1], 'session');
+assert.equal(readFileSync(request.host.workspace.script, 'utf8'), 'trusted preparation');
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const finish = (outcome) => {
+  writeFileSync(request.cleanup, outcome);
+  process.stdout.write(JSON.stringify({ event: 'agent_allocation', receipt: { id: outcome } }) + '\\n', () => process.exit(0));
+};
+process.once('SIGTERM', () => finish('aborted'));
+send({ event: 'agent_allocation', receipt: { id: 'before-ready' } });
+send({ Right: { skills: '/fixture-skills' } });
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.tag === 'Check') send({ Left: 'Comparison budget exhausted' });
+  else if (message.tag === 'Wait') send({ event: 'command_started' });
+  else send({ Right: message.contents });
+}
+finish('eof');
+`);
+    await chmod(cli, 0o755);
+    process.env.IMPACT_REVIEW_NATIVE_CLI = cli;
+    const { runRegression, withNativeSession } = await import('./workspace.mjs');
+    await t.test('standalone regression invokes the native verifier', async () => {
+      const request = { projectId: 'project', base: 'base', artifact: { script: 'test' }, revisions: [['base', 'base']] };
+      const result = await runRegression(request, { assetDir: '/image', buildId: 'pinned-image' }, { artifactDir: '/artifacts', checkout: '/checkout' });
+      assert.deepEqual(result, { ...request, imageBuildId: 'pinned-image', workspace: { tag: 'Pristine' }, ownerPid: process.pid });
+    });
+    for (const abort of [false, true]) await t.test(abort ? 'abort' : 'normal EOF', async () => {
+      const controller = new AbortController();
+      const cleanup = join(root, abort ? 'abort-cleanup' : 'eof-cleanup');
+      const events = [];
+      const session = withNativeSession({ host: { workspace: {} }, cleanup }, {
+        signal: controller.signal, script: 'trusted preparation',
+        onEvent(event) {
+          events.push(event);
+          if (event.type === 'command_started') controller.abort();
+        },
+      }, async (ready, rpc) => {
+        assert.deepEqual(ready, { skills: '/fixture-skills' });
+        if (abort) return rpc('Wait', null);
+        await assert.rejects(rpc('Check', {}), /Comparison budget exhausted/);
+        return rpc('Operate', { path: '/workspace/source.hs' });
+      });
+      if (abort) await assert.rejects(session, /closed before replying/);
+      else assert.deepEqual(await session, { path: '/workspace/source.hs' });
+      const outcome = abort ? 'aborted' : 'eof';
+      assert.equal(await readFile(cleanup, 'utf8'), outcome);
+      assert.deepEqual(events.filter((event) => event.type === 'agent_allocation').map((event) => event.receipt.id), ['before-ready', outcome]);
+    });
+    await t.test('already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const cleanup = join(root, 'pre-abort-cleanup');
+      await assert.rejects(withNativeSession({ host: { workspace: {} }, cleanup }, {
+        signal: controller.signal, script: 'trusted preparation', onEvent() {},
+      }, () => assert.fail('An aborted session must not become ready')), { name: 'AbortError' });
+      await assert.rejects(readFile(cleanup), { code: 'ENOENT' });
+    });
+  } finally {
+    if (previous === undefined) delete process.env.IMPACT_REVIEW_NATIVE_CLI;
+    else process.env.IMPACT_REVIEW_NATIVE_CLI = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test('sandbox bridge loads its real SDK imports and answers without creating a VM', async () => {
+  const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], { timeout: 10000 });
+  bridge.child.stdin.end(JSON.stringify({ tag: 'Resolve', contents: '/nonexistent-monoscope-guest' }) + '\n');
+  const { stdout } = await bridge;
+  assert.equal(typeof JSON.parse(stdout).Left, 'string');
+});
+
+
+test('resolving a guest preserves earlier resolutions and unregistered cached images', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'impact-image-store-'));
+  const env = { ...process.env, GONDOLIN_IMAGE_STORE: join(root, 'images'), GONDOLIN_SESSIONS_DIR: join(root, 'sessions') };
+  const objectsDir = join(root, 'images', 'objects');
+  try {
+    const makeGuest = async (buildId) => {
+      const guest = join(root, buildId);
+      await mkdir(guest, { recursive: true });
+      await Promise.all(['vmlinuz', 'initramfs', 'rootfs.ext4'].map((name) => writeFile(join(guest, name), name)));
+      await writeFile(join(guest, 'manifest.json'), JSON.stringify({ version: 1, buildId, config: { arch: 'x86_64' }, assets: { kernel: 'vmlinuz', initramfs: 'initramfs', rootfs: 'rootfs.ext4' } }));
+      return guest;
+    };
+    const resolveGuest = async (selector) => {
+      const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], { timeout: 10000, env });
+      bridge.child.stdin.end(JSON.stringify({ tag: 'Resolve', contents: selector }) + '\n');
+      return JSON.parse((await bridge).stdout).Right;
+    };
+    const [tagged, old, current] = ['11111111-2222-4333-8444-555555555555', 'bf102ad2-19de-5d56-802a-53ac05d11108', '5df490c7-ccb8-509e-aafe-2601b862b599'];
+    const [taggedDir, oldDir, currentDir] = await Promise.all([tagged, old, current].map(makeGuest));
+    await exec(process.execPath, ['--input-type=module', '-e', 'import { importImageFromDirectory, tagImage } from "@earendil-works/gondolin"; const img = importImageFromDirectory(process.argv[1]); tagImage(img.buildId, "pinned:keep", "x86_64");', taggedDir], { env });
+    const inflightTmp = `.tmp-${current}-inflight`;
+    await mkdir(join(objectsDir, inflightTmp), { recursive: true });
+
+    assert.equal((await resolveGuest(oldDir)).buildId, old);
+    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, old].sort());
+
+    // Resolving an already-imported buildId or in-store path does not evict other untagged builds.
+    assert.equal((await resolveGuest(tagged)).buildId, tagged);
+    assert.equal((await resolveGuest(join(objectsDir, tagged))).buildId, tagged);
+    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, old].sort());
+
+    // A resolved image can still be waiting for Create, or back a retained checkpoint.
+    // Concurrent resolution of another profile does not establish its release.
+    const [r1, r2] = await Promise.all([resolveGuest(oldDir), resolveGuest(currentDir)]);
+    assert.equal(r1.buildId, old);
+    assert.equal(r2.buildId, current);
+    assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
+for (const decision of ['approve', 'reject', 'removed', 'changed-schema']) test(`native Pi continuation resumes the pending host call without repeating a completed file edit or model response: ${decision}`, { timeout: 10000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'impact-pi-continuation-'));
+  try {
+    const firstWorkspace = join(root, 'first'), restoredWorkspace = join(root, 'restored');
+    await Promise.all([firstWorkspace, restoredWorkspace, join(root, 'skills')].map((path) => mkdir(path)));
+    let modelCalls = 0, fileEdits = 0, checkpoint;
+    const hostCalls = [];
+    const runtime = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+    runtime.registerProvider('continuation-fixture', {
+      api: 'openai-completions', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1',
+      models: [{ id: 'fixture', name: 'Continuation fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 1024 }],
+      streamSimple(model, context) {
+        modelCalls++;
+        const results = context.messages.filter((message) => message.role === 'toolResult');
+        const call = (id, name, args = {}) => ({ type: 'toolCall', id, name, arguments: args });
+        const content = results.some((message) => message.toolName === 'submit_review') ? [{ type: 'text', text: 'Review finished.' }]
+          : results.some((message) => message.toolName === 'write_project_memory') ? [call('submit', 'submit_review', { summary: results.findLast((message) => message.toolName === 'write_project_memory').isError ? 'The host action was refused.' : 'The earlier edit survived.' })]
+          : [call('edit', 'append_file'), call('remember', 'write_project_memory')];
+        const message = { role: 'assistant', content, api: 'openai-completions', provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: content[0].type === 'text' ? 'stop' : 'toolUse', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+        const stream = new AssistantMessageEventStream();
+        queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason, message }); });
+        return stream;
+      },
+    });
+    const parameters = { type: 'object', properties: {}, additionalProperties: false };
+    const policy = { instructions: 'Use the supplied tools to retain the edit and submit a review.', builtins: [], tools: ['append_file', 'write_project_memory', 'submit_review'].map((name) => ({ name, description: name, sequential: true, parameters: name === 'submit_review' ? { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } : parameters })) };
+    const common = { preparedCheckout: { policy, repositorySkills: root }, request: { provider: 'continuation-fixture', model: 'fixture', prompt: 'Append one edit, remember it, then submit.', thinkingLevel: 'off' }, modelRuntime: runtime, attemptId: '00000000-0000-0000-0000-000000000001', workflow: { name: 'submit_review', prepare: async (draft) => ({ Right: draft }) }, skillsDir: join(root, 'skills'), root, onEvent: () => {} };
+    const tools = (workspace) => [{ name: 'append_file', parameters, async execute() { fileEdits++; await writeFile(join(workspace, 'edited.txt'), 'one edit\n', { flag: 'a' }); return { content: [{ type: 'text', text: 'Appended once.' }], details: {} }; } }];
+    const original = SessionManager.inMemory('/workspace'), controller = new AbortController();
+    await assert.rejects(runPi({ ...common, sessionManager: original, tools: tools(firstWorkspace), signal: controller.signal, optionsTool: async (invocation) => {
+      hostCalls.push(invocation.name);
+      checkpoint = structuredClone([original.getHeader(), ...original.getEntries()]);
+      controller.abort();
+      throw new Error('Awaiting the retained action review');
+    } }));
+    await writeFile(join(restoredWorkspace, 'edited.txt'), await readFile(join(firstWorkspace, 'edited.txt')));
+    const sessionFile = join(root, 'resume.jsonl');
+    await writeFile(sessionFile, checkpoint.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    const resumed = SessionManager.open(sessionFile, root);
+    if (decision === 'removed') policy.tools = policy.tools.filter((tool) => tool.name !== 'write_project_memory');
+    if (decision === 'changed-schema') policy.tools.find((tool) => tool.name === 'write_project_memory').parameters = { type: 'object', properties: { currentGrant: { type: 'string' } }, required: ['currentGrant'], additionalProperties: false };
+    const result = await runPi({ ...common, sessionManager: resumed, tools: tools(restoredWorkspace), optionsTool: async (invocation) => {
+      hostCalls.push(invocation.name);
+      return decision === 'approve' ? { Right: 'Approved and saved once.' } : { Left: 'The action review was rejected.' };
+    } });
+    assert.equal(fileEdits, 1, 'Resume repeated an already completed workspace edit');
+    assert.equal(await readFile(join(restoredWorkspace, 'edited.txt'), 'utf8'), 'one edit\n');
+    assert.deepEqual(hostCalls, ['write_project_memory', ...(['approve', 'reject'].includes(decision) ? ['write_project_memory'] : [])]);
+    assert.equal(modelCalls, 3, 'Resume repeated a completed model response');
+    assert.deepEqual(result, { summary: decision === 'approve' ? 'The earlier edit survived.' : 'The host action was refused.' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// 2026-11-26: 85 fix runs in two days were killed by the job timeout mid-work and lost their findings.
+test('a run near its deadline is told to submit before it is killed', { timeout: 10000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'impact-pi-deadline-'));
+  const runtime = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const prompts = [];
+  runtime.registerProvider('anthropic', {
+    api: 'openai-completions', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1',
+    models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 1024 }],
+    streamSimple(model, context) {
+      prompts.push(context.messages.filter((message) => message.role === 'user').map((message) => typeof message.content === 'string' ? message.content : message.content.map((part) => part.text).join('')).join('\n'));
+      const step = prompts.length;
+      const content = step === 1 ? [{ type: 'toolCall', id: 'work', name: 'work', arguments: {} }] : step === 2 ? [{ type: 'toolCall', id: 'submit', name: 'submit_fix', arguments: { tag: 'Unfixed' } }] : [{ type: 'text', text: 'Done.' }];
+      const message = { role: 'assistant', content, api: 'openai-completions', provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: content[0].type === 'text' ? 'stop' : 'toolUse', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      const stream = new AssistantMessageEventStream();
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason, message }); });
+      return stream;
+    },
+  });
+  await mkdir(join(root, 'skills'));
+  const work = { name: 'work', label: 'work', description: 'Slow work', parameters: { type: 'object', properties: {} }, execute: async () => { await new Promise((done) => setTimeout(done, 300)); return { content: [{ type: 'text', text: 'worked' }], details: {} }; } };
+  const policy = { instructions: 'Fix it.', builtins: [], tools: [{ name: 'submit_fix', description: 'Submit', parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'], additionalProperties: false } }] };
+  await runPi({ preparedCheckout: { policy, repositorySkills: root }, request: { provider: 'anthropic', model: 'fixture', prompt: 'Fix the issue.', thinkingLevel: 'off' }, modelRuntime: runtime, attemptId: '00000000-0000-0000-0000-000000000001', workflow: { name: 'submit_fix', prepare: async (draft) => ({ Right: draft }) }, skillsDir: join(root, 'skills'), root, onEvent: () => {}, tools: [work], warnAt: Date.now() + 100 });
+  assert.ok(!prompts[0].includes('Time is almost up'), 'no warning before the deadline');
+  assert.ok(prompts[1].includes('Time is almost up') && prompts[1].includes('submit_fix'), 'the next model call carries the warning');
+});
+
+for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel GenAI conventions, priced by Pi and grouped by the session file; content capture ${capture ?? 'unset'}`, { timeout: 10000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'impact-pi-otel-'));
+  const spans = [];
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => body += chunk).on('end', () => {
+      if (request.url === '/v1/traces') for (const { resource, scopeSpans } of JSON.parse(body).resourceSpans) for (const { spans: batch } of scopeSpans) for (const span of batch) {
+        const values = (attributes) => Object.fromEntries(attributes.map(({ key, value }) => [key, Object.values(value)[0]]));
+        spans.push({ name: span.name, error: span.status.code === 2, service: values(resource.attributes)['service.name'], ...values(span.attributes) });
+      }
+      response.end('{}');
+    });
+  });
+  await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+  const exporter = { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}`, OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json', OTEL_SERVICE_NAME: 'pi-review', OTEL_LOGS_EXPORTER: 'none', ...capture && { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: capture } };
+  Object.assign(process.env, exporter);
+  try {
+    const runtime = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+    let calls = 0;
+    runtime.registerProvider('anthropic', {
+      api: 'openai-completions', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1',
+      models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, contextWindow: 16384, maxTokens: 1024 }],
+      streamSimple(model) {
+        const content = calls++ === 0 ? [{ type: 'toolCall', id: 'submit', name: 'submit_review', arguments: { summary: 'Reviewed.' } }] : [{ type: 'text', text: 'Review finished.' }];
+        const message = { role: 'assistant', content, api: 'openai-completions', provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: content[0].type === 'text' ? 'stop' : 'toolUse', usage: { input: 10, output: 5, cacheRead: 1000, cacheWrite: 50, totalTokens: 1065, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0123 } } };
+        const stream = new AssistantMessageEventStream();
+        queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason, message }); });
+        return stream;
+      },
+    });
+    await mkdir(join(root, 'skills'));
+    const policy = { instructions: 'Submit a review.', builtins: [], tools: [{ name: 'submit_review', description: 'Submit', parameters: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } }] };
+    await runPi({ preparedCheckout: { policy, repositorySkills: root }, request: { provider: 'anthropic', model: 'fixture', prompt: 'Secret customer source.', thinkingLevel: 'off' }, modelRuntime: runtime, attemptId: '00000000-0000-0000-0000-000000000001', workflow: { name: 'submit_review', prepare: async (draft) => ({ Right: draft }) }, skillsDir: join(root, 'skills'), root, onEvent: () => {}, tools: [], sessionManager: SessionManager.open(join(root, 'routine-run.jsonl'), root) });
+    const chats = spans.filter((span) => span['gen_ai.operation.name'] === 'chat');
+    assert.deepEqual(spans.map((span) => span.name).filter((name) => !name.startsWith('pi.')).sort(), ['chat fixture', 'chat fixture', 'execute_tool submit_review', 'invoke_agent pi']);
+    assert.ok(spans.every((span) => span.service === 'pi-review' && span['gen_ai.conversation.id'] === 'routine-run' && !span.error));
+    assert.deepEqual(chats.map((span) => [span['gen_ai.provider.name'], span['gen_ai.request.model'], span['gen_ai.usage.input_tokens'], span['gen_ai.usage.cache_read_input_tokens'], span['pi.cost.usd']]), [['anthropic', 'fixture', 10, 1000, 0.0123], ['anthropic', 'fixture', 10, 1000, 0.0123]]);
+    assert.equal(JSON.stringify(spans).includes('Secret customer source'), Boolean(capture), 'Prompt content is exported exactly when capture is on');
+  } finally {
+    for (const name of [...Object.keys(exporter), 'PI_OTEL_SPAN_NAMING', 'PI_OTEL_CAPTURE_CONTENT']) delete process.env[name];
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

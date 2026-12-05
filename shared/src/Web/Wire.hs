@@ -4,6 +4,9 @@
 -- CLI can compile the same declarations without linking libpq. The owning
 -- modules re-export them, so server-side call sites are unchanged.
 module Web.Wire (
+  ApiProblem (..),
+  ApiProblemBody (..),
+  ProblemCode (..),
   DeviceCodeResponse (..),
   DeviceTokenResponse (..),
   FacetValue (..),
@@ -16,8 +19,63 @@ import Data.Aeson qualified as AE
 import Data.OpenApi (ToSchema)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAES
-import Pkg.Deriving (JsonValueSchema (..))
+import Pkg.Deriving (CamelSchema (..), JsonValueSchema (..), WrappedEnumSC (..))
 import Relude
+
+
+-- | Why an @/api/v1@ request was refused. The snake_case tag (@not_found@, @unknown_field@, …)
+-- is the wire contract the CLI and agents branch on, so renaming a constructor is a breaking change.
+--
+-- >>> import Data.Aeson qualified as AE
+-- >>> import Relude
+-- >>> all (\c -> AE.eitherDecode (AE.encode c) == Right c) (universe @ProblemCode)
+-- True
+-- >>> (AE.toJSON PNotFound, AE.toJSON PUnknownField, AE.toJSON PNoActiveIngestionKey)
+-- (String "not_found",String "unknown_field",String "no_active_ingestion_key")
+data ProblemCode
+  = PNotFound
+  | PNoActiveIngestionKey
+  | PUserNotCreated
+  | PUnknownBulkAction
+  | PNonPositiveTimeWindow
+  | PRequired
+  | PInvalidValue
+  | PEveryoneTeamNotUpdatable
+  | PEveryoneTeamNotDeletable
+  | PDashboardReadOnly
+  | PReservedHandle
+  | PHandleInUse
+  | PMemberIdentityMissing
+  | PAuthenticationRequired
+  | PProjectInactive
+  | PUnauthorized
+  | PInvalidRequest
+  | PInvalidQuery
+  | PUnknownField
+  | PQueryFailed
+  | PSessionExpired
+  | PAccountDeactivated
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via WrappedEnumSC 'Nothing "P" ProblemCode
+
+
+-- | The body of every @/api/v1@ refusal.
+data ApiProblem = ApiProblem
+  { code :: ProblemCode
+  , message :: Text
+  , field :: Maybe Text
+  , suggestion :: Maybe Text
+  , details :: Maybe Text
+  }
+  deriving stock (Eq, Generic, Show)
+  deriving (ToSchema) via CamelSchema ApiProblem
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ApiProblem
+
+
+-- | Wire shape: @{"error": ApiProblem}@.
+newtype ApiProblemBody = ApiProblemBody {error :: ApiProblem}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, ToSchema)
 
 
 newtype IngestionKey = IngestionKey {key :: Text}

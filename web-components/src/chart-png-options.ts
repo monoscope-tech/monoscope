@@ -1,4 +1,5 @@
-export type PngProfile = "standard" | "slack";
+import { legendLayout } from "./chart-legend";
+export type PngProfile = "standard" | "slack" | "email";
 export type PngMode = "chart" | "table";
 
 // PNG layout uses ECharts pixel/percentage units and the email color scheme.
@@ -58,13 +59,19 @@ export function preparePngOptions(finalOptions: any, width: number, height: numb
     finalOptions.grid[side] = paddedInset(finalOptions.grid[side], 8, side === "left" || side === "right" ? width : height);
   }
 
+  Object.assign(finalOptions, legendLayout(finalOptions, width, height));
+
   const xAxes = Array.isArray(finalOptions.xAxis) ? finalOptions.xAxis : [finalOptions.xAxis];
   for (const axis of xAxes) {
     if (axis?.type !== 'time') continue;
     // The supplied window is authoritative, including periods without samples.
     // Boundary ticks must be visible even when the automatic ticks land inside it.
     axis.boundaryGap = [0, 0];
-    axis.axisLabel = { ...axis.axisLabel, showMinLabel: true, showMaxLabel: true, hideOverlap: true };
+    // Over days the daily ticks mark the window; a boundary tick falls mid-day and would read
+    // "15:33:20", or repeat its day, beside them.
+    const day = '{MMM} {d}', days = Number(axis.max) - Number(axis.min) >= 2 * 86_400_000;
+    const formatter = days ? { year: '{yyyy}', month: '{MMM}', day, hour: day, minute: day, second: day, millisecond: day } : axis.axisLabel?.formatter;
+    axis.axisLabel = { ...axis.axisLabel, formatter, showMinLabel: !days, showMaxLabel: !days, hideOverlap: true };
   }
   const series = Array.isArray(finalOptions.series) ? finalOptions.series : [];
   for (const item of series) {
@@ -75,16 +82,19 @@ export function preparePngOptions(finalOptions: any, width: number, height: numb
     item.symbolSize = 5;
     item.lineStyle = { ...item.lineStyle, width: 2 };
   }
+  // A one-series legend only repeats the query's column alias; the title names the series.
+  if (series.length === 1) finalOptions.legend = { ...finalOptions.legend, show: false };
 
-  if (profile === "slack") {
-    finalOptions.backgroundColor = darkMode ? "#111827" : "#ffffff";
+  // Slack and email show these at or below their export width, so the text is sized to stay legible there.
+  if (profile !== "standard") {
+    // Slack's own dark surface, so the chart sits in the message rather than on a navy slab.
+    if (profile === "slack") finalOptions.backgroundColor = darkMode ? "#1a1d21" : "#ffffff";
     finalOptions.textStyle.fontSize = 14;
     finalOptions.grid.left = Math.max(finalOptions.grid.left, 24);
     finalOptions.grid.right = Math.max(finalOptions.grid.right, 24);
     finalOptions.grid.top = Math.max(finalOptions.grid.top, 16);
     finalOptions.grid.bottom = Math.max(finalOptions.grid.bottom, 24);
     finalOptions.grid.containLabel = true;
-    if (series.length === 1) finalOptions.legend = { ...finalOptions.legend, show: false };
     for (const key of ["xAxis", "yAxis"] as const) {
       const axes = Array.isArray(finalOptions[key]) ? finalOptions[key] : [finalOptions[key]];
       for (const axis of axes) {
@@ -99,7 +109,8 @@ export function preparePngOptions(finalOptions: any, width: number, height: numb
     // Sparse count buckets alone do not establish missing telemetry or zero events.
     const source = finalOptions.dataset?.source;
     const axis = xAxes.length === 1 ? xAxes[0] : undefined;
-    if (axis?.type === 'time' && Array.isArray(source)) {
+    // Alerts explain a sparse chart; a report's prose already says what the chart shows.
+    if (profile === 'slack' && axis?.type === 'time' && Array.isArray(source)) {
       const rows = source.slice(1);
       const column = series.length === 1 ? series[0].encode?.y : undefined;
       const values = typeof column === 'number' ? rows.map((row: any) => row[column]) : undefined;

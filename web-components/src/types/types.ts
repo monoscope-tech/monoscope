@@ -5,8 +5,8 @@ export {};
 declare global {
   interface Window {
     logListTable?: Element | null;
-    dashboardRefreshInterval: number;
-    dashboardRefreshTimer: ReturnType<typeof setInterval> | null;
+    readonly dashboardRefreshInterval: number;
+    readonly dashboardRefreshTimer: ReturnType<typeof setInterval> | null;
     initTimeTransport: (transport: HTMLElement) => void;
     destroyTimeTransport: (transport: HTMLElement) => void;
     syncTimeTransports: () => void;
@@ -106,10 +106,12 @@ export type LogDataResponse = {
   traces?: ServerTraceEntry[];
   hasMore?: boolean;
   queryResultCount?: number;
+  /** The view that draws this result when a log list can't (a `summarize`). */
+  viz?: string;
 };
 
 /** What the log list's fetch seam returns alongside the grouped rows. */
-export type FetchMeta = Omit<LogDataResponse, 'error' | 'logsData' | 'summaryHtml' | 'cols' | 'colIdxMap' | 'nextUrl'> & {
+export type FetchMeta = Omit<LogDataResponse, 'error' | 'logsData' | 'cols' | 'colIdxMap' | 'nextUrl'> & {
   nextUrl: string;
   cols: string[];
   colIdxMap: ColIdxMap;

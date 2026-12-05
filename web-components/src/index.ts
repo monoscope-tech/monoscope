@@ -6,6 +6,8 @@ import './main';
 // the trace HTML is swapped in, so a lazy import would lose the race and the
 // waterfall would render its rows with no bars.
 import './charts';
+import './dashboard-page';
+import './log-query-box';
 // Page chrome (tabs, cookies, tooltips, toasts, HTMX progress). Needed on every page, and
 // publishes globals that inline Lucid attributes call, so it must be eager too.
 import './page-chrome';
@@ -16,11 +18,24 @@ import { installStaleChunkReload } from './stale-chunk-reload';
 // races a deploy is the one we miss.
 installStaleChunkReload();
 
+// The small query editor loads as soon as its host exists. The server textarea
+// remains editable during loading; the component adopts its latest text on upgrade.
+let queryEditorLoad: Promise<unknown> | null = null;
+// Initialize shared defaults once, even when several hosts mount together.
+const loadQueryEditor = () =>
+  (queryEditorLoad ??= (async () => {
+    await import('./query-editor/query-editor');
+    const { initializeDefaultSchema } = await import('./query-editor/schema-manager');
+    initializeDefaultSchema();
+    await import('./query-editor/query-builder');
+  })());
+
 const components: Array<[string, () => Promise<unknown>]> = [
   ['[data-chart-widget], [data-widget]', () => import('./widgets')],
   ['log-list', () => import('./log-list')],
   ['live-tail', () => import('./live-tail')],
-  ['details[open] wiki-editor', () => import('./wiki-editor')],
+  ['wiki-editor', () => import('./wiki-editor')],
+  ['ai-browser-call', () => import('./ai-browser-call')],
   // Only the instances that play something on arrival: the anomaly/share pages carry
   // `initialSession`, and a ?session_replay= deep link auto-opens the log explorer's
   // floating player. The log explorer's own idle player is handled below.
@@ -31,6 +46,7 @@ const components: Array<[string, () => Promise<unknown>]> = [
     () => import('./session-replay'),
   ],
   ['[data-service-map]', () => import('./service-map').then(m => m.hydrateServiceMaps())],
+  ['query-editor, query-builder', loadQueryEditor],
 ];
 
 // Hidden preview hosts arrive with the widget; load their highlighter only on opening.
@@ -55,29 +71,10 @@ window.addEventListener(
   { once: true }
 );
 
-// The small query editor loads as soon as its host exists. The server textarea
-// remains editable during loading; the component adopts its latest text on upgrade.
-let queryEditorLoad: Promise<unknown> | null = null;
-// Initialize shared defaults once, even when several hosts mount together.
-const loadQueryEditor = () =>
-  (queryEditorLoad ??= (async () => {
-    await import('./query-editor/query-editor');
-    const { initializeDefaultSchema } = await import('./query-editor/query-editor-config');
-    initializeDefaultSchema();
-    await import('./query-editor/query-builder');
-  })());
-
 const deferredComponents: Array<[string, () => Promise<unknown>]> = [
-  ['query-editor, query-builder', loadQueryEditor],
-  ['yaml-editor', async () => {
-    await import('./yaml-editor');
-  }],
+  ['yaml-editor', () => import('./yaml-editor')],
 ];
 
-document.addEventListener('toggle', event => {
-  const details = event.target;
-  if (details instanceof HTMLDetailsElement && details.open && details.querySelector('wiki-editor')) void import('./wiki-editor');
-}, true);
 
 // Facets, saved queries and chart controls can act before the component upgrades.
 // Resolve the module and first render before invoking its public methods.
@@ -106,8 +103,8 @@ const loadDeferredComponents = () => deferredComponents.forEach(([selector, load
 
   let started = false;
   let focusTarget: Element | null = null;
-  const start = (focusAfter: boolean, target = elements[0]) => {
-    if (focusAfter) focusTarget = target;
+  const start = (target: Element) => {
+    focusTarget = target;
     if (started) return;
     started = true;
     void load().then(() => {
@@ -121,14 +118,12 @@ const loadDeferredComponents = () => deferredComponents.forEach(([selector, load
 
   elements.forEach(el => {
     armed.add(el);
-    ['pointerdown', 'focusin'].forEach(evt => el.addEventListener(evt, () => start(true, el), { once: true }));
+    ['pointerdown', 'focusin'].forEach(evt => el.addEventListener(evt, () => start(el), { once: true }));
   });
-  if (selector.includes('query-editor')) void load();
-
 });
 
 // Hosts created after the initial scan (such as live tail) announce themselves here.
-document.addEventListener('arm-deferred-components', () => loadDeferredComponents());
+document.addEventListener('arm-deferred-components', () => loadComponents());
 
 const loadComponents = () => {
   components.forEach(([selector, load]) => {

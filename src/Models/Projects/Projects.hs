@@ -1,6 +1,9 @@
 module Models.Projects.Projects (
+  OnboardingStep (..),
   -- Users
   User (..),
+  userDisplayName,
+  userLabel,
   UserId,
   pattern UserId,
   systemUserId,
@@ -19,9 +22,13 @@ module Models.Projects.Projects (
   insertProject,
   projectIdFromText,
   demoProjectId,
+  demoGuestEmail,
+  isDemoGuest,
   usersByProjectId,
   projectEmailRecipients,
+  projectPhoneRecipients,
   accessibleMembership,
+  freeTierOwner,
   usersByIds,
   selectProjectsForUser,
   restrictedFreeProjectTitles,
@@ -38,12 +45,17 @@ module Models.Projects.Projects (
   updateProjectBilling,
   completeOnboardingStep,
   PlanName (..),
+  PlanChange (..),
+  PlanTransition,
+  runPlanTransition,
+  DowngradeReason (..),
   SubId (..),
   SubItemId (..),
   OrderId (..),
   CustomerId (..),
   projectById,
   activeProjectById,
+  subItemBilledElsewhere,
   projectByOrderId,
   projectByCustomerId,
   UserBilling (..),
@@ -51,23 +63,22 @@ module Models.Projects.Projects (
   projectBySubId,
   updateSubItemIdBySubId,
   projectCacheById,
-  dailyUsageOfDay,
   samplingTallies,
   recordSampling,
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
+  freeTierExceededMessage,
   freeTierDailyLimit,
   claimFreeTierNotice,
   FreeTierNotice (..),
-  updateProjectReportNotif,
-  ReportType (..),
   ProjectCache (..),
   ProjectCacheRow (..),
   defaultProjectCache,
   updateProjectS3Bucket,
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
+  setRequireBoundPubsub,
   QueryLibItemId,
   QueryLibType (..),
   QueryLibItem (..),
@@ -96,6 +107,8 @@ module Models.Projects.Projects (
   AIUsageSource (..),
   recordAIUsage,
   getAIUsageTotals,
+  aiDailyTokenCap,
+  withinAIBudget,
   -- Usage report submissions (chunked provider submissions)
   UsageSubmission (..),
   UsageSubmissionId,
@@ -117,11 +130,11 @@ module Models.Projects.Projects (
   ProjectMeterConfig (..),
   projectMeterConfig,
   resolveMeterTarget,
-  meterIsDormant,
   meterSubItemIds,
   setMeterSubItemId,
   markUsageSubmissionSucceeded,
   markUsageSubmissionFailed,
+  SubmissionFailure (..),
   upgradeToPaid,
   downgradeToFree,
   downgradeToFreeBySubId,
@@ -138,13 +151,27 @@ module Models.Projects.Projects (
   PSProjects (..),
   addCookie,
   emptySessionCookie,
+  sessionIdFromCookies,
   getSession,
   insertSession,
   getPersistentSession,
+  SessionLapse (..),
+  sessionLapse,
   newPersistentSessionId,
   -- Audit Log
   AuditEvent (..),
+  AuditTarget (..),
+  AuditTargetKind (..),
   logAuditS,
+  logAudit,
+  ActivitySource (..),
+  ActorKind (..),
+  ActivityEntry (..),
+  projectActivity,
+  ViewKind (..),
+  RecentView (..),
+  recordView,
+  recentViews,
 )
 where
 
@@ -155,12 +182,12 @@ import Data.Default
 import Data.Effectful.Hasql qualified as EHasql
 import Data.Effectful.UUID (UUIDEff, genUUID)
 import Data.HashMap.Strict qualified as HM
-import Data.List (unzip4)
+import Data.List (lookup, unzip4)
 import Data.Map.Strict qualified as Map
-import Data.OpenApi (ToSchema)
+import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display
-import Data.Time (Day, UTCTime (..), ZonedTime)
+import Data.Time (Day, UTCTime (..), ZonedTime, addUTCTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types
@@ -178,9 +205,11 @@ import Hasql.Interpolate qualified as HI
 import Hasql.Statement (Statement)
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
-import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), idFromText, selectFrom)
+import Models.Ids (ProjectId, UserId, pattern UserId)
+import Models.Projects.ApiKeyScope (announceKeys)
+import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), idFromText, selectFrom)
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Parser.Stats (Section)
-import Pkg.Sampling qualified as Sampling
 import Relude
 import Servant (FromHttpApiData (..), Header, Headers, ServerError, addHeader, err302, errHeaders, getResponse)
 import System.Envy (Var)
@@ -196,19 +225,6 @@ instance AE.FromJSON (CI.CI Text) where
 
 instance AE.ToJSON (CI.CI Text) where
   toJSON = AE.toJSON . CI.original
-
-
--- | Typed user id. Aliased to 'UUIDId' rather than given its own newtype so it
--- inherits the shared encode/decode/schema instances and the @.toText@/@.unwrap@
--- accessors instead of restating them.
-type UserId = UUIDId "user"
-
-
-pattern UserId :: UUID.UUID -> UserId
-pattern UserId u = UUIDId u
-
-
-{-# COMPLETE UserId #-}
 
 
 -- | The creator recorded on rows the system makes rather than a person (API and
@@ -236,6 +252,16 @@ data User = User
     (Entity)
     via (GenericEntity '[Schema "users", TableName "users", PrimaryKey "id", FieldModifiers '[CamelToSnake]] User)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake User
+
+
+-- | A member's name, when they have given one.
+userDisplayName :: User -> Maybe Text
+userDisplayName u = guarded (not . T.null) $ T.strip $ u.firstName <> " " <> u.lastName
+
+
+-- | How a member is labelled where a name is required: their name, or their id.
+userLabel :: User -> Text
+userLabel u = fromMaybe u.id.toText $ userDisplayName u
 
 
 createUser :: (Time :> es, UUIDEff :> es) => Text -> Text -> Text -> Text -> Eff es User
@@ -288,9 +314,6 @@ createEmptyUser email = EHasql.interpOne [HI.sql| insert into users.users (email
 
 
 ---------------------------------
-type ProjectId = UUIDId "project"
-
-
 projectIdFromText :: Text -> Maybe ProjectId
 projectIdFromText = idFromText
 
@@ -301,6 +324,17 @@ projectIdFromText = idFromText
 -- ('Utils.isDemoAndNotSudo') and 'sessionAndProject' below cannot drift apart.
 demoProjectId :: ProjectId
 demoProjectId = UUIDId UUID.nil
+
+
+-- | The shared identity behind every anonymous demo visitor, seeded as a demo admin by
+-- migration 0001; 'Models.Projects.ProjectMembers.memberPermissionsSql' caps it at view.
+demoGuestEmail :: Text
+demoGuestEmail = "hello@monoscope.tech"
+
+
+-- | Keyed on the account, not the shared session id: any other session the guest mints is the guest too.
+isDemoGuest :: User -> Bool
+isDemoGuest = (== demoGuestEmail) . CI.original . (.email)
 
 
 data Project = Project
@@ -329,9 +363,10 @@ data Project = Project
   , errorAlerts :: Bool
   , customerId :: Maybe Text
   , -- Positional decode follows the trailing project settings: billing provider
-    -- (migration 0106), then alert identity privacy (migration 0185).
+    -- (migration 0106), alert identity privacy (migration 0185), Pub/Sub key binding (migration 0323).
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
+  , requireBoundPubsub :: Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData)
@@ -341,9 +376,9 @@ data Project = Project
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Project
 
 
--- | Project-list projection: every 'Project' column PLUS two columns computed by the join
--- in 'selectProjectsForUser' (@has_integrated@, @users_display_images@). It is NOT a
--- duplicate of 'Project' to merge away — those columns are only available via that aggregate
+-- | Project-list projection: every 'Project' column PLUS a column computed by the join
+-- in 'selectProjectsForUser' (@users_display_images@). It is NOT a
+-- duplicate of 'Project' to merge away — that column is only available via that aggregate
 -- query, so folding them into 'Project' would force every plain project lookup to carry the
 -- joins. Kept as a dedicated projection for the project-list page.
 data ProjectListItem = ProjectListItem
@@ -373,7 +408,7 @@ data ProjectListItem = ProjectListItem
     -- settings, before the joined columns below.
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
-  , hasIntegrated :: Bool
+  , requireBoundPubsub :: Bool
   , usersDisplayImages :: V.Vector Text
   }
   deriving stock (Generic, Show)
@@ -478,21 +513,16 @@ dailyUsageOfDaySql pid now =
             WHERE project_id = #{pid} AND window_end > date_trunc('day', #{now}::timestamptz, 'UTC') |]
 
 
--- | The meter for the UTC day containing @t@.
-dailyUsageOfDay :: DB es => ProjectId -> UTCTime -> Eff es Int
-dailyUsageOfDay pid t = fromMaybe 0 <$> EHasql.interpOne (dailyUsageOfDaySql pid t)
-
-
--- | One pool of a capped project ('Sampling.Tally' plus its key), for the UTC hour containing @now@.
+-- | One pool of a capped project ('IngestBudget.Tally' plus its key), for the UTC hour containing @now@.
 data SamplingTally = SamplingTally {projectId :: ProjectId, isError :: Bool, keptToday, seenYesterdayAhead, seenLastHour, seenThisHour :: Int}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 
 
-samplingTallies :: DB es => UTCTime -> V.Vector ProjectId -> Eff es (HM.HashMap (ProjectId, Bool) Sampling.Tally)
+samplingTallies :: DB es => UTCTime -> V.Vector ProjectId -> Eff es (HM.HashMap (ProjectId, Bool) IngestBudget.Tally)
 samplingTallies now pids =
   HM.fromList
-    . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), Sampling.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
+    . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
     <$> EHasql.interp
       [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
                SELECT s.project_id, s.is_error,
@@ -519,6 +549,9 @@ recordSampling now counts =
     [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
              SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
              FROM unnest(#{V.fromList pids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
+             -- A batch can still name a project deleted since it was cached; the FK would abort
+             -- every other project's counter in that statement, so skip the orphan row instead.
+             JOIN projects.projects pr ON pr.id = u.p
              ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
   where
     (pids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]
@@ -535,6 +568,11 @@ samplingToday pid now =
 
 freeTierDailyMaxEvents :: Int
 freeTierDailyMaxEvents = 10000
+
+
+-- | What an ingest endpoint answers a project past its free-tier hard cap.
+freeTierExceededMessage :: Text
+freeTierExceededMessage = "Monoscope free tier daily limit (" <> show freeTierDailyMaxEvents <> " events) exceeded; data is dropped until 00:00 UTC. Upgrade to keep ingesting."
 
 
 -- | Daily cap for a plan when free-tier limits are on (ENABLE_FREETIER); unpaid plans
@@ -593,6 +631,22 @@ includeAlertUserIdentity pid =
 setIncludeAlertUserIdentity :: DB es => ProjectId -> Bool -> Eff es ()
 setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
+
+
+setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
+setRequireBoundPubsub pid required =
+  EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
+
+
+-- | Whether a live project other than @pid@ is already billed to this subscription item, or the
+-- signed subscription_created webhook bound it to another project.
+subItemBilledElsewhere :: DB es => ProjectId -> Text -> Eff es Bool
+subItemBilledElsewhere pid itemId =
+  isJust
+    <$> EHasql.interpOne @(HI.OneColumn Bool)
+      [HI.sql| SELECT true FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL
+               UNION ALL SELECT true FROM apis.subscriptions WHERE first_sub_id::text = #{itemId} AND project_id NOT IN ('', #{pid}::text)
+               LIMIT 1 |]
 
 
 -- | The project only if it is live. A deactivated or soft-deleted project reads
@@ -654,7 +708,7 @@ getProjectByPhoneNumber number =
   EHasql.interpOne
     [HI.sql| SELECT p.* FROM projects.projects p
              JOIN projects.teams t ON t.project_id = p.id
-             WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL
+             WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
                AND #{number} = ANY(t.phone_numbers)
              LIMIT 1 |]
 
@@ -696,26 +750,28 @@ newProjectsSince :: DB es => UTCTime -> Eff es [Project]
 newProjectsSince since = EHasql.interp [HI.sql|SELECT p.* FROM projects.projects p WHERE p.created_at >= #{since}::timestamptz AND p.deleted_at IS NULL ORDER BY p.created_at DESC|]
 
 
+-- | The user who keeps access on the free tier: the earliest current membership of the
+-- project @pid@. Removed rows never own it, else removing the first member locks everyone out.
+freeTierOwner :: HI.Sql -> HI.Sql
+freeTierOwner pid =
+  [HI.sql|(SELECT user_id FROM projects.project_members WHERE project_id = |]
+    <> pid
+    <> [HI.sql| AND active AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1)|]
+
+
 -- | Membership queries alias the member as @pm@ and project as @p@.
 accessibleMembership :: HI.Sql
 accessibleMembership =
-  [HI.sql| AND pm.active AND pm.deleted_at IS NULL
-    AND (lower(p.payment_plan) <> 'free' OR pm.user_id = (
-      SELECT user_id FROM projects.project_members WHERE project_id = p.id ORDER BY created_at, id LIMIT 1)) |]
+  [HI.sql| AND pm.active AND pm.deleted_at IS NULL AND (lower(p.payment_plan) <> 'free' OR pm.user_id = |]
+    <> freeTierOwner "p.id"
+    <> ")"
 
 
-selectProjectsForUser :: (DB es, Time :> es) => UserId -> Eff es [ProjectListItem]
-selectProjectsForUser uid = do
-  now <- currentTime
+selectProjectsForUser :: DB es => UserId -> Eff es [ProjectListItem]
+selectProjectsForUser uid =
   EHasql.interp
     $ [HI.sql|
         SELECT p.*,
-               EXISTS (
-                    SELECT 1 FROM otel_logs_and_spans ols
-                    WHERE ols.project_id = p.id::text
-                    AND ols.timestamp >= #{now}::timestamptz - INTERVAL '30 days'
-                    LIMIT 1
-                ) as has_integrated,
                ARRAY_AGG('/api/avatar/' || us.id::text) OVER (PARTITION BY p.id)
         FROM projects.projects AS p
         JOIN projects.project_members AS pm ON (p.id = pm.project_id)
@@ -729,12 +785,12 @@ selectProjectsForUser uid = do
 restrictedFreeProjectTitles :: DB es => UserId -> Eff es [Text]
 restrictedFreeProjectTitles uid =
   EHasql.interp
-    [HI.sql| SELECT p.title FROM projects.projects p
+    $ [HI.sql| SELECT p.title FROM projects.projects p
       JOIN projects.project_members pm ON pm.project_id = p.id
       WHERE pm.user_id = #{uid} AND pm.deleted_at IS NULL AND p.deleted_at IS NULL
-        AND lower(p.payment_plan) = 'free' AND pm.user_id <> (
-          SELECT user_id FROM projects.project_members WHERE project_id = p.id ORDER BY created_at, id LIMIT 1)
-      ORDER BY p.updated_at DESC |]
+        AND lower(p.payment_plan) = 'free' AND pm.user_id <> |]
+    <> freeTierOwner "p.id"
+    <> [HI.sql| ORDER BY p.updated_at DESC |]
 
 
 usersByProjectId :: DB es => ProjectId -> Eff es [User]
@@ -747,12 +803,18 @@ usersByProjectId pid =
     <> accessibleMembership
 
 
-projectEmailRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
-projectEmailRecipients pid recipients =
+-- | On the free tier, alerts reach only the project's own members' addresses and numbers.
+projectEmailRecipients, projectPhoneRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
+projectEmailRecipients = memberRecipients (Just . (.email))
+projectPhoneRecipients = memberRecipients (fmap CI.mk . (.phoneNumber))
+
+
+memberRecipients :: DB es => (User -> Maybe (CI.CI Text)) -> ProjectId -> [Text] -> Eff es [Text]
+memberRecipients key pid recipients =
   projectById pid >>= \case
     Just project | isFreeTier project.paymentPlan -> do
       users <- usersByProjectId pid
-      pure $ filter ((`elem` map (.email) users) . CI.mk) recipients
+      pure $ filter ((`elem` mapMaybe key users) . CI.mk) recipients
     Just _ -> pure recipients
     Nothing -> pure []
 
@@ -769,7 +831,7 @@ updateProject cp =
     [HI.sql|
        UPDATE projects.projects SET title=#{cp.title}, description=#{cp.description},
         payment_plan=#{cp.paymentPlan}, sub_id=#{cp.subId}, first_sub_item_id=#{cp.firstSubItemId}, order_id=#{cp.orderId},
-        time_zone=#{cp.timeZone}, weekly_notif=#{cp.weeklyNotif}, daily_notif=#{cp.dailyNotif}, endpoint_alerts=#{cp.endpointAlerts}, error_alerts=#{cp.errorAlerts} where id=#{cp.id};
+        time_zone=#{cp.timeZone}, endpoint_alerts=#{cp.endpointAlerts}, error_alerts=#{cp.errorAlerts} where id=#{cp.id};
         |]
 
 
@@ -815,7 +877,39 @@ patchProjectSettings pid p now =
 -- spelling is a contract with Stripe/LemonSqueezy. 'parsePlan' folds it for
 -- gating; the column keeps the name verbatim.
 newtype PlanName = PlanName {unPlanName :: Text}
-  deriving newtype (Eq, HI.EncodeValue, Show)
+  deriving newtype (AE.FromJSON, AE.ToJSON, Eq, HI.EncodeValue, Show)
+
+
+data DowngradeReason = SubscriptionCancelled | SubscriptionExpired | SubscriptionPaused | PaymentRefunded | SubscriptionUnpaid
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | Persisted job payloads keep the plan label as a bare string.
+--
+-- >>> import Data.Aeson qualified as AE
+-- >>> AE.eitherDecode @PlanChange "{\"tag\":\"PlanUpgraded\",\"contents\":\"Startup\"}" == Right (PlanUpgraded (PlanName "Startup"))
+-- True
+-- >>> AE.eitherDecode @PlanChange "{\"tag\":\"PlanDowngraded\",\"contents\":\"SubscriptionUnpaid\"}" == Right (PlanDowngraded SubscriptionUnpaid)
+-- True
+-- >>> AE.toJSON (PlanUpgraded (PlanName "Startup")) == AE.object [("tag", AE.String "PlanUpgraded"), ("contents", AE.String "Startup")]
+-- True
+data PlanChange = PlanUpgraded PlanName | PlanDowngraded DowngradeReason
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | A plan write and the notice describing that write have one constructor owner.
+-- Callers can select a transition, but cannot pair it with a different notice.
+data PlanTransition = PlanTransition PlanChange (Tx.Transaction [Project])
+
+
+runPlanTransition :: PlanTransition -> Tx.Transaction [(Project, PlanChange)]
+runPlanTransition (PlanTransition change transition) = map (,change) <$> transition
+
+
+freePlanName :: PlanName
+freePlanName = PlanName "Free"
 
 
 newtype SubId = SubId {unSubId :: Text}
@@ -851,13 +945,14 @@ updateProjectPricing pid paymentPlan subId firstSubItemId orderId =
   EHasql.interpExecute [HI.sql| UPDATE projects.projects SET payment_plan=#{paymentPlan}, sub_id=#{subId}, first_sub_item_id=#{firstSubItemId}, order_id=#{orderId}, billing_provider=#{billingProviderFromSubId (Just subId.unSubId)}, active=TRUE where id=#{pid};|]
 
 
+-- | Constructor names are the @?step=@ URL values and the stored @onboarding_steps_completed@ entries.
+data OnboardingStep = QuickStart | AutoInstrument | MonitorUrl | Instrument | Alerts | Info | Survey | NotifChannel | Integration | Pricing | Complete
+  deriving stock (Eq, Read, Show)
+  deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumShow OnboardingStep
+
+
 -- | Mark an onboarding step complete, idempotently and atomically.
---
--- The append and the "already there?" check happen in one statement, so two requests
--- completing *different* steps concurrently cannot lose one. The read-modify-write this
--- replaces (read @onboarding_steps_completed@, append in Haskell, write the whole array
--- back) had exactly that lost-update race, and the same operation was additionally
--- open-coded in two Pages modules.
+-- The single statement prevents concurrent requests from losing another completed step.
 completeOnboardingStep :: DB es => ProjectId -> Text -> Eff es Int64
 completeOnboardingStep pid step =
   EHasql.interpExecute
@@ -871,32 +966,15 @@ updateProjectBilling pid paymentPlan subId firstSubItemId orderId =
   EHasql.interpExecute [HI.sql| UPDATE projects.projects SET payment_plan=#{paymentPlan}, sub_id=#{subId}, first_sub_item_id=#{firstSubItemId}, order_id=#{orderId}, billing_provider=#{LemonSqueezyProvider}, active=TRUE WHERE id=#{pid} AND (first_sub_item_id IS NULL OR first_sub_item_id = '');|]
 
 
--- | Which periodic report a row/notification belongs to. Encodes to exactly
--- @daily@/@weekly@ — the value stored in @apis.reports.report_type@ and used in
--- the @reports_notif@ route capture.
---
--- >>> map (display @ReportType) [RTDaily, RTWeekly]
--- ["daily","weekly"]
--- >>> map parseUrlPiece ["daily", "weekly"] :: [Either Text ReportType]
--- [Right RTDaily,Right RTWeekly]
--- >>> parseUrlPiece "bogus" :: Either Text ReportType
--- Left "Invalid RT value: bogus"
-data ReportType = RTDaily | RTWeekly
-  deriving (Eq, Generic, NFData, Read, Show)
-  deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "RT" ReportType
-
-
-updateProjectReportNotif :: DB es => ProjectId -> ReportType -> Eff es Int64
-updateProjectReportNotif pid reportType =
-  EHasql.interpExecute case reportType of
-    RTDaily -> [HI.sql| UPDATE projects.projects SET daily_notif=(not daily_notif) WHERE id=#{pid};|]
-    RTWeekly -> [HI.sql| UPDATE projects.projects SET weekly_notif=(not weekly_notif) WHERE id=#{pid};|]
-
-
-deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es Int64
+-- | Its keys stop resolving, so they are announced for every process to drop from its key cache.
+deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es ()
 deleteProject pid = do
   now <- currentTime
-  EHasql.interpExecute [HI.sql| UPDATE projects.projects SET deleted_at=#{now}, active=False where id=#{pid};|]
+  void
+    $ EHasql.interpScalar @Int64
+    $ announceKeys
+      [HI.sql| p AS (UPDATE projects.projects SET deleted_at=#{now}, active=False WHERE id=#{pid} RETURNING id),
+               k AS (SELECT key_prefix FROM projects.project_api_keys WHERE project_id IN (SELECT id FROM p)) |]
 
 
 updateProjectS3Bucket :: DB es => ProjectId -> Maybe ProjectS3Bucket -> Eff es Int64
@@ -1097,7 +1175,7 @@ data AIUsageTotals = AIUsageTotals
   deriving anyclass (HI.DecodeRow)
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
@@ -1110,6 +1188,27 @@ recordAIUsage pid model source usage = do
       INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
       VALUES (#{pid}, #{model}, #{source}, #{usage.inputTokens}, #{usage.outputTokens}, #{usage.costMicrousd}, #{at})
     |]
+
+
+-- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
+-- nothing bills the public demo or an unpaid plan, so they are capped.
+--
+-- >>> let other = UUIDId (UUID.fromWords 0 0 0 1)
+-- >>> [aiDailyTokenCap pid plan | (pid, plan) <- [(demoProjectId, Paid), (other, Free), (other, Onboarding), (other, Paid)]]
+-- [Just 10000000,Just 10000000,Just 10000000,Nothing]
+aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
+aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
+
+
+-- | Whether @pid@ may make another operator-key LLM call: checked before the call, as 'recordAIUsage' meters after it.
+withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
+withinAIBudget pid = do
+  since <- addUTCTime (-nominalDay) <$> currentTime
+  usage <-
+    EHasql.interpOne
+      [HI.sql| SELECT p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
+        FROM projects.projects p WHERE p.id = #{pid} |]
+  pure $ any (\(plan, used) -> all (used <) $ aiDailyTokenCap pid $ parsePlan plan) usage
 
 
 getAIUsageTotals :: DB es => ProjectId -> UTCTime -> UTCTime -> Eff es AIUsageTotals
@@ -1204,14 +1303,18 @@ splitUsageIntoChunks meter total = UsageChunk meter <$> mapMaybe mkChunkQuantity
     (fulls, rem_) = max 0 total `divMod` chunkCap
 
 
+-- | A bounded batch of retriable chunks per tick, never-tried ones first: the drain is one provider
+-- call per row, so an unbounded oldest-first backlog of failures outran the 600s job timeout and
+-- never reached the newer rows.
 pendingUsageSubmissions :: DB es => ProjectId -> Eff es [UsageSubmission]
 pendingUsageSubmissions pid =
   EHasql.interp
     [HI.sql|
       SELECT id, project_id, window_start, window_end, quantity::int8, meter_kind, status, submitted_at, last_error, created_at
       FROM projects.usage_report_submissions
-      WHERE project_id = #{pid} AND status <> 'submitted'
-      ORDER BY created_at ASC
+      WHERE project_id = #{pid} AND status IN ('pending', 'failed')
+      ORDER BY status = 'failed', created_at ASC
+      LIMIT 50
     |]
 
 
@@ -1287,33 +1390,47 @@ markUsageSubmissionSucceeded sid =
     |]
 
 
-markUsageSubmissionFailed :: DB es => UsageSubmissionId -> Text -> Eff es Int64
-markUsageSubmissionFailed sid err =
+-- | The status a failed chunk takes: 'Failed' is re-sent on a later tick; 'Rejected' (a provider
+-- 4xx that fails the same way every time) is kept for audit and manual reconcile only.
+data SubmissionFailure = Failed | Rejected
+  deriving stock (Eq, Generic, Show)
+  deriving (HI.EncodeValue) via WrappedEnumSC 'Nothing "" SubmissionFailure
+
+
+markUsageSubmissionFailed :: DB es => SubmissionFailure -> NonEmpty UsageSubmissionId -> Text -> Eff es Int64
+markUsageSubmissionFailed failure sids err =
   EHasql.interpExecute
     [HI.sql|
       UPDATE projects.usage_report_submissions
-      SET status = 'failed', last_error = #{err}
-      WHERE id = #{sid}
+      SET status = #{failure}, last_error = #{err}
+      WHERE id = ANY(#{toList sids}::uuid[])
     |]
 
 
 -- Keep sub_id/order_id/first_sub_item_id intact on downgrade so resume/payment_success can re-upgrade without a new checkout.
-downgradeToFree :: DB es => Int -> Eff es Int64
+downgradeToFree :: Int -> DowngradeReason -> PlanTransition
 -- @projects.projects.order_id@ is TEXT but callers (LemonSqueezy webhooks) pass a
 -- numeric id; cast the bind parameter so PG doesn't reject @text = bigint@.
-downgradeToFree orderId = EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE order_id = #{orderId}::text|]
+downgradeToFree orderId reason = PlanTransition (PlanDowngraded reason) $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE order_id = #{orderId}::text AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
 
 
 -- Match on sub_id when available (stable across plan/order changes), else fall back to order_id.
 -- Using OR with both risks matching a stale preserved row on a different project after downgrade.
-upgradeToPaid :: DB es => Int -> Int -> Int -> PlanName -> Eff es Int64
+upgradeToPaid :: Int -> Int -> Int -> PlanName -> PlanTransition
 upgradeToPaid orderId subId subItemId plan =
-  EHasql.interpExecute
-    [HI.sql|
-      UPDATE projects.projects
-         SET payment_plan = #{plan}, sub_id = #{subId}::text, first_sub_item_id = #{subItemId}::text, billing_provider = #{LemonSqueezyProvider}, active = TRUE
-       WHERE sub_id = #{subId}::text
-          OR (sub_id IS NULL AND order_id = #{orderId}::text) |]
+  PlanTransition (PlanUpgraded plan)
+    $ EHasql.queryTx
+      [HI.sql|
+      WITH previous AS MATERIALIZED (
+        SELECT id, payment_plan FROM projects.projects
+        WHERE sub_id = #{subId}::text OR (sub_id IS NULL AND order_id = #{orderId}::text)
+        FOR NO KEY UPDATE
+      ), updated AS (
+        UPDATE projects.projects p
+        SET payment_plan = #{plan}, sub_id = #{subId}::text, first_sub_item_id = #{subItemId}::text, billing_provider = #{LemonSqueezyProvider}, active = TRUE
+        FROM previous old WHERE p.id = old.id RETURNING p.*
+      ) SELECT updated.* FROM updated JOIN previous old USING (id)
+        WHERE old.payment_plan IS DISTINCT FROM #{plan} |]
 
 
 -- | The free-tier predicate. `payment_plan` is an open-valued text column (paid tiers
@@ -1325,7 +1442,7 @@ upgradeToPaid orderId subId subItemId plan =
 -- >>> map isFreeTier ["Free", "FREE", "free", "Startup", "ONBOARDING"]
 -- [True,True,True,False,False]
 isFreeTier :: Text -> Bool
-isFreeTier = (== "free") . T.toLower
+isFreeTier = (== T.toLower freePlanName.unPlanName) . T.toLower
 
 
 -- | >>> map isOnboarding ["ONBOARDING", "onboarding", "Free"]
@@ -1471,37 +1588,13 @@ data MeterTarget
 data DormantReason
   = -- | Stripe project with neither @customer_id@ nor @order_id@ — a misconfig.
     NoStripeCustomer
-  | -- | Lemon Squeezy project with no subscription item for this meter. LS
-    -- usage records are addressed only by subscription item, so a second and
-    -- third metered variant must exist on the subscription before its metrics
-    -- or replays can be billed.
+  | -- | Lemon Squeezy project with neither a per-meter item nor the shared
+    -- events item (@first_sub_item_id@) recorded.
     NoSubscriptionItem
   | -- | Paid plan whose provider could not be determined.
     ProviderUnusable
   deriving stock (Eq, Generic, Show)
   deriving anyclass (NFData)
-
-
--- | Does this reason mean "this dimension does not bill for this project yet",
--- or "we are owed this but cannot send it"?
---
--- The distinction decides whether a window cuts submission chunks at all. Only a
--- misconfig cuts them (so the drain leaves an auditable, retriable @failed@ row);
--- a dormant meter records its totals in @apis.daily_usage@ and nothing else.
---
--- 'NoSubscriptionItem' is dormancy, not misconfig: a Lemon Squeezy customer whose
--- subscription has no metered variant for this dimension never agreed to that
--- price. Cutting chunks for them would accrue failed rows forever against a
--- product that does not exist. 'NoStripeCustomer' is the opposite — the project
--- is on the plan and we simply cannot address it.
---
--- >>> map meterIsDormant [NoSubscriptionItem, NoStripeCustomer, ProviderUnusable]
--- [True,False,False]
-meterIsDormant :: DormantReason -> Bool
-meterIsDormant = \case
-  NoSubscriptionItem -> True
-  NoStripeCustomer -> False
-  ProviderUnusable -> False
 
 
 -- | Everything 'resolveMeterTarget' needs about a project, lifted out of
@@ -1551,6 +1644,8 @@ projectMeterConfig p subItemIds =
 -- Left NoStripeCustomer
 -- >>> resolveMeterTarget (ProjectMeterConfig NoBillingProvider Nothing Nothing mempty) Events
 -- Left ProviderUnusable
+-- >>> resolveMeterTarget (ProjectMeterConfig LemonSqueezyProvider Nothing Nothing mempty) SessionReplays
+-- Left NoSubscriptionItem
 resolveMeterTarget :: ProjectMeterConfig -> MeterKind -> Either DormantReason MeterTarget
 resolveMeterTarget cfg kind = case cfg.provider of
   NoBillingProvider -> Left ProviderUnusable
@@ -1616,16 +1711,18 @@ isPaidPlan = \case
   Onboarding -> False
 
 
-downgradeToFreeBySubId :: DB es => Text -> Eff es Int64
-downgradeToFreeBySubId sid =
-  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE sub_id = #{sid}|]
+downgradeToFreeBySubId :: Text -> DowngradeReason -> PlanTransition
+downgradeToFreeBySubId sid reason =
+  PlanTransition (PlanDowngraded reason)
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE sub_id = #{sid} AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
 
 
 -- Re-enable a previously-downgraded subscription (paused → active, past_due → active).
 -- IDs were preserved by downgradeToFree* so we match by sub_id.
-setPlanBySubId :: DB es => PlanName -> SubItemId -> SubId -> Eff es Int64
+setPlanBySubId :: PlanName -> SubItemId -> SubId -> PlanTransition
 setPlanBySubId plan firstSubItemId sid =
-  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid}|]
+  PlanTransition (PlanUpgraded plan)
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid} AND lower(payment_plan) = lower(#{freePlanName}) RETURNING *|]
 
 
 updateStripeProjectBilling :: DB es => ProjectId -> PlanName -> SubId -> SubItemId -> CustomerId -> Eff es Int64
@@ -1696,23 +1793,54 @@ newPersistentSessionId = PersistentSessionId <$> genUUID
 insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es ()
 -- ON CONFLICT because one session id is fixed rather than generated: two concurrent first
 -- requests for the demo guest ('Web.Auth.demoGuestSession') would otherwise race, and the
--- loser would 500 a page that is meant to need no account. For generated ids it cannot fire.
-insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO NOTHING |]
+-- loser would 500 a page that is meant to need no account. That fixed row is re-inserted only
+-- once it stops resolving, so the conflict restarts its 'sessionMaxAgeDays' clock instead of
+-- leaving the demo locked out. For generated ids it cannot fire.
+insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO UPDATE SET created_at = now(), updated_at = now() |]
+
+
+-- | Idle lifetime of a persistent session (web cookie and CLI bearer alike): @updated_at@ is
+-- its last use, and once it is older than this the session stops resolving.
+-- NOTE: tunable policy — changing it is a product decision; a shorter value logs out
+-- older sessions (including CLI device-flow bearers) on the next request.
+sessionMaxAgeDays :: Int
+sessionMaxAgeDays = 30
 
 
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
 getPersistentSession sessionId =
   EHasql.interpOne
-    $ [HI.sql| select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
+    -- Record the use, at most hourly, in the same round trip; only a session that still resolves is touched.
+    $ [HI.sql| WITH touched AS (
+          UPDATE users.persistent_sessions SET updated_at = now()
+          WHERE id = #{sessionId} AND updated_at < now() - interval '1 hour' AND updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+            AND user_id IN (SELECT id FROM users.users WHERE active AND deleted_at IS NULL))
+        select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
         COALESCE(jsonb_agg(to_jsonb(p.*) ORDER BY p.updated_at DESC) FILTER (WHERE p.id is not NULL AND p.deleted_at IS NULL),'[]') as projects
         from users.persistent_sessions as ps
         left join users.users u on (u.id=ps.user_id)
         left join projects.project_members pm on (ps.user_id=pm.user_id)
         left join projects.projects p on (p.id=pm.project_id) |]
     <> accessibleMembership
+    -- Refuse a session idle past its TTL, or whose user is deactivated or deleted.
     <> [HI.sql|
         where ps.id=#{sessionId}
+          AND u.active AND u.deleted_at IS NULL
+          AND ps.updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
+
+
+-- | Why a session that 'getPersistentSession' refused no longer resolves, if it still exists.
+data SessionLapse = SessionIdle | SessionUserInactive
+  deriving stock (Eq, Show)
+
+
+sessionLapse :: DB es => PersistentSessionId -> Eff es (Maybe SessionLapse)
+sessionLapse sessionId =
+  fmap (\(HI.OneColumn inactive) -> bool SessionIdle SessionUserInactive inactive)
+    <$> EHasql.interpOne
+      [HI.sql| SELECT NOT u.active OR u.deleted_at IS NOT NULL FROM users.persistent_sessions ps JOIN users.users u ON u.id = ps.user_id
+        WHERE ps.id = #{sessionId} AND (NOT u.active OR u.deleted_at IS NOT NULL OR ps.updated_at <= now() - make_interval(days => #{sessionMaxAgeDays}::int)) |]
 
 
 getSession :: EffReader.Reader (Headers '[Header "Set-Cookie" SetCookie] Session) :> es => Eff es Session
@@ -1730,6 +1858,11 @@ craftSessionCookie (PersistentSessionId content) rememberSession =
     , setCookieMaxAge = if rememberSession then Just 604800 else Nothing
     , setCookieSecure = True
     }
+
+
+-- | The session a request's cookies carry.
+sessionIdFromCookies :: [(ByteString, ByteString)] -> Maybe PersistentSessionId
+sessionIdFromCookies = fmap PersistentSessionId . (UUID.fromASCIIBytes <=< lookup "monoscope_session")
 
 
 emptySessionCookie :: SetCookie
@@ -1800,17 +1933,109 @@ data AuditEvent
   | AEApiKeyCreated
   | AEApiKeyRevoked
   | AEApiKeyActivated
+  | AEApiKeyRestricted
   | AEMonitorDeleted
   | AES3Configured
   | AES3Removed
   | AEIntegrationConnected
   | AEIntegrationDisconnected
   | AEPlanChanged
-  deriving stock (Eq, Generic, Read, Show)
+  | AEDashboardCreated
+  | AEDashboardRenamed
+  | AEDashboardDeleted
+  | AEMonitorSaved
+  | AEMonitorMuted
+  | AEMonitorUnmuted
+  | AEMonitorDeactivated
+  | AEMonitorReactivated
+  | AEMonitorResolved
+  | AEShareLinkCreated
+  | AERoutineSaved
+  | AERoutineDeleted
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving anyclass (NFData)
-  deriving (Display, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "AE" AuditEvent
+  deriving (AE.ToJSON, Display, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "AE" AuditEvent
+
+
+-- | What an audited change was made to, kept by value so the entry still reads after the thing is gone.
+data AuditTarget = AuditTarget {kind :: AuditTargetKind, targetId :: Text, title :: Text}
+
+
+data AuditTargetKind = ATDashboard | ATMonitor | ATShareLink | ATRoutine
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (Display, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "AT" AuditTargetKind
 
 
 logAuditS :: DB es => ProjectId -> AuditEvent -> Session -> Maybe AE.Value -> Eff es ()
-logAuditS pid event sess metadataM =
-  EHasql.interpExecute_ [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_id, actor_email, metadata) VALUES (#{pid}, #{event}, #{sess.user.id}, #{CI.original sess.user.email}, #{HI.AsJsonb <$> metadataM}) |]
+logAuditS pid event sess = logAudit pid event sess Nothing
+
+
+logAudit :: DB es => ProjectId -> AuditEvent -> Session -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
+logAudit pid event sess target metadataM =
+  EHasql.interpExecute_
+    [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_id, actor_email, metadata, target_kind, target_id, target_title)
+             VALUES (#{pid}, #{event}, #{sess.user.id}, #{CI.original sess.user.email}, #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+
+
+-- | Which ledger an activity entry comes from: people's changes, issue lifecycle, or AI agent operations.
+data ActivitySource = ASAudit | ASIssue | ASAgent
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (AE.ToJSON, Display, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData, ToParamSchema, ToSchema) via WrappedEnumSC 'Nothing "AS" ActivitySource
+
+
+data ActorKind = AKUser | AKAgent | AKSystem
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (AE.ToJSON, Display, HI.DecodeValue, ToSchema) via WrappedEnumSC 'Nothing "AK" ActorKind
+
+
+-- | One project's activity from every ledger. Newest first; @before@ pages, the filters narrow.
+data ActivityEntry = ActivityEntry
+  { at :: UTCTime
+  , source :: ActivitySource
+  , actorKind :: ActorKind
+  , actor :: Maybe Text
+  , event :: Text
+  , targetKind :: Maybe Text
+  , targetTitle :: Maybe Text
+  , targetId :: Maybe Text
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+  deriving (AE.ToJSON) via DAE.Snake ActivityEntry
+  deriving (ToSchema) via SnakeSchema ActivityEntry
+
+
+-- | A blank actor filter is no filter. Agent operations on a conversation outside @visible@
+-- keep their row but not the conversation's title or id.
+projectActivity :: DB es => ProjectId -> [UUIDId "conversation"] -> Maybe ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> Eff es [ActivityEntry]
+projectActivity pid visible sourceM actorM before limit =
+  EHasql.interp
+    [HI.sql| SELECT at, source, actor_kind, actor, event, target_kind, CASE WHEN shown THEN target_title END, CASE WHEN shown THEN target_id END
+             FROM projects.activity, LATERAL (SELECT source <> 'agent' OR target_id = ANY(#{map (.toText) visible}::text[]) AS shown) v
+             WHERE project_id = #{pid}
+               AND (#{sourceM}::text IS NULL OR source = #{sourceM})
+               AND (NULLIF(btrim(#{actorM}), '') IS NULL OR strpos(lower(actor), lower(btrim(#{actorM}))) > 0)
+               AND (#{before}::timestamptz IS NULL OR at < #{before})
+             ORDER BY at DESC LIMIT #{limit} |]
+
+
+-- | What a person opens, for Home's "Jump back in". One row per thing, refreshed on each visit.
+data ViewKind = VKDashboard | VKIssue | VKMonitor | VKThread
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (Display, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "VK" ViewKind
+
+
+data RecentView = RecentView {kind :: ViewKind, title :: Text, url :: Text, viewedAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
+recordView :: DB es => UserId -> ProjectId -> ViewKind -> Text -> Text -> Text -> Eff es ()
+recordView uid pid kind target title url =
+  EHasql.interpExecute_
+    [HI.sql| INSERT INTO projects.recent_views (user_id, project_id, kind, target, title, url, viewed_at) VALUES (#{uid}, #{pid}, #{kind}, #{target}, #{title}, #{url}, now())
+             ON CONFLICT (user_id, project_id, kind, target) DO UPDATE SET title = EXCLUDED.title, url = EXCLUDED.url, viewed_at = now() |]
+
+
+recentViews :: DB es => UserId -> ProjectId -> Eff es [RecentView]
+recentViews uid pid = EHasql.interp [HI.sql| SELECT kind, title, url, viewed_at FROM projects.recent_views WHERE user_id = #{uid} AND project_id = #{pid} ORDER BY viewed_at DESC LIMIT 8 |]

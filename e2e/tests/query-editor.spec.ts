@@ -37,7 +37,8 @@ const labels = (items: { label: string }[]) => items.map(({ label }) => label);
 // inside a box with room for 30 — so the row sat 2px out of line on every page load
 // until the editor upgraded. Blocking the chunk is what makes that state hold still.
 test("keeps the row aligned while the editor is still loading", async ({ page }) => {
-  await page.route("**/query-editor*.js", (route) => route.abort());
+  // Hold the request pending; aborting it triggers stale-chunk recovery.
+  await page.route("**/query-editor*.js", () => {});
   await page.goto(`/p/${DEMO_PROJECT}/log_explorer`, { waitUntil: "domcontentloaded" });
   await page.locator("#filterElement").waitFor({ state: "attached" });
 
@@ -162,16 +163,13 @@ test.describe("Query editor", () => {
   });
 });
 
-// Regression: the explorer ships without Tagify, so the monitor panel's teams picker threw
-// "Tagify is not a constructor" and never initialised. Also the only coverage of creating a
-// monitor from the explorer.
+// The only coverage of creating a monitor from the explorer, including its teams picker.
 test("the explorer creates a monitor with a working teams picker", async ({ page }) => {
   const title = `E2E Explorer Monitor ${Date.now()}`;
   await page.goto(`/p/${DEMO_PROJECT}/log_explorer#create-alert-toggle`);
   const form = page.locator("#alert-form");
   await expect(form).toBeVisible({ timeout: 20000 });
-  await expect.poll(() => page.evaluate(() => Boolean((document.getElementById("alert-form-teams") as any)?._tagifyInstance))).toBe(true);
-  await expect(form.locator(".tagify__tag")).toContainText("@everyone");
+  await expect(form.locator('label:has-text("@everyone") input[name="teams"]')).toBeChecked();
   await expect(form.getByRole("checkbox", { name: "Send to all team members" })).toHaveCount(0);
   await form.locator('[name="title"]').fill(title);
   await form.locator('[name="alertThreshold"]').fill("10");

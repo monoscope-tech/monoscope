@@ -38,7 +38,6 @@ module ProcessMessage (
   CanonicalPathIndex,
   classifyUrlPath,
   tokenizeUrlPath,
-  hostFromRawUrl,
   urlPathFromRawUrl,
   overFreeTierQuota,
   sampleSpans,
@@ -77,7 +76,6 @@ import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
-import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled (..))
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as Eff
@@ -85,17 +83,20 @@ import Effectful.Time (Time, currentTime)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.LogQueries qualified as LogQueries
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.DeterministicId qualified as DeterministicId
-import Models.Telemetry.Telemetry (Context (trace_state), OtelLogsAndSpans (..), generateSummary, ingestionRedactionPaths, redactJSON)
+import Models.Telemetry.ServiceGraph qualified as ServiceGraph
+import Models.Telemetry.Telemetry (Context (trace_state), OtelLogsAndSpans (..), generateSummary, hostFromRawUrl, ingestionRedactionPaths, redactJSON)
 import Models.Telemetry.Telemetry qualified as Telemetry
+import Network.URI (parseURI, uriAuthority, uriRegName)
+import OpenTelemetry.Attributes qualified as OA
 import Pkg.DeriveUtils (AesonText (..), UUIDId (..), unAesonTextMaybe)
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Metrics qualified as Metrics
-import Pkg.Sampling qualified as Sampling
-import Pkg.SchemaLearning.Catalog qualified as Catalog
-import Pkg.SchemaLearning.Hot qualified as SchemaHot
+import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude hiding (ask)
-import Relude.Extra.Tuple (toSnd, traverseToSnd)
+import Relude.Extra.Tuple (fmapToFst, toSnd, traverseToSnd)
 import System.Clock (TimeSpec (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
@@ -108,8 +109,9 @@ import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, replaceAllFormats
 
 
 processMessages
-  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time :> es, Tracing :> es)
-  => [(Text, ByteString)]
+  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time :> es, Tracing :> es)
+  => [(Text, ByteString, Maybe Text)]
+  -- ^ (ack id, body, the message's @x-api-key@ attribute)
   -> HM.HashMap Text Text
   -> Eff es (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
 processMessages [] _ = pure (Right ([], []))
@@ -118,35 +120,45 @@ processMessages msgs attrs =
     appCtx <- Eff.ask @AuthContext
     (rAckIds, poison, mWrite) <- Metrics.timed Metrics.ingestDecodeHist [] do
       let decoded =
-            [ (ackId, msg, AE.eitherDecodeStrict (BS.filter (/= 0) msg))
-            | (ackId, msg) <- msgs
+            [ (ackId, msg, apiKey, AE.eitherDecodeStrict (BS.filter (/= 0) msg))
+            | (ackId, msg, apiKey) <- msgs
             ]
-          rMsgs = [(ackId, msg, m) | (ackId, msg, Right m) <- decoded]
-          poison = [(ackId, msg, toText err) | (ackId, msg, Left err) <- decoded]
+          rMsgs = [(ackId, msg, apiKey, m) | (ackId, msg, apiKey, Right m) <- decoded]
+          poison = [(ackId, msg, toText err) | (ackId, msg, _, Left err) <- decoded]
       forM_ poison \(ackId, msg, err) ->
         Log.logAttention "Error parsing json msgs" (AE.object ["AckId" AE..= ackId, "Error" AE..= err, "OriginalMsg" AE..= decodeUtf8 @Text msg])
       if null rMsgs
         then pure ([], poison, Nothing)
         else do
-          projectCaches <-
-            fetchIngestCaches (ordNub $ (\(_, _, m) -> UUIDId m.projectId) <$> rMsgs)
+          -- The body names the project, so only live projects take it: unknown, deleted and
+          -- deactivated ids are dropped here rather than written as a tenant of their own.
+          projects <- HM.fromList . fmapToFst (.id) <$> mapMaybeM Projects.activeProjectById (ordNub $ (\(_, _, _, m) -> UUIDId m.projectId) <$> rMsgs)
+          Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projects]) []
+          -- ...and only with that project's key when the message carries one, or when the project requires one.
+          keyPids <- HM.fromList <$> traverse (traverseToSnd ProjectApiKeys.getProjectIdByApiKey) (ordNub [k | (_, _, Just k, _) <- rMsgs])
+          let live = [(ackId, raw, apiKey, pid, m) | (ackId, raw, apiKey, m) <- rMsgs, let pid = UUIDId m.projectId, HM.member pid projects]
+              keyOf k pid = HM.lookup k keyPids == Just (Just pid)
+              requiresKey pid = any (.requireBoundPubsub) (HM.lookup pid projects)
+              mismatched = [pid | (_, _, Just k, pid, _) <- live, not (keyOf k pid)]
+              (refused, unbound) = L.partition requiresKey [pid | (_, _, Nothing, pid, _) <- live]
+              accepted = [(ackId, raw, pid, m) | (ackId, raw, apiKey, pid, m) <- live, maybe (not $ requiresKey pid) (`keyOf` pid) apiKey]
+          Metrics.count Metrics.pubsubCredentialMismatch (length mismatched) []
+          for_ [(False, unbound), (True, refused)] \(r, ps) -> Metrics.count Metrics.pubsubUnbound (length ps) [("refused", OA.toAttribute r)]
+          unless (null mismatched && null refused)
+            $ Log.logAttention "Pub/Sub messages dropped: missing or foreign API key" (AE.object ["mismatched_projects" AE..= ordNub mismatched, "unbound_refused_projects" AE..= ordNub refused])
+          projectCaches <- fetchIngestCaches (ordNub [pid | (_, _, pid, _) <- accepted])
 
           -- Track (ackId, raw) alongside each emitted span so we can map any
           -- per-row write poison back to the source message for DLQ routing.
-          paired <- forM rMsgs \(ackId, raw, msg) -> runMaybeT do
-            let pid = UUIDId msg.projectId
-                !msgSize = fromIntegral (BS.length raw)
-            guard $ HM.member pid projectCaches
-            let (spanId, trId) = requestEventIds msg
-            pure $! (ackId, raw, convertRequestMessageToSpan msg msgSize (spanId, trId))
+          let paired = [(ackId, raw, convertRequestMessageToSpan m (fromIntegral (BS.length raw)) (requestEventIds m)) | (ackId, raw, _, m) <- accepted]
 
-          pure (map (\(a, _, _) -> a) rMsgs, poison, Just (projectCaches, V.fromList (catMaybes paired)))
+          pure (map (\(a, _, _, _) -> a) rMsgs, poison, Just (projectCaches, V.fromList paired))
 
     writeRes <- case mWrite of
       Nothing -> pure (Right ())
       Just (projectCaches, paired) ->
         Metrics.timed Metrics.ingestWriteHist []
-          . Telemetry.insertAndHandOff appCtx.hasqlTimefusionUsesPgTypes (Telemetry.writeTargetFor appCtx.env Nothing) appCtx.extractionWorker projectCaches
+          . Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker projectCaches
           . stampHashesAtIngest projectCaches
           =<< sampleSpans projectCaches (V.map (\(_, _, s) -> s) paired)
 
@@ -155,13 +167,13 @@ processMessages msgs attrs =
     pure $ writeRes $> (rAckIds, poison)
 
 
--- | A capped project at the hard cap of its daily budget ('Sampling.hardCap') by the hourly
+-- | A capped project at the hard cap of its daily budget ('IngestBudget.hardCap') by the hourly
 -- meter: the OTLP edge rejects its exports outright. Sampling also checks its own counters.
 overFreeTierQuota :: Projects.ProjectCache -> Bool
-overFreeTierQuota cache = any ((cache.row.dailyUsage >=) . Sampling.hardCap) cache.dailyLimit
+overFreeTierQuota cache = any ((cache.row.dailyUsage >=) . IngestBudget.hardCap) cache.dailyLimit
 
 
--- | Keep a capped project's share of the batch ("Pkg.Sampling") and record what it saw; records
+-- | Keep a capped project's share of the batch ("Pkg.IngestBudget") and record what it saw; records
 -- of uncapped or unknown projects pass through. Records sharing a key share a verdict: a key
 -- with any error in the batch is judged at the error rate, so a trace stays whole within a
 -- batch (one split across batches can be judged at two rates). A sampled
@@ -181,14 +193,14 @@ sampleCapped projectOf isError keyOf stamp caches records
       now <- currentTime
       tallies <- Projects.samplingTallies now (V.fromList $ HM.keys capped)
       -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
-      let rateOf = HM.fromList [(pid.toText, (pid, Sampling.rates now budget cache.row.dailyUsage (tally pid False, tally pid True))) | (pid, (cache, budget)) <- HM.toList capped]
+      let rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (tally pid False, tally pid True))) | (pid, (cache, budget)) <- HM.toList capped]
           tally pid err = HM.findWithDefault def (pid, err) tallies
           errorKeys = HashSet.fromList [keyOf r | r <- V.toList records, HM.member (projectOf r) rateOf, isError r]
           judge r = case HM.lookup (projectOf r) rateOf of
             Nothing -> (Just r, Nothing)
             Just (pid, (pEvents, pErrors)) ->
               let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
-                  keep = Sampling.keeps p (keyOf r)
+                  keep = IngestBudget.keeps p (keyOf r)
                in (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep))))
           judged = V.map judge records
           counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList judged)
@@ -389,7 +401,7 @@ processSpanToEntities canonicalTemplates projectId otelSpan =
 
       -- knownHashes is the same set, built once per batch. The vector scan this replaces
       -- ran per span, over a catalog that reaches 7k entries on a busy project.
-      !isNewEndpoint = isHttpSpan && not (HashSet.member endpointHash canonicalTemplates.knownHashes) && statusCode /= 404
+      !isNewEndpoint = isHttpSpan && not (HashSet.member endpointHash canonicalTemplates.knownHashes) && statusCode /= 404 && not (otelSpan.kind == Just "client" && isThirdPartyBrowserCall (Telemetry.atMapText "page.url" (Just attributes)) host)
 
       endpoint dumpId =
         if not isNewEndpoint
@@ -418,6 +430,26 @@ processSpanToEntities canonicalTemplates projectId otelSpan =
       , if isHttpSpan then Just urlPath else Nothing
       , guard (pathSource == DeclaredByRouter && isNewEndpoint) $> endpointHash
       )
+
+
+-- | A browser request to a site other than the page's own — consent banners, ad pixels, CDNs —
+-- calls a third party's API, not the project's: 116 of a week's 268 "new endpoint" issues on
+-- Monoscope's own RUM were cookielaw, reddit and bing hosts. Sites compare by registrable
+-- domain, so an app calling its own api.* subdomain still discovers endpoints.
+--
+-- >>> isThirdPartyBrowserCall (Just "https://app.monoscope.tech/p/1?x=2") "cdn.cookielaw.org"
+-- True
+-- >>> map (isThirdPartyBrowserCall (Just "https://app.monoscope.tech/x")) ["api.monoscope.tech", "app.monoscope.tech:443", "monoscope.tech"]
+-- [False,False,False]
+-- >>> map (isThirdPartyBrowserCall (Just "http://shop.example.co.uk/")) ["api.example.co.uk", "other.co.uk"]
+-- [False,True]
+-- >>> isThirdPartyBrowserCall Nothing "cdn.cookielaw.org"
+-- False
+isThirdPartyBrowserCall :: Maybe Text -> Text -> Bool
+isThirdPartyBrowserCall pageUrl host = maybe False ((/= site host) . site) pageHost
+  where
+    pageHost = toText . uriRegName <$> (uriAuthority =<< parseURI . toString =<< pageUrl)
+    site h = let d = T.toLower (T.takeWhile (/= ':') h) in fromMaybe d (ServiceGraph.registrableDomain d)
 
 
 -- | Stamp each record's hashes (endpoint identity + error fingerprints) before the
@@ -461,14 +493,14 @@ stampHashesAtIngest caches spans = V.map stamp spans
     templatesByPid = mkBatchPathClassifiers caches spans
 
 
--- | Build a 'SchemaHot.ObservationInput' for the schema-learning catalog.
+-- | Build a 'SchemaLearning.ObservationInput' for the schema-learning catalog.
 -- Covers HTTP and non-HTTP spans uniformly; the keying tuple distinguishes
 -- them. Walks @attributes ∪ resource ∪ body ∪ events@ with redaction
 -- applied so PII never enters the catalog.
 extractObservation
   :: PathClassifier
   -> OtelLogsAndSpans
-  -> SchemaHot.ObservationInput
+  -> SchemaLearning.ObservationInput
 extractObservation canonicalTemplates otelSpan =
   let !projectIdText = otelSpan.project_id
       !attrMap = maybeToMonoid (unAesonTextMaybe otelSpan.attributes)
@@ -490,17 +522,17 @@ extractObservation canonicalTemplates otelSpan =
       -- HTTP spans key on the endpoint hash; everything else on service|name|kind.
       !(keyKind, keyHash) =
         if isHttpSpan
-          then (Catalog.HttpEndpoint, Endpoints.hashEndpoint projectIdText host method canonicalPath)
-          else (Catalog.SpanIdentity, toXXHash $ T.intercalate "|" (projectIdText : map (fromMaybe "") [service, spanName, spanKind]))
+          then (SchemaLearning.HttpEndpoint, Endpoints.hashEndpoint projectIdText host method canonicalPath)
+          else (SchemaLearning.SpanIdentity, toXXHash $ T.intercalate "|" (projectIdText : map (fromMaybe "") [service, spanName, spanKind]))
       !scope =
-        Catalog.Scope
-          { Catalog.service = service
-          , Catalog.spanName = spanName
-          , Catalog.kind = spanKind
-          , Catalog.host = guard isHttpSpan >> guarded (not . T.null) host
-          , Catalog.method = method <$ guard isHttpSpan
-          , Catalog.urlPath = canonicalPath <$ guard isHttpSpan
-          , Catalog.statusCodes = if isHttpSpan && statusCode > 0 then V.singleton statusCode else V.empty
+        SchemaLearning.Scope
+          { SchemaLearning.service = service
+          , SchemaLearning.spanName = spanName
+          , SchemaLearning.kind = spanKind
+          , SchemaLearning.host = guard isHttpSpan >> guarded (not . T.null) host
+          , SchemaLearning.method = method <$ guard isHttpSpan
+          , SchemaLearning.urlPath = canonicalPath <$ guard isHttpSpan
+          , SchemaLearning.statusCodes = if isHttpSpan && statusCode > 0 then V.singleton statusCode else V.empty
           }
 
       -- Walk every section of the span. For HTTP we keep the legacy
@@ -542,10 +574,10 @@ extractObservation canonicalTemplates otelSpan =
       -- in the top attribute bag, not in any sub-bucket).
       walkThunk () =
         let commonWalk =
-              [ tagWalk Catalog.FCAttribute (valueToFields $ redacted $ nestObject attrValue)
-              , tagWalk Catalog.FCResource (valueToFields $ redacted $ nestObject (AE.Object $ AEKM.fromMapText resMap))
-              , tagWalk Catalog.FCEvent (valueToFields $ redacted eventsValue)
-              , tagWalk Catalog.FCTopLevel (valueToFields topLevelValue)
+              [ tagWalk SchemaLearning.FCAttribute (valueToFields $ redacted $ nestObject attrValue)
+              , tagWalk SchemaLearning.FCResource (valueToFields $ redacted $ nestObject (AE.Object $ AEKM.fromMapText resMap))
+              , tagWalk SchemaLearning.FCEvent (valueToFields $ redacted eventsValue)
+              , tagWalk SchemaLearning.FCTopLevel (valueToFields topLevelValue)
               ]
             orEmpty = fromMaybe AE.emptyObject
             bodyPart k = fromMaybe AE.Null $ bodyValue ^? key k
@@ -553,15 +585,15 @@ extractObservation canonicalTemplates otelSpan =
               $ commonWalk
               <> if isHttpSpan
                 then
-                  [ tagWalk Catalog.FCPathParam (valueToFields $ redacted $ orEmpty $ attrValue ^? key "http" . key "request" . key "path_params")
-                  , tagWalk Catalog.FCQueryParam (valueToFields $ redacted $ orEmpty $ attrValue ^? key "http" . key "request" . key "query_params")
-                  , tagWalk Catalog.FCRequestHeader (valueToFields $ redacted $ orEmpty $ extractHeadersV "http.request.headers" attrValue)
-                  , tagWalk Catalog.FCResponseHeader (valueToFields $ redacted $ orEmpty $ extractHeadersV "http.response.headers" attrValue)
-                  , tagWalk Catalog.FCRequestBody (valueToFields $ redacted $ bodyPart "request_body")
-                  , tagWalk Catalog.FCResponseBody (valueToFields $ redacted $ bodyPart "response_body")
+                  [ tagWalk SchemaLearning.FCPathParam (valueToFields $ redacted $ orEmpty $ attrValue ^? key "http" . key "request" . key "path_params")
+                  , tagWalk SchemaLearning.FCQueryParam (valueToFields $ redacted $ orEmpty $ attrValue ^? key "http" . key "request" . key "query_params")
+                  , tagWalk SchemaLearning.FCRequestHeader (valueToFields $ redacted $ orEmpty $ extractHeadersV "http.request.headers" attrValue)
+                  , tagWalk SchemaLearning.FCResponseHeader (valueToFields $ redacted $ orEmpty $ extractHeadersV "http.response.headers" attrValue)
+                  , tagWalk SchemaLearning.FCRequestBody (valueToFields $ redacted $ bodyPart "request_body")
+                  , tagWalk SchemaLearning.FCResponseBody (valueToFields $ redacted $ bodyPart "response_body")
                   ]
-                else [tagWalk Catalog.FCRequestBody (valueToFields $ redacted bodyValue)]
-   in SchemaHot.ObservationInput{keyKind, keyHash, scope, walk = walkThunk, timestamp = otelSpan.timestamp}
+                else [tagWalk SchemaLearning.FCRequestBody (valueToFields $ redacted bodyValue)]
+   in SchemaLearning.ObservationInput{keyKind, keyHash, scope, walk = walkThunk, timestamp = otelSpan.timestamp}
   where
     extractHeadersV :: Text -> AE.Value -> Maybe AE.Value
     extractHeadersV prefix obj = do
@@ -573,9 +605,9 @@ extractObservation canonicalTemplates otelSpan =
     -- field category. Format hint computation here is what costs us the
     -- regex sweep — only invoked on the slow-path full walk.
     tagWalk
-      :: Catalog.FieldCategoryEnum
+      :: SchemaLearning.FieldCategoryEnum
       -> V.Vector (Text, V.Vector AE.Value)
-      -> [(Text, V.Vector (AE.Value, Maybe Text), Catalog.FieldCategoryEnum)]
+      -> [(Text, V.Vector (AE.Value, Maybe Text), SchemaLearning.FieldCategoryEnum)]
     tagWalk cat fields0 = [(path, V.map (toSnd \case AE.String s -> valueToFormatStr s; _ -> Nothing) vs, cat) | (path, vs) <- V.toList fields0]
 
 
@@ -663,29 +695,6 @@ createSpanAttributes rm =
     headersObj =
       let extractHeaders prefix = maybe (AE.object []) (nestedJsonFromDotNotation . map (first ((prefix <>) . AEK.toText)) . AEKM.toList) . (^? _Object)
        in extractHeaders "http.request.headers." rm.requestHeaders `lodashMerge` extractHeaders "http.response.headers." rm.responseHeaders
-
-
--- | The authority of an absolute URL, minus any port. Relative URLs have no authority,
--- so they yield @""@ rather than being mistaken for a host.
---
--- >>> hostFromRawUrl "https://api.test.com/v1/users?page=1"
--- "api.test.com"
---
--- The port is not part of the host, and neither is a trailing path:
--- >>> hostFromRawUrl "http://api.test.com:8443/v1"
--- "api.test.com"
--- >>> hostFromRawUrl "https://api.test.com"
--- "api.test.com"
---
--- No scheme means no authority to extract -- a path must never be read as a host:
--- >>> hostFromRawUrl "/api/v1/users"
--- ""
--- >>> hostFromRawUrl ""
--- ""
-hostFromRawUrl :: Text -> Text
-hostFromRawUrl url = case T.breakOn "://" url of
-  (_, rest) | not (T.null rest) -> T.takeWhile (\c -> c /= '/' && c /= ':') (T.drop 3 rest)
-  _ -> ""
 
 
 -- | The path of an absolute or relative URL, without query or fragment; empty means @/@.
@@ -909,6 +918,33 @@ commonFormatPatterns =
 
 
 -- | The generic mask for a value's format (@{uuid}@, @{YYYY-MM-DD}@, …), if any.
+--
+-- >>> map valueToFormatStr ["22/02/2022", "20-02-2022", "22.02.2022", "2023-10-14", "2023/10/14", "20231014"]
+-- [Just "{dd/mm/yyyy}",Just "{dd-mm-yyyy}",Just "{dd.mm.yyyy}",Just "{YYYY-MM-DD}",Just "{YYYY/MM/DD}",Just "{YYYYMMDD}"]
+-- >>> map valueToFormatStr ["Oct 14, 2023", "14-Oct-2023", "2023-10-14T10:29:38.64522Z", "2023-10-14 10:29:38"]
+-- [Just "{Mon DD, YYYY}",Just "{DD-Mon-YYYY}",Just "{YYYY-MM-DDThh:mm:ss.sTZD}",Just "{YYYY-MM-DD HH:MM:SS}"]
+-- >>> map valueToFormatStr ["15:30:45", "15:30:45.123", "3:30 PM", "Mon, 14 Oct 2023 10:30:00 +0000"]
+-- [Just "{HH:MM:SS}",Just "{HH:MM:SS.mmm}",Just "{H:MM AM/PM}",Just "{rfc2822}"]
+-- >>> map valueToFormatStr ["c73bcdcc-2669-4bf6-81d3-e4ae73fb11fd", "507f1f77bcf86cd799439011", "00000000-0000-0000-0000-000000000000", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", "g073bcdcc-2669-4bf6-81d3-e4ae73fb11fd"]
+-- [Just "{uuid}",Just "{uuid}",Just "{uuid}",Just "{uuid}",Nothing]
+-- >>> map valueToFormatStr ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "356a192b7913b04c54574d18c28d46e6395428ab", "5d41402abc4b2a76b9719d911017c592"]
+-- [Just "{sha256}",Just "{sha1}",Just "{md5}"]
+-- >>> map valueToFormatStr ["123", "200", "404", "500", "999", "0", "-42", "+123", "123.456", "-3.14159", "+1.23", "0xDEADBEEF"]
+-- [Just "{http_status}",Just "{http_status}",Just "{http_status}",Just "{http_status}",Just "{integer}",Just "{integer}",Nothing,Nothing,Just "{float}",Just "{float}",Just "{float}",Just "{hex}"]
+-- >>> map valueToFormatStr ["1634567890", "1634567890123", "2234567890", "1e10", "NaN", "Infinity"]
+-- [Just "{epoch_s}",Just "{epoch_ms}",Just "{integer}",Nothing,Nothing,Nothing]
+-- >>> map valueToFormatStr ["192.168.1.1", "0.0.0.0", "255.255.255.255", "256.1.1.1", "1.1.1.1.1", "192.168.1.0/24", "192.168.0.1/33", "2001:0db8:85a3:0000:0000:8a2e:0370:7334", "::1", "00:1B:44:11:3A:B7"]
+-- [Just "{ipv4}",Just "{ipv4}",Just "{ipv4}",Nothing,Nothing,Just "{cidr}",Nothing,Just "{ipv6}",Nothing,Just "{mac}"]
+-- >>> map valueToFormatStr [":8080", "user+tag@example.com", "@example.com", "https://example.com", "http://localhost:3000", "api.example.com"]
+-- [Just "{port}",Just "{email}",Nothing,Just "{url}",Nothing,Just "{hostname}"]
+-- >>> map valueToFormatStr ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "dGVzdCBiYXNlNjQgZW5jb2Rpbmc="]
+-- [Just "{jwt}",Just "{base64}"]
+-- >>> map valueToFormatStr ["/usr/local/bin/script.sh", "C:\\Program Files\\test.exe", "/path with spaces/", "pid:12345", "tid:67890", "Thread-42", "session_abc123def456"]
+-- [Just "{file_path}",Just "{file_path}",Nothing,Just "{pid}",Just "{tid}",Just "{thread}",Just "{session_id}"]
+-- >>> map valueToFormatStr ["4111111111111111", "1111111111111111", "GB82WEST12345698765432", "123-45-6789", "+1 (555) 123-4567", "plain text", ""]
+-- [Just "{credit_card}",Just "{hex_id}",Just "{iban}",Just "{ssn}",Just "{phone}",Nothing,Nothing]
+-- >>> map valueToFormatStr ["00/00/0000", "32/13/2023", "29/02/2020", "12345678"]
+-- [Nothing,Nothing,Just "{dd/mm/yyyy}",Just "{YYYYMMDD}"]
 valueToFormatStr :: Text -> Maybe Text
 valueToFormatStr val = snd <$> find (\(regex, _) -> TDFA.matchTest (reRegex regex) chars) commonFormatPatterns
   where

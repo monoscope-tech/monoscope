@@ -1,6 +1,8 @@
 module Pages.GitSync (
   gitWebhookPostH,
-  gitSyncSettingsView,
+  GitSyncSettings (..),
+  GitSyncFailure (..),
+  GitSyncRemoval (..),
   repositoryDashboardGetH,
   repositoryDashboardPostH,
   RepositoryDashboardGet (..),
@@ -23,10 +25,17 @@ module Pages.GitSync (
   githubAppCallbackH,
   githubAppReposH,
   githubAppSelectRepoH,
+  GitHubConnect (..),
+  ConnectFailure (..),
+  SelectRejection (..),
+  SyncPanels (..),
 ) where
 
 import BackgroundJobs qualified
+import Control.Lens ((^?))
+import Control.Monad.Trans.Except (withExceptT)
 import Data.Aeson qualified as AE
+import Data.Aeson.Lens (key, _Integer, _String)
 import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.UUID qualified as UUID
@@ -35,8 +44,8 @@ import Data.Text qualified as T
 import Effectful.Error.Static (throwError)
 import Effectful.Reader.Static (ask)
 import Lucid
-import Lucid.Htmx (hxIndicator_, hxPost_, hxSelect_, hxSwap_, hxTarget_)
-import Models.Projects.DashboardTemplates (getDashboardTemplates, loadDashboardFromVM)
+import Lucid.Htmx (hxIndicator_, hxPost_, hxSwap_, hxTarget_)
+import Models.Projects.DashboardTemplates (askTemplates, loadDashboardFromVM, templateList, updateSchema)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
@@ -45,19 +54,23 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import OpenTelemetry.Attributes qualified as Otel
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx)
-import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), colorChip_, connectionBadge_, copyButton_, copyField_, disclosure_, formField_, formSelectField_, headerRow_, sectionLabel_)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
+import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), callout_, colorChip_, connectionBadge_, copyButton_, copyField_, disclosure_, formField_, formSelectField_, headerRow_, morphPostAttrs_, sectionLabel_, submitBtn_)
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
+import Pkg.ImpactReview qualified as ImpactReview
 import Pkg.Metrics qualified as Metrics
 import Relude hiding (ask)
 import Servant (ServerError (..), err401, err403, err404, err503)
 import System.Config qualified as Config
 import System.Logging qualified as Log
-import System.Types (ATAuthCtx, ATBaseCtx, RespHeaders, addErrorToast, addRespHeaders, addSuccessToast, redirectCS)
-import Utils (LoadingSize (..), faSprite_, htmxIndicator_, renderMarkdown)
+import System.Tracing qualified as Tracing
+import System.Types (ATAuthCtx, ATBaseCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, act, addErrorToast, addRespHeaders, addSuccessToast, done, redirectCS)
+import Utils (LoadingSize (..), faSprite_, hostPath, htmxIndicator_, renderMarkdown)
+import Web.ApiTypes (readOnlyMessage)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (parseUrlPiece)
+import Web.Links (CookieProtectedRoutes (..), ProjectsRoutes' (..), urls)
 
 
 data GitSyncForm = GitSyncForm
@@ -80,26 +93,52 @@ data GitSyncForm = GitSyncForm
 -- | An inbound push from any host. The order is security-relevant: parse /only/ the repository
 -- name, find its row, verify the signature, and only then queue a job. Queueing before
 -- 'Git.verifyWebhook' returns is how a forged body gets to enqueue work.
-gitWebhookPostH :: Git.GitHost -> Git.WebhookReq -> ATBaseCtx AE.Value
-gitWebhookPostH Git.GitHub req | req.event == Just "pull_request" = do
+-- Each GitHub delivery is one @github.webhook@ span naming what arrived and what became of it, so
+-- "did GitHub reach us for this PR" is a query over our own telemetry.
+gitWebhookPostH :: Git.GitHost -> Maybe Text -> Git.WebhookReq -> ATBaseCtx AE.Value
+gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_request", "issue_comment" :: Text] = Tracing.withSpan "github.webhook" deliveryAttrs \sp -> do
   ctx <- ask @Config.AuthContext
   let secret = ctx.config.githubAppWebhookSecret
+      outcome o = Tracing.addAttribute sp "monoscope.webhook.outcome" (Otel.toAttribute (o :: Text))
+      status s = AE.object ["status" AE..= (s :: Text)]
   if T.null secret
-    then throwError err503{errBody = "GitHub App webhook secret is not configured"}
+    then outcome "secret_missing" >> throwError err503{errBody = "GitHub App webhook secret is not configured"}
     else case Git.verifyWebhook Git.GitHub (Just secret) req of
-      Left _ -> throwError err401{errBody = "Invalid GitHub signature"}
-      Right () -> case ImpactReviews.decodeEvent req.body of
-        Left err -> AE.object ["status" AE..= ("ignored" :: Text)] <$ Log.logInfo "Ignoring GitHub PR event" err
-        Right event -> ImpactReviews.receiveEvent event $> AE.object ["status" AE..= ("ok" :: Text)]
-gitWebhookPostH host req = case Git.parseWebhookRepo host req.body of
-  Nothing -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
+      Left _ -> outcome "signature_invalid" >> throwError err401{errBody = "Invalid GitHub signature"}
+      Right ()
+        | req.event == Just "issue_comment" -> case ImpactReviews.decodeComment req.body of
+            Left err -> status "ignored" <$ (outcome "ignored" >> Log.logTrace "Ignoring GitHub comment" err)
+            Right request ->
+              ImpactReview.requestReview request >>= \case
+                Left err -> status "error" <$ (outcome "request_failed" >> Log.logAttention "PR review request was not queued" (request.owner, request.repo, request.number, err))
+                Right () -> status "ok" <$ outcome "review_requested"
+        | otherwise -> case ImpactReviews.decodeEvent req.body of
+            Left err -> status "ignored" <$ (outcome "ignored" >> Log.logInfo "Ignoring GitHub PR event" err)
+            Right event -> ImpactReviews.receiveEvent Nothing event >>= \reception -> status "ok" <$ outcome (show reception)
+  where
+    attr :: Otel.ToAttribute a => Text -> Maybe a -> Maybe (Text, Otel.Attribute)
+    attr k = fmap ((k,) . Otel.toAttribute)
+    number path = fromInteger @Int64 <$> req.body ^? path . _Integer
+    deliveryAttrs =
+      catMaybes
+        [ attr "github.delivery_id" delivery
+        , attr "github.event" req.event
+        , attr "github.action" $ req.body ^? key "action" . _String
+        , attr "vcs.repository.name" $ T.toLower <$> req.body ^? key "repository" . key "full_name" . _String
+        , attr "github.installation.id" $ number (key "installation" . key "id")
+        , attr "vcs.change.id" $ number (key "pull_request" . key "number") <|> number (key "issue" . key "number")
+        ]
+gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
+  Nothing
+    | not (Git.isPushEvent host req.event) -> pure $ statusResp "ignored"
+    | otherwise -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
   Just fullName -> do
     let (ownerName, repoName) = Git.splitFullName fullName
     syncs <- GitSync.getGitSyncsByRepo host ownerName repoName
     outcomes <- forM syncs \sync -> case Git.verifyWebhook host sync.webhookSecret req of
       Left err -> do
         Metrics.bump Metrics.gitWebhookRejections [("host", Otel.toAttribute $ Git.hostSlug host), ("reason", Otel.toAttribute $ rejectionReason err)]
-        Log.logAttention "Git webhook signature validation failed" (Git.hostSlug host, fullName, err)
+        Log.logAttention "Git webhook signature validation failed" (Git.hostSlug host, fullName, Git.webhookRejectionMessage err)
         pure $ Left err
       Right () -> do
         when (isNothing sync.webhookSecret) $ Log.logWarn "Git webhook accepted without a secret to verify against" (Git.hostSlug host, fullName)
@@ -111,26 +150,27 @@ gitWebhookPostH host req = case Git.parseWebhookRepo host req.body of
         pure $ Right ()
     pure $ case partitionEithers outcomes of
       (_, _ : _) -> statusResp $ bool "ignored" "ok" (Git.isPushEvent host req.event)
-      (err : _, []) -> errResp err
+      (err : _, []) -> errResp $ Git.webhookRejectionMessage err
       ([], []) -> statusResp "ignored"
   where
     statusResp :: Text -> AE.Value
     statusResp s = AE.object ["status" AE..= s]
     errResp :: Text -> AE.Value
     errResp msg = AE.object ["status" AE..= ("error" :: Text), "message" AE..= msg]
-    -- Collapse a verification failure into one of a handful of labels: this becomes a metric
-    -- dimension, and 'Git.verifyWebhook' can only fail in these ways.
-    rejectionReason :: Text -> Text
-    rejectionReason err
-      | "not provided" `T.isInfixOf` err = "missing"
-      | "base64" `T.isInfixOf` err = "malformed_secret"
-      | otherwise = "invalid"
+    -- A metric dimension, so a handful of labels rather than one per rejection.
+    rejectionReason :: Git.WebhookRejection -> Text
+    rejectionReason = \case
+      Git.SignatureMissing -> "missing"
+      Git.WebhookIdMissing -> "missing"
+      Git.TimestampMissing -> "missing"
+      Git.MalformedSecret -> "malformed_secret"
+      Git.SignatureMismatch -> "invalid"
 
 
 -- | Connect or update the config-sync repository. The connection is vetted before anything is
 -- written — storing first and discovering a bad origin on the next background job would leave a
 -- row that looks connected and never syncs.
-gitSyncSettingsPostH :: Projects.ProjectId -> GitSyncForm -> ATAuthCtx (RespHeaders (Html ()))
+gitSyncSettingsPostH :: Projects.ProjectId -> GitSyncForm -> ATAuthCtx (ActionResult Git.GitConnError GitSyncSettings)
 gitSyncSettingsPostH pid submitted = do
   requireGitWrite pid
   syncs <- GitSync.getGitSyncs pid
@@ -141,126 +181,163 @@ gitSyncSettingsPostH pid submitted = do
   saveGitSyncH pid (matched <|> legacy) form
 
 
-gitSyncSettingsUpdateH :: Projects.ProjectId -> GitSync.GitHubSyncId -> GitSyncForm -> ATAuthCtx (RespHeaders (Html ()))
+gitSyncSettingsUpdateH :: Projects.ProjectId -> GitSync.GitHubSyncId -> GitSyncForm -> ATAuthCtx (ActionResult Git.GitConnError GitSyncSettings)
 gitSyncSettingsUpdateH pid sid form = do
   requireGitWrite pid
   sync <- GitSync.getGitSyncById pid sid >>= maybe (throwError err404) pure
   saveGitSyncH pid (Just sync) form{owner = sync.owner, repo = sync.repo, host = Just sync.host, apiBase = sync.apiBase}
 
 
-saveGitSyncH :: Projects.ProjectId -> Maybe GitSync.GitHubSync -> GitSyncForm -> ATAuthCtx (RespHeaders (Html ()))
-saveGitSyncH pid existingM form = do
+-- | Why a connection was not saved: the form cannot describe one, so no host was asked.
+instance Refusal Git.GitConnError where
+  refusalMessage = Git.gitConnErrorMessage
+
+
+saveGitSyncH :: Projects.ProjectId -> Maybe GitSync.GitHubSync -> GitSyncForm -> ATAuthCtx (ActionResult Git.GitConnError GitSyncSettings)
+saveGitSyncH pid existingM form = act do
   ctx <- ask @Config.AuthContext
   let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
       host = fromMaybe Git.GitHub form.host
+      validation = case existingM of
+        Nothing -> void $ Git.mkGitConn ctx.tenantManager host form.apiBase form.accessToken
+        Just _ -> bimap Git.BadEndpoint (const ()) $ Git.validateOrigin host form.apiBase
   -- The host/origin pair is vetted on its own: an update that keeps the stored token has no
   -- token to build a connection with, and 'Git.validateOrigin' is the half of the check that
   -- never needed one.
-  case Git.validateOrigin host form.apiBase of
-    Left err -> do
-      addErrorToast ("Could not connect to " <> Git.hostLabel host) (Just err)
-      addRespHeaders $ gitSyncSettingsView ctx.env.hostUrl pid existingM
-    Right _ -> do
-      -- Detecting the default branch needs a token, so a form that kept the stored one falls
-      -- back to "main" rather than asking the host with a credential it does not have.
-      branch <- case (T.null form.branch, Git.mkGitConn host form.apiBase form.accessToken) of
-        (False, _) -> pure form.branch
-        (True, Right conn) -> W.runHTTPWreq $ Git.defaultBranchOf conn (Git.RepoRef form.owner form.repo "HEAD")
-        -- No usable token, so nothing to ask the host with; "main" is what the field would
-        -- have defaulted to anyway.
-        (True, Left _) -> pure "main"
-      let apiBase = rightToMaybe . Git.normalizeOrigin =<< mfilter (not . T.null . T.strip) form.apiBase
-      syncM <- case existingM of
-        Nothing -> GitSync.insertGitHubSync encKey pid host apiBase form.owner form.repo branch (GitSync.PersonalToken form.accessToken) form.webhookSecret (fromMaybe "" form.pathPrefix)
-        -- An empty token box means "keep the stored one", not "clear it".
-        Just existing -> GitSync.updateGitHubSync encKey existing.id form.owner form.repo branch (guarded (not . T.null) form.accessToken) form.pathPrefix
-      whenJust syncM \sync -> do
-        when (maybe True (not . (.syncEnabled)) existingM) $ BackgroundJobs.enqueueJobs ctx [BackgroundJobs.GitSyncRepository pid sync.id]
-        unless (T.null form.accessToken)
-          $ void
-          $ GitSync.upsertGitHubCredential encKey pid sync.host sync.apiBase sync.owner Nothing (Just form.accessToken)
-      Log.logTrace (bool "Created git sync config" "Updated git sync config" (isJust existingM)) (pid, Git.hostSlug host, form.owner, form.repo)
-      addRespHeaders $ gitSyncSettingsView ctx.env.hostUrl pid syncM
+  forM validation \() -> do
+    -- Detecting the default branch needs a token, so a form that kept the stored one falls
+    -- back to "main" rather than asking the host with a credential it does not have.
+    branch <- case (T.null form.branch, Git.mkGitConn ctx.tenantManager host form.apiBase form.accessToken) of
+      (False, _) -> pure form.branch
+      (True, Right conn) -> W.runHTTPWreqVia ctx.httpManager $ Git.defaultBranchOf conn (Git.RepoRef form.owner form.repo "HEAD")
+      -- No usable token, so nothing to ask the host with; "main" is what the field would
+      -- have defaulted to anyway.
+      (True, Left _) -> pure "main"
+    let apiBase = rightToMaybe . Git.normalizeOrigin =<< mfilter (not . T.null . T.strip) form.apiBase
+    syncM <- case existingM of
+      Nothing -> GitSync.insertGitHubSync encKey pid host apiBase form.owner form.repo branch (GitSync.PersonalToken form.accessToken) form.webhookSecret (fromMaybe "" form.pathPrefix)
+      -- An empty token box means "keep the stored one", not "clear it".
+      Just existing -> GitSync.updateGitHubSync encKey existing.id form.owner form.repo branch (guarded (not . T.null) form.accessToken) form.pathPrefix
+    whenJust syncM \sync -> do
+      when (maybe True (not . (.syncEnabled)) existingM) $ BackgroundJobs.enqueueJobs ctx [BackgroundJobs.GitSyncRepository pid sync.id]
+      unless (T.null form.accessToken)
+        $ void
+        $ GitSync.upsertGitHubCredential encKey pid sync.host sync.apiBase sync.owner Nothing (Just form.accessToken)
+    Log.logTrace (bool "Created git sync config" "Updated git sync config" (isJust existingM)) (pid, Git.hostSlug host, form.owner, form.repo)
+    pure $ GitSyncSettings ctx.config.hostUrl pid syncM Nothing
 
 
-gitSyncSettingsDeleteH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Html ()))
+-- | What disconnecting answered with. 'ChooseRepository' sends a project with several
+-- connections to the list, since the id-less route cannot tell which one was meant.
+data GitSyncRemoval = Disconnected GitSync.GitHubSyncId | Kept GitSyncSettings | ChooseRepository Projects.ProjectId
+
+
+instance ToHtml GitSyncRemoval where
+  toHtml = \case
+    Disconnected sid -> div_ [id_ ("git-sync-" <> sid.toText), class_ "rounded-lg bg-fillWeak p-4 text-sm text-textWeak"] "Dashboard sync disconnected. Dashboards are retained as local dashboards."
+    Kept settings -> toHtml settings
+    ChooseRepository _ -> mempty
+  toHtmlRaw = toHtml
+
+
+instance Outcome GitSyncRemoval where
+  outcomeBody = toHtml
+  outcomeRedirect = \case
+    ChooseRepository pid -> Just $ urls.repositoriesGet pid Nothing Nothing
+    Disconnected _ -> Nothing
+    Kept _ -> Nothing
+
+
+gitSyncSettingsDeleteH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done GitSyncRemoval))
 gitSyncSettingsDeleteH pid = do
   requireGitWrite pid
   GitSync.getGitSyncs pid >>= \case
     [sync] -> gitSyncRepositoryDeleteH pid sync.id
     [] -> do
       ctx <- ask @Config.AuthContext
-      addRespHeaders $ gitSyncSettingsView ctx.env.hostUrl pid Nothing
-    _ -> do
-      addErrorToast "Choose a repository to disconnect" Nothing
-      redirectCS $ "/p/" <> pid.toText <> "/repositories"
-      addRespHeaders mempty
+      done $ Kept $ GitSyncSettings ctx.config.hostUrl pid Nothing Nothing
+    _ -> addErrorToast "Choose a repository to disconnect" Nothing >> done (ChooseRepository pid)
 
 
-gitSyncRepositoryDeleteH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Html ()))
+gitSyncRepositoryDeleteH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Done GitSyncRemoval))
 gitSyncRepositoryDeleteH pid sid = do
   requireGitWrite pid
   sync <- GitSync.getGitSyncById pid sid >>= maybe (throwError err404) pure
+  ctx <- ask @Config.AuthContext
   GitSync.deleteGitHubSync sid >>= \case
     Left GitSync.ConnectionMissing -> throwError err404
-    Left GitSync.SyncRunning -> do
-      ctx <- ask @Config.AuthContext
-      addRespHeaders $ gitSyncSettingsViewWithError (Just "A dashboard sync is running. Try disconnecting again when it finishes.") ctx.env.hostUrl pid (Just sync)
-    Right () -> addRespHeaders $ div_ [id_ ("git-sync-" <> sid.toText), class_ "rounded-lg bg-fillWeak p-4 text-sm text-textWeak"] "Dashboard sync disconnected. Dashboards are retained as local dashboards."
+    Left GitSync.SyncRunning -> done $ Kept $ GitSyncSettings ctx.config.hostUrl pid (Just sync) (Just SyncRunning)
+    Right () -> done $ Disconnected sid
 
 
-gitSyncRepositoryRetryH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Html ()))
+gitSyncRepositoryRetryH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Done GitSyncSettings))
 gitSyncRepositoryRetryH pid sid = do
   requireGitWrite pid
   sync <- GitSync.getGitSyncById pid sid >>= maybe (throwError err404) pure
   ctx <- ask @Config.AuthContext
-  if sync.syncEnabled
-    then do
-      job <- case maybe GitSync.ImportDashboards (.operation) sync.lastError of
-        GitSync.ImportDashboards -> pure $ Just $ BackgroundJobs.GitSyncRepository pid sid
-        GitSync.ExportDashboards -> pure $ Just $ BackgroundJobs.GitSyncPushRepository pid sid
+  job <-
+    if not sync.syncEnabled
+      then pure $ Left SyncPaused
+      else case maybe GitSync.ImportDashboards (.operation) sync.lastError of
+        GitSync.ImportDashboards -> pure $ Right $ BackgroundJobs.GitSyncRepository pid sid
+        GitSync.ExportDashboards -> pure $ Right $ BackgroundJobs.GitSyncPushRepository pid sid
         GitSync.ExportDashboard did -> do
           dashboard <- Dashboards.getDashboardByProjectId pid did
-          if maybe False ((== Just sid) . (.gitSyncId)) dashboard
-            then pure $ Just $ BackgroundJobs.GitSyncPushDashboard pid did.unUUIDId
-            else addErrorToast "Dashboard unavailable" (Just "This dashboard no longer belongs to this repository.") $> Nothing
-      whenJust job \retry -> do
-        BackgroundJobs.enqueueJobs ctx [retry]
-        addSuccessToast "Retry queued" (Just "The error stays visible until this operation succeeds.")
-    else addErrorToast "Sync is paused" (Just "Enable sync before retrying.")
-  addRespHeaders $ gitSyncSettingsView ctx.env.hostUrl pid (Just sync)
+          pure $ if maybe False ((== Just sid) . (.gitSyncId)) dashboard then Right (BackgroundJobs.GitSyncPushDashboard pid did.unUUIDId) else Left DashboardUnavailable
+  whenRight_ job \retry -> do
+    BackgroundJobs.enqueueJobs ctx [retry]
+    addSuccessToast "Retry queued" (Just "The error stays visible until this operation succeeds.")
+  done $ GitSyncSettings ctx.config.hostUrl pid (Just sync) (leftToMaybe job)
 
 
-gitSyncRepositoryPauseH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Html ()))
+gitSyncRepositoryPauseH :: Projects.ProjectId -> GitSync.GitHubSyncId -> ATAuthCtx (RespHeaders (Done GitSyncSettings))
 gitSyncRepositoryPauseH pid sid = do
   requireGitWrite pid
   sync <- GitSync.pauseGitSync pid sid >>= maybe (throwError err404) pure
   ctx <- ask @Config.AuthContext
-  addRespHeaders $ gitSyncSettingsView ctx.env.hostUrl pid (Just sync)
+  done $ GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing
 
 
 requireGitWrite :: Projects.ProjectId -> ATAuthCtx ()
-requireGitWrite = void . ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit
+requireGitWrite = void . ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit
 
 
-gitSyncSettingsView :: Text -> Projects.ProjectId -> Maybe GitSync.GitHubSync -> Html ()
-gitSyncSettingsView = gitSyncSettingsViewWithError Nothing
+-- | Why an action left a connection as it was; shown inside its panel.
+data GitSyncFailure = SyncRunning | SyncPaused | DashboardUnavailable
+  deriving stock (Eq, Show)
 
 
-gitSyncSettingsViewWithError :: Maybe Text -> Text -> Projects.ProjectId -> Maybe GitSync.GitHubSync -> Html ()
-gitSyncSettingsViewWithError failure hostUrl pid syncM =
+-- | One connection's settings panel, the morph target of every action on it.
+data GitSyncSettings = GitSyncSettings
+  { hostUrl :: Text
+  , projectId :: Projects.ProjectId
+  , sync :: Maybe GitSync.GitHubSync
+  , failure :: Maybe GitSyncFailure
+  }
+  deriving (Outcome) via Rendered GitSyncSettings
+
+
+instance ToHtml GitSyncSettings where
+  toHtml = toHtml . gitSyncSettingsView
+  toHtmlRaw = toHtml
+
+
+gitSyncSettingsView :: GitSyncSettings -> Html ()
+gitSyncSettingsView GitSyncSettings{hostUrl, projectId = pid, sync = syncM, failure} =
   div_ [id_ targetId, class_ "space-y-6"] do
-    whenJust failure $ p_ [role_ "alert", class_ "text-sm text-textWarning"] . toHtml
+    whenJust failure $ p_ [role_ "alert", class_ "text-sm text-textWarning"] . \case
+      SyncRunning -> "A dashboard sync is running. Try disconnecting again when it finishes."
+      SyncPaused -> "Sync is paused. Enable sync before retrying."
+      DashboardUnavailable -> "This dashboard no longer belongs to this repository."
     maybe notConnectedView connectedView syncM
   where
-    baseUrl = "/p/" <> pid.toText <> "/settings/git-sync"
-    actionUrl = baseUrl <> maybe "" (\s -> "/" <> s.id.toText) syncM
+    actionUrl = maybe (urls.gitSyncSettingsPost pid) (urls.gitSyncRepositoryUpdate pid . (.id)) syncM
     targetId = "git-sync-" <> maybe "new" (.id.toText) syncM
     notConnectedView :: Html ()
     notConnectedView = do
       div_ [class_ "space-y-3"] do
         p_ [class_ "text-sm text-textWeak"] "Install the GitHub App to sync dashboards with your repository. Webhooks are configured automatically."
-        a_ [href_ (baseUrl <> "/install"), class_ "btn btn-sm btn-primary gap-2"] do
+        a_ [href_ (urls.githubAppInstall pid Nothing), class_ "btn btn-sm btn-primary gap-2"] do
           faSprite_ "github" "regular" "w-3.5 h-3.5"
           "Install GitHub App"
 
@@ -268,7 +345,7 @@ gitSyncSettingsViewWithError failure hostUrl pid syncM =
       -- GitHub for anyone who cannot install an App.
       div_ [class_ "pt-6 border-t border-strokeWeak"] do
         disclosure_ [] "text-xs font-medium text-textWeak hover:text-textStrong" (toHtml $ "Or connect " <> T.intercalate ", " (map Git.hostLabel universe) <> " with a token")
-          $ form_ [class_ "pt-4 space-y-3", hxPost_ actionUrl, hxSwap_ "outerMorph", hxTarget_ ("#" <> targetId), hxIndicator_ ("#" <> targetId <> "-indicator")] do
+          $ form_ (class_ "pt-4 space-y-3" : morphPostAttrs_ actionUrl targetId (targetId <> "-indicator")) do
             div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] do
               -- Picking a host rewrites the token label and shows the server-URL field only for
               -- the hosts that can have one, so nobody is asked for a Bitbucket server address.
@@ -340,12 +417,12 @@ gitSyncSettingsViewWithError failure hostUrl pid syncM =
         case err.operation of
           GitSync.ImportDashboards -> p_ [class_ "text-xs text-textWeak"] "Some resource definitions could not be imported. Other changes still apply."
           GitSync.ExportDashboards -> p_ [class_ "text-xs text-textWeak"] "Configuration export failed. Retry to update this repository’s pull request."
-          GitSync.ExportDashboard did -> a_ [href_ ("/p/" <> pid.toText <> "/dashboards/" <> did.toText <> "/repository"), class_ "inline-flex min-h-6 items-center text-sm text-textBrand underline underline-offset-2"] "View the dashboard that failed to export"
-        when sync.syncEnabled $ button_ [type_ "button", term "hx-disable" "this", hxPost_ (actionUrl <> "/retry"), hxTarget_ ("#" <> targetId), hxSwap_ "outerMorph", hxIndicator_ ("#" <> targetId <> "-retry-indicator"), class_ "btn btn-sm btn-ghost gap-2"] do
+          GitSync.ExportDashboard did -> a_ [href_ (urls.dashboardRepositoryGet pid did), class_ "inline-flex min-h-6 items-center text-sm text-textBrand underline underline-offset-2"] "View the dashboard that failed to export"
+        when sync.syncEnabled $ button_ [type_ "button", term "hx-disable" "this", hxPost_ (urls.gitSyncRepositoryRetry pid sync.id), hxTarget_ ("#" <> targetId), hxSwap_ "outerMorph", hxIndicator_ ("#" <> targetId <> "-retry-indicator"), class_ "btn btn-sm btn-ghost gap-2"] do
           toHtml @Text $ case err.operation of GitSync.ImportDashboards -> "Retry import"; GitSync.ExportDashboard _ -> "Retry export"; GitSync.ExportDashboards -> "Retry export"
           htmxIndicator_ (targetId <> "-retry-indicator") LdXS
 
-      form_ [class_ "space-y-4", hxPost_ actionUrl, hxSwap_ "outerMorph", hxTarget_ ("#" <> targetId), hxIndicator_ ("#" <> targetId <> "-indicator")] do
+      form_ (class_ "space-y-4" : morphPostAttrs_ actionUrl targetId (targetId <> "-indicator")) do
         -- An App installation knows which repositories it reaches, so changing one is picking from
         -- that list; a PAT's scope cannot be enumerated, so those keep the text boxes.
         if isViaApp
@@ -370,15 +447,15 @@ gitSyncSettingsViewWithError failure hostUrl pid syncM =
           unless isViaApp $ p_ [class_ "text-xs text-textWeak"] "Add this to your repository for automatic syncing."
 
         div_ [class_ "flex flex-wrap items-center gap-2 pt-2"] do
-          button_ [class_ "btn btn-sm btn-primary gap-1", type_ "submit"] do
-            if sync.syncEnabled then "Save" else "Resume sync"
-            htmxIndicator_ (targetId <> "-indicator") LdXS
-          when sync.syncEnabled $ button_ [type_ "button", hxPost_ (actionUrl <> "/pause"), hxTarget_ ("#" <> targetId), hxSwap_ "outerMorph", hxIndicator_ ("#" <> targetId <> "-pause-indicator"), class_ "btn btn-sm btn-ghost gap-1"] do
+          submitBtn_ (targetId <> "-indicator") (if sync.syncEnabled then "Save" else "Resume sync")
+          when sync.syncEnabled $ button_ [type_ "button", hxPost_ (urls.gitSyncRepositoryPause pid sync.id), hxTarget_ ("#" <> targetId), hxSwap_ "outerMorph", hxIndicator_ ("#" <> targetId <> "-pause-indicator"), class_ "btn btn-sm btn-ghost gap-1"] do
             "Pause sync"
             htmxIndicator_ (targetId <> "-pause-indicator") LdXS
-      unless isViaApp $ details_ [class_ "pt-6 border-t border-strokeWeak"] do
-        summary_ [class_ "cursor-pointer text-sm font-medium text-textStrong"] "Webhook and dashboard file setup"
-        div_ [class_ "prose prose-sm max-w-none pt-4"] $ renderMarkdown $ setupInstructions sync.host webhookUrl
+      unless isViaApp
+        $ disclosure_ [class_ "pt-6 border-t border-strokeWeak"] "text-sm font-medium text-textStrong" "Webhook and dashboard file setup"
+        $ div_ [class_ "prose prose-sm max-w-none pt-4"]
+        $ renderMarkdown
+        $ setupInstructions sync.host webhookUrl
 
     -- Setup notes for a token connection, in the host's own vocabulary — the GitHub-only
     -- walkthrough this replaced sent GitLab, Gitea and Bitbucket users looking for settings that
@@ -467,8 +544,8 @@ repositoryDashboardPage pid rid = do
   ctx <- ask @Config.AuthContext
   repos <- maybe (pure Nothing) (liftIO . Cache.lookup ctx.repoListCache) repository.credentialId
   let branch = maybe "" (.defaultBranch) $ find ((== repository.owner <> "/" <> repository.repo) . (.fullName)) (fold repos)
-  permission <- ProjectMembers.getUserPermission pid session.user.id
-  pure $ PageCtx bw{pageTitle = "Configuration sync"} RepositoryDashboardGet{repository, sync, accounts, form = RepositoryDashboardForm repository.credentialId branch Nothing, hostUrl = ctx.config.hostUrl, permission, setupError = Nothing}
+  permission <- ProjectMembers.getSessionPermission pid session.user.id
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = repository.owner <> "/" <> repository.repo, pageTitleUrl = Just $ urls.repositoryGet pid rid, pageTitleSuffix = Just "Configuration sync", menuItem = Just "Repositories"} RepositoryDashboardGet{repository, sync, accounts, form = RepositoryDashboardForm repository.credentialId branch Nothing, hostUrl = ctx.config.hostUrl, permission, setupError = Nothing}
 
 
 repositoryDashboardGetH :: Projects.ProjectId -> GitSync.RepositoryId -> ATAuthCtx (RespHeaders (PageCtx RepositoryDashboardGet))
@@ -495,7 +572,7 @@ repositoryDashboardPostH pid rid form = do
           if T.null (T.strip form.branch)
             then do
               token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-              conn <- hoistEither $ GitSync.credentialConn account token
+              conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
               ExceptT $ first (const "Could not detect the default branch. Enter a branch or check this account’s repository access.") <$> Git.fetchDefaultBranch conn (Git.RepoRef page.content.repository.owner page.content.repository.repo "HEAD")
             else pure $ T.strip form.branch
         secret <-
@@ -512,14 +589,13 @@ repositoryDashboardPostH pid rid form = do
 
 
 instance ToHtml RepositoryDashboardGet where
-  toHtml page = section_ [class_ "mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-8 sm:py-8"] do
+  toHtml page = section_ [class_ "w-full min-w-0 space-y-6 p-4 sm:p-6"] do
     let repository = page.repository
-        base = "/p/" <> repository.projectId.toText <> "/repositories/" <> repository.id.toText
-    a_ [href_ base, class_ "text-sm text-textBrand hover:underline"] $ toHtml $ repository.owner <> "/" <> repository.repo
+        dashboardsUrl = urls.repositoryDashboardPost repository.projectId repository.id
     header_ [class_ "space-y-2"] do
       h1_ [class_ "text-xl font-semibold text-textStrong"] "Configuration sync"
       p_ [class_ "text-sm text-textWeak max-w-2xl"] "Keep dashboard and monitor definitions alongside code. Monoscope edits open or update one configuration PR; merged target-branch changes update Monoscope."
-    div_ [id_ "repository-dashboard-content", class_ "space-y-4"] do
+    div_ [id_ "repository-dashboard-content", class_ "space-y-4 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       whenJust page.setupError $ p_ [role_ "alert", class_ "text-sm text-textError"] . toHtml
       if not (maybe False (>= ProjectMembers.PEdit) page.permission)
         then do
@@ -532,15 +608,15 @@ instance ToHtml RepositoryDashboardGet where
               whenJust sync.lastError $ p_ [role_ "status", class_ "text-sm text-textError break-words"] . toHtml . (.message)
         else case page.sync of
           Just sync -> do
-            toHtml $ gitSyncSettingsView page.hostUrl repository.projectId (Just sync)
+            toHtml $ GitSyncSettings page.hostUrl repository.projectId (Just sync) Nothing
             when (isNothing sync.installationId) $ whenJust sync.webhookSecret \secret -> div_ [class_ "space-y-2 border-t border-strokeWeak pt-4"] do
               formField_ FieldSm def{inputId = Just "repository-webhook-secret", inputType = "password", value = secret, extraAttrs = [readonly_ "true"]} "Webhook secret" "webhookSecret" False Nothing
               toHtml $ copyButton_ "btn btn-xs btn-ghost gap-1" "w-3 h-3" "my @data-secret" [term "data-secret" secret]
               p_ [class_ "text-xs text-textWeak"] "Use this secret when adding the push webhook to your Git host."
           Nothing | null page.accounts -> do
             p_ [class_ "text-sm text-textWeak"] "Connect an account with access to this repository to enable configuration sync."
-            a_ [href_ ("/p/" <> repository.projectId.toText <> "/repositories/connect"), class_ "btn btn-sm btn-primary"] "Connect an account"
-          Nothing -> form_ [action_ (base <> "/dashboards"), method_ "post", hxPost_ (base <> "/dashboards"), hxTarget_ "#repository-dashboard-content", hxSelect_ "#repository-dashboard-content", hxSwap_ "outerMorph", hxIndicator_ "#repository-dashboard-indicator", class_ "space-y-4"] do
+            a_ [href_ (urls.repositoryConnectGet repository.projectId Nothing), class_ "btn btn-sm btn-primary"] "Connect an account"
+          Nothing -> form_ (class_ "space-y-4" : morphPostAttrs_ dashboardsUrl "repository-dashboard-content" "repository-dashboard-indicator") do
             formSelectField_ FieldSm "Repository account" "credentialId" True do
               option_ ([value_ "", disabled_ "disabled"] <> [selected_ "selected" | isNothing page.form.credentialId]) "Choose an account"
               forM_ page.accounts \account -> option_ ([value_ account.id.toText] <> [selected_ "selected" | Just account.id == page.form.credentialId]) $ toHtml account.account
@@ -548,9 +624,7 @@ instance ToHtml RepositoryDashboardGet where
               formField_ FieldSm def{value = page.form.branch, placeholder = "Leave blank to detect"} "Branch" "branch" False Nothing
               formField_ FieldSm def{value = fromMaybe "" page.form.pathPrefix, placeholder = "monoscope"} "Folder in repo" "pathPrefix" False Nothing
             p_ [class_ "text-xs text-textWeak"] "This folder contains dashboards/ and monitors/. Move existing resources into the repository folder to include them."
-            button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-2"] do
-              "Enable configuration sync"
-              htmxIndicator_ "repository-dashboard-indicator" LdXS
+            submitBtn_ "repository-dashboard-indicator" "Enable configuration sync"
   toHtmlRaw = toHtml
 
 
@@ -572,19 +646,20 @@ newtype DashboardRepositoryForm = DashboardRepositoryForm {repositoryId :: GitSy
 instance ToHtml DashboardRepositoryGet where
   toHtml page = section_ [class_ "mx-auto max-w-3xl space-y-6 px-4 py-6 sm:px-8 sm:py-8"] do
     let dash = page.dashboard
-        base = "/p/" <> dash.projectId.toText
-    a_ [href_ (base <> "/dashboards/" <> dash.id.toText), class_ "inline-flex items-center gap-2 text-sm text-textBrand hover:underline"] do
+        pid = dash.projectId
+    a_ [href_ (urls.dashboardsGet pid dash.id Nothing Nothing Nothing Nothing []), class_ "inline-flex items-center gap-2 text-sm text-textBrand hover:underline"] do
       faSprite_ "arrow-left" "regular" "h-3 w-3"
       "Back to dashboard"
     header_ [class_ "space-y-2"] do
       h1_ [class_ "text-xl font-semibold text-textStrong"] "Dashboard repository"
       p_ [class_ "text-sm text-textWeak break-words"] $ toHtml dash.title
     div_ [id_ "dashboard-repository-content", class_ "space-y-4"] do
-      whenJust page.assignmentError \err -> p_ [role_ "alert", class_ "rounded-lg bg-fillError-weak p-3 text-sm text-textError"] $ toHtml @Text case err of
+      whenJust page.assignmentError \err -> callout_ ErrorBadge Nothing $ p_ [role_ "alert"] $ toHtml @Text case err of
         GitSync.DashboardMissing -> "This dashboard is no longer available."
         GitSync.RepositoryMissing -> "That repository is no longer connected to this project. Choose another repository."
         GitSync.OwnedByRepository _ -> "This dashboard already belongs to another repository. Disconnect its dashboard sync before assigning it elsewhere."
         GitSync.FileOwnedByDashboard _ -> "Another dashboard already uses this file in the repository. Rename this dashboard or choose another folder before syncing."
+        GitSync.BuiltInReadOnly -> readOnlyMessage
       case dash.gitSyncId >>= \sid -> find ((== sid) . (.id)) page.repositories of
         Just repository -> div_ [class_ "rounded-xl border border-strokeWeak p-4 sm:p-5 space-y-3"] do
           colorChip_ SuccessBadge "circle-check" "Repository assigned"
@@ -596,39 +671,29 @@ instance ToHtml DashboardRepositoryGet where
             then p_ [class_ "text-sm text-textWeak"] $ if isNothing dash.fileSha then "Waiting for the first push. Dashboard edits will sync to this repository." else "Dashboard edits sync to this repository."
             else p_ [class_ "text-sm text-textWarning"] "Sync is paused. Enable dashboard sync in Repositories to send edits."
           p_ [class_ "text-xs text-textWeak"] "Disconnect dashboard sync in Repositories to retain a local copy."
-          a_ [href_ (base <> "/repositories#git-sync-" <> repository.id.toText), class_ "btn btn-sm btn-ghost"] "View in Repositories"
+          a_ [href_ (urls.repositoriesGet pid Nothing Nothing <> "#git-sync-" <> repository.id.toText), class_ "btn btn-sm btn-ghost"] "View in Repositories"
         Nothing
           | not (maybe False (>= ProjectMembers.PEdit) page.permission) ->
               p_ [class_ "text-sm text-textWeak"] "A project editor can assign this dashboard to a repository."
         Nothing | null page.repositories -> do
           p_ [class_ "text-sm text-textWeak"] "Connect a repository to version dashboards alongside your team's code."
-          a_ [href_ (base <> "/repositories"), class_ "btn btn-sm btn-primary"] "Connect a repository"
-        Nothing -> form_
-          [ hxPost_ (base <> "/dashboards/" <> dash.id.toText <> "/repository")
-          , hxTarget_ "#dashboard-repository-content"
-          , hxSelect_ "#dashboard-repository-content"
-          , hxSwap_ "outerMorph"
-          , hxIndicator_ "#dashboard-repository-indicator"
-          , class_ "rounded-xl border border-strokeWeak p-4 sm:p-5 space-y-4"
-          ]
-          do
-            p_ [class_ "text-sm text-textWeak"] "This dashboard is local. Choose the repository that should own its files. Each repository keeps its own dashboards and sync status."
-            formSelectField_ FieldSm "Repository" "repositoryId" True do
-              option_ [value_ "", disabled_ "disabled", selected_ "selected"] "Choose a repository"
-              forM_ page.repositories \repository ->
-                option_ [value_ repository.id.toText]
-                  $ toHtml
-                  $ repository.owner
-                  <> "/"
-                  <> repository.repo
-                  <> " · "
-                  <> fromMaybe (Git.hostLabel repository.host) repository.apiBase
-                  <> " · "
-                  <> repository.branch
-                  <> bool " · paused" "" repository.syncEnabled
-            button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-2"] do
-              "Sync dashboard"
-              htmxIndicator_ "dashboard-repository-indicator" LdXS
+          a_ [href_ (urls.repositoriesGet pid Nothing Nothing), class_ "btn btn-sm btn-primary"] "Connect a repository"
+        Nothing -> form_ (class_ "rounded-xl border border-strokeWeak p-4 sm:p-5 space-y-4" : morphPostAttrs_ (urls.dashboardRepositoryPost pid dash.id) "dashboard-repository-content" "dashboard-repository-indicator") do
+          p_ [class_ "text-sm text-textWeak"] "This dashboard is local. Choose the repository that should own its files. Each repository keeps its own dashboards and sync status."
+          formSelectField_ FieldSm "Repository" "repositoryId" True do
+            option_ [value_ "", disabled_ "disabled", selected_ "selected"] "Choose a repository"
+            forM_ page.repositories \repository ->
+              option_ [value_ repository.id.toText]
+                $ toHtml
+                $ repository.owner
+                <> "/"
+                <> repository.repo
+                <> " · "
+                <> fromMaybe (Git.hostLabel repository.host) repository.apiBase
+                <> " · "
+                <> repository.branch
+                <> bool " · paused" "" repository.syncEnabled
+          submitBtn_ "dashboard-repository-indicator" "Sync dashboard"
   toHtmlRaw = toHtml
 
 
@@ -641,7 +706,7 @@ dashboardRepositoryPageH pid did assignmentError = do
   (session, _, bw) <- mkPageCtx pid
   dashboard <- Dashboards.getDashboardByProjectId pid did >>= maybe (throwError err404) pure
   repositories <- GitSync.getGitSyncs pid
-  permission <- ProjectMembers.getUserPermission pid session.user.id
+  permission <- ProjectMembers.getSessionPermission pid session.user.id
   addRespHeaders $ PageCtx bw{pageTitle = "Dashboard repository"} DashboardRepositoryGet{dashboard, repositories, assignmentError, permission}
 
 
@@ -652,11 +717,9 @@ dashboardRepositoryPostH pid did form = do
   assignmentError <-
     GitSync.assignDashboardRepository pid did form.repositoryId >>= \case
       Left err -> pure $ Just err
-      Right () -> do
-        when (isNothing dashboard.schema) do
-          cfg <- (.config) <$> ask @Config.AuthContext
-          templates <- getDashboardTemplates cfg
-          void $ Dashboards.updateSchema did (fromMaybe def $ loadDashboardFromVM templates dashboard) Nothing
+      Right ed -> do
+        templates <- templateList <$> askTemplates
+        when (isNothing dashboard.schema) $ void $ updateSchema ed (fromMaybe def $ loadDashboardFromVM templates dashboard) Nothing
         queueGitSyncPush pid did
         pure Nothing
   dashboardRepositoryPageH pid did assignmentError
@@ -673,67 +736,79 @@ data RepoSelectForm = RepoSelectForm
   deriving anyclass (FromForm)
 
 
--- | Meta-refresh redirect (no JS, escapes url properly) with a fallback link for no-refresh clients.
-redirectPage :: Text -> Text -> Html ()
-redirectPage msg url = div_ [class_ "p-8 text-center"] do
-  meta_ [httpEquiv_ "refresh", content_ ("0;url=" <> url)]
-  p_ [class_ "text-textWeak mb-4"] $ toHtml msg
-  a_ [href_ url, class_ "text-textBrand underline"] "Continue"
+-- | Where connecting a GitHub account goes next: on to GitHub or back into the project, or a
+-- failure with a way back to the project (or to the project list when the attempt names none).
+data GitHubConnect = Continue Text Text | ConnectFailed (Maybe Projects.ProjectId) ConnectFailure
+
+
+data ConnectFailure = AppNotConfigured | AttemptMissing | AuthorizationFailed GitSync.InstallationError | ConnectionIncomplete
+  deriving stock (Eq, Show)
+
+
+instance ToHtml GitHubConnect where
+  toHtml = \case
+    -- Meta-refresh redirect (no JS, escapes url properly) with a fallback link for no-refresh clients.
+    Continue msg url -> div_ [class_ "p-8 text-center"] do
+      meta_ [httpEquiv_ "refresh", content_ ("0;url=" <> url)]
+      p_ [class_ "text-textWeak mb-4"] $ toHtml msg
+      a_ [href_ url, class_ "text-textBrand underline"] "Continue"
+    ConnectFailed pidM failure -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
+      h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
+      p_ [role_ "alert", class_ "text-sm text-textError"] $ toHtml @Text case failure of
+        AppNotConfigured -> "GitHub user authorization is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET from the GitHub App's settings page (Client secrets → Generate a new client secret), add <HOST_URL>/github/callback as the App's callback URL, then restart Monoscope."
+        AttemptMissing -> "This connection request is missing, expired, or already used. Return to Repositories and connect the account again."
+        AuthorizationFailed err -> GitSync.installationErrorMessage err
+        ConnectionIncomplete -> "GitHub did not complete the connection. Return to Repositories and try again."
+      a_ [href_ (maybe urls.projects.listGet (\pid -> urls.repositoryConnectGet pid Nothing) pidM), class_ "btn btn-sm btn-ghost"] $ if isJust pidM then "Back to repository connections" else "Back to projects"
+  toHtmlRaw = toHtml
 
 
 -- | Begin installation with an opaque state bound to the signed-in browser session.
-githubAppInstallH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+githubAppInstallH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx GitHubConnect))
 githubAppInstallH pid toM = do
   requireGitWrite pid
   ctx <- ask @Config.AuthContext
   session <- Projects.getSession
-  if any T.null [ctx.config.githubClientId, ctx.config.githubClientSecret]
-    then do
-      (_, _, bw) <- mkPageCtx pid
-      addRespHeaders $ bodyWrapper bw{pageTitle = "Connect GitHub"} $ section_ [class_ "mx-auto max-w-xl space-y-4 px-4 py-6 sm:px-8 sm:py-8"] do
-        h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
-        p_ [role_ "alert", class_ "text-sm text-textError"] "An administrator must configure GitHub user authorization before connecting an account."
-        a_ [href_ ("/p/" <> pid.toText <> "/repositories/connect"), class_ "btn btn-sm btn-ghost"] "Back to repository connections"
-    else do
-      nonce <- GitSync.createInstallationAttempt session.persistentSession.id (GitSync.InstallationAttempt pid (if toM == Just "code" then GitSync.InstallCode else GitSync.InstallSync) GitSync.InstallApp)
-      addRespHeaders $ redirectPage "Continue to GitHub to choose the account and repositories." $ "https://github.com/apps/" <> ctx.config.githubAppName <> "/installations/new?state=" <> UUID.toText nonce
+  (_, _, bw) <- mkPageCtx pid
+  addRespHeaders
+    . PageCtx bw{pageTitle = "Connect GitHub"}
+    =<< if any T.null [ctx.config.githubClientId, ctx.config.githubClientSecret]
+      then pure $ ConnectFailed (Just pid) AppNotConfigured
+      else do
+        let dest = case toM of
+              Just "code" -> GitSync.InstallCode
+              Just "onboarding" -> GitSync.InstallOnboarding
+              _ -> GitSync.InstallSync
+        nonce <- GitSync.createInstallationAttempt session.persistentSession.id (GitSync.InstallationAttempt pid dest GitSync.InstallApp)
+        pure $ Continue "Continue to GitHub to choose the account and repositories." $ "https://github.com/apps/" <> ctx.config.githubAppName <> "/installations/new?state=" <> UUID.toText nonce
 
 
-githubAppCallbackH :: Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+githubAppCallbackH :: Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx GitHubConnect))
 githubAppCallbackH instIdM _setupAction stateM codeM = do
   ctx <- ask @Config.AuthContext
   session <- Projects.getSession
   attemptM <- maybe (pure Nothing) (GitSync.consumeInstallationAttempt session.persistentSession.id) (stateM >>= rightToMaybe . parseUrlPiece)
-  let bw = (def :: BWConfig){sessM = Just session, pageTitle = "Connect GitHub", config = ctx.config}
-      callback = T.dropWhileEnd (== '/') ctx.config.hostUrl <> "/github/callback"
+  let callback = hostPath ctx.config.hostUrl $ urls.githubAppCallback Nothing Nothing Nothing Nothing
       escaped = decodeUtf8 . urlEncode True . encodeUtf8
-      errorView :: Text -> Html ()
-      errorView message = div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
-        h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
-        p_ [role_ "alert", class_ "text-sm text-textError"] $ toHtml @Text message
-        a_ [href_ (maybe "/" (\attempt -> "/p/" <> attempt.projectId.toText <> "/repositories/connect") attemptM), class_ "btn btn-sm btn-ghost"] $ if isJust attemptM then "Back to repository connections" else "Back to projects"
   content <- case attemptM of
-    Nothing -> pure $ errorView "This connection request is missing, expired, or already used. Return to Repositories and connect the account again."
+    Nothing -> pure $ ConnectFailed Nothing AttemptMissing
     Just attempt -> do
       requireGitWrite attempt.projectId
       let installation = case attempt.step of GitSync.InstallApp -> instIdM; GitSync.AuthorizeApp iid -> Just iid
       case (installation, codeM) of
-        (Just iid, Just code) -> do
-          result <- GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid
-          pure $ case result of
-            Left err -> errorView $ GitSync.installationErrorMessage err
+        (Just iid, Just code) ->
+          GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid <&> \case
+            Left err -> ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
             Right () ->
-              redirectPage "GitHub account verified. Choose the repositories to connect."
-                $ "/p/"
-                <> attempt.projectId.toText
-                <> case attempt.destination of
-                  GitSync.InstallCode -> "/repositories/connect"
-                  GitSync.InstallSync -> "/repositories/connect"
+              let nextUrl = case attempt.destination of
+                    GitSync.InstallOnboarding -> urls.projects.onboading attempt.projectId (Just Projects.AutoInstrument)
+                    _ -> urls.repositoryConnectGet attempt.projectId Nothing
+               in Continue "GitHub account verified. Continuing setup." nextUrl
         (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> do
           nonce <- GitSync.createInstallationAttempt session.persistentSession.id attempt{GitSync.step = GitSync.AuthorizeApp iid}
-          pure $ redirectPage "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped callback <> "&state=" <> UUID.toText nonce
-        _ -> pure $ errorView "GitHub did not complete the connection. Return to Repositories and try again."
-  addRespHeaders $ bodyWrapper bw content
+          pure $ Continue "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped callback <> "&state=" <> UUID.toText nonce
+        _ -> pure $ ConnectFailed (Just attempt.projectId) ConnectionIncomplete
+  addRespHeaders $ PageCtx (def :: BWConfig){sessM = Just session, pageTitle = "Connect GitHub", config = ctx.config} content
 
 
 -- | List repositories from GitHub App installation (full page with BodyWrapper)
@@ -742,13 +817,38 @@ githubAppReposH pid instIdParam = do
   requireGitWrite pid
   accounts <- GitSync.getGitHubCredentials pid
   forM_ instIdParam $ \iid -> unless (any (\account -> account.host == Git.GitHub && isNothing account.apiBase && account.installationId == Just iid) accounts) $ throwError err403
-  redirectCS $ "/p/" <> pid.toText <> "/repositories/connect"
+  redirectCS $ urls.repositoryConnectGet pid Nothing
   addRespHeaders mempty
 
 
+-- | Why selected repositories were not connected.
+data SelectRejection = NoRepositorySelected | RepositoryListFailed Text | RepositoryUnavailable Text
+  deriving stock (Eq, Show)
+
+
+instance Refusal SelectRejection where
+  refusalMessage = \case
+    NoRepositorySelected -> "Select at least one repository"
+    RepositoryListFailed _ -> "Could not connect repositories"
+    RepositoryUnavailable _ -> "Could not connect repositories"
+  refusalDetail = \case
+    NoRepositorySelected -> Nothing
+    RepositoryListFailed err -> Just err
+    RepositoryUnavailable name -> Just $ "Repository access is unavailable: " <> name
+
+
+newtype SyncPanels = SyncPanels [GitSyncSettings]
+  deriving (Outcome) via Rendered SyncPanels
+
+
+instance ToHtml SyncPanels where
+  toHtml (SyncPanels panels) = div_ [class_ "space-y-6"] $ traverse_ toHtml panels
+  toHtmlRaw = toHtml
+
+
 -- | Handle repo selection from GitHub App
-githubAppSelectRepoH :: Projects.ProjectId -> RepoSelectForm -> ATAuthCtx (RespHeaders (Html ()))
-githubAppSelectRepoH pid form = do
+githubAppSelectRepoH :: Projects.ProjectId -> RepoSelectForm -> ATAuthCtx (ActionResult SelectRejection SyncPanels)
+githubAppSelectRepoH pid form = act do
   requireGitWrite pid
   ctx <- ask @Config.AuthContext
   let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
@@ -760,25 +860,23 @@ githubAppSelectRepoH pid form = do
   branches <- runExceptT do
     repos <- case cached of
       Just available -> pure available
-      Nothing -> do
+      Nothing -> withExceptT RepositoryListFailed do
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds
-        conn <- hoistEither $ Git.mkGitConn Git.GitHub Nothing token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing token
         available <- ExceptT $ Git.listRepos conn
         lift $ liftIO $ Cache.insert ctx.repoListCache account.id available
         pure available
-    forM selections \name -> do
-      repo <- hoistEither $ maybeToRight ("Repository access is unavailable: " <> name) $ find ((== name) . (.fullName)) repos
+    selected <- forM selections \name -> do
+      repo <- hoistEither $ maybeToRight (RepositoryUnavailable name) $ find ((== name) . (.fullName)) repos
       pure (name, if T.null (T.strip form.branch) then repo.defaultBranch else T.strip form.branch)
-  case branches of
-    Left err -> addErrorToast "Could not connect repositories" (Just err) >> addRespHeaders (p_ [class_ "text-sm text-textError"] $ toHtml err)
-    Right [] -> addErrorToast "Select at least one repository" Nothing >> addRespHeaders (p_ [class_ "text-sm text-textWeak"] "Select at least one repository and try again.")
-    Right selected -> do
-      syncs <- GitSync.getGitSyncs pid
-      results <-
-        catMaybes <$> forM selected \(name, branch) -> do
-          let (ownerVal, repoVal) = Git.splitFullName name
-          case find (\s -> s.host == Git.GitHub && isNothing s.apiBase && s.owner == ownerVal && s.repo == repoVal) syncs of
-            Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds (guarded (not . T.null) ctx.config.githubAppWebhookSecret) (fromMaybe "" form.pathPrefix)
-            Just existing -> pure $ Just existing
-      BackgroundJobs.enqueueJobs ctx $ map (BackgroundJobs.GitSyncRepository pid . (.id)) results
-      addRespHeaders $ div_ [class_ "space-y-6"] $ forM_ results $ gitSyncSettingsView ctx.env.hostUrl pid . Just
+    hoistEither $ maybeToRight NoRepositorySelected $ nonEmpty selected
+  forM branches \selected -> do
+    syncs <- GitSync.getGitSyncs pid
+    results <-
+      catMaybes <$> forM (toList selected) \(name, branch) -> do
+        let (ownerVal, repoVal) = Git.splitFullName name
+        case find (\s -> s.host == Git.GitHub && isNothing s.apiBase && s.owner == ownerVal && s.repo == repoVal) syncs of
+          Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds (guarded (not . T.null) ctx.config.githubAppWebhookSecret) (fromMaybe "" form.pathPrefix)
+          Just existing -> pure $ Just existing
+    BackgroundJobs.enqueueJobs ctx $ map (BackgroundJobs.GitSyncRepository pid . (.id)) results
+    pure $ SyncPanels [GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing | sync <- results]

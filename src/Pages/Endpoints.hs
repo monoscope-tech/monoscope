@@ -1,4 +1,4 @@
-module Pages.Endpoints (apiCatalogH, CatalogTab (..), tabParam, parseTab, parseTabM, HostEventsVM (..), endpointListGetH, EnpReqStatsVM (..), apiCatalogBulkActionH, HostBulkActionForm (..), HostBulkAction (..), CatalogBulkAction (..), apiDocsH, ApiDocsPage (..), apiSpecJsonH, apiSpecYamlH) where
+module Pages.Endpoints (apiCatalogH, CatalogTab (..), tabParam, parseTab, parseTabM, HostEventsVM (..), endpointListGetH, EnpReqStatsVM (..), apiCatalogBulkActionH, HostBulkActionForm (..), HostBulkAction (..), CatalogBulkAction (..), CatalogBulkRejection (..), apiDocsH, ApiDocsPage (..), ApiDocsVM (..), apiSpecJsonH, apiSpecYamlH) where
 
 import Data.Aeson qualified as AE
 import Data.Cache qualified as Cache
@@ -10,24 +10,25 @@ import Data.Time.LocalTime (zonedTimeToUTC)
 import Data.Vector qualified as V
 import Effectful.Reader.Static (ask)
 import Effectful.Time qualified as Time
-import Log (logAttention)
 import Lucid
+import Models.Apis.Endpoints (HostBulkAction (..))
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.Projects qualified as Projects
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, mkPageCtx, navTabAttrs)
+import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), checkFreeTierStatus, loadDeps, mkPageCtx, navTabAttrs)
 import Pages.Components (RowAction (..), copyButton_, detailTab_, eventsCountCell_, lastSeenCell_, periodToggle_, rowActions_, sparkline_, tabPanel_)
 import Pkg.Components.Table (BulkAction (..), Column (..), Config (..), EmptyStateAction (..), Features (..), Pagination (..), SearchMode (..), TabFilter (..), TabFilterOpt (..), Table (..), TableHeaderActions (..), TableResponse (..), TableRows (..), ZeroState (..), col, withAttrs, withColHeaderExtra)
-import Pkg.DeriveUtils (WrappedEnumSC (..), assetUrl, bulkActionSlug)
+import Pkg.DeriveUtils (bulkActionSlug)
 import Pkg.OpenApi qualified as OpenApi
 import Pkg.QueryCache qualified as QueryCache
-import PyF qualified
 import Relude hiding (ask, asks)
-import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, RespHeaders, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent)
-import Utils (faSprite_, toUriStr)
+import System.Config (AuthContext (..))
+import System.Logging (logAttention, logWarn)
+import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, addTriggerEvent, successToast)
+import Utils (countNoun, faSprite_)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (FromHttpApiData, parseUrlPiece)
+import Web.Links
 
 
 apiCatalogH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (TableResponse HostEventsVM))
@@ -56,20 +57,21 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
       skip = fromMaybe 0 skipM
       hostQuery = Endpoints.HostQuery{direction = outgoingM, archived = showArchived, sort = sortV, skip, since = filterV, period, service = session.service}
   -- Bump the tag when HostEvents' JSON changes: the shared table outlives a deploy (v2: direction).
-  hostsAndEvents <- withStatsCache appCtx.hostStatsCache "hostStats:v2:" (pid, hostQuery) statsMode \mode -> Endpoints.dependenciesAndEventsCount mode appCtx.env.enableTimefusionReads pid hostQuery
+  hostsAndEvents <- withStatsCache appCtx.hostStatsCache "hostStats:v2:" (pid, hostQuery) statsMode \mode -> Endpoints.dependenciesAndEventsCount mode pid hostQuery
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
   currTime <- Time.currentTime
 
   let periodT = display period
-      baseUrl = "/p/" <> pid.toText <> "/api_catalog?filter=" <> currentTabT <> "&sort=" <> currentSort <> "&period=" <> periodT
-      statsUrl = baseUrl <> "&stats=true"
+      catalogUrl = urls.apiCatalogGet pid (Just currentSort) Nothing Nothing (Just periodT) Nothing
+      baseUrl = catalogUrl (Just currentTabT) Nothing
+      statsUrl = catalogUrl (Just currentTabT) (Just "true")
       -- On the Archived tab the action spans both directions, so we omit
       -- request_type and let the handler resolve direction per row.
       bulkActionItem =
         if showArchived
-          then BulkAction{icon = Just "rotate-left", title = "Unarchive", uri = "/p/" <> pid.toText <> "/api_catalog/bulk_action/" <> bulkActionSlug BAUnarchive, choices = []}
-          else BulkAction{icon = Just "archive", title = "Archive", uri = "/p/" <> pid.toText <> "/api_catalog/bulk_action/" <> bulkActionSlug BAArchive <> "?request_type=" <> currentTabT, choices = []}
+          then BulkAction{icon = Just "rotate-left", title = "Unarchive", uri = urls.apiCatalogBulkAction pid BAUnarchive Nothing, choices = []}
+          else BulkAction{icon = Just "archive", title = "Archive", uri = urls.apiCatalogBulkAction pid BAArchive (Just currentTabT), choices = []}
       hostsVM = V.fromList $ map (\events -> HostEventsVM{events, currTime, statsMode}) hostsAndEvents
       cols = catalogColumns pid baseUrl periodT
       hostRowId = Just \(vm :: HostEventsVM) -> vm.events.host
@@ -107,7 +109,7 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
                         { icon = "empty-set"
                         , title = "No " <> currentTabT <> " Requests Monitored."
                         , description = "Once you integrate an SDK, your " <> T.toLower currentTabT <> " requests appear here automatically."
-                        , action = ESLink "https://monoscope.tech/docs/sdks/" "View SDK setup guides"
+                        , action = ESLink "https://monoscopehq.com/docs/sdks/" "View SDK setup guides"
                         }
                 }
           }
@@ -120,12 +122,12 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
                 $ toHtml
                 $ TabFilter
                   { current = currentTabT
-                  , currentURL = "/p/" <> pid.toText <> "/api_catalog?sort=" <> currentSort <> "&period=" <> periodT
+                  , currentURL = catalogUrl Nothing Nothing
                   , options = [TabFilterOpt{name = tabParam t, count = Nothing} | t <- [minBound .. maxBound]]
                   }
           }
   addRespHeaders case skipM of
-    Just _ -> TableRowsOnly TableRows{columns = cols, rows = hostsVM, renderAsTable = True, rowId = hostRowId, rowAttrs = hostRowAttrs, rowGroup = Nothing, pagination = Nothing}
+    Just _ -> TableRowsOnly TableRows{columns = cols, rows = hostsVM, renderAsTable = True, rowId = hostRowId, rowAttrs = hostRowAttrs, rowLink = Nothing, rowGroup = Nothing, pagination = Nothing}
     Nothing -> TablePage $ PageCtx bwconf catalogTable
 
 
@@ -141,7 +143,7 @@ data HostEventsVM = HostEventsVM
 catalogColumns :: Projects.ProjectId -> Text -> Text -> [Column HostEventsVM]
 catalogColumns pid baseUrl period =
   [ col "Dependency" (renderCatalogMainCol pid) & withAttrs [class_ "min-w-0 max-w-0 w-full"]
-  , col ("Events (" <> period <> ")") (\vm -> statCell_ vm.statsMode $ eventsCountCell_ (fromIntegral vm.events.eventCount)) & withAttrs [class_ "w-24 max-md:hidden"]
+  , col ("Events (" <> period <> ")") (\vm -> statCell_ vm.statsMode $ eventsCountCell_ True (fromIntegral vm.events.eventCount)) & withAttrs [class_ "w-24 max-md:hidden"]
   , col "Last Seen" (\vm -> statCell_ vm.statsMode $ lastSeenCell_ vm.currTime (zonedTimeToUTC <$> vm.events.last_seen)) & withAttrs [class_ "w-28 max-md:hidden"]
   , col "Activity" (\vm -> statCell_ vm.statsMode $ sparkline_ (V.toList vm.events.activityBuckets)) & withAttrs [class_ "w-40 max-md:hidden"] & withColHeaderExtra (periodToggle_ baseUrl "apiCatalogContainer" period)
   ]
@@ -154,10 +156,6 @@ withStatsCache :: (AE.FromJSON v, AE.ToJSON v, Hashable k, Show k) => Cache.Cach
 withStatsCache cache tag key mode fetch = case mode of
   Endpoints.ShellOnly -> fetch Endpoints.ShellOnly
   Endpoints.WithStats -> Cache.fetchWithCache cache key \_ -> QueryCache.withSharedCache (tag <> show key) 300 (fetch Endpoints.WithStats)
-
-
-logExplorerHref :: Projects.ProjectId -> Text -> Text
-logExplorerHref pid q = "/p/" <> pid.toText <> "/log_explorer?query=" <> toUriStr q
 
 
 -- | Parse a query param, falling back on anything unrecognised. Query params here
@@ -249,16 +247,14 @@ renderCatalogMainCol pid vm = do
   div_ [class_ "flex items-center justify-between gap-3 min-w-0"] do
     div_ [class_ "flex items-center gap-2 min-w-0"] do
       span_ [class_ "tooltip tooltip-right shrink-0 inline-flex", term "data-tip" $ reqTypeLabel <> " request"] $ faSprite_ arrowIcon "solid" arrowClass
-      a_ ([href_ $ "/p/" <> pid.toText <> "/endpoints?host=" <> he.host <> "&request_type=" <> reqTypeLabel, class_ "font-medium text-textBrand hover:underline underline-offset-2 decoration-from-font truncate min-w-0"] <> navTabAttrs) $ toHtml (T.replace "http://" "" $ T.replace "https://" "" he.host)
+      a_ ([href_ $ urls.endpointListGet pid Nothing Nothing Nothing Nothing (Just he.host) (Just reqTypeLabel) Nothing Nothing Nothing Nothing Nothing, class_ "font-medium text-textBrand hover:underline underline-offset-2 decoration-from-font truncate min-w-0"] <> navTabAttrs) $ toHtml (T.replace "http://" "" $ T.replace "https://" "" he.host)
       servicesBadges_
         sourceLabel
-        (\svc -> logExplorerHref pid $ "resource.service.name==\"" <> svc <> "\" AND kind==\"" <> kindVal <> "\"")
+        (\svc -> logExplorerHref pid ("resource.service.name==\"" <> svc <> "\" AND kind==\"" <> kindVal <> "\""))
         (V.toList he.services)
     rowActions_
-      [ RowAction{icon = "explore", label = "Logs", href = logExplorerHref pid $ "attributes.server.address==\"" <> he.host <> "\"", attrs = navTabAttrs}
-      , -- Plain link: the docs page loads Swagger UI from headContent, which an
-        -- HTMX content-only swap would never fetch.
-        RowAction{icon = "brackets-curly", label = "API docs", href = docsHref pid he.host reqTypeLabel Nothing, attrs = []}
+      [ RowAction{icon = "explore", label = "Logs", href = logExplorerHref pid ("attributes.server.address==\"" <> he.host <> "\""), attrs = navTabAttrs}
+      , RowAction{icon = "brackets-curly", label = "API docs", href = docsHref pid he.host reqTypeLabel Nothing, attrs = navTabAttrs}
       ]
 
 
@@ -297,16 +293,16 @@ endpointListGetH pid pageM perPageM _layoutM filterTM hostM currentTabM sortM pe
       periodT = display period
       sortV = bool Endpoints.SortEvents Endpoints.SortName (currentSort `elem` ["-name", "+name"])
   appCtx <- ask @AuthContext
-  let useTf = appCtx.env.enableTimefusionReads
-      endpointQuery = Endpoints.EndpointQuery{direction, archived, host = hostParam, search = searchM, sort = sortV, page, perPage, period, service = session.service}
+  let endpointQuery = Endpoints.EndpointQuery{direction, archived, host = hostParam, search = searchM, sort = sortV, page, perPage, period, service = session.service}
       -- Same shell/deferred/memoise dance as apiCatalogH: the telemetry aggregate takes
       -- seconds, so the first paint renders skeletons and HTMX re-fetches with stats=true.
       -- Row-only responses (load-more, search) can't defer, so they always carry stats.
       statsMode = if statsM == Just "true" || isJust loadMoreM || isJust searchM then Endpoints.WithStats else Endpoints.ShellOnly
-  (endpointStats, totalCount) <- withStatsCache appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) statsMode \mode -> Endpoints.endpointRequestStatsPageByProject mode useTf pid endpointQuery
+  (endpointStats, totalCount) <- withStatsCache appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) statsMode \mode -> Endpoints.endpointRequestStatsPageByProject mode pid endpointQuery
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
-  let baseUrl = [PyF.fmt|/p/{pid.toText}/endpoints?filter={currentFilterTab}&request_type={currentTabT}&host={host}&sort={currentSort}&period={periodT}|]
+  let endpointsUrl pageM' perPageM' = urls.endpointListGet pid pageM' perPageM' Nothing (Just currentFilterTab) (Just host) (Just currentTabT) (Just currentSort) (Just periodT) Nothing Nothing
+      baseUrl = endpointsUrl Nothing Nothing Nothing
       bwconf =
         bw
           { prePageTitle = Just "API Catalog"
@@ -323,7 +319,7 @@ endpointListGetH pid pageM perPageM _layoutM filterTM hostM currentTabM sortM pe
           }
 
   currTime <- Time.currentTime
-  let statsUrl = baseUrl <> [PyF.fmt|&stats=true&page={page}&per_page={perPage}|]
+  let statsUrl = endpointsUrl (Just $ show page) (Just $ show perPage) (Just "true")
       endpReqVM = V.map (EnpReqStatsVM currTime statsMode) endpointStats
       cols = endpointColumns pid baseUrl periodT currentTab
       endpRowId = Just \(EnpReqStatsVM _ _ enp) -> enp.endpointHash
@@ -360,14 +356,14 @@ endpointListGetH pid pageM perPageM _layoutM filterTM hostM currentTabM sortM pe
                         { icon = "empty-set"
                         , title = "Waiting for events"
                         , description = "Once you integrate an SDK, your endpoints appear here automatically."
-                        , action = ESLink "https://monoscope.tech/docs/sdks/" "View SDK setup guides"
+                        , action = ESLink "https://monoscopehq.com/docs/sdks/" "View SDK setup guides"
                         }
                 , header = Just $ div_ [class_ "mb-2"] $ maybe "Endpoints" (\h -> span_ [] "Endpoints for: " >> span_ [class_ "text-textBrand font-bold"] (toHtml h)) hostM
                 }
           }
   addRespHeaders
     $ if isJust loadMoreM || isJust searchM
-      then TableRowsOnly TableRows{columns = cols, rows = endpReqVM, renderAsTable = True, rowId = endpRowId, rowAttrs = endpRowAttrs, rowGroup = Nothing, pagination = pagination'}
+      then TableRowsOnly TableRows{columns = cols, rows = endpReqVM, renderAsTable = True, rowId = endpRowId, rowAttrs = endpRowAttrs, rowLink = Nothing, rowGroup = Nothing, pagination = pagination'}
       else TablePage $ PageCtx bwconf endpointsTable
 
 
@@ -378,7 +374,7 @@ data EnpReqStatsVM = EnpReqStatsVM UTCTime Endpoints.StatsMode Endpoints.Endpoin
 endpointColumns :: Projects.ProjectId -> Text -> Text -> CatalogTab -> [Column EnpReqStatsVM]
 endpointColumns pid baseUrl period currentTab =
   [ col "Endpoint" (renderEndpointMainCol pid currentTab) & withAttrs [class_ "min-w-0 max-w-0 w-full"]
-  , col ("Events (" <> period <> ")") (\(EnpReqStatsVM _ sm enp) -> statCell_ sm $ eventsCountCell_ enp.totalRequests) & withAttrs [class_ "w-24 max-md:hidden"]
+  , col ("Events (" <> period <> ")") (\(EnpReqStatsVM _ sm enp) -> statCell_ sm $ eventsCountCell_ True enp.totalRequests) & withAttrs [class_ "w-24 max-md:hidden"]
   , col "Last Seen" (\(EnpReqStatsVM currTime sm enp) -> statCell_ sm $ lastSeenCell_ currTime (zonedTimeToUTC <$> enp.lastSeen)) & withAttrs [class_ "w-28 max-md:hidden"]
   , col "Activity" (\(EnpReqStatsVM _ sm enp) -> statCell_ sm $ sparkline_ (V.toList enp.activityBuckets)) & withAttrs [class_ "w-40 max-md:hidden"] & withColHeaderExtra (periodToggle_ baseUrl "endpointsListContainer" period)
   ]
@@ -402,17 +398,28 @@ renderEndpointMainCol pid currentTab (EnpReqStatsVM _ _ enp) = do
       q = "attributes.server.address==\"" <> enp.host <> "\" AND kind==\"" <> kindVal <> "\" AND attributes.http.route==\"" <> enp.urlPath <> "\" AND attributes.http.request.method==\"" <> enp.method <> "\""
   div_ [class_ "flex items-center justify-between gap-3 min-w-0"] do
     div_ [class_ "flex items-center gap-2 min-w-0"] do
-      a_ ([class_ "inline-flex items-center gap-1.5 font-medium text-textBrand hover:underline underline-offset-2 decoration-from-font truncate min-w-0", href_ ("/p/" <> pid.toText <> "/endpoints/details?var-endpointHash=" <> enp.endpointHash <> "&var-host=" <> enp.host)] <> navTabAttrs) $ do
-        span_ [class_ $ "endpoint endpoint-" <> T.toLower enp.method <> " shrink-0 !w-auto !p-0.5 !px-1.5 !m-0 !text-xs !rounded", data_ "enp-urlMethod" enp.method] $ toHtml enp.method
+      a_ ([class_ "inline-flex items-center gap-1.5 font-medium text-textBrand hover:underline underline-offset-2 decoration-from-font truncate min-w-0", href_ (urls.endpointDetailsRedirect pid [("var-endpointHash", Just enp.endpointHash), ("var-host", Just enp.host)])] <> navTabAttrs) $ do
+        span_ [class_ $ methodClass enp.method <> " shrink-0 !w-auto !p-0.5 !px-1.5 !m-0 !text-xs !rounded", data_ "enp-urlMethod" enp.method] $ toHtml enp.method
         span_ [class_ "inconsolata text-sm truncate", data_ "enp-urlPath" enp.urlPath] $ toHtml $ if T.null enp.urlPath then "/" else T.take 150 enp.urlPath
       servicesBadges_
         sourceLabel
-        (\svc -> logExplorerHref pid $ "resource.service.name==\"" <> svc <> "\" AND kind==\"" <> kindVal <> "\" AND attributes.http.route==\"" <> enp.urlPath <> "\"")
+        (\svc -> logExplorerHref pid ("resource.service.name==\"" <> svc <> "\" AND kind==\"" <> kindVal <> "\" AND attributes.http.route==\"" <> enp.urlPath <> "\""))
         (V.toList enp.services)
     rowActions_
       [ RowAction{icon = "explore", label = "Logs", href = logExplorerHref pid q, attrs = navTabAttrs}
       , RowAction{icon = "brackets-curly", label = "Schema", href = docsHref pid enp.host (tabParam currentTab) (Just enp.endpointHash), attrs = []}
       ]
+  where
+    methodClass :: Text -> Text
+    methodClass m = case T.toUpper m of
+      "GET" -> "endpoint endpoint-get"
+      "POST" -> "endpoint endpoint-post"
+      "PUT" -> "endpoint endpoint-put"
+      "PATCH" -> "endpoint endpoint-patch"
+      "DELETE" -> "endpoint endpoint-delete"
+      "HEAD" -> "endpoint endpoint-head"
+      "OPTIONS" -> "endpoint endpoint-options"
+      _ -> "endpoint"
 
 
 -- Learned API documentation ----------------------------------------------------
@@ -429,20 +436,6 @@ docsCap = 200
 -- host's worth of those is megabytes of text no @\<pre\>@ should hold.
 inlineYamlCap :: Int
 inlineYamlCap = 400_000
-
-
--- | Link to the docs page for a host, optionally scoped to one endpoint. Plain
--- @href@ on purpose: the page needs Swagger UI's assets from 'headContent', and
--- the HTMX nav pattern swaps only the content container.
-docsHref :: Projects.ProjectId -> Text -> Text -> Maybe Text -> Text
-docsHref pid host reqType endpointM = "/p/" <> pid.toText <> "/api_catalog/docs" <> specQuery host reqType endpointM
-
-
--- | The query string all three learned-spec URLs share. An absent host is the
--- whole project, so it is omitted rather than sent empty.
-specQuery :: Text -> Text -> Maybe Text -> Text
-specQuery host reqType endpointM =
-  "?request_type=" <> reqType <> foldMap (("&host=" <>) . toUriStr) (guarded (not . T.null) host) <> foldMap ("&endpoint=" <>) endpointM
 
 
 -- | The learned OpenAPI document at whatever scope the caller asked for: the
@@ -476,25 +469,20 @@ apiDocsH pid hostM reqTypeM endpointM = do
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
   let host = maybeToMonoid hostM
       reqType = tabParam (parseTab reqTypeM)
-      specUrl ext = "/p/" <> pid.toText <> "/api_catalog/openapi." <> ext <> specQuery host reqType endpointM
       yaml = OpenApi.specYaml spec
       bwconf =
         bw
           { prePageTitle = Just "API Catalog"
           , pageTitle = "Learned API docs" <> if T.null host then "" else " for " <> host
           , freeTierStatus
-          , headContent = Just do
-              link_ [rel_ "stylesheet", type_ "text/css", href_ $ assetUrl "/public/assets/deps/swagger-ui/swagger-ui.css"]
-              link_ [rel_ "stylesheet", type_ "text/css", href_ $ assetUrl "/public/assets/css/swagger-ui-theme.css"]
-              script_ [src_ $ assetUrl "/public/assets/deps/swagger-ui/swagger-ui-bundle.js", defer_ "true"] ("" :: Text)
           }
   addRespHeaders
     $ ApiDocsPage
     $ PageCtx
       bwconf
       ApiDocsVM
-        { specJsonUrl = specUrl "json"
-        , specYamlUrl = specUrl "yaml"
+        { specJsonUrl = urls.apiCatalogSpecJson pid (guarded (not . T.null) host) (Just reqType) endpointM
+        , specYamlUrl = urls.apiCatalogSpecYaml pid (guarded (not . T.null) host) (Just reqType) endpointM
         , inlineYaml = guarded ((<= inlineYamlCap) . T.length) yaml
         , operations
         , truncated = operations >= docsCap
@@ -518,11 +506,11 @@ instance ToHtml ApiDocsVM where
   toHtmlRaw = toHtml
   toHtml vm = toHtml @(Html ()) $ div_ [class_ "group/apidocs flex flex-col h-full min-h-0 w-full"] do
     div_ [class_ "flex items-center gap-3 border-b border-strokeWeak px-4 shrink-0"] do
-      nav_ [class_ "flex", term "_" "on click halt the event's bubbling"] do
+      nav_ [class_ "flex"] do
         detailTab_ "apidocsTab" "apidocs-ref" "" True "Reference"
         detailTab_ "apidocsTab" "apidocs-yaml" "" False "OpenAPI 3.1"
       div_ [class_ "ml-auto flex items-center gap-2 py-1.5"] do
-        span_ [class_ "text-xs text-textWeak tabular-nums"] $ toHtml (show vm.operations <> " learned operation" <> bool "s" "" (vm.operations == 1) :: Text)
+        span_ [class_ "text-xs text-textWeak tabular-nums"] $ toHtml $ countNoun vm.operations "learned operation"
         when vm.truncated
           $ span_ [class_ "badge badge-sm badge-warning", term "data-tippy-content" "Only the most recently seen operations are documented. Open a single endpoint's docs for the rest."] "truncated"
         forM_ [("YAML" :: Text, vm.specYamlUrl, "openapi.yaml" :: Text), ("JSON", vm.specJsonUrl, "openapi.json")] \(label, url, fname) ->
@@ -534,21 +522,21 @@ instance ToHtml ApiDocsVM where
       -- The spec URL travels as an attribute rather than interpolated into the
       -- script: it carries a customer-controlled host, and Lucid escapes attributes.
       div_ [id_ "swagger-ui", data_ "spec-url" vm.specJsonUrl] ""
-      -- A module script is deferred by definition, so it runs after the head's
-      -- deferred swagger-ui-bundle.js has defined SwaggerUIBundle. Submit methods
-      -- are empty on purpose: the servers block is the customer's real production
-      -- host, and "Try it out" would fire live requests at it from our UI.
+      -- Submit methods are empty on purpose: the servers block is the customer's real
+      -- production host, and "Try it out" would fire live requests at it from our UI.
       script_
-        [type_ "module"]
-        """
-        const el = document.getElementById('swagger-ui');
-        SwaggerUIBundle({
-          domNode: el, url: el.dataset.specUrl,
-          presets: [SwaggerUIBundle.presets.apis], deepLinking: true,
-          supportedSubmitMethods: [], tryItOutEnabled: false,
-          docExpansion: 'list', defaultModelsExpandDepth: -1, defaultModelExpandDepth: 4
-        });
-        """
+        $ loadDeps [SwaggerUi]
+        <> """
+           .then(() => {
+             const el = document.getElementById('swagger-ui');
+             SwaggerUIBundle({
+               domNode: el, url: el.dataset.specUrl,
+               presets: [SwaggerUIBundle.presets.apis], deepLinking: true,
+               supportedSubmitMethods: [], tryItOutEnabled: false,
+               docExpansion: 'list', defaultModelsExpandDepth: -1, defaultModelExpandDepth: 4
+             });
+           });
+           """
 
     tabPanel_ "group-has-[.apidocs-yaml:checked]/apidocs:block grow min-h-0 overflow-auto" "apidocs-spec" case vm.inlineYaml of
       Just yaml -> div_ [class_ "relative"] do
@@ -567,21 +555,29 @@ newtype HostBulkActionForm = HostBulk {itemId :: [Text]}
   deriving anyclass (FromForm)
 
 
-data CatalogBulkAction = CatalogBulkDone
+data CatalogBulkAction = CatalogBulkDone {action :: HostBulkAction, touched :: Int, requested :: Int}
+  deriving stock (Eq, Show)
 
 
-instance ToHtml CatalogBulkAction where
-  toHtml CatalogBulkDone = ""
-  toHtmlRaw = toHtml
+instance Outcome CatalogBulkAction where
+  outcomeToast r = Just $ successToast $ actionPast r.action <> " " <> show r.touched <> bool (" of " <> show r.requested) "" (r.touched == r.requested) <> " " <> hostNoun r.requested
 
 
--- | The slugs are the existing wire spellings, so live URLs are unchanged:
---
--- >>> map bulkActionSlug [minBound .. maxBound :: HostBulkAction]
--- ["archive","unarchive"]
-data HostBulkAction = BAArchive | BAUnarchive
-  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "BA" HostBulkAction
+data CatalogBulkRejection = NoHostsSelected | NothingChanged HostBulkAction Int
+  deriving stock (Eq, Show)
+
+
+instance Refusal CatalogBulkRejection where
+  refusalMessage = \case
+    NoHostsSelected -> "No hosts selected"
+    NothingChanged action requested -> "Could not " <> bulkActionSlug action <> " " <> hostNoun requested
+  refusalDetail = \case
+    NoHostsSelected -> Nothing
+    NothingChanged{} -> Just "Already in that state, or rows were removed"
+
+
+hostNoun :: Int -> Text
+hostNoun = bool "hosts" "host" . (== 1)
 
 
 -- | Past-tense verb for the success toast. Was built as @action <> "d"@, which only
@@ -592,8 +588,8 @@ actionPast BAUnarchive = "Unarchived"
 
 
 apiCatalogBulkActionH
-  :: Projects.ProjectId -> HostBulkAction -> Maybe Text -> HostBulkActionForm -> ATAuthCtx (RespHeaders CatalogBulkAction)
-apiCatalogBulkActionH pid action currentTabM items = do
+  :: Projects.ProjectId -> HostBulkAction -> Maybe Text -> HostBulkActionForm -> ATAuthCtx (ActionResult CatalogBulkRejection CatalogBulkAction)
+apiCatalogBulkActionH pid action currentTabM items = act do
   -- TODO: emit a host-activity log entry per item once the activity feed
   -- accepts non-issue events (mirrors issueBulkActionsPostH's per-item
   -- Issues.logIssueActivity). Keeps archive/unarchive auditable.
@@ -604,22 +600,25 @@ apiCatalogBulkActionH pid action currentTabM items = do
       requested = length items.itemId
       logCtx extra = AE.object $ ["project_id" AE..= pid.toText, "action" AE..= bulkActionSlug action, "requested_count" AE..= requested] <> extra
   if requested == 0
-    then addErrorToast "No hosts selected" Nothing
+    then pure $ Left NoHostsSelected
     else do
       let op = case action of
             BAArchive -> Endpoints.ArchiveBy sess.user.id
             BAUnarchive -> Endpoints.Unarchive
-      affected <- Endpoints.setHostsArchived pid outgoingM op items.itemId
-      let touched = fromIntegral affected :: Int
-          noun = bool "hosts" "host" (requested == 1)
+      touched <- fromIntegral <$> Endpoints.setHostsArchived pid outgoingM op items.itemId
       if touched == 0
-        then do
-          logAttention "api_catalog bulk action affected 0 rows" $ logCtx ["outgoing" AE..= outgoingM]
-          addErrorToast ("Could not " <> bulkActionSlug action <> " " <> noun) (Just "Already in that state, or rows were removed")
+        then Left (NothingChanged action requested) <$ logWarn "api_catalog bulk action affected 0 rows" (logCtx ["outgoing" AE..= outgoingM])
         else do
           when (touched < requested)
             $ logAttention "api_catalog bulk action partially applied"
             $ logCtx ["affected_count" AE..= touched]
-          addSuccessToast (actionPast action <> " " <> show touched <> bool (" of " <> show requested) "" (touched == requested) <> " " <> noun) Nothing
           addTriggerEvent "apiCatalogChanged" AE.Null
-  addRespHeaders CatalogBulkDone
+          pure $ Right $ CatalogBulkDone action touched requested
+
+
+logExplorerHref :: Projects.ProjectId -> Text -> Text
+logExplorerHref pid q = (urls.logExplorer pid).logExplorerGet (Just q) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+
+
+docsHref :: Projects.ProjectId -> Text -> Text -> Maybe Text -> Text
+docsHref pid host reqType = urls.apiCatalogDocs pid (guarded (not . T.null) host) (Just reqType)

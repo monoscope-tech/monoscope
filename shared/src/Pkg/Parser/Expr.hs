@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.Parser.Expr (pSubject, pExpr, Subject (..), Values (..), Expr (..), CmpOp (..), MatchOp (..), CaseMode (..), kqlTimespanToTimeBucket, unsupportedTimespan, defaultBinWidth, FieldKey (..), pSquareBracketKey, pTerm, Jsonpath, LowerErr (..), lowerPred, renderJsonpath, resolveWildcardTimes, display, pDuration, pNowFunction, pAgoFunction, pValues, Parser, symbol, sc, ToQueryText (..), searchExpr, FreeTextMatch (..), freeTextMatch, freeTextRegex, flattenedOtelAttributes, flattenedOtelAttributesBuiltin, setOtelColumns, setMetricsColumns, topLevelOtelColumns, arrayColumns, acceptedFieldRoots, FieldUniverse (..), otelFieldUniverse, metricsFieldUniverse, knownFieldRoot, suggestFieldRoot, transformFlattenedAttribute, outputFieldAliases, errorFlagSql, severityIsErrorSql, sqlStringLit) where
+module Pkg.Parser.Expr (pSubject, pExpr, Subject (..), Values (..), Expr (..), CmpOp (..), MatchOp (..), CaseMode (..), kqlTimespanToTimeBucket, unsupportedTimespan, defaultBinWidth, FieldKey (..), pSquareBracketKey, pTerm, Jsonpath, LowerErr (..), lowerPred, renderJsonpath, resolveWildcardTimes, display, pDuration, pNowFunction, pAgoFunction, pValues, Parser, symbol, sc, ToQueryText (..), searchExpr, FreeTextMatch (..), freeTextMatch, freeTextRegex, flattenedOtelAttributes, flattenedOtelAttributesBuiltin, flattenedMetricsAttributes, setOtelColumns, setMetricsColumns, topLevelOtelColumns, arrayColumns, acceptedFieldRoots, FieldUniverse (..), otelFieldUniverse, metricsFieldUniverse, knownFieldRoot, suggestFieldRoot, transformFlattenedAttribute, outputFieldAliases, errorFlagSql, isErrorSql, sqlStringLit, kqlQuoted) where
 
 import Control.Monad.Combinators.Expr (
   Operator (InfixL),
@@ -17,10 +17,12 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Builder.Linear (Builder)
 import Data.Text.Display (Display, display, displayBuilder, displayParen, displayPrec)
+import Data.Text.Metrics (levenshtein)
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.Vector qualified as V
 import Pkg.Deriving (escapeRegex)
+import Pkg.Duration qualified as Duration
 import Relude hiding (GT, LT, Sum, many, some)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Megaparsec
@@ -360,7 +362,7 @@ pAgoFunction = do
 
 -- | KQL scalar function names (longer names first to avoid prefix matching)
 scalarFuncNames :: [Text]
-scalarFuncNames = ["isnotnull", "isnotempty", "isnull", "isempty", "coalesce", "strcat", "iff", "iif", "todouble", "tofloat", "tolong", "toint", "tostring", "tobool"]
+scalarFuncNames = ["isnotnull", "isnotempty", "isnull", "isempty", "coalesce", "strcat", "iff", "iif", "todouble", "tofloat", "tolong", "toint", "tostring", "tobool", "log_bin"]
 
 
 -- | Boolean scalar functions that can be used as standalone expressions in filters
@@ -635,6 +637,9 @@ subjectHasWildcard (Subject _ _ keys) = any (\case ArrayWildcard _ -> True; _ ->
 -- to introspect (@monoscope validate@ turned away @attributes.error.type@ for exactly
 -- that reason), and a name here that no column backs is worse — it passes validation
 -- and then fails at the database, which is the failure validation exists to prevent.
+--
+-- >>> map (`S.member` flattenedOtelAttributesBuiltin) ["attributes.gen_ai.operation.name", "attributes.gen_ai.usage.cost"]
+-- [True,True]
 flattenedOtelAttributesBuiltin :: Set T.Text
 flattenedOtelAttributesBuiltin =
   fromList
@@ -657,6 +662,15 @@ flattenedOtelAttributesBuiltin =
     , "attributes.exception.message"
     , "attributes.exception.stacktrace"
     , "attributes.exception.type"
+    , "attributes.gen_ai.agent.name"
+    , "attributes.gen_ai.conversation.id"
+    , "attributes.gen_ai.operation.name"
+    , "attributes.gen_ai.request.model"
+    , "attributes.gen_ai.tool.name"
+    , "attributes.gen_ai.usage.cost"
+    , "attributes.gen_ai.usage.input_tokens"
+    , "attributes.gen_ai.usage.output_tokens"
+    , "attributes.geo.country.iso_code"
     , "attributes.http.request.body.size"
     , "attributes.http.request.method"
     , "attributes.http.request.method_original"
@@ -949,8 +963,7 @@ resolvesIn :: FieldUniverse -> T.Text -> Bool
 resolvesIn u col = col `S.member` u.bareCols || T.replace "___" "." col `S.member` u.flatCols
 
 
--- | Names a KQL subject may start with: a real bare column, a SELECT alias,
--- or the @url_path@ shim 'transformFlattenedAttribute' rewrites. Also the set
+-- | Names a KQL subject may start with: a real bare column or a SELECT alias. Also the set
 -- @/api/v1/schema@ advertises, so the query editor validates against exactly
 -- what the parser accepts.
 --
@@ -961,7 +974,6 @@ acceptedFieldRoots :: FieldUniverse -> Set T.Text
 acceptedFieldRoots u =
   u.bareCols
     <> M.keysSet (M.filter (resolvesIn u) outputFieldAliases)
-    <> (if resolvesIn u "attributes___url___path" then one "url_path" else mempty)
 
 
 -- | Whether a subject's root names something queryable. @*@/@""@ come from
@@ -1027,22 +1039,8 @@ suggestFieldRoot u root =
       | otherwise = toList (acceptedFieldRoots u)
     rank c
       | T.isPrefixOf c root || T.isPrefixOf root c = Just (0 :: Int, T.length c)
-      | d <- editDistance root c, d <= 2 = Just (d, T.length c)
+      | d <- levenshtein root c, d <= 2 = Just (d, T.length c)
       | otherwise = Nothing
-
-
--- | Levenshtein distance, capped implicitly by the caller's threshold. Small
--- enough not to warrant a dependency for the one place it is used.
---
--- >>> map (editDistance "kind") ["kind", "kinds", "kimd", "duration"]
--- [0,1,1,7]
-editDistance :: T.Text -> T.Text -> Int
-editDistance a b = fromMaybe 0 (viaNonEmpty last (foldl' step [0 .. T.length a] (toString b)))
-  where
-    step row@(prev : rest) c = scanl' next (prev + 1) (zip3 (toString a) row rest)
-      where
-        next left (ca, diag, up) = min (min (left + 1) (up + 1)) (if ca == c then diag else diag + 1)
-    step [] _ = []
 
 
 -- | Map user-facing output field names (SELECT aliases) to their real DB column names.
@@ -1071,6 +1069,12 @@ editDistance a b = fromMaybe 0 (viaNonEmpty last (foldl' step [0 .. T.length a] 
 -- >>> outputFieldAliases M.! "method"
 -- "attributes___http___request___method"
 --
+-- @url_path@ is the name endpoints use; it was accepted by validation but shipped raw,
+-- so TimeFusion answered @No field named url_path@.
+--
+-- >>> fmap display (parse pSubject "" "url_path")
+-- Right "attributes___url___path"
+--
 -- Report URLs sent before the resource-field correction retain @service.name@.
 --
 -- >>> fmap (\subject -> (toQText subject, display subject)) (parse pSubject "" "service.name")
@@ -1083,29 +1087,30 @@ outputFieldAliases =
     , ("service.name", "resource___service___name")
     , ("trace_id", "context___trace_id")
     , ("method", "attributes___http___request___method")
+    , ("url_path", "attributes___url___path")
     ]
 
 
--- | When a record with no @errors@ payload — a log — still counts as an error. The three
--- signals are alternatives because SDKs populate different ones: a bare @level@, an OTel
--- @severity_number@ (17 is ERROR), or a span-shaped @status_code@.
+-- | When a record counts as an error. The signals are alternatives because SDKs populate
+-- different ones: a bare @level@, an OTel @severity_number@ (17 is ERROR, 21 FATAL), a
+-- span's @status_code@, or a recorded exception.
+-- 'Models.Telemetry.Telemetry.isErrorRecord' is the same rule over a decoded row.
 --
--- One definition, used by both the @errors@ flag below and @is_error@ in
--- 'Models.Apis.LogQueries'. They were separate copies of this text, and the copies in
--- 'Models.Telemetry.Report' have already drifted from it — see the note there.
-severityIsErrorSql :: T.Text
-severityIsErrorSql = "lower(level) = 'error' OR severity___severity_number >= 17 OR status_code = 'ERROR'"
+-- Two predicates deliberately stay separate: RUM's @errorSql@ and the HTTP-error filters
+-- in dashboard templates, whose text TimeFusion's rollups match verbatim.
+isErrorSql :: T.Text
+isErrorSql = "(lower(level) IN ('error', 'fatal') OR severity___severity_number >= 17 OR status_code = 'ERROR' OR attributes___exception___type IS NOT NULL)"
 
 
 -- | The @errors@ flag as the event tables project it: structured error data for a span, or
--- 'severityIsErrorSql' for a log, which carries no @errors@ payload.
+-- 'isErrorSql' for a log, which carries no @errors@ payload.
 --
 -- Shared with the projection in 'Pkg.Parser.otelLogsCols' so a row's @errors: true@ and a
 -- @errors == true@ filter cannot mean two different things. It is the one output field whose
 -- value is computed rather than read from the column of the same name, which is why
 -- 'outputFieldAliases' — a name-to-name map — cannot carry it.
 errorFlagSql :: T.Text
-errorFlagSql = "COALESCE(errors is not null OR (kind = 'log' AND (" <> severityIsErrorSql <> ")), false)"
+errorFlagSql = "COALESCE(errors is not null OR (kind = 'log' AND " <> isErrorSql <> "), false)"
 
 
 -- Transform dot notation to triple-underscore notation for flattened attributes
@@ -1122,7 +1127,6 @@ transformFlattenedAttribute entire
         <> field
         <> "') #>> '{}'))"
   | entire `S.member` flattenedOtelAttributes = T.replace "." "___" entire
-  | entire == "url_path" = "attributes___url___path"
   | otherwise = entire
 
 
@@ -1139,7 +1143,9 @@ instance Display Subject where
     case M.lookup entire outputFieldAliases of
       Just col -> displayPrec prec col
       Nothing
-        | entire `S.member` flattenedOtelAttributes -> displayPrec prec (transformFlattenedAttribute entire)
+        -- Only while the root is still the bare column: a source rewrite that wraps it (a
+        -- metrics JSON read) has opted out of the spans-only flattened columns.
+        | entire `S.member` flattenedOtelAttributes, T.takeWhile (/= '.') entire == x -> displayPrec prec (transformFlattenedAttribute entire)
         | otherwise -> displayPrec prec (buildQuerySequence x keys)
     where
       buildQuerySequence :: T.Text -> [FieldKey] -> T.Text
@@ -1224,35 +1230,18 @@ parseTimespan t
 --
 -- Everything else is REFUSED rather than guessed at — calendar units because
 -- @time_bucket@ has no fixed width for them, longhand aliases because they did
--- not survive the trip to SQL intact (see 'timespanSuffixes'):
+-- not survive the trip to SQL intact:
 --
 -- >>> map kqlTimespanToTimeBucket ["1mo", "1M", "1y", "1 month", "30sec", "10min"]
 -- [Nothing,Nothing,Nothing,Nothing,Nothing,Nothing]
 --
 -- SECURITY: never passes user input through — always reconstructs the string.
 kqlTimespanToTimeBucket :: Text -> Maybe T.Text
-kqlTimespanToTimeBucket timespan = parseBareSeconds ts <|> parsePostgresInterval ts <|> parseKqlFormat ts
+kqlTimespanToTimeBucket timespan =
+  Duration.durationToPostgresInterval <$> (parseBareSeconds ts <|> Duration.parsePostgresInterval ts <|> Duration.parseDuration Duration.CaseSensitive Duration.kqlUnits ts)
   where
     ts = T.strip timespan
-    -- A unitless number is SECONDS, which is what the shipped README means by
-    -- `bin(timestamp, 86400)` — one day. It used to fall through to the
-    -- five-minute default, so that documented example silently drew 5-minute
-    -- buckets. `bin(timestamp, 300)` is unaffected: 300 seconds IS five
-    -- minutes, which is why the old default hid this for so long.
-    parseBareSeconds t = (<> " seconds") . show @Text @Int <$> (readMaybe (toString t) >>= \n -> guard (n > 0) $> n)
-    validUnits = S.fromList ["second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "millisecond", "milliseconds", "microsecond", "microseconds", "nanosecond", "nanoseconds"]
-    -- Parse and reconstruct PostgreSQL interval format (returns validated string, not original input)
-    parsePostgresInterval t = case words t of
-      [num, unit] | Just n <- readMaybe @Int (toString num), unit `S.member` validUnits -> Just $ show n <> " " <> unit
-      _ -> Nothing
-    -- Longest suffix first: "30sec" must match "sec", not "s" with a "30se"
-    -- numeral that fails to read.
-    parseKqlFormat t =
-      listToMaybe
-        [ show n <> " " <> name
-        | (sfx, name) <- sortOn (negate . T.length . fst) timespanSuffixes
-        , Just n <- [T.stripSuffix sfx t >>= readMaybe @Int . toString]
-        ]
+    parseBareSeconds t = (,Duration.Sec) <$> (readMaybe @Int (toString t) >>= \n -> guard (n > 0) $> n)
 
 
 -- | The width a @bin()@ falls back to when a caller renders without validating.
@@ -1260,22 +1249,6 @@ kqlTimespanToTimeBucket timespan = parseBareSeconds ts <|> parsePostgresInterval
 -- which is exactly what made the wrong-bucket bug invisible.
 defaultBinWidth :: T.Text
 defaultBinWidth = "5 minutes"
-
-
--- | Every timespan suffix @bin()@ accepts, mapped to its PostgreSQL unit.
---
--- Deliberately ONLY the single-letter KQL forms plus @µs@/@w@. Multi-character
--- aliases (@sec@, @min@, @hr@, @wk@) were tried and REVERTED on 2026-08-31:
--- 'kqlTimespanToTimeBucket' rendered them correctly — the doctests above prove
--- @"30sec" -> Just "30 seconds"@ — but the query still bucketed at one minute
--- end to end, and @10min@ at roughly five. Something between this function and
--- the emitted SQL mangles them and was not identified. Accepting an alias that
--- silently buckets wrong is the exact bug this module is being fixed for, so
--- they stay rejected (with a message naming the spelling to use) until that
--- path is understood. Do not re-add them without an end-to-end row-count check
--- against a fixed window.
-timespanSuffixes :: [(T.Text, T.Text)]
-timespanSuffixes = ("µs", "microseconds") : ("w", "weeks") : [(u, nm) | (u, nm, _) <- timespanUnits]
 
 
 -- | The error for a @bin()@ width we cannot bucket by, or 'Nothing' when it is
@@ -1338,12 +1311,16 @@ unaryFuncSQL =
     , ("isnotnull", (<> " IS NOT NULL"))
     , ("isempty", \v -> "(" <> v <> " IS NULL OR (" <> v <> ")::text = '')")
     , ("isnotempty", \v -> "(" <> v <> " IS NOT NULL AND (" <> v <> ")::text != '')")
+    , -- A heatmap's latency bucket: four per decade (1, 1.78, 3.16, 5.62 × 10ⁿ), the lower bound.
+      ("log_bin", \v -> "power(10, floor(log10(greatest((" <> v <> ")::float, 1)) * 4) / 4)")
     ]
 
 
 -- | Map scalar function to SQL (consolidates all function->SQL logic).
 -- Empty checks compare text so a numeric argument never coerces '' to Int64.
 --
+-- >>> display (ScalarFunc "log_bin" [Field (Subject "duration" "duration" [])])
+-- "power(10, floor(log10(greatest((duration)::float, 1)) * 4) / 4)"
 -- >>> display (ScalarFunc "isnotempty" [Num "42"])
 -- "(42 IS NOT NULL AND (42)::text != '')"
 -- >>> display (ScalarFunc "isempty" [Null])
@@ -1373,6 +1350,8 @@ scalarFuncToSQL name args
 -- "attributes->'app'->>'flag' = 'true'"
 -- >>> display (Cmp NotEq (Subject "" "attributes" [FieldKey "app", FieldKey "flag"]) (Boolean False))
 -- "attributes->'app'->>'flag' != 'false'"
+-- >>> display (Cmp GT (Subject "" "attributes" [FieldKey "job", FieldKey "duration_seconds"]) (Num "0"))
+-- "CASE WHEN attributes->'job'->>'duration_seconds' ~ '^-?[0-9]+(\\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN (attributes->'job'->>'duration_seconds')::float8 END > 0"
 --
 -- >>> display (Cmp Eq (Subject "" "abc" [ArrayWildcard "",FieldKey "xyz"]) (Str "val"))
 -- "jsonb_path_exists(to_jsonb(abc), '$[*].\"xyz\" ? (@ == \"val\")'::jsonpath)"
@@ -1390,7 +1369,7 @@ scalarFuncToSQL name args
 -- spellings of each verdict agree:
 --
 -- >>> display (Cmp Eq (Subject "errors" "errors" []) (Boolean True))
--- "(COALESCE(errors is not null OR (kind = 'log' AND (lower(level) = 'error' OR severity___severity_number >= 17 OR status_code = 'ERROR')), false))"
+-- "(COALESCE(errors is not null OR (kind = 'log' AND (lower(level) IN ('error', 'fatal') OR severity___severity_number >= 17 OR status_code = 'ERROR' OR attributes___exception___type IS NOT NULL)), false))"
 -- >>> display (Cmp NotEq (Subject "errors" "errors" []) (Boolean True)) == display (Cmp Eq (Subject "errors" "errors" []) (Boolean False))
 -- True
 -- >>> T.isPrefixOf "(NOT " (display (Cmp Eq (Subject "errors" "errors" []) (Boolean False)))
@@ -1400,6 +1379,23 @@ scalarFuncToSQL name args
 --
 -- >>> display (Cmp NotEq (Subject "errors" "errors" []) Null)
 -- "errors IS NOT NULL"
+--
+-- A bare JSONB column holds its value's JSON encoding, so a string is compared in that form;
+-- @body == "x"@ matched nothing and scanned the whole window until the statement timed out:
+--
+-- Equality also matches its longest word (3+ chars) as a literal, a superset TimeFusion serves
+-- from its text index; without it an hour of `body == "x"` decoded every row (1.4 GB on prod):
+--
+-- >>> display (Cmp Eq (Subject "" "body" []) (Str "it's done"))
+-- "(body::text ~* 'done' AND body = '\"it''s done\"')"
+-- >>> display (Cmp Eq (Subject "" "body" []) (Str "ok"))
+-- "body = '\"ok\"'"
+-- >>> display (Cmp NotEq (Subject "" "body" []) (Str "it's done"))
+-- "body != '\"it''s done\"'"
+-- >>> display (Match NotIn (Subject "" "body" []) (List [Str "a", Str "b"]))
+-- "body NOT IN ('\"a\"','\"b\"')"
+-- >>> display (Cmp Eq (Subject "" "name" []) (Str "x"))
+-- "name = 'x'"
 --
 -- -- abc[*].xyz which should generate something else than what is generated.
 -- -- TODO: investigate and then FIXME
@@ -1547,7 +1543,7 @@ searchExpr t = Paren (F1.foldr1 Or ((\c -> Regex CI (Subject c c []) (freeTextRe
 
 -- Helper function to handle the common display logic
 displayExprHelper :: Either CmpOp MatchOp -> Int -> Subject -> Values -> Builder
-displayExprHelper op prec sub val =
+displayExprHelper op prec sub given =
   displayParen (prec > 0)
     $ if subjectHasWildcard sub
       then displayPrec prec (renderJsonpathSQL op sub val)
@@ -1569,6 +1565,10 @@ displayExprHelper op prec sub val =
         -- `->>` yields text, and text = boolean fails the whole query on both TimeFusion and
         -- Postgres; a JSON boolean reads back as the text 'true'/'false'.
         (Left c, Boolean b) | Subject _ _ (_ : _) <- sub, c `elem` [Eq, NotEq] -> displayPrec prec sub <> displayBuilder (" " <> sqlOp <> " ") <> displayPrec prec (Str (bool "false" "true" b))
+        -- `->>` yields text, and text > 0 failed the whole query (#564); materialized attributes are
+        -- typed columns and compare as they are. A value that is not a number reads as NULL, so it
+        -- fails the comparison rather than the query.
+        (Left _, Num _) | "->>" `T.isInfixOf` display sub -> "CASE WHEN " <> displayPrec prec sub <> " ~ '^-?[0-9]+(\\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN (" <> displayPrec prec sub <> ")::float8 END " <> displayPrec @T.Text prec sqlOp <> " " <> displayPrec prec val
         (Right m, List vs) | m `elem` [In, NotIn] -> displayPrec prec sub <> displayBuilder (" " <> sqlOp <> " (") <> commaSep vs <> ")"
         -- has_any/has_all fan the (escaped, case-insensitive) literal match over the list
         (Right m, List vs) | Just j <- lookup m [(HasAny, " OR "), (HasAll, " AND ")] -> "(" <> (mconcat . intersperse j . map (\v -> subAsText <> " ~* " <> reTerm "" "" v)) vs <> ")"
@@ -1576,8 +1576,23 @@ displayExprHelper op prec sub val =
         -- is regex-escaped and rendered as `~*`, mirroring the wildcard jsonpath path
         -- (like_regex + escapeRegex). ^/$ anchor startswith/endswith; negation is `!~*`.
         (Right m, _) | (neg, base) <- matchPolarity m, Just (pre, post) <- literalAnchors base -> subAsText <> (if neg then " !~* " else " ~* ") <> reTerm pre post val
-        _ -> displayPrec prec sub <> " " <> displayPrec @T.Text prec sqlOp <> " " <> displayPrec prec val
+        (Left Eq, Str _)
+          | Subject _ col [] <- sub
+          , isJsonbColumn col
+          , Str s <- given
+          , Just w <- viaNonEmpty (F1.maximumBy (comparing T.length)) (T.split (not . isAlphaNum) s)
+          , T.length w >= 3 ->
+              "(" <> subAsText <> " ~* " <> displayPrec prec (Str w) <> " AND " <> plain <> ")"
+        _ -> plain
   where
+    plain = displayPrec prec sub <> " " <> displayPrec @T.Text prec sqlOp <> " " <> displayPrec prec val
+    val = case sub of
+      Subject _ col [] | isJsonbColumn col, op `elem` [Left Eq, Left NotEq, Right In, Right NotIn] -> asJson given
+      _ -> given
+    asJson = \case
+      Str t -> Str (jsonString t)
+      List vs -> List (map asJson vs)
+      v -> v
     sqlOp = snd (either cmpTokens matchTokens op)
     literalAnchors = \case
       (Has; Contains) -> Just ("", "")
@@ -1854,3 +1869,16 @@ resolveWildcardTimes now = go
 -- | KQL timespan (@1h30m@, @7d@, @500ms@) to seconds, for ago() arithmetic.
 timespanToSeconds :: Text -> NominalDiffTime
 timespanToSeconds = snd . parseTimespan
+
+
+-- | A KQL string literal. Escaping matters: a value carrying a @"@ would close the literal
+-- early, and the parser reads @\\@ as an escape, so backslashes go first.
+--
+-- >>> kqlQuoted "say \"hi\""
+-- "\"say \\\"hi\\\"\""
+-- >>> kqlQuoted "C:\\tmp"
+-- "\"C:\\\\tmp\""
+-- >>> kqlQuoted "a\\\"b"
+-- "\"a\\\\\\\"b\""
+kqlQuoted :: Text -> Text
+kqlQuoted value = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" value) <> "\""

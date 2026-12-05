@@ -20,7 +20,8 @@ const DARK_THEME_COLORS = [
   '#73c0de', '#ee6666'
 ];
 
-const currentTheme = (): 'light' | 'dark' => typeof document !== 'undefined' && document.body?.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+export const isDarkTheme = (): boolean => typeof document !== 'undefined' && document.body?.getAttribute('data-theme') === 'dark';
+const currentTheme = (): 'light' | 'dark' => (isDarkTheme() ? 'dark' : 'light');
 export const getSeriesPalette = (theme: 'light' | 'dark' = currentTheme()) =>
   theme === 'dark' ? DARK_THEME_COLORS : LIGHT_THEME_COLORS;
 const themeColors = () => getSeriesPalette();
@@ -33,6 +34,7 @@ const LOG_LEVEL_COLORS: Record<string, string> = {
   'failed': '#ee6666',
   'exception': '#ee6666',
   'critical': '#ee6666',
+  'fatal': '#ee6666',
   'warning': '#fac858',
   'warn': '#fac858',
   'success': '#91cc75',
@@ -45,7 +47,7 @@ const LOG_LEVEL_COLORS: Record<string, string> = {
 // CSS token → log level mapping for runtime resolution from the design system.
 // Maps semantic CSS custom properties to the log level keys they should override.
 const LOG_LEVEL_TOKEN_MAP: Record<string, string[]> = {
-  '--color-fillError-strong': ['error', 'fail', 'failed', 'exception', 'critical'],
+  '--color-fillError-strong': ['error', 'fail', 'failed', 'exception', 'critical', 'fatal'],
   '--color-fillWarning-strong': ['warning', 'warn'],
   '--color-fillSuccess-strong': ['success', 'ok'],
   '--color-fillInformation-strong': ['info'],
@@ -63,7 +65,7 @@ export function resolveLogLevelColors(): Record<string, string> {
   for (const [token, keys] of Object.entries(LOG_LEVEL_TOKEN_MAP)) {
     const raw = cs.getPropertyValue(token).trim();
     if (!raw) continue;
-    const hex = _toHex(raw);
+    const hex = toHexColor(raw);
     if (hex) for (const k of keys) resolved[k] = hex;
   }
   _resolvedLogLevelColors = resolved;
@@ -72,15 +74,17 @@ export function resolveLogLevelColors(): Record<string, string> {
 
 export function invalidateLogLevelColors(): void { _resolvedLogLevelColors = null; }
 
-// Minimal oklch/rgb → hex converter using a canvas pixel read
-function _toHex(cssColor: string): string {
-  if (typeof document === 'undefined') return '';
+// Convert any CSS color (including oklch) to hex/rgba using a canvas pixel read.
+export function toHexColor(cssColor: string): string {
+  if (!cssColor || typeof document === 'undefined') return '';
   if (!_hexCanvas) { _hexCanvas = document.createElement('canvas'); _hexCanvas.width = 1; _hexCanvas.height = 1; _hexCtx = _hexCanvas.getContext('2d', { willReadFrequently: true })!; }
   _hexCtx!.clearRect(0, 0, 1, 1);
   _hexCtx!.fillStyle = cssColor;
   _hexCtx!.fillRect(0, 0, 1, 1);
-  const [r, g, b] = _hexCtx!.getImageData(0, 0, 1, 1).data;
-  return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('');
+  const [r, g, b, a] = _hexCtx!.getImageData(0, 0, 1, 1).data;
+  return a < 255
+    ? `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`
+    : '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('');
 }
 let _hexCanvas: HTMLCanvasElement | null = null;
 let _hexCtx: CanvasRenderingContext2D | null = null;
@@ -99,7 +103,7 @@ function hashString(str: string): number {
 // Get color for HTTP status codes
 export function getStatusCodeColor(code: number | string): string {
   const grouped = typeof code === 'string' && /^[2-5]xx$/i.test(code) ? Number(code[0]) * 100 : Number(code);
-  const dark = currentTheme() === 'dark';
+  const dark = isDarkTheme();
   if (grouped >= 200 && grouped < 300) return dark ? '#34d399' : '#059669';
   if (grouped >= 300 && grouped < 400) return dark ? '#38bdf8' : '#0284c7';
   if (grouped >= 400 && grouped < 500) return dark ? '#fbbf24' : '#d97706';
@@ -110,10 +114,11 @@ export function getStatusCodeColor(code: number | string): string {
 // Get color for percentiles
 export function getPercentileColor(percentile: string): string {
   const normalized = percentile.toLowerCase().trim();
-  const dark = currentTheme() === 'dark';
+  const dark = isDarkTheme();
   const colors: Record<string, string> = dark
-    ? { p50: '#4ade80', median: '#4ade80', p75: '#34d399', q1: '#34d399', p90: '#fbbf24', p95: '#fb923c', q3: '#fb923c', p99: '#f87171', p100: '#fb7185', max: '#fb7185', min: '#4ade80' }
-    : { p50: '#16a34a', median: '#16a34a', p75: '#059669', q1: '#059669', p90: '#bd7d00', p95: '#ea580c', q3: '#ea580c', p99: '#ef4444', p100: '#f43f5e', max: '#f43f5e', min: '#16a34a' };
+    // One cool→hot ramp with a distinct hue per step: p50/p75 were two near-identical greens.
+    ? { p50: '#2dd4bf', median: '#2dd4bf', p75: '#60a5fa', q1: '#60a5fa', p90: '#facc15', p95: '#fb923c', q3: '#fb923c', p99: '#f87171', p100: '#f472b6', max: '#f472b6', min: '#2dd4bf' }
+    : { p50: '#0d9488', median: '#0d9488', p75: '#3b82f6', q1: '#3b82f6', p90: '#b38600', p95: '#ea580c', q3: '#ea580c', p99: '#dc2626', p100: '#db2777', max: '#db2777', min: '#0d9488' };
   const palette = themeColors();
   return colors[normalized] || palette[hashString(percentile) % palette.length];
 }
@@ -133,13 +138,20 @@ export function getLogLevelColor(text: string): string {
 }
 
 // Main function to get deterministic color for any series
-export function getSeriesColor(value: string, context?: 'status' | 'percentile' | 'service' | 'log'): string {
+/** collapseLongTail's "Other (k)" series; the colour mapping reads it back, so one definition names it. */
+export const otherBucketLabel = (hidden: number) => `Other (${hidden})`;
+export const OTHER_BUCKET = /^Other \(\d+\)$/;
+
+// `unhashed` replaces the name-hash fallback: a lone series has no other series to tell apart from,
+// and a hashed red or amber would read as an error or a warning.
+export function getSeriesColor(value: string, context?: 'status' | 'percentile' | 'service' | 'log', unhashed?: string): string {
   const colors = themeColors();
   // Handle null and undefined values with visible but muted blue-gray
   if (value && value.toLowerCase() === 'unset') {
     return '#7c8db5'; // Visible desaturated blue — muted but clearly present on dark backgrounds
   }
-  if (value && ['null', 'undefined', 'unknown'].includes(value.toLowerCase())) {
+  // "Other (k)" is collapseLongTail's bucket, not a service: it must not claim a service's hue.
+  if (value && (['null', 'undefined', 'unknown'].includes(value.toLowerCase()) || OTHER_BUCKET.test(value))) {
     return '#9ca3af'; // Gray-400 — neutral, WCAG-safe contrast on dark backgrounds
   }
   
@@ -181,7 +193,7 @@ export function getSeriesColor(value: string, context?: 'status' | 'percentile' 
   }
   
   // Default: Use hash-based color selection for consistent service colors
-  return colors[hashString(value) % colors.length];
+  return unhashed ?? colors[hashString(value) % colors.length];
 }
 
 // Tailwind class to hex mapping for service colors. These values are the
@@ -213,7 +225,7 @@ const DARK_TAILWIND_TO_HEX: Record<string, string> = Object.fromEntries(
 );
 
 // Convert hex to HSL
-function hexToHsl(hex: string): [number, number, number] {
+export function hexToHsl(hex: string): [number, number, number] {
   const r = parseInt(hex.slice(1, 3), 16) / 255;
   const g = parseInt(hex.slice(3, 5), 16) / 255;
   const b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -253,7 +265,7 @@ export function getContrastTextColor(hexColor: string): string {
 
 // Convert Tailwind class to hex color
 export function tailwindToHex(tailwindClass: string): string {
-  const palette = currentTheme() === 'dark' ? DARK_TAILWIND_TO_HEX : TAILWIND_TO_HEX;
+  const palette = isDarkTheme() ? DARK_TAILWIND_TO_HEX : TAILWIND_TO_HEX;
   return palette[tailwindClass] || themeColors()[0];
 }
 

@@ -13,14 +13,19 @@ import type { Request } from './completion-worker';
 export type { SchemaData, FieldInfo } from './schema-index';
 type WorkerRequest = Request extends infer R ? (R extends { id: number } ? Omit<R, 'id'> : never) : never;
 type Resolver = (schema: string, prefix: string) => Promise<CompletionField[]>;
+type WorkerSession = {
+  kind: 'running';
+  worker: Worker;
+  requests: Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void }>;
+  loads: Map<string, Promise<void>>;
+};
 
 export class SchemaManager {
   private libraries = new Map<number, LibraryItem[]>();
   private versions = new Map<string, number>();
   private data = new Map<string, SchemaData>();
   private local = new Map<string, SchemaIndex>();
-  private worker: Worker | null = null;
-  private requests = new Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void }>();
+  private workerState: { kind: 'idle' } | WorkerSession = { kind: 'idle' };
   private sequence = 0;
   private clients = new Set<number>();
   acquire = (client: number) => {
@@ -32,34 +37,46 @@ export class SchemaManager {
   private nestedResolver?: Resolver;
   private valueResolver?: (schema: string, field: string) => Promise<string[]>;
   private listeners = new Set<() => void>();
-  private loads = new Map<string, Promise<void>>();
   private key(table: string, project = '') {
     return `${project}:${table}`;
   }
-  private rpc<T>(request: WorkerRequest): Promise<T> {
-    if (!this.worker) {
-      this.worker = new CompletionWorker();
-      this.worker.onmessage = ({ data }) => {
-        const pending = this.requests.get(data.id);
-        this.requests.delete(data.id);
+  private workerSession(request: WorkerRequest): WorkerSession {
+    if (this.workerState.kind === 'idle') {
+      const session: WorkerSession = { kind: 'running', worker: new CompletionWorker(), requests: new Map(), loads: new Map() };
+      this.workerState = session;
+      session.worker.onmessage = ({ data }) => {
+        if (this.workerState !== session) return;
+        const pending = session.requests.get(data.id);
+        session.requests.delete(data.id);
         if (data.error) pending?.reject(new Error(data.error));
         else pending?.resolve(data.value);
       };
-      this.worker.onerror = () => {
-        for (const pending of this.requests.values()) pending.reject(new Error('Completion worker failed'));
-        this.requests.clear();
-        this.worker?.terminate();
-        this.worker = null;
-      };
-      for (const [client, items] of this.libraries) this.worker.postMessage({ op: 'library', id: 0, key: '', client, items });
+      session.worker.onerror = () => this.stopWorker(session, new Error('Completion worker failed'));
+      for (const [client, items] of this.libraries) session.worker.postMessage({ op: 'library', id: 0, key: '', client, items });
       for (const [key, data] of this.data) {
-        if (request.op !== 'schema' || request.key !== key) this.worker.postMessage({ op: 'schema', id: 0, key, data });
+        if (request.op !== 'schema' || request.key !== key) session.worker.postMessage({ op: 'schema', id: 0, key, data });
       }
     }
+    return this.workerState;
+  }
+  private stopWorker(session: WorkerSession, reason: Error) {
+    if (this.workerState !== session) return;
+    this.workerState = { kind: 'idle' };
+    session.worker.terminate();
+    for (const pending of session.requests.values()) pending.reject(reason);
+    session.requests.clear();
+    session.loads.clear();
+  }
+  private rpc<T>(request: WorkerRequest, session = this.workerSession(request)): Promise<T> {
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
-      this.requests.set(id, { resolve, reject });
-      this.worker!.postMessage({ ...request, id });
+      session.requests.set(id, { resolve, reject });
+      try {
+        session.worker.postMessage({ ...request, id });
+      } catch (error) {
+        session.requests.delete(id);
+        reject(error);
+      }
     });
   }
   getRevision = () => this.revision;
@@ -93,20 +110,22 @@ export class SchemaManager {
   load = async (table: string, url: string, project = ''): Promise<void> => {
     const key = this.key(table, project);
     if (this.data.has(key)) return;
-    let load = this.loads.get(key);
+    const request = { op: 'load', key, url: new URL(url, location.href).href } as const;
+    const session = this.workerSession(request);
+    let load = session.loads.get(key);
     if (!load) {
       const version = this.versions.get(key) || 0;
-      load = this.rpc<SchemaData>({ op: 'load', key, url: new URL(url, location.href).href })
+      load = this.rpc<SchemaData>(request, session)
         .then((data) => {
-          if ((this.versions.get(key) || 0) !== version) return;
+          if (this.workerState !== session || (this.versions.get(key) || 0) !== version) return;
           this.data.set(key, data);
           this.changed(table);
         })
         .catch((e) => {
-          this.loads.delete(key);
+          session.loads.delete(key);
           throw e;
         });
-      this.loads.set(key, load);
+      session.loads.set(key, load);
     }
     return load;
   };
@@ -148,22 +167,18 @@ export class SchemaManager {
     this.clients.delete(client);
     this.libraries.delete(client);
     if (!this.clients.size) {
-      this.worker?.terminate();
-      this.worker = null;
-      for (const request of this.requests.values()) request.reject(new Error('Editor disconnected'));
-      this.requests.clear();
-      this.loads.clear();
+      if (this.workerState.kind === 'running') this.stopWorker(this.workerState, new Error('Editor disconnected'));
       while (this.data.size > 8) {
         const key = this.data.keys().next().value!;
         this.data.delete(key);
         this.local.delete(key);
         this.versions.delete(key);
       }
-    } else if (this.worker) void this.rpc({ op: 'release', key: '', client }).catch(() => {});
+    } else if (this.workerState.kind === 'running') void this.rpc({ op: 'release', key: '', client }).catch(() => {});
   };
   setLibrary = (client: number, items: LibraryItem[]) => {
     this.libraries.set(client, items);
-    if (this.worker) void this.rpc({ op: 'library', key: '', client, items }).catch(() => {});
+    if (this.workerState.kind === 'running') void this.rpc({ op: 'library', key: '', client, items }).catch(() => {});
   };
   setNestedResolver = (fn: Resolver) => {
     this.nestedResolver = fn;
@@ -193,4 +208,9 @@ export class SchemaManager {
     (await this.resolveNested(this.defaultSchema, path.join('.'))).map((f) => ({ name: f.name, info: f }));
 }
 export const schemaManager = new SchemaManager();
+/** Kept for integrations that initialize the shared schema before mounting. */
+export function initializeDefaultSchema(): void {
+  schemaManager.setSchemas(['spans', 'metrics']);
+  schemaManager.setDefaultSchema('spans');
+}
 if (typeof window !== 'undefined') (window as any).schemaManager = schemaManager;

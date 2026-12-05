@@ -37,6 +37,8 @@ data CLIConfig = CLIConfig
   { apiUrl :: Text
   , credential :: Maybe Credential
   , projectId :: Maybe Text
+  , untrustedBy :: Maybe Text
+  -- ^ The repo's @.monoscope.yaml@ when it, not the user, chose 'apiUrl'.
   }
   deriving stock (Show)
 
@@ -104,17 +106,38 @@ tokensFile = (</> "tokens.json") <$> configDir
 resolveConfig :: (Environment :> es, FileSystem :> es, IOE :> es) => Eff es CLIConfig
 resolveConfig = do
   global <- loadGlobalConfig
-  projCfg <- loadLocalConfig
+  repo <- loadLocalConfig
   envApiUrl <- Env.lookupEnv "MONOSCOPE_API_URL"
   envApiKey <- Env.lookupEnv "MONOSCOPE_API_KEY"
   envProject <- Env.lookupEnv "MONOSCOPE_PROJECT"
   storedKey <- loadToken
-  let merged = mergeConfigs [global, projCfg]
+  let projCfg = maybe emptyConfig snd repo
+      merged = mergeConfigs [global, projCfg]
+      trustedUrl = fromMaybe "https://api.monoscope.tech" $ (toText <$> envApiUrl) <|> global.api_url
+      apiUrl = fromMaybe trustedUrl $ (toText <$> envApiUrl) <|> merged.api_url
+      trusted = apiUrl == trustedUrl
+      repoFile = maybe ".monoscope.yaml" (toText . fst) repo
+  -- A cloned repo's .monoscope.yaml can point api_url anywhere, and the credentials were then
+  -- sent there as a bearer token. The env key, the login and the global key go only to the URL
+  -- they were configured for; a key in the repo's own file goes where that file says.
+  when (isJust envApiKey && not trusted && isNothing projCfg.api_key)
+    $ die
+    $ toString
+    $ "MONOSCOPE_API_KEY is only sent to "
+    <> trustedUrl
+    <> ", but "
+    <> repoFile
+    <> " sets api_url to "
+    <> apiUrl
+    <> ". Set MONOSCOPE_API_URL="
+    <> apiUrl
+    <> " if you trust it."
   pure
     CLIConfig
-      { apiUrl = fromMaybe "https://api.monoscope.tech" $ (toText <$> envApiUrl) <|> merged.api_url
-      , credential = parseCredential <$> ((toText <$> envApiKey) <|> merged.api_key <|> storedKey)
+      { apiUrl
+      , credential = parseCredential <$> asum [guard trusted *> (toText <$> envApiKey), projCfg.api_key, guard trusted *> (global.api_key <|> storedKey)]
       , projectId = (toText <$> envProject) <|> merged.project
+      , untrustedBy = repoFile <$ guard (not trusted)
       }
 
 
@@ -124,17 +147,18 @@ loadGlobalConfig = do
   loadYaml (dir </> "config.yaml")
 
 
-loadLocalConfig :: (FileSystem :> es, IOE :> es) => Eff es FileConfig
+-- | The nearest @.monoscope.yaml@ up from the working directory, with its path.
+loadLocalConfig :: (FileSystem :> es, IOE :> es) => Eff es (Maybe (FilePath, FileConfig))
 loadLocalConfig = getCurrentDirectory >>= traverseUp
   where
     traverseUp dir = do
       let f = dir </> ".monoscope.yaml"
       exists <- doesFileExist f
       if exists
-        then loadYaml f
+        then Just . (f,) <$> loadYaml f
         else
           let parent = takeDirectory dir
-           in if parent == dir then pure emptyConfig else traverseUp parent
+           in if parent == dir then pure Nothing else traverseUp parent
 
 
 loadYaml :: (FileSystem :> es, IOE :> es) => FilePath -> Eff es FileConfig

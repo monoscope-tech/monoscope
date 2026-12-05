@@ -1,14 +1,15 @@
+{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (jobsWorkerInit, jobsRunner, ensureDailyJobScheduled, processBackgroundJob, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl) where
+module BackgroundJobs (notifyPlanChange, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM.TBQueue (isFullTBQueue, readTBQueue, writeTBQueue)
 import Control.Exception qualified as CE
-import Control.Lens (view, (.~), (?~), (^.), (^..), (^?), _1, _3)
-import Control.Monad.Extra (whileM)
+import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _1, _3)
+import Control.Monad.Except (throwError)
+import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AL
 import Data.Aeson.QQ (aesonQQ)
@@ -17,6 +18,9 @@ import Data.CaseInsensitive qualified as CI
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Default (def)
 import Data.Default qualified as Default
+import Data.Effectful.AgentWorkspace qualified as Workspace
+import Data.Effectful.CodeReview qualified as CodeReview
+import Data.Effectful.GitPublication qualified as Publication
 import Data.Effectful.Hasql (Hasql, withHasqlTimefusion)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as ELLM
@@ -30,23 +34,26 @@ import Data.List.Extra (chunksOf, headDef, nubOrdOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Ord (clamp)
-import Data.Pool (withResource)
+import Data.Pool (Pool, withResource)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time (DayOfWeek (Monday), UTCTime (..), addDays, addUTCTime, dayOfWeek, formatTime)
-import Data.Time.Clock (NominalDiffTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, diffUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.Format (defaultTimeLocale)
-import Data.Time.LocalTime (utc, utcToZonedTime)
+import Data.Time.Zones qualified as TZ
+import Data.Time.Zones.All qualified as TZ
 import Data.Vector qualified as V
 import Data.Vector.Algorithms.Intro qualified as VA
 import Database.PostgreSQL.Simple qualified as SimplePG
 import Database.PostgreSQL.Simple.SqlQQ (sql)
+import Database.PostgreSQL.Simple.Types (QualifiedIdentifier (..))
 import Deriving.Aeson qualified as DAE
-import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, IOE, (:>))
-import Effectful.Concurrent.Async (concurrently, concurrently_, forConcurrently, forConcurrently_)
+import Effectful.Concurrent qualified as EC
+import Effectful.Concurrent.Async (concurrently_, forConcurrently, forConcurrently_, race)
+import Effectful.Error.Static (runErrorNoCallStack)
 import Effectful.Ki qualified as Ki
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
@@ -55,14 +62,13 @@ import Effectful.Time qualified as Time
 import Effectful.Timeout qualified as Timeout
 import Hasql.Interpolate qualified as HI
 import Hasql.Session qualified as Session
-import Hasql.TH (resultlessStatement, singletonStatement)
+import Hasql.TH (resultlessStatement)
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Kafka.Consumer qualified as KC
 import Kafka.Consumer.Types (ConsumerGroupId (..), Offset (..), PartitionOffset (..), TopicPartition (..))
 import Kafka.Metadata qualified as KM
 import Kafka.Producer (KafkaProducer)
-import Kafka.Producer qualified as KProd
 import Kafka.Types (Millis (..), TopicName (..))
 import Kafka.Types qualified as KT
 import Langchain.DocumentLoader.Core qualified
@@ -74,38 +80,48 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Integrations
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.LogQueries qualified as LogQueries
+import Models.Apis.MonitorDefinitions (compileAlertSql, monitorToInput)
+import Models.Apis.Monitors (monitorStatus)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PatternMerge qualified as PatternMergeDB
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Apis.Uptime qualified as Uptime
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
+import Models.Projects.ImpactReviews qualified as ImpactReviews
+import Models.Projects.OnboardingInstrument qualified as InstrumentRuns
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
-import Models.Telemetry.Report qualified as Report
 import Models.Telemetry.ServiceGraph qualified as ServiceGraph
 import Models.Telemetry.Telemetry (SeverityLevel (..), generateSummary, insertSystemLog, mkSystemLog)
 import Models.Telemetry.Telemetry qualified as Telemetry
+import Network.HTTP.Client qualified as HTTP
 import Network.HTTP.Types (urlEncode)
+import Network.HTTP.Types qualified as HT
 import Network.Wreq qualified as Wreq
 import OddJobs.ConfigBuilder (mkConfig)
-import OddJobs.Job (ConcurrencyControl (..), Config (cfgJobOrdering), Job (..), JobOrdering (EarliestRunAtFirst), LogEvent (..), LogLevel, createJob, scheduleJob, startJobRunner, throwParsePayload)
+import OddJobs.Job (ConcurrencyControl (..), Config (cfgConcurrencyControl, cfgDefaultJobTimeout, cfgJobOrdering, cfgOnJobFailed, cfgOnJobTimeout, cfgTableName), Job (..), JobErrHandler (..), JobOrdering (EarliestRunAtFirst), LogEvent (..), LogLevel, Seconds (..), Status (Failed), startJobRunner, throwParsePayload)
 import OddJobs.Types (FailureMode (FailPermanent))
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Trace (TracerProvider)
 import Pages.Bots.Slack qualified as Slack
 import Pages.Bots.Utils qualified as Bots
+import Pages.LLM qualified as LLM
 import Pages.Replay qualified as Replay
-import Pages.Reports qualified as RP
 import Pkg.AI qualified as AI
+import Pkg.AdConversions qualified as AdConversions
+import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (BaselineState (..), UUIDId (..), WrappedEnumSC (..), rawSql, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe, withPgHeartbeat)
 import Pkg.Drain qualified as Drain
 import Pkg.EmailTemplates qualified as ET
 import Pkg.ErrorFingerprint qualified as EF
@@ -115,28 +131,32 @@ import Pkg.ImpactReview qualified as ImpactReview
 import Pkg.Mail (NotificationAlerts (..), RuntimeAlertType (..), addConvertKitUserOrganization, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendSlackMessage, sendWhatsAppAlert)
 import Pkg.Mail qualified as Mail
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser
-import Pkg.PatternMerge qualified as PatternMerge
+import Pkg.OnboardingInstrument qualified as OnboardingInstrument
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.Queue (getOrInitKafkaProducer, kafkaSaslExtraProps)
-import Pkg.SchemaLearning.Catalog (SummaryDoc (..))
-import Pkg.SchemaLearning.Hot qualified as SchemaHot
-import Pkg.SchemaLearning.Worker qualified as SchemaWorker
-import Pkg.TraceSessionCache qualified as TSC
-import ProcessMessage (classifyUrlPath, classifyUrlPathWith, extractObservation, fetchProjectCache, mkBatchPathClassifiers, mkPathClassifier, processSpanToEntities)
+import Pkg.Queue qualified as Queue
+import Pkg.SchemaLearning (SummaryDoc (..))
+import Pkg.SchemaLearning qualified as SchemaLearning
+import Pkg.UsageTelemetry qualified as UsageTelemetry
+import ProcessMessage (classifyUrlPath, classifyUrlPathWith, extractObservation, mkBatchPathClassifiers, mkPathClassifier, processSpanToEntities)
 import PyF (fmtTrim)
 import Relude hiding (ask, local)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Relude.Extra.Tuple (fmapToSnd)
 import System.Clock (Clock (Monotonic), diffTimeSpec, getTime, toNanoSecs)
 import System.Config qualified as Config
+import System.Directory (findExecutable)
 import System.Logging qualified as Log
-import System.Tracing (SpanStatus (..), Tracing, addEvent, forkWithCtx, setStatus, withSpan, withSpan_)
+import System.Posix.Process (getProcessID)
+import System.Posix.Unistd (SystemID (nodeName), getSystemID)
+import System.Random (randomRIO)
+import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
-import UnliftIO.Exception (bracket, catch, finally, throwIO, try, tryAny)
-import Utils (FreeTierStatus (..), calculateCycleStartDate, formatUTC, formatUTCMicros, freeTierUsageStatus, hostPath, nonEmptyT, toUriStr, toXXHash, truncateHour, usageWindowStart)
+import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
+import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, toXXHash, truncateHour, usageSettleTime, usageWindowStart)
+import Web.Links
 
 
 sendMessageToDiscord :: Config.AuthContext -> Text -> ATBackgroundCtx ()
@@ -149,20 +169,24 @@ jobTypeName :: BgJobs -> Text
 jobTypeName bgJob = T.takeWhile (/= ' ') $ toText $ show bgJob
 
 
-jobsRunner :: Logger -> Config.AuthContext -> TracerProvider -> Job -> IO ()
-jobsRunner logger authCtx tp job = when authCtx.config.enableBackgroundJobs $ do
+jobsRunner :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> Job -> IO ()
+jobsRunner logger authCtx tp projectTools job = when authCtx.config.enableBackgroundJobs $ do
   bgJob <- throwParsePayload job
   void $ runBackground logger authCtx tp $ do
     let jobType = jobTypeName bgJob
-    withSpan
+        QualifiedIdentifier _ queue = Jobs.jobTable bgJob
+    withSpanKind
+      Consumer
       ("background_job." <> jobType)
-      [ ("job.id", OA.toAttribute job.jobId)
-      , ("job.type", OA.toAttribute jobType)
-      , ("job.attempts", OA.toAttribute job.jobAttempts)
-      ]
+      ( [ ("job.id", OA.toAttribute job.jobId)
+        , ("job.type", OA.toAttribute jobType)
+        , ("job.attempts", OA.toAttribute job.jobAttempts)
+        ]
+          <> messagingAttrs OddJobs queue Process
+      )
       $ \sp -> do
         addEvent sp "job.started" []
-        result <- try $ processBackgroundJob authCtx bgJob
+        result <- try $ processBackgroundJobWithTools projectTools authCtx bgJob
         -- Re-throw after recording, so odd-jobs still sees the failure.
         case result of
           Left (e :: SomeException) -> do
@@ -178,17 +202,17 @@ jobsRunner logger authCtx tp job = when authCtx.config.enableBackgroundJobs $ do
 -- | Enqueue background jobs for immediate execution. The pool checkout and the
 -- @"background_jobs"@ queue name were respelled at 22 call sites before this.
 enqueueJobs :: MonadIO m => Config.AuthContext -> [BgJobs] -> m ()
-enqueueJobs ctx jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (void . createJob conn "background_jobs") jobs
+enqueueJobs ctx jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (\j -> Jobs.enqueueJob conn (Jobs.jobTable j) j) jobs
 
 
 -- | Enqueue background jobs to run at a given time.
 enqueueAt :: MonadIO m => Config.AuthContext -> UTCTime -> [BgJobs] -> m ()
-enqueueAt ctx at jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (\j -> void $ scheduleJob conn "background_jobs" j at) jobs
+enqueueAt ctx at jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (\j -> Jobs.enqueueJobAt conn (Jobs.jobTable j) at j) jobs
 
 
 -- | Enqueue each job independently; a failed enqueue does not abort the rest and is returned under its label.
 enqueueEach :: MonadIO m => Config.AuthContext -> [(a, BgJobs)] -> m [(a, SomeException)]
-enqueueEach ctx jobs = liftIO $ withResource ctx.jobsPool \conn -> lefts <$> forM jobs \(k, j) -> first (k,) <$> tryAny (void $ createJob conn "background_jobs" j)
+enqueueEach ctx jobs = liftIO $ withResource ctx.jobsPool \conn -> lefts <$> forM jobs \(k, j) -> first (k,) <$> tryAny (Jobs.enqueueJob conn (Jobs.jobTable j) j)
 
 
 enqueueAIRoutine :: MonadIO m => Config.AuthContext -> UUIDId "ai_routine" -> UTCTime -> m ()
@@ -197,14 +221,18 @@ enqueueAIRoutine ctx routineId at = enqueueAt ctx at [Jobs.AIRoutineRun routineI
 
 -- | URL for a project's main view.
 projectUrl :: Config.AuthContext -> Projects.ProjectId -> Text
-projectUrl ctx pid = hostPath ctx.env.hostUrl $ "p/" <> pid.toText
+projectUrl ctx pid = hostPath ctx.config.hostUrl $ urls.homeGet pid
+
+
+issuePageUrl :: Config.AuthContext -> Projects.ProjectId -> Issues.IssueId -> Text
+issuePageUrl ctx pid iid = hostPath ctx.config.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
 
 
 widgetMonitorUrl :: Text -> Monitors.QueryMonitor -> Maybe Text
-widgetMonitorUrl baseUrl monitor = do
+widgetMonitorUrl hostUrl monitor = do
   dashboardId <- monitor.dashboardId
   widgetId <- monitor.widgetId
-  pure $ baseUrl <> "/dashboards/" <> dashboardId.toText <> "?expand=" <> toUriStr widgetId
+  pure $ hostPath hostUrl $ urls.dashboardsGet monitor.projectId dashboardId Nothing Nothing Nothing Nothing [("expand", Just widgetId)]
 
 
 -- | Render a (subject, body) pair and send it to the given address.
@@ -212,9 +240,20 @@ renderAndSend :: Notify.Notify :> es => Text -> (Text, Html ()) -> Eff es ()
 renderAndSend to (subj, html) = sendRenderedEmail to subj (ET.renderEmail subj html)
 
 
+-- | Render a billing notice from the project's title and billing link.
+notifyPlanChange :: (DB es, Notify.Notify :> es) => Config.EnvConfig -> Projects.Project -> (Text -> Text -> (Text, Html ())) -> Eff es ()
+notifyPlanChange cfg project template = do
+  let message = template project.title (hostPath cfg.hostUrl $ urls.manageBillingGet project.id)
+  Projects.usersByProjectId project.id >>= traverse_ (\user -> renderAndSend (CI.original user.email) message)
+
+
 -- | Process a background job - extracted so it can be run with different effect interpreters
 processBackgroundJob :: Config.AuthContext -> BgJobs -> ATBackgroundCtx ()
-processBackgroundJob authCtx bgJob =
+processBackgroundJob = processBackgroundJobWithTools Nothing
+
+
+processBackgroundJobWithTools :: Maybe AI.ProjectTools -> Config.AuthContext -> BgJobs -> ATBackgroundCtx ()
+processBackgroundJobWithTools projectTools authCtx bgJob =
   case bgJob of
     GenerateOtelFacetsBatch pids timestamp -> generateOtelFacetsBatch pids timestamp
     DashboardsAutoProvision scheduledTime -> autoProvisionDashboards scheduledTime
@@ -224,9 +263,15 @@ processBackgroundJob authCtx bgJob =
         -- Invitees usually have no Auth0 identity yet: send them to /login with
         -- signup + email hints so they land on the sign-up tab, pre-filled.
         let enc = decodeUtf8 . urlEncode True . encodeUtf8
-            inviteUrl = authCtx.env.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc ("/p/" <> projectId.toText)
+            inviteUrl = authCtx.config.hostUrl <> "login?screen_hint=signup&login_hint=" <> enc reciever <> "&redirect_to=" <> enc (urls.homeGet projectId)
         recipients <- Projects.projectEmailRecipients projectId [reciever]
         forM_ recipients \to -> renderAndSend to (ET.projectInviteEmail user.firstName projectTitle' inviteUrl)
+    SlackConnectSync pid create -> void $ Integrations.syncProjectSlackConnect authCtx.config pid create Nothing
+    SlackConnectSweep -> unless (T.null authCtx.config.slackConnectBotToken) do
+      now <- Time.currentTime
+      pids <- filter (/= Projects.demoProjectId) <$> Integrations.slackConnectBacklog now
+      -- conversations.create and inviteShared are Tier 2 (~20/min); a project costs a few calls.
+      for_ (zip [0 ..] pids) \(i, pid) -> enqueueAt authCtx (addUTCTime (fromIntegral @Int $ i * 15) now) [SlackConnectSync pid True]
     SendDiscordData userId projectId fullName stack foundUsFrom -> sendDiscordData authCtx userId projectId fullName stack foundUsFrom
     SyncProjectContacts pid -> whenJustM (Projects.projectById pid) \project ->
       unless (T.null authCtx.config.convertkitApiKey) $ do
@@ -249,9 +294,9 @@ processBackgroundJob authCtx bgJob =
               userName = if T.null user.firstName then userEmail else user.firstName
           issueM <- Issues.selectIssueByHash pid err.hash Issues.AnyIssue
           let (issueTitle, issuePath) = case issueM of
-                Just issue -> (issue.title, issue.id.toText)
-                Nothing -> (err.errorType <> ": " <> err.message, "by_hash/" <> err.hash)
-              issueUrl = projectUrl authCtx pid <> "/issues/" <> issuePath
+                Just issue -> (issue.title, (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing)
+                Nothing -> (err.errorType <> ": " <> err.message, (urls.issues pid).detailHashGet err.hash Nothing Nothing Nothing Nothing Nothing)
+              issueUrl = hostPath authCtx.config.hostUrl issuePath
           recipients <- Projects.projectEmailRecipients pid [userEmail]
           forM_ recipients \to -> renderAndSend to (ET.issueAssignedEmail userName project.title issueTitle issueUrl err.errorType err.message)
         -- The error exists but belongs to a different project than the job names. That is
@@ -269,8 +314,6 @@ processBackgroundJob authCtx bgJob =
             (AE.object ["project_id" AE..= pid.toText, "error_id" AE..= show @Text errId.unErrorPatternId, "has_project" AE..= isJust projectM, "has_error" AE..= isJust errM, "has_user" AE..= isJust userM])
     DailyJob -> runDailyJobScheduling authCtx
     HourlyJob scheduledTime hour -> unlessStale scheduledTime (2 * 3600) $ runHourlyJob scheduledTime hour
-    DailyReports pid -> sendReportForProject pid Projects.RTDaily
-    WeeklyReports pid -> sendReportForProject pid Projects.RTWeekly
     -- Hourly and daily ticks both enqueue this at 00:00; two concurrent runs would read the same
     -- watermark and record (and bill) the window twice, so one run per project at a time.
     ReportUsage pid ->
@@ -288,14 +331,28 @@ processBackgroundJob authCtx bgJob =
         Tx.statement pid [resultlessStatement|DELETE FROM tests.collections WHERE project_id = $1 :: uuid AND title != 'Default Health check'|]
         Tx.statement pid [resultlessStatement|DELETE FROM projects.project_api_keys WHERE project_id = $1 :: uuid AND title != 'Default API Key'|]
     SlackNotification pid message -> sendSlackMessage pid message
-    ProcessSlackEvent eventId -> Slack.processSlackEvent eventId
+    ProcessSlackEvent eventId -> Slack.processSlackEventWithTools projectTools eventId
     RefreshSlackProgress publicationId -> Slack.refreshSlackProgress publicationId
-    AIRoutineRun routineId scheduledAt -> runAIRoutine authCtx routineId scheduledAt
+    RunConversation pid runId -> runConversation pid runId
+    AIRoutineRun routineId scheduledAt -> runAIRoutine authCtx projectTools routineId scheduledAt
+    InvestigateIncident pid eventId rootId -> investigateIncident pid eventId rootId
+    DeliverSlackIncidents -> runSlackIncidentDeliveries
     ResetSlackSession pid uid receiptId -> Slack.resetSlackSession pid uid receiptId
     EnhanceIssuesWithLLM pid issueIds -> enhanceIssuesWithLLM pid issueIds
     ProcessIssuesEnhancement scheduledTime -> unlessStale scheduledTime (2 * 3600) $ processIssuesEnhancement scheduledTime
     ReviewPullRequest rid -> ImpactReview.reviewPullRequest rid
+    PrepareReviewWorkspace rid -> ImpactReview.prepareReviewWorkspace rid
+    PrepareBaseWorkspace pid owner repo revision -> ImpactReview.prepareBaseWorkspace pid owner repo revision
+    FixIssue pid fid -> ImpactReview.fixIssue pid fid
+    AutofixIssues pid -> ImpactReview.autofixIssues pid
+    PrepareFixWorkspace pid fid -> ImpactReview.prepareFixWorkspace pid fid
+    UsageReport -> UsageTelemetry.reportUsage
+    PublishFix pid fid -> do
+      github <- liftIO $ findExecutable "gh"
+      Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
+    RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
     AnalyzeRepository pid rid -> analyzeRepository pid rid
+    EvaluateLLMSignals pid -> LLM.evaluateSignals pid
     RepositorySyncTick scheduled -> unlessStale scheduled 300 do
       syncs <- Hasql.interp @[GitSync.GitHubSync] [HI.sql| SELECT * FROM projects.git_sync WHERE sync_enabled |]
       enqueueAt authCtx scheduled [GitSyncRepository sync.projectId sync.id | sync <- syncs]
@@ -330,7 +387,6 @@ processBackgroundJob authCtx bgJob =
       tryStep "calculateLogPatternBaselines" $ calculateLogPatternBaselines pid
       tryStep "processNewLogPatterns" $ processNewLogPatterns pid authCtx
       tryStep "pruneStaleLogPatterns" $ pruneStaleLogPatterns pid
-    SafetyNetReprocess pid -> safetyNetReprocess pid
     ProcessProjectErrorsJob pid errors now -> processProjectErrors pid errors now
     -- Seed-only, like the other tickers: the daily seeder is the restart net. These used
     -- to also self-chain, and a chained tick running beside its seeded twin doubled the
@@ -346,7 +402,64 @@ processBackgroundJob authCtx bgJob =
       when (moved >= cap) $ Time.currentTime >>= \t -> enqueueAt authCtx t [Jobs.ReplayParkedMessages cap]
     MonoscopeAdminDaily -> runMonoscopeAdminDaily authCtx
     UsageAuditReport -> runUsageAuditReport authCtx
+    AdConversion conv -> AdConversions.sendConversion authCtx conv
+    BillingPlanChanged pid change -> whenJustM (Projects.projectById pid) \project ->
+      notifyPlanChange authCtx.config project $ case change of
+        Projects.PlanUpgraded plan -> ET.planUpgradedEmail plan.unPlanName
+        Projects.PlanDowngraded reason -> ET.planDowngradedEmail case reason of
+          Projects.SubscriptionCancelled -> "was cancelled"
+          Projects.SubscriptionExpired -> "has expired"
+          Projects.SubscriptionPaused -> "was paused"
+          Projects.PaymentRefunded -> "payment refunded"
+          Projects.SubscriptionUnpaid -> "is unpaid"
+    OnboardingInstrument pid rid -> OnboardingInstrument.runOnboardingInstrument pid rid
+    PublishOnboardingInstrument pid rid plan -> OnboardingInstrument.publishOnboardingInstrument pid rid plan
   where
+    investigateIncident pid eventId rootId = do
+      acquired <- withXactLease authCtx ("incident-investigation:" <> rootId.toText)
+        $ whenJustM (Incidents.getIncidentEventContext pid eventId rootId) \incident ->
+          for_ (rightToMaybe $ Issues.incidentChannel incident.teamId incident.channelId) \channel ->
+            whenJustM (Issues.getIncidentRoutine pid channel) \routine -> do
+              let conversation = UUIDId incident.issueId.unUUIDId
+                  source = Issues.IncidentEvent eventId rootId
+                  input = "Investigate this recorded incident event. Its phase is the phase at the event time, not a claim about later measurements.\n" <> decodeUtf8 (AE.encode incident)
+              void $ Issues.getOrCreateConversation pid conversation Issues.CTAnomaly (AE.object [])
+              whenJustM (Issues.startEventRun routine (Issues.IncidentEventRequest eventId rootId) Issues.ContinueRun conversation input) \execution -> do
+                when (execution.status == Issues.RunRunning) do
+                  context <- AI.requireRunContext pid $ Issues.EventClaim source execution.id execution.startedAt
+                  let config =
+                        (AI.defaultAgenticConfig pid)
+                          { AI.conversationId = Just conversation
+                          , AI.conversationType = Just Issues.CTAnomaly
+                          , AI.access = AI.MemberAccess AI.SharedMember execution.requestedBy
+                          , AI.invocationMode = AI.DurableRun context
+                          , AI.projectTools = projectTools
+                          , AI.sourceConfig = Just authCtx.config
+                          }
+                      failRun finish reason = do
+                        active <- Issues.routineRunActive pid execution.id
+                        completed <- Issues.completeRun context $ if active then finish $ Issues.RunFailure reason Issues.RunOnly else Issues.CancelledResult Nothing
+                        case completed of
+                          Issues.RunCompleted (Issues.CompletedFailed; Issues.CompletedTimedOut) _ -> throwIO $ CE.ErrorCall $ toString reason
+                          (Issues.CompletionRejected; Issues.RunCompleted (Issues.CompletedSucceeded; Issues.CompletedNoFindings; Issues.CompletedCancelled) _) -> pass
+                  ( do
+                      outcome <-
+                        Timeout.timeout (120 * 1_000_000)
+                          $ tryAny
+                          $ AI.runAgenticChatWithHistory config input authCtx.config.openaiModel authCtx.config.openaiApiKey
+                      case outcome of
+                        Nothing -> failRun Issues.TimedOutResult "Incident investigation timed out."
+                        Just (Left err)
+                          | Just (AI.AgentAwaitingReview identifier deadline) <- fromException err -> Jobs.deferOperationReview pid identifier deadline
+                          | otherwise -> failRun Issues.FailedResult "Incident investigation was interrupted before completion."
+                        Just (Right (Left _)) -> failRun Issues.FailedResult "Incident investigation did not return a report."
+                        Just (Right (Right answer)) -> void $ Issues.completeRun context $ Issues.CompletedResult Issues.ResultSucceeded Issues.PublishAnswer $ AI.prepareRunAnswer Nothing answer
+                    )
+                    `withException` \(_ :: SomeException) -> void (Issues.completeRun context $ Issues.FailedResult $ Issues.RunFailure "Incident investigation worker stopped before recording its result." Issues.RunOnly)
+                now <- Time.currentTime
+                Incidents.queueIncidentReport now authCtx.config.hostUrl pid eventId rootId execution.id
+      when (isNothing acquired) $ throwIO $ CE.ErrorCall "Another investigation is using this incident thread."
+
     analyzeRepository :: Projects.ProjectId -> GitSync.RepositoryId -> ATBackgroundCtx ()
     analyzeRepository pid rid = whenJustM (GitSync.getRepository pid rid) \repository -> do
       ctx <- ask @Config.AuthContext
@@ -355,13 +468,15 @@ processBackgroundJob authCtx bgJob =
         account <- ExceptT $ maybeToRight "Reconnect the repository account." <$> GitSync.getGitHubCredential (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid cid
         credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.credentialCreds account
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-        conn <- hoistEither $ GitSync.credentialConn account token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
         metadata <- ExceptT $ Git.fetchRepository conn (Git.RepoRef repository.owner repository.repo "HEAD")
+        -- Visibility can change on the host; review evidence defaults follow it.
+        lift $ Hasql.interpExecute_ [HI.sql| UPDATE projects.repositories SET private = #{metadata.private} WHERE id = #{rid} AND private IS DISTINCT FROM #{metadata.private} |]
         (_, tree) <- ExceptT $ Git.fetchTree conn (Git.RepoRef repository.owner repository.repo metadata.defaultBranch) ""
         now <- lift Time.currentTime
         summary <- lift $ SchemaCatalog.getSummary Nothing pid
         let names = maybe [] (V.toList . (.services)) summary
-            matches = filter ((== T.toLower repository.repo) . T.toLower) names
+            matches = GitSync.repositoryServices repository.repo names
         previous <- lift $ GitSync.getRepositoryAnalysis pid rid
         unless (isJust $ previous >>= (.suggestions)) do
           mappings <- lift $ CodeContext.getCodeMappings pid
@@ -377,20 +492,50 @@ processBackgroundJob authCtx bgJob =
         let suggestions = GitSync.AnalysisSuggestions names matches metadata.defaultBranch
         lift $ Hasql.interpExecute_ [HI.sql| INSERT INTO projects.repository_analysis (repository_id, suggestions) VALUES (#{rid}, #{suggestions}) ON CONFLICT (repository_id) DO UPDATE SET suggestions = EXCLUDED.suggestions, analyzed_at = now(), error = NULL |]
       for_ (leftToMaybe result) \err -> Hasql.interpExecute_ [HI.sql| INSERT INTO projects.repository_analysis (repository_id, error) VALUES (#{rid}, #{err}) ON CONFLICT (repository_id) DO UPDATE SET error = EXCLUDED.error, analyzed_at = now() |]
+      -- One analysis per project provisions at a time; a concurrent one skips, the holder installs.
+      -- A connected repository always gets pull request reviews, even when analysis failed.
+      void $ withXactLease ctx ("routine-provision:" <> pid.toText) $ whenJustM (Projects.projectById pid) \project -> do
+        mapped <- not . null <$> CodeContext.getCodeMappings pid
+        for_ (Issues.productionImpactReviewTemplate : [t | isRight result, t <- Issues.issueTriageTemplate : [Issues.issueAutofixTemplate | mapped]]) $ Issues.provisionRoutineTemplate project >=> traverse_ \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+        whenJustM (Issues.getEventRoutine pid Issues.EventPullRequest) $ const $ ImpactReviews.retryRoutineBlockedRuns pid
+    runConversation :: Projects.ProjectId -> UUIDId "ai_routine_run" -> ATBackgroundCtx ()
+    runConversation project identifier = do
+      let claim = Issues.runContextFor project $ Issues.ConversationClaim identifier
+      whenJustM claim \queued -> do
+        acquired <- withXactLease authCtx ("agent-conversation:" <> project.toText <> ":" <> queued.conversationId.toText)
+          $ whenJustM claim \context -> do
+            result <- tryAny do
+              void $ Issues.runContextAuthority context >>= maybe (throwIO AI.AgentStopped) pure
+              case context.source of
+                Issues.ConversationRun{} -> do
+                  input <- maybe (throwIO AI.AgentStopped) pure context.input
+                  response <- Bots.processAIQueryWithMode (Just authCtx.config) projectTools (AI.DurableRun context) (AI.MemberAccess AI.ProjectMember context.requestedBy) project input (Just context.conversationId) authCtx.config.openaiModel authCtx.config.openaiApiKey
+                  for_ (leftToMaybe response) $ throwIO . CE.ErrorCall . toString
+                Issues.TriggeredRun Issues.SlackCommand{} -> Slack.runCommandWithTools projectTools context
+                _ -> throwIO AI.AgentStopped
+            case result of
+              Right _ -> pass
+              Left err
+                | Just (AI.AgentAwaitingReview operation deadline) <- fromException err -> Jobs.deferOperationReview project operation deadline
+                | Just (AI.AgentAwaitingBrowser deadline) <- fromException err -> Jobs.scheduleJob (Jobs.DeferUntil deadline) $ RunConversation project identifier
+                | isJust (fromException @AI.AgentStopped err) || isJust (fromException @AI.AgentAccessDenied err) -> void $ Issues.completeRun context $ Issues.CancelledResult Nothing
+                | otherwise -> throwIO err
+        when (isNothing acquired) $ throwIO $ CE.ErrorCall "Conversation is already executing; retry queued request"
+
     unlessStale scheduledTime buffer action = do
       now <- Time.currentTime
       bool action (Log.logTrace ("Skipping stale " <> jobTypeName bgJob) scheduledTime) $ diffUTCTime now scheduledTime > (buffer :: NominalDiffTime)
 
 
-runAIRoutine :: Config.AuthContext -> UUIDId "ai_routine" -> UTCTime -> ATBackgroundCtx ()
-runAIRoutine authCtx =
+runAIRoutine :: Config.AuthContext -> Maybe AI.ProjectTools -> UUIDId "ai_routine" -> UTCTime -> ATBackgroundCtx ()
+runAIRoutine authCtx projectTools =
   runAIRoutineWith
     routineRunTimeoutMicros
-    (\config -> AI.runAgenticChatWithHistory config routinePrompt authCtx.config.openaiModel authCtx.config.openaiApiKey)
+    (\config -> AI.runAgenticChatWithHistory config{AI.projectTools = projectTools} routinePrompt authCtx.config.openaiModel authCtx.config.openaiApiKey)
     (enqueueAIRoutine authCtx)
     authCtx
   where
-    routinePrompt = "Run the recurring task defined in this conversation now. Return JSON with has_findings set to true only when the task found something worth reporting, plus the usual explanation and widgets."
+    routinePrompt = "Run the recurring task defined in this conversation now. Return JSON with has_findings set to true only when the task found something worth reporting, plus the usual explanation and widgets. Put each finding the team should see today on the project's Home page with highlight_on_home: kind issue for a regression, improvement for something measurably better, insight otherwise."
     -- Stay comfortably inside the database lease, so recovery cannot execute the
     -- same routine while a legitimate worker is still running.
     routineRunTimeoutMicros = 20 * 60 * 1_000_000
@@ -406,44 +551,77 @@ runAIRoutineWith
   -> UTCTime
   -> ATBackgroundCtx ()
 runAIRoutineWith timeoutMicros execute enqueueNext authCtx routineId scheduledAt = whenJustM (Issues.claimRoutine routineId scheduledAt) \routine -> do
+  context <- AI.requireRunContext routine.projectId $ Issues.BackgroundClaim routine.requestedBy routine.conversationId routine.runId routine.claimedAt
   conversationM <- Issues.getConversation routine.projectId routine.conversationId
   let conversationType = maybe Issues.CTWeb (.conversationType) conversationM
       deliveryContext = case routine.destination of
-        Issues.DestinationSlack -> Just "\nROUTINE DELIVERY\nSend a concise copy of reportable findings to the project's configured Slack channel. Do not send a message when there are no findings.\n"
-        Issues.DestinationConversation -> Nothing
-      config = (AI.defaultAgenticConfig routine.projectId){AI.conversationId = Just routine.conversationId, AI.conversationType = Just conversationType, AI.sourceConfig = Just authCtx.config, AI.customContext = deliveryContext, AI.useTimefusion = authCtx.env.enableTimefusionReads, AI.invocationMode = AI.ScheduledRoutine routineId routine.allowActions}
+        Issues.DestinationSlack | isNothing reportWindow -> Just "\nROUTINE DELIVERY\nSend a concise copy of reportable findings to the project's configured Slack channel. Do not send a message when there are no findings.\n"
+        (Issues.DestinationSlack; Issues.DestinationConversation; Issues.DestinationEmail) -> Nothing
+      templateKey = (.templateKey) =<< conversationM
+      -- Report templates cover a fixed window ending at the claim; their answers are digests.
+      reportWindow = templateKey >>= Issues.reportWindowDays <&> (`Issues.reportWindow` routine.claimedAt)
+      report answer = reportWindow >>= \window -> AI.reportRunAnswer routine.projectId window answer
+      config = maybe identity AI.reportConfig reportWindow (AI.defaultAgenticConfig routine.projectId){AI.conversationId = Just routine.conversationId, AI.conversationType = Just conversationType, AI.sourceConfig = Just authCtx.config, AI.customContext = deliveryContext, AI.timezone = Just routine.timezone, AI.access = AI.MemberAccess AI.ProjectMember routine.requestedBy, AI.invocationMode = AI.DurableRun context}
   outcome <- Timeout.timeout timeoutMicros $ tryAny do
     result <- execute config
-    Issues.routineRunCancelled routineId routine.claimedAt >>= \case
-      True -> pure (Issues.CompletedCancelled, Nothing, Nothing, Nothing)
-      False -> case result of
-        Left err -> do
-          Issues.insertChatMessage routine.projectId routine.conversationId Issues.ChatExecutionEvent ("Routine failed: " <> err) Nothing Nothing
-          pure (Issues.CompletedFailed, Nothing, Nothing, Just err)
-        Right answer
-          | routine.reportWhen == Issues.ReportFindings && not (AI.agenticResponseHasFindings answer) ->
-              pure (Issues.CompletedNoFindings, Nothing, Just $ AE.toJSON answer.toolCalls, Nothing)
-          | otherwise -> do
-              void $ Bots.storeAgenticResponse routine.projectId routine.conversationId answer
-              pure (Issues.CompletedSucceeded, Just $ AE.toJSON answer, Just $ AE.toJSON answer.toolCalls, Nothing)
+    AI.requireAgentAccess config.access routine.projectId
+    pure $ case result of
+      Left err -> Issues.FailedResult $ Issues.RunFailure err (Issues.ConversationNotice $ "Routine failed: " <> err)
+      Right answer -> (if not (AI.agenticResponseHasFindings routine.reportWhen answer) then Issues.CompletedResult Issues.ResultNoFindings Issues.RetainAnswer else Issues.CompletedResult Issues.ResultSucceeded Issues.PublishAnswer) $ maybe (AI.prepareRunAnswer (Just routine.claimedAt) answer) snd (report answer)
   case outcome of
-    Nothing -> do
-      ifM
-        (Issues.routineRunCancelled routineId routine.claimedAt)
-        (recordRun routine Issues.CompletedCancelled Nothing Nothing Nothing)
-        do
+    Just (Left err)
+      | Just (AI.AgentAwaitingReview identifier deadline) <- fromException err -> do
+          Jobs.deferOperationReview routine.projectId identifier deadline
+          Log.logInfo "AI routine is awaiting action review" $ AE.object ["routine_id" AE..= routineId, "operation_id" AE..= identifier]
+    _ -> do
+      completion <- case outcome of
+        Nothing -> do
           Log.logAttention "AI routine run timed out" $ AE.object ["routine_id" AE..= routineId, "timeout_micros" AE..= timeoutMicros]
-          noteFailure "AI routine timeout event was not recorded" $ Issues.insertChatMessage routine.projectId routine.conversationId Issues.ChatExecutionEvent "Routine timed out. It will run again at the next interval." Nothing Nothing
-          recordRun routine Issues.CompletedTimedOut Nothing Nothing (Just "Routine execution timed out")
-    Just (Left err) -> do
-      Log.logAttention "AI routine run failed" $ AE.object ["routine_id" AE..= routineId, "error" AE..= show @Text err]
-      noteFailure "AI routine failure event was not recorded" $ Issues.insertChatMessage routine.projectId routine.conversationId Issues.ChatExecutionEvent "Routine failed unexpectedly. It will run again at the next interval." Nothing Nothing
-      recordRun routine Issues.CompletedFailed Nothing Nothing (Just $ show @Text err)
-    Just (Right (status, findings, actions, err)) -> recordRun routine status findings actions err
-  whenJustM (Issues.completeRoutine routineId scheduledAt routine.claimedAt) $ enqueueNext routineId
-  where
-    recordRun routine status findings actions err = noteFailure "AI routine run result was not recorded" $ Issues.finishRoutineRun routine.runId routine.claimedAt status findings actions err
-    noteFailure msg action = whenLeftM_ (tryAny action) \e -> Log.logAttention msg $ AE.object ["routine_id" AE..= routineId, "error" AE..= show @Text e]
+          pure $ Issues.TimedOutResult $ Issues.RunFailure "Routine execution timed out" $ Issues.ConversationNotice "Routine timed out. It will run again at the next interval."
+        Just (Left err) -> do
+          Log.logAttention "AI routine run failed" $ AE.object ["routine_id" AE..= routineId, "error" AE..= show @Text err]
+          pure $ Issues.FailedResult $ Issues.RunFailure (show @Text err) $ Issues.ConversationNotice "Routine failed unexpectedly. It will run again at the next interval."
+        Just (Right result) -> pure result
+      Issues.completeRun context completion >>= \case
+        Issues.CompletionRejected -> pass
+        Issues.RunCompleted termination next -> do
+          let answer = case completion of
+                Issues.CompletedResult _ _ Issues.RunAnswer{evidence = Issues.AgentEvidence a} | termination == Issues.CompletedSucceeded -> Just a
+                (Issues.CompletedResult{}; Issues.FailedResult{}; Issues.TimedOutResult{}; Issues.CancelledResult{}) -> Nothing
+          for_ ((,,) <$> templateKey <*> reportWindow <*> answer) \(key, window, a) ->
+            maybe (Log.logAttention "Report routine answer was not a report digest; nothing was delivered" (AE.object ["routine_id" AE..= routineId, "project_id" AE..= routine.projectId])) (deliverReport authCtx routine key window . fst) (report a)
+          for_ next $ \slot -> enqueueNext slot.id slot.scheduledAt
+
+
+-- | A report run keeps a dated document in its routine (the report history) and, when the
+-- routine delivers by email, mails it to members while the everyone team has email enabled.
+deliverReport :: Config.AuthContext -> Issues.ClaimedRoutine -> Text -> (UTCTime, UTCTime) -> AI.ReportDigest -> ATBackgroundCtx ()
+deliverReport authCtx routine templateKey (from, to) digest = do
+  let pid = routine.projectId
+      tz = fromMaybe TZ.utcTZ $ TZ.tzByName $ encodeUtf8 routine.timezone
+      day fmt = toText . formatTime defaultTimeLocale fmt . TZ.utcToLocalTimeTZ tz
+      period = (if diffUTCTime to from <= nominalDay then day "%a %-d %b %Y" to else day "%-d %b" from <> " – " <> day "%-d %b %Y" to) <> " · " <> routine.timezone
+  items <- AI.reportItems authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid digest
+  let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
+      body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
+      reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
+  -- A report that read evidence not every member may see (e.g. its owner's private Slack) stays in its own conversation.
+  shared <- (&&) . (<= ProjectMembers.PView) <$> Investigations.conversationEvidencePermission pid routine.conversationId <*> ((== Investigations.ProjectAudience) <$> Investigations.conversationEvidenceAudience pid routine.conversationId)
+  unless shared $ Log.logAttention "Report drew on restricted evidence; kept to its conversation" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId])
+  -- Home highlights are a side channel: failing to write them must not hold back the report itself.
+  when shared $ whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
+    Log.logAttention "Report highlights not saved" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId, "error" AE..= displayException e])
+  for_ (rightToMaybe key) \k ->
+    whenLeftM_ (Issues.saveArtifact pid routine.conversationId k (Just digest.headline) body Issues.ArtifactReplace) \rejection ->
+      Log.logAttention "Report document was not saved" $ AE.object ["conversation_id" AE..= routine.conversationId, "project_id" AE..= pid, "reason" AE..= show @Text rejection]
+  -- Delivered by code (a read-only report cannot post) through the team fan-out alerts use, so a
+  -- report reaches the same channels and recipients an alert would: email when chosen, team chat always.
+  unless (routine.destination == Issues.DestinationConversation || not shared) $ whenJustM (Projects.activeProjectById pid) \project ->
+    whenJustM (ProjectMembers.getEveryoneTeam pid) \team -> do
+      users <- Projects.usersByProjectId pid
+      let (subject, html) = ET.routineReportEmail project.title period digest.headline reportUrl items
+          email = FanoutEmail{recipients = map (CI.original . (.email)) users, subject, body = ET.renderEmail subject html} <$ guard (routine.destination == Issues.DestinationEmail)
+      void $ fanOutToTeam team Fanout{slack = InlineSlack, threads = Nothing, email} (RoutineReportAlert digest.headline period items reportUrl) pid project.title reportUrl
 
 
 -- | Post the daily internal admin digest (usage, new projects, issues, alerts, job health) to Discord.
@@ -474,10 +652,15 @@ runMonoscopeAdminDaily authCtx = do
   let projectMap = Map.fromList $ map (\(p :: Projects.Project) -> (p.id, p)) allProjects
       lookupTitle pid = maybe pid.toText (.title) $ Map.lookup pid projectMap
 
-  allRows <- forM allProjects \(project :: Projects.Project) -> do
-    events <- Telemetry.countRowsSince [HI.sql|otel_logs_and_spans|] False project.id since
-    metrics <- Telemetry.countRowsSince [HI.sql|otel_metrics|] authCtx.env.enableTimefusionReads project.id since
-    pure (project, events, metrics, events + metrics)
+  -- The hourly ReportUsage windows already hold every active project's counts; recounting them
+  -- here was two TimeFusion scans per project, ~3,400 queries a run.
+  usage :: Map.Map Projects.ProjectId (Int64, Int64) <-
+    Map.fromList
+      . map (\(pid, e, m) -> (pid, (e, m)))
+      <$> Hasql.interp
+        [HI.sql|SELECT project_id, COALESCE(SUM(total_requests - total_metrics), 0)::bigint, COALESCE(SUM(total_metrics), 0)::bigint
+           FROM apis.daily_usage WHERE created_at >= #{since}::timestamptz GROUP BY project_id|]
+  let allRows = [(p, e, m, e + m) | p <- allProjects, let (e, m) = Map.findWithDefault (0, 0) p.id usage]
   let (activeRows, inactiveRows) = partition (\(_, _, _, t) -> t > 0) allRows
       sorted = sortOn (\(_, _, _, t) -> negate t) activeRows
 
@@ -517,7 +700,7 @@ runMonoscopeAdminDaily authCtx = do
   tryStep "newIssues" do
     issueCounts :: [(Projects.ProjectId, Text, Int64)] <-
       Hasql.interp
-        [HI.sql|SELECT project_id::uuid, issue_type, COUNT(*)::bigint FROM apis.issues WHERE created_at > #{since}::timestamptz GROUP BY project_id, issue_type ORDER BY COUNT(*) DESC|]
+        [HI.sql|SELECT project_id::uuid, issue_type::text, COUNT(*)::bigint FROM apis.issues WHERE created_at > #{since}::timestamptz GROUP BY project_id, issue_type ORDER BY COUNT(*) DESC|]
     unless (null issueCounts) do
       let total = sum $ map (view _3) issueCounts
           byProject = byProjectCounts issueCounts
@@ -590,7 +773,7 @@ runMonoscopeAdminDaily authCtx = do
   tryStep "activeUsers" do
     activeUsers :: [(Text, Text, Text, V.Vector Projects.ProjectId)] <-
       Hasql.interp
-        [HI.sql|SELECT u.email, u.first_name, u.last_name, array_agg(DISTINCT pm.project_id)::uuid[] as project_ids
+        [HI.sql|SELECT u.email::text, u.first_name, u.last_name, array_agg(DISTINCT pm.project_id)::uuid[] as project_ids
            FROM users.persistent_sessions ps
            JOIN users.users u ON u.id = ps.user_id
            LEFT JOIN projects.project_members pm ON pm.user_id = ps.user_id AND pm.active = TRUE
@@ -628,38 +811,22 @@ runUsageAuditReport authCtx = do
   now <- Time.currentTime
   let since = addUTCTime (-86400) now
       send = sendMessageToDiscord authCtx
-  -- Paying projects only; cross-check reported (apis.daily_usage) vs ingested (otel + metrics) over last 24h.
-  rows :: [(Projects.ProjectId, Text, Text, Int64, Int64)] <-
+  -- Paying projects only; cross-check reported (apis.daily_usage) vs ingested over last 24h.
+  -- Ingested is read back from TimeFusion: Postgres's telemetry tables stopped receiving rows
+  -- when writes went TF-only, so counting there flagged every paid project as 100% drift.
+  paid :: [(Projects.ProjectId, Text, Text, Int64)] <-
     Hasql.interp
       [HI.sql|
-        WITH reported AS (
-          SELECT project_id::uuid AS pid, COALESCE(SUM(total_requests),0)::bigint AS r
-            FROM apis.daily_usage
-           WHERE created_at >= #{since}::timestamptz
-           GROUP BY project_id
-        ),
-        ingested_events AS (
-          SELECT project_id::uuid AS pid, COUNT(*)::bigint AS c
-            FROM public.otel_logs_and_spans
-           WHERE timestamp >= #{since}::timestamptz
-           GROUP BY project_id
-        ),
-        ingested_metrics AS (
-          SELECT project_id::uuid AS pid, COUNT(*)::bigint AS c
-            FROM otel_metrics
-           WHERE timestamp >= #{since}::timestamptz
-           GROUP BY project_id
-        )
         SELECT p.id::uuid, p.title, p.payment_plan,
-               COALESCE(r.r, 0)::bigint AS reported,
-               (COALESCE(ie.c, 0) + COALESCE(im.c, 0))::bigint AS ingested
+               COALESCE((SELECT SUM(du.total_requests) FROM apis.daily_usage du
+                          WHERE du.project_id = p.id AND du.created_at >= #{since}::timestamptz), 0)::bigint
           FROM projects.projects p
-          LEFT JOIN reported r ON r.pid = p.id
-          LEFT JOIN ingested_events ie ON ie.pid = p.id
-          LEFT JOIN ingested_metrics im ON im.pid = p.id
          WHERE p.payment_plan NOT IN ('Free','ONBOARDING','Bring nothing')
            AND p.deleted_at IS NULL
       |]
+  rows <- forM paid \(pid, title, plan, reported) -> do
+    ingested <- (\t -> t.events + t.metrics) <$> Telemetry.getUsageTotals pid since now
+    pure (pid, title, plan, reported, fromIntegral ingested)
   let mismatches =
         [ (pid, title, plan, reported, ingested, reported - ingested, pct)
         | (pid, title, plan, reported, ingested) <- rows
@@ -708,7 +875,7 @@ sendTrialEndingReminder authCtx pid scheduledDaysLeft =
                   let actualDaysLeft =
                         maybe scheduledDaysLeft (\epoch -> max 0 $ ceiling $ (fromIntegral epoch - utcTimeToPOSIXSeconds now :: POSIXTime) / 86400) trialEnd
                   users <- Projects.usersByProjectId pid
-                  let mail = ET.trialEndingEmail project.title actualDaysLeft (projectUrl authCtx pid <> "/manage_billing")
+                  let mail = ET.trialEndingEmail project.title actualDaysLeft (hostPath authCtx.config.hostUrl $ urls.manageBillingGet pid)
                   forM_ users \u -> whenLeftM_ (tryAny $ renderAndSend (CI.original u.email) mail) \e ->
                     Log.logAttention "TrialEndingReminder: email send failed" (pid.toText, CI.original u.email, displayException e)
                 _ -> Log.logInfo "TrialEndingReminder: sub not trialing, skipping" (pid.toText, scheduledDaysLeft, subId, status)
@@ -726,7 +893,10 @@ reportProjectUsage authCtx pid =
       -- be billed produced no line at all: DSI-APP and TestCorp sat unbilled for 41 days
       -- behind a first_sub_item_id of "" (empty, not NULL — an `IS NOT NULL` audit passes).
       -- A skip on a paid plan is revenue going missing and has to be page-worthy.
-      nowU <- Time.currentTime
+      -- The window ends 'usageSettleTime' ago, not now: rows stamped just before the end are
+      -- still in flight, and the next window starts at this end, so a burst landing after the
+      -- count was never billed (Talstack Prod 2026-11-27 11:00: 123,284 billed, 988,860 stored).
+      nowU <- addUTCTime (negate usageSettleTime) <$> Time.currentTime
       let countWindow floorM = do
             let
               -- Cap wStart to the cycle start (never charge for a previous cycle —
@@ -743,8 +913,9 @@ reportProjectUsage authCtx pid =
             -- from the store": both look identical from the outside — one "Reporting usage"
             -- line and no "Usage to report" line — and they need opposite fixes.
             Log.logInfo "Counting usage" ("project_id", pid.toText, "window_start", show wStart :: Text, "window_end", show nowU :: Text)
-            (wStart,) <$> Telemetry.getUsageTotals authCtx.env.enableTimefusionReads pid wStart nowU
-      case (Projects.isPaidPlan (Projects.parsePlan project.paymentPlan), nonEmptyT project.firstSubItemId) of
+            (wStart,) <$> Telemetry.getUsageTotals pid wStart nowU
+      -- The demo project carries a paid plan to show paid features, but nobody is billed for it.
+      case (Projects.isPaidPlan (Projects.parsePlan project.paymentPlan) && pid /= Projects.demoProjectId, nonEmptyT project.firstSubItemId) of
         -- Unbilled plans still record daily_usage: free-tier limits and the billing page read it.
         -- Floored at 00:00 UTC: a first run (or a long gap) would otherwise land weeks of usage
         -- in one window ending today and cap a project that is under today's limit.
@@ -759,39 +930,27 @@ reportProjectUsage authCtx pid =
           (wStart, totals) <- countWindow Nothing
           subItems <- Projects.meterSubItemIds pid
           let meterCfg = Projects.projectMeterConfig project subItems
-          -- 'meterIsDormant' decides whether a dimension cuts submission chunks at
-          -- all. A dormant meter records its total and nothing else: draining
-          -- months of buffered backlog the day a meter goes live is the
-          -- backlog-leak failure we have already hit on a provider switch. A
-          -- misconfigured one cuts chunks anyway, so the drain leaves an
+          -- An unaddressable meter still cuts chunks, so the drain leaves an
           -- auditable, retriable failed row for money we are actually owed.
-          chunks <-
-            concat <$> forM [minBound .. maxBound] \kind -> do
-              let qty = Projects.meterQuantity kind totals
-              case Projects.resolveMeterTarget meterCfg kind of
-                Left reason
-                  | Projects.meterIsDormant reason -> do
-                      -- Events dormant on a paid project is a silent revenue-off
-                      -- switch — the exact shape of the 5-week zero-usage incident.
-                      let say = if kind == Projects.Events then Log.logAttention else Log.logInfo
-                      when (qty > 0 || kind == Projects.Events)
-                        $ say "Usage meter dormant — counted but not submitted" ("project_id", pid.toText, "meter", show kind :: Text, "reason", show reason :: Text, "quantity", qty, "provider", show provider :: Text)
-                      pure []
-                -- Both paid providers chunk identically. LS's 1M POST cap forces
-                -- splitting; Stripe has no documented cap but N meter-events with
-                -- the same meter+customer aggregate identically to one big event.
-                --
-                -- The quantity is converted to the target's units BEFORE chunking, so
-                -- the stored quantity is the number actually sent and the 1M cap is
-                -- applied to the value the cap is about. Raw counts stay in
-                -- apis.daily_usage, which is what a reconciliation reads.
-                Right target -> pure $ Projects.splitUsageIntoChunks kind $ case target of
-                  -- Only the shared events item needs restating; a dimension with an
-                  -- item of its own is already priced for it.
-                  Projects.LemonSqueezyEventsItem _ -> Projects.lemonSqueezyEventsEquivalent kind qty
-                  Projects.LemonSqueezyMeter _ -> qty
-                  Projects.StripeMeter _ _ -> qty
-                Left _ -> pure $ Projects.splitUsageIntoChunks kind qty
+          --
+          -- Both paid providers chunk identically. LS's 1M POST cap forces
+          -- splitting; Stripe has no documented cap but N meter-events with
+          -- the same meter+customer aggregate identically to one big event.
+          --
+          -- The quantity is converted to the target's units BEFORE chunking, so
+          -- the stored quantity is the number actually sent and the 1M cap is
+          -- applied to the value the cap is about. Raw counts stay in
+          -- apis.daily_usage, which is what a reconciliation reads.
+          let chunks =
+                [minBound .. maxBound] >>= \kind ->
+                  let qty = Projects.meterQuantity kind totals
+                   in Projects.splitUsageIntoChunks kind $ case Projects.resolveMeterTarget meterCfg kind of
+                        -- Only the shared events item needs restating; a dimension with an
+                        -- item of its own is already priced for it.
+                        Right (Projects.LemonSqueezyEventsItem _) -> Projects.lemonSqueezyEventsEquivalent kind qty
+                        Right (Projects.LemonSqueezyMeter _) -> qty
+                        Right (Projects.StripeMeter _ _) -> qty
+                        Left _ -> qty
           Log.logInfo "Usage to report" $ AE.object ["project_id" AE..= pid.toText, "events" AE..= totals.events, "event_bytes" AE..= totals.eventBytes, "metrics" AE..= totals.metrics, "metric_bytes" AE..= totals.metricBytes, "replays" AE..= totals.replays, "ai_input_tokens" AE..= totals.aiInputTokens, "ai_output_tokens" AE..= totals.aiOutputTokens, "ai_cost_microusd" AE..= totals.aiCostMicrousd, "chunks" AE..= length chunks]
           Projects.recordUsageWindow pid wStart nowU totals chunks
 
@@ -801,58 +960,66 @@ reportProjectUsage authCtx pid =
           --    succeeded chunk. Retry happens on the next daily ReportUsage tick.
           pending <- Projects.pendingUsageSubmissions pid
           unless (null pending) $ Log.logInfo "Draining pending usage chunks" ("project_id", pid.toText, "pending", length pending)
-          let submitPending = for_ pending \row -> do
+          let submitPending = for_ (NE.groupAllWith (.meter) pending) (submitMeter . toList)
+              -- A Lemon Squeezy rejection answers for the meter's item, which the rest of its backlog
+              -- shares: one call settles them all (sub 445873 spent 50 an hour hearing the same 422).
+              -- Not Stripe: a re-sent chunk whose success went unrecorded may be refused as a
+              -- duplicate identifier, which says nothing about the chunks behind it.
+              submitMeter = \case
+                [] -> pass
+                row : rest ->
+                  submitOne row >>= \case
+                    Just (Projects.Rejected, errText)
+                      | provider == Projects.LemonSqueezyProvider
+                      , Just restIds <- nonEmpty (map (.id) rest) -> do
+                          Log.logAttention "Usage chunks rejected with their meter's target" ("project_id", pid.toText, "meter", show @Text row.meter, "chunks", length restIds)
+                          whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed Projects.Rejected restIds errText) \e ->
+                            Log.logAttention "Usage chunk status=rejected UPDATE failed — rows retry on next tick" ("project_id", pid.toText, "error", toText (displayException e))
+                    _ -> submitMeter rest
+              submitOne row = do
                 let chunkId = show row.id :: Text
                     qty = Projects.chunkQuantityInt row.quantity
                     -- window_end + sub_id surface in logs so on-call can pivot to
                     -- the provider UI, which is not indexed by our chunk UUIDs.
                     logFields extra =
                       ("project_id", pid.toText) : ("chunk_id", chunkId) : ("quantity", show qty :: Text) : ("meter", show row.meter :: Text) : ("window_end", show row.windowEnd :: Text) : ("sub_id", fromMaybe "" project.subId) : extra
-                -- A chunk is only ever cut while its meter is live, so a dormant
-                -- reason here means the meter was switched off (or its LS item
-                -- removed) between record and drain. Leave the row pending rather
-                -- than failed: the backlog is bounded and drains cleanly on
-                -- re-enable, whereas 'failed' would re-log it every tick forever.
-                -- A misconfig reason falls through and is marked failed as before.
-                case Projects.resolveMeterTarget meterCfg row.meter of
-                  Left reason
-                    | Projects.meterIsDormant reason ->
-                        Log.logInfo "Pending usage chunk's meter is dormant — leaving pending" $ logFields [("reason", show reason :: Text)]
-                  target -> do
-                    res <- tryAny $ case target of
-                      Right (Projects.StripeMeter custId eventName) -> reportUsageToStripe authCtx.config.stripeSecretKey custId eventName qty
-                      Right (Projects.LemonSqueezyMeter subItemId) -> reportUsageToLemonsqueezy subItemId qty authCtx.config.lemonSqueezyApiKey
-                      Right (Projects.LemonSqueezyEventsItem subItemId) -> reportUsageToLemonsqueezy subItemId qty authCtx.config.lemonSqueezyApiKey
-                      -- Not a transient error: throw so the Left branch below marks
-                      -- the chunk failed, rather than no-oping into a 'submitted'.
-                      Left reason -> throwIO $ CE.ErrorCall $ "usage meter unaddressable: " <> show reason
-                    -- Wrap mark* in tryAny: a DB blip between a successful HTTP call
-                    -- and the status UPDATE would re-select this row next tick and
-                    -- double-submit. Emit a loud manual-reconcile signal on that path.
-                    either
-                      ( \e -> do
-                          let errText = toText (displayException e)
-                          Log.logAttention "Usage chunk submission FAILED — will retry next tick" $ logFields [("provider", show provider :: Text), ("error", errText)]
-                          whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed row.id errText) \e2 ->
-                            Log.logAttention "Usage chunk status=failed UPDATE failed — row may retry on next tick" $ logFields [("error", toText (displayException e2))]
-                      )
-                      ( \() -> do
-                          markRes <- tryAny $ Projects.markUsageSubmissionSucceeded row.id
-                          case markRes of
-                            Right _ -> Log.logInfo "Usage chunk submitted" $ logFields []
-                            Left e2 ->
-                              Log.logAttention "Usage chunk submitted but DB mark failed — DOUBLE-SUBMIT RISK, manual reconcile required" $ logFields [("error", toText (displayException e2))]
-                      )
-                      res
+                res <- tryAny $ case Projects.resolveMeterTarget meterCfg row.meter of
+                  Right (Projects.StripeMeter custId eventName) -> reportUsageToStripe authCtx.config.stripeSecretKey custId eventName row.id.toText qty
+                  Right (Projects.LemonSqueezyMeter subItemId) -> reportUsageToLemonsqueezy subItemId qty authCtx.config.lemonSqueezyApiKey
+                  Right (Projects.LemonSqueezyEventsItem subItemId) -> reportUsageToLemonsqueezy subItemId qty authCtx.config.lemonSqueezyApiKey
+                  -- Not a transient error: throw so the Left branch below marks
+                  -- the chunk failed, rather than no-oping into a 'submitted'.
+                  Left reason -> throwIO $ CE.ErrorCall $ "usage meter unaddressable: " <> show reason
+                -- Wrap mark* in tryAny: a DB blip between a successful HTTP call
+                -- and the status UPDATE would re-select this row next tick and
+                -- double-submit. Emit a loud manual-reconcile signal on that path.
+                either
+                  ( \e -> do
+                      let errText = toText (displayException e)
+                          failure = submissionFailure e
+                      Log.logAttention "Usage chunk submission FAILED" $ logFields [("provider", show provider :: Text), ("failure", show failure), ("error", errText)]
+                      whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed failure (one row.id) errText) \e2 ->
+                        Log.logAttention "Usage chunk status=failed UPDATE failed — row may retry on next tick" $ logFields [("error", toText (displayException e2))]
+                      pure $ Just (failure, errText)
+                  )
+                  ( \() -> do
+                      markRes <- tryAny $ Projects.markUsageSubmissionSucceeded row.id
+                      case markRes of
+                        Right _ -> Log.logInfo "Usage chunk submitted" $ logFields []
+                        Left e2 ->
+                          Log.logAttention "Usage chunk submitted but DB mark failed — DOUBLE-SUBMIT RISK, manual reconcile required" $ logFields [("error", toText (displayException e2))]
+                      pure Nothing
+                  )
+                  res
           case provider of
             -- Paid plan with no usable provider: mark every pending chunk 'failed'
             -- once so it persists in pendingUsageSubmissions as an audit signal
             -- (rather than being quietly marked 'submitted' by the happy path).
             Projects.NoBillingProvider -> do
               Log.logAttention "ReportUsage: NoBillingProvider for paid project" ("project_id", pid.toText, "sub_id", project.subId, "plan", project.paymentPlan, "pending_chunks", length pending)
-              for_ pending \row ->
-                whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed row.id "NoBillingProvider: paid plan has no usable billing provider") \e ->
-                  Log.logAttention "NoBillingProvider mark failed — backlog stuck" ("project_id", pid.toText, "chunk_id", show row.id :: Text, "error", toText (displayException e))
+              for_ (nonEmpty $ map (.id) pending) \ids ->
+                whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed Projects.Failed ids "NoBillingProvider: paid plan has no usable billing provider") \e ->
+                  Log.logAttention "NoBillingProvider mark failed — backlog stuck" ("project_id", pid.toText, "chunks", length ids, "error", toText (displayException e))
             Projects.StripeProvider -> submitPending
             Projects.LemonSqueezyProvider -> submitPending
 
@@ -861,30 +1028,15 @@ reportProjectUsage authCtx pid =
 runDailyJobScheduling :: Config.AuthContext -> ATBackgroundCtx ()
 runDailyJobScheduling authCtx =
   if authCtx.config.enableDailyJobScheduling
-    then withAdvisoryLock "daily_job_scheduling" schedule
+    then withXactLease authCtx "daily_job_scheduling" schedule >>= maybe (Log.logInfo "Daily job already running in another pod, skipping" ()) pure
     else Log.logInfo "Daily job scheduling is disabled, skipping" ()
   where
-    -- Advisory lock for distributed coordination. Uses session-level locks which auto-release
-    -- on connection close, providing a safety net if explicit unlock fails.
-    withAdvisoryLock :: Text -> ATBackgroundCtx () -> ATBackgroundCtx ()
-    withAdvisoryLock lockName action = do
-      let acquireLock = Hasql.statement lockName [singletonStatement|SELECT pg_try_advisory_lock(hashtext($1 :: text)) :: bool|]
-          releaseLock =
-            ( Hasql.statement lockName [singletonStatement|SELECT pg_advisory_unlock(hashtext($1 :: text)) :: bool|] >>= \ok ->
-                unless ok
-                  $ Log.logAttention
-                    "Advisory unlock returned FALSE (lock was not held by this session)"
-                    (AE.object ["lock_name" AE..= lockName, "released" AE..= ok])
-            )
-              `catch` \(e :: SomeException) -> Log.logAttention "Failed to release advisory lock (will auto-release on disconnect)" (AE.object ["lock_name" AE..= lockName, "error" AE..= show e])
-      bracket acquireLock (when ?? releaseLock) \acquired ->
-        if acquired then action else Log.logInfo "Daily job already running in another pod, skipping" ()
-
     -- Seed @count@ ticks of a self-chaining job, spaced @step@ seconds from @from@.
     seedJobs :: SimplePG.Connection -> UTCTime -> Int -> Int -> (UTCTime -> BgJobs) -> IO ()
     seedJobs conn from count step mkJob = forM_ ([0 .. count - 1] :: [Int]) \i -> do
       let at = addUTCTime (fromIntegral @Int $ i * step) from
-      void $ scheduleJob conn "background_jobs" (mkJob at) at
+          job = mkJob at
+      Jobs.enqueueJobAt conn (Jobs.jobTable job) at job
 
     schedule = do
       Log.logInfo "Running daily job" ()
@@ -914,14 +1066,17 @@ runDailyJobScheduling authCtx =
           -- ExpireReplayData is the 30-day replay retention sweep; it re-enqueues itself
           -- if it hit the batch cap, so backlog drains across multiple runs.
           enqueueJobs authCtx
-            $ [Jobs.MonoscopeAdminDaily, Jobs.UsageAuditReport, Jobs.ExpireReplayData, Jobs.ExpireShareEvents]
+            $ [Jobs.MonoscopeAdminDaily, Jobs.UsageAuditReport, Jobs.ExpireReplayData, Jobs.ExpireShareEvents, Jobs.SlackConnectSweep]
             <> [Jobs.CleanupDemoProject | dayOfWeek currentDay == Monday]
+          -- Spread over six hours so installs do not all report at midnight.
+          when (UsageTelemetry.modeOf authCtx.config /= UsageTelemetry.Off) $ liftIO (randomRIO (0, 6 * 3600 :: Int)) >>= \delay -> enqueueAt authCtx (addUTCTime (fromIntegral delay) currentTime) [Jobs.UsageReport]
           liftIO $ withResource authCtx.jobsPool \conn -> do
             -- Each handler re-enqueues itself; the daily loop seeds a full day's
             -- ticks so a single restart can't leave a gap when the chain broke.
             forM_ ([0 .. 23] :: [Int]) \i -> do
               let at = addUTCTime (fromIntegral @Int $ i * 3600) currentTime
-              void $ scheduleJob conn "background_jobs" (Jobs.HourlyJob at i) at
+                  job = Jobs.HourlyJob at i
+              Jobs.enqueueJobAt conn (Jobs.jobTable job) at job
             let sched = seedJobs conn currentTime
             sched 24 3600 Jobs.ProcessIssuesEnhancement
             sched 1440 60 (const Jobs.QueryMonitorsCheck)
@@ -932,18 +1087,18 @@ runDailyJobScheduling authCtx =
             sched 24 3600 Jobs.NotificationDigestJob
             sched 24 3600 Jobs.InfraHealthCheck
 
+      -- Analyses finish after the hour the daily run starts on, so a full day's cutoff skipped every other day.
       repositoryChecks <-
         Hasql.interp @[(Projects.ProjectId, GitSync.RepositoryId)]
           [HI.sql| SELECT r.project_id, r.id FROM projects.repositories r
-        LEFT JOIN projects.repository_analysis a ON a.repository_id = r.id WHERE a.analyzed_at IS NULL OR a.analyzed_at < #{addUTCTime (-86400) currentTime} ORDER BY a.analyzed_at NULLS FIRST LIMIT 1000 |]
+        LEFT JOIN projects.repository_analysis a ON a.repository_id = r.id WHERE a.analyzed_at IS NULL OR a.analyzed_at < #{addUTCTime (-82800) currentTime} ORDER BY a.analyzed_at NULLS FIRST LIMIT 1000 |]
       enqueueJobs authCtx [AnalyzeRepository pid rid | (pid, rid) <- repositoryChecks]
       projects <- Projects.recentlyActiveProjectIds currentTime
       Log.logInfo "Scheduling jobs for projects" ("project_count", length projects)
       forM_ projects \p -> do
-        -- Only `SafetyNetReprocess` drives span derivation (hourly catch-up
-        -- for the extraction worker's live path).
+        -- Daily-only, so it marks the project as scheduled today.
         ifM
-          (queuedToday "SafetyNetReprocess" (Just p.toText))
+          (queuedToday "HostRetentionSweep" (Just p.toText))
           (Log.logInfo "Jobs already scheduled for project today, skipping" ("project_id", p.toText))
           do
             enqueueJobs authCtx [Jobs.ReportUsage p, Jobs.HostRetentionSweep p]
@@ -959,22 +1114,11 @@ runDailyJobScheduling authCtx =
               -- nothing and is the destructive half, so it stays hourly.
               sched 96 900 (`EndpointTemplateDiscovery` p)
               sched 24 3600 (`EndpointMergeCleanup` p)
+              sched 24 3600 (\_ -> AutofixIssues p)
               sched 24 3600 (`LogPatternHourlyProcessing` p)
-              -- The extraction worker owns live span/log/error derivation.
-              -- SafetyNetReprocess is the hourly catch-up for
-              -- `processed_at IS NULL` rows (near-empty steady state).
-              sched 24 3600 (\_ -> SafetyNetReprocess p)
 
-        -- Weekly reports scheduled independently of per-project idempotency guard,
-        -- so they aren't skipped when periodic jobs were already scheduled earlier.
-        when (dayOfWeek currentDay == Monday) do
-          weekly :: Int64 <-
-            Hasql.interpScalar
-              [HI.sql|SELECT COUNT(*)::int8 FROM background_jobs
-                   WHERE payload->>'tag' = 'WeeklyReports' AND payload->>'projectId' = #{p.toText}
-                     AND run_at >= date_trunc('day', #{currentTime}::timestamptz)
-                     AND status IN ('queued', 'locked', 'retry')|]
-          when (weekly == 0) $ enqueueJobs authCtx [Jobs.WeeklyReports p]
+        -- Reports are routines now; installing them is idempotent and outside the guard above.
+        whenJustM (Projects.projectById p) $ Issues.provisionReportRoutines >=> traverse_ \routine -> enqueueAIRoutine authCtx routine.id routine.scheduledAt
 
 
 -- | Announce a newly created project to the team Discord channel, once per project member.
@@ -988,7 +1132,7 @@ sendDiscordData authCtx userId projectId fullName stack foundUsFrom = whenJustM 
         project_title = project.title
         msg =
           [fmtTrim|
-  🎉 New project created on monoscope.tech! 🎉
+  🎉 New project created on monoscopehq.com! 🎉
   - **User Full Name**: {fullName}
   - **User Email**: {userEmail}
   - **Project Title**: [{project_title}]({project_url})
@@ -1007,7 +1151,7 @@ tryStep label = (`catch` \(e :: SomeException) -> Log.logAttention ("step failed
 
 -- | IO-flavoured 'tryStep' for fibers that run outside the Eff stack and must
 -- log through 'runLogT'. Swallows + logs failures; never re-throws.
-tryStepIO :: Logger -> Config.AuthContext -> Text -> IO () -> IO ()
+tryStepIO :: Logger -> Config.AuthContext -> Text -> IO () -> NotInstrumented (IO ())
 tryStepIO logger ctx label action =
   whenLeftM_ (tryAny action)
     $ runLogT (show ctx.config.environment) logger ctx.config.logLevel
@@ -1020,8 +1164,18 @@ tryStepIO logger ctx label action =
 -- health — and posts a single consolidated Discord alert if either flags a
 -- problem. Never throws: each check's failure becomes alert text, so a broker
 -- blip or TF outage surfaces rather than crashing the job.
+-- Bounded: the parity check runs up to 30 sequential TimeFusion aggregates, and
+-- a slow one held a worker for 25+ minutes on 2026-09-16 — six of them at once
+-- starved every other job for two hours. A watchdog that cannot finish within
+-- the hour it reports on has nothing useful left to say.
 runInfraHealthCheck :: Config.AuthContext -> ATBackgroundCtx ()
 runInfraHealthCheck authCtx = do
+  outcome <- race (EC.threadDelay $ 5 * 60 * 1_000_000) (infraHealthCheck authCtx)
+  whenLeft_ outcome \_ -> Log.logAttention "InfraHealthCheck exceeded its budget and was abandoned" ("budget_seconds" :: Text, 300 :: Int)
+
+
+infraHealthCheck :: Config.AuthContext -> ATBackgroundCtx ()
+infraHealthCheck authCtx = do
   now <- Time.currentTime
   -- Last fully-elapsed clock hour: settled past the ~10-min TF flush, fresh
   -- enough to catch a loss within the hour it starts.
@@ -1029,16 +1183,9 @@ runInfraHealthCheck authCtx = do
       start = addUTCTime (-3600) end
       window = formatUTC start <> " -> " <> formatUTC end <> " UTC"
       isolate f = either (\(e :: SomeException) -> (["!! check errored: " <> show e], [])) id <$> tryAny f
-  -- Parity only means anything while both stores are dual-written. Once one leg
-  -- is disabled the "behind" store is empty by design, so cross-store drift
-  -- would be a 100% false alarm — but SKIPPING outright is what left prod with
-  -- no loss detector at all on 2026-07-27. Single-store mode falls back to
-  -- per-project continuity against TF's own recent baseline.
-  let dualWrite = authCtx.config.enablePostgresTelemetryWrites && authCtx.config.enableTimefusionWrites
-  (pAlerts, pInfo) <- isolate (bool checkIngestContinuity checkParity dualWrite start end)
+  (pAlerts, pInfo) <- isolate (checkIngestContinuity start end)
   (kAlerts, kInfo) <- isolate (checkKafkaHealth authCtx.config)
-  -- Independent of dual-write: a read bug hides stored rows, so neither parity
-  -- nor continuity can see it (2026-08-07).
+  -- A read bug hides stored rows, so continuity can't see it (2026-08-07).
   (rAlerts, rInfo) <- isolate (checkReadConsistency start end)
   let alerts = pAlerts <> kAlerts <> rAlerts
       info = pInfo <> kInfo <> rInfo
@@ -1056,43 +1203,6 @@ pct1 :: Double -> Text
 pct1 x = show (fromIntegral (round (x * 10) :: Int) / 10 :: Double)
 
 
--- | Per-project row-count parity, TimescaleDB (source of truth) vs TimeFusion,
--- over @[start,end)@. Only high-volume projects are drift-checked; a TF query
--- failure or a zero TF total is itself an alarm. Returns (alerts, info-lines).
-checkParity :: UTCTime -> UTCTime -> ATBackgroundCtx ([Text], [Text])
-checkParity start end = do
-  let minRows = 500 :: Int64 -- ignore drift on low-volume projects (absolute noise)
-      driftPct = 1.0 :: Double
-      topN = 30 :: Int64
-  projs :: [(Text, Int64)] <-
-    Hasql.interp
-      [HI.sql|SELECT project_id::text, count(*)::int8 FROM otel_logs_and_spans
-         WHERE timestamp >= #{start}::timestamptz AND timestamp < #{end}::timestamptz
-         GROUP BY project_id ORDER BY 2 DESC LIMIT #{topN}|]
-  results <- forM projs \(pid, tsN) -> do
-    -- project_id filter is mandatory for TF multi-tenant routing.
-    r <-
-      tryAny
-        $ withHasqlTimefusion
-          True
-          ( Hasql.interpScalar
-              [HI.sql|SELECT count(*)::int8 FROM otel_logs_and_spans
-                 WHERE project_id = #{pid}::text AND timestamp >= #{start}::timestamptz AND timestamp < #{end}::timestamptz|]
-          )
-    pure (pid, tsN, r :: Either SomeException Int64)
-  let tfErrs = [pid | (pid, _, Left _) <- results]
-      okRows = [(pid, tsN, tfN) | (pid, tsN, Right tfN) <- results]
-      tsTotal = sum [tsN | (_, tsN, _) <- okRows]
-      tfTotal = sum [tfN | (_, _, tfN) <- okRows]
-      driftAlerts =
-        [ "🔴 TF behind TS by " <> pct1 pct <> "% (-" <> show (tsN - tfN) <> " rows) for " <> pid <> " (TS=" <> show tsN <> " TF=" <> show tfN <> ")"
-        | (pid, tsN, tfN, pct) <- continuityDrop driftPct minRows okRows
-        ]
-      errAlert = ["🔴 TF unreachable/errored for " <> show (length tfErrs) <> " projects (e.g. " <> T.intercalate ", " (take 3 tfErrs) <> ")" | not (null tfErrs)]
-      stallAlert = ["🔴 TF INGEST STALLED: TS=" <> show tsTotal <> " rows, TF=0 over top " <> show (length okRows) <> " projects" | tsTotal > 0, tfTotal == 0, null tfErrs]
-  pure (errAlert <> stallAlert <> driftAlerts, ["parity: TS=" <> show tsTotal <> " TF=" <> show tfTotal <> " over top " <> show (length okRows) <> " projects"])
-
-
 -- | Rows whose current count collapsed more than @dropPct@ below a reference
 -- count, ignoring references below the @minRows@ floor (absolute-count noise).
 -- Input rows are @(project, reference, current)@.
@@ -1100,11 +1210,8 @@ checkParity start end = do
 -- Only a DROP is a loss signal — a spike is a traffic change, not missing data,
 -- so a negative drift is dropped rather than alarmed on.
 --
--- Two callers supply two different references. 'checkParity' passes Timescale as
--- the reference and TimeFusion as the current count, making this a cross-store
--- parity check. 'checkIngestContinuity' and 'checkReadConsistency' pass a
--- project's OWN recent throughput, which is the only reference available once
--- Timescale writes are off.
+-- 'checkIngestContinuity' and 'checkReadConsistency' pass a project's OWN recent
+-- throughput as the reference.
 --
 -- The 2026-07-27 gap: ~25k rows/min collapsed to ~1k for nine minutes.
 --
@@ -1138,7 +1245,6 @@ continuityDrop dropPct minRows rows =
 tfTopProjectCounts :: Int64 -> HI.Sql -> UTCTime -> UTCTime -> ATBackgroundCtx [(Text, Int64)]
 tfTopProjectCounts topN extra s e =
   withHasqlTimefusion
-    True
     ( Hasql.interp
         [HI.sql|SELECT project_id::text, count(*)::int8 FROM otel_logs_and_spans
            WHERE timestamp >= #{s}::timestamptz AND timestamp < #{e}::timestamptz ^{extra}
@@ -1146,27 +1252,34 @@ tfTopProjectCounts topN extra s e =
     )
 
 
--- | Single-store ingest continuity, TimeFusion against its own recent history.
--- Runs when dual-write is off, where 'checkParity' has nothing to compare and
--- would otherwise skip — which is exactly why the 2026-07-27 loss (~200k rows,
--- 9 minutes, ~90% of ingest) triggered no alert: going TF-only silently
--- retired the only automated loss detector.
+-- | Ingest continuity, TimeFusion against its own recent history. Before it, the
+-- 2026-07-27 loss (~200k rows, 9 minutes, ~90% of ingest) triggered no alert.
 --
--- Two grouped TF queries (not the N+1 fan-out 'checkParity' pays): top projects
--- by volume over a multi-hour baseline, then the same projects over the window.
+-- Three grouped TF queries: top projects
+-- by volume over the previous hour and the same hour yesterday, then the window.
+--
+-- The baseline is the LOWER of those two hours, not a multi-hour mean. A 6h mean
+-- read every tenant's evening decline (550k/h → 58k/h over six smooth hours) as a
+-- 75–95% "drop": over 30 hours of 2026-11-17/18 it fired in 20 with no rows lost.
+-- The previous hour alone still fired in 9, on bursts winding down; the minimum
+-- fired in 3. A collapse lasting most of the hour is below both and still trips; a
+-- sub-hour gap like 2026-07-27 (~9 minutes, ~14% of the hour) was never visible at
+-- this granularity under either baseline. The window is read projectless, so from
+-- Delta only: its still-buffered tail is missing, which the 60% threshold absorbs.
+-- The yesterday read adds a third projectless count per hour (4-6s on TF).
 checkIngestContinuity :: UTCTime -> UTCTime -> ATBackgroundCtx ([Text], [Text])
 checkIngestContinuity start end = do
   let minRows = 500 :: Int64 -- baseline floor: ignore low-volume projects
       dropPct = 60.0 :: Double
       topN = 30 :: Int64
-      baselineHours = 6 :: Int64
-      baseStart = addUTCTime (negate (fromIntegral baselineHours * 3600)) start
+      hourBefore = addUTCTime (-3600)
+      dayBefore = addUTCTime (-86400)
       tfCounts = tfTopProjectCounts topN mempty
-  baseRows :: [(Text, Int64)] <- tfCounts baseStart start
-  curRows :: [(Text, Int64)] <- tfCounts start end
-  let curMap = HM.fromList curRows
-      -- Baseline is per-window (the window is one hour; see runInfraHealthCheck).
-      rows = [(pid, baseN `div` baselineHours, HM.lookupDefault 0 pid curMap) | (pid, baseN) <- baseRows]
+  baseRows :: [(Text, Int64)] <- tfCounts (hourBefore start) start
+  yesterday :: HM.HashMap Text Int64 <- HM.fromList <$> tfCounts (dayBefore start) (dayBefore end)
+  curMap :: HM.HashMap Text Int64 <- HM.fromList <$> tfCounts start end
+  -- A project missing from yesterday's top N keeps the previous hour as its baseline.
+  let rows = [(pid, maybe baseN (min baseN) (HM.lookup pid yesterday), HM.lookupDefault 0 pid curMap) | (pid, baseN) <- baseRows]
       baseTotal = sum [b | (_, b, _) <- rows]
       curTotal = sum [c | (_, _, c) <- rows]
       dropAlerts =
@@ -1174,21 +1287,21 @@ checkIngestContinuity start end = do
             <> pct1 pct
             <> "% for "
             <> pid
-            <> " (baseline≈"
+            <> " (baseline "
             <> show baseN
-            <> "/h, got "
+            <> ", got "
             <> show curN
             <> ") — rows may have been acked but never stored"
         | (pid, baseN, curN, pct) <- continuityDrop dropPct minRows rows
         ]
       stallAlert =
-        [ "🔴 TF INGEST STALLED: baseline≈" <> show baseTotal <> "/h across " <> show (length rows) <> " projects, got 0"
+        [ "🔴 TF INGEST STALLED: baseline " <> show baseTotal <> " rows across " <> show (length rows) <> " projects, got 0"
         | baseTotal > 0
         , curTotal == 0
         ]
   pure
     ( stallAlert <> dropAlerts
-    , ["continuity: " <> show curTotal <> " rows vs baseline≈" <> show baseTotal <> "/h over " <> show (length rows) <> " projects"]
+    , ["continuity: " <> show curTotal <> " rows vs baseline " <> show baseTotal <> " over " <> show (length rows) <> " projects"]
     )
 
 
@@ -1253,16 +1366,17 @@ checkKafkaHealth cfg
           groups = [cfg.kafkaGroupId, cfg.kafkaGroupId <> "_dlq"]
           dlq = cfg.kafkaDeadLetterTopic
           sinceMs = Millis (floor (utcTimeToPOSIXSeconds now) * 1000 - 90 * 60 * 1000) -- 90 min ago
-          matching g = filter ((== g) . unConsumerGroupId . KM.giGroup)
+          matching g = filter ((== g) . unConsumerGroupId . KM.giGroup . fst)
           -- Alert only when a group is absent or in a terminal 0-member state
           -- (Empty/Dead). A group mid-rebalance briefly reports 0 members in a
           -- transient state — don't page for that.
-          isDead ms = null ms || all (\i -> null (KM.giMembers i) && KM.giState i `elem` ([KM.GroupEmpty, KM.GroupDead] :: [KM.GroupState])) ms
+          isDead ms = null ms || all (\(i, st) -> null (KM.giMembers i) && st `elem` (Just <$> [KM.GroupEmpty, KM.GroupDead])) ms
           mkGroups infos =
             ( ["🔴 consumer group " <> g <> " has no live members — ingestion/replay is DEAD" | g <- groups, isDead (matching g infos)]
-            , [g <> ": " <> show (sum (map (length . KM.giMembers) (matching g infos))) <> " members" | g <- groups, not (null (matching g infos))]
+            , [g <> ": " <> show (sum (map (length . KM.giMembers . fst) (matching g infos))) <> " members" | g <- groups, not (null (matching g infos))]
             )
-      gi <- liftIO $ KM.allConsumerGroupsInfo producer timeout
+      -- hw-kafka-client 'error's on states it predates (librdkafka's CompletingRebalance); read those as transient.
+      gi <- liftIO $ KM.allConsumerGroupsInfo producer timeout >>= traverse (traverse \i -> (i,) . rightToMaybe <$> try @_ @CE.ErrorCall (evaluateWHNF (KM.giState i)))
       let (groupAlerts, groupInfo) = either (\e -> (["⚠️ list consumer groups failed: " <> show e], [])) mkGroups gi
       (parkAlert, parkInfo) <- liftIO $ topicInflow producer timeout sinceMs (dlq <> "-parking") True
       (dlqAlert, dlqInfo) <- liftIO $ topicInflow producer timeout sinceMs dlq False
@@ -1302,10 +1416,6 @@ topicInflow producer timeout sinceMs topic isParking = do
 runParkingReplay :: Config.AuthContext -> Int -> ATBackgroundCtx Int
 runParkingReplay authCtx cap = do
   let cfg = authCtx.config
-      parking = cfg.kafkaDeadLetterTopic <> "-parking"
-      -- Give exhausted messages a fresh retry budget: the tiered replay keys off
-      -- these, so leaving them would re-park immediately.
-      dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"] :: [ByteString]
       props =
         KC.brokersList (map KC.BrokerAddress cfg.kafkaBrokers)
           <> KC.groupId (ConsumerGroupId (cfg.kafkaGroupId <> "_parking_redrive"))
@@ -1315,77 +1425,32 @@ runParkingReplay authCtx cap = do
           <> KC.extraProp "max.partition.fetch.bytes" "125829120" -- 120 MiB (must fit the largest re-driven parking message)
           <> KC.extraProp "fetch.max.bytes" "125829120" -- 120 MiB
           <> KC.extraProp "receive.message.max.bytes" "167772160" -- 160 MiB socket buffer (> fetch.max.bytes)
-      sub = KC.topics [TopicName parking] <> KC.offsetReset KC.Earliest
-  producer <- liftIO $ getOrInitKafkaProducer cfg
-  liftIO
-    $ bracket (KC.newConsumer props sub) (either (const pass) (void . KC.closeConsumer))
-    $ \case
-      Left e -> fail ("parking-redrive consumer: " <> toString (show e))
-      Right c -> do
-        -- Flush the async producer BEFORE committing, so a committed parking
-        -- offset always implies the republished message was delivered (never
-        -- consume-and-lose). A produce error aborts before committing, so the
-        -- un-acked message is re-read next run (idempotent via UUIDv5 dedup).
-        let commit = KProd.flushProducer producer >> void (KC.commitAllOffsets KC.OffsetCommit c)
-            go n misses
-              | n >= cap = pure n
-              | misses >= 3 = pure n -- 3 consecutive empty/transient polls ⇒ drained
-              | otherwise =
-                  KC.pollMessage c (KT.Timeout 5000) >>= \case
-                    Left _ -> go n (misses + 1)
-                    Right rec -> do
-                      let out = filter ((`notElem` dropHdrs) . fst) (KT.headersToList (KC.crHeaders rec))
-                      KProd.produceMessage
-                        producer
-                        KProd.ProducerRecord
-                          { KProd.prTopic = TopicName cfg.kafkaDeadLetterTopic
-                          , KProd.prPartition = KProd.UnassignedPartition
-                          , KProd.prKey = KC.crKey rec
-                          , KProd.prValue = KC.crValue rec
-                          , KProd.prHeaders = KT.headersFromList out
-                          }
-                        >>= \case
-                          Just err -> fail ("parking-redrive produce failed (offsets not advanced): " <> toString (show err))
-                          Nothing -> do
-                            when (n `mod` 200 == 199) commit
-                            go (n + 1) 0
-        moved <- go 0 0
-        commit
-        pure moved
+  either throwIO pure =<< runErrorNoCallStack @KT.KafkaError (Queue.runParkingReplayWith (getOrInitKafkaProducer cfg) props cfg.kafkaDeadLetterTopic cap)
 
 
 -- | Retry a Hasql action on deadlock up to 2 times with 50ms/100ms backoff.
 -- Non-deadlock exceptions are re-thrown.
 retryOnDeadlock :: (IOE :> es, Log :> es) => Text -> Eff es a -> Eff es a
-retryOnDeadlock label = go 2
-  where
-    go 0 action = action
-    go n action =
-      tryAny action >>= \case
-        Right r -> pure r
-        Left e
-          | Just he <- fromException @Hasql.HasqlException e
-          , Hasql.isDeadlockError he -> do
-              Log.logAttention (label <> " deadlock, retrying") (show @Text e)
-              liftIO $ threadDelay (50000 * (3 - n)) -- 50ms, 100ms backoff
-              go (n - 1) action
-        Left e -> throwIO e
+retryOnDeadlock label action =
+  Retry.recovering
+    (Retry.exponentialBackoff 50_000 <> Retry.limitRetries 2)
+    [Retry.logRetries (pure . Hasql.isDeadlockError) \retrying e _ -> when retrying $ Log.logAttention (label <> " deadlock, retrying") (show @Text e)]
+    (const action)
 
 
 -- | Run hourly scheduled tasks for all projects
 runHourlyJob :: UTCTime -> Int -> ATBackgroundCtx ()
 runHourlyJob scheduledTime hour = do
   ctx <- ask @Config.AuthContext
-  tryStep "ai-routine-recovery" $ Issues.listDueRoutines 100 >>= traverse_ (\routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt)
+  tryStep "ai-routine-recovery" $ Issues.recoverDueRoutines 100 >>= traverse_ (\routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt)
+  tryStep "ai-conversation-recovery" recoverFailedConversations
+  tryStep "routine-template-upgrades" $ Issues.upgradeRoutineTemplates >>= \moved -> when (moved > 0) $ Log.logInfo "Upgraded routines to their templates' current versions" moved
   tryStep "metric-catalog-flush" $ Telemetry.flushMetricCatalog ctx.metricCatalogBuffer
   tryStep "metric-catalog-reconcile" Telemetry.reconcileMetricCatalog
   tryStep "endpoint-shape-report" reportUnwrittenIdRules
   let oneHourAgo = addUTCTime (-3600) scheduledTime
-  -- Read from wherever telemetry is written: with Postgres writes off, the PG table is empty
-  -- and this used to schedule nothing (no hourly ReportUsage, so no free-tier meter).
   spanProjects <-
     withHasqlTimefusion
-      ctx.env.enableTimefusionReads
       ( Hasql.interp
           [HI.sql| SELECT DISTINCT project_id::text FROM otel_logs_and_spans
                     WHERE timestamp >= #{oneHourAgo}::timestamptz AND timestamp <= #{scheduledTime}::timestamptz |]
@@ -1394,6 +1459,11 @@ runHourlyJob scheduledTime hour = do
   let activeProjects = ordNub $ mapMaybe Projects.projectIdFromText spanProjects <> metricProjects
 
   Log.logTrace "Projects with new data in the last hour window" ("count", AE.toJSON $ length activeProjects)
+  -- Projects that never run the onboarding check activate here. The milestone is recorded first, so a
+  -- failed enqueue is not retried.
+  tryStep "ad-activations"
+    $ Activation.recordActivationMilestones Activation.IngestVerified (Just $ addUTCTime (-(30 * nominalDay)) scheduledTime) (V.fromList activeProjects)
+    >>= traverse_ (Jobs.insertJob . AdConversion . Jobs.Activated)
   let projectBatches = chunksOf 10 activeProjects
 
   enqueueJobs ctx
@@ -1408,12 +1478,26 @@ runHourlyJob scheduledTime hour = do
   Hasql.interpExecute [HI.sql| DELETE FROM otel_metrics_meta WHERE last_seen_at < now() - interval '3 months' |] >>= logDeleted "Cleaned up stale metrics metadata"
   -- Pacing reads today and yesterday only.
   Hasql.interpExecute [HI.sql| DELETE FROM projects.ingest_sampling WHERE hour < now() - interval '3 days' |] >>= logDeleted "Cleaned up old free-tier sampling counters"
+  tryStep "slack-event-retention" $ Integrations.redactSlackEvents (addUTCTime (-(30 * nominalDay)) scheduledTime) >>= \n -> when (n > 0) $ Log.logInfo "Redacted Slack message content past retention" ("redacted_count", AE.toJSON n)
 
   enqueueJobs ctx [Jobs.CompressReplaySessions, Jobs.DashboardsAutoProvision scheduledTime]
+  tryStep "llm-signals" $ Hasql.interp @[Projects.ProjectId] [HI.sql| SELECT DISTINCT project_id FROM apis.llm_signals WHERE project_id = ANY(#{V.fromList activeProjects}) |] >>= enqueueJobs ctx . map Jobs.EvaluateLLMSignals
 
   checkFreeTierUsageNotifications activeProjects scheduledTime
 
   Log.logTrace "Completed hourly job scheduling for hour" ("hour", AE.toJSON hour)
+  where
+    recoverFailedConversations = do
+      requests <-
+        Hasql.interp @[(Projects.ProjectId, UUIDId "ai_routine_run")]
+          [HI.sql|SELECT run.project_id, run.id FROM apis.ai_routine_runs run
+          JOIN background_jobs job ON job.payload = jsonb_build_object('tag', 'RunConversation', 'contents', jsonb_build_array(run.project_id, run.id))
+          WHERE run.status = 'running' AND job.status = 'failed'
+            AND NOT EXISTS (SELECT 1 FROM background_jobs newer WHERE newer.payload = job.payload AND newer.id > job.id)
+          ORDER BY job.updated_at, job.id LIMIT 100|]
+      for_ requests \(project, identifier) ->
+        whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier) \context ->
+          void $ Issues.completeRun context $ Issues.FailedResult queuedFailure
 
 
 -- | Create dashboards from templates whose @discovery_metrics@ prefixes match
@@ -1438,7 +1522,7 @@ autoProvisionDashboards scheduledTime = do
             firstMemberM <- Hasql.interpOne [HI.sql| SELECT user_id FROM projects.project_members WHERE project_id = #{pid} AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1 |]
             case firstMemberM of
               -- Don't mark: leave the template pending so the next hourly run retries once the project has a member.
-              Nothing -> Log.logAttention "Auto-provision skipped: project has no members" (AE.object ["project_id" AE..= pid, "template" AE..= file])
+              Nothing -> Log.logInfo "Auto-provision skipped: project has no members" (AE.object ["project_id" AE..= pid, "template" AE..= file])
               Just (userId :: Projects.UserId) -> do
                 did <- UUIDId <$> UUID.genUUID
                 void
@@ -1471,9 +1555,9 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
             <$ Log.logAttention "Free tier ceiling reached; ingestion is being dropped" ("project_id", pid.toText, "kept", kept, "limit", limit)
         Projects.NoticeSampling -> pure (SLWarn, "system.free_tier.sampling", "Events are now sampled to fit the daily budget (" <> show kept <> " of " <> show seen <> " kept so far today).")
       let attrs = Map.fromList [("seen", AE.toJSON seen), ("kept", AE.toJSON kept), ("limit", AE.toJSON limit), ("payment_plan", AE.String project.paymentPlan)]
-      insertSystemLog (Telemetry.writeTargetFor ctx.env Nothing) ctx.hasqlTimefusionUsesPgTypes $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
+      insertSystemLog ctx.timefusionWrite $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
       users <- Projects.usersByProjectId pid
-      let mail = ET.freeTierUsageEmail project.title (projectUrl ctx pid <> "/manage_billing") seen kept limit n
+      let mail = ET.freeTierUsageEmail project.title (hostPath ctx.config.hostUrl $ urls.manageBillingGet pid) seen kept limit n
       forM_ users \user -> renderAndSend (CI.original user.email) mail
 
 
@@ -1520,37 +1604,74 @@ data ErrorSubscriptionDue = ErrorSubscriptionDue
   , occurrences1h :: Int
   , createdAt :: UTCTime
   , lastNotifiedAt :: Maybe UTCTime
+  , baselinePerHour :: Maybe Double
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
--- | Dispatch an alert to the project's @everyone team (see 'fanOutToTeam' for the
--- per-channel enablement rules), threading slack/discord replies under 'ThreadRefs'.
--- Email routes to project members, not the team's notify_emails.
+-- | Dispatch an alert to the chosen teams, or @everyone (see 'fanOutToTeam' for the
+-- per-channel enablement rules). Slack goes through the incident outbox, so the
+-- issue keeps one thread per channel and a recurrence replies in it.
 --
--- The returned Bool reports whether the @everyone team existed. Callers use it to
+-- The returned Bool reports whether any team existed. Callers use it to
 -- decide whether to persist "last notified" state: when the team is missing that's
 -- a data integrity bug (logged at attention level), and we must not stamp
 -- last_notified_at or the pattern gets silenced for the whole cooldown window.
 sendAlertToChannels
-  :: NotificationAlerts
-  -> Projects.ProjectId
+  :: V.Vector ProjectMembers.TeamId
+  -> NotificationAlerts
+  -> (Incidents.SlackPayload, Incidents.SlackPayload)
+  -> Issues.Issue
   -> Projects.Project
-  -> [Projects.User]
   -> Text
   -> Text
   -> Html ()
-  -> ThreadRefs
-  -> ATBackgroundCtx (ThreadRefs, Bool)
-sendAlertToChannels alert pid project users alertUrl subj html refs =
-  ProjectMembers.getEveryoneTeam pid >>= \case
-    Nothing -> do
-      Log.logAttention "sendAlertToChannels: no @everyone team for project; no dispatch" (AE.object ["project_id" AE..= pid])
-      pure (refs, False)
-    Just team -> do
-      let fan = Fanout{slack = InlineSlack, threads = Just refs, email = Just FanoutEmail{recipients = map (CI.original . (.email)) users, subject = subj, body = ET.renderEmail subj html}}
-      (,True) <$> fanOutToTeam team fan alert pid project.title alertUrl
+  -> ATBackgroundCtx Bool
+sendAlertToChannels teamIds alert (rootPayload, replyPayload) issue project alertUrl subj html =
+  (alertTargets project.id subj html =<< ProjectMembers.teamsOrEveryone project.id teamIds) >>= \case
+    [] -> do
+      Log.logAttention "sendAlertToChannels: no @everyone team for project; no dispatch" (AE.object ["project_id" AE..= project.id])
+      pure False
+    targets -> do
+      now <- Time.currentTime
+      installation <- Integrations.getProjectSlackData project.id
+      let source = Incidents.IssueIncident issue.id
+      result <- Hasql.transaction TxS.ReadCommitted TxS.Write do
+        open <- Incidents.openEpisodeTx project.id source
+        Incidents.recordIncidentEventTx
+          Incidents.IncidentUpdate
+            { projectId = project.id
+            , source
+            , observedAt = now
+            , change = if isJust open then Incidents.IncidentReminder else Incidents.IncidentAlert
+            , delivery = Incidents.PublishIncident
+            , issueId = Just issue.id
+            , rootPayload
+            , replyPayload
+            , destinations = slackDestinations installation (map fst targets)
+            }
+      -- Slack failing to record must not keep the other channels from alerting,
+      -- but the result says it, so a dropped Slack alert is never reported as sent.
+      slackRecorded <- case result of
+        Incidents.Recorded{} -> True <$ tryStep "slack-incident-delivery" runSlackIncidentDeliveries
+        Incidents.AlreadyRecorded{} -> pure True
+        (Incidents.NoOpenEpisode; Incidents.Rejected _) -> False <$ Log.logAttention "Issue alert was not recorded for Slack" (project.id, issue.id, show @Text result)
+      slackRecorded <$ forM_ targets \(team, fan) -> fanOutToTeam team fan alert project.id project.title alertUrl
+
+
+-- | Each alert team with its fan-out (Slack through the incident outbox). A team mails its
+-- notify_emails, @everyone included, so an owner can drop a teammate from alerts without
+-- removing them from the project; an address two teams share is mailed once.
+alertTargets :: Projects.ProjectId -> Text -> Html () -> [ProjectMembers.Team] -> ATBackgroundCtx [(ProjectMembers.Team, Fanout)]
+alertTargets pid subj html teams = do
+  forM_ teams \t -> when (null t.notify_emails && ProjectMembers.isChannelEnabled ProjectMembers.Email t) $ Log.logWarn "Alert team has email enabled but no notify_emails: zero email recipients" (pid, t.id, t.is_everyone)
+  pure $ snd $ mapAccumL assign mempty teams
+  where
+    body = ET.renderEmail subj html
+    assign seen t =
+      let to = filter (`notElem` seen) $ ordNub $ ProjectMembers.resolveTeamEmails t
+       in (seen <> to, (t, Fanout{slack = QueuedSlack, threads = Nothing, email = Just FanoutEmail{recipients = map CI.original to, subject = subj, body}}))
 
 
 -- | Fan an alert out to every enabled non-email channel of the @everyone team.
@@ -1602,7 +1723,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
     QueuedSlack -> pure Nothing
     InlineSlack -> fanChannel ProjectMembers.Slack team.slack_channels (.slackTs) \parent cid -> sendSlackAlert parent alert pid title (Just cid)
   discordMsgId <- fanChannel ProjectMembers.Discord team.discord_channels (.discordMsgId) \parent cid -> sendDiscordAlert parent alert pid title (Just cid)
-  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title team.phone_numbers
+  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title . V.fromList =<< Projects.projectPhoneRecipients pid (V.toList team.phone_numbers)
   ProjectMembers.whenChannelEnabled ProjectMembers.Pagerduty team $ forM_ team.pagerduty_services \k -> sendPagerdutyAlertToService k alert title alertUrl
   pure ThreadRefs{slackTs, discordMsgId}
   where
@@ -1623,9 +1744,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
 
 trendChartUrl :: Log :> es => Config.AuthContext -> Projects.ProjectId -> Widget.Widget -> Text -> Text -> Eff es (Maybe Text)
 trendChartUrl ctx pid widget fromTxt toTxt =
-  mfilter (not . T.null)
-    . Just
-    <$> Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
+  Widget.widgetPngUrl ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid widget{Widget.pngProfile = Just Widget.PngSlack} Nothing (Just fromTxt) (Just toTxt)
 
 
 -- | A Slack image is fetched after its message is sent, so the PNG endpoint
@@ -1733,6 +1852,41 @@ monitorTrendChartUrl ctx pid monitor from to currentValue = do
   trendChartUrl ctx pid widget (formatUTC from) (formatUTC to)
 
 
+-- | Growth from a baseline as a whole percentage with grouped thousands.
+--
+-- >>> percentChange 4 38
+-- "850"
+percentChange :: Double -> Double -> Text
+percentChange baseline current = fmtInt (round ((current - baseline) / baseline * 100) :: Int)
+
+
+-- | The last day of hourly volume for each fired pattern, in one query, keyed by
+-- (source field, pattern hash).
+patternVolumes :: DB es => Projects.ProjectId -> [LogPatterns.LogPatternWithRate] -> UTCTime -> Eff es (Map.Map (Text, Text) [(UTCTime, Int64)])
+patternVolumes pid fired now
+  | null fired = pure mempty
+  | otherwise =
+      -- Rows arrive newest first and each is prepended, so every series ends oldest first.
+      Map.fromListWith (<>)
+        . map (\(field, hash, at, n) -> ((field, hash), [(at, n)]))
+        <$> Hasql.interp @[(Text, Text, UTCTime, Int64)]
+          [HI.sql|SELECT s.source_field, s.pattern_hash, s.hour_bucket, s.event_count FROM apis.log_pattern_hourly_stats s
+            JOIN unnest(#{V.fromList $ map (.sourceField) fired}::text[], #{V.fromList $ map (.patternHash) fired}::text[]) AS p(field, hash)
+              ON s.source_field = p.field AND s.pattern_hash = p.hash
+            WHERE s.project_id = #{pid} AND s.hour_bucket >= #{addUTCTime (-86400) now}
+            ORDER BY s.hour_bucket DESC|]
+
+
+-- | A log pattern's last day of hourly volume, against the baseline it broke from.
+patternVolumeChartUrl :: Log :> es => Config.AuthContext -> Projects.ProjectId -> [(UTCTime, Int64)] -> Double -> UTCTime -> Eff es (Maybe Text)
+patternVolumeChartUrl ctx pid hours baselineMean now = do
+  let from = addUTCTime (-86400) now
+      millis = floor . (* 1000) . utcTimeToPOSIXSeconds :: UTCTime -> Int
+      rows = AE.toJSON (["timestamp", "Events"] :: [Text]) : [AE.toJSON (millis at, n) | (at, n) <- hours]
+      dataset = def{Widget.source = AE.toJSON rows, Widget.from = Just $ millis from, Widget.to = Just $ millis now}
+  trendChartUrl ctx pid def{Widget.wType = Widget.WTTimeseries, Widget.unit = Just "events", Widget.dataset = Just dataset, Widget.hideLegend = Just True, Widget.baseline = Just baselineMean} (formatUTC from) (formatUTC now)
+
+
 -- | Fast inline path after ingestion: dispatch due notifications only for the
 -- given error-pattern hashes. Empty vector is a no-op.
 notifyErrorSubscriptions :: Projects.ProjectId -> V.Vector Text -> ATBackgroundCtx ()
@@ -1800,11 +1954,11 @@ expireLapsedAcks = do
   now <- Time.currentTime
   expired <- Issues.expireAcks now
   unless (null expired) do
-    forM_ expired \iid -> Issues.logIssueActivity iid Issues.IEAckExpired Nothing Nothing
+    forM_ expired \(pid, iid) -> Issues.logIssueActivity pid iid Issues.IEAckExpired Nothing Nothing
     Log.logInfo "issue_acks_expired" (AE.object ["count" AE..= length expired])
   -- "Archive for N hours" ends the same way.
   unarchived <- Issues.expireArchives now
-  forM_ unarchived \iid -> Issues.logIssueActivity iid Issues.IEUnarchived Nothing Nothing
+  forM_ unarchived \(pid, iid) -> Issues.logIssueActivity pid iid Issues.IEUnarchived Nothing Nothing
 
 
 -- | Flush the digest queue once per hour. Groups pending rows by project and
@@ -1839,7 +1993,7 @@ runNotificationDigest _scheduledTime = do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
               summary = unlines ["• [" <> reason <> "] " <> title | (_, reason, title) <- take 10 rows]
               subj = "[" <> project.title <> "] " <> show (length rows) <> " batched notifications"
-              url = projectUrl ctx pid <> "/issues?filter=Inbox"
+              url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
           Log.logInfo "notification_digest_flushing"
             $ AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "url" AE..= url]
           -- Email-only delivery today; Slack/Discord templates TBD.
@@ -1886,7 +2040,7 @@ selectDueErrorNotifications pid mHashes now =
           WITH candidates AS (
             SELECT e.id, e.error_data, e.state, i.id AS issue_id, i.title,
                    e.discord_message_id, e.occurrences_1h,
-                   e.created_at, e.last_notified_at,
+                   e.created_at, e.last_notified_at, e.baseline_error_rate_mean,
                    i.acknowledged_until, i.archived_at
             FROM apis.error_patterns e
             JOIN LATERAL (
@@ -1921,17 +2075,21 @@ selectDueErrorNotifications pid mHashes now =
                         AND s.hour_bucket >= date_trunc('hour', #{now}::timestamptz) - INTERVAL '1 hour'
                         AND s.event_count > 0
                     )
+                    -- Reminders decay with age and stop at 30 days; regressions and
+                    -- escalations above still alert, and subscribers keep their cadence.
+                    AND #{now}::timestamptz - e.created_at < INTERVAL '30 days'
                     AND #{now}::timestamptz - e.last_notified_at >= CASE
                           WHEN #{now}::timestamptz - e.created_at < INTERVAL '1 hour'  THEN INTERVAL '1 hour'
                           WHEN #{now}::timestamptz - e.created_at < INTERVAL '6 hours' THEN INTERVAL '6 hours'
-                          ELSE INTERVAL '24 hours'
+                          WHEN #{now}::timestamptz - e.created_at < INTERVAL '7 days' THEN INTERVAL '24 hours'
+                          ELSE INTERVAL '7 days'
                         END)
               )
             ORDER BY e.id
           )
           SELECT c.id, c.error_data, c.state, c.issue_id, c.title,
                  c.discord_message_id, c.occurrences_1h,
-                 c.created_at, c.last_notified_at
+                 c.created_at, c.last_notified_at, c.baseline_error_rate_mean
           FROM candidates c
           WHERE c.archived_at IS NULL
             AND (c.acknowledged_until IS NULL OR c.acknowledged_until <= #{now}::timestamptz)
@@ -1959,7 +2117,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                 AESNew -> NewRuntimeError
                 AESOngoing -> NewRuntimeError
               baseUrl = projectUrl ctx pid
-              errorsUrl = baseUrl <> "/issues/" <> sub.issueId.toText
+              errorsUrl = issuePageUrl ctx pid sub.issueId
               occText = (show sub.occurrences1h <> "/hr") <$ guard (sub.occurrences1h > 0)
               ongoingFor = humanDuration now sub.createdAt <$ guard (isJust sub.lastNotifiedAt && sub.errorState /= AESRegressed)
               source = Incidents.ErrorIncident sub.errorId
@@ -1993,15 +2151,21 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                   else do
                     previous <- Incidents.latestEpisodeTx pid source
                     let active = mfilter ((== Incidents.EpisodeActive) . (.phase)) previous
-                        incidentUrl = baseUrl <> "/issues/" <> (fromMaybe sub.issueId (active >>= (.issueId))).toText
+                        incidentUrl = issuePageUrl ctx pid $ fromMaybe sub.issueId (active >>= (.issueId))
                         impact =
                           Mail.AlertImpact
                             { Mail.projectName = project.title
-                            , Mail.tenant = sub.errorData.tenantName
+                            , Mail.tenant = ErrorPatterns.errorTenant sub.errorData
                             , Mail.userName = sub.errorData.userName <* guard project.includeUserIdentityInAlerts
                             , Mail.userEmail = sub.errorData.userEmail <* guard project.includeUserIdentityInAlerts
                             }
-                        (rootPayload, replyPayload) = Mail.errorIncidentMessages alertType sub.errorData now active baseUrl incidentUrl chart occText impact
+                        -- An escalation says what it escalated from.
+                        escalation = fold do
+                          guard $ alertType `elem` [EscalatingErrors, ErrorSpike]
+                          b <- sub.baselinePerHour
+                          guard (b > 0)
+                          pure ["was " <> prettyPrintCount (round b) <> "/hr", "*+" <> percentChange b (fromIntegral sub.occurrences1h) <> "%*"]
+                        (rootPayload, replyPayload) = Mail.errorIncidentMessages alertType sub.errorData now active ongoingFor baseUrl incidentUrl chart occText escalation impact
                         change
                           | isNothing active = Incidents.IncidentAlert
                           | sub.errorState == AESEscalating = Incidents.IncidentObservation
@@ -2055,7 +2219,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
               whenJust refs.discordMsgId \messageId ->
                 void $ ErrorPatterns.updateErrorPatternThreadIds ErrorPatterns.KeepNotifiedAt sub.errorId Nothing (Just messageId) now
         tryStep "slack-error-incident-delivery" runSlackIncidentDeliveries
-      _ -> Log.logAttention "Error notifications skipped: no channels configured" pid
+      _ -> Log.logInfo "Error notifications skipped: no channels configured" pid
 
 
 data NotificationDecision = NotificationSkipped | NotificationDigested | NotificationQueued
@@ -2142,46 +2306,43 @@ claimIssueNotification iid now cooldownHours =
 -- into one batched message by 'NotificationDigestJob'.
 -- Gated by 'project.errorAlerts' so customers can opt out without code changes.
 --
--- Returns (threadRefs, dispatched). Callers that track
--- per-resource thread IDs (e.g. error_patterns) persist them so later
--- re-notifications thread under the original alert. Returns (mempty, False)
--- when suppressed by cooldown, errorAlerts=false, or rate-limit overflow.
+-- Returns whether the alert was dispatched; False when suppressed by cooldown,
+-- errorAlerts=false, or rate-limit overflow.
 notifyIssue
-  :: Issues.Issue
+  :: V.Vector ProjectMembers.TeamId -- chosen teams; none means @everyone
+  -> Issues.Issue
   -> Projects.Project
-  -> [Projects.User]
   -> Int -- cooldown hours (dedup window)
   -> Text -- digest reason (matches apis.notification_digest_queue.reason values)
   -> NotificationAlerts
+  -> (Incidents.SlackPayload, Incidents.SlackPayload)
   -> Text -- alert url
   -> Text -- email subject
   -> Html () -- email body
-  -> ATBackgroundCtx (ThreadRefs, Bool)
-notifyIssue issue project users cooldownHours digestReason alert alertUrl subj html
-  | not project.errorAlerts = pure (def, False)
+  -> ATBackgroundCtx Bool
+notifyIssue teamIds issue project cooldownHours digestReason alert slackMessages alertUrl subj html
+  | not project.errorAlerts = pure False
   | otherwise = do
       now <- Time.currentTime
       claimed <- claimIssueNotification issue.id now cooldownHours
       allowed <- if claimed then consumeNotificationToken project.id now else pure False
       if
-        | not claimed -> pure (def, False)
+        | not claimed -> pure False
         | allowed -> do
-            (refs, dispatched) <- sendAlertToChannels alert project.id project users alertUrl subj html def
+            dispatched <- sendAlertToChannels teamIds alert slackMessages issue project alertUrl subj html
             Log.logInfo "issue_notification_sent" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= digestReason, "dispatched" AE..= dispatched])
-            pure (refs, dispatched)
+            pure dispatched
         | otherwise -> do
             enqueueDigest project.id Nothing (Just issue.id) digestReason issue.title
             Log.logInfo "issue_notification_digested" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= ("rate_limit" :: Text)])
-            pure (def, False)
+            pure False
 
 
 -- | Process and insert errors for a specific project (single batched round-trip via unnest).
 -- Creates issues synchronously for new/regressed errors. Reopens existing issues on regression.
 processProjectErrors :: Projects.ProjectId -> V.Vector ErrorPatterns.ATError -> UTCTime -> ATBackgroundCtx ()
-processProjectErrors pid rawErrors now = do
+processProjectErrors pid errors now = do
   authCtx <- ask @Config.AuthContext
-  -- GeoIP only fills errors the SDK did not already place with geo.*.
-  let errors = maybe id (V.map . ErrorPatterns.enrichGeo) authCtx.geoDb rawErrors
   tryAny (ErrorPatterns.batchUpsertErrorPatterns pid errors now) >>= \case
     Left e ->
       Log.logAttention "ERR_BATCH_UPSERT_FAILED"
@@ -2264,144 +2425,66 @@ processProjectErrors pid rawErrors now = do
     createIssueForError pid' err' = do
       issue <- Issues.createNewErrorIssue pid' err'
       Issues.insertIssue issue
-      Issues.logIssueActivity issue.id Issues.IECreated Nothing Nothing
+      Issues.logIssueActivity pid' issue.id Issues.IECreated Nothing Nothing
       pure issue
     handleRegression pid' err' existing = do
       let wasClosed = isJust existing.acknowledgedAt || isJust existing.archivedAt
       if wasClosed
         then do
           Issues.reopenIssue existing.id
-          Issues.logIssueActivity existing.id Issues.IERegressed Nothing Nothing
+          Issues.logIssueActivity pid' existing.id Issues.IERegressed Nothing Nothing
           Log.logInfo "Reopened issue for regressed error" (pid', err'.id, existing.id)
         else do
           Issues.bumpIssueUpdatedAt existing.id
           Log.logTrace "Bumped already-open issue for regressed error" (pid', err'.id, existing.id)
 
 
--- | Hourly catch-up. Sweeps `processed_at IS NULL` rows via the time-scoped
--- partial index `idx_otel_unprocessed` and re-drives them through the
--- extraction worker via `Telemetry.handOffBatches` (same code path as live
--- ingestion).
+-- | Run an UPDATE on TimeFusion (best-effort, circuit-broken) and return its row count.
+tfExec :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
+tfExec ctx sql' = do
+  -- A deploy drain refuses every write until the replacement is ready (18–110s measured
+  -- on 2026-11-23) and nothing replays this, so it gets the ingest write's 180s budget;
+  -- every caller's UPDATE is guarded, so a re-run is a no-op.
+  result <- ExtractionWorker.runCircuitBreaker ctx.tfCircuit $ Hasql.retryTransientEff 180_000_000 "tf-exec" $ withHasqlTimefusion $ Hasql.interpExecute sql'
+  case result of
+    ExtractionWorker.CircuitSkipped -> pure 0
+    ExtractionWorker.CircuitSucceeded n -> pure n
+    ExtractionWorker.CircuitFailed err -> failed "TimeFusion write failed" err
+    ExtractionWorker.CircuitTripped err -> failed "TimeFusion circuit opened" err
+  where
+    failed message err = Log.logAttention message (show @Text err) $> 0
+
+
+-- | Cross-batch session/user backfill on TimeFusion.
 --
--- The floor is `hashUpdateMaxAgeSecs`, not a fixed 6h: past that age the eager
--- track skips the hash merge, so a re-drive can neither finish the row nor
--- stamp `processed_at`. Re-driving them anyway is what turned this sweep into a
--- perpetual re-send of the same work (oldest-first + LIMIT 1000 also starved
--- the rows it *could* complete). Rows past the floor are counted and logged at
--- attention instead of being silently abandoned.
-safetyNetReprocess :: Projects.ProjectId -> ATBackgroundCtx ()
-safetyNetReprocess pid = do
-  ctx <- ask @Config.AuthContext
-  let cutoff = ctx.config.processedAtCutoff
-      maxAgeSecs = fromIntegral ctx.config.hashUpdateMaxAgeSecs :: Double
-  caches <- one . (pid,) <$> fetchProjectCache pid
-  -- Single page per tick (1000 rows); next hourly tick picks up any remainder.
-  rows <-
-    V.fromList
-      <$> Hasql.interp
-        ( [HI.sql| SELECT |]
-            <> Telemetry.otelSpanColsSql
-            <> [HI.sql| FROM otel_logs_and_spans
-              WHERE project_id = #{pid.toText}
-                AND processed_at IS NULL
-                AND timestamp >= #{cutoff}
-                AND timestamp <  now() - interval '10 minutes'
-                AND timestamp >  now() - #{maxAgeSecs} * interval '1 second'
-              ORDER BY timestamp
-              LIMIT 1000 |]
-        )
-  -- Bounded count so an unbounded backlog can't turn visibility into a seq scan.
-  abandoned <-
-    Hasql.interpScalar
-      [HI.sql| SELECT count(*)::int8 FROM (
-                   SELECT 1 FROM otel_logs_and_spans
-                   WHERE project_id = #{pid.toText}
-                     AND processed_at IS NULL
-                     AND timestamp >= #{cutoff}
-                     AND timestamp <= now() - #{maxAgeSecs} * interval '1 second'
-                   LIMIT 5000) s |]
-  when ((abandoned :: Int64) > 0)
-    $ Log.logAttention
-      "SafetyNetReprocess rows past hash-update age floor (not re-drivable)"
-      (AE.object ["project_id" AE..= pid.toText, "row_count" AE..= abandoned, "max_age_secs" AE..= maxAgeSecs])
-  unless (V.null rows) $ do
-    Log.logTrace "SafetyNetReprocess re-driving unprocessed rows" (AE.object ["project_id" AE..= pid.toText, "row_count" AE..= V.length rows])
-    Telemetry.handOffBatches ctx.extractionWorker caches rows
-
-
--- | Dual-fork an UPDATE to Postgres (blocking, deadlock-retried) + TimeFusion (best-effort, circuit-broken).
-dualExecPgTf :: (DB es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> Eff es Int64
-dualExecPgTf ctx sql' = dualExecPgTfWithSql ctx sql' sql'
-
-
--- | Keep native PostgreSQL comparisons when TimeFusion needs a different cast.
-dualExecPgTfWithSql :: (DB es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Config.AuthContext -> HI.Sql -> HI.Sql -> Eff es Int64
-dualExecPgTfWithSql ctx pgSql tfSql = Ki.scoped \scope -> do
-  mainThread <- forkWithCtx scope $ pgExecLabeled "UPDATE-1" pgSql
-  _ <- forkWithCtx scope $ when ctx.config.enableTimefusionWrites $ do
-    now <- Time.currentTime
-    shouldAttempt <- liftIO $ ExtractionWorker.shouldAttemptCircuit ctx.tfCircuit now
-    when shouldAttempt
-      $ tryAny (withHasqlTimefusion True $ Hasql.interpExecute tfSql)
-      >>= \case
-        Right _ -> liftIO $ ExtractionWorker.recordCircuitSuccess ctx.tfCircuit
-        Left e -> do
-          opened <- liftIO $ ExtractionWorker.recordCircuitFailure ctx.tfCircuit now
-          Log.logAttention (if opened then "TimeFusion circuit opened" else "TimeFusion write failed") (show @Text e)
-  -- Await BOTH threads: scope-close cancellation of an in-flight Hasql session
-  -- segfaults libpq.
-  Ki.atomically (Ki.awaitAll scope *> Ki.await mainThread)
-
-
--- | PG-only variant of `dualExecPgTf` for statements TimeFusion can't run
--- (e.g. those using `jsonb_build_object`, `jsonb_array_elements_text`, or
--- `now()` in SET expressions). Same retry-on-deadlock and locking guards as
--- the PG arm of `dualExecPgTf`, but no TF fork.
-pgOnlyExec :: (DB es, IOE :> es, Log :> es) => HI.Sql -> Eff es Int64
-pgOnlyExec = pgExecLabeled "pgOnlyExec"
-
-
-pgExecLabeled :: (DB es, IOE :> es, Log :> es) => Text -> HI.Sql -> Eff es Int64
-pgExecLabeled label sql' = retryOnDeadlock label $ Hasql.transaction TxS.ReadCommitted TxS.Write $ do
-  Tx.sql "SET LOCAL lock_timeout = '30s'"
-  Tx.sql "SET LOCAL statement_timeout = '5min'"
-  HI.getRowsAffected <$> Tx.statement () (HI.interp True sql')
-
-
--- | Cross-batch session/user backfill, dual-written to PG + TimeFusion.
---
--- The ingest-time cache ('TSC.lookupAndStamp') stamps the common case inline;
+-- The ingest-time cache ('QueryCache.lookupAndStamp') stamps the common case inline;
 -- this 90s sweep fills only the residual cross-batch gaps (sibling spans of a
--- trace that arrived in separate batches, before the source attrs were cached)
--- — for BOTH stores, so TimeFusion converges too (the store we're migrating to).
--- One 'UPDATE \226\128\166 FROM' shape runs on both engines via 'dualExecPgTf'; TimeFusion
--- executes it natively through its Delta MergeBuilder.
+-- trace that arrived in separate batches, before the source attrs were cached).
+-- TimeFusion executes the 'UPDATE … FROM' natively through its Delta MergeBuilder.
 --
--- Scoped per project because (a) TimeFusion rejects any UPDATE without a
--- @project_id@ filter in WHERE and (b) on Postgres that predicate is what lets
--- the partial @idx_logs_and_spans_session_id@ / @_user_id@ indexes drive the plan
--- instead of a cross-tenant seq scan (the 57014 statement-timeout root cause).
---
--- The window LAGS the write-hot edge (2\226\128\19317 min old) so the sweep rarely touches
--- rows UPDATE-1/UPDATE-2 are actively writing; residual lock-order overlap is
--- absorbed by 'dualExecPgTf''s @retryOnDeadlock@ (same discipline as UPDATE-1/2).
+-- Scoped per project because TimeFusion rejects any UPDATE without a @project_id@
+-- filter in WHERE. The window LAGS the write-hot edge (2–17 min old) so the sweep
+-- rarely touches rows the eager and drain tracks are actively writing.
 backfillSessionAttributes
-  :: (DB es, IOE :> es, Ki.StructuredConcurrency :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es)
   => Config.AuthContext -> Eff es Int64
 backfillSessionAttributes ctx = do
   now <- Time.currentTime
   let windowEnd = addUTCTime (-120) now -- lag 2 min behind the write-hot edge
       windowStart = addUTCTime (-1020) now -- 17 min lookback
-  pids <- activeSessionProjects windowStart windowEnd
-  foldlM (\ !acc pid -> (acc +) <$> dualExecPgTf ctx (backfillSessionSql pid windowStart windowEnd)) 0 pids
+  pids <- Hasql.withHasqlTimefusion $ activeSessionProjects windowStart windowEnd
+  foldlM (\ !acc pid -> (acc +) <$> tfExec ctx (backfillSessionSql pid windowStart windowEnd)) 0 pids
 
 
--- | Projects with session/user activity in the lagged window (index-driven via
--- the partial session/user indexes). Drives the per-project backfill loop.
+-- | Projects with session/user activity in the lagged window. Drives the per-project backfill
+-- loop. On TimeFusion a cross-project scan sees only flushed rows (~11 min after their
+-- timestamp), which the 17-minute window still covers for several ticks.
 activeSessionProjects :: DB es => UTCTime -> UTCTime -> Eff es [Projects.ProjectId]
 activeSessionProjects windowStart windowEnd =
-  Hasql.interp
-    [HI.sql| SELECT DISTINCT project_id::uuid FROM otel_logs_and_spans
+  -- Text, not uuid: TimeFusion has no uuid type.
+  mapMaybe Projects.projectIdFromText
+    <$> Hasql.interp
+      [HI.sql| SELECT DISTINCT project_id::text FROM otel_logs_and_spans
              WHERE timestamp >= #{windowStart} AND timestamp < #{windowEnd}
                AND (attributes___session___id IS NOT NULL OR attributes___user___id IS NOT NULL) |]
 
@@ -2464,14 +2547,14 @@ processEagerBatch batch shard
         !entityIds <- V.replicateM (V.length spans) UUID.genUUID
         let !canonicalTemplates = HM.lookupDefault (mkPathClassifier projectCache) pid $ mkBatchPathClassifiers (one (pid, projectCache)) spans
             !results = V.zipWith (\sp eid -> let (mkEp, hs, np, fwh) = processSpanToEntities canonicalTemplates pid sp in (mkEp eid, hs, np, fwh)) spans entityIds
-            !(endpoints, spanHashes, normalizedPaths, frameworkHashes) = V.unzip4 results
+            !(endpoints, spanHashes, _, frameworkHashes) = V.unzip4 results
             !observations = V.map (extractObservation canonicalTemplates) spans
             !endpointsFinal = V.fromList $ nubOrdOn (.hash) $ V.toList $ V.catMaybes endpoints
 
         -- Stream into the in-memory schema catalog. Single-writer per shard;
         -- the schema-flusher fiber persists the dirty subset on its own tick.
         let !policy =
-              SchemaHot.DecisionPolicy
+              SchemaLearning.DecisionPolicy
                 { learnFullThreshold = fromIntegral ctx.config.schemaLearnFullThreshold
                 , learnSampleEveryN = fromIntegral ctx.config.schemaLearnSampleEveryN
                 , maxKeysPerProject = ctx.config.schemaCatalogMaxKeysPerProject
@@ -2480,29 +2563,13 @@ processEagerBatch batch shard
                 }
         when ctx.config.enableSchemaLearning
           $ liftIO
-          $ SchemaHot.observeSpans shard.schemaState policy pid observations
+          $ SchemaLearning.observeSpans shard.schemaState policy pid observations
 
         -- Error extraction (pure).
         let !allErrors = Telemetry.getAllATErrors spans
-            sortedErrors = V.modify (VA.sortBy (comparing \e -> (e.traceId, e.spanId))) allErrors
-            errorsByTrace = V.groupBy (\a b -> a.traceId == b.traceId && a.spanId == b.spanId) sortedErrors
-            mkErrorEntry grouped = do
-              (firstE, _) <- V.uncons grouped
-              sId <- firstE.spanId
-              tId <- firstE.traceId
-              let mapped = V.map (\x -> AE.object ["type" AE..= x.errorType, "message" AE..= x.message, "stack_trace" AE..= x.stackTrace]) grouped
-              pure ((sId, tId), AE.toJSON mapped)
-            errorsByKey :: HM.HashMap (Text, Text) AE.Value
-            errorsByKey = HM.fromList $ mapMaybe mkErrorEntry errorsByTrace
             errHashesByKey :: HM.HashMap (Text, Text) [Text]
             errHashesByKey = HM.fromListWith (<>) [((sid, tid), [LogQueries.errHashPrefix <> e.hash]) | e <- V.toList allErrors, Just sid <- [e.spanId], Just tid <- [e.traceId]]
-
-        -- Per-row packed vectors for UPDATE-1.
-        let perRowHashes = V.zipWith3 (\sid tid base -> base <> V.fromList (HM.lookupDefault [] (sid, tid) errHashesByKey)) spanIdsV traceIdsV spanHashes
-            perRowHashesJson :: V.Vector AE.Value
-            perRowHashesJson = AE.toJSON . V.toList <$> perRowHashes
-            perRowErrorsJson :: V.Vector AE.Value
-            perRowErrorsJson = V.zipWith (\sid tid -> HM.lookupDefault AE.Null (sid, tid) errorsByKey) spanIdsV traceIdsV
+            perRowHashes = V.zipWith3 (\sid tid base -> base <> V.fromList (HM.lookupDefault [] (sid, tid) errHashesByKey)) spanIdsV traceIdsV spanHashes
 
         when (V.length endpointsFinal > 0 || V.length allErrors > 0)
           $ Log.logTrace
@@ -2516,7 +2583,7 @@ processEagerBatch batch shard
                 ]
             )
 
-        -- Sibling inserts (any throw prevents UPDATE-1 from running — safety-net retries).
+        -- Sibling inserts (any throw prevents UPDATE-1 from running).
         -- Note: error pattern upsert + hourly stats are handled by ProcessProjectErrorsJob
         -- to avoid double-upsert (which would return 'unchanged' and skip issue creation).
         Ki.scoped \scope -> do
@@ -2533,7 +2600,7 @@ processEagerBatch batch shard
           forkNonEmpty allErrors \_ -> enqueueJobs ctx [ProcessProjectErrorsJob pid allErrors now]
           Ki.atomically $ Ki.awaitAll scope
 
-        -- UPDATE-1: non-destructive hash merge, dual-forked to PG + TimeFusion.
+        -- UPDATE-1: non-destructive hash merge into TimeFusion.
         -- Gated by `enableHashUpdates`; bounded by `hashUpdateMaxAgeSecs` so we
         -- never touch already-compressed chunks (which would force decompression).
         let hashCutoff = addUTCTime (negate $ fromIntegral ctx.config.hashUpdateMaxAgeSecs) now
@@ -2541,8 +2608,8 @@ processEagerBatch batch shard
             -- Rows stamped at ingest ('stampHashesAtIngest') already carry the derived
             -- set; re-merging them mints a duplicate row version in TimeFusion's
             -- merge-on-read store for zero data change. Only rows whose stored hashes
-            -- miss something (pre-stamping data, cache-miss ingest, safety-net
-            -- re-drives) enter the merge — normally none, and the UPDATE is skipped.
+            -- miss something (pre-stamping data, cache-miss ingest, DLQ
+            -- replays) enter the merge — normally none, and the UPDATE is skipped.
             uncovered = V.filter (\(sp, _, _, hs) -> not (all (`V.elem` fromMaybe V.empty sp.hashes) hs)) (V.zip4 spans spanIdsV traceIdsV perRowHashes)
             (tfSpanIds, tfTraceIds, tfHashes) = unzip3 [(sid, tid, T.intercalate "\x1f" (V.toList hs)) | (_, sid, tid, hs) <- V.toList uncovered]
             updateHashesSql =
@@ -2567,65 +2634,10 @@ processEagerBatch batch shard
                       AND o.context___span_id = u.span_id
                       AND o.context___trace_id = u.trace_id
                       AND NOT (COALESCE(o.hashes, '{}'::text[]) @> u.new_hashes) |]
-            update1Sql =
-              [HI.sql| UPDATE otel_logs_and_spans o
-                    SET hashes = ARRAY(
-                          SELECT DISTINCT h
-                          FROM unnest(COALESCE(o.hashes, '{}'::text[]) || u.new_hashes) AS h
-                        ),
-                        errors = COALESCE(NULLIF(u.errors, 'null'::jsonb), o.errors),
-                        attributes = CASE WHEN u.norm_path IS NOT NULL THEN
-                          COALESCE(o.attributes, '{}'::jsonb)
-                            || jsonb_build_object(
-                                 'monoscope', COALESCE(o.attributes->'monoscope', '{}'::jsonb)
-                                   || jsonb_build_object('endpoint', jsonb_build_object('route', u.norm_path)))
-                          ELSE o.attributes END,
-                        processed_at = now()
-                    FROM (
-                      SELECT span_id, trace_id, errors, norm_path,
-                             ARRAY(SELECT jsonb_array_elements_text(hashes_json)) AS new_hashes
-                      FROM (
-                        SELECT unnest(#{spanIdsV}::text[])  AS span_id,
-                               unnest(#{traceIdsV}::text[])  AS trace_id,
-                               unnest(#{perRowHashesJson}::jsonb[]) AS hashes_json,
-                               unnest(#{perRowErrorsJson}::jsonb[]) AS errors,
-                               unnest(#{normalizedPaths}::text[])  AS norm_path
-                      ) raw
-                      ORDER BY span_id, trace_id
-                    ) u
-                    WHERE o.project_id = #{pid.toText}
-                      AND o.timestamp >= #{effectiveMinTs}
-                      AND o.timestamp <  #{batchMaxTsPad}
-                      AND o.context___span_id = u.span_id
-                      AND o.context___trace_id = u.trace_id |]
-            -- Bookkeeping is by attempt, not by rows affected: every derivation
-            -- above has completed for this batch, so `processed_at` must be
-            -- stamped even when the hash merge is gated off. Without this the
-            -- rows stay `processed_at IS NULL` and `safetyNetReprocess` re-drives
-            -- the same work on every tick forever — the sustained hash-append
-            -- UPDATE storm that OOM-killed TimeFusion on 2026-07-29.
-            markProcessedSql =
-              [HI.sql| UPDATE otel_logs_and_spans o
-                    SET processed_at = now()
-                    FROM (
-                      SELECT span_id, trace_id
-                      FROM (
-                        SELECT unnest(#{spanIdsV}::text[]) AS span_id,
-                               unnest(#{traceIdsV}::text[]) AS trace_id
-                      ) raw
-                      ORDER BY span_id, trace_id
-                    ) u
-                    WHERE o.project_id = #{pid.toText}
-                      AND o.timestamp >= #{effectiveMinTs}
-                      AND o.timestamp <  #{batchMaxTsPad}
-                      AND o.context___span_id = u.span_id
-                      AND o.context___trace_id = u.trace_id
-                      AND o.processed_at IS NULL |]
         rowsUpdated <-
-          if ctx.config.enableHashUpdates && batch.batchMaxTs >= hashCutoff
-            then (if null tfSpanIds then pure 0 else dualExecPgTf ctx updateHashesSql) <* pgOnlyExec update1Sql
-            else pgOnlyExec markProcessedSql
-        -- The hash-only update is TF-compatible; PG retains the JSON/path enrichment.
+          if ctx.config.enableHashUpdates && batch.batchMaxTs >= hashCutoff && not (null tfSpanIds)
+            then tfExec ctx updateHashesSql
+            else pure 0
         Log.logTrace "Eager-track UPDATE-1 complete" (AE.object ["project_id" AE..= pid.toText, "span_count" AE..= V.length spans, "rows_updated" AE..= rowsUpdated, "hash_merge_skipped" AE..= (not ctx.config.enableHashUpdates || batch.batchMaxTs < hashCutoff)])
 
         Metrics.count Metrics.ingestBatchesProcessed 1 []
@@ -2652,17 +2664,17 @@ processEagerBatch batch shard
 -- | Periodic schema-learning flush fiber. Iterates each shard once per
 -- @schemaFlushIntervalSecs@, persists the dirty subset of catalog entries,
 -- and re-derives the per-project summary doc.
-runSchemaFlusherFiber :: Logger -> Config.AuthContext -> TracerProvider -> IO Void
+runSchemaFlusherFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO Void)
 runSchemaFlusherFiber logger ctx tp
   | not ctx.config.enableSchemaLearning = forever (threadDelay maxBound)
   | otherwise = do
       let refs = V.toList $ V.map (.schemaState) ctx.extractionWorker.shards
-          emptyFR = SchemaWorker.FlushResult 0 0 0 0 0
+          emptyFR = SchemaCatalog.FlushResult 0 0 0 0 0
           flushOne ref =
             -- Catch *here* so we keep the logger / tracer context and can
             -- record the failure. Letting this propagate kills the fiber →
             -- shard dirty set never drains → heap OOM.
-            tryAny (runBackground logger ctx tp (SchemaWorker.flushDirty ref)) >>= \case
+            inRootSpan tp "schema-flush" $ tryAny (runBackground logger ctx tp (SchemaCatalog.flushDirty ref)) >>= \case
               Left e -> do
                 runBackground logger ctx tp
                   $ LogLegacy.logAttention "schema-flusher batch failed" (show @Text e)
@@ -2681,16 +2693,36 @@ runSchemaFlusherFiber logger ctx tp
                         ]
                     )
                 pure r
-      SchemaWorker.runSchemaFlusher ctx.config.schemaFlushIntervalSecs refs flushOne
+      SchemaCatalog.runSchemaFlusher ctx.config.schemaFlushIntervalSecs refs flushOne
+
+
+runWorkspaceMaintenanceTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
+runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspaceMaintenance \config -> forever do
+  inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" do
+    Workspace.maintainWorkspaces config >>= \case
+      Left message -> Log.logAttention "Workspace maintenance failed" message
+      Right report ->
+        if Workspace.maintenanceBudgetMet report
+          then Log.logInfo "Workspace maintenance complete" (AE.toJSON report)
+          else Log.logAttention "Workspace maintenance could not meet its budget" (AE.toJSON report)
+  threadDelay 300_000_000
+
+
+-- | A node that can run reviews (it has agent slots) checks in every minute; one that cannot stays silent.
+runReviewWorkerHeartbeat :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
+runReviewWorkerHeartbeat logger ctx tp =
+  Workspace.hostSlots >>= \slots -> when (slots.agents > 0) $ forever do
+    inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
+    threadDelay 60_000_000
 
 
 -- | 1-minute error-count decay tick. Propagates merged counts and decays
 -- occurrence counters without treating inactivity as recovery.
 -- Runs every minute per active project.
-runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runErrorDecayFiber logger ctx tp = forever $ do
   threadDelay 60_000_000
-  runBackground logger ctx tp $ do
+  inRootSpan tp "error-decay" $ runBackground logger ctx tp $ do
     now <- Time.currentTime
     projects <- Projects.activeNonOnboardingProjectIds
     tryStep "propagateMergedCountsBatch" $ void $ ErrorPatterns.propagateMergedCountsBatch projects
@@ -2708,11 +2740,10 @@ runDrainFlusher
   -> Config.AuthContext
   -> TracerProvider
   -> ExtractionWorker.ShardState Telemetry.OtelLogsAndSpans
-  -> IO ()
-runDrainFlusher logger ctx tp shard = forever $ do
-  task <- atomically $ readTBQueue shard.drainFlushQ
+  -> NotInstrumented (IO ())
+runDrainFlusher logger ctx tp shard = forever $ ExtractionWorker.withNextWork shard.drainFlushQ \task -> do
   tryStepIO logger ctx "drain-flusher:rehydration" $ maybeSpawnRehydration logger ctx tp shard (task.projectId, task.serviceName)
-  tryStepIO logger ctx "drain-flusher:task" $ runBackground logger ctx tp $ flushDrainTask shard task
+  tryStepIO logger ctx "drain-flusher:task" $ inRootSpan tp "drain-flush" $ runBackground logger ctx tp $ flushDrainTask shard task
 
 
 -- | Spawn async rehydration for a (project, service) tree if stale and not
@@ -2725,7 +2756,7 @@ maybeSpawnRehydration
   -> TracerProvider
   -> ExtractionWorker.ShardState Telemetry.OtelLogsAndSpans
   -> (Projects.ProjectId, Text)
-  -> IO ()
+  -> NotInstrumented (IO ())
 maybeSpawnRehydration logger ctx tp shard key = do
   now <- getCurrentTime
   let rehydrateInterval = fromIntegral ctx.config.drainRehydrateIntervalSecs :: NominalDiffTime
@@ -2737,10 +2768,10 @@ maybeSpawnRehydration logger ctx tp shard key = do
     pending <- readIORef shard.pendingRehydrations
     unless (HashSet.member key pending) $ do
       let job = do
-            tryStepIO logger ctx "drain-rehydrate failed" $ runBackground logger ctx tp $ rehydrateTree shard key now existing
+            tryStepIO logger ctx "drain-rehydrate failed" $ inRootSpan tp "drain-rehydrate" $ runBackground logger ctx tp $ rehydrateTree shard key now existing
             atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
       atomicModifyIORef'_ shard.pendingRehydrations (HashSet.insert key)
-      enqueued <- atomically $ isFullTBQueue shard.rehydrationQ >>= bool (writeTBQueue shard.rehydrationQ job $> True) (pure False)
+      enqueued <- atomically $ ExtractionWorker.enqueueWork shard.rehydrationQ job
       unless enqueued $ atomicModifyIORef'_ shard.pendingRehydrations (HashSet.delete key)
 
 
@@ -2808,7 +2839,7 @@ flushDrainTask shard task
 
       -- Merge membership along with templates before deriving tags or error flags.
       -- The same representative is now used for persisted patterns and events.
-      let allPatterns = PatternMerge.mergeByJaccard PatternMerge.jaccardMergeThreshold allPatternsRaw
+      let allPatterns = Drain.mergeByJaccard Drain.jaccardMergeThreshold allPatternsRaw
           tagByEvent :: HM.HashMap Text Text
           tagByEvent = HM.fromList [(lid, LogQueries.patHashPrefix <> toXXHash dp.templateStr) | dp <- V.toList allPatterns, lid <- V.toList dp.logIds]
           errByEvent :: HM.HashMap Text Bool
@@ -2832,8 +2863,10 @@ flushDrainTask shard task
                      , (pid, "summary" :: Text, patternHash, task.flushedAt, eventCount)
                      )
       let (ups, hss) = unzip prepared
-      unless (null ups) $ void $ LogPatterns.upsertLogPatternBatch ups
-      unless (null hss) $ void $ LogPatterns.upsertHourlyStatBatch hss
+      -- Concurrent flushers still deadlock on these rows against the pattern jobs (38/day,
+      -- 40P01); a deadlock rolls the statement back whole, so a retry cannot double-count.
+      unless (null ups) $ void $ retryOnDeadlock "log pattern upsert" $ LogPatterns.upsertLogPatternBatch ups
+      unless (null hss) $ void $ retryOnDeadlock "log pattern hourly stats" $ LogPatterns.upsertHourlyStatBatch hss
 
       -- UPDATE-2: additive per-row tag append. Dual-forked to Postgres + TimeFusion.
       -- TimeFusion now supports `UPDATE ... FROM (unnest)` natively (see the
@@ -2879,10 +2912,7 @@ flushDrainTask shard task
                             AND NOT (COALESCE(o.hashes, '{}'::text[]) @> ARRAY[u.tag]) |]
         when (ctx.config.enableHashUpdates && maxTs >= hashCutoff)
           $ void
-          $ dualExecPgTfWithSql
-            ctx
-            (update2Sql [HI.sql|o.id = u.event_id::uuid|])
-            (update2Sql [HI.sql|o.id::text = u.event_id|])
+          $ tfExec ctx (update2Sql [HI.sql|o.id::text = u.event_id|])
       Metrics.count Metrics.drainFlushesCompleted 1 []
       Metrics.count Metrics.drainSpansFlushed (length task.spans) []
       Metrics.count Metrics.drainPatternsPersisted (length ups) []
@@ -2895,7 +2925,7 @@ flushDrainTask shard task
 -- Counters for batches/spans processed, dropped batches and drain flushes are emitted at the
 -- points they happen (see "Pkg.Metrics"), not exported on this timer — a periodic re-export of
 -- a running total would double-count against instruments that are already cumulative.
-runDrainAgeFlushTimer :: Logger -> Config.AuthContext -> IO ()
+runDrainAgeFlushTimer :: Logger -> Config.AuthContext -> NotInstrumented (IO ())
 runDrainAgeFlushTimer logger ctx = forever $ do
   threadDelay 10_000_000 -- 10 s
   now <- getCurrentTime
@@ -2904,16 +2934,16 @@ runDrainAgeFlushTimer logger ctx = forever $ do
   tryStepIO logger ctx "drain-age-flush:enforceBufferBound" $ ExtractionWorker.enforceBufferBound worker ctx.config.maxBufferedSpans now
   tryStepIO logger ctx "drain-age-flush:evictStaleTrees" $ ExtractionWorker.evictStaleTrees worker ctx.config.maxDrainTrees now
   tryStepIO logger ctx "drain-age-flush:evictTraceSessions" $ do
-    n <- TSC.evictStaleEntries ctx.traceSessionCache 300 50_000 now
+    n <- QueryCache.evictStaleEntries ctx.traceSessionCache 300 50_000 now
     when (n > 0)
       $ runLogT (show ctx.config.environment) logger ctx.config.logLevel
       $ LogLegacy.logTrace "drain-age-flush:evictTraceSessions" (show @Text n)
 
 
-runSessionBackfillTimer :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
+runSessionBackfillTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runSessionBackfillTimer logger ctx tp = forever $ do
   threadDelay 90_000_000 -- 90 s
-  tryStepIO logger ctx "session-backfill" $ runBackground logger ctx tp go
+  tryStepIO logger ctx "session-backfill" $ inRootSpan tp "session-backfill" $ runBackground logger ctx tp go
   where
     go = do
       n <- backfillSessionAttributes ctx
@@ -2927,15 +2957,27 @@ bearerAuth apiKey = W.defaults & (W.header "Authorization" .~ ["Bearer " <> enco
 -- | On the 'W.HTTP' effect rather than raw IO so tests can drive the drain path
 -- against a fake interpreter. A raw wreq call here means any test that exercises
 -- usage reporting POSTs to api.stripe.com with whatever key the config carries.
-reportUsageToStripe :: W.HTTP :> es => Text -> Text -> Text -> Int -> Eff es ()
-reportUsageToStripe apiKey customerId eventName quantity = do
+-- The chunk id is the meter event's @identifier@, which Stripe dedupes on: a run cancelled
+-- between the POST and marking the row submitted re-sends it without billing twice.
+reportUsageToStripe :: W.HTTP :> es => Text -> Text -> Text -> Text -> Int -> Eff es ()
+reportUsageToStripe apiKey customerId eventName identifier quantity = do
   let params :: [(ByteString, ByteString)]
       params =
         [ ("event_name", encodeUtf8 eventName)
+        , ("identifier", encodeUtf8 identifier)
         , ("payload[value]", encodeUtf8 $ show quantity)
         , ("payload[stripe_customer_id]", encodeUtf8 customerId)
         ]
   void $ W.postWith (bearerAuth apiKey) "https://api.stripe.com/v1/billing/meter_events" params
+
+
+-- | A provider 4xx other than 408/429 answers the same on every retry (Lemon Squeezy's 422 for an
+-- unmetered item, a 404 for a deleted customer), so it is rejected rather than re-sent each tick.
+submissionFailure :: SomeException -> Projects.SubmissionFailure
+submissionFailure e = case fromException e of
+  Just (HTTP.HttpExceptionRequest _ (HTTP.StatusCodeException resp _))
+    | let st = HTTP.responseStatus resp, HT.statusIsClientError st, HT.statusCode st `notElem` [408, 429] -> Projects.Rejected
+  _ -> Projects.Failed
 
 
 -- | `trialEnd` is Nothing when the sub has no trial or the trial is over.
@@ -3030,8 +3072,8 @@ scheduleTrialReminders pid trialEndEpoch = do
   forM_ past \(runAt, daysLeft) ->
     Log.logAttention "Trial reminder runAt already past; skipping" (pid.toText, daysLeft, runAt)
   forM_ due \(runAt, daysLeft) -> do
-    let payload = AE.toJSON (TrialEndingReminder pid daysLeft)
-    whenLeftM_ (tryAny $ Hasql.interpExecute_ [HI.sql|INSERT INTO background_jobs (run_at, status, payload) VALUES (#{runAt}, 'queued', #{HI.AsJsonb payload})|]) \e ->
+    let job = TrialEndingReminder pid daysLeft
+    whenLeftM_ (tryAny $ Hasql.interpExecute_ [HI.sql|INSERT INTO ^{Jobs.jobTableSql job} (run_at, status, payload) VALUES (#{runAt}, 'queued', #{HI.AsJsonb job})|]) \e ->
       Log.logAttention "Trial reminder enqueue failed" (pid.toText, daysLeft, displayException e)
 
 
@@ -3055,27 +3097,23 @@ reportUsageToLemonsqueezy subItemId quantity apiKey = do
 commitQueryMonitorEvaluation :: Monitors.QueryMonitor -> Double -> Monitors.MonitorStatus -> UTCTime -> Incidents.IncidentDelivery -> Tx.Transaction Bool -> ATBackgroundCtx Bool
 commitQueryMonitorEvaluation monitor value status observedAt delivery commitStatus = do
   let isRecovery = status == Monitors.MSNormal
-      threshold = case status of Monitors.MSWarning -> fromMaybe monitor.alertThreshold monitor.warningThreshold; Monitors.MSAlerting -> monitor.alertThreshold; Monitors.MSNormal -> monitor.alertThreshold
+      threshold = Monitors.activeThreshold monitor status
       source = Incidents.MonitorIncident monitor.id
-      thresholdDir = if monitor.triggerLessThan then Issues.Below else Issues.Above
+      thresholdDir = Issues.thresholdDirection monitor.triggerLessThan
   appCtx <- ask @Config.AuthContext
   project <- Projects.activeProjectById monitor.projectId
   case project of
     Nothing -> Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
     Just p -> do
-      teams <- ProjectMembers.getTeamsById monitor.projectId monitor.teams
-      when (not (V.null monitor.teams) && null teams)
-        $ Log.logAttention "Monitor configured with teams but none found (possibly deleted)" (monitor.id, monitor.projectId, V.length monitor.teams)
-      targetTeams <- if null teams then maybeToList <$> ProjectMembers.getEveryoneTeam monitor.projectId else pure teams
+      targetTeams <- ProjectMembers.teamsOrEveryone monitor.projectId monitor.teams
       installation <- Integrations.getProjectSlackData monitor.projectId
-      let baseUrl = projectUrl appCtx monitor.projectId
-          widgetUrlM = widgetMonitorUrl baseUrl monitor
-          monitorUrl = fromMaybe (baseUrl <> "/monitors/" <> monitor.id.toText <> "/overview") widgetUrlM
+      let widgetUrlM = widgetMonitorUrl appCtx.config.hostUrl monitor
+          monitorUrl = fromMaybe (hostPath appCtx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
           chartMins = clamp (15, 240) (4 * monitor.checkIntervalMins)
           chartFrom = addUTCTime (negate $ fromIntegral (chartMins * 60)) observedAt
           destinations = slackDestinations installation targetTeams
       chartUrlM <- if isRecovery then pure Nothing else monitorTrendChartUrl appCtx monitor.projectId monitor chartFrom observedAt value
-      issue <- if isRecovery then pure Nothing else Just <$> Issues.createQueryAlertIssue monitor.projectId (Monitors.queryAlertKey monitor.id) monitor.alertConfig.title monitor.logQuery threshold value thresholdDir
+      issue <- if isRecovery then pure Nothing else Just <$> Issues.createQueryAlertIssue monitor.projectId monitor.id.toText monitor.alertConfig.title monitor.logQuery threshold value thresholdDir
       committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
         accepted <- commitStatus
         if not accepted
@@ -3083,22 +3121,24 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
           else do
             previous <- Incidents.latestEpisodeTx monitor.projectId source
             let active = mfilter ((== Incidents.EpisodeActive) . (.phase)) previous
-            -- One long-lived issue per monitor: a firing reopens it rather than
-            -- starting a new row, so every episode hangs off the same history.
-            --
-            -- Still gated on a transition, not run every tick: the write bumps
-            -- occurrence_count and affected_requests, so an unconditional call
-            -- would count evaluation ticks rather than firings — a monitor that
-            -- alerts once and stays alerting on a 1-minute interval would report
-            -- 1440 occurrences a day on the issue page and in every alert body.
+                onset = maybe observedAt (.startedAt) active
+            -- An episode opening within an hour of the previous one closing is a flap: its
+            -- alert, reminders and recovery continue the Slack thread but fan out nowhere else.
+            flapping <-
+              Hasql.oneTx @Bool
+                [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.incident_episodes
+                  WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
+                    AND phase <> 'active' AND closed_at > #{onset}::timestamptz - INTERVAL '1 hour')|]
+            -- One long-lived issue per monitor, written on a transition only:
+            -- the write bumps occurrence_count, so every tick would inflate it.
             persistedId <-
               if delivery == Incidents.PublishIncident || status /= monitor.currentStatus || isNothing (active >>= (.issueId))
                 then traverse (Issues.reopenOrInsertIssueTx observedAt) issue
                 else pure Nothing
             let issueId = persistedId <|> (active >>= (.issueId))
-                issueUrl = maybe monitorUrl (\iid -> baseUrl <> "/issues/" <> iid.toText) issueId
+                issueUrl = maybe monitorUrl (issuePageUrl appCtx monitor.projectId) issueId
                 alertUrl = fromMaybe issueUrl widgetUrlM
-                (rootPayload, replyPayload) = Mail.monitorIncidentMessages monitor value status observedAt active issueUrl monitorUrl chartUrlM
+                (rootPayload, replyPayload) = Mail.monitorIncidentMessages p.title monitor value status observedAt active issueUrl monitorUrl chartUrlM
                 change
                   | isRecovery = Incidents.IncidentRecovered
                   | status /= monitor.currentStatus = Incidents.IncidentAlert
@@ -3108,20 +3148,20 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
             result <- Incidents.recordIncidentEventTx update
             let conflict = Tx.condemn $> Left result
             case result of
-              Incidents.Recorded{} -> pure $ Right $ Just alertUrl
-              Incidents.AlreadyRecorded{} -> pure $ Right $ Just alertUrl
+              Incidents.Recorded{} -> pure $ Right $ Just (alertUrl, flapping)
+              Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping)
               -- A recovery with no open episode has nothing left to close; any
               -- other change arriving without one is out of order.
-              Incidents.NoOpenEpisode | isRecovery -> pure $ Right $ Just alertUrl
+              Incidents.NoOpenEpisode | isRecovery -> pure $ Right $ Just (alertUrl, False)
               Incidents.NoOpenEpisode -> conflict
               Incidents.Rejected _ -> conflict
       case committed of
         Left result -> throwIO $ IncidentCommitError result
         Right Nothing -> pure False
-        Right (Just alertUrl) -> do
+        Right (Just (alertUrl, flapping)) -> do
           let alert = if isRecovery then MonitorsRecoveryAlert monitor.alertConfig.title alertUrl else MonitorsAlert monitor.alertConfig.title alertUrl chartUrlM
               (subj, html) = if isRecovery then ET.monitorRecoveryEmail p.title monitor.alertConfig.title alertUrl else ET.monitorAlertEmail p.title monitor.alertConfig.title alertUrl value threshold (display thresholdDir) chartUrlM
-          when (delivery == Incidents.PublishIncident) $ for_ targetTeams \team -> dispatchTeamNotifications team alert monitor.projectId p.title alertUrl subj (ET.renderEmail subj html)
+          when (delivery == Incidents.PublishIncident && not flapping) $ alertTargets monitor.projectId subj html targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
           tryStep "slack-incident-delivery" runSlackIncidentDeliveries
           pure True
 
@@ -3143,20 +3183,15 @@ slackDestinations installation teams =
   ]
 
 
-dispatchTeamNotifications :: ProjectMembers.Team -> NotificationAlerts -> Projects.ProjectId -> Text -> Text -> Text -> Text -> ATBackgroundCtx ()
-dispatchTeamNotifications team alert projectId projectTitle monitorUrl subj renderedBody = do
-  let emails = ProjectMembers.resolveTeamEmails team
-  -- notify_emails is the authoritative audience now (no implicit member fallback) —
-  -- if it's empty the alert goes to zero email recipients, which is almost never intended.
-  when (null emails && ProjectMembers.isChannelEnabled ProjectMembers.Email team)
-    $ Log.logAttention "dispatchTeamNotifications: email channel enabled but notify_emails is empty — zero email recipients"
-    $ AE.object ["project_id" AE..= projectId, "team_id" AE..= team.id, "is_everyone" AE..= team.is_everyone]
-  void
-    $ fanOutToTeam team Fanout{slack = QueuedSlack, threads = Nothing, email = Just FanoutEmail{recipients = map CI.original emails, subject = subj, body = renderedBody}} alert projectId projectTitle monitorUrl
-
-
 jobsWorkerInit :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
-jobsWorkerInit logger appCtx tp = when appCtx.config.enableBackgroundJobs do
+jobsWorkerInit logger appCtx tp = jobsWorkerInitWithTools logger appCtx tp Nothing
+
+
+jobsWorkerInitWithTools :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> NotInstrumented (IO ())
+jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enableBackgroundJobs do
+  runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo_ (UsageTelemetry.startupNotice appCtx.config)
+  -- A first report a few minutes after start; 'UsageTelemetry.reportUsage' skips it if one went out today.
+  when (UsageTelemetry.modeOf appCtx.config /= UsageTelemetry.Off) $ getCurrentTime >>= \now -> enqueueAt appCtx (addUTCTime 300 now) [Jobs.UsageReport]
   when appCtx.config.enableDailyJobScheduling $ ensureDailyJobScheduled appCtx
   -- Scoped to the runner so a supervisor restart does not leak another backstop loop.
   UIO.concurrently_
@@ -3164,9 +3199,61 @@ jobsWorkerInit logger appCtx tp = when appCtx.config.enableBackgroundJobs do
         threadDelay (30 * 60 * 1_000_000)
         tryStepIO logger appCtx "ensureDailyJobScheduled" $ ensureDailyJobScheduled appCtx
     )
-    $ startJobRunner
-    $ mkConfig jobLogger "background_jobs" appCtx.jobsPool (MaxConcurrentJobs appCtx.config.maxConcurrentJobs) (jobsRunner logger appCtx tp) (\cfg -> cfg{cfgJobOrdering = EarliestRunAtFirst})
+    $ UIO.concurrently_ (startJobRunner config)
+    -- Workspace builds (up to an hour) and reviews (30 minutes) outlast the queue's timeout, which odd-jobs
+    -- also treats as a stale lock, so they run from their own table with a budget just above a build's.
+    -- VM slots bound them: one build at a time per node, and claimRun admits reviews by agent slots. A
+    -- node without agent slots (web replicas, no KVM) would hold these jobs it cannot run, so it skips them.
+    $ Workspace.hostSlots
+    >>= \slots -> when (slots.agents > 0) $ releaseLocks slots.node >> startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)}
   where
+    config = jobsWorkerConfig logger appCtx tp projectTools
+    releaseLocks node = tryStepIO logger appCtx "Releasing this worker's stale job locks failed" do
+      released <- releaseStaleLocks appCtx.jobsPool node
+      when (released > 0) $ runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo "Requeued long jobs this worker held before restarting" released
+
+
+-- | odd-jobs' name for this process, host:pid. A worker container restarts as the same host and pid 1.
+jobRunnerName :: IO Text
+jobRunnerName = (\system pid -> toText (nodeName system) <> ":" <> show pid) <$> getSystemID <*> getProcessID
+
+
+-- | A restarted worker's long jobs from before the restart stay locked under its unchanged name until the
+-- hour-long job timeout reclaims them, and its reviews' leases on their node hold the review slots for 50
+-- minutes, so every review waiting on either stalls. Nothing of this process runs yet, so both are stale.
+releaseStaleLocks :: Pool SimplePG.Connection -> Text -> IO Int64
+releaseStaleLocks pool node =
+  jobRunnerName >>= \name -> withResource pool \conn -> do
+    void $ SimplePG.execute conn [sql|UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL WHERE lease_node = ? AND lease_until > now()|] (SimplePG.Only node)
+    SimplePG.execute conn [sql|UPDATE background_jobs_long SET status = 'queued', locked_at = NULL, locked_by = NULL, run_at = now() WHERE status = 'locked' AND locked_by = ?|] (SimplePG.Only name)
+
+
+queuedFailure :: Issues.RunFailure
+queuedFailure =
+  let message = "This request stopped after exhausting its worker retries. Its run retains any saved results and action history."
+   in Issues.RunFailure message $ Issues.ConversationNotice message
+
+
+jobsWorkerConfig :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> OddJobs.Job.Config
+jobsWorkerConfig logger appCtx tp projectTools =
+  mkConfig jobLogger "background_jobs" appCtx.jobsPool (MaxConcurrentJobs appCtx.config.maxConcurrentJobs) (jobsRunner logger appCtx tp projectTools) \cfg ->
+    cfg
+      { cfgJobOrdering = EarliestRunAtFirst
+      , cfgOnJobFailed = [JobErrHandler $ \(err :: SomeException) job _ -> finishFailedJob (Issues.FailedResult queuedFailure) job >> throwIO err]
+      , cfgOnJobTimeout = finishFailedJob $ Issues.TimedOutResult queuedFailure
+      }
+  where
+    finishFailedJob completion job = when (job.jobStatus == Failed) $ case AE.fromJSON job.jobPayload of
+      AE.Success (RunConversation project identifier) -> runBackground logger appCtx tp
+        $ whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier)
+        $ \context ->
+          void $ Issues.completeRun context completion
+      AE.Success (OnboardingInstrument pid rid) -> finishOnboarding InstrumentRuns.Preparing pid rid
+      AE.Success (PublishOnboardingInstrument pid rid _) -> finishOnboarding InstrumentRuns.Publishing pid rid
+      _ -> pass
+    finishOnboarding stage pid rid =
+      let message = "The setup agent stopped after exhausting its worker retries. Saved results remain available."
+       in runBackground logger appCtx tp $ OnboardingInstrument.failOnboardingStage stage pid rid message message
     -- Drop the poll chatter. odd-jobs emits 'LogPoll' on every poll of the job
     -- table, and a LevelWarn @LogText "NOT polling the job queue due to
     -- concurrency control"@ on every poll while at max concurrency — so the
@@ -3220,57 +3307,6 @@ ensureDailyJobScheduled appCtx = withResource appCtx.jobsPool \conn -> do
   when (inserted > 0) $ putTextLn "Scheduled DailyJob for today"
 
 
-sendReportForProject :: Projects.ProjectId -> Projects.ReportType -> ATBackgroundCtx ()
-sendReportForProject pid rType = do
-  Log.logInfo "Generating report for project" pid
-  ctx <- ask @Config.AuthContext
-  users <- Projects.usersByProjectId pid
-  currentTime <- Time.currentTime
-  let startTime = addUTCTime (negate $ case rType of Projects.RTWeekly -> 7 * 86400; Projects.RTDaily -> 86400) currentTime
-  whenJustM (Projects.activeProjectById pid) \pr -> do
-    systemSnapshot <- RP.collectSystemReport pid startTime currentTime
-    let (totalEvents, totalErrors, _, _) = RP.snapshotTotals systemSnapshot
-        stats = mapMaybe (\s -> s.current <&> \r -> (fromMaybe "Unnamed service" r.service, fromIntegral r.errorEvents, fromIntegral r.events)) systemSnapshot.services
-    reportId <- UUIDId <$> UUID.genUUID
-    let report =
-          Issues.Report
-            { id = reportId
-            , reportJson = RP.buildReportJson' systemSnapshot
-            , createdAt = utcToZonedTime utc currentTime
-            , updatedAt = utcToZonedTime utc currentTime
-            , projectId = pid
-            , startTime = startTime
-            , endTime = currentTime
-            , reportType = rType
-            }
-    res <- Issues.addReport report
-    Log.logInfo "Completed report generation for" pid
-    when (case rType of Projects.RTDaily -> pr.dailyNotif; Projects.RTWeekly -> pr.weeklyNotif) do
-      Log.logInfo "Sending report notifications for" pid
-      let stmTxt = formatUTCMicros startTime
-          currentTimeTxt = formatUTCMicros currentTime
-          reportUrl = projectUrl ctx pid <> "/reports/" <> report.id.toText
-          png w = Widget.widgetPngUrl ctx.env.apiKeyEncryptionSecretKey ctx.env.hostUrl pid w Nothing (Just stmTxt) (Just currentTimeTxt)
-      allQ <- png RP.eventsWidget
-      errQ <- png RP.errorsWidget
-      let alert = ReportAlert rType stmTxt currentTimeTxt totalErrors totalEvents (V.fromList stats) reportUrl allQ errQ
-
-      teamM <- ProjectMembers.getEveryoneTeam pid
-      broadcastToEveryone teamM alert pid pr.title (projectUrl ctx pid)
-      when (rType == Projects.RTWeekly && any (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-        $ forM_ users \user -> do
-          (_, subj, rendered) <-
-            RP.renderSystemEmail
-              rType
-              ("p/" <> pid.toText <> "/reports/" <> report.id.toText)
-              pr
-              user.firstName
-              False
-              systemSnapshot
-          sendRenderedEmail (CI.original user.email) subj rendered
-      Log.logInfo "Completed sending report notifications for" pid
-
-
 -- | Process new anomalies raised by the apis.new_anomaly_proc() trigger. Only API
 -- changes (endpoint, shape, format) do work here: they group into a single issue per
 -- endpoint so related changes don't spam notifications. Other types are ignored.
@@ -3300,10 +3336,12 @@ processAPIChangeAnomalies pid targetHashes = do
   -- Group by endpoint hash to consolidate related changes
   anomaliesByEndpoint <- groupAnomaliesByEndpointHash . V.fromList <$> ApiChanges.getAnomaliesVM pid targetHashes
 
+  openIssues <- maybe (pure mempty) (\hs -> Issues.selectIssuesByHashes pid hs (Issues.OpenOfType Issues.ApiChange)) (nonEmpty (map fst anomaliesByEndpoint))
+
   -- Process each endpoint group, collecting info for newly created issues only
   newEndpointInfos <-
     catMaybes <$> forM anomaliesByEndpoint \(endpointHash, anomalies) -> do
-      existingIssueM <- Issues.selectIssueByHash pid endpointHash (Issues.OpenOfType Issues.ApiChange)
+      let existingIssueM = Map.lookup endpointHash openIssues
       let firstAnom = head anomalies
           hasChanges = any ((== ApiChanges.ATEndpoint) . (.anomalyType)) anomalies || Issues.hasFieldDrift (Issues.apiChangeDataFrom anomalies)
       case existingIssueM of
@@ -3319,8 +3357,9 @@ processAPIChangeAnomalies pid targetHashes = do
               issue <- Issues.createAPIChangeIssue pid endpointHash anomalies
               Issues.insertIssue issue
               enqueueJobs authCtx [Jobs.EnhanceIssuesWithLLM pid (V.singleton issue.id)]
-              when unresolved
-                $ Log.logAttention
+              -- A span schema has neither by nature (~56 false alarms a day).
+              when (unresolved && firstAnom.keyKind /= Just SchemaLearning.SpanIdentity)
+                $ Log.logInfo
                   "Suppressed new-endpoint notification: anomaly missing method+url_path"
                   (AE.object ["project_id" AE..= pid, "endpoint_hash" AE..= endpointHash, "issue_id" AE..= issue.id])
               pure $ Just (endpointHash, unresolved)
@@ -3435,7 +3474,7 @@ newEndpointAlertsPerHour = 10
 runHostRetentionSweep :: Config.AuthContext -> Projects.ProjectId -> ATBackgroundCtx ()
 runHostRetentionSweep authCtx pid = do
   now <- Time.currentTime
-  traffic <- Endpoints.hostTrafficSince authCtx.env.enableTimefusionReads pid (addUTCTime (-(48 * 3600)) now)
+  traffic <- Endpoints.hostTrafficSince pid (addUTCTime (-(48 * 3600)) now)
   (unarchivedRaw, archivedCount) <- Endpoints.hostRetentionSweep pid traffic
   let unarchived = ordNub $ V.toList unarchivedRaw
   when (archivedCount > 0) $ Log.logInfo "Hosts auto-archived after 30 idle days" ("project_id", pid.toText, "count", archivedCount)
@@ -3444,7 +3483,7 @@ runHostRetentionSweep authCtx pid = do
     projectM <- Projects.projectById pid
     whenJust projectM \project -> unless authCtx.config.pauseNotifications do
       users <- Projects.usersByProjectId pid
-      let catalogUrl = projectUrl authCtx pid <> "/api_catalog"
+      let catalogUrl = hostPath authCtx.config.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       forM_ users \u -> renderAndSend (CI.original u.email) (ET.hostsUnarchivedEmail u.firstName project.title catalogUrl unarchived)
 
 
@@ -3510,7 +3549,7 @@ sendNewEndpointAlerts pid alertHash candidates = do
           teamM <- ProjectMembers.getEveryoneTeam pid
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (projectUrl authCtx pid <> "/issues") notifiableRows)
+            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
 
 
 -- | Announce the new endpoints template discovery has just confirmed are
@@ -3660,7 +3699,7 @@ autoAckProvenEndpoints pid = do
                      RETURNING id |]
               let ackedSet = HashSet.fromList $ V.toList ackedIds
               forM_ (filter (\(iid, _, _) -> HashSet.member iid ackedSet) proven) \(iid, total, hrs) ->
-                Issues.logIssueActivity iid Issues.IEAcknowledged Nothing
+                Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing
                   $ Just
                   $ AE.object ["reason" AE..= ("endpoint_proven_by_traffic" :: Text), "requests" AE..= total, "hours_seen" AE..= hrs]
               Log.logInfo "Auto-acknowledged endpoint issues proven by traffic" ("project_id", pid.toText, "acked", V.length ackedIds, "candidates", length candidates)
@@ -3718,21 +3757,10 @@ withXactLease :: Config.AuthContext -> Text -> ATBackgroundCtx a -> ATBackground
 withXactLease authCtx lockName action = withRunInIO \run ->
   withResource authCtx.pool \conn ->
     SimplePG.withTransaction conn do
-      [SimplePG.Only acquired] <- SimplePG.query conn [sql|SELECT pg_try_advisory_xact_lock(hashtext(?))|] (SimplePG.Only lockName)
+      [SimplePG.Only acquired] <- let q = [sql|SELECT pg_try_advisory_xact_lock(hashtext(?))|] in pgSpan conn q (SimplePG.query conn q (SimplePG.Only lockName))
       if not acquired
         then pure Nothing
-        else do
-          stopped <- newEmptyMVar
-          (_, outcome) <-
-            run
-              $ concurrently
-                ( liftIO $ whileM do
-                    running <- isNothing <$> UIO.timeout 5_000_000 (readMVar stopped)
-                    when running $ void (SimplePG.query_ conn "SELECT 1" :: IO [SimplePG.Only Int])
-                    pure running
-                )
-                (tryAny action `finally` putMVar stopped ())
-          either throwIO (pure . Just) outcome
+        else Just <$> run (withPgHeartbeat 5_000_000 conn action)
 
 
 endpointAutoAckLockName :: Text
@@ -3762,11 +3790,22 @@ processIssuesEnhancement scheduledTime = do
   issuesToEnhance <-
     Hasql.interp
       [HI.sql| SELECT id, project_id
-              FROM apis.issues
+              FROM apis.issues issue
               WHERE created_at >= #{oneHourAgo} AND created_at < #{scheduledTime}
                 AND llm_enhanced_at IS NULL
                 AND acknowledged_at IS NULL
                 AND archived_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM apis.ai_routine_runs run
+                  WHERE run.project_id = issue.project_id
+                    AND run.source = jsonb_build_object('tag', 'TriggeredRun', 'contents',
+                      jsonb_build_object('tag', 'IssueEnrichment', 'contents', issue.id))
+                    AND (run.status IN (#{Issues.RunSucceeded}, #{Issues.RunNoFindings}, #{Issues.RunCancelled})
+                      OR (run.status = #{Issues.RunRunning} AND EXISTS (
+                        SELECT 1 FROM apis.ai_agent_operations operation JOIN apis.ai_routine_runs origin ON origin.id = operation.run_id
+                        WHERE origin.project_id = run.project_id AND origin.root_run_id = run.root_run_id
+                          AND operation.outcome = #{HI.AsJsonb Investigations.OperationUnstarted}
+                          AND operation.review->>'tag' = 'ReviewPending'
+                          AND (operation.review #>> '{contents,expiresAt}')::timestamptz > app_now()))))
               ORDER BY project_id
               LIMIT 100 |]
 
@@ -3774,48 +3813,59 @@ processIssuesEnhancement scheduledTime = do
   enqueueJobs ctx [Jobs.EnhanceIssuesWithLLM pid (V.fromList $ map (UUIDId . fst) $ toList g) | g@((_, pid) :| _) <- NE.groupAllWith snd issuesToEnhance]
 
 
--- | Enhance issues with LLM-generated titles and descriptions
+-- | Issue metadata is changed only by an explicitly activated routine.
 enhanceIssuesWithLLM :: Projects.ProjectId -> V.Vector Issues.IssueId -> ATBackgroundCtx ()
 enhanceIssuesWithLLM pid issueIds = do
   ctx <- ask @Config.AuthContext
-  if T.null ctx.config.openaiApiKey
-    then Log.logAttention "OpenAI API key not configured, skipping issue enhancement" pid
-    else do
-      Log.logInfo "Enhancing issues with LLM" (pid.toText, V.length issueIds)
-      forM_ issueIds \issueId -> do
-        issueM <- Issues.selectIssueById pid issueId
-        case issueM of
-          Nothing -> Log.logTrace "Issue not found for enhancement (likely cleaned up by endpoint canonicalization)" issueId
-          Just issue
-            | Issues.isNewEndpointOnly issue -> Log.logTrace "Skipping LLM enhancement for new endpoint issue" issueId
-            | otherwise -> do
-                enhancementResult <- Enhancement.enhanceIssueWithLLM ctx issue
-                case enhancementResult of
-                  Left err -> Log.logAttention "Failed to enhance issue with LLM" (issueId, err)
-                  Right enhancement -> do
-                    void
-                      $ Issues.updateIssueEnhancement
-                        enhancement.issueId
-                        enhancement.enhancedTitle
-                        enhancement.recommendedAction
-                        enhancement.migrationComplexity
-                    -- Also classify and update criticality
-                    criticalityResult <- Enhancement.classifyIssueCriticality ctx issue
-                    case criticalityResult of
-                      Left err -> Log.logAttention "Failed to classify issue criticality" (issueId, err)
-                      Right (isCritical, breakingCount, _incrementalCount) -> do
-                        void $ Enhancement.updateIssueClassification issue.id isCritical breakingCount
-                        Log.logInfo "Successfully enhanced and classified issue" (issueId, isCritical, breakingCount)
-
-                    -- Analyze error patterns for root cause and category.
-                    -- Left = not a runtime exception, or the LLM call failed.
-                    Enhancement.analyzeErrorPattern ctx issue >>= \case
-                      Left _ -> pass
-                      Right (rootCause, category) -> do
-                        epM <- ErrorPatterns.getErrorPatternByHash pid issue.targetHash
-                        for_ epM \ep -> void $ ErrorPatterns.updateErrorPatternAnalysis ep.id rootCause category
-
-                    Log.logInfo "Successfully enhanced issue" issueId
+  unless (T.null ctx.config.openaiApiKey) $ for_ issueIds \issueId ->
+    whenJustM (Issues.getEventRoutine pid Issues.EventIssueEnrichment) \routine -> do
+      acquired <- withXactLease ctx ("issue-enrichment:" <> pid.toText <> ":" <> issueId.toText)
+        $ whenJustM (Issues.selectIssueById pid issueId) \issue -> unless (Issues.isNewEndpointOnly issue) do
+          let convId = UUIDId issueId.unUUIDId
+          void $ Issues.getOrCreateConversation pid convId Issues.CTAnomaly (AE.object [])
+          whenJustM (Issues.startEventRun routine (Issues.IssueEnrichmentRequest issueId) Issues.ContinueRun convId ("Enrich issue: " <> issue.title)) \execution ->
+            when (execution.status == Issues.RunRunning) do
+              context <- AI.requireRunContext pid $ Issues.EventClaim (Issues.IssueEnrichment issueId) execution.id execution.startedAt
+              outcome <- tryAny $ Timeout.timeout (120 * 1_000_000) $ runExceptT do
+                let target = Investigations.RunCheckpoint $ Investigations.RunTurn pid context.conversationId context.requestedBy context.rootId
+                saved <- lift $ Investigations.loadCheckpointFor target
+                enrichment <- case saved of
+                  Just Investigations.SavedCheckpoint{checkpoint = Investigations.NativePending (Catalog.EnrichIssue retained)} -> pure retained
+                  Just Investigations.SavedCheckpoint{checkpoint = (Investigations.ModelPending{}; Investigations.ToolsPending{}; Investigations.BrowserPending{}; Investigations.AnswerReady{}; Investigations.LegacyUncertain{}; Investigations.NativePending{}; Investigations.NativeReady)} -> throwError "Issue enrichment checkpoint has another operation"
+                  Nothing -> do
+                    let complete = AI.callRoutineLLM ctx.config ctx.config.openaiSmallModel context
+                    enhancement <- ExceptT $ Enhancement.enhanceIssueWithLLM complete issue
+                    classification <- if issue.issueType == Issues.ApiChange then pure Nothing else Just <$> ExceptT (Enhancement.classifyIssueCriticality complete issue)
+                    analysis <- if issue.issueType /= Issues.RuntimeException then pure Nothing else Just <$> ExceptT (Enhancement.analyzeErrorPattern complete issue)
+                    now <- lift Time.currentTime
+                    pure $ Enhancement.IssueEnrichment enhancement classification analysis now
+                decision <- lift $ AI.authorizeRunOperation context Catalog.ProjectWrite
+                policy <- case decision of
+                  Right snapshot -> pure snapshot.execution
+                  Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> pure Issues.Observe
+                  Left denial -> throwError $ AI.toolDenialMessage denial
+                pure (enrichment, policy)
+              case outcome of
+                Right (Just (Right (enrichment, policy))) -> case policy of
+                  Issues.Observe -> void $ Issues.completeRun context $ Issues.CompletedResult Issues.ResultSucceeded Issues.PublishAnswer $ Enhancement.enrichmentAnswer Enhancement.Observed enrichment
+                  (Issues.Autonomous; Issues.ReviewSelected{}) ->
+                    ( do
+                        result <- AI.executeNativeOperation context (Catalog.EnrichIssue enrichment) \case
+                          Catalog.EnrichIssue frozen -> AI.AtomicOperation $ Enhancement.completeEnrichmentTx context frozen
+                          (Catalog.WriteWiki{}; Catalog.PublishPullRequestComment{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
+                        for_ (leftToMaybe result) $ \reason -> void $ Issues.completeRun context $ Issues.CancelledResult $ Just reason
+                    )
+                      `catch` \(AI.AgentAwaitingReview identifier deadline) -> Jobs.deferOperationReview pid identifier deadline
+                _ -> do
+                  active <- Issues.routineRunActive pid execution.id
+                  let message = "Issue enrichment failed. A retry will create a new attempt."
+                      failure = Issues.RunFailure message Issues.RunOnly
+                      completion = if not active then Issues.CancelledResult Nothing else case outcome of Right Nothing -> Issues.TimedOutResult failure; _ -> Issues.FailedResult failure
+                  void $ Issues.completeRun context completion
+                  when active $ throwIO $ CE.ErrorCall $ toString message
+      when (isNothing acquired) do
+        now <- Time.currentTime
+        enqueueAt ctx (addUTCTime 1 now) [Jobs.EnhanceIssuesWithLLM pid $ V.singleton issueId]
 
 
 patternEmbeddingAndMerge :: Projects.ProjectId -> ATBackgroundCtx ()
@@ -3838,9 +3888,9 @@ embedAndMergeErrors pid ctx =
     ctx
     MergeConfig
       { label = "error"
-      , normalizeEmb = PatternMerge.normalizeErrorForEmbedding
-      , canMerge = PatternMerge.errorCanMerge
-      , judgeFn = mkJudge PatternMerge.buildErrorJudgePrompt
+      , normalizeEmb = Drain.normalizeErrorForEmbedding
+      , canMerge = Drain.errorCanMerge
+      , judgeFn = mkJudge Drain.buildErrorJudgePrompt
       , verifyMerge = Nothing
       }
 
@@ -3853,8 +3903,8 @@ embedAndMergeLogPatterns pid ctx =
     MergeConfig
       { label = "log"
       , normalizeEmb = Drain.normalizePlaceholders
-      , canMerge = PatternMerge.logCanMerge
-      , judgeFn = mkJudge PatternMerge.buildLogClusterJudgePrompt
+      , canMerge = Drain.logCanMerge
+      , judgeFn = mkJudge Drain.buildLogClusterJudgePrompt
       , verifyMerge = Just PatternMergeDB.fetchLogSamples
       }
 
@@ -3863,7 +3913,7 @@ embedAndMergeLogPatterns pid ctx =
 mkJudge :: ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
 mkJudge buildPrompt pairs = do
   ctx <- ask @Config.AuthContext
-  ELLM.callLLM ctx.config.openaiSmallModel (buildPrompt pairs) ctx.config.openaiApiKey <&> fmap PatternMerge.parseJudgeResponse
+  ELLM.callLLM ctx.config.openaiSmallModel (buildPrompt pairs) ctx.config.openaiApiKey <&> fmap Drain.parseJudgeResponse
 
 
 data MergeConfig k = MergeConfig
@@ -3889,7 +3939,7 @@ embedAndMerge pid ctx cfg =
         allCentroids <- PatternMergeDB.getCanonicalPatterns pid
         let newIds = S.fromList $ map fst items
             centroids = filter (\(cid, _) -> not $ S.member cid newIds) allCentroids
-            !(autoMerges, ambiguous) = PatternMerge.assignToCentroids centroids newWithEmbs
+            !(autoMerges, ambiguous) = Drain.assignToCentroids centroids newWithEmbs
             neededIds = ordNub $ map snd autoMerges <> map snd ambiguous
         textMap <- if null neededIds then pure mempty else PatternMergeDB.fetchPatternTexts neededIds
         let allTexts = Map.fromList items <> textMap
@@ -3900,7 +3950,7 @@ embedAndMerge pid ctx cfg =
               Nothing -> pure merges
               Just fetchSamples -> do
                 samples <- fetchSamples (map fst merges)
-                pure $ filter (\(newId, canId) -> fromMaybe True $ PatternMerge.verifyMergeDecision <$> Map.lookup canId allTexts <*> Map.lookup newId samples) merges
+                pure $ filter (\(newId, canId) -> fromMaybe True $ Drain.verifyMergeDecision <$> Map.lookup canId allTexts <*> Map.lookup newId samples) merges
         verified validAutoMerges >>= void . PatternMergeDB.assignPatternsToCanonical
         let !validAmbiguous = filter validMerge ambiguous
         unless (null validAmbiguous) do
@@ -3952,7 +4002,7 @@ endpointTemplateDiscovery pid = do
           foldMap
             (\(k, hs) -> let ch = Endpoints.hashEndpoint pid.toText k.host k.method k.canonicalPath in (map (,ch,k.canonicalPath) hs, [(pid, k.canonicalPath, k.method, k.host, ch)]))
             eligible
-    void $ Endpoints.setEndpointCanonical allUpdates
+    void $ Endpoints.setEndpointCanonical pid allUpdates
     Endpoints.insertCanonicalEndpoints allInserts
     Log.logInfo
       "Endpoint template discovery complete"
@@ -4057,27 +4107,23 @@ reviewResidualEndpointGroups pid = do
     let fresh =
           take endpointGroupReviewBatch
             $ sortOn (\(_, _, n, _, _, _) -> negate n) [g | g@(gkey, mhash, _, _, _, _) <- keyed, maybe True (\r -> r.dueForReconfirm || r.membersHash /= mhash) (HM.lookup gkey seen)]
-    unless (null fresh) do
-      reply <- ELLM.callLLM ctx.config.openaiSmallModel (PatternMerge.buildGroupReviewPrompt [(k, p, c) | (k, _, _, p, _, c) <- fresh]) ctx.config.openaiApiKey
-      case reply of
-        Left err -> Log.logAttention "Endpoint group review: LLM call failed" (pid, err)
-        Right txt -> do
-          let verdicts = HM.fromList [(k, (v, sh)) | (k, v, sh) <- PatternMerge.parseGroupReview txt]
-              rows = [(gkey, mhash, n, display v, sh) | (gkey, mhash, n, _, _, _) <- fresh, Just (v, sh) <- [HM.lookup gkey verdicts]]
-          Endpoints.recordGroupReviews pid rows
-          Log.logInfo
-            "Endpoint group review complete"
-            ( "project_id"
-            , pid.toText
-            , "asked"
-            , length fresh
-            , "answered"
-            , length rows
-            , "would_merge"
-            , length [() | (_, _, _, v, _) <- rows, v == "param"]
-            , "shapes"
-            , ordNub [sh | (_, _, _, v, sh) <- rows, v == "param", not (T.null sh)]
-            )
+    unless (null fresh)
+      $ whenJustM (askGroupVerdicts pid "Endpoint group review: LLM call failed" (Drain.buildGroupReviewPrompt [(k, p, c) | (k, _, _, p, _, c) <- fresh])) \verdicts -> do
+        let rows = [(gkey, mhash, n, display v, sh) | (gkey, mhash, n, _, _, _) <- fresh, Just (v, sh) <- [HM.lookup gkey verdicts]]
+        Endpoints.recordGroupReviews pid rows
+        Log.logInfo
+          "Endpoint group review complete"
+          ( "project_id"
+          , pid.toText
+          , "asked"
+          , length fresh
+          , "answered"
+          , length rows
+          , "would_merge"
+          , length [() | (_, _, _, v, _) <- rows, v == "param"]
+          , "shapes"
+          , ordNub [sh | (_, _, _, v, sh) <- rows, v == "param", not (T.null sh)]
+          )
     when ctx.config.enableEndpointGroupAutoApply do
       confirmed <- flip confirmedGroups keyed <$> Endpoints.getGroupReviews pid
       applyConfirmedGroups pid confirmed
@@ -4095,7 +4141,7 @@ confirmedGroups reviews keyed =
   [ (r, gkey, prefix, pos, kids)
   | (gkey, _, n, prefix, pos, kids) <- keyed
   , Just r <- [HM.lookup gkey byKey]
-  , r.verdict == display PatternMerge.Param
+  , r.verdict == display Drain.Param
   , mergeEvidenceMet r.confirmations r.firstMemberCount (fromIntegral n) kids
   ]
   where
@@ -4157,7 +4203,7 @@ applyConfirmedGroups pid confirmed = do
           unless (null agreeing) do
             let canonOf method hst = Endpoints.hashEndpoint pid.toText hst method
                 canonicals = [canonOf m hst tp | ((m, hst, tp), _) <- agreeing]
-            void $ Endpoints.setEndpointCanonical [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
+            void $ Endpoints.setEndpointCanonical pid [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
             Endpoints.insertCanonicalEndpoints [(pid, tp, m, hst, canonOf m hst tp) | ((m, hst, tp), _) <- agreeing]
             -- Every canonical this verdict produced, so the quarantine covers
             -- all of them and a revert can find them all again.
@@ -4260,6 +4306,48 @@ reportUnwrittenIdRules = do
       ("shapes", [AE.object ["shape" AE..= s.shape, "groups" AE..= s.groups, "endpoints" AE..= s.endpoints] | s <- shapes])
 
 
+-- | Ask the small model for group verdicts, logging and failing closed on error.
+askGroupVerdicts :: Projects.ProjectId -> Text -> Text -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
+askGroupVerdicts pid failMsg prompt = do
+  ctx <- ask @Config.AuthContext
+  ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey >>= \case
+    Left err -> Log.logAttention failMsg (pid, err) $> Nothing
+    Right txt -> pure $ Just $ HM.fromList [(k, (v, sh)) | (k, v, sh) <- Drain.parseGroupReview txt]
+
+
+data QuarantineSpec a = QuarantineSpec
+  { enabled :: Config.EnvConfig -> Bool
+  , step, prefix, restoredField :: Text
+  , fetch :: Projects.ProjectId -> ATBackgroundCtx [a]
+  , key :: a -> Text
+  , prompt :: [a] -> Text
+  , revert :: Projects.ProjectId -> a -> ATBackgroundCtx Int64
+  }
+
+
+-- | Shared fail-closed quarantine re-check: challenge pending merges via LLM and
+-- revert only keys present in the asked batch that the model now refutes.
+recheckQuarantine :: QuarantineSpec a -> Projects.ProjectId -> ATBackgroundCtx ()
+recheckQuarantine spec pid = do
+  ctx <- ask @Config.AuthContext
+  when (spec.enabled ctx.config && not (T.null ctx.config.openaiApiKey)) $ tryStep spec.step do
+    pending <- spec.fetch pid
+    unless (null pending)
+      $ whenJustM (askGroupVerdicts pid (spec.prefix <> ": LLM call failed, merges stay quarantined") (spec.prompt pending)) \verdicts -> do
+        let refuted = [item | item <- pending, maybe False ((/= Drain.Param) . fst) (HM.lookup (spec.key item) verdicts)]
+        forM_ refuted \item -> do
+          restored <- spec.revert pid item
+          Log.logAttention (spec.prefix <> ": reverted refuted merge") ("project_id", pid.toText, "group", spec.key item, spec.restoredField, restored)
+        Log.logInfo (spec.prefix <> " complete") ("project_id", pid.toText, "challenged", length pending, "reverted", length refuted)
+
+
+-- | Shared baseline evidence for LLM group merges: at least two confirmations,
+-- a recorded starting size, and a population that has not shrunk.
+groupEvidenceStable :: Int64 -> Int64 -> Int64 -> Bool
+groupEvidenceStable confirmations firstCount nowCount =
+  confirmations >= 2 && firstCount > 0 && nowCount >= firstCount
+
+
 -- | Challenge each merge still in quarantine, and undo the ones the model now
 -- says were wrong.
 --
@@ -4272,26 +4360,18 @@ reportUnwrittenIdRules = do
 -- Reverting restores the concrete rows and sets @merge_override@, so a group
 -- the model has both merged and disowned stops being re-litigated every pass.
 recheckQuarantinedMerges :: Projects.ProjectId -> ATBackgroundCtx ()
-recheckQuarantinedMerges pid = do
-  ctx <- ask @Config.AuthContext
-  when (ctx.config.enableEndpointGroupAutoApply && not (T.null ctx.config.openaiApiKey)) $ tryStep "endpointMergeRecheck" do
-    pending <- Endpoints.getQuarantinedMerges pid
-    unless (null pending) do
-      let asked = [(m.groupKey, m.canonicalPath, ordNub (V.toList m.urlPaths)) | m <- pending]
-      reply <- ELLM.callLLM ctx.config.openaiSmallModel (PatternMerge.buildMergeChallengePrompt asked) ctx.config.openaiApiKey
-      case reply of
-        Left err -> Log.logAttention "Quarantine re-check: LLM call failed, merges stay quarantined" (pid, err)
-        Right txt -> do
-          let refuted = [k | (k, v, _) <- PatternMerge.parseGroupReview txt, v /= PatternMerge.Param]
-          forM_ refuted \gkey -> do
-            hashes <- Endpoints.appliedCanonicalHashes pid gkey
-            restored <- Endpoints.revertGroupApply pid gkey hashes
-            Log.logAttention
-              "Reverted an LLM merge the quarantine re-check refuted"
-              ("project_id", pid.toText, "group", gkey, "endpoints_restored", restored)
-          Log.logInfo
-            "Quarantine re-check complete"
-            ("project_id", pid.toText, "challenged", length asked, "reverted", length refuted)
+recheckQuarantinedMerges =
+  recheckQuarantine
+    QuarantineSpec
+      { enabled = (.enableEndpointGroupAutoApply)
+      , step = "endpointMergeRecheck"
+      , prefix = "Quarantine re-check"
+      , fetch = Endpoints.getQuarantinedMerges
+      , key = (.groupKey)
+      , prompt = \pending -> Drain.buildMergeChallengePrompt [(m.groupKey, m.canonicalPath, ordNub (V.toList m.urlPaths)) | m <- pending]
+      , revert = \pid m -> Endpoints.appliedCanonicalHashes pid m.groupKey >>= Endpoints.revertGroupApply pid m.groupKey
+      , restoredField = "endpoints_restored"
+      }
 
 
 -- | Is there enough evidence to let a verdict merge endpoints?
@@ -4358,7 +4438,7 @@ mergeEvidenceMet :: Int64 -> Int64 -> Int64 -> [Text] -> Bool
 mergeEvidenceMet confirmations firstCount nowCount members =
   -- A zero starting size means nobody recorded one, so there is nothing to
   -- compare against and the population condition has no evidence behind it.
-  confirmations >= 2 && firstCount > 0 && nowCount >= firstCount && nowCount >= 8 && routeWordFraction members <= maxRouteWordFraction
+  groupEvidenceStable confirmations firstCount nowCount && nowCount >= 8 && routeWordFraction members <= maxRouteWordFraction
 
 
 -- | Share of a group's members that read as route words. See 'mergeEvidenceMet'
@@ -4551,7 +4631,7 @@ proposePathTemplates paths =
 
 
 -- | OddJobs owns retry counts and exponential backoff; do not replace these with fresh jobs.
-data GitSyncJobFailure = SyncLeaseUnavailable GitSync.GitHubSyncId | SyncTimedOut GitSync.GitHubSyncId
+newtype GitSyncJobFailure = SyncTimedOut GitSync.GitHubSyncId
   deriving stock (Show)
   deriving anyclass (CE.Exception)
 
@@ -4564,7 +4644,10 @@ withGitSync pid sidM operation k = do
   when (null syncs) $ Log.logAttention "No git sync configured for project" (pid, sidM)
   forM_ syncs \observed ->
     bracket (GitSync.claimSyncLease observed.id) (traverse_ GitSync.releaseSyncLease) \case
-      Nothing -> throwIO $ SyncLeaseUnavailable observed.id
+      -- Another worker is running this same reconciliation (imports and every pending export), and the
+      -- minute tick runs it again. Failing here only retried duplicate work: ~120 syncs an hour overlap
+      -- a 16 s median run, and each overlap was an error span plus backoff retries.
+      Nothing -> Log.logInfo "Repository sync already running; the next tick reconciles again" (pid, observed.id)
       Just _ -> do
         -- The two-minute budget leaves a minute for cancellation before the lease expires.
         outcome <- Timeout.timeout (120 * 1_000_000) do
@@ -4582,8 +4665,8 @@ withGitSync pid sidM operation k = do
           Just creds ->
             GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds >>= \case
               Left err -> failWith "Failed to get git host token" err
-              Right token -> case GitSync.syncConn sync token of
-                Left err -> failWith "Git sync row does not describe a reachable host" err
+              Right token -> case GitSync.syncConn ctx.tenantManager sync token of
+                Left err -> failWith "Git sync row does not describe a reachable host" (Git.gitConnErrorMessage err)
                 Right conn -> k conn sync
       where
         failWith message err = void (GitSync.recordSyncError sync.id operation err) *> Log.logAttention message (pid, sync.id, err)
@@ -4618,10 +4701,13 @@ gitSyncFromRepo pid sid = withGitSync pid sid GitSync.ImportDashboards $ \conn s
             unreadable = [path | (path, Left _) <- fileReads]
             readErrors = [err | (_, Left err) <- fileReads]
         lift $ RepositorySync.adoptDashboards sync
+        -- A detached resource is a tombstone: its path stays taken, so its file never registers as new.
+        let attached = filter (isNothing . (.detachedAt))
         previousResources <- lift $ RepositorySync.resources sync.projectId sync.id
         -- Content-preserving Git renames keep local identities, history, and pending edits.
-        lift $ forM_ previousResources \resource -> unless (resource.filePath `elem` map fst remote || resource.filePath `elem` unreadable) do
-          legacy <- if resource.kind == RepositorySync.Dashboard then (>>= (.fileSha)) <$> Dashboards.getDashboardByProjectId sync.projectId (UUIDId resource.localId) else pure Nothing
+        legacyShas <- lift $ Map.fromList . map (\d -> (d.id, d.fileSha)) <$> Dashboards.getDashboardsByIds sync.projectId (V.fromList [UUIDId r.localId | r <- previousResources, r.kind == RepositorySync.Dashboard])
+        lift $ forM_ (attached previousResources) \resource -> unless (resource.filePath `elem` map fst remote || resource.filePath `elem` unreadable) do
+          let legacy = guard (resource.kind == RepositorySync.Dashboard) *> join (Map.lookup (UUIDId resource.localId) legacyShas)
           candidates <-
             catMaybes <$> forM entries \entry -> do
               normalized <- traverse (RepositorySync.normalizeDefinition resource) $ lookup entry.path remote
@@ -4637,14 +4723,15 @@ gitSyncFromRepo pid sid = withGitSync pid sid GitSync.ImportDashboards $ \conn s
         forM_ remote \(path, definition) -> unless (any ((== path) . (.filePath)) owned) do
           localId <- lift UUID.genUUID
           lift $ RepositorySync.registerResource sync.projectId sync.id (RepositorySync.definitionKind definition) localId path
-        allResources <- lift $ RepositorySync.resources sync.projectId sync.id
+        allResources <- lift $ attached <$> RepositorySync.resources sync.projectId sync.id
+        let readable = filter (\resource -> resource.filePath `notElem` unreadable) allResources
+        locals <- lift $ RepositorySync.localDefinitions sync.projectId readable
         failures <-
           lift
             $ (readErrors <>)
             . catMaybes
-            <$> forM (filter (\resource -> resource.filePath `notElem` unreadable) allResources) \resource -> do
+            <$> forM locals \(resource, local) -> do
               observed <- RepositorySync.resourceSnapshot resource
-              local <- RepositorySync.localDefinition resource
               incoming <- traverse (RepositorySync.normalizeDefinition resource) $ lookup resource.filePath remote
               let remoteValue = AE.toJSON <$> incoming
                   localValue = AE.toJSON <$> local
@@ -4660,7 +4747,14 @@ gitSyncFromRepo pid sid = withGitSync pid sid GitSync.ImportDashboards $ \conn s
                   case applied of
                     Left err -> pure $ Just $ resource.filePath <> ": " <> err
                     Right () -> pure Nothing
-        lift $ forM_ allResources \resource -> when (resource.kind == RepositorySync.Dashboard) $ for_ (find ((== resource.filePath) . (.path)) entries >>= (.sha)) $ void . GitSync.updateDashboardGitInfo (UUIDId resource.localId) (fromMaybe resource.filePath $ T.stripPrefix dashboardPrefix resource.filePath)
+        lift
+          $ void
+          $ GitSync.updateDashboardGitInfo
+            [ (UUIDId resource.localId, fromMaybe resource.filePath $ T.stripPrefix dashboardPrefix resource.filePath, sha)
+            | resource <- allResources
+            , resource.kind == RepositorySync.Dashboard
+            , Just sha <- [find ((== resource.filePath) . (.path)) entries >>= (.sha)]
+            ]
         lift $ if null failures then void $ GitSync.recordImportSuccess sync.id revision else void $ GitSync.recordSyncError sync.id GitSync.ImportDashboards $ T.intercalate "\n" failures
         lift $ exportRepository sync{GitSync.lastRevision = Just revision} unreadable
       for_ (leftToMaybe result) $ void . GitSync.recordSyncError sync.id GitSync.ImportDashboards
@@ -4674,9 +4768,8 @@ gitSyncFromRepo pid sid = withGitSync pid sid GitSync.ImportDashboards $ \conn s
               _ -> do
                 owned <- lift $ RepositorySync.resources updatedSync.projectId updatedSync.id
                 -- Conflicts block only their own files; unrelated resources continue exporting.
-                snapshot <- lift $ forM (filter (\resource -> not resource.conflicted && resource.filePath `notElem` unreadable) owned) \resource -> do
-                  local <- RepositorySync.localDefinition resource
-                  pure (resource, local)
+                let exportable = filter (\resource -> not resource.conflicted && isNothing resource.detachedAt && resource.filePath `notElem` unreadable) owned
+                snapshot <- lift $ RepositorySync.localDefinitions updatedSync.projectId exportable
                 let changed = [(resource.filePath, RepositorySync.encodeDefinition <$> local) | (resource, local) <- snapshot, (AE.toJSON <$> local) /= resource.localBaseline]
                     snapshotHash = Git.computeContentSha $ encodeUtf8 revisionKey <> toStrict (AE.encode [(path, decodeUtf8 @Text <$> body) | (path, body) <- changed])
                     revisionKey = fromMaybe "" updatedSync.lastRevision
@@ -4724,7 +4817,7 @@ prometheusScrapeBatchLimit = 1000
 dispatchServiceMapRollups :: Config.AuthContext -> UTCTime -> ATBackgroundCtx ()
 dispatchServiceMapRollups authCtx scheduledTime = when authCtx.config.enableServiceMapRollup do
   let bucket = posixSecondsToUTCTime $ fromIntegral @Int (floor (utcTimeToPOSIXSeconds $ addUTCTime (-600) scheduledTime) `div` 300 * 300)
-  projects <- ServiceGraph.projectsWithSpansInRange authCtx.env.enableTimefusionReads bucket (addUTCTime 300 bucket)
+  projects <- ServiceGraph.projectsWithSpansInRange bucket (addUTCTime 300 bucket)
   Log.logInfo "Service-map rollup fan-out" $ AE.object ["bucket" AE..= bucket, "projects" AE..= length projects]
   failures <- enqueueEach authCtx [(pid.toText, ServiceMapRollup pid bucket) | pid <- projects]
   forM_ failures \(pid, err) ->
@@ -4733,12 +4826,14 @@ dispatchServiceMapRollups authCtx scheduledTime = when authCtx.config.enableServ
 
 -- | Worker (ServiceMapRollup). Derives one bucket's service dependency edges and upserts
 -- them. Errors are logged rather than rethrown: a rollup miss leaves a gap in one bucket of
--- one project's map, which must not fail sibling projects' work.
+-- one project's map, which must not fail sibling projects' work. Transient refusals are
+-- waited out first: the whole fan-out lands on TF at once, and its admission gate turned
+-- 11 projects' buckets away in one burst (2026-11-20 16:48). Both upserts are idempotent.
 rollUpServiceMap :: Config.AuthContext -> Projects.ProjectId -> UTCTime -> ATBackgroundCtx ()
 rollUpServiceMap authCtx pid bucket = withSpan_ "service_map.rollup" [("monoscope.project.id", OA.toAttribute pid.toText)] do
-  result <- tryAny do
-    edges <- ServiceGraph.rollupServiceEdges authCtx.env.enableTimefusionReads pid bucket (addUTCTime 300 bucket)
-    endpointEdges <- ServiceGraph.rollupEndpointDependencyEdges authCtx.env.enableTimefusionReads pid bucket (addUTCTime 300 bucket)
+  result <- tryAny $ Hasql.retryTransientEff 120_000_000 "service-map.rollup" do
+    edges <- ServiceGraph.rollupServiceEdges pid bucket (addUTCTime 300 bucket)
+    endpointEdges <- ServiceGraph.rollupEndpointDependencyEdges pid bucket (addUTCTime 300 bucket)
     ServiceGraph.upsertServiceDependencyEdges pid bucket edges
     ServiceGraph.upsertEndpointDependencyEdges pid bucket endpointEdges
     pure (length edges, length endpointEdges)
@@ -4760,7 +4855,7 @@ serviceMapEdgeLimit = 20000
 -- the work scales horizontally with the worker fleet rather than a single sequential loop.
 dispatchPrometheusScrapes :: Config.AuthContext -> ATBackgroundCtx ()
 dispatchPrometheusScrapes authCtx = do
-  due <- PromCfg.claimDueConfigs prometheusScrapeBatchLimit
+  due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion prometheusScrapeBatchLimit
   unless (null due) do
     Log.logInfo "Dispatching Prometheus scrapes" (length due)
     -- Each enqueue is guarded: the targets were already leased (last_scraped_at bumped) by the
@@ -4777,12 +4872,59 @@ dispatchPrometheusScrapes authCtx = do
 scrapePrometheusTarget :: PromCfg.PrometheusScrapeConfigId -> ATBackgroundCtx ()
 scrapePrometheusTarget cid = whenJustM (PromCfg.getConfig cid) \cfg -> when cfg.enabled case cfg.kind of
   PromCfg.CKUptime -> do
+    -- 'claimDueConfigs' leased only checks this node's region serves; results carry that region.
+    ctx <- ask @Config.AuthContext
+    let region = ctx.config.uptimeProbeRegion
+    -- The probe is a trace root: an instrumented target continues it, so its own spans join the probe's trace.
+    trId <- T.filter (/= '-') . UUID.toText <$> UUID.genUUID
+    spanId <- T.take 16 . T.filter (/= '-') . UUID.toText <$> UUID.genUUID
     t0 <- Time.currentTime
     -- Any status is an answer here: the probe compares it, so a 5xx must not throw.
-    res <- tryAny $ W.getWith (PromCfg.prometheusScrapeOpts Nothing & Wreq.checkResponse ?~ \_ _ -> pass) (toString cfg.url)
+    let PromCfg.RequestHeaders custom = cfg.requestHeaders
+        opts = PromCfg.prometheusScrapeOpts ctx.probeManager Nothing & Wreq.checkResponse ?~ (\_ _ -> pass) & Wreq.headers <>~ [(CI.mk $ encodeUtf8 n, encodeUtf8 v) | (n, v) <- custom] & Wreq.header "traceparent" .~ [encodeUtf8 $ "00-" <> trId <> "-" <> spanId <> "-01"]
+    res <- tryAny $ W.requestWith (toString $ PromCfg.methodName cfg.httpMethod) opts (toString cfg.url) (encodeUtf8 <$> cfg.requestBody)
     t1 <- Time.currentTime
-    applyUptimeResult cfg t1 (round (realToFrac (diffUTCTime t1 t0) * 1000 :: Double)) (bimap (toText . displayException) (^. Wreq.responseStatus . Wreq.statusCode) res)
+    -- The body is kept only for a check that searches it.
+    applyUptimeResult cfg region (trId, spanId) t0 t1 $ bimap (toText . displayException) (\r -> (r ^. Wreq.responseStatus . Wreq.statusCode, foldMap (const $ decodeUtf8 $ r ^. Wreq.responseBody) cfg.responseContains)) res
   PromCfg.CKPrometheus -> scrapeMetrics cfg
+
+
+-- | An uptime probe as a client span in the check's own project, so dashboards, monitors and
+-- the Explorer read probes like any other telemetry. @geo.country.iso_code@ is where the probe
+-- ran from, which puts probes on the geomap. Best-effort, as the history row is the record.
+emitProbeSpan :: PromCfg.PrometheusScrapeConfig -> Text -> (Text, Text) -> UTCTime -> UTCTime -> Maybe Int -> Maybe Uptime.ProbeFailure -> ATBackgroundCtx ()
+emitProbeSpan cfg region (trId, spanId) t0 t1 status failure = do
+  ctx <- ask @Config.AuthContext
+  insertSystemLog ctx.timefusionWrite probe{Telemetry.summary = generateSummary probe}
+  where
+    probe =
+      (mkSystemLog cfg.projectId "uptime.probe" SLInfo reason Map.empty (Just durationNs) t0)
+        { Telemetry.kind = Just "client"
+        , Telemetry.level = Nothing
+        , Telemetry.severity = Nothing
+        , Telemetry.status_code = Just $ maybe "OK" (const "ERROR") failure
+        , Telemetry.status_message = Just reason
+        , Telemetry.end_time = Just t1
+        , Telemetry.context = Just Telemetry.Context{trace_id = Just trId, span_id = Just spanId, trace_state = Nothing, trace_flags = Nothing, is_remote = Nothing}
+        , Telemetry.attributes = fmap AesonText $ jsonToMap $ nestedJsonFromDotNotation attrs
+        , Telemetry.resource = fmap AesonText $ jsonToMap $ nestedJsonFromDotNotation [("service.name", "monoscope-uptime"), ("cloud.region", AE.String region)]
+        }
+    expected = fromMaybe 200 cfg.expectedStatus
+    reason = maybe "ok" Uptime.probeReason failure
+    durationNs = round (realToFrac (diffUTCTime t1 t0) * 1e9 :: Double)
+    attrs =
+      [ ("http.request.method", AE.String $ PromCfg.methodName cfg.httpMethod)
+      , ("url.full", AE.String cfg.url)
+      , ("monitor.kind", "uptime")
+      , ("monitor.check.id", AE.toJSON cfg.id)
+      , ("monitor.check.name", AE.String cfg.name)
+      , ("monitor.region", AE.String region)
+      , ("monitor.ok", AE.Bool $ isNothing failure)
+      , ("monitor.expected_status", AE.toJSON expected)
+      ]
+        <> [("http.response.status_code", AE.toJSON c) | Just c <- [status]]
+        <> [("error.type", case f of Uptime.RequestFailed{} -> "request_failed"; Uptime.WrongStatus{} -> "unexpected_status"; Uptime.MissingText{} -> "missing_text") | Just f <- [failure]]
+        <> [("geo.country.iso_code", AE.String r.country) | Just r <- [Uptime.regionOf region]]
 
 
 -- | Per-minute: evaluate the cron monitors whose lease has lapsed.
@@ -4804,13 +4946,22 @@ evaluateCronMonitor now m = do
       completion c = case attr "monitor.status" c of Nothing -> Just Monitors.CSOk; Just "ok" -> Just Monitors.CSOk; Just "error" -> Just Monitors.CSError; Just _ -> Nothing
       latest = viaNonEmpty last $ sortWith fst [(c.timestamp, st) | c <- spans, attr "monitor.slug" c == Just m.slug, maybe True (c.timestamp >) m.lastCheckinAt, Just st <- [completion c]]
       lastSeen = (fst <$> latest) <|> m.lastCheckinAt
-      expectedBy = addUTCTime (fromIntegral $ m.intervalSecs + m.graceSecs) (fromMaybe m.createdAt lastSeen)
-      open failure =
-        Issues.insertIssue
-          =<< Issues.createCronIssue m.projectId Issues.CronData{monitorId = UUID.toText m.id, slug = m.slug, name = m.name, failure, expectedBy, lastCheckinAt = lastSeen}
-  whenJust latest \(at, status) -> void $ Monitors.recordCronCheckin m.id at status
+      expectedBy = Monitors.cronExpectedBy m lastSeen
+      open failure = do
+        let d = Issues.CronData{monitorId = UUID.toText m.id, slug = m.slug, name = m.name, failure, expectedBy, lastCheckinAt = lastSeen}
+            headline = Mail.cronName d <> bool " failed" " missed its run" (failure == Issues.CFMissed)
+        issue <- Issues.createCronIssue m.projectId d
+        alertCheckIssue issue CheckAlert{digestReason = "cron", headline, facts = ["Expected by " <> formatUTC expectedBy, maybe "No check-in yet" (("Last check-in " <>) . formatUTC) lastSeen], slack = Mail.cronMessages d, teams = mempty}
+  let result at ok message = Uptime.recordResult Uptime.CheckResult{projectId = m.projectId, checkId = m.id, kind = Uptime.RKCron, region = "global", checkedAt = at, ok, statusCode = Nothing, durationMs = Nothing, dnsMs = Nothing, message = Just message}
+      interval = fromIntegral (max 60 m.intervalSecs) :: NominalDiffTime
+      -- Each whole interval past the deadline is one missed run, recorded once.
+      missedSlot = addUTCTime (interval * fromIntegral @Int (floor (diffUTCTime now expectedBy / interval))) expectedBy
+  whenJust latest \(at, status) -> do
+    void $ Monitors.recordCronCheckin m.id at status
+    result at (status == Monitors.CSOk) (bool "Run reported an error" "Run completed" (status == Monitors.CSOk))
+  when (isNothing latest && now > expectedBy) $ result missedSlot False "Missed run"
   case latest of
-    Just (_, Monitors.CSOk) -> resolveOpenIssue m.projectId (Issues.cronTargetHash (UUID.toText m.id)) Issues.Cron now []
+    Just (_, Monitors.CSOk) -> resolveOpenIssue m.projectId mempty (Issues.cronTargetHash (UUID.toText m.id)) Issues.Cron now []
     Just (_, Monitors.CSError) -> open Issues.CFFailed
     Nothing -> when (now > expectedBy) $ open Issues.CFMissed
 
@@ -4818,44 +4969,88 @@ evaluateCronMonitor now m = do
 -- | Record an uptime probe. Two failures in a row confirm downtime and open (or fold
 -- into) the check's issue; the first success after that resolves it. One failed probe
 -- alone is a blip, not an outage.
-applyUptimeResult :: PromCfg.PrometheusScrapeConfig -> UTCTime -> Int -> Either Text Int -> ATBackgroundCtx ()
-applyUptimeResult cfg now ms res = do
+applyUptimeResult :: PromCfg.PrometheusScrapeConfig -> Text -> (Text, Text) -> UTCTime -> UTCTime -> Either Text (Int, Text) -> ATBackgroundCtx ()
+applyUptimeResult cfg region ids t0 now answer = do
   let expected = fromMaybe 200 cfg.expectedStatus
-      ok = res == Right expected
-      reason = either ("request failed: " <>) (\c -> bool ("status " <> show c <> ", expected " <> show expected) "ok" ok) res
+      failure = Uptime.probeFailure expected cfg.responseContains answer
+      (ok, reason, status) = (isNothing failure, maybe "ok" Uptime.probeReason failure, fst <$> rightToMaybe answer)
+      ms = round (realToFrac (diffUTCTime now t0) * 1000 :: Double)
+  emitProbeSpan cfg region ids t0 now status failure
+  Uptime.recordResult Uptime.CheckResult{projectId = cfg.projectId, checkId = cfg.id.unUUIDId, kind = Uptime.RKUptime, region, checkedAt = now, ok, statusCode = status, durationMs = Just ms, dnsMs = Nothing, message = Just reason}
   (before, after) <- PromCfg.recordUptime cfg.id ok (reason <> " · " <> show ms <> "ms")
-  when (not ok && after == 2)
-    $ Issues.insertIssue
-    =<< Issues.createUptimeIssue
-      cfg.projectId
-      Issues.UptimeData
-        { checkId = cfg.id.toText
-        , name = cfg.name
-        , url = cfg.url
-        , expectedStatus = expected
-        , statusCode = rightToMaybe res
-        , reason
-        , durationMs = ms
-        , downSince = addUTCTime (negate $ fromIntegral cfg.scrapeIntervalSeconds) now
-        }
-  when (ok && before >= 2) $ resolveOpenIssue cfg.projectId (Issues.uptimeTargetHash cfg.id.toText) Issues.Uptime now ["after_failures" AE..= before]
+  when (not ok && after == Uptime.downtimeAfter) do
+    let d =
+          Issues.UptimeData
+            { checkId = cfg.id.toText
+            , name = cfg.name
+            , url = cfg.url
+            , expectedStatus = expected
+            , statusCode = status
+            , reason
+            , durationMs = ms
+            , downSince = addUTCTime (negate $ fromIntegral cfg.scrapeIntervalSeconds) now
+            }
+    issue <- Issues.createUptimeIssue cfg.projectId d
+    alertCheckIssue issue CheckAlert{digestReason = "uptime", headline = Mail.uptimeName d <> " is down", facts = [cfg.url, reason], slack = Mail.uptimeMessages d, teams = cfg.teams}
+  when (ok && before >= Uptime.downtimeAfter) $ resolveOpenIssue cfg.projectId cfg.teams (Issues.uptimeTargetHash cfg.id.toText) Issues.Uptime now ["after_failures" AE..= before]
 
 
--- | Archive a recovered signal's open issue and log it as resolved.
-resolveOpenIssue :: Projects.ProjectId -> Text -> Issues.IssueType -> UTCTime -> [(AE.Key, AE.Value)] -> ATBackgroundCtx ()
-resolveOpenIssue pid hash ty now extra =
-  Issues.selectIssueByHash pid hash (Issues.OpenOfType ty) >>= traverse_ \i -> Issues.resolveIssues pid [i.id] Nothing (Just $ AE.object (("recovered_at" AE..= now) : extra))
+-- | Open (or reopen) a failing check's one long-lived issue and alert on it, so a
+-- recurring outage replies in the check's thread instead of starting a new one.
+data CheckAlert = CheckAlert
+  { digestReason :: Text
+  , headline :: Text
+  , facts :: [Text]
+  , slack :: Text -> (Incidents.SlackPayload, Incidents.SlackPayload)
+  , teams :: V.Vector ProjectMembers.TeamId
+  }
+
+
+alertCheckIssue :: Issues.Issue -> CheckAlert -> ATBackgroundCtx ()
+alertCheckIssue fresh check = do
+  ctx <- ask @Config.AuthContext
+  now <- Time.currentTime
+  persisted <- Hasql.transaction TxS.ReadCommitted TxS.Write $ Issues.reopenOrInsertIssueTx now fresh
+  Projects.projectById fresh.projectId >>= traverse_ \project -> do
+    let issue = (fresh :: Issues.Issue){Issues.id = persisted}
+        url = issuePageUrl ctx fresh.projectId persisted
+        (subj, html) = ET.checkAlertEmail project.title check.headline check.facts url
+    void $ notifyIssue check.teams issue project Issues.issueNotifyDedupHours check.digestReason (MonitorsAlert check.headline url Nothing) (check.slack url) url subj html
+
+
+-- | Archive a recovered signal's open issue and log it as resolved. A check that
+-- alerted records its recovery in the same transaction, before the resolution is
+-- logged, so the thread hears it once and a crash cannot split the two.
+resolveOpenIssue :: Projects.ProjectId -> V.Vector ProjectMembers.TeamId -> Text -> Issues.IssueType -> UTCTime -> [(AE.Key, AE.Value)] -> ATBackgroundCtx ()
+resolveOpenIssue pid teamIds hash ty now extra =
+  Issues.selectIssueByHash pid hash (Issues.OpenOfType ty) >>= traverse_ \i -> do
+    ctx <- ask @Config.AuthContext
+    let source = Incidents.IssueIncident i.id
+        url = issuePageUrl ctx pid i.id
+    recovered <- Hasql.transaction TxS.ReadCommitted TxS.Write do
+      open <- Incidents.openEpisodeTx pid source
+      recorded <- forM open \episode -> do
+        let (rootPayload, replyPayload) = Mail.recoveredMessages i.title url (diffUTCTime now episode.startedAt)
+        Incidents.recordIncidentEventTx Incidents.IncidentUpdate{projectId = pid, source, observedAt = now, change = Incidents.IncidentRecovered, delivery = Incidents.PublishIncident, issueId = Just i.id, rootPayload, replyPayload, destinations = []}
+      recorded <$ Issues.resolveIssueTx now pid i.id (Just $ AE.object (("recovered_at" AE..= now) : extra))
+    whenJust recovered \_ -> do
+      tryStep "slack-incident-delivery" runSlackIncidentDeliveries
+      Projects.projectById pid >>= traverse_ \project -> do
+        let (subj, html) = ET.monitorRecoveryEmail project.title i.title url
+        targets <- alertTargets pid subj html =<< ProjectMembers.teamsOrEveryone pid teamIds
+        forM_ targets \(team, fan) -> fanOutToTeam team fan (MonitorsRecoveryAlert i.title url) pid project.title url
 
 
 -- | A read against TimeFusion when the project's reads are switched to it.
 tfRead :: Eff (Hasql ': ATBackgroundEffects) a -> ATBackgroundCtx a
-tfRead q = ask @Config.AuthContext >>= \c -> withHasqlTimefusion c.env.enableTimefusionReads q
+tfRead q = ask @Config.AuthContext >>= \c -> withHasqlTimefusion q
 
 
 scrapeMetrics :: PromCfg.PrometheusScrapeConfig -> ATBackgroundCtx ()
 scrapeMetrics cfg = do
+  mgr <- (.scrapeManager) <$> ask @Config.AuthContext
   result <- tryAny do
-    resp <- W.getWith (PromCfg.prometheusScrapeOpts cfg.authHeader) (toString cfg.url)
+    resp <- W.getWith (PromCfg.prometheusScrapeOpts mgr cfg.authHeader) (toString cfg.url)
     -- Capture the fallback metricTime *after* the response arrives: a slow endpoint would
     -- otherwise backdate every timestamp-less sample by the scrape latency.
     now <- Time.currentTime
@@ -4881,9 +5076,14 @@ checkTriggeredQueryMonitors = do
       -- not consume a notification whose outbox write failed.
       tryAny (evaluateQueryMonitor monitor startWall) >>= \case
         Right _ -> pass
-        Left err -> do
-          Log.logWarn "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
-          tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
+        -- A TimeFusion deploy drain or dropped connection clears within a tick (18–110s): the
+        -- monitor stays due and re-evaluates next run instead of telling its incident thread
+        -- the data is gone, which every TF deploy did to every monitor with an open incident.
+        Left err
+          | Hasql.isTransientException err -> Log.logWarn "Query monitor evaluation deferred: store unavailable" (monitor.id, show err)
+          | otherwise -> do
+              Log.logAttention "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
+              tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
   tryStep "slack-incident-delivery" runSlackIncidentDeliveries
 
 
@@ -4891,66 +5091,103 @@ checkTriggeredQueryMonitors = do
 runSlackIncidentDeliveries :: ATBackgroundCtx ()
 runSlackIncidentDeliveries = do
   ctx <- ask @Config.AuthContext
+  -- A thread sends its deliveries strictly in order, one per claim, so keep
+  -- claiming until nothing is due: a burst of lifecycle replies drains in one run.
+  -- Bounded, since a delivery retried for immediate resend is claimable again.
   unless ctx.config.pauseNotifications do
-    now <- Time.currentTime
-    deliveries <- Incidents.claimSlackDeliveries now
-    void $ forConcurrently deliveries \delivery -> do
-      activeProject <- Projects.activeProjectById delivery.projectId
-      installation <- if isJust activeProject then Integrations.getProjectSlackData delivery.projectId else pure Nothing
-      outcome <- case installation of
-        Just sd | sd.teamId == delivery.teamId -> do
-          let (operation, parent) = case delivery.operation of
-                Incidents.PostRoot -> (Notify.SlackPost, Nothing)
-                Incidents.PostReply ts -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
-                Incidents.UpdateRoot ts -> (Notify.SlackUpdate $ Incidents.slackTimestampText ts, Nothing)
-              message =
-                Notify.SlackData
-                  { Notify.channelId = delivery.channelId
-                  , Notify.botToken = sd.botToken
-                  , Notify.payload = AE.toJSON $ Incidents.correlateSlackDelivery delivery $ case delivery.operation of
-                      Incidents.PostReply _ -> delivery.payload
-                      Incidents.PostRoot -> Mail.retainSlackSnapshot delivery.initialPayload delivery.payload
-                      Incidents.UpdateRoot _ -> Mail.retainSlackSnapshot delivery.initialPayload delivery.payload
-                  , Notify.threadTs = parent
-                  , Notify.webhookUrl = if delivery.channelId == sd.channelId then sd.webhookUrl else Nothing
-                  , Notify.projectIdCtx = delivery.projectId.toText
-                  , Notify.teamIdCtx = sd.teamId
-                  }
-          Notify.deliverSlack operation message <&> \case
-            Notify.SlackSent ts -> maybe (Incidents.DeliveryUncertain "invalid_slack_timestamp") Incidents.DeliveryConfirmed $ Incidents.slackTimestamp ts
-            Notify.SlackAccepted -> Incidents.WebhookAccepted
-            Notify.SlackRateLimited seconds -> Incidents.DeliveryRetry (addUTCTime (fromIntegral seconds) now) "ratelimited"
-            Notify.SlackRejected reason -> Incidents.DeliveryRejected reason
-            Notify.SlackAmbiguous -> Incidents.DeliveryUncertain "network_outcome_unknown"
-        _ -> pure $ Incidents.DeliveryRejected "installation_replaced_or_removed"
-      finishedAt <- Time.currentTime
-      saved <- Incidents.finishSlackDelivery finishedAt delivery outcome
-      unless saved $ Log.logAttention "Slack delivery completion did not match its lease or root" (delivery.id, delivery.rootId)
+    -- A 429 answers for the whole workspace: its other due deliveries wait out Retry-After
+    -- instead of each spending a call (a bulk archive drew 4,997 429s in one minute).
+    throttled <- newIORef (mempty :: Map.Map Text UTCTime)
+    exhausted <- fmap isJust . runMaybeT . replicateM_ 10 $ guard <=< lift $ do
+      now <- Time.currentTime
+      deliveries <- Incidents.claimSlackDeliveries now
+      -- Workspaces in parallel, each one's deliveries in turn, so its first 429 stops the rest.
+      not (null deliveries) <$ forConcurrently (NE.groupAllWith (.teamId) deliveries) \workspace -> for_ workspace \delivery -> do
+        activeProject <- Projects.activeProjectById delivery.projectId
+        installation <- if isJust activeProject then Integrations.getProjectSlackData delivery.projectId else pure Nothing
+        retryAtM <- installation & maybe (pure Nothing) \sd -> Map.lookup sd.teamId <$> readIORef throttled
+        outcome <- case installation of
+          Just _ | Just retryAt <- retryAtM, retryAt > now -> pure $ Incidents.DeliveryRetry retryAt "ratelimited"
+          Just sd | sd.teamId == delivery.teamId -> do
+            let (operation, parent) = case delivery.operation of
+                  Incidents.PostRoot -> (Notify.SlackPost, Nothing)
+                  Incidents.PostStandalone -> (Notify.SlackPost, Nothing)
+                  Incidents.PostReply ts -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
+                  Incidents.PostAnalysis ts _ -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
+                  Incidents.UpdateRoot ts -> (Notify.SlackUpdate $ Incidents.slackTimestampText ts, Nothing)
+                  Incidents.PostActivity ts _ -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
+                payload = case delivery.operation of
+                  (Incidents.PostReply _; Incidents.PostAnalysis _ _) -> delivery.payload
+                  Incidents.PostActivity _ note -> Mail.activityReply note
+                  -- Every root render states who holds the issue now.
+                  (Incidents.PostRoot; Incidents.PostStandalone; Incidents.UpdateRoot _) -> Mail.withOwner delivery.owner $ Mail.retainSlackSnapshot delivery.initialPayload delivery.payload
+                message hook =
+                  Notify.SlackData
+                    { Notify.channelId = delivery.channelId
+                    , Notify.botToken = sd.botToken
+                    , Notify.payload = AE.toJSON $ Incidents.correlateSlackDelivery delivery payload
+                    , Notify.threadTs = parent
+                    , Notify.webhookUrl = hook
+                    , Notify.projectIdCtx = delivery.projectId.toText
+                    , Notify.teamIdCtx = sd.teamId
+                    }
+                -- A webhook returns no timestamp, so nothing threads under its post: the bot posts whenever it
+                -- can, and the install-time webhook only reaches the channel when the bot is not in it.
+                webhook = if delivery.channelId == sd.channelId then sd.webhookUrl else Nothing
+                send
+                  | T.null sd.botToken = Notify.deliverSlack operation (message webhook)
+                  | otherwise =
+                      Notify.deliverSlack operation (message Nothing) >>= \case
+                        Notify.SlackRejected reason | reason `elem` ["not_in_channel", "channel_not_found"], isJust webhook -> Notify.deliverSlack operation (message webhook)
+                        result -> pure result
+            allowed <- case delivery.operation of
+              Incidents.PostAnalysis _ runId -> Issues.incidentReportAllowed delivery.projectId runId
+              (Incidents.PostRoot; Incidents.PostStandalone; Incidents.PostReply{}; Incidents.UpdateRoot{}; Incidents.PostActivity{}) -> pure True
+            if not allowed
+              then pure $ Incidents.DeliveryRejected "incident_routine_authority_withdrawn"
+              else
+                send >>= \case
+                  Notify.SlackSent ts -> pure $ maybe (Incidents.DeliveryUncertain "invalid_slack_timestamp") Incidents.DeliveryConfirmed $ Incidents.slackTimestamp ts
+                  -- Without a bot token nothing can ever recover the timestamp.
+                  Notify.SlackAccepted ->
+                    pure $ Incidents.WebhookAccepted $ if T.null sd.botToken then Incidents.Threadless else Incidents.ThreadCapable
+                  Notify.SlackRateLimited seconds ->
+                    let retryAt = addUTCTime (fromIntegral seconds) now
+                     in Incidents.DeliveryRetry retryAt "ratelimited" <$ atomicModifyIORef'_ throttled (Map.insertWith max sd.teamId retryAt)
+                  Notify.SlackRejected reason -> pure $ Incidents.DeliveryRejected reason
+                  Notify.SlackAmbiguous -> pure $ Incidents.DeliveryUncertain "network_outcome_unknown"
+          _ -> pure $ Incidents.DeliveryRejected "installation_replaced_or_removed"
+        finishedAt <- Time.currentTime
+        saved <- Incidents.finishSlackDelivery finishedAt delivery outcome
+        unless saved $ Log.logAttention "Slack delivery completion did not match its lease or root" (delivery.id, delivery.rootId)
+    when exhausted $ Log.logAttention "Slack deliveries were still due after every claim round" (10 :: Int)
     Slack.reconcileIncidentDeliveries
+    Incidents.enqueueIncidentInvestigations
 
 
 -- | An unavailable evaluation changes evidence availability, not the alert state.
 recordMonitorDataGap :: Monitors.QueryMonitor -> UTCTime -> Monitors.MeasurementFailure -> ATBackgroundCtx ()
 recordMonitorDataGap monitor at reason = do
   ctx <- ask @Config.AuthContext
-  let source = Incidents.MonitorIncident monitor.id
-      baseUrl = projectUrl ctx monitor.projectId
-      monitorUrl = fromMaybe (baseUrl <> "/monitors/" <> monitor.id.toText <> "/overview") $ widgetMonitorUrl baseUrl monitor
+  let initial = def @Monitors.SustainedState
+      source = Incidents.MonitorIncident monitor.id
+      monitorUrl = fromMaybe (hostPath ctx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) $ widgetMonitorUrl ctx.config.hostUrl monitor
       suppressed = ctx.config.pauseNotifications || maybe False (> at) monitor.mutedUntil || maybe False (monitor.notificationCount >=) monitor.stopAfterCount
   committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
     HI.RowsAffected changed <-
       Hasql.queryTx
-        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}
+        [HI.sql|UPDATE monitors.query_monitors m SET last_evaluated = #{at}, sustained_state = #{initial}
         WHERE m.id = #{monitor.id} AND m.project_id = #{monitor.projectId}
           AND m.last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
           AND (m.last_evaluated IS NULL OR m.last_evaluated < #{at})
+          AND m.evaluation_generation = #{monitor.evaluationGeneration}
           AND m.current_status = #{monitor.currentStatus}::text
           AND m.muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
           AND m.notification_count = #{monitor.notificationCount}
           AND m.deleted_at IS NULL AND m.deactivated_at IS NULL
-          AND EXISTS (SELECT 1 FROM projects.projects p WHERE p.id = m.project_id AND p.active AND p.deleted_at IS NULL)|]
-    previous <- if changed == 1 then Incidents.latestEpisodeTx monitor.projectId source else pure Nothing
-    case mfilter ((== Incidents.EpisodeActive) . (.phase)) previous of
+          AND ^{liveProjectSql "m.project_id"}|]
+    open <- if changed == 1 then Incidents.openEpisodeTx monitor.projectId source else pure Nothing
+    case open of
       Nothing -> pure $ Right ()
       Just episode -> do
         readings <-
@@ -4960,8 +5197,8 @@ recordMonitorDataGap monitor at reason = do
           Hasql.oneTx @Bool
             [HI.sql|SELECT NOT EXISTS (SELECT 1 FROM apis.incident_events WHERE episode_id = #{episode.id} AND observed_at = #{episode.lastEventAt} AND event_kind = 'data_unavailable')|]
         let publish = firstGap && not suppressed
-            incidentUrl = maybe monitorUrl (\iid -> baseUrl <> "/issues/" <> iid.toText) episode.issueId
-            payload = Mail.monitorDataUnavailableMessage monitor reason at (listToMaybe readings) incidentUrl monitorUrl
+            incidentUrl = maybe monitorUrl (issuePageUrl ctx monitor.projectId) episode.issueId
+            (rootPayload, replyPayload) = Mail.monitorDataUnavailableMessage monitor reason at (listToMaybe readings) incidentUrl monitorUrl
         result <-
           Incidents.recordIncidentEventTx
             Incidents.IncidentUpdate
@@ -4971,8 +5208,8 @@ recordMonitorDataGap monitor at reason = do
               , change = Incidents.IncidentDataUnavailable
               , delivery = if publish then Incidents.PublishIncident else Incidents.RefreshIncident
               , issueId = episode.issueId
-              , rootPayload = payload
-              , replyPayload = payload
+              , rootPayload
+              , replyPayload
               , destinations = []
               }
         case result of
@@ -4991,21 +5228,12 @@ recordMonitorDataGap monitor at reason = do
 evaluateQueryMonitor :: Monitors.QueryMonitor -> UTCTime -> ATBackgroundCtx ()
 evaluateQueryMonitor monitor startWall = do
   ctx <- ask @Config.AuthContext
-  let tfEnabled = ctx.config.enableTimefusionReads
-      title = monitor.alertConfig.title
+  let title = monitor.alertConfig.title
       -- Positivity is enforced at every write boundary and by the database.
       lookbackMins = monitor.timeWindowMins
-      -- Re-parse on every evaluation so parser fixes apply to existing monitors
-      -- without needing a DB migration of cached SQL.
-      scope = mkScopedQuery monitor.projectId (Nothing, Nothing) monitor.environment monitor.service
-      parseCfg = (applyScopedQuery scope $ defSqlQueryCfg monitor.projectId fixedUTCTime Nothing Nothing){alertLookbackMins = lookbackMins, targetsTimefusion = tfEnabled}
-  freshSql <- case parseQueryToComponents parseCfg monitor.logQuery of
-    Right (_, qc) -> maybe (throwIO $ CE.ErrorCall "monitor query produced no alert SQL") pure qc.finalAlertQuery
-    Left err -> throwIO $ CE.ErrorCall $ "monitor KQL parse failed: " <> toString err
+  freshSql <- either (throwIO . CE.ErrorCall . ("monitor KQL failed to compile: " <>) . toString) pure $ compileAlertSql monitor.projectId (monitorToInput monitor)
   start <- liftIO $ getTime Monotonic
-  -- Both supported KQL sources (spans and metrics) follow the telemetry read
-  -- backend. Metrics must use the same backend as their generated expressions.
-  results <- Hasql.withHasqlTimefusion tfEnabled $ Hasql.interp (rawSql freshSql)
+  results <- Hasql.withHasqlTimefusion $ Hasql.interp (rawSql freshSql)
   end <- liftIO $ getTime Monotonic
 
   -- Missing measurements cannot establish recovery. A complete COUNT query
@@ -5019,22 +5247,14 @@ evaluateQueryMonitor monitor startWall = do
       | any (\value -> isNaN value || isInfinite value) values -> do
           Log.logWarn "Monitor query returned a non-finite measurement; skipping evaluation" (monitor.id, title)
           recordMonitorDataGap monitor startWall Monitors.NonFiniteMeasurements
-      | otherwise -> evaluateWithResults monitor startWall title (foldr max v vs) durationNs
+      | otherwise -> evaluateWithResults monitor startWall title (foldr (bool max min monitor.triggerLessThan) v vs) durationNs
 
 
 evaluateWithResults :: Monitors.QueryMonitor -> UTCTime -> Text -> Double -> Integer -> ATBackgroundCtx ()
 evaluateWithResults monitor startWall title total durationNs = do
   ctx <- ask @Config.AuthContext
   let prevStatus = monitor.currentStatus
-      status =
-        monitorStatus
-          monitor.triggerLessThan
-          monitor.warningThreshold
-          monitor.alertThreshold
-          monitor.alertRecoveryThreshold
-          monitor.warningRecoveryThreshold
-          prevStatus
-          total
+      (status, sustainedState) = Monitors.evaluateThreshold monitor startWall total
       severity = case status of Monitors.MSAlerting -> SLError; Monitors.MSWarning -> SLWarn; Monitors.MSNormal -> SLInfo
       attrs =
         Map.fromList
@@ -5053,34 +5273,16 @@ evaluateWithResults monitor startWall title total durationNs = do
           , Telemetry.parent_id = Just monitor.id.toText
           }
 
-  -- Determine notification intent before UPDATE so we can set timestamps correctly
-  let isRecovery = status == Monitors.MSNormal && prevStatus /= Monitors.MSNormal
-      statusChanged = status /= prevStatus
-      hasRenotify = isJust monitor.renotifyIntervalMins
-      reminderIntervalSecs = maybe 0 (fromIntegral . (* 60)) monitor.renotifyIntervalMins :: NominalDiffTime
-      lastTriggered = monitor.alertLastTriggered <|> monitor.warningLastTriggered
-      pastReminderWindow = maybe True (\lt -> diffUTCTime startWall lt >= reminderIntervalSecs) lastTriggered
-      stoppedByCount = maybe False (monitor.notificationCount >=) monitor.stopAfterCount
-      -- If notificationCount is 0 while in a non-normal state, the initial
-      -- notification was suppressed (e.g. muted during the transition). Fire
-      -- it now that we're no longer blocked.
-      missedInitial = status /= Monitors.MSNormal && monitor.notificationCount == 0
-      shouldNotify
-        | isRecovery = True
-        | stoppedByCount = False
-        | statusChanged && status /= Monitors.MSNormal = True
-        | missedInitial = True
-        | not statusChanged && status /= Monitors.MSNormal && hasRenotify && pastReminderWindow = True
-        | otherwise = False
-      -- Update timestamps on transitions OR reminders (prevents spam after reminder window)
-      warningAt = if status == Monitors.MSWarning && (statusChanged || shouldNotify) then Just startWall else monitor.warningLastTriggered
-      alertAt = if status == Monitors.MSAlerting && (statusChanged || shouldNotify) then Just startWall else monitor.alertLastTriggered
-      (finalWarningAt, finalAlertAt) = if isRecovery then (Nothing, Nothing) else (warningAt, alertAt)
-
-  let isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+  let intent = Monitors.notificationIntent monitor status startWall
+      isMuted = ctx.config.pauseNotifications || maybe False (> startWall) monitor.mutedUntil
+      delivery = if intent /= Monitors.NoNotification && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident
+      stamp level previous = if status == level && (status /= prevStatus || intent /= Monitors.NoNotification) then Just startWall else previous
+      (finalWarningAt, finalAlertAt)
+        | intent == Monitors.Recovery = (Nothing, Nothing)
+        | otherwise = (stamp Monitors.MSWarning monitor.warningLastTriggered, stamp Monitors.MSAlerting monitor.alertLastTriggered)
       newNotifCount
-        | isRecovery = 0
-        | shouldNotify && not isMuted = monitor.notificationCount + 1
+        | intent == Monitors.Recovery = 0
+        | delivery == Incidents.PublishIncident = monitor.notificationCount + 1
         | otherwise = monitor.notificationCount
 
   let monId = monitor.id
@@ -5090,9 +5292,10 @@ evaluateWithResults monitor startWall title total durationNs = do
             [HI.sql| UPDATE monitors.query_monitors
             SET current_status = #{status}, current_value = #{total}, last_evaluated = #{startWall},
                 warning_last_triggered = #{finalWarningAt}, alert_last_triggered = #{finalAlertAt},
-                notification_count = #{newNotifCount}
+                notification_count = #{newNotifCount}, sustained_state = #{sustainedState}
             WHERE id = #{monId} AND project_id = #{monitor.projectId}
               AND last_evaluated IS NOT DISTINCT FROM #{monitor.lastEvaluated}
+              AND evaluation_generation = #{monitor.evaluationGeneration}
               AND current_status = #{prevStatus} AND notification_count = #{monitor.notificationCount}
               AND muted_until IS NOT DISTINCT FROM #{monitor.mutedUntil}
               AND (last_evaluated IS NULL OR last_evaluated < #{startWall})
@@ -5100,13 +5303,7 @@ evaluateWithResults monitor startWall title total durationNs = do
         when (changed == 1) $ Monitors.recordEvaluationTx monitor.projectId monId startWall total status
         pure $ changed == 1
 
-  let reason :: Text
-      reason
-        | isRecovery = "recovery"
-        | statusChanged = "status_changed"
-        | missedInitial = "missed_initial"
-        | otherwise = "reminder"
-  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, shouldNotify, isMuted, reason)
+  Log.logInfo "Monitor notify decision" (monitor.id, title, status, total, intent /= Monitors.NoNotification, isMuted, intent, sustainedState)
   committed <-
     if status /= Monitors.MSNormal || prevStatus /= Monitors.MSNormal
       then
@@ -5115,15 +5312,18 @@ evaluateWithResults monitor startWall title total durationNs = do
           total
           status
           startWall
-          (if shouldNotify && not isMuted then Incidents.PublishIncident else Incidents.RefreshIncident)
+          delivery
           commitStatus
       else Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
   when committed
     $ tryStep "monitor-evaluation-telemetry"
-    $ insertSystemLog (Telemetry.writeTargetFor ctx.env Nothing) ctx.hasqlTimefusionUsesPgTypes otelLog{Telemetry.summary = generateSummary otelLog}
+    $ insertSystemLog ctx.timefusionWrite otelLog{Telemetry.summary = generateSummary otelLog}
   unless committed $ whenJustM (Monitors.queryMonitorById monId) \current ->
-    when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
-      $ evaluateWithResults current startWall title total durationNs
+    if current.evaluationGeneration /= monitor.evaluationGeneration
+      then Log.logAttention "Monitor reading discarded after reset" (monitor.id, monitor.evaluationGeneration, current.evaluationGeneration)
+      else
+        when (isNothing current.deletedAt && isNothing current.deactivatedAt && maybe True (< startWall) current.lastEvaluated)
+          $ evaluateWithResults current startWall title total durationNs
 
 
 -- | Feed a deterministic reading through the production monitor state machine.
@@ -5132,72 +5332,6 @@ evaluateWithResults monitor startWall title total durationNs = do
 evaluateQueryMonitorValue :: Monitors.QueryMonitor -> UTCTime -> Double -> ATBackgroundCtx ()
 evaluateQueryMonitorValue monitor at value =
   evaluateWithResults monitor at monitor.alertConfig.title value 0
-
-
--- | Determine monitor status with hysteresis support.
--- Args: triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery previousStatus value
--- For "above" (triggerLessThan=False): alert when value >= threshold, recover when value < recoveryThreshold
--- For "below" (triggerLessThan=True): alert when value <= threshold, recover when value > recoveryThreshold
---
--- Trigger tests (above direction):
--- >>> import "monoscope" BackgroundJobs qualified as BJ
--- >>> import "monoscope" Models.Apis.Monitors qualified as PM
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 150
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 99
--- MSNormal
---
--- Trigger tests (below direction):
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 100
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 50
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 101
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (above)
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 79
--- MSNormal
---
--- Hysteresis: stays alerting until recovery threshold crossed (below)
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 105
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 121
--- MSNormal
---
--- Warning threshold with hysteresis
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 75
--- MSWarning
--- >>> BJ.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 59
--- MSNormal
---
--- Edge case: recovery > threshold (above) - no hysteresis band
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 110
--- MSAlerting
--- >>> BJ.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 99
--- MSNormal
---
--- Edge case: recovery < threshold (below) - no hysteresis band
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 95
--- MSAlerting
--- >>> BJ.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 101
--- MSNormal
-monitorStatus :: Bool -> Maybe Double -> Double -> Maybe Double -> Maybe Double -> Monitors.MonitorStatus -> Double -> Monitors.MonitorStatus
-monitorStatus triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery prev value
-  | breached alertThreshold = Monitors.MSAlerting
-  | maybe False breached warnThreshold = Monitors.MSWarning
-  | otherwise = case prev of
-      Monitors.MSAlerting -> holdUnless (recovered alertRecovery alertThreshold)
-      Monitors.MSWarning -> holdUnless (recovered warnRecovery (fromMaybe alertThreshold warnThreshold))
-      Monitors.MSNormal -> Monitors.MSNormal
-  where
-    holdUnless r = if r then Monitors.MSNormal else prev
-    breached t = if triggerLessThan then t >= value else t <= value
-    recovered r t = if triggerLessThan then value > fromMaybe t r else value < fromMaybe t r
 
 
 -- ============================================================================
@@ -5264,6 +5398,10 @@ calculateLogPatternBaselines pid = do
 
 -- | Pure spike/drop detection for a single pattern.
 -- Uses a MAD floor of 1.0 so perfectly stable patterns (MAD=0) can still trigger.
+--
+-- >>> let run (m, mad, c) = fmap (\r -> (r.direction, r.zScore)) (detectSpikeOrDrop spikeZScoreThreshold spikeMinAbsoluteDelta m mad c)
+-- >>> map run [(100, 5, 200), (200, 5, 100), (100, 50, 110), (100, 1, 140), (100, 0, 200), (100, -1, 200), (100, 10, 181)]
+-- [Just (Spike,20.0),Just (Drop,-20.0),Nothing,Nothing,Just (Spike,100.0),Just (Spike,100.0),Just (Spike,8.1)]
 detectSpikeOrDrop :: Double -> Double -> Double -> Double -> Int64 -> Maybe Issues.SpikeResult
 detectSpikeOrDrop zThreshold minDelta mean mad currentCount
   | z > zThreshold && rate > mean + minDelta = Just $ Issues.SpikeResult rate mean effectiveMad z Issues.Spike
@@ -5276,6 +5414,10 @@ detectSpikeOrDrop zThreshold minDelta mean mad currentCount
 
 
 -- | True if the anomaly clears the direction-specific baseline volume floor.
+--
+-- >>> let mk d m = Issues.SpikeResult (m * 2) m 1 10 d
+-- >>> map (aboveVolumeFloor . uncurry mk) [(Issues.Spike, spikeMinBaselineRate - 1), (Issues.Spike, spikeMinBaselineRate), (Issues.Drop, dropMinBaselineRate - 1), (Issues.Drop, dropMinBaselineRate), (Issues.Spike, 1000), (Issues.Drop, 1000)]
+-- [False,True,False,True,True,False]
 aboveVolumeFloor :: Issues.SpikeResult -> Bool
 aboveVolumeFloor sr = case sr.direction of
   Issues.Spike -> sr.mean >= spikeMinBaselineRate
@@ -5285,8 +5427,13 @@ aboveVolumeFloor sr = case sr.direction of
 -- | Whitelist of log levels that can produce a rate-change issue. Case-insensitive.
 -- Nothing is explicitly rejected: a pattern with no level is not a reliable
 -- incident signal, and was the single biggest source of historical noise.
+--
+-- >>> all (isAlertableLogLevel . Just) ["ERROR", "error", "Warn", "warning", "FATAL", "critical"]
+-- True
+-- >>> any isAlertableLogLevel ([Just "INFO", Just "info", Just "DEBUG", Just "debug", Just "TRACE", Just "notice", Just "", Nothing] :: [Maybe Text])
+-- False
 isAlertableLogLevel :: Maybe Text -> Bool
-isAlertableLogLevel = maybe False ((`elem` ["ERROR", "WARN", "WARNING", "FATAL", "CRITICAL"]) . T.toUpper)
+isAlertableLogLevel = any ((>= SLWarn) . snd) . (Telemetry.parseSeverity =<<)
 
 
 -- | Detect log pattern volume spikes and create issues.
@@ -5347,18 +5494,22 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
     not <$> Issues.isSilenced pid lp.patternHash Issues.LogPatternRateChange scheduledTime
 
   projectM <- Projects.projectById pid
-  users <- Projects.usersByProjectId pid
+  volumes <- patternVolumes pid (map fst firesAllowed) scheduledTime
   issueIds <- forM firesAllowed \(lpRate, sr) -> do
     let dir = display sr.direction
     Log.logInfo ("Log pattern " <> dir <> " confirmed") (lpRate.patternId, lpRate.logPattern, sr.currentRate, sr.mean)
-    issue <- Issues.createLogPatternRateChangeIssue pid lpRate sr
-    Issues.insertIssue issue
+    fresh <- Issues.createLogPatternRateChangeIssue pid lpRate sr
+    -- One long-lived issue per pattern, so a recurring spike replies in its thread.
+    persisted <- Hasql.transaction TxS.ReadCommitted TxS.Write $ Issues.reopenOrInsertIssueTx scheduledTime fresh
+    let issue = (fresh :: Issues.Issue){Issues.id = persisted}
     whenJust projectM \project -> do
-      let issueUrl = projectUrl authCtx pid <> "/issues/" <> issue.id.toText
+      chartUrl <- patternVolumeChartUrl authCtx pid (Map.findWithDefault [] (lpRate.sourceField, lpRate.patternHash) volumes) sr.mean scheduledTime
+      let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
           changePct = if sr.mean > 0 then (sr.currentRate - sr.mean) / sr.mean * 100 else 0
-          alert = LogPatternRateChangeAlert{issueUrl, patternText = lpRate.logPattern, sampleMessage = Nothing, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError}
+          rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
+          alert = LogPatternRateChangeAlert rateChange
           (subj, html) = ET.logPatternRateChangeEmail project.title issueUrl lpRate.logPattern lpRate.logLevel lpRate.serviceName dir sr.currentRate sr.mean changePct
-      void $ notifyIssue issue project users Issues.issueNotifyDedupHours "log_pattern_rate_change" alert issueUrl subj html
+      void $ notifyIssue mempty issue project Issues.issueNotifyDedupHours "log_pattern_rate_change" alert (Mail.cardMessages $ Mail.rateChangeCard rateChange project.title) issueUrl subj html
     pure issue.id
 
   -- Clear the pending markers for anything we just fired; a new detection
@@ -5395,16 +5546,15 @@ processNewLogPatterns pid authCtx = do
         -- Filter out infrastructure noise; errors/exceptions/app logs still create issues
         let issueWorthy = V.fromList $ filter (\lp -> isIssueWorthy lp.logLevel lp.logPattern) newPatterns
         projectM <- Projects.projectById pid
-        users <- Projects.usersByProjectId pid
         results <- V.forM issueWorthy \lp -> do
           issue <- Issues.createLogPatternIssue pid lp
           Issues.insertIssue issue
           Log.logInfo "Created issue for new log pattern" (pid, lp.id, issue.id)
           whenJust projectM \project -> do
-            let issueUrl = projectUrl authCtx pid <> "/issues/" <> issue.id.toText
+            let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
                 (subj, html) = ET.logPatternEmail project.title alert
-            void $ notifyIssue issue project users newPatternCooldownHours "log_pattern" (LogPatternAlert alert) issueUrl subj html
+            void $ notifyIssue mempty issue project newPatternCooldownHours "log_pattern" (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl subj html
           pure issue.id
         unless (V.null results) $ enqueueJobs authCtx [EnhanceIssuesWithLLM pid results]
 
@@ -5412,10 +5562,16 @@ processNewLogPatterns pid authCtx = do
 -- | Should a new log pattern create an issue? An alertable level (the same gate the
 -- rate-change path applies, so the two can't drift again) or an error status code.
 -- Everything else is acknowledged but no issue created.
+--
+-- >>> let levels = [Just "ERROR", Just "error", Just "Warn", Just "warning", Just "FATAL", Just "critical", Just "INFO", Just "debug", Just "", Nothing]
+-- >>> map (`isIssueWorthy` "plain message") levels == map isAlertableLogLevel levels
+-- True
+-- >>> map (isIssueWorthy Nothing) ["status_code;badge-5xx", "status_code;badge-4xx", "status;badge-error⇒ERROR", "user logged in"]
+-- [True,True,True,False]
 isIssueWorthy :: Maybe Text -> Text -> Bool
 isIssueWorthy logLevel logPattern =
   isAlertableLogLevel logLevel
-    || any (`T.isInfixOf` logPattern) ["status;badge-error⇒ERROR", "status_code;badge-4xx", "status_code;badge-5xx"]
+    || LogPatterns.patternHasErrorStatus logPattern
 
 
 -- | Prune acknowledged patterns not seen in 30 days, auto-acknowledge stale 'new' patterns,
@@ -5474,7 +5630,7 @@ detectErrorSpikes pid = do
             unless alreadyEscalating do
               void $ ErrorPatterns.updateErrorPatternState errRate.errorId ErrorPatterns.ESEscalating now
               woken <- Issues.wakeOnEscalation pid errRate.hash
-              forM_ woken \iid -> Issues.logIssueActivity iid Issues.IEEscalated Nothing Nothing
+              forM_ woken \iid -> Issues.logIssueActivity pid iid Issues.IEEscalated Nothing Nothing
               issue <- Issues.createErrorSpikeIssue pid errRate spike.currentRate mean spike.zScore
               Issues.insertIssue issue
               ctx <- ask @Config.AuthContext
@@ -5659,7 +5815,7 @@ errorGroupMinMembers = 2
 -- False
 errorGroupEvidenceMet :: Int64 -> Int64 -> Int64 -> Bool -> Bool
 errorGroupEvidenceMet confirmations firstCount nowCount survivedRefute =
-  confirmations >= 2 && survivedRefute && firstCount > 0 && nowCount >= firstCount
+  groupEvidenceStable confirmations firstCount nowCount && survivedRefute
 
 
 -- | Review error groups by shape, refute the proposals, and merge what survives.
@@ -5707,44 +5863,37 @@ reviewErrorGroups pid = do
                 -- happens only inside hashing. This is a vendor call, so the
                 -- substitution has to be made here, explicitly, before the text leaves.
                 pure (gkey, mhash, g, ordNub $ map EF.normalizeMessage $ Map.elems texts)
-              reply <- ELLM.callLLM ctx.config.openaiSmallModel (PatternMerge.buildErrorGroupReviewPrompt [(k, g.errorType, msgs) | (k, _, g, msgs) <- members]) ctx.config.openaiApiKey
-              case reply of
-                Left err -> Log.logAttention "Error group review: LLM call failed" (pid, err)
-                Right txt -> do
-                  -- One pass, verdict and shape together — as the endpoint sibling does.
-                  let verdicts = HM.fromList [(k, (v, sh)) | (k, v, sh) <- PatternMerge.parseGroupReview txt]
-                      rows =
-                        [ (gkey, mhash, g.memberCount, display v, sh)
-                        | (gkey, mhash, g, _) <- members
-                        , Just (v, sh) <- [HM.lookup gkey verdicts]
-                        ]
-                  PatternMergeDB.recordErrorGroupReviews pid rows
-                  -- Refute only what was proposed as one bug. Asking about the
-                  -- "routes" verdicts would spend a call to be told what we already
-                  -- decided to do, which is nothing.
-                  let proposed = [(gkey, g, msgs) | (gkey, _, g, msgs) <- members, (fst <$> HM.lookup gkey verdicts) == Just PatternMerge.Param]
-                  unless (null proposed) $ refuteErrorGroups pid ctx proposed
-                  Log.logInfo
-                    "Error group review complete"
-                    ("project_id", pid.toText, "examined", length groups, "asked", length members, "answered", length rows, "proposed_merges", length proposed)
+              whenJustM (askGroupVerdicts pid "Error group review: LLM call failed" (Drain.buildErrorGroupReviewPrompt [(k, g.errorType, msgs) | (k, _, g, msgs) <- members])) \verdicts -> do
+                -- One pass, verdict and shape together — as the endpoint sibling does.
+                let rows =
+                      [ (gkey, mhash, g.memberCount, display v, sh)
+                      | (gkey, mhash, g, _) <- members
+                      , Just (v, sh) <- [HM.lookup gkey verdicts]
+                      ]
+                PatternMergeDB.recordErrorGroupReviews pid rows
+                -- Refute only what was proposed as one bug. Asking about the
+                -- "routes" verdicts would spend a call to be told what we already
+                -- decided to do, which is nothing.
+                let proposed = [(gkey, g, msgs) | (gkey, _, g, msgs) <- members, (fst <$> HM.lookup gkey verdicts) == Just Drain.Param]
+                unless (null proposed) $ refuteErrorGroups pid proposed
+                Log.logInfo
+                  "Error group review complete"
+                  ("project_id", pid.toText, "examined", length groups, "asked", length members, "answered", length rows, "proposed_merges", length proposed)
       when ctx.config.enableErrorGroupAutoApply $ tryStep "errorGroupApply" $ applyConfirmedErrorGroups pid
       recheckQuarantinedErrorMerges pid
 
 
 -- | Second pass: assert each proposed merge and ask for the fault.
-refuteErrorGroups :: Projects.ProjectId -> Config.AuthContext -> [(Text, PatternMergeDB.ErrorShapeGroup, [Text])] -> ATBackgroundCtx ()
-refuteErrorGroups pid ctx proposed = do
-  reply <- ELLM.callLLM ctx.config.openaiSmallModel (PatternMerge.buildErrorMergeChallengePrompt [(k, g.errorType, msgs) | (k, g, msgs) <- proposed]) ctx.config.openaiApiKey
-  case reply of
-    -- No refutation is not a survived refutation. A failed call leaves the proposals
-    -- unrefuted, which 'errorGroupEvidenceMet' reads as "not eligible" — the whole
-    -- point of storing the two facts separately.
-    Left err -> Log.logAttention "Error merge refutation: LLM call failed, proposals stay ineligible" (pid, err)
-    Right txt -> do
-      let answered = PatternMerge.parseGroupReview txt
-          asked = [k | (k, _, _) <- proposed]
-          refuted = [k | (k, v, _) <- answered, v /= PatternMerge.Param, k `elem` asked]
-          survived = [k | (k, v, _) <- answered, v == PatternMerge.Param, k `elem` asked]
+-- No refutation is not a survived refutation: a failed call leaves proposals
+-- unrefuted, which 'errorGroupEvidenceMet' reads as ineligible.
+refuteErrorGroups :: Projects.ProjectId -> [(Text, PatternMergeDB.ErrorShapeGroup, [Text])] -> ATBackgroundCtx ()
+refuteErrorGroups pid proposed =
+  whenJustM
+    (askGroupVerdicts pid "Error merge refutation: LLM call failed, proposals stay ineligible" (Drain.buildErrorMergeChallengePrompt [(k, g.errorType, msgs) | (k, g, msgs) <- proposed]))
+    \verdicts -> do
+      let asked = [k | (k, _, _) <- proposed]
+          answered = [(k, v) | k <- asked, Just (v, _) <- [HM.lookup k verdicts]]
+          (survived, refuted) = bimap (map fst) (map fst) $ partition ((== Drain.Param) . snd) answered
       PatternMergeDB.markErrorGroupRefuted pid survived True
       PatternMergeDB.markErrorGroupRefuted pid refuted False
       Log.logInfo
@@ -5762,7 +5911,7 @@ applyConfirmedErrorGroups pid = do
         [ (r.groupKey, g)
         | r <- reviews
         , isNothing r.appliedAt
-        , r.verdict == display PatternMerge.Param
+        , r.verdict == display Drain.Param
         , errorGroupEvidenceMet r.confirmations r.firstMemberCount r.memberCount r.survivedRefute
         , Just g <- [HM.lookup r.groupKey byKey]
         ]
@@ -5774,7 +5923,7 @@ applyConfirmedErrorGroups pid = do
       -- message on every pass; this one never asks the model anything.
       texts <- PatternMergeDB.fetchPatternTexts (V.toList g.memberIds)
       let canonText = fromMaybe "" $ Map.lookup canonical texts
-          mergeable = V.filter (\m -> maybe False (PatternMerge.errorCanMerge canonText) (Map.lookup m texts)) rest
+          mergeable = V.filter (\m -> maybe False (Drain.errorCanMerge canonText) (Map.lookup m texts)) rest
       if V.null mergeable
         then Log.logAttention "Error group cleared review but no member passed errorCanMerge, not merging" ("project_id", pid.toText, "group", gkey)
         else do
@@ -5793,22 +5942,18 @@ applyConfirmedErrorGroups pid = do
 -- restores @canonical_id = NULL@ and sets @merge_override@, so a group the model has
 -- both merged and disowned stops being re-litigated every pass.
 recheckQuarantinedErrorMerges :: Projects.ProjectId -> ATBackgroundCtx ()
-recheckQuarantinedErrorMerges pid = do
-  ctx <- ask @Config.AuthContext
-  when (ctx.config.enableErrorGroupAutoApply && not (T.null ctx.config.openaiApiKey)) $ tryStep "errorMergeRecheck" do
-    pending <- PatternMergeDB.getQuarantinedErrorMerges pid
-    unless (null pending) do
-      reply <- ELLM.callLLM ctx.config.openaiSmallModel (PatternMerge.buildErrorMergeChallengePrompt [(k, et, ordNub $ map EF.normalizeMessage $ V.toList msgs) | (k, et, msgs, _) <- pending]) ctx.config.openaiApiKey
-      case reply of
-        Left err -> Log.logAttention "Error quarantine re-check: LLM call failed, merges stay quarantined" (pid, err)
-        Right txt -> do
-          let refuted = [k | (k, v, _) <- PatternMerge.parseGroupReview txt, v /= PatternMerge.Param]
-          forM_ [(k, cids) | (k, _, _, cids) <- pending, k `elem` refuted] \(gkey, cids) -> do
-            restored <- PatternMergeDB.revertErrorGroupApply pid gkey cids
-            Log.logAttention
-              "Reverted an error merge the quarantine re-check refuted"
-              ("project_id", pid.toText, "group", gkey, "patterns_restored", restored)
-          Log.logInfo "Error quarantine re-check complete" ("project_id", pid.toText, "challenged", length pending, "reverted", length refuted)
+recheckQuarantinedErrorMerges =
+  recheckQuarantine
+    QuarantineSpec
+      { enabled = (.enableErrorGroupAutoApply)
+      , step = "errorMergeRecheck"
+      , prefix = "Error quarantine re-check"
+      , fetch = PatternMergeDB.getQuarantinedErrorMerges
+      , key = \(k, _, _, _) -> k
+      , prompt = \pending -> Drain.buildErrorMergeChallengePrompt [(k, et, ordNub $ map EF.normalizeMessage $ V.toList msgs) | (k, et, msgs, _) <- pending]
+      , revert = \pid (k, _, _, cids) -> PatternMergeDB.revertErrorGroupApply pid k cids
+      , restoredField = "patterns_restored"
+      }
 
 
 -- | Would this mask merge two shapes that are currently distinct?

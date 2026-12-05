@@ -7,6 +7,7 @@ module Pkg.Parser.Stats (
   ArithOp (..),
   ScalarExpr (..),
   Section (..),
+  rowFiltersOnly,
   SummarizeByClause (..),
   ByClauseItem (..),
   BinFunction (..),
@@ -61,6 +62,8 @@ module Pkg.Parser.Stats (
   seriesSourceSQL,
   seriesBinsSQL,
   seriesBinnable,
+  primaryAlertAggs,
+  aggForAlert,
 ) where
 
 import Control.Lens (Traversal', allOf, foldMapOf, notNullOf, over, set, view)
@@ -73,7 +76,7 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (Display, display, displayBuilder, displayPrec)
 import Pkg.Deriving (WrappedEnumSC (..))
-import Pkg.Parser.Expr (CmpOp (..), Expr (..), FieldKey (..), Parser, Subject (..), ToQueryText (..), Values (..), arrayColumns, defaultBinWidth, knownFieldRoot, kqlTimespanToTimeBucket, metricsFieldUniverse, otelFieldUniverse, pExpr, pSubject, pValues, searchExpr, suggestFieldRoot, unsupportedTimespan)
+import Pkg.Parser.Expr (CmpOp (..), Expr (..), FieldKey (..), Parser, Subject (..), ToQueryText (..), Values (..), arrayColumns, defaultBinWidth, flattenedMetricsAttributes, knownFieldRoot, kqlTimespanToTimeBucket, metricsFieldUniverse, otelFieldUniverse, pExpr, pSubject, pValues, searchExpr, suggestFieldRoot, unsupportedTimespan)
 import Relude hiding (GT, LT, Last, Sum, many, some)
 import Text.Megaparsec
 import Text.Megaparsec.Char (alphaNumChar, char, digitChar, hspace, space, string)
@@ -142,7 +145,7 @@ arithOpText = \case Mul -> " * "; Div -> " / "; Add -> " + "; Sub -> " - "
 instance Display ScalarExpr where
   displayPrec p (SVal v) = displayPrec p v
   displayPrec _ (SAgg agg) = displayBuilder $ aggToSqlNoAlias agg
-  displayPrec _ (SArith l Div r) = displayBuilder $ "COALESCE((" <> display l <> " / NULLIF(" <> display r <> ", 0)), 0)"
+  displayPrec _ (SArith l Div r) = displayBuilder $ "(" <> display l <> " / NULLIF(" <> display r <> ", 0))"
   displayPrec _ (SArith l op r) = displayBuilder $ "(" <> display l <> arithOpText op <> display r <> ")"
 
 
@@ -193,7 +196,8 @@ aggToSqlNoAlias (Median sub _) = simpleAggSQL "median" sub
 aggToSqlNoAlias (Stdev sub _) = simpleAggSQL "stdev" sub
 aggToSqlNoAlias (Range sub _) = "(max((" <> display sub <> ")::float) - min((" <> display sub <> ")::float))"
 -- A CASE, not FILTER (WHERE …): TimeFusion fails to plan a FILTER over a variant @->>@.
-aggToSqlNoAlias (Series fn sub predM _) = "COALESCE(sum(" <> maybe id (\p c -> "CASE WHEN " <> display p <> " THEN " <> c <> " END") predM (seriesCol fn sub) <> "), 0)::float"
+-- No COALESCE: a bin no series contributes to is no data, not a measured 0.
+aggToSqlNoAlias (Series fn sub predM _) = "sum(" <> maybe id (\p c -> "CASE WHEN " <> display p <> " THEN " <> c <> " END") predM (seriesCol fn sub) <> ")::float"
 aggToSqlNoAlias (P50 sub _) = percentileSQL 0.50 (display sub)
 aggToSqlNoAlias (P75 sub _) = percentileSQL 0.75 (display sub)
 aggToSqlNoAlias (P90 sub _) = percentileSQL 0.90 (display sub)
@@ -212,6 +216,45 @@ aggToSqlNoAlias (ToInt val _) = "(" <> display val <> ")::integer"
 aggToSqlNoAlias (ToString val _) = "(" <> display val <> ")::text"
 aggToSqlNoAlias (Plain sub _) = display sub
 aggToSqlNoAlias (ArithExpr expr _) = "(" <> display expr <> ")::float"
+
+
+-- | SQL expression for an aggregate inside a monitor alert query (no alias).
+-- Multi-quantile @percentiles(x, p1, ..., pk)@ evaluates the extreme quantile
+-- in the alert's trigger direction (max for above-threshold, min for below)
+-- instead of silently collapsing to the first quantile.
+--
+-- >>> let p = Percentiles (SubjectExpr (Subject "duration" "duration" []) Nothing) [50, 95, 99] Nothing
+-- >>> (aggForAlert False p == percentileSQL 0.99 "duration", aggForAlert True p == percentileSQL 0.5 "duration")
+-- (True,True)
+aggForAlert :: Bool -> AggFunction -> Text
+aggForAlert alertBelow = \case
+  Percentiles subExpr (p : ps) _ ->
+    percentileSQL (foldl' (bool max min alertBelow) p ps / 100.0) (subjectExprToSQL subExpr)
+  agg -> aggToSqlNoAlias agg
+
+
+-- | Primary measures for a monitor alert query: drops raw helper aggregates
+-- that were inlined into a post-summarize @extend@ (e.g. @hits@ and @total@
+-- when @extend hit_pct = 100.0 * hits / total@ is present), so @GREATEST(...)@
+-- evaluates @hit_pct@ rather than raw counts against a percentage threshold.
+--
+-- >>> let Right secs = parseQueryToAST "metrics | summarize hits = count(), total = sum(value) | extend hit_pct = 100.0 * hits / total"
+-- >>> [map aggName (primaryAlertAggs aggs) | SummarizeCommand aggs _ <- secs]
+-- [["hit_pct"]]
+-- >>> let Right secs2 = parseQueryToAST "metrics | summarize hits = count(), total = sum(value) | extend hit_pct = round(100.0 * hits / total, 2)"
+-- >>> [map aggName (primaryAlertAggs aggs) | SummarizeCommand aggs _ <- secs2]
+-- [["hit_pct"]]
+primaryAlertAggs :: [AggFunction] -> [AggFunction]
+primaryAlertAggs aggs = case filter (\a -> aggToSqlNoAlias a `S.notMember` helpers) aggs of
+  [] -> aggs
+  ps -> ps
+  where
+    helpers = S.fromList [aggToSqlNoAlias h | a <- aggs, h <- inlinedSubAggs a]
+    inlinedSubAggs = foldMapOf aggScalars go
+    go = \case
+      SAgg a -> a : inlinedSubAggs a
+      SArith l _ r -> go l <> go r
+      SVal _ -> []
 
 
 data AggFunction
@@ -386,15 +429,14 @@ seriesSourceSQL bucketM binSecondsM table innerWhere inRange (ordNub -> leaves) 
 -- @last@, which a max cannot answer.
 --
 -- >>> let Right a = parse aggFunctionParser "" "rate(value)"
--- >>> seriesBinsSQL True "time_bucket('5 minutes', timestamp)" "time_bucket('30 minutes', timestamp)" 1800 ["metric_name"] "otel_metrics" "w" "aw" (seriesLeaves a)
+-- >>> seriesBinsSQL "time_bucket('5 minutes', timestamp)" "time_bucket('30 minutes', timestamp)" 1800 ["metric_name"] "otel_metrics" "w" "aw" (seriesLeaves a)
 -- Just "(SELECT *, (CASE WHEN aggregation_temporality = 'DELTA' THEN __sum_value WHEN __prev_value IS NULL THEN NULL WHEN __first_value < __prev_value THEN __max_value ELSE __max_value - __prev_value END) / GREATEST(1800.0, SUM(CAST(extract(epoch from timestamp) AS DOUBLE PRECISION) - CAST(extract(epoch from __prev_ts) AS DOUBLE PRECISION)) OVER (PARTITION BY series_id, time_bucket('30 minutes', timestamp))) AS __rate_value FROM (SELECT *, __last_ts AS timestamp, LAG(__last_ts) OVER (PARTITION BY series_id ORDER BY __last_ts) AS __prev_ts, LAG(__max_value) OVER (PARTITION BY series_id ORDER BY __last_ts) AS __prev_value FROM (SELECT series_id, aggregation_temporality, metric_name, max(timestamp) AS __last_ts, max(value) AS __max_value, first_value(value ORDER BY timestamp) AS __first_value, sum(value) AS __sum_value FROM otel_metrics WHERE w GROUP BY time_bucket('5 minutes', timestamp), series_id, aggregation_temporality, metric_name) AS __series_cells) AS __series_points) AS otel_metrics"
--- >>> let attrs pg = snd . T.breakOn "AS __series_cells" <$> seriesBinsSQL pg "c" "b" 60 ["attributes->'k8s'->>'pod'", "metric_name"] "otel_metrics" "w" "aw" (seriesLeaves a)
--- >>> attrs False
--- Just "AS __series_cells JOIN (SELECT series_id, (array_agg(attributes))[1] AS attributes FROM (SELECT series_id, attributes FROM otel_metrics WHERE aw GROUP BY series_id, attributes) AS __attrs GROUP BY series_id) AS __series_attrs USING (series_id)) AS __series_points) AS otel_metrics"
--- >>> [isJust $ seriesBinsSQL True "c" "b" 60 [col] "otel_metrics" "w" "aw" (seriesLeaves a) | col <- ["variant_to_json(attributes)->>'t'", "resource->>'t'", "COALESCE(attributes->>'t', 'x')"]]
+-- >>> snd . T.breakOn "AS __series_cells" <$> seriesBinsSQL "c" "b" 60 ["attributes->'k8s'->>'pod'", "metric_name"] "otel_metrics" "w" "aw" (seriesLeaves a)
+-- Just "AS __series_cells JOIN (SELECT series_id, first_value(attributes) AS attributes FROM (SELECT series_id, attributes FROM otel_metrics WHERE aw GROUP BY series_id, attributes) AS __attrs GROUP BY series_id) AS __series_attrs USING (series_id)) AS __series_points) AS otel_metrics"
+-- >>> [isJust $ seriesBinsSQL "c" "b" 60 [col] "otel_metrics" "w" "aw" (seriesLeaves a) | col <- ["variant_to_json(attributes)->>'t'", "resource->>'t'", "COALESCE(attributes->>'t', 'x')"]]
 -- [True,False,False]
-seriesBinsSQL :: Bool -> Text -> Text -> Double -> [Text] -> Text -> Text -> Text -> [(SeriesFn, Subject)] -> Maybe Text
-seriesBinsSQL timefusion cell bucket binSeconds groupCols table innerWhere attrsWhere (ordNub -> leaves) = do
+seriesBinsSQL :: Text -> Text -> Double -> [Text] -> Text -> Text -> Text -> [(SeriesFn, Subject)] -> Maybe Text
+seriesBinsSQL cell bucket binSeconds groupCols table innerWhere attrsWhere (ordNub -> leaves) = do
   guard $ not (null leaves) && all (T.all (\c -> isAlphaNum c || c == '_')) plainCols
   contributions <- traverse contribution leaves
   pure $ "(SELECT *, " <> T.intercalate ", " contributions <> " FROM (SELECT *, __last_ts AS timestamp, " <> T.intercalate ", " lags <> " FROM (SELECT " <> T.intercalate ", " (keys <> ["max(timestamp) AS __last_ts"] <> concatMap states subjects) <> " FROM " <> table <> " WHERE " <> innerWhere <> " GROUP BY " <> T.intercalate ", " (cell : keys) <> ") AS __series_cells" <> memptyIfTrue (null attrCols) attrsJoin <> ") AS __series_points) AS " <> table
@@ -403,9 +445,9 @@ seriesBinsSQL timefusion cell bucket binSeconds groupCols table innerWhere attrs
     (attrCols, plainCols) = partition attributePath groupCols
     keys = ordNub $ ["series_id", "aggregation_temporality"] <> plainCols
     -- Grouped by attributes first: TimeFusion's tier holds them as a dimension.
-    attrsJoin = " JOIN (SELECT series_id, " <> (if timefusion then "first_value(attributes)" else "(array_agg(attributes))[1]") <> " AS attributes FROM (SELECT series_id, attributes FROM " <> table <> " WHERE " <> attrsWhere <> " GROUP BY series_id, attributes) AS __attrs GROUP BY series_id) AS __series_attrs USING (series_id)"
+    attrsJoin = " JOIN (SELECT series_id, " <> "first_value(attributes)" <> " AS attributes FROM (SELECT series_id, attributes FROM " <> table <> " WHERE " <> attrsWhere <> " GROUP BY series_id, attributes) AS __attrs GROUP BY series_id) AS __series_attrs USING (series_id)"
     col = seriesStateCol
-    firstOf v = if timefusion then "first_value(" <> v <> " ORDER BY timestamp)" else "(array_agg(" <> v <> " ORDER BY timestamp))[1]"
+    firstOf v = "first_value(" <> v <> " ORDER BY timestamp)"
     states s = let v = display s in ["max(" <> v <> ") AS " <> col "max" s, firstOf v <> " AS " <> col "first" s, "sum(" <> v <> ") AS " <> col "sum" s]
     lagOf c = "LAG(" <> c <> ") OVER (PARTITION BY series_id ORDER BY __last_ts)"
     lags = (lagOf "__last_ts" <> " AS __prev_ts") : [lagOf (col "max" s) <> " AS " <> col "prev" s | s <- subjects]
@@ -475,13 +517,12 @@ data Sources = SSpans | SMetrics
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
--- | TimeFusion-only lowerings, keyed on the same flag; with it off the AST is untouched, so
--- Postgres SQL is byte-identical. Metrics: JSON columns are variants, so wrap them in
+-- | TimeFusion lowerings. Metrics: JSON columns are variants, so wrap them in
 -- @variant_to_json@ before the JSON-path operators. Any source: a bare-wildcard equality on
 -- a native array column ('arrayColumns') becomes @array_has@, ~2.3x faster than the jsonpath
 -- form. Equality only — @!=@ / @in@ / regex quantify differently over the elements.
 --
--- >>> let tf = fmap (rewriteSectionsForSource True Nothing) . parseQueryToAST
+-- >>> let tf = fmap (rewriteSectionsForSource Nothing) . parseQueryToAST
 -- >>> tf "hashes[*] == \"x\""
 -- Right [Search (ArrayHas "hashes" "x")]
 --
@@ -489,20 +530,26 @@ data Sources = SSpans | SMetrics
 --
 -- >>> all (\q -> isRight (parseQueryToAST q) && tf q == parseQueryToAST q) ["hashes[*] != \"x\"", "hashes[*] in (\"x\")", "hashes[*].k == \"x\"", "events[*] == \"x\"", "hashes[*] == 1"]
 -- True
--- >>> fmap (rewriteSectionsForSource False Nothing) (parseQueryToAST "hashes[*]==\"x\"")
--- Right [Search (Cmp Eq (Subject "hashes[*]" "hashes" [ArrayWildcard ""]) (Str "x"))]
-rewriteSectionsForSource :: Bool -> Maybe Sources -> [Section] -> [Section]
-rewriteSectionsForSource False _ = id
-rewriteSectionsForSource True src =
-  runIdentity . traverseAst (Identity . subject) \case
-    Cmp Eq (Subject _ col [ArrayWildcard ""]) (Str v) | S.member col arrayColumns -> ArrayHas col v
-    e -> e
+--
+-- A metrics subject with no flattened column of its own on @otel_metrics@ reads the JSON
+-- column: it used to borrow the spans column name (@attributes___db___namespace@), which
+-- @otel_metrics@ does not have.
+--
+-- >>> let metrics = fmap (rewriteSectionsForSource (Just SMetrics)) . parseQueryToAST
+-- >>> map (fmap (fmap display . (\case [Search (Cmp _ s _)] -> Just s; _ -> Nothing)) . metrics) ["attributes.db.namespace == \"x\"", "attributes.db.system.name == \"x\"", "resource.host.name == \"x\""]
+-- [Right (Just "variant_to_json(attributes)->'db'->>'namespace'"),Right (Just "attributes___db___system___name"),Right (Just "resource___host___name")]
+rewriteSectionsForSource :: Maybe Sources -> [Section] -> [Section]
+rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) arrays
   where
+    arrays = \case
+      Cmp Eq (Subject _ col [ArrayWildcard ""]) (Str v) | S.member col arrayColumns -> ArrayHas col v
+      e -> e
     subject = case src of
       Just SMetrics -> \case
-        Subject entire "attributes" keys -> Subject entire "variant_to_json(attributes)" keys
-        Subject entire "resource" keys -> Subject entire "variant_to_json(resource)" keys
-        s -> s
+        s@(Subject entire root keys)
+          | entire `S.member` flattenedMetricsAttributes -> Subject entire (T.replace "." "___" entire) []
+          | root `elem` ["attributes", "resource"] -> Subject entire ("variant_to_json(" <> root <> ")") keys
+          | otherwise -> s
       Just SSpans -> id
       Nothing -> id
 
@@ -887,8 +934,20 @@ aggFunctionParser =
        , try pToFloat
        , try pToInt
        , try pToString
+       , try pLogBin
        , withoutAlias $ Plain <$> pSubject
        ]
+
+
+-- | A heatmap bucket, usable wherever a computed column is: @extend b = log_bin(duration)@ or
+-- @summarize count() by bin_auto(timestamp), log_bin(duration)@.
+--
+-- >>> display <$> parse pLogBin "" "log_bin(duration)"
+-- Right "(power(10, floor(log10(greatest((duration)::float, 1)) * 4) / 4))::float AS arith_"
+-- >>> toQText <$> parse pLogBin "" "log_bin(duration)"
+-- Right "log_bin(duration)"
+pLogBin :: Parser AggFunction
+pLogBin = withoutAlias $ ArithExpr . SVal <$> (lookAhead (string "log_bin(") *> pValues)
 
 
 -- | Convert AggFunction to KQL syntax (NOT SQL - use Display for SQL)
@@ -1021,6 +1080,24 @@ data Section
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
+-- | These sections select rows without changing their shape, order or cardinality
+-- beyond filtering. They may precede independently queried time buckets.
+--
+-- >>> map (fmap rowFiltersOnly . parseQueryToAST) ["", "\"error\" | where kind == 'log'", "summarize count()", "sort by timestamp asc", "take 1"]
+-- [Right True,Right True,Right False,Right False,Right False]
+rowFiltersOnly :: [Section] -> Bool
+rowFiltersOnly = all \case
+  Search _ -> True
+  WhereClause _ -> True
+  Source _ -> True
+  SummarizeCommand _ _ -> False
+  ExtendCommand _ -> False
+  ProjectCommand _ -> False
+  SortCommand _ -> False
+  TakeCommand _ -> False
+  HavingClause _ -> False
+
+
 -- | Parse a bin function call like 'bin(timestamp, 60)' or 'bin_auto(timestamp)'
 --
 -- >>> parse pBinFunction "" "bin(timestamp, 60)"
@@ -1076,7 +1153,7 @@ pSummarizeByClause = SummarizeByClause <$> (string "by" *> space *> pByClauseIte
     -- Order matters: bin functions, then actual scalar functions (with parens), then plain subjects
     pByClauseItem = choice @[] [try (ByBinFunc <$> pBinFunction), try (ByScalarFunc <$> pScalarFuncOnly), BySubject <$> pSubject]
     -- Scalar-only parsers for by clause (not aggregations like sum/count/avg)
-    pScalarFuncOnly = choice @[] [try pCoalesce, try pStrcat, try pIff, try pCase, try pRound, try pToFloat, try pToInt, try pToString]
+    pScalarFuncOnly = choice @[] [try pCoalesce, try pStrcat, try pIff, try pCase, try pRound, try pToFloat, try pToInt, try pToString, try pLogBin]
 
 
 instance ToQueryText SummarizeByClause where
@@ -1154,12 +1231,18 @@ pExtendSection = pColumnCommand "extend" ExtendCommand
 
 
 -- | Parser for 'project' command - select specific columns
--- Microsoft KQL: project ColumnName = Expression [, ...]
+-- Microsoft KQL: project [ColumnName =] Expression [, ...]; a bare column keeps its own name.
 --
 -- >>> parse pProjectSection "" "project service = resource.service.name, count = count()"
 -- Right (ProjectCommand [("service",Plain (Subject "resource.service.name" "resource" [FieldKey "service",FieldKey "name"]) (Just "service")),("count",Count (Subject "*" "*" []) (Just "count"))])
+-- >>> parse pProjectSection "" "project timestamp, resource.service.name"
+-- Right (ProjectCommand [("timestamp",Plain (Subject "timestamp" "timestamp" []) (Just "timestamp")),("resource_service_name",Plain (Subject "resource.service.name" "resource" [FieldKey "service",FieldKey "name"]) (Just "resource_service_name"))])
 pProjectSection :: Parser Section
-pProjectSection = pColumnCommand "project" ProjectCommand
+pProjectSection = string "project" *> space *> (ProjectCommand <$> (pNamedExpr <|> bare) `sepBy1` comma)
+  where
+    bare = do
+      name <- sanitizeAlias . toText <$> lookAhead (some (alphaNumChar <|> oneOf ("_." :: String)))
+      (name,) . set (typed @(Maybe Text)) (Just name) <$> pAggArith
 
 
 -- | Parse a named aggregation like 'TotalCount = count()'
@@ -1503,6 +1586,11 @@ data QueryError = QueryError {message :: Text, column :: Int, width :: Int, hint
 -- >>> isLeft (parseQueryDiagnosed Nothing "| summarize count(*) by bin(timestamp, 30sec)")
 -- True
 --
+-- A second summarize is rejected at its own token; the compiler would merge both into one level:
+--
+-- >>> parseQueryDiagnosed Nothing "summarize max(duration) by bin(timestamp, 1m) | summarize min(max_duration)"
+-- Left (QueryError {message = "A query can have only one summarize", column = 49, width = 9, hint = Just "Put every aggregation in one summarize, e.g. summarize max(duration), min(duration) by bin_auto(timestamp)"})
+--
 -- >>> parseQueryDiagnosed Nothing "attribute contains \"x\""
 -- Left (QueryError {message = "Unknown field \"attribute\"", column = 1, width = 9, hint = Just "Did you mean \"attributes\"?"})
 -- >>> (.column) <$> either Just (const Nothing) (parseQueryDiagnosed Nothing "kind == \"a\" and attribut contains \"x\"")
@@ -1515,6 +1603,9 @@ parseQueryDiagnosed srcM (T.strip -> q) = do
   let at (tok, msg, hint) = let before = fst (T.breakOn tok q) in QueryError{message = msg, column = T.length before + 1, width = T.length tok, hint}
       noHint (tok, msg) = (tok, msg, Nothing)
   let sourced = maybe ast ((: ast) . Source) srcM
+  -- One SQL level aggregates once, so a second summarize can't read the first one's output.
+  whenJust (guard (length [() | SummarizeCommand{} <- ast] > 1) *> (fst <$> T.breakOnAll "summarize" q !!? 1)) \before ->
+    Left QueryError{message = "A query can have only one summarize", column = T.length before + 1, width = 9, hint = Just "Put every aggregation in one summarize, e.g. summarize max(duration), min(duration) by bin_auto(timestamp)"}
   first at $ maybeToLeft ast (unknownField sourced <|> noHint <$> (badTimespan ast <|> seriesOffMetrics sourced))
 
 
@@ -1583,6 +1674,16 @@ renderParseError q bundle =
 -- >>> parseQueryToAST "summarize count() by attribut"
 -- Left "Unknown field \"attribut\". Did you mean \"attributes\"?"
 --
+-- @project x = x@ passes @x@ through rather than defining it, so @x@ must still be a
+-- column; exempting it shipped @No field named span_id@ to TimeFusion:
+--
+-- >>> map (first (.message) . parseQueryDiagnosed Nothing) ["| project span_id = span_id", "message contains \"x\" | project message = message"]
+-- [Left "Unknown field \"span_id\"",Left "Unknown field \"message\""]
+-- >>> isRight (parseQueryToAST "| project body = body, trace_id = trace_id | take 5")
+-- True
+-- >>> isRight (parseQueryToAST "| extend slow = duration | project slow = slow")
+-- True
+--
 -- A numeric argument is a literal, not a field:
 -- >>> isRight (parseQueryToAST "summarize countif(coalesce(attributes.http.response.status_code, 0) >= 500)")
 -- True
@@ -1600,8 +1701,13 @@ unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
     -- A number written as a scalar argument (`coalesce(status_code, 0)`) parses
     -- as a subject but names no field; it reaches SQL as the literal it is.
     isNumericLiteral t = not (T.null t) && T.all (\c -> isDigit c || c == '.') t
+    dropPassThrough = \case
+      ProjectCommand kvs -> ProjectCommand (filter (not . passThrough) kvs)
+      ExtendCommand kvs -> ExtendCommand (filter (not . passThrough) kvs)
+      s -> s
+    passThrough (name, agg) = case agg of Plain (Subject entire _ _) _ -> name == entire; _ -> False
     check (Subject entire root _)
-      | isNumericLiteral root || knownFieldRoot fieldUniverse root || root `elem` definedNames sections = Nothing
+      | isNumericLiteral root || knownFieldRoot fieldUniverse root || root `elem` definedNames (map dropPassThrough sections) = Nothing
       | otherwise = Just (entire, "Unknown field \"" <> entire <> "\"", ((\s -> "Did you mean \"" <> s <> "\"?") <$> suggestFieldRoot fieldUniverse root) <|> ("To search text, quote it: \"" <> entire <> "\"" <$ guard (entire `elem` bareWords)))
     -- Words typed on their own (parsed as `isnotempty(word)`), where free text was likely meant.
     bareWords = concatMap (foldMap bare . sectionExpr) sections

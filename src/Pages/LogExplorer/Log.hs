@@ -1,16 +1,17 @@
 module Pages.LogExplorer.Log (
   apiLogH,
   logExplorerDataH,
-  LogDataQuery (..),
+  LogQueries.LogDataQuery (..),
   logExplorerSchemaH,
   logExplorerValidateH,
   QueryValidation (..),
   logExplorerFacetsH,
+  FacetsView (..),
   logPatternsH,
   logSessionsH,
   alertFormH,
+  AlertForm (..),
   apiLogExpandH,
-  aiSearchH,
   queryEvents,
   LogsGet (..),
   LogResult (..),
@@ -23,7 +24,6 @@ module Pages.LogExplorer.Log (
   TraceTreeEntry (..),
   buildTraceTree,
   synthesizeOrphanHeaders,
-  colsFitRows,
   fmtPct1,
   -- Sidebar facet definitions — exported for high-level tests.
   Facet (..),
@@ -35,8 +35,9 @@ where
 
 import BackgroundJobs qualified
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Types qualified as AET
-import Data.Default (Default, def)
+import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.HashMap.Strict qualified as HM
@@ -51,12 +52,10 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
-import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, throwError)
 import Effectful.Exception (trySync)
 import Effectful.Labeled (Labeled)
-import Effectful.Log qualified as ELog
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import Lucid
@@ -64,6 +63,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Base (TermRaw (termRaw))
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
+import Models.Apis.LogQueries (ExplorerUrl (..))
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.Monitors (MonitorAlertConfig (..))
 import Models.Apis.Monitors qualified as Monitors
@@ -72,24 +72,21 @@ import Models.Projects.ProjectMembers qualified as ManageMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
 import Models.Telemetry.Telemetry qualified as Telemetry
-import NeatInterpolation (text)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, mkPageCtx, pageActions, pageTitle)
-import Pages.Components (FieldCfg (..), FieldSize (..), formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, resetFormOnSuccessAttr_, resizer_)
+import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, mergedAttrs, resetFormOnSuccessAttr_, resizer_)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Monitors qualified as AlertUI
-import Pkg.AI qualified as AI
-import Pkg.Components.Facets (FacetChoice (..), FacetContent (..), FacetNode (..), FacetOverflow (..), facetHeadCount, facetNode_, facetTail_)
-import Pkg.Components.Facets qualified as Facets
-import Pkg.Components.LogQueryBox (LogQueryBoxConfig (..), VizSurface (..), VizType (..), enrichSchemaWithFacets, logQueryBox_, visTypes)
+import Pkg.Components.LogQueryBox (LogQueryBoxConfig (..), enrichSchemaWithFacets, logQueryBox_)
+import Pkg.Components.Table (FacetChoice (..), FacetContent (..), FacetLayout (..), FacetNode (..), FacetOverflow (..), FacetsConfig (..), facetHeadCount, facetNode_, facetTail_, sidebar_)
 import Pkg.Components.TimePicker qualified as Components
 import Pkg.Components.Widget (WidgetAxis (..), WidgetType (WTTimeseries, WTTimeseriesLine))
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (CamelSchema (..), SnakeSchema (..))
+import Pkg.DeriveUtils (CamelSchema (..))
 import Pkg.LiveTail (capRowValue)
-import Pkg.Parser (PageCursor (..), PageDirection (..), defaultQueryLimit, pSource, parseQueryToAST, toQText)
+import Pkg.Parser (PageCursor (..), PageDirection (..), ResultShape (..), defaultQueryLimit, pSource, parseQueryToAST, resultShape, toQText)
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.Parser.Stats (QueryError (..), Section (TakeCommand), pSortSection, parseQueryDiagnosed)
-import Pkg.SchemaLearning.Catalog (FacetData (..), FacetSummary (..), FacetValue (..))
+import Pkg.SchemaLearning (FacetData (..), FacetSummary (..), FacetValue (..))
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Servant qualified
@@ -100,22 +97,11 @@ import System.Types
 import Text.Casing (fromAny, toKebab)
 import Text.Megaparsec (parseMaybe)
 import Text.Slugify (slugify)
-import Utils (FieldAction (..), FieldMenuCtx (..), encodeText, explorerNavTabs_, faSprite_, fieldContextMenuItems_, fieldMenuPanel_, getDurationNSMS, getServiceColors, levelFillColor, listToIndexHashMap, lookupVecBy, lookupVecNonEmptyText, lookupVecTextByKey, methodFillColor, nonEmptyT, popoverTrigger_, prettyPrintCount, sanitizeBackendError, serviceFillColor, showFFloat', statusFillColorText, toUriStr)
-import Web.FormUrlEncoded (FromForm)
-import Web.HttpApiData (parseUrlPiece)
+import Utils (FieldAction (..), FieldMenuCtx (..), encodeText, faSprite_, fieldContextMenuItems_, fieldMenuPanel_, getDurationNSMS, getServiceColors, levelFillColor, listToIndexHashMap, lookupVecBy, lookupVecNonEmptyText, lookupVecTextByKey, methodFillColor, nonEmptyT, popoverTrigger_, prettyPrintCount, sanitizeBackendError, serviceFillColor, showFFloat', statusFillColorText, toUriStr, uiToggle_)
+import Web.HttpApiData (parseQueryParam, parseUrlPiece)
 
-
-data TraceTreeEntry = TraceTreeEntry
-  { traceId :: Text
-  , startTime :: Int64
-  , duration :: Int64
-  , traceStartTime :: Maybe Text
-  , root :: Text
-  , children :: Map.Map Text [Text]
-  }
-  deriving stock (Eq, Generic, Show)
-  deriving (AE.ToJSON) via DAE.Snake TraceTreeEntry
-  deriving (ToSchema) via SnakeSchema TraceTreeEntry
+import Web.ApiTypes (ApiProblem (ApiProblem), LogResult (..), ProblemCode (..), TraceTreeEntry (..), problem)
+import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), explorerUrl, urls)
 
 
 data SpanInfo = SpanInfo {spanId :: Text, parentId :: Maybe Text, traceIdVal :: Text, startNs :: Int64, dur :: Int64, timestamp :: Maybe Text, isQueryResult :: Bool, rowIdx :: Int}
@@ -224,13 +210,7 @@ data SpanInfo = SpanInfo {spanId :: Text, parentId :: Maybe Text, traceIdVal :: 
 -- >>> length rs'
 -- 1
 buildTraceTree :: HM.HashMap Text Int -> Int -> V.Vector (V.Vector AE.Value) -> (V.Vector (V.Vector AE.Value), [TraceTreeEntry])
-buildTraceTree colIdxMap queryResultCount rows
-  -- An aggregate result (`| summarize …`) is one or two columns wide while the
-  -- column map still describes the log table, so writing a span's adjusted
-  -- start/duration back at those indices threw `index out of bounds`. Such rows
-  -- carry no spans to nest: hand them back untouched.
-  | not (colsFitRows colIdxMap rows) = (rows, [])
-  | otherwise = (adjustedRows, sortWith (Down . (.startTime)) entries)
+buildTraceTree colIdxMap queryResultCount rows = (adjustedRows, sortWith (Down . (.startTime)) entries)
   where
     lookupIdx = flip HM.lookup colIdxMap
     txt k row = lookupVecNonEmptyText row colIdxMap k
@@ -338,28 +318,12 @@ buildTraceTree colIdxMap queryResultCount rows
        in (TraceTreeEntry tid minStart (maxEnd - minStart) tst root'.spanId subtreeChildren, adjustments')
 
 
--- | Whether every column index addresses a real slot in the result rows.
--- False for anything that isn't the log-table shape — an aggregate projection,
--- most obviously — and the trace-tree machinery must then keep its hands off.
---
--- >>> colsFitRows (HM.fromList [("id",0),("duration",7)]) (V.singleton (V.replicate 12 AE.Null))
--- True
--- >>> colsFitRows (HM.fromList [("id",0),("duration",7)]) (V.singleton (V.singleton AE.Null))
--- False
--- >>> colsFitRows (HM.fromList [("id",0)]) V.empty
--- False
-colsFitRows :: HM.HashMap Text Int -> V.Vector (V.Vector AE.Value) -> Bool
-colsFitRows colIdxMap rows = maybe False (\row -> all (< V.length row) (HM.elems colIdxMap)) (rows V.!? 0)
-
-
 -- | Detect query-result spans whose parent_id is missing from the result and
 -- ≥2 of them share that same parent_id. Emit one synthetic row per group whose
 -- latency_breakdown = parent_id so 'buildTraceTree' nests the orphans under
 -- it, matching the trace-breakdown waterfall's visual contract.
 synthesizeOrphanHeaders :: HM.HashMap Text Int -> V.Vector (V.Vector AE.Value) -> V.Vector (V.Vector AE.Value)
-synthesizeOrphanHeaders colIdxMap rows
-  | not (colsFitRows colIdxMap rows) = V.empty
-  | otherwise = V.fromList [synthRow t p ks | ((t, p), ks) <- Map.toList groups, length ks >= 2]
+synthesizeOrphanHeaders colIdxMap rows = V.fromList [synthRow t p ks | ((t, p), ks) <- Map.toList groups, length ks >= 2]
   where
     lookupIdx = flip HM.lookup colIdxMap
     colCount = maybe 0 V.length (rows V.!? 0)
@@ -587,10 +551,10 @@ facetChoice f (FacetValue val count) =
 -- to the first @traceCap@ distinct traces, and exclude the rows already in hand.
 -- Shared by 'buildLogResult' and 'apiLogExpandH' — the two pages that render a tree.
 childSpansFor
-  :: (DB es, Labeled "timefusion" Hasql :> es, Time.Time :> es)
-  => Bool -> Projects.ProjectId -> [Text] -> Int -> HM.HashMap Text Int -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector (V.Vector AE.Value) -> Eff es [V.Vector AE.Value]
-childSpansFor useTf pid addCols traceCap colIdxMap window rows =
-  LogQueries.selectChildSpansAndLogs useTf pid addCols traceIds seedSpanIds window alreadyLoadedIds
+  :: (Labeled "timefusion" Hasql :> es, Time.Time :> es)
+  => Projects.ProjectId -> [Text] -> Int -> HM.HashMap Text Int -> (Maybe UTCTime, Maybe UTCTime) -> V.Vector (V.Vector AE.Value) -> Eff es [V.Vector AE.Value]
+childSpansFor pid addCols traceCap colIdxMap window rows =
+  LogQueries.selectChildSpansAndLogs pid addCols traceIds seedSpanIds window alreadyLoadedIds
   where
     colOf k v = lookupVecTextByKey v colIdxMap k
     alreadyLoadedIds = V.mapMaybe (colOf "id") rows
@@ -602,18 +566,20 @@ childSpansFor useTf pid addCols traceCap colIdxMap window rows =
 -- is False, only matched rows are returned — no descendants, no synthesised
 -- orphan headers (trace-tree concerns the UI wants but the API/CLI usually doesn't).
 -- The time window is re-derived from the returned page's own first/last timestamps,
--- so only @sinceM@ (the relative-range token) is needed here.
-buildLogResult :: (DB es, Labeled "timefusion" Hasql :> es, Time.Time :> es) => Bool -> Bool -> Projects.ProjectId -> UTCTime -> Maybe Text -> [Text] -> [Text] -> (V.Vector (V.Vector AE.Value), [Text], Int) -> Eff es LogResult
-buildLogResult useTf withChildren pid now sinceM addCols removeCols (requestVecs, colNames, resultCount') = do
+-- so only @sinceM@ (the relative-range token) is needed here. Only an events result is
+-- spans to nest; an aggregate's rows come back as they are, naming the chart that draws them.
+buildLogResult :: (Labeled "timefusion" Hasql :> es, Time.Time :> es) => Bool -> ResultShape -> Projects.ProjectId -> UTCTime -> Maybe Text -> [Text] -> [Text] -> (V.Vector (V.Vector AE.Value), [Text], Int) -> Eff es LogResult
+buildLogResult withChildren' shape pid now sinceM addCols removeCols (requestVecs, colNames, resultCount') = do
   let colIdxMap = listToIndexHashMap colNames
       colOf k v = lookupVecTextByKey v colIdxMap k
       reqLastCreatedAtM = colOf "timestamp" =<< (requestVecs V.!? (V.length requestVecs - 1))
       reqFirstCreatedAtM = colOf "timestamp" =<< (requestVecs V.!? 0)
       (fromDD, toDD, _) = Components.parseTimeRange now (Components.TimePicker sinceM reqLastCreatedAtM reqFirstCreatedAtM)
+      withChildren = withChildren' && shape == Events
   childSpansList <-
     if not withChildren || V.length requestVecs > 100
       then pure [] -- Skip expensive child span fetch for large result sets; traces load lazily on detail view
-      else childSpansFor useTf pid addCols 50 colIdxMap (fromDD, toDD) requestVecs
+      else childSpansFor pid addCols 50 colIdxMap (fromDD, toDD) requestVecs
   let synthRows = if withChildren then synthesizeOrphanHeaders colIdxMap requestVecs else V.empty
       requestVecsAug = synthRows <> requestVecs
       rawLogsData = V.map (V.map capRowValue) (requestVecsAug <> V.fromList childSpansList)
@@ -626,7 +592,7 @@ buildLogResult useTf withChildren pid now sinceM addCols removeCols (requestVecs
       -- a service looks the same wherever it appears.
       colors = getServiceColors $ V.mapMaybe (colOf "service") rawLogsData
       queryResultCount = V.length requestVecsAug
-      (logsData, traces) = buildTraceTree colIdxMap queryResultCount rawLogsData
+      (logsData, traces) = if shape == Events then buildTraceTree colIdxMap queryResultCount rawLogsData else (rawLogsData, [])
   pure
     LogResult
       { logsData
@@ -644,6 +610,7 @@ buildLogResult useTf withChildren pid now sinceM addCols removeCols (requestVecs
         -- the page past the sentinel and stall load-more.
         hasMore = V.length requestVecs < resultCount'
       , traces
+      , viz = mfilter (/= Widget.VizLogs) $ Just $ Widget.vizFor shape Nothing
       , error = Nothing
       }
 
@@ -651,82 +618,70 @@ buildLogResult useTf withChildren pid now sinceM addCols removeCols (requestVecs
 -- | Standalone query function for the v1 API events endpoint. Returns a
 -- JSON-shaped 400 (@{"error": {code, message, field?, suggestion?, details?}}@)
 -- for parse/query errors instead of raw Hasql/SQL.
-queryEvents :: (DB es, ELog.Log :> es, Effectful.Reader.Static.Reader AuthContext :> es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
+queryEvents :: (DB es, Error Servant.ServerError :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log.Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> Maybe Bool -> Maybe Bool -> Maybe Text -> Maybe Text -> Eff es LogResult
 queryEvents pid queryM sinceM fromM toM sourceM limitM withChildrenM includeAttributesM environmentM serviceM = do
   now <- Time.currentTime
   let queryInput = fromMaybe "" queryM
-  queryAST <- either (\err -> throwError $ kqlError400 "invalid_query" ("Invalid query: " <> err) Nothing Nothing Nothing) pure $ parseQueryToAST queryInput
+  queryAST <- either (refuse . KqlInvalid) pure $ parseQueryToAST queryInput
   let (fromD, toD, _) = Components.parseTimeRange now (Components.TimePicker sinceM fromM toM)
       -- Apply the API `limit` as the query row-limit (when KQL has none) so selectLogTable
       -- returns exactly the page; a post-hoc `V.take` would miscount hasMore since
       -- trace-tree rows include synth headers + descendants.
       hasKqlLimit = any (\case TakeCommand{} -> True; _ -> False) queryAST
       queryAST' = if hasKqlLimit then queryAST else queryAST <> [TakeCommand (min defaultQueryLimit (fromMaybe 100 limitM))]
-  enableTfReads <- useTfReads
   -- Default to exact-match (no trace expansion); UI passes True via apiLogH.
-  either (throwError . translateQueryError) (buildLogResult enableTfReads (fromMaybe False withChildrenM) pid now sinceM [] [])
-    =<< LogQueries.selectLogTable enableTfReads pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM
+  either (refuse . translateQueryError) (buildLogResult (fromMaybe False withChildrenM) (resultShape queryAST) pid now sinceM [] [])
+    =<< LogQueries.selectLogTable pid queryAST' (toQText queryAST') Nothing (fromD, toD) ["attributes" | fromMaybe False includeAttributesM] (parseMaybe pSource =<< sourceM) Nothing environmentM serviceM
 
 
--- | Translate the raw exception string from 'LogQueries.selectLogTable' into a
--- structured 400: a column-not-exist error becomes @unknown_field@ with a fix
--- suggestion; everything else is a generic @query_failed@.
-translateQueryError :: Text -> Servant.ServerError
-translateQueryError raw =
-  let
-    -- Pluck the first line so the user doesn't see raw Haskell record syntax.
-    firstLine = T.strip $ T.takeWhile (/= '\n') raw
-    summary
+-- | Every refusal the explorer's JSON endpoints answer with, as a 400 'ApiProblem' (which the CLI's
+-- @renderAPIError@ decodes).
+data LogError
+  = KqlInvalid Text
+  | -- | Column name, then the raw database error.
+    KqlUnknownField Text Text
+  | KqlFailed Text
+  | ExpandMissingKey
+  | ExpandUnknownKind
+  deriving stock (Eq, Show)
+
+
+refuse :: Error Servant.ServerError :> es => LogError -> Eff es a
+refuse =
+  throwError . problem Servant.err400 . \case
+    KqlInvalid err -> ApiProblem PInvalidQuery ("Invalid query: " <> err) Nothing Nothing Nothing
+    KqlUnknownField col raw -> ApiProblem PUnknownField ("Unknown field \"" <> col <> "\"") (Just col) (Just $ "quote it as \"" <> col <> "\" to search text, or use 'field == value' for equality") (Just raw)
+    KqlFailed raw -> ApiProblem PQueryFailed (summary raw) Nothing Nothing (Just raw)
+    ExpandMissingKey -> ApiProblem PRequired "Missing key" (Just "key") Nothing Nothing
+    ExpandUnknownKind -> ApiProblem PInvalidValue "kind must be session or pattern" (Just "kind") Nothing Nothing
+  where
+    -- The first line only, so the user doesn't see raw Haskell record syntax.
+    summary raw
       | T.null firstLine = "Query execution failed"
       | T.length firstLine > 240 = T.take 237 firstLine <> "…"
       | otherwise = firstLine
-   in
-    maybe
-      (kqlError400 "query_failed" summary Nothing Nothing (Just raw))
-      ( \col ->
-          kqlError400
-            "unknown_field"
-            ("Unknown field \"" <> col <> "\"")
-            (Just col)
-            (Just $ "quote it as \"" <> col <> "\" to search text, or use 'field == value' for equality")
-            (Just raw)
-      )
-      (extractMissingColumn raw)
+      where
+        firstLine = T.strip $ T.takeWhile (/= '\n') raw
+
+
+-- | Classify the raw exception string from 'LogQueries.selectLogTable': a missing column
+-- becomes 'KqlUnknownField' with a fix suggestion; everything else is 'KqlFailed'.
+translateQueryError :: Text -> LogError
+translateQueryError raw = maybe (KqlFailed raw) (`KqlUnknownField` raw) (tfMatch <|> pgMatch)
   where
     -- Postgres (@column "X" does not exist@) and TimeFusion (@No field named X@) shapes;
     -- 'Nothing' if neither matches, so unrelated errors aren't mislabeled.
-    extractMissingColumn t = tfMatch <|> pgMatch
-      where
-        lower = T.toLower t
-        -- Match case-insensitively but re-slice from the original-case text so the
-        -- column name keeps its casing.
-        after needle =
-          let (pre, hit) = T.breakOn needle lower
-           in T.drop (T.length pre + T.length needle) t <$ guard (not (T.null hit))
-        tfMatch = after "no field named " >>= guarded (not . T.null) . T.strip . T.takeWhile (`notElem` ['.', ' ', '\n', '"', '`'])
-        pgMatch = do
-          guard $ "does not exist" `T.isInfixOf` lower
-          rest <- after "column "
-          guarded (not . T.null) $ maybe (T.takeWhile (`notElem` [' ', ',']) rest) (T.takeWhile (/= '"')) (T.stripPrefix "\"" rest)
-
-
--- | Build a 400 with a JSON-shaped body the CLI's 'renderAPIError' decodes.
--- The @details@ slot carries the raw SQL/Hasql text; only included when set.
-kqlError400 :: Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Servant.ServerError
-kqlError400 code msg fieldM suggestionM detailsM =
-  Servant.err400
-    { Servant.errBody = AE.encode $ AE.object ["error" AE..= errBody]
-    , Servant.errHeaders = [("Content-Type", "application/json")]
-    }
-  where
-    errBody =
-      AE.object
-        $ ["code" AE..= code, "message" AE..= msg]
-        <> catMaybes
-          [ ("field" AE..=) <$> fieldM
-          , ("suggestion" AE..=) <$> suggestionM
-          , ("details" AE..=) <$> detailsM
-          ]
+    lower = T.toLower raw
+    -- Match case-insensitively but re-slice from the original-case text so the
+    -- column name keeps its casing.
+    after needle =
+      let (pre, hit) = T.breakOn needle lower
+       in T.drop (T.length pre + T.length needle) raw <$ guard (not (T.null hit))
+    tfMatch = after "no field named " >>= guarded (not . T.null) . T.strip . T.takeWhile (`notElem` ['.', ' ', '\n', '"', '`'])
+    pgMatch = do
+      guard $ "does not exist" `T.isInfixOf` lower
+      rest <- after "column "
+      guarded (not . T.null) $ maybe (T.takeWhile (`notElem` [' ', ',']) rest) (T.takeWhile (/= '"')) (T.stripPrefix "\"" rest)
 
 
 -- | Log Explorer page shell. Renders chrome only (query box, facets, widgets,
@@ -748,9 +703,11 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
   let (_, _, currentRange) = Components.parseTimeRange now (Components.TimePicker sinceM fromM toM)
   authCtx <- Effectful.Reader.Static.ask @AuthContext
 
-  -- An alert ID pre-fills the query box and selects the alert's viz type.
-  alertDM <- lookupAlert alertM
-  let effectiveVizType = vizTypeM <|> ((.visualizationType) <$> alertDM)
+  -- An alert ID pre-fills the query box and selects the alert's viz type. A view that
+  -- can't draw the query's result (a log list for a `summarize`) yields to one that can.
+  alertDM <- lookupAlert pid alertM
+  let parseViz = rightToMaybe . parseQueryParam
+      effectiveVizType = Widget.vizFor (resultShape queryAST) $ (parseViz =<< vizTypeM) <|> (alertDM <&> fromMaybe Widget.VizTimeseries . parseViz . (.visualizationType))
 
   -- Non-common facets and the Query Library lazy-load through their own HTMX endpoints.
   freeTierStatusE <- trySync $ checkFreeTierStatus pid project.paymentPlan
@@ -770,31 +727,33 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
   -- logs query that its transport never consumes (and which contends with the
   -- real aggregate fetch).
   let dataEndpoint = case effectiveVizType of
-        Just "sessions" -> LogQueries.Sessions
-        Just "patterns" -> LogQueries.Patterns
-        _ -> LogQueries.Data
+        Widget.VizSessions -> LogQueries.Sessions
+        Widget.VizPatterns -> LogQueries.Patterns
+        Widget.VizLogs -> LogQueries.Data
+        Widget.VizTimeseries -> LogQueries.Data
+        Widget.VizTimeseriesLine -> LogQueries.Data
+        Widget.VizTopList -> LogQueries.Data
+        Widget.VizHeatmap -> LogQueries.Data
       -- Chart viz types and trace deep links don't show the log list: its rows would be a
       -- query nobody sees, contending with the one they do.
-      chartViz = any (\v -> v.surface == Chart && Just v.key == effectiveVizType) visTypes
-      preloadUrl = guard (not chartViz && isNothing showTraceM) $> explorerUrl pid dataEndpoint def{query = queryM', cols = cols', since = sinceM, from = fromM, to = toM, source = sourceM, environment = sess.environment, serviceScope = sess.service}
+      preloadUrl = guard (not (Widget.vizIsChart effectiveVizType) && isNothing showTraceM) $> explorerUrl pid dataEndpoint def{query = queryM', cols = cols', since = sinceM, from = fromM, to = toM, source = sourceM, environment = sess.environment, serviceScope = sess.service}
 
-  let stampPng base = do
-        url <- Widget.widgetPngUrl authCtx.env.apiKeyEncryptionSecretKey authCtx.env.hostUrl pid base sinceM fromM toM
-        pure $ if T.null url then base else base{Widget.pngUrl = Just url}
+  let stampPng = Widget.stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM
   chartWidget <- stampPng logChartWidget
   latencyWidget <- stampPng logLatencyWidget
+  heatmapWidget <- stampPng logHeatmapWidget
+  vizChart <- stampPng logVizWidget{Widget.wType = Widget.vizChart effectiveVizType}
 
   let bwconf =
         bw
           { pageTitle = "Explorer"
-          , docsLink = Just "https://monoscope.tech/docs/dashboard/dashboard-pages/api-log-explorer/"
+          , pageProvidesLogDetails = True
+          , docsLink = Just "https://monoscopehq.com/docs/dashboard/dashboard-pages/api-log-explorer/"
           , freeTierStatus = freeTierStatus
-          , headContent = Nothing
           , -- One freshness control for row streaming and periodic query refresh; their
             -- independent switches stay in the popover.
-            pageActions = Just $ Components.liveDataControls_ (Just "log_explorer_form") currentRange Nothing (Components.RowStreaming $ effectiveVizType `notElem` ([Just "sessions", Just "patterns"] :: [Maybe Text]))
+            pageActions = Just $ Components.liveDataControls_ (Just "log_explorer_form") currentRange Nothing (Components.RowStreaming $ effectiveVizType `notElem` [Widget.VizSessions, Widget.VizPatterns])
           , navTabs = Just $ explorerNavTabs_ pid "Events"
-          , needsTagify = False
           }
 
   let page =
@@ -812,6 +771,8 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
           , targetPattern = pTargetM
           , chartWidget
           , latencyWidget
+          , heatmapWidget
+          , vizChart
           , queryResultCount = 0
           , sessionSort = fromMaybe LogQueries.SortLastSeen $ rightToMaybe . parseUrlPiece =<< sortByM
           , parseError = parseErrorMsg
@@ -828,6 +789,16 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
         , Widget.legendPosition = Just "top-right"
         , Widget.legendSize = Just Widget.LSXs
         , Widget._projectId = Just pid
+        }
+    logVizWidget =
+      (def :: Widget.Widget)
+        { Widget.id = Just "visualization-widget"
+        , Widget.title = Just "Visualization"
+        , Widget.standalone = Just True
+        , Widget.allowZoom = Just True
+        , Widget._projectId = Just pid
+        , Widget._centerTitle = Just True
+        , Widget.layout = Just (def{Widget.w = Just 6, Widget.h = Just 4})
         }
     logChartWidget =
       logWidgetBase
@@ -846,6 +817,16 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
         , Widget.summarizeBy = Just Widget.SBMax
         , Widget.query = Just "duration != null | summarize percentiles(duration, 50, 75, 90, 95) by bin_auto(timestamp)"
         , Widget.unit = Just "ns"
+        }
+    -- The latency card's other view, switched in from its header: the bands, the slow tail and
+    -- which of it failed, across the whole row.
+    logHeatmapWidget =
+      logWidgetBase
+        { Widget.wType = Widget.WTHeatmap
+        , Widget.title = Just "Latency distribution"
+        , Widget.query = Just "duration > 0 | summarize count() by bin_auto(timestamp), log_bin(duration), iff(status_code == \"ERROR\", \"error\", \"ok\")"
+        , Widget.unit = Just "ns"
+        , Widget.layout = Just (def{Widget.w = Just 12, Widget.h = Just 4})
         }
 
 
@@ -880,25 +861,7 @@ withSortSection :: Maybe Text -> [Section] -> [Section]
 withSortSection sortM ast = ast <> maybeToList (parseMaybe pSortSection . ("sort by " <>) =<< nonEmptyT sortM)
 
 
--- | Log-row data endpoint. The log-list web component fetches this; the shell
--- (apiLogH) renders only chrome. Returns the trace-tree-expanded 'LogResult'.
-data LogDataQuery = LogDataQuery
-  { query :: Maybe Text
-  , cols :: Maybe Text
-  , cursor :: Maybe UTCTime
-  , direction :: Maybe PageDirection
-  , since :: Maybe Text
-  , from :: Maybe Text
-  , to :: Maybe Text
-  , source :: Maybe Text
-  , targetSpans :: Maybe Text
-  , sort :: Maybe Text
-  }
-  deriving stock (Generic, Show)
-  deriving anyclass (Default, FromForm)
-
-
-logExplorerDataH :: Projects.ProjectId -> LogDataQuery -> ATAuthCtx (RespHeaders LogResult)
+logExplorerDataH :: Projects.ProjectId -> LogQueries.LogDataQuery -> ATAuthCtx (RespHeaders LogResult)
 logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
   (authCtx, now, fromD, toD, envM, serviceM) <- logDataEnv pid q.since q.from q.to
   -- `cols` is a delta over server defaults: bare tokens add columns, `-`-prefixed tokens hide defaults.
@@ -908,7 +871,8 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       emptyTable = (V.empty, ["timestamp", "summary", "duration"], 0)
   -- Carry a sanitized failure message alongside the (empty) table so the client
   -- can show an error state instead of a misleading "no events" list.
-  (errM, tableData) <- case parseQueryToAST (maybeToMonoid q.query) of
+  let parsed = parseQueryToAST (maybeToMonoid q.query)
+  (errM, tableData) <- case parsed of
     Left err ->
       Log.logInfo
         "Log explorer data: rejected invalid KQL query"
@@ -923,12 +887,12 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
         Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText ast) ast Nothing
       resultE <-
-        LogQueries.selectLogTable authCtx.env.enableTimefusionReads pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
+        LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
         Left err -> Log.logAttention "log-explorer.data query failed" (AE.object ["project_id" AE..= pid.toText, "source" AE..= fromMaybe "spans" q.source, "error" AE..= err]) $> (Just (sanitizeBackendError err), emptyTable)
         Right t -> pure (Nothing, t)
   -- UI always wants the trace-tree context; the API/CLI defaults off.
-  lr <- buildLogResult authCtx.env.enableTimefusionReads True pid now q.since addCols removeCols tableData
+  lr <- buildLogResult True (either (const Events) resultShape parsed) pid now q.since addCols removeCols tableData
   -- One microsecond, not one millisecond: the page bound is inclusive, so a larger
   -- step skips every row in the gap. See LogQueries.cursorEpsilon.
   let lastFM = LogQueries.nudgeCursorBy (negate LogQueries.cursorEpsilon) =<< lr.cursor
@@ -942,41 +906,10 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       }
 
 
--- | A log-explorer data URL's parameters. 'recent' polls for rows newer than 'cursor'.
--- Environment and service scope keep generated URLs in the page request's telemetry scope.
-data ExplorerUrl = ExplorerUrl
-  { query, cols, cursor, since, from, to, layout, source, environment, serviceScope :: Maybe Text
-  , recent :: Bool
-  }
-  deriving stock (Generic)
-  deriving anyclass (Default)
-
-
-explorerUrl :: Projects.ProjectId -> LogQueries.LogEndpoint -> ExplorerUrl -> Text
-explorerUrl pid endpoint u = "/p/" <> pid.toText <> "/log_explorer/" <> display endpoint <> "?" <> T.intercalate "&" params
-  where
-    param k v = ((k <> "=") <>) . toUriStr <$> v
-    unlessRecent v = if u.recent then Nothing else v
-    params =
-      "json=true"
-        : catMaybes
-          [ param "query" u.query
-          , param "cols" u.cols
-          , param "cursor" (unlessRecent u.cursor)
-          , param "since" (unlessRecent u.since)
-          , param "from" u.from
-          , param "to" (if u.recent then LogQueries.nudgeCursorBy LogQueries.cursorEpsilon =<< u.cursor else u.to)
-          , param "layout" u.layout
-          , param "source" u.source
-          , param "environment" u.environment
-          , param "service_scope" u.serviceScope
-          ]
-
-
 -- | Lazy facet fragments for collapsed groups and per-field overflow values.
 -- Common facets render in the initial page from the summary already read by
 -- 'mkPageCtx'; this endpoint keeps the rest off the critical rendering path.
-logExplorerFacetsH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+logExplorerFacetsH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders FacetsView)
 logExplorerFacetsH pid fieldM groupM = do
   _ <- Projects.sessionAndProject pid
   authCtx <- Effectful.Reader.Static.ask @AuthContext
@@ -987,20 +920,29 @@ logExplorerFacetsH pid fieldM groupM = do
   when (isNothing facetSummary) $ BackgroundJobs.enqueueJobs authCtx [BackgroundJobs.GenerateOtelFacetsBatch (V.singleton pid) now]
   addRespHeaders
     $ maybe
-      (div_ [class_ "px-1 py-4 text-xs italic text-textWeak"] "Filters are still being built for this project.")
+      FacetsPending
       ( \summary -> case (fieldM, facetGroupM) of
-          (Just field, _) -> renderFacetTail field summary
-          (_, Just facetGroup) -> facetNode_ $ facetGroupNode True facetGroup summary
-          _ -> renderFacets summary
+          (Just field, _) -> FacetTail field summary
+          (Nothing, Just facetGroup) -> FacetGroupFacets facetGroup summary
+          (Nothing, Nothing) -> AllFacets summary
       )
       facetSummary
-  where
-    renderFacetTail :: Text -> FacetSummary -> Html ()
-    renderFacetTail field facetSummary =
-      whenJust (find ((== field) . (.path)) facetDefs) \facet -> do
-        let (FacetData facetMap) = facetSummary.facetJson
-            values = drop facetHeadCount $ HM.lookupDefault [] field facetMap
-        facetTail_ True $ map (facetChoice facet) values
+
+
+-- | What 'logExplorerFacetsH' answers: one field's overflow values, one collapsed group, or the whole sidebar.
+data FacetsView = FacetsPending | FacetTail Text FacetSummary | FacetGroupFacets FacetGroup FacetSummary | AllFacets FacetSummary
+
+
+instance ToHtml FacetsView where
+  toHtml =
+    toHtml . \case
+      FacetsPending -> div_ [class_ "px-1 py-4 text-xs italic text-textWeak"] "Filters appear here once this project has sent a few minutes of data."
+      FacetTail field summary -> whenJust (find ((== field) . (.path)) facetDefs) \facet -> do
+        let (FacetData facetMap) = summary.facetJson
+        facetTail_ True $ map (facetChoice facet) $ drop facetHeadCount $ HM.lookupDefault [] field facetMap
+      FacetGroupFacets facetGroup summary -> facetNode_ $ facetGroupNode True facetGroup summary
+      AllFacets summary -> renderFacets summary
+  toHtmlRaw = toHtml
 
 
 -- | Structured verdict for the query editor. It underlines @column@..@width@ and
@@ -1058,7 +1000,7 @@ logPatternsH pid queryM' sinceM fromM toM sourceM pTargetM skipM = do
   case parseQueryToAST (maybeToMonoid queryM') of
     Left err -> Log.logInfo "Log explorer patterns: rejected invalid KQL query" err >> addRespHeaders (PatternsView 0 V.empty False 0)
     Right queryAST -> do
-      (total, rows) <- LogQueries.fetchLogPatterns authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
+      (total, rows) <- LogQueries.fetchLogPatterns pid queryAST (fromD, toD) (parseMaybe pSource =<< sourceM) pTargetM envM serviceM (fromMaybe 0 skipM)
       addRespHeaders $ PatternsView total (V.fromList rows) (fromMaybe 0 skipM == 0) baseHourEpoch
 
 
@@ -1074,23 +1016,26 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
       -- An unrecognised sort_by (stale shared link, hand-edited URL) falls back to the
       -- default rather than 400-ing; the parse exists so a new dropdown option can't
       -- silently land here.
-      (summ, total, rows) <- Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
+      (summ, total, rows) <- Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
       addRespHeaders $ SessionsView total (V.fromList rows) summ
 
 
 -- | Lazily-loaded alert configuration form (HTMX partial). Kept off the shell's
 -- hot path — the shell no longer forks a teams query or renders this every load.
-alertFormH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
+alertFormH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders AlertForm)
 alertFormH pid alertM = do
   (session, project) <- Projects.sessionAndProject pid
-  alertDM <- lookupAlert alertM
+  alertDM <- lookupAlert pid alertM
   teams <- V.fromList <$> ManageMembers.getTeams pid
-  addRespHeaders $ alertConfigurationForm_ project session.environment alertDM teams
+  addRespHeaders $ AlertForm project session.environment alertDM teams
+
+
+data AlertForm = AlertForm Projects.Project (Maybe Text) (Maybe Monitors.QueryMonitor) (V.Vector ManageMembers.Team)
 
 
 -- | Resolve an @?alert=<uuid>@ query param to its monitor, if it parses and exists.
-lookupAlert :: DB es => Maybe Text -> Eff es (Maybe Monitors.QueryMonitor)
-lookupAlert = maybe (pure Nothing) (Monitors.queryMonitorById . Monitors.QueryMonitorId) . (>>= UUID.fromText)
+lookupAlert :: DB es => Projects.ProjectId -> Maybe Text -> Eff es (Maybe Monitors.QueryMonitor)
+lookupAlert pid = maybe (pure Nothing) (Monitors.queryMonitorByProjectId pid . Monitors.QueryMonitorId) . (>>= UUID.fromText)
 
 
 -- | One-decimal percent formatter; positive rates never round down to zero.
@@ -1422,11 +1367,14 @@ data ApiLogsPageData = ApiLogsPageData
   , targetSpans :: Maybe Text
   , targetEvent :: Maybe Text
   , showTrace :: Maybe Text
-  , vizType :: Maybe Text
+  , vizType :: Widget.VizType
   , alert :: Maybe Monitors.QueryMonitor
   , targetPattern :: Maybe Text
   , chartWidget :: Widget.Widget
   , latencyWidget :: Widget.Widget
+  , heatmapWidget :: Widget.Widget
+  , vizChart :: Widget.Widget
+  -- ^ The chart tab's widget; its type follows the checked tab once the page is up.
   , queryResultCount :: Int
   , sessionSort :: LogQueries.SessionSort
   , parseError :: Maybe Text
@@ -1435,103 +1383,13 @@ data ApiLogsPageData = ApiLogsPageData
   }
 
 
-data LogResult = LogResult
-  { logsData :: V.Vector (V.Vector AE.Value)
-  , cols :: [Text]
-  , colIdxMap :: HM.HashMap Text Int
-  , cursor :: Maybe Text
-  , nextUrl, resetLogsUrl, recentUrl :: Text
-  , serviceColors :: HM.HashMap Text Text
-  , queryResultCount, count :: Int
-  , hasMore :: Bool
-  , traces :: [TraceTreeEntry]
-  , error :: Maybe Text
-  -- ^ Sanitized backend-failure message. When set, the web client renders an
-  -- error state (inline on first load, toast on refresh) instead of the
-  -- misleading empty "no events" list. Raw detail stays in the OTEL span + log.
-  }
-  deriving stock (Generic)
-  deriving (ToSchema) via CamelSchema LogResult
-  deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] LogResult
-
-
-virtualTable :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Html ()
-virtualTable pid initialFetchUrl modeM = do
+-- | The log list; @attrs@ carries its scope (@initialFetchUrl@, @mode@, @emptyMessage@).
+virtualTable :: Projects.ProjectId -> [Attribute] -> Html ()
+virtualTable pid attrs =
   termRaw
     "log-list"
-    ( [ id_ "resultTable"
-      , class_ "w-full shrink-1 flex flex-col h-full min-h-0 min-w-0 rr-block"
-      , term "windowTarget" "logList"
-      , term "projectId" pid.toText
-      ]
-        <> [term "initialFetchUrl" u | u <- maybeToList initialFetchUrl]
-        <> [term "mode" m | m <- maybeToList modeM]
-    )
+    ([id_ "resultTable", class_ "w-full shrink-1 flex flex-col h-full min-h-0 min-w-0 rr-block", term "windowTarget" "logList", term "projectId" pid.toText] <> attrs)
     ("" :: Text)
-
-
-traceLoadingSkeleton_ :: Html ()
-traceLoadingSkeleton_ =
-  div_ [class_ "w-full h-full p-2 flex flex-col gap-4", role_ "status", Aria.live_ "polite"] do
-    -- Match the loaded trace's header so opening it never shifts the waterfall.
-    div_ [class_ "flex flex-wrap justify-between items-center gap-y-1"] do
-      div_ [class_ "flex items-center gap-3"] do
-        div_ [class_ "h-4 w-12 rounded skeleton-shimmer"] ""
-        div_ [class_ "h-5 w-32 rounded skeleton-shimmer"] ""
-      div_ [class_ "flex items-center gap-2"] do
-        div_ [class_ "h-8 w-56 rounded-lg skeleton-shimmer"] ""
-        div_ [class_ "h-7 w-7 rounded skeleton-shimmer"] ""
-    div_ [class_ "flex flex-col gap-2 w-full mt-5"] do
-      div_ [class_ "flex flex-wrap justify-between gap-y-1 mb-2"] do
-        div_ [class_ "flex items-center gap-5"] do
-          div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
-          div_ [class_ "h-4 w-14 rounded skeleton-shimmer"] ""
-          div_ [class_ "h-4 w-14 rounded skeleton-shimmer"] ""
-        div_ [class_ "flex items-center gap-3"] do
-          div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
-          div_ [class_ "h-4 w-16 rounded skeleton-shimmer"] ""
-          div_ [class_ "h-4 w-20 rounded skeleton-shimmer"] ""
-      div_ [class_ "h-9 w-full rounded-lg border border-strokeWeak bg-fillWeaker flex items-center px-3"] do
-        div_ [class_ "h-3 w-32 rounded skeleton-shimmer"] ""
-      div_ [class_ "border border-strokeWeak rounded-2xl min-h-[230px] overflow-hidden"] do
-        div_ [class_ "flex h-8 border-b border-strokeWeak items-end text-xs"] do
-          div_ [class_ "shrink-0 px-2 pb-1 text-textWeak font-medium", style_ "width:35%"] "Service / Span"
-          div_ [class_ "grow flex justify-between px-2 pb-1"]
-            $ replicateM_ 7
-            $ div_ [class_ "h-3 w-8 rounded skeleton-shimmer"] ""
-        div_ [class_ "py-1"]
-          $ forM_
-            ( [ ("w-28", "ml-0 w-full")
-              , ("w-24", "ml-0 w-[78%]")
-              , ("w-36", "ml-[70%] w-[21%]")
-              , ("w-40", "ml-[72%] w-[4%]")
-              , ("w-32", "ml-[72%] w-[2%]")
-              , ("w-48", "ml-[73%] w-[8%]")
-              , ("w-36", "ml-[73%] w-[3%]")
-              , ("w-40", "ml-[73%] w-[2%]")
-              , ("w-28", "ml-[74%] w-[5%]")
-              ]
-                :: [(Text, Text)]
-            )
-          $ \(labelW, barPos) ->
-            div_ [class_ "flex items-center h-7"] do
-              div_ [class_ "shrink-0 flex items-center gap-2 px-3", style_ "width:35%"] do
-                div_ [class_ "w-2.5 h-2.5 rounded-full skeleton-shimmer"] ""
-                div_ [class_ $ "h-3 " <> labelW <> " rounded skeleton-shimmer"] ""
-              div_ [class_ "relative grow h-full"]
-                $ div_ [class_ $ "h-3 mt-2 rounded-sm skeleton-shimmer " <> barPos] ""
-    span_ [class_ "sr-only"] "Loading trace…"
-    div_ [id_ "trace-load-error", class_ "hidden mt-4 flex items-center gap-3 text-sm text-textWeak"] do
-      "Trace details could not be loaded."
-      button_
-        [ class_ "text-textBrand font-medium cursor-pointer hover:underline"
-        , Aria.label_ "Retry loading trace"
-        , [__|on click
-        add .hidden to #trace-load-error
-        call htmx.ajax('GET', #trace_expanded_view's @data-trace-url, {target: #trace_expanded_view, swap: 'innerHTML'})
-      end|]
-        ]
-        "Retry"
 
 
 apiLogsPage :: ApiLogsPageData -> Html ()
@@ -1547,8 +1405,7 @@ apiLogsPage page = do
       <> encodeText url
       <> ", {headers: {Accept: \"application/json\"}, credentials: \"include\"}).then(r => r.json()); window.logDataPromise = load().catch(load);}"
   sectionWrapper_ do
-    template_ [id_ "trace-loading-skeleton"] traceLoadingSkeleton_
-    div_ [class_ "fixed z-[9999] hidden right-0 w-max h-max border border-strokeWeak rounded top-32 bg-bgBase shadow-2xl", id_ "sessionPlayerWrapper"] do
+    div_ [class_ "fixed z-10030 hidden right-4 w-max h-max rounded-2xl top-32 border-2 border-strokeStrong p-0.5 bg-bgRaised shadow-lg [&_#replayerOuterContainer]:shadow-none", id_ "sessionPlayerWrapper"] do
       termRaw "session-replay" [id_ "sessionReplay", class_ "shrink-1 flex flex-col", term "projectId" pidTxt, term "containerId" "sessionPlayerWrapper"] ("" :: Text)
     queryControlsSection
     facetsAndLogListSection
@@ -1564,10 +1421,9 @@ apiLogsPage page = do
     countText = "Loading"
     suffixText = " events…"
 
-    -- Show/hide-filters label; @attrs@ must not carry a class_ (Lucid concatenates
-    -- duplicate class attributes with no separator).
+    -- Show/hide-filters label.
     filtersLabel_ :: [Attribute] -> Html () -> Html ()
-    filtersLabel_ attrs trailing = label_ ([class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
+    filtersLabel_ attrs trailing = label_ (mergedAttrs $ [class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
       faSprite_ "side-chevron-left-in-box" "regular" "w-4 h-4 group-has-[.toggle-filters:checked]/pg:rotate-180 text-iconNeutral"
       span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block"] "Show"
       span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden"] "Hide"
@@ -1608,7 +1464,7 @@ apiLogsPage page = do
           , source = Just page.source
           , targetSpan = page.targetSpans
           , query = page.query
-          , vizType = page.vizType
+          , vizType = Just page.vizType
           , updateUrl = True
           , targetWidgetPreview = Nothing
           , alert = isJust page.alert
@@ -1627,11 +1483,19 @@ apiLogsPage page = do
       -- fill it, rather than blocking the shell on a summary query. Other viz
       -- types render the chart+latency widgets. #page-summary-region is the swap target.
       div_ [id_ "page-summary-region"]
-        $ if page.vizType `elem` ([Just "sessions", Just "patterns"] :: [Maybe Text])
+        $ if page.vizType `elem` [Widget.VizSessions, Widget.VizPatterns]
           then sessionsSummarySkeleton_
           else div_ [class_ "timeline flex flex-row gap-4 mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col"] do
-            div_ [class_ "flex-1 min-w-0 h-full"] $ Widget.widget_ page.chartWidget
-            div_ [class_ "flex-1 min-w-0 max-md:hidden"] $ Widget.widget_ page.latencyWidget
+            -- One radio pair drives the swap; both latency headers carry labels for it at the same
+            -- right-hand spot, so switching back never moves the pointer. Remembered per browser.
+            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-lines", class_ "sr-only", checked_, [__|on change set localStorage.latencyView to 'lines'|]]
+            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-heatmap", class_ "sr-only", [__|init if localStorage.latencyView is 'heatmap' set my.checked to true end on change set localStorage.latencyView to 'heatmap'|]]
+            let latencyToggle_ = div_ [class_ "flex items-center gap-0.5 rounded-md bg-fillWeak p-0.5", role_ "radiogroup", Aria.label_ "Latency view"] do
+                  label_ [Lucid.for_ "latency-view-lines", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-lines:checked]/pg:bg-bgRaised group-has-[#latency-view-lines:checked]/pg:text-textBrand", data_ "tippy-content" "Percentiles", Aria.label_ "Percentiles"] $ faSprite_ "chart-line" "regular" "h-3.5 w-3.5"
+                  label_ [Lucid.for_ "latency-view-heatmap", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-heatmap:checked]/pg:bg-bgRaised group-has-[#latency-view-heatmap:checked]/pg:text-textBrand", data_ "tippy-content" "Heatmap", Aria.label_ "Heatmap"] $ faSprite_ "grid" "regular" "h-3.5 w-3.5"
+            div_ [class_ "flex-1 min-w-0 h-full group-has-[#latency-view-heatmap:checked]/pg:hidden"] $ Widget.widget_ page.chartWidget
+            div_ [class_ "flex-1 min-w-0 max-md:hidden group-has-[#latency-view-heatmap:checked]/pg:hidden"] $ Widget.widgetWith_ latencyToggle_ page.latencyWidget
+            div_ [class_ "hidden flex-1 min-w-0 h-full group-has-[#latency-view-heatmap:checked]/pg:block"] $ Widget.widgetWith_ latencyToggle_ page.heatmapWidget
 
       -- Skeletons cloned by swapSessionsRegionIfNeeded during the (multi-second)
       -- viz-tab swap, mirroring each incoming region's height so layout doesn't jump.
@@ -1646,28 +1510,28 @@ apiLogsPage page = do
       logsListPanel
       div_ [class_ "hidden group-has-[#create-alert-toggle:checked]/pg:block max-md:hidden ml-3.5"] $ resizer_ "alert_container" "alert_width" False
       alertPanel
-      div_ [class_ $ "transition-opacity duration-200 hidden max-md:hidden ml-3.5 " <> if isJust page.targetEvent then "group-has-[#viz-logs:checked]/pg:block group-has-[#viz-sessions:checked]/pg:block" else "", id_ "resizer-details_width-wrapper"] $ resizer_ "log_details_container" "details_width" False
+      div_ [class_ "transition-opacity duration-200 hidden ml-3.5 md:group-has-[#details-open:checked]/pg:block group-has-[#details-drawer-mode:checked]/pg:hidden!", id_ "resizer-details_width-wrapper"] $ resizer_ "log_details_container" "details_width" False
       detailsPanel
 
     -- No `contain:layout` here: it makes this a containing block for fixed/anchored
     -- descendants, which clips the facet action popover (top layer) to the sidebar.
     facetsPanel =
-      Facets.sidebar_
-        Facets.Config
+      sidebar_
+        FacetsConfig
           { elemId = "facets-container"
           , extraClass = "will-change-[width] h-full overflow-y-scroll max-md:shrink max-md:max-h-[55vh] max-md:border-b max-md:border-strokeWeak group-has-[.toggle-filters:checked]/pg:max-w-0 group-has-[.toggle-filters:checked]/pg:overflow-hidden max-md:group-has-[.toggle-filters:checked]/pg:max-h-0"
           , clear = Just [[__|on click repeat for cb in <input[data-field]:checked/> in closest .facet-rail call cb.click() end|]]
           , content = facetGroups <$> page.facetSummary
-          , layout = Facets.Plain
+          , layout = Plain
           }
 
     logsListPanel = div_ [class_ "@container grow will-change-[width] contain-[layout_style] relative flex flex-col shrink-1 min-w-0 w-full h-full ", id_ "logs_list_container"] do
       rowCountHeader
       vizWidget
-      traceOverlay
+      LogItem.traceOverlay_ pidTxt LogItem.ExplorerPanel page.showTrace
       div_ [class_ "flex-1 min-h-0 h-full flex flex-col"]
         $ div_ [class_ "flex-1 min-h-0 hidden h-full group-has-[#viz-logs:checked]/pg:block group-has-[#viz-patterns:checked]/pg:block group-has-[#viz-sessions:checked]/pg:block"]
-        $ virtualTable page.pid Nothing page.vizType
+        $ virtualTable page.pid [term "mode" $ display page.vizType]
 
     -- Filters toggle and row count, shown above the viz widget / trace / virtual table.
     -- max-md:hidden: on phones this row moves into the toolbar via mobileExtra, and two
@@ -1675,9 +1539,8 @@ apiLogsPage page = do
     -- It overlays the widget's header row; a panel too narrow to clear the centred title stacks it instead.
     rowCountHeader = div_ [class_ "max-md:hidden flex gap-2 py-1 text-sm z-10 w-max bg-bgBase -mb-6 @max-[640px]:mb-0 group-has-[#viz-patterns:checked]/pg:mb-0"] do
       filtersLabel_ []
-        $ input_
-          [ type_ "checkbox"
-          , class_ "toggle-filters sr-only"
+        $ uiToggle_
+          [ class_ "toggle-filters sr-only"
           , id_ "toggle-filters"
           , [__|
               init
@@ -1697,82 +1560,35 @@ apiLogsPage page = do
 
     -- Shows when not in logs view (skip for patterns mode which uses log-list)
     vizWidget = div_ [class_ "flex-1 min-h-0 h-full group-has-[#viz-logs:checked]/pg:hidden group-has-[#viz-patterns:checked]/pg:hidden group-has-[#viz-sessions:checked]/pg:hidden"] do
-      let widgetVals =
-            decodeUtf8
-              $ AE.encode
-              $ AE.object
-                [ "id" AE..= ("visualization-widget" :: Text)
-                , "type" AE..= fromMaybe "timeseries" page.vizType
-                , "title" AE..= ("Visualization" :: Text)
-                , "standalone" AE..= True
-                , "allow_zoom" AE..= True
-                , "_project_id" AE..= pidTxt
-                , "_center_title" AE..= True
-                , "layout" AE..= AE.object ["w" AE..= (6 :: Int), "h" AE..= (4 :: Int)]
-                ]
-      -- Same contract as the dashboard widget editor: the viz radios rewrite
-      -- @widgetJSON.type@ and fire @update-widget@. A literal hx-vals would freeze the
-      -- chart at the load-time viz_type.
-      script_ [text|var widgetJSON = ${widgetVals};|]
+      -- A chart tab's first drawing comes with the page; afterwards the checked tab rides along
+      -- as the widget's `type`, so the chart follows the tabs with no JS copy of their state.
+      let isChart = Widget.vizIsChart page.vizType
       div_
         [ id_ "visualization-widget-container"
         , class_ " w-full"
         , style_ "aspect-ratio: 4 / 2;"
-        , hxPost_ ("/p/" <> pidTxt <> "/widget")
-        , hxTrigger_ "intersect once, update-widget"
+        , hxPost_ $ urls.widgetPost page.pid Nothing Nothing Nothing
+        , hxTrigger_ $ bool "intersect once, update-widget" "update-widget" isChart
         , hxTarget_ "this"
         , hxSwap_ "innerHTML"
-        , hxVals_ "js:{...widgetJSON}"
+        , -- Config only: the server re-stamps the PNG link for whichever type arrives, and data
+          -- comes from /chart_data, so neither rides in every tab switch.
+          hxVals_ $ decodeUtf8 $ AE.encode $ case AE.toJSON page.vizChart{Widget.pngUrl = Nothing, Widget.dataset = Nothing} of AE.Object o -> AE.Object (AEKM.delete "type" o); v -> v
+        , hxInclude_ "#visualizationTabs input:checked"
         , hxExt_ "json-enc,forward-page-params"
         , term "hx-sync" "this:replace"
         ]
-        ""
-
-    -- Both shared-link and in-app paths enter through loadTrace, so they get the
-    -- same immediate skeleton, request, and retry state.
-    traceOverlay =
-      div_
-        [ class_ $ "absolute top-0 right-0 w-full h-full overflow-hidden c-scroll z-50 bg-bgBase transition-all duration-100 " <> if isJust page.showTrace then "" else "hidden"
-        , id_ "trace_expanded_view"
-        , term "aria-busy" "true"
-        , term
-            "_"
-            [text|on closeTraceView
-                    add .hidden to me then send toggleFullscreen(mode: 'trace', active: false) to #apiLogsPage
-                    call updateUrlState('showTrace', '', 'delete')
-                  end
-                  on htmx:after:swap[#apiLogsPage's @data-fullscreen is 'details'] from me
-                    send toggleFullscreen(mode: 'trace', active: true) to #apiLogsPage
-                  end
-                  on htmx:response:error from me
-                    remove .hidden from #trace-load-error
-                  end
-                  on loadTrace(url)
-                    set my @data-trace-url to url
-                    put #trace-loading-skeleton.innerHTML into me then remove .hidden from me
-                    send toggleFullscreen(mode: 'trace', active: true) to #apiLogsPage
-                    call htmx.ajax('GET', url, {target: me, swap: 'innerHTML'})
-                  end
-                  on openTraceFullscreen(traceId, timestamp) from window
-                    call updateUrlState('showTrace', traceId + '/?timestamp=' + timestamp)
-                    send loadTrace(url: '/p/${pidTxt}/traces/' + traceId + '/?timestamp=' + encodeURIComponent(timestamp)) to me|]
-        ]
-        do
-          traceLoadingSkeleton_
-          whenJust page.showTrace \trIdAndTimestamp -> do
-            let url = "/p/" <> pidTxt <> "/traces/" <> trIdAndTimestamp
-            div_ [term "data-trace-url" url, [__|init send loadTrace(url: my @data-trace-url) to #trace_expanded_view|]] pass
+        $ when isChart (Widget.widget_ page.vizChart)
 
     -- Lazily loaded (HTMX) the first time this container is revealed, so the
     -- shell never renders it or forks a teams query per load.
     alertPanel = div_ [class_ "grow-0 shrink-0 overflow-y-auto overflow-x-hidden h-full c-scroll hidden group-has-[#create-alert-toggle:checked]/pg:block w-[500px] max-md:w-full max-md:fixed max-md:inset-0 max-md:z-50 max-md:max-w-full", id_ "alert_container"] do
-      let aurl = "/p/" <> pidTxt <> "/log_explorer/alert_form" <> maybe "" (\a -> "?alert=" <> a.id.toText) page.alert
       -- Container is display:none until checked, so IntersectionObserver can't drive
       -- the load — fire off the toggle's change instead (and at init if deep-linked open).
       -- innerHTML, not morph: idiomorph mutates nodes in place, so hyperscript never
       -- processes `install FieldMenuDelegate` on morphed-in content.
       lazyPanel_
-        aurl
+        ((urls.logExplorer page.pid).alertFormGet $ (.id.toText) <$> page.alert)
         "loadAlertForm once"
         "Loading alert form"
         [ [__|init if #create-alert-toggle.checked then trigger loadAlertForm on me end
@@ -1789,24 +1605,23 @@ apiLogExpandH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Int -> 
 apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
   (authCtx, _, fromD, toD, _, _) <- logDataEnv pid sinceM fromM toM
   let key = maybeToMonoid keyM
-  when (T.null key) $ throwError Servant.err400{Servant.errBody = "Missing key"}
+  when (T.null key) $ refuse ExpandMissingKey
   -- Sessions render a trace tree (hence the child-span fetch and larger page);
   -- patterns just show flat examples.
   (expandKind, limitN) <- case kindM of
     Just "session" -> pure (LogQueries.ExpandSession key, 100 :: Int)
     Just "pattern" -> pure (LogQueries.ExpandPattern key, 20)
-    _ -> throwError Servant.err400{Servant.errBody = "kind must be session or pattern"}
+    _ -> refuse ExpandUnknownKind
 
-  queryAST <-
-    either (\err -> throwError Servant.err400{Servant.errBody = encodeUtf8 $ "Invalid query: " <> err}) pure (parseQueryToAST (maybeToMonoid queryM))
+  queryAST <- either (refuse . KqlInvalid) pure (parseQueryToAST (maybeToMonoid queryM))
 
-  (rows, cols) <- LogQueries.fetchEventExamples authCtx.env.enableTimefusionReads pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
+  (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 
   let hasMore = V.length rows > limitN
       shown = V.take limitN rows
       colIdxMap = listToIndexHashMap cols
   childSpansList <- case expandKind of
-    LogQueries.ExpandSession _ -> childSpansFor authCtx.env.enableTimefusionReads pid [] 100 colIdxMap (fromD, toD) shown
+    LogQueries.ExpandSession _ -> childSpansFor pid [] 100 colIdxMap (fromD, toD) shown
     LogQueries.ExpandPattern _ -> pure []
   let rawLogsData = shown <> V.fromList childSpansList
       (logsData, traces) = buildTraceTree colIdxMap (V.length shown) rawLogsData
@@ -1820,28 +1635,6 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
       , "traces" AE..= traces
       , "queryResultCount" AE..= V.length shown
       ]
-
-
-aiSearchH :: Projects.ProjectId -> AE.Value -> ATAuthCtx (RespHeaders AE.Value)
-aiSearchH pid requestBody = do
-  authCtx <- Effectful.Reader.Static.ask @AuthContext
-  let envCfg = authCtx.env
-      parsed = AET.parseMaybe (AE.withObject "request" \o -> liftA2 (,) (o AE..: "input") (o AE..:? "timezone")) requestBody
-
-  (inputText, timezoneM) <-
-    parsed `whenNothing` do
-      addErrorToast "Invalid AI search input" Nothing
-      throwError Servant.err400{Servant.errBody = "Invalid input format"}
-
-  when (T.null (T.strip inputText)) do
-    addErrorToast "Please enter a search query" Nothing
-    throwError Servant.err400{Servant.errBody = "Empty input"}
-
-  AI.runNlSearch pid envCfg timezoneM inputText >>= \case
-    Left errMsg -> do
-      addErrorToast "AI search failed" (Just errMsg)
-      throwError Servant.err502{Servant.errBody = encodeUtf8 errMsg}
-    Right payload -> addRespHeaders payload
 
 
 -- | Visible columns = server defaults plus the URL's deltas (@addCols@ show extra, @removeCols@
@@ -1870,70 +1663,72 @@ curateCols addCols removeCols = sortOn rank . filter keep
 
 
 -- | Render alert configuration form for creating log-based alerts
-alertConfigurationForm_ :: Projects.Project -> Maybe Text -> Maybe Monitors.QueryMonitor -> V.Vector ManageMembers.Team -> Html ()
-alertConfigurationForm_ project selectedEnvironment alertM teams = do
-  let pid = project.id
-      monitorEnvironment = maybe selectedEnvironment (.environment) alertM
-      monitorService = alertM >>= (.service)
-  div_ [class_ "surface-raised h-full flex flex-col group/alt"] do
-    div_ [class_ "flex items-center justify-between px-4 py-2.5"] do
-      div_ [class_ "flex items-center gap-2.5"] do
-        div_ [class_ "w-8 h-8 rounded-full bg-fillBrand-weak flex items-center justify-center shrink-0"]
-          $ faSprite_ "bell" "regular" "w-4 h-4 text-iconBrand"
-        div_ [] do
-          h3_ [class_ "text-base font-semibold text-textStrong"] $ if isJust alertM then "Edit monitor" else "Create monitor"
-          p_ [class_ "text-xs text-textWeak hidden sm:block"] "Get notified when your query matches specific conditions"
-      label_
-        [ Lucid.for_ "create-alert-toggle"
-        , class_ "inline-flex h-8 w-8 items-center justify-center rounded-lg text-iconNeutral hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-1"
-        , Aria.label_ "Close monitor editor"
-        , role_ "button"
-        , tabindex_ "0"
-        , keyboardActivateAttr_
-        ]
-        $ faSprite_ "xmark" "regular" "w-3.5 h-3.5"
+instance ToHtml AlertForm where
+  toHtmlRaw = toHtml
+  toHtml (AlertForm project selectedEnvironment alertM teams) = toHtml @(Html ()) do
+    let pid = project.id
+        monitorEnvironment = maybe selectedEnvironment (.environment) alertM
+        monitorService = alertM >>= (.service)
+    div_ [class_ "surface-raised h-full flex flex-col group/alt"] do
+      div_ [class_ "flex items-center justify-between px-4 py-2.5"] do
+        div_ [class_ "flex items-center gap-2.5"] do
+          div_ [class_ "w-8 h-8 rounded-full bg-fillBrand-weak flex items-center justify-center shrink-0"]
+            $ faSprite_ "bell" "regular" "w-4 h-4 text-iconBrand"
+          div_ [] do
+            h3_ [class_ "text-base font-semibold text-textStrong"] $ if isJust alertM then "Edit monitor" else "Create monitor"
+            p_ [class_ "text-xs text-textWeak hidden sm:block"] "Get notified when your query matches specific conditions"
+        label_
+          [ Lucid.for_ "create-alert-toggle"
+          , class_ "inline-flex h-8 w-8 items-center justify-center rounded-lg text-iconNeutral hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-1"
+          , Aria.label_ "Close monitor editor"
+          , role_ "button"
+          , tabindex_ "0"
+          , keyboardActivateAttr_
+          ]
+          $ faSprite_ "xmark" "regular" "w-3.5 h-3.5"
 
-    div_ [class_ "p-4 pt-3 flex-1 overflow-y-auto c-scroll"] do
-      form_
-        [ id_ "alert-form"
-        , hxPost_ $ "/p/" <> pid.toText <> "/monitors/alerts"
-        , hxVals_ "js:{query:getQueryFromEditor(), since: getTimeRange().since, from: getTimeRange().from, to:getTimeRange().to, source: params().source || 'spans', vizType: getVizType(), teams: window.getTagValues('#alert-form-teams')}"
-        , hxSwap_ "none"
-        , class_ "flex flex-col gap-3"
-        , resetFormOnSuccessAttr_
-        ]
-        do
-          input_ [type_ "hidden", name_ "alertId", value_ $ maybe "" (.id.toText) alertM]
-          let title = maybe "" (.alertConfig.title) alertM
-          if maybe False (isJust . (.widgetId)) alertM
-            then input_ [type_ "hidden", name_ "title", value_ title]
-            else formField_ FieldSm def{value = title, placeholder = "e.g. High error rate on checkout API"} "Name" "title" True Nothing
+      div_ [class_ "p-4 pt-3 flex-1 overflow-y-auto c-scroll"] do
+        form_
+          [ id_ "alert-form"
+          , hxPost_ (urls.monitors pid).alertUpsertPost
+          , hxVals_ "js:{query:getQueryFromEditor(), since: getTimeRange().since, from: getTimeRange().from, to:getTimeRange().to, source: params().source || 'spans', vizType: getVizType()}"
+          , hxSwap_ "none"
+          , class_ "flex flex-col gap-3"
+          , resetFormOnSuccessAttr_
+          ]
+          do
+            input_ [type_ "hidden", name_ "alertId", value_ $ maybe "" (.id.toText) alertM]
+            let title = maybe "" (.alertConfig.title) alertM
+            if maybe False (isJust . (.widgetId)) alertM
+              then input_ [type_ "hidden", name_ "title", value_ title]
+              else formField_ FieldSm def{value = title, placeholder = "e.g. High error rate on checkout API"} "Name" "title" True Nothing
 
-          let defaultFrequency = maybe 5 (.checkIntervalMins) alertM
-              conditionType = bool "has_matches" "threshold_exceeded" $ maybe True (\x -> x.alertThreshold > 0 && isJust x.warningThreshold) alertM
-          AlertUI.monitorScheduleSection_ project.paymentPlan defaultFrequency 5 (AlertUI.SelectCondition $ Just conditionType)
+            -- "Any results" is saved as a count of at least one ('AlertUI.alertFormInput').
+            let anyResults m = m.alertThreshold == 1 && isNothing m.warningThreshold && isNothing m.alertRecoveryThreshold && not m.triggerLessThan
+                conditionType = bool "threshold_exceeded" "has_matches" $ any anyResults alertM
+            AlertUI.monitorScheduleSection_ project.paymentPlan (maybe 5 (.checkIntervalMins) alertM) (maybe 5 (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
 
-          AlertUI.thresholdsSection_ (alertM >>= (.alertConfig.unit)) Nothing (fmap (.alertThreshold) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
+            AlertUI.thresholdsSection_ (alertM >>= (.alertConfig.unit)) Nothing (fmap (.alertThreshold) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
 
-          div_ [class_ "border-y border-strokeWeak py-3"] do
-            p_ [class_ "text-sm font-medium text-textStrong"] "Scope"
-            p_ [class_ "mb-2 text-xs text-textWeak"] "Evaluate this monitor only for this environment or service. Leave a field empty to include all."
-            div_ [class_ "flex gap-2 max-sm:flex-col"] do
-              div_ [class_ "flex-1"] $ formField_ FieldSm def{value = fromMaybe "" monitorEnvironment, placeholder = "e.g. production"} "Environment" "environment" False Nothing
-              div_ [class_ "flex-1"] $ formField_ FieldSm def{value = fromMaybe "" monitorService, placeholder = "e.g. checkout"} "Service" "service" False Nothing
+            div_ [class_ "border-y border-strokeWeak py-3"] do
+              p_ [class_ "text-sm font-medium text-textStrong"] "Scope"
+              p_ [class_ "mb-2 text-xs text-textWeak"] "Evaluate this monitor only for this environment or service. Leave a field empty to include all."
+              div_ [class_ "flex gap-2 max-sm:flex-col"] do
+                div_ [class_ "flex-1"] $ formField_ FieldSm def{value = fromMaybe "" monitorEnvironment, placeholder = "e.g. production"} "Environment" "environment" False Nothing
+                div_ [class_ "flex-1"] $ formField_ FieldSm def{value = fromMaybe "" monitorService, placeholder = "e.g. checkout"} "Service" "service" False Nothing
 
-          let selectedTeamIds = maybe V.empty (.teams) alertM
-          AlertUI.notificationSettingsSection_ teams selectedTeamIds "alert-form" alertM
+            let selectedTeamIds = maybe V.empty (.teams) alertM
+            AlertUI.notificationSettingsSection_ teams selectedTeamIds alertM
 
-          div_ [class_ "flex items-center justify-end gap-2 pt-4 pb-20 mt-4 border-t border-strokeWeak"] do
-            label_
-              [ Lucid.for_ "create-alert-toggle"
-              , class_ "btn btn-sm"
-              , role_ "button"
-              , tabindex_ "0"
-              , keyboardActivateAttr_
-              ]
-              "Cancel"
-            button_
-              [type_ "submit", class_ "btn btn-primary btn-sm"]
-              (faSprite_ "plus" "regular" "w-3.5 h-3.5" >> if isJust alertM then "Update monitor" else "Create monitor")
+            div_ [class_ "flex items-center justify-end gap-2 pt-4 pb-20 mt-4 border-t border-strokeWeak"] do
+              label_
+                [ Lucid.for_ "create-alert-toggle"
+                , class_ "btn btn-sm"
+                , role_ "button"
+                , tabindex_ "0"
+                , keyboardActivateAttr_
+                ]
+                "Cancel"
+              button_
+                [type_ "submit", class_ "btn btn-primary btn-sm"]
+                (faSprite_ "plus" "regular" "w-3.5 h-3.5" >> if isJust alertM then "Update monitor" else "Create monitor")

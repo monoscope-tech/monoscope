@@ -3,9 +3,8 @@ module Models.Apis.ErrorPatterns (
   ErrorPatternId (..),
   ErrorState (..),
   ATError (..),
+  errorTenant,
   CaptureMechanism (..),
-  enrichGeo,
-  geoFields,
   ErrorPatternL (..),
   -- Queries
   getErrorPatterns,
@@ -46,10 +45,7 @@ import Data.Aeson qualified as AE
 import Data.Default
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Generics.Product.Fields (field)
-import Data.GeoIP2 qualified as GeoIP2
 import Data.HashMap.Strict qualified as HM
-import Data.IP (IP)
-import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.Display (Display)
 import Data.Time (UTCTime, ZonedTime)
@@ -62,9 +58,10 @@ import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
+import Hasql.Transaction qualified as Tx
 import Models.Apis.LogQueries qualified as LogQueries
-import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (BaselineState (..), DB, WrappedEnumSC (..), enumLit, selectFrom)
+import Models.Ids qualified as Projects
+import Pkg.DeriveUtils (BaselineState (..), DB, WrappedEnumSC (..), enumLit, rawSql, selectFrom)
 import Relude hiding (id)
 import Utils (truncateHour)
 
@@ -204,7 +201,8 @@ data ATError = ATError
   , hash :: Text
   , parentHash :: Maybe Text
   , shapeHash :: Maybe Text
-  , isFramework :: Bool
+  , isFramework :: Maybe Bool
+  -- ^ absent in error_data stored before two-tier fingerprinting
   , technology :: Maybe LogQueries.SDKTypes
   , requestMethod :: Maybe Text
   , requestPath :: Maybe Text
@@ -224,10 +222,13 @@ data ATError = ATError
   , -- Everything below is read from OTel semantic-convention attributes, and absent
     -- from rows stored before it existed (the codec defaults a missing field to Nothing).
     release :: Maybe Text
+  , tenantId :: Maybe Text
   , handled :: Maybe Bool
   , mechanism :: Maybe CaptureMechanism
   , level :: Maybe Text
   , userAgent :: Maybe Text
+  , synthetic :: Maybe Text
+  -- ^ @user_agent.synthetic.type@ (@bot@ | @test@): automated traffic, kept out of the Inbox.
   , browser :: Maybe Text
   , os :: Maybe Text
   , device :: Maybe Text
@@ -247,38 +248,6 @@ data ATError = ATError
   deriving (FromField, ToField) via Aeson ATError
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake ATError
   deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb ATError
-
-
--- | Place an error by its @client.address@ when the SDK sent no @geo.*@ attributes.
-enrichGeo :: GeoIP2.GeoDB -> ATError -> ATError
-enrichGeo db e
-  | isJust e.geoCountry = e
-  | otherwise = maybe e place (e.userIp >>= readMaybe @IP . toString >>= rightToMaybe . GeoIP2.rawGeoData db)
-  where
-    place f = let (country, region, city) = geoFields f in e{geoCountry = country, geoRegion = region, geoCity = city}
-
-
--- | (country, region, city) from one MaxMind-format record. MaxMind databases nest
--- (@country.iso_code@, @subdivisions[0].iso_code@, @city.names.en@; DB-IP names the subdivision
--- without an iso_code); IPinfo's are flat (@country_code@, @region@, @city@).
---
--- >>> let m = GeoIP2.DataMap . Map.fromList . map (\(k, v) -> (GeoIP2.DataString k, v)); s = GeoIP2.DataString
--- >>> geoFields (m [("country", m [("iso_code", s "US")]), ("city", m [("names", m [("en", s "Santa Clara")])]), ("subdivisions", GeoIP2.DataArray [m [("iso_code", s "CA")]])])
--- (Just "US",Just "CA",Just "Santa Clara")
--- >>> geoFields (m [("country", m [("iso_code", s "US")]), ("subdivisions", GeoIP2.DataArray [m [("names", m [("en", s "California")])]])])
--- (Just "US",Just "California",Nothing)
--- >>> geoFields (m [("country_code", s "NG"), ("region", s "Lagos"), ("city", s "Ikeja")])
--- (Just "NG",Just "Lagos",Just "Ikeja")
--- >>> geoFields (m [("asn", s "AS1")])
--- (Nothing,Nothing,Nothing)
-geoFields :: GeoIP2.GeoField -> (Maybe Text, Maybe Text, Maybe Text)
-geoFields f = (at ["country", "iso_code"] <|> at ["country_code"], at ["subdivisions", "iso_code"] <|> at ["subdivisions", "names", "en"] <|> at ["region"], at ["city", "names", "en"] <|> at ["city"])
-  where
-    at = (`walk` f)
-    walk [] (GeoIP2.DataString t) = Just t
-    walk (k : ks) (GeoIP2.DataMap m) = walk ks =<< Map.lookup (GeoIP2.DataString k) m
-    walk ks (GeoIP2.DataArray (x : _)) = walk ks x
-    walk _ _ = Nothing
 
 
 -- | Get error patterns for a project with optional state filter (excludes merged patterns)
@@ -419,9 +388,9 @@ setErrorPatternAssignee eid assigneeIdM now =
       |]
 
 
-updateErrorPatternAnalysis :: DB es => ErrorPatternId -> Text -> Text -> Eff es Int64
+updateErrorPatternAnalysis :: ErrorPatternId -> Text -> Text -> Tx.Transaction ()
 updateErrorPatternAnalysis eid rc eCat =
-  Hasql.interpExecute [HI.sql| UPDATE apis.error_patterns SET root_cause = #{rc}, error_category = #{eCat} WHERE id = #{eid} |]
+  Hasql.executeTx [HI.sql| UPDATE apis.error_patterns SET root_cause = #{rc}, error_category = #{eCat} WHERE id = #{eid} |]
 
 
 updateErrorPatternSubscription :: DB es => ErrorPatternId -> Bool -> Int -> UTCTime -> Eff es Int64
@@ -549,6 +518,16 @@ findCanonicalMatch pid service eType msg =
         ORDER BY created_at ASC LIMIT 1 |]
 
 
+-- | The customer an error hit: the tenant's name, else its id.
+--
+-- >>> errorTenant (def :: ATError){tenantId = Just "t-1"}
+-- Just "t-1"
+-- >>> errorTenant (def :: ATError){tenantName = Just "Acme", tenantId = Just "t-1"}
+-- Just "Acme"
+errorTenant :: ATError -> Maybe Text
+errorTenant e = e.tenantName <|> e.tenantId
+
+
 -- | What an upsert did to a single pattern row.
 data UpsertOutcome = UOInserted | UORegressed | UOUnchanged
   deriving stock (Eq, Generic, Read, Show)
@@ -566,20 +545,20 @@ batchUpsertErrorPatterns pid errors now =
       [HI.sql| INSERT INTO apis.error_patterns (
             project_id, error_type, message, stacktrace, hash, parent_hash, shape_hash, is_framework,
             environment, service, runtime, error_data, first_release, last_release, last_release_at, last_release_since,
-            first_trace_id, first_trace_at, recent_trace_id, recent_trace_at, last_event_at,
+            first_trace_id, first_trace_at, recent_trace_id, recent_trace_at, last_event_at, synthetic,
             occurrences_1m, occurrences_5m, occurrences_1h, occurrences_24h)
           SELECT #{pid}, u.error_type, u.message, u.stacktrace, u.hash, u.parent_hash, u.shape_hash, u.is_framework,
                  u.environment, u.service, u.runtime, u.error_data, u.release, u.release, CASE WHEN u.release IS NOT NULL THEN u.event_at END, CASE WHEN u.release IS NOT NULL THEN u.event_at END,
                  u.trace_id, CASE WHEN u.trace_id IS NOT NULL THEN u.event_at END,
-                 u.trace_id, CASE WHEN u.trace_id IS NOT NULL THEN u.event_at END, u.event_at, u.cnt, u.cnt, u.cnt, u.cnt
+                 u.trace_id, CASE WHEN u.trace_id IS NOT NULL THEN u.event_at END, u.event_at, u.synthetic, u.cnt, u.cnt, u.cnt, u.cnt
           FROM (SELECT unnest(#{V.map (.errorType) errs}::text[]) AS error_type, unnest(#{V.map (.message) errs}::text[]) AS message,
                        unnest(#{V.map (.stackTrace) errs}::text[]) AS stacktrace, unnest(#{V.map (.hash) errs}::text[]) AS hash,
                        unnest(#{V.map (.parentHash) errs}::text[]) AS parent_hash, unnest(#{V.map (.shapeHash) errs}::text[]) AS shape_hash,
-                       unnest(#{V.map (.isFramework) errs}::bool[]) AS is_framework,
+                       unnest(#{V.map (fromMaybe False . (.isFramework)) errs}::bool[]) AS is_framework,
                        unnest(#{V.map (.environment) errs}::text[]) AS environment, unnest(#{V.map (.serviceName) errs}::text[]) AS service,
                        unnest(#{V.map (.runtime) errs}::text[]) AS runtime, unnest(#{V.map HI.AsJsonb errs}::jsonb[]) AS error_data,
                        unnest(#{V.map (.release) errs}::text[]) AS release, unnest(#{traceIds}::text[]) AS trace_id,
-                       unnest(#{V.map (.when) errs}::timestamptz[]) AS event_at, unnest(#{counts}::bigint[]) AS cnt) u
+                       unnest(#{V.map (.when) errs}::timestamptz[]) AS event_at, unnest(#{counts}::bigint[]) AS cnt, unnest(#{synthetic}::bool[]) AS synthetic) u
           ON CONFLICT (project_id, hash) DO UPDATE SET
             updated_at = #{now},
             last_event_at = GREATEST(apis.error_patterns.last_event_at, EXCLUDED.last_event_at),
@@ -592,7 +571,12 @@ batchUpsertErrorPatterns pid errors now =
             -- Toastable columns (message, error_data, parent_hash) are content-derived from hash
             -- and refreshed only on regression to avoid pg_toast bloat from per-occurrence rewrites.
             message = CASE WHEN ^{regresses} THEN EXCLUDED.message ELSE apis.error_patterns.message END,
-            error_data = CASE WHEN ^{regresses} THEN EXCLUDED.error_data ELSE apis.error_patterns.error_data END,
+            -- Also when this occurrence identifies more (user, tenant) than the sample alerts render;
+            -- unidentified occurrences never read the stored, TOASTed sample.
+            error_data = CASE WHEN ^{regresses} THEN EXCLUDED.error_data
+                              WHEN ^{identifies "EXCLUDED"} = 0 THEN apis.error_patterns.error_data
+                              WHEN ^{identifies "EXCLUDED"} > ^{identifies "apis.error_patterns"} THEN EXCLUDED.error_data
+                              ELSE apis.error_patterns.error_data END,
             parent_hash = CASE WHEN ^{regresses} THEN EXCLUDED.parent_hash ELSE apis.error_patterns.parent_hash END,
             -- Write-once, which is how the 23,372 rows that predate the column acquire
             -- one: a row takes its shape the next time it occurs and never pays a
@@ -624,6 +608,7 @@ batchUpsertErrorPatterns pid errors now =
               THEN EXCLUDED.first_trace_at ELSE apis.error_patterns.first_trace_at END,
             first_trace_id = COALESCE(apis.error_patterns.first_trace_id, EXCLUDED.first_trace_id),
             is_framework = EXCLUDED.is_framework,
+            synthetic = apis.error_patterns.synthetic AND EXCLUDED.synthetic,
             occurrences_1m = apis.error_patterns.occurrences_1m + EXCLUDED.occurrences_1m,
             occurrences_5m = apis.error_patterns.occurrences_5m + EXCLUDED.occurrences_1m,
             occurrences_1h = apis.error_patterns.occurrences_1h + EXCLUDED.occurrences_1m,
@@ -642,9 +627,10 @@ batchUpsertErrorPatterns pid errors now =
   where
     -- Group by hash: keep the latest occurrence (by event time, not batch order — a batch
     -- is not time-ordered) + sum count (avoids ON CONFLICT duplicate-row error).
-    -- The bang keeps the running count forced: a hot hash otherwise accumulates one thunk per occurrence.
-    (errs, counts) =
-      V.unzip $ V.fromList $ HM.elems $ HM.fromListWith (\(a, n) (b, !k) -> (bool b a (a.when >= b.when), n + k)) [(e.hash, (bounded e, 1 :: Int)) | e <- V.toList errors]
+    -- The bangs keep the running count and flag forced: a hot hash otherwise accumulates one thunk per occurrence.
+    -- A group is synthetic only if every occurrence is.
+    (errs, counts, synthetic) =
+      V.unzip3 $ V.fromList $ HM.elems $ HM.fromListWith (\(a, n, s) (b, !k, !t) -> (bool b a (a.when >= b.when), n + k, s && t)) [(e.hash, (bounded e, 1 :: Int, isJust e.synthetic)) | e <- V.toList errors]
     -- error_data keeps one occurrence for display: a message embedding a whole SQL statement ran to
     -- 21 MB a row. The hash is already taken, so trimming changes no grouping.
     bounded e = e & field @"message" %~ T.take 4000 & field @"rootErrorMessage" %~ T.take 4000 & field @"stackTrace" %~ T.take 16000
@@ -654,6 +640,10 @@ batchUpsertErrorPatterns pid errors now =
     -- A resolved pattern regresses on its next occurrence, unless it was resolved "in
     -- next release" and the occurrence still reports that release.
     newerRelease = [HI.sql| EXCLUDED.last_release IS NOT NULL AND (apis.error_patterns.last_release_at IS NULL OR EXCLUDED.last_release_at >= apis.error_patterns.last_release_at) |]
+    identifies :: Text -> HI.Sql
+    identifies row = rawSql $ "((COALESCE(" <> d "user_id" <> ", " <> d "user_email" <> ") IS NOT NULL)::int + (COALESCE(" <> d "tenant_name" <> ", " <> d "tenant_id" <> ") IS NOT NULL)::int)"
+      where
+        d k = row <> ".error_data->>'" <> k <> "'"
     regresses =
       [HI.sql| apis.error_patterns.state = 'resolved'
                AND (apis.error_patterns.resolved_in_release IS NULL

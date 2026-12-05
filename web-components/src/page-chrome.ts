@@ -44,16 +44,22 @@ onReady(function(){
           };
 
           // Event delegation for tooltips - single listener, no querySelectorAll per afterSettle
-          document.body.addEventListener('mouseover', function(e: Event) {
-            const element = (e.target as Element)?.closest?.('[data-tippy-content]') as (HTMLElement & { _tippy?: unknown }) | null;
+          function showTooltip(e: Event) {
+            const target = e.target as Element;
+            const element = (target?.closest?.('[data-tippy-content], [data-tippy-theme="trace-span"]') ?? (e.type === 'focusin' ? target?.querySelector?.('[data-tippy-theme="trace-span"]') : null)) as (HTMLElement & { _tippy?: unknown }) | null;
             if (!element || element._tippy) return;
             destroyTip();
 
             const content = element.getAttribute('data-tippy-content') || '';
             const isMultiline = content.length > 80 || content.includes('\n');
+            const isTraceSpan = element.dataset.tippyTheme === 'trace-span';
+            const tooltipContent = isTraceSpan
+              ? element.querySelector<HTMLTemplateElement>('template[data-trace-tooltip]')!.content.firstElementChild!.cloneNode(true) as HTMLElement
+              : content;
             if (typeof (window as any).tippy !== 'function') return;
             const instance = (window as any).tippy(element, {
-              delay: [isTooltipWarm ? 0 : 100, 0],
+              // A block of text covering neighbouring rows must not flash up while the pointer sweeps past.
+              delay: [isMultiline ? 350 : isTooltipWarm ? 0 : 100, 0],
               duration: 0,
               updateDuration: 0,
               animateFill: false,
@@ -63,14 +69,16 @@ onReady(function(){
               followCursor: false,
               flipOnUpdate: false,
               lazy: true,
-              maxWidth: isMultiline ? 720 : 350,
+              content: tooltipContent,
+              interactive: isTraceSpan,
+              triggerTarget: isTraceSpan ? element.closest('.waterfall-row') ?? element : element,
+              appendTo: document.body,
+              offset: isTraceSpan ? [0, 6] : [0, 10],
+              maxWidth: isTraceSpan ? 440 : isMultiline ? 720 : 350,
               // Preserve newlines / monospace alignment for SQL and other long text.
               onCreate(inst: any) {
-                if (isMultiline) {
-                  inst.popper.querySelector('.tippy-content')!.style.whiteSpace = 'pre-wrap';
-                  inst.popper.querySelector('.tippy-content')!.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
-                  inst.popper.querySelector('.tippy-content')!.style.fontSize = '12px';
-                  inst.popper.querySelector('.tippy-content')!.style.textAlign = 'left';
+                if (isMultiline && !isTraceSpan) {
+                  Object.assign(inst.popper.querySelector('.tippy-content')!.style, { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '12px', textAlign: 'left' });
                 }
               },
               onShow() {
@@ -90,7 +98,10 @@ onReady(function(){
             });
             liveTip = instance;
             instance.show();
-          });
+          }
+          document.body.addEventListener('mouseover', showTooltip);
+          document.body.addEventListener('focusin', showTooltip);
+          document.body.addEventListener('keydown', (e) => { if (e.key === 'Escape') liveTip?.hide(); });
 
           // Clear tooltip warmth timeout on page unload and HTMX navigation to prevent memory leak
           window.addEventListener('beforeunload', () => { clearTimeout(tooltipWarmTimeout); destroyTip(); });
@@ -98,12 +109,12 @@ onReady(function(){
           // so the detached node and its popper aren't retained until the next hover.
           document.body.addEventListener('htmx:before:swap', () => { clearTimeout(tooltipWarmTimeout); destroyTip(); });
 
-          // Add aria-busy during HTMX requests for screen reader feedback
-          document.body.addEventListener('htmx:before:request', (e: any) => {
-            e.target.setAttribute('aria-busy', 'true');
+          // Failed fetches skip after:request; swaps can detach the source before finalization.
+          document.addEventListener('htmx:before:request', (e: any) => {
+            e.detail.ctx.sourceElement.setAttribute('aria-busy', 'true');
           });
-          document.body.addEventListener('htmx:after:request', (e: any) => {
-            e.target.removeAttribute('aria-busy');
+          document.addEventListener('htmx:finally:request', (e: any) => {
+            e.detail.ctx.sourceElement.removeAttribute('aria-busy');
           });
 
           // Progress bar for user-visible navigation/actions. Initial dashboard
@@ -111,30 +122,30 @@ onReady(function(){
           // shared global indicator eight times in parallel.
           const progressBar = document.getElementById('htmx-progress');
           if (progressBar) {
-            let activeRequests = 0;
+            // Cancelled confirmations finalize without issuing a request.
+            const activeRequests = new Set<object>();
             const isWidgetHydration = (e: any) =>
-              Boolean(e.detail?.elt?.closest?.('[data-widget], [data-chart-widget]'));
-            document.body.addEventListener('htmx:before:request', (e: any) => {
+              Boolean(e.detail.ctx.sourceElement.closest('[data-widget], [data-chart-widget]'));
+            document.addEventListener('htmx:before:request', (e: any) => {
               if (isWidgetHydration(e)) return;
-              activeRequests += 1;
-              if (activeRequests !== 1) return;
+              activeRequests.add(e.detail.ctx);
+              if (activeRequests.size !== 1) return;
               progressBar.classList.remove('htmx-settling');
               progressBar.classList.add('htmx-request');
             });
-            document.body.addEventListener('htmx:after:request', (e: any) => {
-              if (isWidgetHydration(e)) return;
-              activeRequests = Math.max(0, activeRequests - 1);
-              if (activeRequests !== 0) return;
+            document.addEventListener('htmx:finally:request', (e: any) => {
+              if (!activeRequests.delete(e.detail.ctx) || activeRequests.size !== 0) return;
               progressBar.classList.remove('htmx-request');
               progressBar.classList.add('htmx-settling');
             });
           }
 
 
-          // Cmd+Enter / Ctrl+Enter form submission for textareas
+          // Cmd+Enter / Ctrl+Enter form submission for opt-in textareas
           document.addEventListener('keydown', function(e: KeyboardEvent) {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && (e.target as HTMLElement).tagName === 'TEXTAREA') {
-              const form = (e.target as HTMLElement).closest('form');
+            const target = e.target as HTMLElement;
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && target.matches?.('textarea[data-submit-on-mod-enter]')) {
+              const form = target.closest('form');
               if (form) {
                 e.preventDefault();
                 form.requestSubmit();
@@ -177,4 +188,5 @@ onReady(function(){
         url.searchParams.delete('aggregate_skip');
         window.location.href = url.toString();
     }
+
 Object.assign(window, { filterByField, viewFieldPatterns });

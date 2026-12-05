@@ -38,14 +38,16 @@ import CLI.Config (CLIConfig (..), Credential (..), credentialText)
 import Control.Lens ((.~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.Encode.Pretty qualified as AE
-import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as LBS
+import Data.Char (isControl)
 import Data.Effectful.Wreq (HTTP, deleteWith, getWith, patchWith, postWith, putWith, responseBody)
 import Data.Effectful.Wreq qualified as W
 
 -- IORef is re-exported from Relude (including atomicModifyIORef').
 -- Don't import Data.IORef directly — Relude's atomicModifyIORef' lifts into
 -- MonadIO and our import would shadow it.
+
+import Control.Retry qualified as Retry
 import Data.Text qualified as T
 import Data.Text.IO qualified
 import Data.Yaml qualified as Yaml
@@ -61,8 +63,6 @@ import Network.Wreq qualified as Wreq
 import Pkg.CLIFormat (colWidths, formatRow)
 import System.Console.ANSI qualified as ANSI
 import System.IO.Unsafe (unsafePerformIO)
-import System.Random qualified as Random
-import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (catch)
 import Web.Wire qualified as Wire
 
@@ -235,29 +235,41 @@ data APIError = APIError {statusCode :: Int, message :: Text}
 
 -- | Human-readable rendering for end-user error messages.
 -- - Connection-level errors (statusCode == 0) print the bare message.
--- - When the server returns a structured @{"error": {...}}@ body (A2),
---   surface just the one-line @message@ + @suggestion@; the SQL/Hasql
---   blob lives in @details@ which is only shown under @--debug@.
+-- - A structured @{"error": {code, message, suggestion?, ...}}@ body prints its
+--   @message@ (+ @suggestion@); query codes drop the @HTTP N:@ prefix.
+--   The raw @details@ blob is only shown under @--debug@.
 -- - Otherwise, falls back to @HTTP N: <body>@.
 renderAPIError :: APIError -> Text
-renderAPIError e
-  | e.statusCode == 0 = e.message
-  | otherwise = case decodeStructured e.message of
-      Just (code, msg, suggestionM)
-        | code == "unknown_field" || code == "invalid_query" || code == "validation" ->
-            msg <> maybe "" (\s -> " (" <> s <> ")") suggestionM
-      _ -> "HTTP " <> show e.statusCode <> ": " <> e.message
+renderAPIError e =
+  T.filter (\c -> c == '\n' || not (isControl c))
+    $ if e.statusCode == 0
+      then e.message
+      else case AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 e.message) of
+        Just (Wire.ApiProblemBody p) -> bool ("HTTP " <> show e.statusCode <> ": ") "" (p.code `elem` [Wire.PUnknownField, Wire.PInvalidQuery]) <> p.message <> foldMap (\s -> " (" <> s <> ")") p.suggestion
+        Nothing -> "HTTP " <> show e.statusCode <> ": " <> e.message
+
+
+-- | A login session the server refused is fixed by logging in again: say so, unless the
+-- server's message already does. API keys are left alone; they need a new key, not a login.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> let sess = Just (Session UUID.nil); refused = APIError 401 "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid API key, session, or project access\"}}"
+-- >>> renderAPIError (loginHint sess refused)
+-- "HTTP 401: Invalid API key, session, or project access (Run `monoscope auth login` to sign in again.)"
+-- >>> renderAPIError (loginHint sess (APIError 401 "{\"error\":{\"code\":\"session_expired\",\"message\":\"Your Monoscope login has expired. Run `monoscope auth login` to sign in again.\"}}"))
+-- "HTTP 401: Your Monoscope login has expired. Run `monoscope auth login` to sign in again."
+-- >>> renderAPIError (loginHint sess (APIError 401 "Unauthorized (GET https://x/api)"))
+-- "HTTP 401: Unauthorized (GET https://x/api) Run `monoscope auth login` to sign in again."
+-- >>> renderAPIError (loginHint (Just (ApiKey "k")) refused)
+-- "HTTP 401: Invalid API key, session, or project access"
+loginHint :: Maybe Credential -> APIError -> APIError
+loginHint (Just (Session _)) e
+  | e.statusCode == 401
+  , not ("monoscope auth login" `T.isInfixOf` e.message) =
+      APIError e.statusCode $ maybe (e.message <> " " <> hint) (\(Wire.ApiProblemBody p) -> decodeUtf8 $ AE.encode $ Wire.ApiProblemBody p{Wire.suggestion = Just hint}) (AE.decodeStrict (encodeUtf8 e.message))
   where
-    decodeStructured txt = case AE.eitherDecodeStrict @AE.Value (encodeUtf8 txt) of
-      Right (AE.Object o)
-        | Just (AE.Object err) <- KM.lookup "error" o
-        , Just (AE.String c) <- KM.lookup "code" err
-        , Just (AE.String m) <- KM.lookup "message" err ->
-            let s = case KM.lookup "suggestion" err of
-                  Just (AE.String x) -> Just x
-                  _ -> Nothing
-             in Just (c, m, s)
-      _ -> Nothing
+    hint = "Run `monoscope auth login` to sign in again."
+loginHint _ e = e
 
 
 -- | Build common request options (auth + project header + query params).
@@ -290,7 +302,7 @@ apiGet cfg path params = do
   withRetry 2
     $ catch
       (Right . (^. responseBody) <$> getWith opts (toString $ cfg.apiUrl <> path))
-      (pure . Left . httpExToError)
+      (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 -- | Retry once on transient failures: 502/503/504, gateway timeouts, and
@@ -299,23 +311,11 @@ apiGet cfg path params = do
 -- small jittered backoff (250–750 ms) keeps the retry cheap and avoids
 -- thundering-herd on shared CF edges.
 withRetry :: (Environment :> es, IOE :> es) => Int -> Eff es (Either APIError a) -> Eff es (Either APIError a)
-withRetry n act = go n
+withRetry n act = Retry.retrying (Retry.fullJitterBackoff 500_000 <> Retry.limitRetries n) (const retryable) (const act)
   where
-    transient code = code `elem` [502, 503, 504, 522, 524]
-    go remaining = do
-      r <- act
-      case r of
-        Right v -> pure (Right v)
-        Left e
-          | remaining > 0
-          , transient e.statusCode || isTransientMessage e.message -> do
-              jitter <- liftIO $ Random.randomRIO (250_000, 750_000 :: Int)
-              liftIO $ threadDelay jitter
-              printDebug $ "retrying after transient error: " <> e.message
-              go (remaining - 1)
-          | otherwise -> pure (Left e)
-    isTransientMessage msg =
-      "ResponseTimeout" `T.isInfixOf` msg || "ResponseBodyTooShort" `T.isInfixOf` msg
+    retryable = \case
+      Left e | e.statusCode `elem` [502, 503, 504, 522, 524] || any (`T.isInfixOf` e.message) ["ResponseTimeout", "ResponseBodyTooShort"] -> printDebug ("retrying after transient error: " <> e.message) $> True
+      _ -> pure False
 
 
 -- | Explicit @forall@ pins the type-variable order at @es, a@ so call sites
@@ -361,7 +361,7 @@ apiDelete cfg path = do
   opts <- reqOpts cfg []
   catch
     (deleteWith opts (toString $ cfg.apiUrl <> path) $> Right ())
-    (pure . Left . httpExToError)
+    (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 jsonCall
@@ -382,7 +382,7 @@ jsonCall action cfg path params body = do
         resp <- action opts url (AE.encode body)
         pure $ decodeBody (Right (resp ^. responseBody))
     )
-    (pure . Left . httpExToError)
+    (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 -- | Decode a JSON response body. Empty bodies are treated as an explicit error —
@@ -400,7 +400,7 @@ decodeBody (Right bs)
 -- Decode failures (including empty bodies) surface through 'apiGetJson' /
 -- 'decodeBody' as @APIError 0@, rendered by 'renderAPIError' as the bare
 -- message — same as the connection-error branch.
-withAPIResult :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Text -> [(Text, Text)] -> (AE.Value -> Eff es ()) -> Eff es ()
+withAPIResult :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Text -> [(Text, Text)] -> (AE.Value -> Eff es a) -> Eff es a
 withAPIResult cfg path params onSuccess =
   apiGetJson @_ @AE.Value cfg path params >>= \case
     Left err -> dieWith (renderAPIError err)
@@ -467,7 +467,8 @@ httpExToError (HttpExceptionRequest req (StatusCodeException resp body)) =
             _ -> "upstream error " <> show code <> " (HTML response, suppressed)"
         | T.null bodyTxt = statusMsg
         | otherwise = bodyTxt
-   in APIError code (friendly <> " (" <> reqSummary req <> ")")
+   in -- A structured body stays bare JSON so 'renderAPIError' can decode it.
+      APIError code $ if isJust (AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 bodyTxt)) then bodyTxt else friendly <> " (" <> reqSummary req <> ")"
 httpExToError (HttpExceptionRequest req (ConnectionFailure _)) =
   APIError 0 ("connection failed — is the server running? (" <> reqSummary req <> ")")
 httpExToError (HttpExceptionRequest req ResponseTimeout) =

@@ -24,16 +24,18 @@ const PAGE = logPage(['a'], {
 const fakeWorker = () => {
   const posted: any[] = [];
   let instance: any;
+  const instances: any[] = [];
   class FakeWorker {
     onmessage: ((e: any) => void) | null = null;
     onerror: ((e: any) => void) | null = null;
     constructor() {
       instance = this;
+      instances.push(this);
     }
     postMessage(msg: any) {
       posted.push(msg);
     }
-    terminate() {}
+    terminate = vi.fn();
     addEventListener() {}
     removeEventListener() {}
   }
@@ -41,6 +43,7 @@ const fakeWorker = () => {
   (globalThis as any).Worker = FakeWorker;
   return {
     posted,
+    instances,
     reply: (data: any) => instance.onmessage?.({ data }),
     restore: () => ((globalThis as any).Worker = original),
   };
@@ -82,11 +85,13 @@ describe('the head early-fetch promise', () => {
     const fetchOnce = await realTransport();
     await fetchOnce('/first');
 
-    void fetchOnce('/second');
+    const second = fetchOnce('/second');
     await Promise.resolve();
 
     expect((window as any).logDataPromise).toBeNull();
     expect(worker.posted.map((m) => m.url)).toEqual(['/second']);
+    worker.reply({ type: 'success', id: worker.posted[0].id, tree: [], meta: {} });
+    await second;
     worker.restore();
   });
 
@@ -104,14 +109,73 @@ describe('the head early-fetch promise', () => {
 });
 
 describe('the worker path', () => {
+  test('disconnect settles outstanding worker requests', async () => {
+    const worker = fakeWorker();
+    try {
+      const el = await mountList();
+      const settled = vi.fn();
+      void (el as any).transport('/pending').then(settled, settled);
+      el.remove();
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce());
+      expect(settled.mock.calls[0][0]).toMatchObject({ name: 'AbortError' });
+    } finally {
+      worker.restore();
+    }
+  });
+
+  test('an obsolete worker error cannot terminate its replacement', async () => {
+    const worker = fakeWorker();
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(PAGE)));
+    try {
+      const el = await mountList();
+      el.remove();
+      document.body.appendChild(el);
+      await el.updateComplete;
+      const pending = (el as any).transport('/replacement');
+      worker.instances[0].onerror({ message: '' });
+      expect(worker.instances[1].terminate).not.toHaveBeenCalled();
+      worker.reply({ type: 'success', id: worker.posted[0].id, tree: [], meta: {} });
+      await pending;
+    } finally {
+      worker.restore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('only the current worker request may publish a query-box error', async () => {
+    const worker = fakeWorker();
+    const parseError = vi.fn();
+    document.body.addEventListener('showParseError', parseError);
+    try {
+      const el = await mountList();
+      const obsolete = el.fetchData('/obsolete', true);
+      const current = el.fetchData('/current', true);
+      worker.reply({ type: 'success', id: worker.posted[1].id, tree: [], meta: {} });
+      await current;
+      worker.reply({ type: 'error', id: worker.posted[0].id, queryError: true, expected: true, error: 'obsolete query' });
+      await obsolete;
+      expect(parseError).not.toHaveBeenCalled();
+      const invalid = el.fetchData('/invalid', true);
+      worker.reply({ type: 'error', id: worker.posted[2].id, queryError: true, expected: true, error: 'current query' });
+      await invalid;
+      expect(parseError).toHaveBeenCalledOnce();
+      expect(parseError.mock.calls[0][0].detail).toBe('current query');
+    } finally {
+      worker.restore();
+      document.body.removeEventListener('showParseError', parseError);
+    }
+  });
+
   test('posts the request with the state the worker needs to group rows', async () => {
     const worker = fakeWorker();
     const fetchOnce = await realTransport({ flipDirection: true });
 
-    void fetchOnce('/p/x/log_explorer/data?cursor=1');
+    const pending = fetchOnce('/p/x/log_explorer/data?cursor=1');
 
     expect(worker.posted[0]).toMatchObject({ type: 'fetch', url: '/p/x/log_explorer/data?cursor=1', flipDirection: true });
     expect(typeof worker.posted[0].id).toBe('number');
+    worker.reply({ type: 'success', id: worker.posted[0].id, tree: [], meta: {} });
+    await pending;
     worker.restore();
   });
 

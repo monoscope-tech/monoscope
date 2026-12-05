@@ -1,0 +1,10 @@
+diff --git a/app/page.js b/app/page.js
+--- a/app/page.js
++++ b/app/page.js
+@@ -9,5 +9,5 @@
+   const sid = (await cookies()).get('sid')?.value ?? '';
+   const { rows } = await db.query('select name from sessions where id = $1', [sid]);
+   if (!rows.length) redirect('/login');
+-  return <main style={{ width: 600 }}><h1>Orders</h1><p>Signed in as {rows[0].name}</p></main>;
++  return <main style={{ width: 600 }}><h1>Recent orders</h1><p>Signed in as {rows[0].name}</p></main>;
+ }

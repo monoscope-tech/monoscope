@@ -9,29 +9,16 @@ copyright: '2021-2026 Monoscope'
 language: GHC2024
 spec-version: 0.36.0
 
-build-type: Custom
-custom-setup:
-  dependencies:
-    - base
-    - Cabal
-    - proto-lens-setup
+build-type: Simple
 
-# `build-type: Custom` makes cabal build EVERY test suite in the package when you
-# ask it for one — `cabal test doctests` was compiling test-dev's 210 modules
-# (src/ + every integration spec) before running a single doctest, ~4.5min per CI
-# run plus a rebuild in each later step. test-dev exists only for `make
-# live-test-dev`'s GHCi session, so CI turns it off with `-f-devtest`.
+# test-dev exists only for `make live-test-dev`'s GHCi session, so CI turns it off with `-f-devtest`.
 flags:
   devtest:
     description: Build the test-dev GHCi target. Off in CI (-f-devtest).
     manual: true
     default: true
 
-build-tools:
-  - proto-lens-protoc:proto-lens-protoc
-
 extra-source-files:
-  - proto/**/*.proto
   # - README.md
   - auto-instrument-config.toml
   - static/migrations/**/*
@@ -41,6 +28,9 @@ extra-source-files:
   - static/public/assets/web-components/dist/manifest.json
   # Dashboard templates are spliced by TH the same way.
   - static/public/dashboards/*.yaml
+  - static/model_prices.json
+  # The frozen proof check is spliced into Data.Effectful.CodeReview.Explanation.
+  - src/Data/Effectful/CodeReview/proof.sh
   # - static/public/**/*.png
   # - static/public/**/*.css
   # - static/public/**/*.ttf
@@ -131,35 +121,11 @@ description: Please see the README on GitHub at <https://github.com/githubuser/m
 library:
   ghc-options:
     - -fplugin AutoInstrument
+  # Only the production image builds profiled; its vanilla pass is -O0 (see Dockerfile).
+  ghc-prof-options:
+    - -O1
   source-dirs:
     - src
-  generated-exposed-modules:
-    # Common
-    - Proto.Opentelemetry.Proto.Common.V1.Common
-    - Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-    # Resource
-    - Proto.Opentelemetry.Proto.Resource.V1.Resource
-    - Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-    # Trace
-    - Proto.Opentelemetry.Proto.Trace.V1.Trace
-    - Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-    - Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-    - Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-    # Logs
-    - Proto.Opentelemetry.Proto.Logs.V1.Logs
-    - Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-    - Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-    - Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-    # Metrics
-    - Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-    - Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-    - Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-    - Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-    # Profiles
-    - Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-    - Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-    - Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-    - Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
 
   dependencies: !include hpack-includes/lib-deps.yaml
 
@@ -198,8 +164,13 @@ tests:
       - monoscope
       - monoscope-shared
       - monoscope-cli
+      - monoscope-proto
       - hs-opentelemetry-instrumentation-auto
       - doctest >= 0.20
+      - async
+      - directory
+      - filepath
+      - process
       - relude >= 1.2.0.0
   integration-tests:
     main: Main.hs
@@ -216,17 +187,32 @@ tests:
       - monoscope
       - monoscope-cli
       - monoscope-shared
+      - monoscope-proto
+      - dotenv
+      - extra
+      - geoip2
+      - log-effectful
+      - hs-opentelemetry-exporter-otlp
+      - envy
+      - regex
       # EmbeddingFairnessSpec inspects documents passed to the LLM effect.
       - langchain-hs
+      # BotsSpec stubs the LLM effect, whose requests are OpenAI chat completions.
+      - openai
       # AuthSpec builds a Set-Cookie header the way a browser round-trips it.
       - cookie
       - case-insensitive
       # CLI.Harness drives the real CLI parser and captures its stdout.
       - optparse-applicative
       - silently
-      - these
       - hs-opentelemetry-instrumentation-auto
       - hs-opentelemetry-instrumentation-hasql
+      # HasqlGuardSpec captures the DB spans the pool emits.
+      - hs-opentelemetry-api
+      - hs-opentelemetry-sdk
+      - hs-opentelemetry-exporter-in-memory
+      # TracingSpec installs the W3C propagator the SDK's initializer would.
+      - hs-opentelemetry-propagator-w3c
       - hspec
       - log-base
       - servant-queryparam-core
@@ -234,14 +220,19 @@ tests:
       - aeson
       # EvalConformanceSpec renders an Expr to SQL via its Display instance.
       - text-display
-      # LiveTailSpec races registrations through a ki scope, and fakes a broker that throws.
+      # The log explorer spec races live-tail registrations through a ki scope, and fakes a broker that throws.
       - ki
+      # IngestionSpec connects to each OTLP/gRPC listener over IPv4 and IPv6.
+      - network
       - safe-exceptions
       # DashboardWidgetsSpec slugifies widget titles the way the page does.
       - slugify
       # MigrationRunnerSpec drives the real runner over a temp migrations dir.
       - postgresql-migration
       - temporary
+      # ImpactReviewsSpec holds a workspace lease's lock the way a live worker does.
+      - filelock
+      - tmp-postgres
       - hasql
       - hasql-interpolate
       - hasql-pool
@@ -279,11 +270,12 @@ tests:
       - text
       - cryptonite
       - aeson-pretty
-      # ApiDocsSpec re-parses the openapi.yaml route to prove it matches the JSON one.
+      # EndpointsSpec re-parses the openapi.yaml route to prove it matches the JSON one.
       - yaml
       - memory
       - base16-bytestring
       - directory
+      - filepath
       - pg-transact
       - openapi3
       - monad-time-effectful
@@ -296,6 +288,7 @@ tests:
       - unix
       - lucid
       - http-types
+      - http-api-data
       - wai
       - wai-extra
       - unordered-containers
@@ -304,7 +297,7 @@ tests:
       - kafka-effectful
       - conduit
       - minio-hs
-      # Pages.GitSyncSpec pulls Effectful's transformers-typed internals
+      # Pages.ImpactReviewsSpec throws through Control.Monad.Trans.Except
       - transformers
   unit-tests:
     main: Main.hs
@@ -314,6 +307,8 @@ tests:
       - -rtsopts
       - '"-with-rtsopts=-N -A64m"'
       - -O0
+    build-tools:
+      - hspec-discover:hspec-discover
     dependencies:
       - monoscope
       - monoscope-shared
@@ -333,8 +328,6 @@ tests:
       - text
       - uuid
       - uuid-quasi
-      # Pkg.GitSpec serves canned vendor responses to the HTTP effect
-      - http-client
       - neat-interpolation
       - aeson-qq
       - extra
@@ -349,6 +342,7 @@ tests:
       # System.ServerSpec drives hashedAssetMiddleware with a bare Request
       - wai
       - http-types
+      - http-api-data
   # test-dev: lib + integration tests as ONE GHCi target (Jade's cabal test-dev trick).
   # Use via `make live-test-dev`. Library deps come from hpack-includes/lib-deps.yaml
   # (shared with `library`); integration-only extras listed inline. Not run by `make test` / CI.
@@ -360,6 +354,20 @@ tests:
     when:
       - condition: "!flag(devtest)"
         buildable: false
+      - condition: "flag(devtest)"
+        dependencies:
+          - monoscope-cli
+          - brick
+          - vty
+          - silently
+          - hspec
+          - tmp-postgres
+          - pg-transact
+          - hs-opentelemetry-exporter-in-memory
+          - hs-opentelemetry-exporter-otlp
+          - hs-opentelemetry-propagator-w3c
+          - optparse-applicative
+          - process
     main: Main.hs
     source-dirs:
       - src
@@ -372,27 +380,6 @@ tests:
       - -O0
     build-tools:
       - hspec-discover:hspec-discover
-    generated-other-modules:
-      - Proto.Opentelemetry.Proto.Common.V1.Common
-      - Proto.Opentelemetry.Proto.Common.V1.Common_Fields
-      - Proto.Opentelemetry.Proto.Resource.V1.Resource
-      - Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields
-      - Proto.Opentelemetry.Proto.Trace.V1.Trace
-      - Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields
-      - Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService
-      - Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields
-      - Proto.Opentelemetry.Proto.Logs.V1.Logs
-      - Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields
-      - Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService
-      - Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields
-      - Proto.Opentelemetry.Proto.Metrics.V1.Metrics
-      - Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields
-      - Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService
-      - Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields
-      - Proto.Opentelemetry.Proto.Profiles.V1development.Profiles
-      - Proto.Opentelemetry.Proto.Profiles.V1development.Profiles_Fields
-      - Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService
-      - Proto.Opentelemetry.Proto.Collector.Profiles.V1development.ProfilesService_Fields
     dependencies: !include hpack-includes/lib-deps.yaml
 
 benchmarks:

@@ -22,6 +22,9 @@ module Data.Effectful.Hasql (
   labeledSession,
   labeledTransaction,
   interp,
+  interpUser,
+  userQueryOrigin,
+  isQueryRejection,
   interpTimefusion,
   interpOne,
   interpScalar,
@@ -34,7 +37,15 @@ module Data.Effectful.Hasql (
   oneTx,
   executeTx,
   withHasqlTimefusion,
-  withLabeled,
+
+  -- * Test clock
+  TestClock,
+  newTestClock,
+  advanceTime,
+  setTestTime,
+  getTestTime,
+  runMutableTime,
+  runHasqlPoolSynced,
 ) where
 
 import Control.Exception (ErrorCall (..))
@@ -45,6 +56,7 @@ import Data.Effectful.Sleep (Sleep, monotonicMicros, runSleep, sleepMicros)
 import Data.HashMap.Strict qualified as HM
 import Data.Text qualified as T
 import Data.Text.Display (Display)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, defaultTimeLocale, formatTime)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
@@ -53,23 +65,29 @@ import Effectful.Dispatch.Dynamic (interpret, send)
 import Effectful.Exception qualified as EE
 import Effectful.Labeled (Labeled, labeled)
 import Effectful.Log (Log)
-import Effectful.Log qualified as Log
+import Effectful.Time (Time (..))
+import GHC.Clock (getMonotonicTime)
 import Hasql.Errors (IsError (..), ServerError (..), SessionError (..), StatementError (..), toDetailedText)
 import Hasql.Interpolate qualified as HI
 import Hasql.Pool (UsageError (..))
 import Hasql.Session (Session)
+import Hasql.Session qualified as Session
 import Hasql.Statement (Statement)
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Language.Haskell.TH.Syntax qualified as THS
-import OpenTelemetry.Attributes (Attribute)
+import OpenTelemetry.Attributes (Attribute, toAttribute)
+import OpenTelemetry.Context qualified as Ctx
+import OpenTelemetry.Context.ThreadLocal qualified as CtxTL
 import OpenTelemetry.Instrumentation.Hasql (TracedPool)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
+import OpenTelemetry.Trace.Core qualified as Trace
 import Pkg.Deriving (WrappedEnumSC (..))
 import Relude
+import System.Logging qualified as Log
 import Text.Show (showString, showsPrec)
 import UnliftIO qualified
-import Web.HttpApiData (FromHttpApiData)
+import Web.HttpApiData (FromHttpApiData, ToHttpApiData (..))
 
 
 -- | Which store a statement runs on. One spelling serves the JSON tag, the @db_source@
@@ -81,7 +99,7 @@ import Web.HttpApiData (FromHttpApiData)
 data SqlSource = SqlPostgres | SqlTimefusion
   deriving stock (Eq, Generic, Ord, Read, Show, THS.Lift)
   deriving anyclass (NFData)
-  deriving (AE.FromJSON, AE.ToJSON, Display, FromHttpApiData) via WrappedEnumSC 'Nothing "Sql" SqlSource
+  deriving (AE.FromJSON, AE.ToJSON, Display, FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "Sql" SqlSource
 
 
 data SecuredSql = SecuredSql
@@ -90,14 +108,26 @@ data SecuredSql = SecuredSql
   }
   deriving stock (Eq, Generic, Show, THS.Lift)
   deriving anyclass (NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake SecuredSql
+  deriving (AE.ToJSON) via DAE.Snake SecuredSql
+
+
+-- | Also reads the bare-string SQL that dashboards exported to Git before 0119 gave it a source,
+-- routed as that migration did: TimeFusion, but Postgres for the endpoint variables reading
+-- @apis.endpoints@. Without it every such repository failed its import on every sync.
+--
+-- >>> map (AE.decode @SecuredSql) ["\"SELECT 1\"", "\"SELECT host FROM apis.endpoints\"", "{\"source\":\"postgres\",\"statement\":\"SELECT 2\"}"]
+-- [Just (SecuredSql {source = SqlTimefusion, statement = "SELECT 1"}),Just (SecuredSql {source = SqlPostgres, statement = "SELECT host FROM apis.endpoints"}),Just (SecuredSql {source = SqlPostgres, statement = "SELECT 2"})]
+instance AE.FromJSON SecuredSql where
+  parseJSON = \case
+    AE.String sql -> pure $ SecuredSql (bool SqlTimefusion SqlPostgres ("apis.endpoints" `T.isInfixOf` sql)) sql
+    v -> coerce <$> AE.parseJSON @(DAE.Snake SecuredSql) v
 
 
 data Hasql :: Effect where
   UseSession :: Session a -> Hasql m (Either UsageError a)
   -- | Run a single Statement so the instrumentation wrapper can attach
-  -- db.statement / db.operation.name to the span.
-  UseStatement :: params -> Statement params a -> Hasql m (Either UsageError a)
+  -- db.statement / db.operation.name (plus the given attributes) to the span.
+  UseStatement :: HM.HashMap Text Attribute -> params -> Statement params a -> Hasql m (Either UsageError a)
   -- | Run an opaque Session under a caller-chosen span name + extra attributes.
   -- Use for transactions and multi-statement scripts where SQL can't be auto-extracted.
   UseLabeledSession :: Text -> HM.HashMap Text Attribute -> Session a -> Hasql m (Either UsageError a)
@@ -149,10 +179,18 @@ instance Exception HasqlException where
 -- True
 -- >>> isTransientUsageError (tfPoolExhausted "Arrow error: invalid UTF-8")
 -- False
+--
+-- A driver error is hasql giving up on a connection mid-statement (cleanup after an
+-- interruption failed when TF restarted under it). As with a reset connection, a retry is the
+-- recovery; a replayed ingest batch is deduplicated by TF:
+--
+-- >>> isTransientUsageError (SessionUsageError (DriverSessionError "Failed to clean up after interruption"))
+-- True
 isTransientUsageError :: UsageError -> Bool
 isTransientUsageError = \case
   AcquisitionTimeoutUsageError -> True
   ConnectionUsageError _ -> True
+  SessionUsageError DriverSessionError{} -> True
   SessionUsageError e -> isTransient e || emptySqlState e
   where
     -- A real PG/TimescaleDB execution error always carries a 5-char SQLSTATE.
@@ -257,21 +295,38 @@ isUniqueViolation :: HasqlException -> Bool
 isUniqueViolation = (== Just "23505") . serverErrorCode
 
 
+-- | Each DB span also carries @db.client.connection.wait_time@ (seconds): the span wraps the
+-- pool checkout, so a 20 ms lookup that waited 1.5 s for a connection read as a 1.5 s slow
+-- query (#803) with nothing to tell the two apart.
 runHasqlPool :: IOE :> es => TracedPool -> Eff (Hasql ': es) a -> Eff es a
 runHasqlPool pool = interpret \_ -> \case
-  UseSession s -> OHasql.use pool s
-  UseStatement p st -> OHasql.useStatement pool p st
-  UseLabeledSession n xs s -> OHasql.useSession pool n xs s
+  UseSession s -> waited \pre -> OHasql.use pool (pre *> s)
+  UseStatement xs p st -> waited \pre -> uncurry (OHasql.useSession pool) ((<> xs) <$> statementSpan pool st) (pre *> Session.statement p st)
+  UseLabeledSession n xs s -> waited \pre -> OHasql.useSession pool n xs (pre *> s)
+  where
+    waited run = liftIO do
+      start <- getMonotonicTime
+      run $ liftIO do
+        acquired <- getMonotonicTime
+        traverse_ (\sp -> Trace.addAttribute sp "db.client.connection.wait_time" (acquired - start)) . Ctx.lookupSpan =<< CtxTL.getContext
+
+
+-- | The span name and attributes 'OHasql.useStatement' gives a statement.
+statementSpan :: TracedPool -> Statement p a -> (Text, HM.HashMap Text Attribute)
+statementSpan pool st = (fromMaybe "hasql.statement" op <> foldMap (" " <>) (OHasql.saDbName (OHasql.poolAttrs pool)), HM.fromList $ ("db.statement", toAttribute sql) : [("db.operation.name", toAttribute o) | Just o <- [op]])
+  where
+    sql = OHasql.extractStatementSql st
+    op = OHasql.extractOperationName sql
 
 
 -- | Run a `Session`, throwing `HasqlException` on `UsageError`. Mirrors
 -- `Hasql.Pool.use` — opaque sessions get the generic `hasql.session <db>` span.
 use :: Hasql :> es => Session a -> Eff es a
-use s = send (UseSession s) >>= either (EE.throwIO . HasqlException) pure
+use s = send (UseSession s) >>= throwUsage
 
 
 statement :: Hasql :> es => params -> Statement params a -> Eff es a
-statement p st = send (UseStatement p st) >>= either (EE.throwIO . HasqlException) pure
+statement p st = send (UseStatement mempty p st) >>= throwUsage
 
 
 -- | Run a `hasql-interpolate` `Sql` value as a prepared statement.
@@ -279,10 +334,39 @@ interp :: (HI.DecodeResult a, Hasql :> es) => HI.Sql -> Eff es a
 interp s = statement () (HI.interp True s)
 
 
--- | TimeFusion plans named prepared statements before seeing parameters, missing partition
--- pruning and cache admission. PostgreSQL still needs preparation for parameter inference.
-interpTimefusion :: (HI.DecodeResult a, Hasql :> es, Labeled "timefusion" Hasql :> es) => Bool -> HI.Sql -> Eff es a
-interpTimefusion useTf = withHasqlTimefusion useTf . statement () . HI.interp (not useTf)
+-- | 'interp' for SQL a user wrote: the log explorer's KQL and secured user SQL. Its span is
+-- tagged with 'userQueryOrigin', so a statement refused for what it says files no runtime issue.
+-- Chart widgets run on postgresql-simple and are not tagged.
+interpUser :: (HI.DecodeResult a, Hasql :> es) => HI.Sql -> Eff es a
+interpUser s = send (UseStatement (one (toAttribute <$> userQueryOrigin)) () (HI.interp True s)) >>= throwUsage
+
+
+throwUsage :: Either UsageError a -> Eff es a
+throwUsage = either (EE.throwIO . HasqlException) pure
+
+
+userQueryOrigin :: (Text, Text)
+userQueryOrigin = ("monoscope.query.origin", "user")
+
+
+-- | A statement the database refused for what it says rather than because it failed: SQLSTATE
+-- classes 22 (data) and 42 (syntax or access), and the planner and cast errors TimeFusion
+-- reports as XX000. On a user's query that is their mistake, answered with a 4xx.
+--
+-- >>> map (uncurry isQueryRejection) [("XX000", "XX000: Arrow error: Cast error: Cannot cast string 'x' to value of Float32 type"), ("42703", "column \"ur\" does not exist"), ("22P02", "invalid input syntax for type double precision")]
+-- [True,True,True]
+-- >>> map (uncurry isQueryRejection) [("XX000", "Resources exhausted: too many concurrent heavy queries"), ("57014", "canceling statement due to statement timeout"), ("", ": ")]
+-- [False,False,False]
+isQueryRejection :: Text -> Text -> Bool
+isQueryRejection code msg =
+  (T.take 2 code `elem` ["22", "42"])
+    || (code == "XX000" && any (`T.isInfixOf` msg) ["Arrow error: Cast error", "Schema error", "Error during planning", "SQL error"])
+
+
+-- | Unprepared: TimeFusion plans named prepared statements before seeing parameters, missing
+-- partition pruning and cache admission.
+interpTimefusion :: (HI.DecodeResult a, Labeled "timefusion" Hasql :> es) => HI.Sql -> Eff es a
+interpTimefusion = withHasqlTimefusion . statement () . HI.interp False
 
 
 -- | Run a query expecting at most one row.
@@ -370,18 +454,8 @@ labeledTransaction
 labeledTransaction name iso mode tx = labeledSession name mempty (TxS.transaction iso mode (guardWriteTx mode tx))
 
 
--- | Generic helper: route an effect through a labelled variant when a flag is on.
-withLabeled
-  :: forall name e es a
-   . (Labeled name e :> es, e :> es)
-  => Bool -> Eff (e ': es) a -> Eff es a
-withLabeled cond q = if cond then labeled @name @e q else subsume q
-
-
-withHasqlTimefusion
-  :: (Hasql :> es, Labeled "timefusion" Hasql :> es)
-  => Bool -> Eff (Hasql ': es) a -> Eff es a
-withHasqlTimefusion = withLabeled @"timefusion" @Hasql
+withHasqlTimefusion :: Labeled "timefusion" Hasql :> es => Eff (Hasql ': es) a -> Eff es a
+withHasqlTimefusion = labeled @"timefusion" @Hasql
 
 
 -- | Exponential backoff schedule shared by the write ('retryHasqlWrite') and
@@ -437,3 +511,62 @@ retryTransientLoop budgetMicros msg key label act = do
 retryTransientEff :: (IOE :> es, Log :> es) => Int -> Text -> Eff es a -> Eff es a
 retryTransientEff budgetMicros op act =
   either UnliftIO.throwIO pure =<< runSleep (retryTransientLoop budgetMicros "retryTransientEff: transient read error, retrying" "op" op (raise act))
+
+
+-- Mutable test clock for unified time testing.
+--
+-- Provides a controllable, advanceable clock backed by an 'IORef UTCTime'.
+-- In tests, use 'runMutableTime' instead of 'runFrozenTime' to get a clock
+-- that can be fast-forwarded with 'advanceTime'.
+--
+-- The companion migration 0094_app_now_function.sql defines a PostgreSQL
+-- @app_now()@ that reads the @app.current_time@ GUC. 'runHasqlPoolSynced' pushes
+-- the clock into that GUC before every Session, so triggers and stored
+-- procedures see the same clock as the Haskell effect. 'Pkg.TestUtils' wires it
+-- for all test DB access, which is why time-sensitive SQL in specs already
+-- observes 'advanceTime'.
+
+newtype TestClock = TestClock (IORef UTCTime)
+
+
+newTestClock :: UTCTime -> IO TestClock
+newTestClock t = TestClock <$> newIORef t
+
+
+advanceTime :: TestClock -> NominalDiffTime -> IO ()
+advanceTime (TestClock ref) dt = modifyIORef' ref (addUTCTime dt)
+
+
+setTestTime :: TestClock -> UTCTime -> IO ()
+setTestTime (TestClock ref) = writeIORef ref
+
+
+getTestTime :: TestClock -> IO UTCTime
+getTestTime (TestClock ref) = readIORef ref
+
+
+-- | 'MonotonicTime' stays on the real clock; only 'CurrentTime' is controllable.
+runMutableTime :: IOE :> es => TestClock -> Eff (Time ': es) a -> Eff es a
+runMutableTime clock = interpret $ \_ -> \case
+  CurrentTime -> liftIO $ getTestTime clock
+  MonotonicTime -> liftIO getMonotonicTime
+
+
+-- | Hasql twin of 'runHasqlPool' that pushes the test clock into the
+-- @app.current_time@ GUC before each Session. Use in tests that exercise
+-- triggers / stored procedures going through @app_now()@. The setting is
+-- session-scoped (@is_local=false@) so it survives the auto-commit boundary
+-- between the @SET@ and the user's Session, but every call re-sets it so
+-- the pool may freely rotate connections without contaminating tests.
+runHasqlPoolSynced :: forall es a. IOE :> es => TestClock -> TracedPool -> Eff (Hasql ': es) a -> Eff es a
+runHasqlPoolSynced clock pool = interpret \_ -> \case
+  UseSession s -> withClock $ \pre -> OHasql.use pool (pre *> s)
+  UseStatement _ p st -> withClock $ \pre -> OHasql.use pool (pre *> Session.statement p st)
+  UseLabeledSession n xs s -> withClock $ \pre -> OHasql.useSession pool n xs (pre *> s)
+  where
+    withClock :: forall r. (Session.Session () -> IO r) -> Eff es r
+    withClock run = liftIO $ do
+      t <- getTestTime clock
+      let timeStr = formatTime defaultTimeLocale "%F %T%Q+00" t
+          setStmt = "SELECT set_config('app.current_time', '" <> toText timeStr <> "', false)"
+      run (Session.script setStmt)

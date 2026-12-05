@@ -38,7 +38,6 @@ module Models.Telemetry.Containers (
   ContainerSnapshotKey,
   containersInWindowCached,
   containersInWindow,
-  containersForReport,
   freshnessWindow,
 ) where
 
@@ -54,11 +53,10 @@ import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
 import Effectful.Labeled (Labeled)
 import Hasql.Interpolate qualified as HI
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
 import Models.Telemetry.ContainerTypes (ContainerRow (..), ContainerSnapshotKey, Runtime (..), Scope (..))
 import Relude
 import System.Clock (TimeSpec)
-import System.Types (DB)
 
 
 -- | Scope decides the runtime, except that a container may come from either kubeletstats or
@@ -111,7 +109,7 @@ memPctOfLimit r = ratio r.memBytes r.memLimit
 -- them as a parameter carries no injection risk.
 --
 -- >>> metricNameInList
--- "('container.cpu.usage','container.cpu.utilization','container.memory.working_set','container.memory.usage.total','container.memory.usage','container.memory.usage.limit','k8s.container.cpu_limit','k8s.container.cpu_request','k8s.container.memory_limit','k8s.container.memory_request','k8s.container.restarts','k8s.container.ready','k8s.pod.cpu.usage','k8s.pod.memory.working_set','k8s.pod.memory.usage','system.cpu.utilization','system.memory.usage','system.cpu.load_average.1m','system.filesystem.utilization','system.uptime')"
+-- "('container.cpu.usage','container.cpu.utilization','container.memory.working_set','container.memory.usage.total','container.memory.usage','container.memory.usage.limit','k8s.container.cpu_limit','k8s.container.cpu_request','k8s.container.memory_limit','k8s.container.memory_request','k8s.container.restarts','k8s.container.ready','k8s.pod.cpu.usage','k8s.pod.memory.working_set','k8s.pod.memory.usage','system.cpu.utilization','system.memory.usage','system.cpu.load_average.1m','system.filesystem.utilization','system.uptime','k8s.node.cpu.usage','k8s.node.memory.working_set','k8s.node.memory.available','k8s.node.filesystem.usage','k8s.node.filesystem.capacity')"
 containerMetricNames :: [Text]
 containerMetricNames =
   [ "container.cpu.usage"
@@ -137,6 +135,12 @@ containerMetricNames =
   , "system.cpu.load_average.1m"
   , "system.filesystem.utilization"
   , "system.uptime"
+  , -- kubeletstats on a node with no hostmetrics agent: CPU in cores, memory and disk in bytes.
+    "k8s.node.cpu.usage"
+  , "k8s.node.memory.working_set"
+  , "k8s.node.memory.available"
+  , "k8s.node.filesystem.usage"
+  , "k8s.node.filesystem.capacity"
   ]
 
 
@@ -279,22 +283,21 @@ normalizeRow r = withWorkload $ case r.imageTag of
 -- | Reuse the expensive wide metrics pivot across infrastructure views. Empty results stay
 -- uncached so a newly connected collector appears immediately on the next refresh.
 containersInWindowCached
-  :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es)
+  :: (IOE :> es, Labeled "timefusion" Hasql :> es)
   => Cache ContainerSnapshotKey (V.Vector ContainerRow)
   -> ContainerSnapshotKey
   -> TimeSpec
   -- ^ How long this snapshot may be reused; see 'Pkg.Components.TimePicker.cacheTtl'. The
   -- pivot takes under a second over five minutes but a full minute over a day, so a single
   -- fixed expiry either serves stale hosts or expires before the page it filled has rendered.
-  -> Bool
   -> Projects.ProjectId
   -> UTCTime
   -> UTCTime
   -> Eff es (V.Vector ContainerRow)
-containersInWindowCached cache key ttl useTimefusion pid fromTime toTime =
+containersInWindowCached cache key ttl pid fromTime toTime =
   liftIO (Cache.lookup cache key)
     >>= maybe
-      (containersInWindow useTimefusion pid fromTime toTime >>= \rows -> rows <$ unless (V.null rows) (liftIO $ Cache.insert' cache (Just ttl) key rows))
+      (containersInWindow pid fromTime toTime >>= \rows -> rows <$ unless (V.null rows) (liftIO $ Cache.insert' cache (Just ttl) key rows))
       pure
 
 
@@ -337,24 +340,16 @@ freshnessWindow = 15 * 60
 -- @system.memory.usage@ one per state. Without them the row-number would keep a single
 -- arbitrary core and the pivot would read a core's idle time as the node's CPU usage.
 containersInWindow
-  :: (DB es, Labeled "timefusion" Hasql :> es)
-  => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
+  :: Labeled "timefusion" Hasql :> es
+  => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
 containersInWindow = containersWithLimit (Just containerListLimit)
 
 
--- | Reports compute inventory totals before choosing their own priority rows. Reuse
--- the same identities and latest-sample normalization without the explorer's row cap.
-containersForReport
-  :: (DB es, Labeled "timefusion" Hasql :> es)
-  => Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
-containersForReport = containersWithLimit Nothing
-
-
 containersWithLimit
-  :: (DB es, Labeled "timefusion" Hasql :> es)
-  => Maybe Int -> Bool -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
-containersWithLimit limitM useTimefusion pid fromTime' toTime =
-  Hasql.withHasqlTimefusion useTimefusion
+  :: Labeled "timefusion" Hasql :> es
+  => Maybe Int -> Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (V.Vector ContainerRow)
+containersWithLimit limitM pid fromTime' toTime =
+  Hasql.withHasqlTimefusion
     $ V.fromList
     . dropShadowed
     . map normalizeRow
@@ -473,7 +468,8 @@ containersWithLimit limitM useTimefusion pid fromTime' toTime =
           MAX(CASE WHEN metric_name = 'container.cpu.usage' THEN value END),
           MAX(CASE WHEN metric_name = 'container.cpu.utilization' THEN value END) / 100,
           MAX(CASE WHEN metric_name = 'k8s.pod.cpu.usage' THEN value END),
-          SUM(CASE WHEN metric_name = 'system.cpu.utilization' AND cpu_mode <> 'idle' THEN value END)),
+          SUM(CASE WHEN metric_name = 'system.cpu.utilization' AND cpu_mode <> 'idle' THEN value END),
+          MAX(CASE WHEN metric_name = 'k8s.node.cpu.usage' THEN value END)),
         -- A node has no quota, so its capacity is the limit: how many cores it has to spend.
         COALESCE(
           MAX(CASE WHEN metric_name = 'k8s.container.cpu_limit' THEN value END),
@@ -489,17 +485,23 @@ containersWithLimit limitM useTimefusion pid fromTime' toTime =
           MAX(CASE WHEN metric_name = 'k8s.pod.memory.working_set' THEN value END),
           MAX(CASE WHEN metric_name = 'k8s.pod.memory.usage' THEN value END),
           MAX(CASE WHEN metric_name = 'system.memory.usage' AND mem_state = 'used' THEN value END),
-          MAX(CASE WHEN metric_name = 'system.memory.usage' AND mem_state IS NULL THEN value END)),
+          MAX(CASE WHEN metric_name = 'system.memory.usage' AND mem_state IS NULL THEN value END),
+          MAX(CASE WHEN metric_name = 'k8s.node.memory.working_set' THEN value END)),
         COALESCE(
           MAX(CASE WHEN metric_name = 'k8s.container.memory_limit' THEN value END),
           MAX(CASE WHEN metric_name = 'container.memory.usage.limit' THEN value END),
-          SUM(CASE WHEN metric_name = 'system.memory.usage' AND mem_state IS NOT NULL THEN value END)),
+          SUM(CASE WHEN metric_name = 'system.memory.usage' AND mem_state IS NOT NULL THEN value END),
+          -- The kubelet's available is capacity less working set, so together they are the node's memory.
+          MAX(CASE WHEN metric_name = 'k8s.node.memory.working_set' THEN value END) + MAX(CASE WHEN metric_name = 'k8s.node.memory.available' THEN value END)),
         MAX(CASE WHEN metric_name = 'k8s.container.memory_request' THEN value END),
         MAX(CASE WHEN metric_name = 'system.cpu.load_average.1m' THEN value END),
-        MAX(CASE WHEN metric_name = 'system.filesystem.utilization' THEN value END),
+        COALESCE(
+          MAX(CASE WHEN metric_name = 'system.filesystem.utilization' THEN value END),
+          MAX(CASE WHEN metric_name = 'k8s.node.filesystem.usage' THEN value END) / NULLIF(MAX(CASE WHEN metric_name = 'k8s.node.filesystem.capacity' THEN value END), 0)),
         MAX(CASE WHEN metric_name = 'system.uptime' THEN value END),
         MAX(CASE WHEN metric_name = 'k8s.container.restarts' THEN value END),
-        MAX(CASE WHEN metric_name = 'k8s.container.ready' THEN value END)
+        MAX(CASE WHEN metric_name = 'k8s.container.ready' THEN value END),
+        COALESCE(BOOL_OR(metric_name LIKE 'k8s.node.%'), FALSE)
       FROM latest
       WHERE rn = 1
       GROUP BY container_name, scope, pod_name, namespace, node_name, cluster
@@ -512,7 +514,7 @@ containersWithLimit limitM useTimefusion pid fromTime' toTime =
     -- window still only reads itself.
     fromTime = max fromTime' (addUTCTime (-freshnessWindow) toTime)
     raw = fromString . toString
-    isHost = "metric_name LIKE 'system.%'"
+    isHost = "(metric_name LIKE 'system.%' OR metric_name LIKE 'k8s.node.%')"
     isPod = "metric_name LIKE 'k8s.pod.%'"
     isContainer = "NOT (" <> isHost <> " OR " <> isPod <> ")"
     scopeExpr = "CASE WHEN " <> isHost <> " THEN 'host' WHEN " <> isPod <> " THEN 'pod' ELSE 'container' END"
@@ -543,5 +545,5 @@ containersWithLimit limitM useTimefusion pid fromTime' toTime =
 
 -- $setup
 -- >>> :set -XOverloadedStrings -XOverloadedRecordDot
--- >>> let row :: Text -> Scope -> Maybe Text -> ContainerRow; row n s p = ContainerRow n s p Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+-- >>> let row :: Text -> Scope -> Maybe Text -> ContainerRow; row n s p = ContainerRow n s p Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 -- >>> let emptyRow :: Text -> ContainerRow; emptyRow n = row n ScopeContainer Nothing

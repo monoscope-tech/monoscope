@@ -1,16 +1,20 @@
-module Models.Apis.MonitorDefinitions (MonitorInput (..), monitorFromInput, monitorToInput, compileAlertSql) where
+module Models.Apis.MonitorDefinitions (MonitorInput (..), monitorConfig, monitorFromInput, monitorToInput, compileAlertSql) where
 
+import Control.Lens ((?~))
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as KM
 import Data.CaseInsensitive qualified as CI
-import Data.Default (Default)
-import Data.OpenApi (ToSchema)
+import Data.Default (Default (..))
+import Data.OpenApi (ToSchema (..))
+import Data.OpenApi qualified as OpenApi
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
 import Models.Apis.Monitors qualified as Monitors
+import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as PM
-import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (SnakeJSON (..), SnakeSchema (..))
+import Pkg.MonitorConfig (MonitorCondition (..), MonitorConfig (..), MonitorEvaluation (..), MonitorNotification (..))
 import Pkg.Parser qualified as Parser
 import Relude
 
@@ -45,68 +49,165 @@ data MonitorInput = MonitorInput
   }
   deriving stock (Generic, Show)
   deriving anyclass (Default)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema MonitorInput
+  deriving (AE.ToJSON) via SnakeJSON SnakeSchema MonitorInput
 
 
--- | The compiled form of a monitor's KQL, which is what alert evaluation actually
--- runs. Shared by the create/PUT path and by PATCH: PATCH used to build its merged
--- monitor from the stored row, so it updated @log_query@ and inherited the previous
--- @log_query_as_sql@ — the monitor kept alerting on its old query. Falls back to
--- @prev@ when the query doesn't parse, so a bad edit cannot blank the compiled SQL.
-compileAlertSql :: Projects.ProjectId -> Int -> Maybe Text -> Maybe Text -> Text -> Text -> Text
-compileAlertSql pid windowMins environment service q prev =
-  let scope = Parser.mkScopedQuery pid (Nothing, Nothing) environment service
-      cfg = (Parser.applyScopedQuery scope $ Parser.defSqlQueryCfg pid Parser.fixedUTCTime Nothing Nothing){Parser.alertLookbackMins = windowMins}
-   in fromMaybe prev $ (.finalAlertQuery) . snd =<< rightToMaybe (Parser.parseQueryToComponents cfg q)
+instance ToSchema MonitorInput where
+  declareNamedSchema _ = do
+    OpenApi.NamedSchema _ flat <- declareNamedSchema (Proxy @(SnakeSchema MonitorInput))
+    nested <- OpenApi.declareSchemaRef (Proxy @MonitorConfig)
+    pure $ OpenApi.NamedSchema (Just "MonitorInput") $ mempty & OpenApi.oneOf ?~ [OpenApi.Inline flat, nested]
 
 
--- | Build a 'QueryMonitor' from a 'MonitorInput'. Shared by create/update.
-monitorFromInput :: Projects.ProjectId -> UTCTime -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> Monitors.QueryMonitor
-monitorFromInput pid now mid existingM inp =
-  Monitors.QueryMonitor
-    { id = mid
-    , projectId = pid
-    , createdAt = maybe now (.createdAt) existingM
-    , updatedAt = now
-    , checkIntervalMins = inp.checkIntervalMins
-    , alertThreshold = inp.alertThreshold
-    , warningThreshold = inp.warningThreshold
-    , logQuery = inp.query
-    , logQueryAsSql = compileAlertSql pid inp.timeWindowMins inp.environment inp.service inp.query (foldMap (.logQueryAsSql) existingM)
-    , lastEvaluated = Just now
-    , warningLastTriggered = existingM >>= (.warningLastTriggered)
-    , alertLastTriggered = existingM >>= (.alertLastTriggered)
-    , triggerLessThan = inp.triggerLessThan
-    , thresholdSustainedForMins = fromMaybe 0 inp.thresholdSustainedForMins
-    , alertConfig =
-        Monitors.MonitorAlertConfig
-          { unit = mfilter (not . T.null) $ T.strip <$> inp.unit
-          , title = inp.title
-          , severity = fromMaybe "error" inp.severity
-          , subject = fromMaybe inp.title inp.subject
-          , message = fromMaybe "" inp.message
-          , emails = V.fromList $ CI.mk <$> inp.emails
-          , emailAll = fromMaybe False inp.emailAll
-          , slackChannels = V.fromList inp.slackChannels
-          }
-    , deactivatedAt = bool (Just now) Nothing (fromMaybe True inp.active)
-    , deletedAt = Nothing
-    , visualizationType = fromMaybe "timeseries" inp.visualizationType
-    , teams = V.fromList inp.teams
-    , widgetId = existingM >>= (.widgetId)
-    , dashboardId = existingM >>= (.dashboardId)
-    , alertRecoveryThreshold = inp.alertRecoveryThreshold
-    , warningRecoveryThreshold = inp.warningRecoveryThreshold
-    , currentStatus = maybe Monitors.MSNormal (.currentStatus) existingM
-    , currentValue = maybe 0 (.currentValue) existingM
-    , mutedUntil = existingM >>= (.mutedUntil)
-    , renotifyIntervalMins = inp.notifyAfterMins
-    , stopAfterCount = inp.stopAfterCount
-    , notificationCount = maybe 0 (.notificationCount) existingM
-    , timeWindowMins = inp.timeWindowMins
+-- | Flat API requests remain valid; as-code documents group related settings.
+-- Mixed documents are rejected so an accidentally misplaced field cannot be ignored.
+instance AE.FromJSON MonitorInput where
+  parseJSON = AE.withObject "MonitorInput" \obj ->
+    if any (`KM.member` obj) ["condition", "evaluation", "notify"]
+      then configInput <$> AE.parseJSON (AE.Object obj)
+      else coerce <$> AE.parseJSON @(SnakeJSON SnakeSchema MonitorInput) (AE.Object obj)
+    where
+      configInput :: MonitorConfig -> MonitorInput
+      configInput cfg =
+        let notification = fromMaybe def cfg.notify
+         in MonitorInput
+              { title = cfg.title
+              , severity = cfg.severity
+              , active = cfg.active
+              , environment = cfg.environment
+              , service = cfg.service
+              , query = cfg.condition.query
+              , unit = cfg.condition.unit
+              , alertThreshold = cfg.condition.alertThreshold
+              , warningThreshold = cfg.condition.warningThreshold
+              , triggerLessThan = cfg.condition.triggerLessThan
+              , alertRecoveryThreshold = cfg.condition.alertRecoveryThreshold
+              , warningRecoveryThreshold = cfg.condition.warningRecoveryThreshold
+              , checkIntervalMins = cfg.evaluation.checkIntervalMins
+              , timeWindowMins = cfg.evaluation.timeWindowMins
+              , thresholdSustainedForMins = cfg.evaluation.thresholdSustainedForMins
+              , subject = notification.subject
+              , message = notification.message
+              , emailAll = notification.emailAll
+              , emails = fold notification.emails
+              , slackChannels = fold notification.slackChannels
+              , teams = fold notification.teams
+              , notifyAfterMins = notification.notifyAfterMins
+              , stopAfterCount = notification.stopAfterCount
+              , visualizationType = Just $ fromMaybe defaultVisualizationType cfg.visualizationType
+              }
+
+
+monitorConfig :: MonitorInput -> MonitorConfig
+monitorConfig inp =
+  MonitorConfig
+    { title = inp.title
+    , severity = inp.severity
+    , active = inp.active
     , environment = inp.environment
     , service = inp.service
+    , condition =
+        MonitorCondition
+          { query = inp.query
+          , unit = inp.unit
+          , alertThreshold = inp.alertThreshold
+          , warningThreshold = inp.warningThreshold
+          , triggerLessThan = inp.triggerLessThan
+          , alertRecoveryThreshold = inp.alertRecoveryThreshold
+          , warningRecoveryThreshold = inp.warningRecoveryThreshold
+          }
+    , evaluation =
+        MonitorEvaluation
+          { checkIntervalMins = inp.checkIntervalMins
+          , timeWindowMins = inp.timeWindowMins
+          , thresholdSustainedForMins = inp.thresholdSustainedForMins
+          }
+    , notify =
+        Just
+          $ MonitorNotification
+            { subject = inp.subject
+            , message = inp.message
+            , emailAll = inp.emailAll
+            , emails = viaNonEmpty toList inp.emails
+            , slackChannels = viaNonEmpty toList inp.slackChannels
+            , teams = viaNonEmpty toList inp.teams
+            , notifyAfterMins = inp.notifyAfterMins
+            , stopAfterCount = inp.stopAfterCount
+            }
+    , visualizationType = mfilter (/= defaultVisualizationType) inp.visualizationType
     }
+
+
+defaultVisualizationType :: Text
+defaultVisualizationType = "timeseries"
+
+
+-- | The SQL alert evaluation runs for a monitor's KQL: its window, direction and scope.
+-- Evaluation recompiles on every check (so parser fixes reach existing monitors), with
+-- @tf@ set; writes store the PG form for display. A query that doesn't compile is a 'Left'.
+compileAlertSql :: Projects.ProjectId -> MonitorInput -> Either Text Text
+compileAlertSql pid inp =
+  let scope = Parser.mkScopedQuery pid (Nothing, Nothing) inp.environment inp.service
+      cfg = (Parser.applyScopedQuery scope $ Parser.defSqlQueryCfg pid Parser.fixedUTCTime Nothing Nothing){Parser.alertLookbackMins = inp.timeWindowMins, Parser.alertBelow = inp.triggerLessThan}
+      -- A widget's query keeps its dashboard placeholders; a monitor reads every variable as unset ("all").
+      query = Parser.fillQueryTemplate Parser.KqlTemplate (Parser.variablePresetsKQL def pid.toText Nothing Nothing [] Parser.fixedUTCTime) inp.query
+   in Parser.parseQueryToComponents cfg query >>= maybeToRight "The query produced no alert SQL" . (.finalAlertQuery) . snd
+
+
+-- | Build a 'QueryMonitor' from a 'MonitorInput', carrying over what an input can't supply
+-- (history, status, widget link) from @existingM@. Every write path goes through here:
+-- the API, monitors-as-code, the alert form and widget monitors.
+monitorFromInput :: Projects.ProjectId -> UTCTime -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> Either Text Monitors.QueryMonitor
+monitorFromInput pid now mid existingM inp =
+  compileAlertSql pid inp <&> \sql ->
+    Monitors.QueryMonitor
+      { id = mid
+      , projectId = pid
+      , createdAt = maybe now (.createdAt) existingM
+      , updatedAt = now
+      , evaluationGeneration = maybe def (.evaluationGeneration) existingM
+      , sustainedState = def
+      , checkIntervalMins = inp.checkIntervalMins
+      , alertThreshold = inp.alertThreshold
+      , warningThreshold = inp.warningThreshold
+      , logQuery = inp.query
+      , logQueryAsSql = sql
+      , -- Never evaluated is due now.
+        lastEvaluated = existingM >>= (.lastEvaluated)
+      , warningLastTriggered = existingM >>= (.warningLastTriggered)
+      , alertLastTriggered = existingM >>= (.alertLastTriggered)
+      , triggerLessThan = inp.triggerLessThan
+      , thresholdSustainedForMins = fromMaybe 0 inp.thresholdSustainedForMins
+      , alertConfig =
+          Monitors.MonitorAlertConfig
+            { unit = mfilter (not . T.null) $ T.strip <$> inp.unit
+            , title = inp.title
+            , severity = fromMaybe "error" inp.severity
+            , subject = fromMaybe inp.title inp.subject
+            , message = fromMaybe "" inp.message
+            , emails = V.fromList $ CI.mk <$> inp.emails
+            , emailAll = fromMaybe False inp.emailAll
+            , slackChannels = V.fromList inp.slackChannels
+            }
+      , -- An omitted @active@ keeps the stored state, and a paused monitor keeps when it paused.
+        deactivatedAt = guard (not $ fromMaybe (all (isNothing . (.deactivatedAt)) existingM) inp.active) *> ((existingM >>= (.deactivatedAt)) <|> Just now)
+      , deletedAt = Nothing
+      , visualizationType = fromMaybe defaultVisualizationType inp.visualizationType
+      , teams = V.fromList inp.teams
+      , widgetId = existingM >>= (.widgetId)
+      , dashboardId = existingM >>= (.dashboardId)
+      , alertRecoveryThreshold = inp.alertRecoveryThreshold
+      , warningRecoveryThreshold = inp.warningRecoveryThreshold
+      , currentStatus = maybe Monitors.MSNormal (.currentStatus) existingM
+      , currentValue = maybe 0 (.currentValue) existingM
+      , mutedUntil = existingM >>= (.mutedUntil)
+      , renotifyIntervalMins = inp.notifyAfterMins
+      , stopAfterCount = inp.stopAfterCount
+      , notificationCount = maybe 0 (.notificationCount) existingM
+      , timeWindowMins = inp.timeWindowMins
+      , environment = inp.environment
+      , service = inp.service
+      }
 
 
 monitorToInput :: Monitors.QueryMonitor -> MonitorInput

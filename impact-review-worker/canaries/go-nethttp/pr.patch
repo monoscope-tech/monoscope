@@ -1,0 +1,12 @@
+diff --git a/main.go b/main.go
+--- a/main.go
++++ b/main.go
+@@ -25,7 +25,7 @@
+ 			http.Redirect(w, r, "/login", http.StatusFound)
+ 			return
+ 		}
+-		fmt.Fprintf(w, "<title>Canary</title><main style=\"width:600px\"><h1>Orders</h1><p>Signed in as %s</p></main>", name)
++		fmt.Fprintf(w, "<title>Canary</title><main style=\"width:600px\"><h1>Recent orders</h1><p>Signed in as %s</p></main>", name)
+ 	})
+ 	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("PORT"), nil))
+ }

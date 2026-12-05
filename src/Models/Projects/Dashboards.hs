@@ -1,6 +1,10 @@
 module Models.Projects.Dashboards (
   Dashboard (..),
+  withWidgetIds,
   DashboardVM (..),
+  DashboardView (..),
+  variablesForTab,
+  setSavedView,
   mkDashboardVM,
   DashboardId,
   readDashboardFile,
@@ -13,8 +17,9 @@ module Models.Projects.Dashboards (
   Constant (..),
   getDashboardByIdUnscoped,
   getDashboardByProjectId,
+  getDashboardsByIds,
   getDashboardByFilePath,
-  readDashboardsFromDirectory,
+  decodeDashboard,
   readDashboardEndpoint,
   validateDashboard,
   allWidgets,
@@ -26,10 +31,14 @@ module Models.Projects.Dashboards (
   getOrInsertByBaseTemplate,
   selectDashboardsByTeam,
   selectDashboardsSortedBy,
+  NavDashboard (..),
+  selectNavDashboards,
+  searchNavDashboards,
+  overviewTemplate,
   DashboardSort (..),
   SortOrder (..),
-  updateSchema,
-  updateTitle,
+  readOnlyTemplate,
+  dashTitle,
   updateTags,
   updateStarredSince,
   getDashboardByBaseTemplate,
@@ -47,7 +56,6 @@ import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W
 import Data.Generics.Labels ()
 import Data.Generics.Product.Fields (HasField', field')
-import Data.List qualified as L (isSuffixOf)
 import Data.OpenApi (ToParamSchema)
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
@@ -63,23 +71,26 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
 import Effectful.Error.Static (Error, throwError)
+import GHC.Records (HasField (..))
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction.Sessions qualified as TxS
-import Language.Haskell.TH (Exp, Q, runIO)
 import Language.Haskell.TH.Syntax qualified as THS
+import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects qualified as Projects
-import Pkg.Components.Table (SortField (..), SortOrder (..))
+import Network.HTTP.Client qualified as HC
+import Network.Wreq qualified as Wreq
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), selectFrom)
-import Pkg.Parser (fillQueryTemplate, variablePresets)
+import Pkg.DeriveUtils (SortField (..), SortOrder (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
+import Pkg.Parser (TemplateLang (..), fillQueryTemplate, variablePresets, variablePresetsKQL)
 import Relude
-import Servant (FromHttpApiData, ServerError (..), err404)
+import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err404)
 import System.Directory (listDirectory)
-import System.FilePath ((</>))
+import System.FilePath (isExtensionOf, (</>))
 import System.Types (DB)
+import Text.Slugify (slugify)
+import Utils (safeScrapeUrl)
 
 
 data DashboardVM = DashboardVM
@@ -98,6 +109,7 @@ data DashboardVM = DashboardVM
   , filePath :: Maybe Text
   , fileSha :: Maybe Text
   , gitSyncId :: Maybe (UUIDId "github_sync")
+  , savedViews :: V.Vector DashboardView
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData, ToRow)
@@ -115,12 +127,15 @@ data Dashboard = Dashboard
   , preview :: Maybe Text
   , icon :: Maybe Text
   , file :: Maybe Text
+  , readOnly :: Maybe Bool
+  , starred :: Maybe Bool
   , tags :: Maybe [Text]
   , teams :: Maybe [Text]
   , refreshInterval :: Maybe Text
   , timeRange :: Maybe TimePicker.TimePicker
   , constants :: Maybe [Constant]
   , variables :: Maybe [Variable]
+  , views :: Maybe [DashboardView]
   , tabs :: Maybe [Tab]
   , discoveryMetrics :: Maybe (NonEmpty Text) -- Metric-name prefixes (e.g. "postgresql.") that auto-enable this template for projects emitting them
   , widgets :: [Widget.Widget]
@@ -130,6 +145,17 @@ data Dashboard = Dashboard
   deriving (FromField, ToField) via Aeson Dashboard
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Dashboard
   deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb Dashboard
+
+
+data DashboardView = DashboardView
+  { name :: Text
+  , variables :: Map Text Text
+  }
+  deriving stock (Eq, Generic, Show, THS.Lift)
+  deriving anyclass (NFData)
+  deriving (FromField, ToField) via Aeson DashboardView
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake DashboardView
+  deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb DashboardView
 
 
 data VariableType = VTQuery | VTValues
@@ -152,6 +178,7 @@ data Variable = Variable
   , options :: Maybe [[Text]]
   , value :: Maybe Text
   , dependsOn :: Maybe Text -- Variable this one depends on
+  , sqlSig :: Maybe Text -- runtime: 'Widget.sqlSignature' of sql, so a viewer's option refresh may run it
   }
   deriving stock (Generic, Show, THS.Lift)
   deriving anyclass (NFData)
@@ -177,17 +204,26 @@ data Constant = Constant
 data Tab = Tab
   { name :: Text
   , icon :: Maybe Text
+  , variables :: Maybe [Text]
   , requires :: Maybe Text -- Required variable name for tab to be active
   , widgets :: [Widget.Widget]
+  , link :: Maybe Text
+  -- ^ A tab that leaves the dashboard for another page of the app (@{{project_id}}@ is filled in), so a
+  -- dashboard can sit among the pages it summarises. It has no widgets and never becomes the active tab.
   }
   deriving stock (Generic, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Tab
 
 
+-- | A tab's URL segment: every tab link, lookup and widget scope goes through this one rule.
+instance HasField "slug" Tab Text where
+  getField = slugify . (.name)
+
+
 -- | A blank dashboard row; callers override the fields they actually set.
 mkDashboardVM :: DashboardId -> Projects.ProjectId -> UTCTime -> Projects.UserId -> DashboardVM
-mkDashboardVM did pid now uid = DashboardVM{id = did, projectId = pid, createdAt = now, updatedAt = now, createdBy = uid, baseTemplate = Nothing, schema = Nothing, starredSince = Nothing, homepageSince = Nothing, tags = V.empty, title = "", teams = V.empty, filePath = Nothing, fileSha = Nothing, gitSyncId = Nothing}
+mkDashboardVM did pid now uid = DashboardVM{id = did, projectId = pid, createdAt = now, updatedAt = now, createdBy = uid, baseTemplate = Nothing, schema = Nothing, starredSince = Nothing, homepageSince = Nothing, tags = V.empty, title = "", teams = V.empty, filePath = Nothing, fileSha = Nothing, gitSyncId = Nothing, savedViews = V.empty}
 
 
 insert :: DB es => DashboardVM -> Eff es DashboardVM
@@ -213,41 +249,29 @@ getOrInsertByBaseTemplate d = do
 
 insertSql :: DashboardVM -> HI.Sql
 insertSql d =
-  [HI.sql| INSERT INTO projects.dashboards (id, project_id, created_at, updated_at, created_by, base_template, schema, starred_since, homepage_since, tags, title, teams, file_path, file_sha, git_sync_id)
-             VALUES (#{d.id}, #{d.projectId}, #{d.createdAt}, #{d.updatedAt}, #{d.createdBy}, #{d.baseTemplate}, #{d.schema}, #{d.starredSince}, #{d.homepageSince}, #{d.tags}, #{d.title},
+  [HI.sql| INSERT INTO projects.dashboards (id, project_id, created_at, updated_at, created_by, base_template, schema, starred_since, homepage_since, tags, title, teams, file_path, file_sha, git_sync_id, saved_views)
+             VALUES (#{d.id}, #{d.projectId}, #{d.createdAt}, #{d.updatedAt}, #{d.createdBy}, #{d.baseTemplate}, #{withWidgetIds <$> d.schema}, #{d.starredSince}, #{d.homepageSince}, #{d.tags}, #{d.title},
                CASE WHEN cardinality(#{d.teams}::uuid[]) = 0
                  THEN ARRAY(SELECT id FROM projects.teams WHERE project_id = #{d.projectId} AND is_everyone AND deleted_at IS NULL)
                  ELSE #{d.teams}::uuid[] END,
-               #{d.filePath}, #{d.fileSha}, #{d.gitSyncId}) RETURNING teams |]
+               #{d.filePath}, #{d.fileSha}, #{d.gitSyncId}, #{d.savedViews}) RETURNING teams |]
 
 
 yamlFiles :: FilePath -> IO [FilePath]
-yamlFiles dir = sort . filter (".yaml" `L.isSuffixOf`) <$> listDirectory dir
+yamlFiles dir = sort . filter ("yaml" `isExtensionOf`) <$> listDirectory dir
 
 
--- | Read dashboard YAML files from directory at compile time via TH
-readDashboardsFromDirectory :: FilePath -> Q Exp
-readDashboardsFromDirectory dir = do
-  files <- runIO $ yamlFiles dir
-  mapM_ (THS.addDependentFile . (dir </>)) files
-  runIO (mapMaybeM (readDashboardFile dir) files) >>= THS.lift
+-- | Decode one dashboard YAML file, stamping it with its file name.
+decodeDashboard :: FilePath -> ByteString -> Either Text Dashboard
+decodeDashboard file = fmap (\d -> d{file = Just $ fromString file}) . (validateDashboard <=< first (("YAML error: " <>) . show) . Yml.decodeEither')
 
 
 -- | Read single dashboard YAML file
 readDashboardFile :: FilePath -> FilePath -> IO (Maybe Dashboard)
-readDashboardFile dir file = do
-  raw <- try @SomeException $ readFileBS path
-  let parsed =
-        first (("read error: " <>) . show) raw
-          >>= first (("YAML error: " <>) . show)
-          . Yml.decodeEither'
-          >>= first toString
-          . validateDashboard
-          :: Either String Dashboard
-  parsed
-    & either
-      (\e -> Nothing <$ putStrLn ("Error loading dashboard " <> path <> ": " <> e))
-      (\d -> pure $ Just d{file = Just $ fromString file})
+readDashboardFile dir file =
+  try @SomeException (readFileBS path)
+    <&> (first (("read error: " <>) . show) >=> decodeDashboard file)
+      >>= either (\e -> Nothing <$ putTextLn ("Error loading dashboard " <> toText path <> ": " <> e)) (pure . Just)
   where
     path = dir </> file
 
@@ -256,15 +280,24 @@ readDashboardsFromDisk :: FilePath -> IO [Dashboard]
 readDashboardsFromDisk dir = yamlFiles dir >>= mapMaybeM (readDashboardFile dir)
 
 
-readDashboardEndpoint :: (Error ServerError :> es, HTTP :> es) => Text -> Eff es Dashboard
-readDashboardEndpoint uri = do
-  fileResp <- W.get (toString uri)
-  either (\e -> throwError err404{errBody = "Error decoding dashboard: " <> show e}) pure
-    $ first (toText . show) (Yml.decodeEither' $ toStrict $ fileResp ^. W.responseBody)
+-- | @manager@ refuses internal addresses at connect ('safeScrapeUrl' sees only the literal
+-- host), and no redirect is followed: one to an internal address skipped both checks.
+readDashboardEndpoint :: (Error ServerError :> es, HTTP :> es) => HC.Manager -> Text -> Eff es Dashboard
+readDashboardEndpoint manager uri = do
+  unless (safeScrapeUrl uri) $ throwError err400{errBody = "Dashboard file URL must be a public http(s) address"}
+  fileResp <- W.getWith (W.defaults & Wreq.manager .~ Right manager & Wreq.redirects .~ 0 & Wreq.checkResponse ?~ \_ _ -> pass) (toString uri)
+  when (fileResp ^. Wreq.responseStatus . Wreq.statusCode /= 200) $ throwError err404{errBody = "Dashboard file could not be fetched"}
+  either (const $ throwError err404{errBody = "Dashboard file is not a valid dashboard"}) pure
+    $ first show (Yml.decodeEither' $ toStrict $ fileResp ^. W.responseBody)
     >>= validateDashboard
 
 
 -- | Every widget across root and tabs, group children included.
+-- | Every widget list gets distinct ids before the schema is stored.
+withWidgetIds :: Dashboard -> Dashboard
+withWidgetIds dashboard = dashboard & #widgets %~ Widget.assignWidgetIds & #tabs . _Just . traversed . #widgets %~ Widget.assignWidgetIds
+
+
 allWidgets :: Dashboard -> [Widget.Widget]
 allWidgets dashboard = foldMap (universeOf (#children . _Just . folded)) $ dashboard.widgets <> foldMap (concatMap (.widgets)) dashboard.tabs
 
@@ -280,7 +313,7 @@ validateDashboard dashboard = case violations of
     violations =
       [ fromMaybe "<untitled>" widget.title
       | widget <- allWidgets dashboard
-      , any ((== Just True) . (.sortable)) $ fromMaybe [] widget.columns
+      , any ((== Just True) . (.sortable)) $ fold widget.columns
       , Just sql <- [widget.sql]
       , isNothing widget.defaultSort || not ("{{table_sort}}" `T.isInfixOf` sql)
       ]
@@ -293,9 +326,9 @@ replaceDashboardVariables
   :: (HasField' "query" a (Maybe Text), HasField' "sql" a (Maybe SecuredSql))
   => Projects.ProjectId -> Maybe UTCTime -> Maybe UTCTime -> [(Text, Maybe Text)] -> UTCTime -> a -> a
 replaceDashboardVariables pid mf mt allParams currentTime x =
-  x & field' @"sql" . _Just . #statement %~ replace & field' @"query" . _Just %~ replace
+  x & field' @"sql" . _Just . #statement %~ fill SqlTemplate variablePresets & field' @"query" . _Just %~ fill KqlTemplate variablePresetsKQL
   where
-    replace = fillQueryTemplate (variablePresets def pid.toText mf mt allParams currentTime)
+    fill lang presets = fillQueryTemplate lang (presets def pid.toText mf mt allParams currentTime)
 
 
 -- | Look up a dashboard WITHOUT checking which project owns it.
@@ -316,7 +349,11 @@ getDashboardByIdUnscoped did = Hasql.interpOne (selectFrom @DashboardVM <> [HI.s
 -- | The scoped lookup. A dashboard belonging to another project reads as absent,
 -- which is the correct answer to give a caller that should not know it exists.
 getDashboardByProjectId :: DB es => Projects.ProjectId -> DashboardId -> Eff es (Maybe DashboardVM)
-getDashboardByProjectId pid did = Hasql.interpOne (selectFrom @DashboardVM <> [HI.sql| WHERE project_id = #{pid} AND id = #{did} |])
+getDashboardByProjectId pid did = listToMaybe <$> getDashboardsByIds pid (V.singleton did)
+
+
+getDashboardsByIds :: DB es => Projects.ProjectId -> V.Vector DashboardId -> Eff es [DashboardVM]
+getDashboardsByIds pid dids = Hasql.interp (selectFrom @DashboardVM <> [HI.sql| WHERE project_id = #{pid} AND id = ANY(#{dids}::uuid[]) |])
 
 
 getDashboardByFilePath :: DB es => Projects.ProjectId -> Text -> Eff es (Maybe DashboardVM)
@@ -346,8 +383,9 @@ selectDashboardsByTeam :: DB es => Projects.ProjectId -> ProjectMembers.TeamId -
 selectDashboardsByTeam pid teamId =
   Hasql.interp
     ( selectFrom @DashboardVM
-        <> [HI.sql| WHERE project_id = #{pid} AND teams @> ARRAY[#{teamId}::uuid]
-           ORDER BY starred_since DESC NULLS LAST, updated_at DESC |]
+        <> [HI.sql| WHERE project_id = #{pid} AND teams @> ARRAY[#{teamId}::uuid] |]
+        <> listOrder
+        <> "updated_at DESC"
     )
 
 
@@ -358,30 +396,78 @@ selectDashboardsByTeam pid teamId =
 -- ["title","created_at","updated_at"]
 data DashboardSort = DSTitle | DSCreatedAt | DSUpdatedAt
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (Display, FromHttpApiData, ToParamSchema) via WrappedEnumSC 'Nothing "DS" DashboardSort
+  deriving (Display, FromHttpApiData, ToHttpApiData, ToParamSchema) via WrappedEnumSC 'Nothing "DS" DashboardSort
 
 
 selectDashboardsSortedBy :: DB es => Projects.ProjectId -> SortOrder -> DashboardSort -> Eff es [DashboardVM]
 selectDashboardsSortedBy pid order key =
   Hasql.interp
     $ selectFrom @DashboardVM
-    <> [HI.sql| WHERE project_id = #{pid} ORDER BY starred_since DESC NULLS LAST, |]
+    <> [HI.sql| WHERE project_id = #{pid} |]
+    <> listOrder
     <> fromString (toString (SortField (display key) order).toSql)
 
 
--- | Replace a dashboard's schema, optionally stamping @updated_at@. In-page widget edits pass
--- 'Nothing' so reordering a chart does not reshuffle the "recently updated" list; git sync and
--- the API pass the sync clock.
-updateSchema :: DB es => DashboardId -> Dashboard -> Maybe UTCTime -> Eff es Int64
-updateSchema dashId dashboard updatedAt =
-  Hasql.interpExecute
-    $ [HI.sql| UPDATE projects.dashboards SET schema = #{dashboard} |]
-    <> foldMap (\t -> [HI.sql| , updated_at = #{t} |]) updatedAt
-    <> [HI.sql| WHERE id = #{dashId} |]
+-- | The columns a dashboard picker needs, without the widget schema: every page's nav loads it.
+data NavDashboard = NavDashboard {id :: DashboardId, title :: Text, starred :: Bool}
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
 
 
-updateTitle :: DB es => Projects.ProjectId -> DashboardId -> Text -> Eff es Int64
-updateTitle pid dashId title = Hasql.interpExecute [HI.sql| UPDATE projects.dashboards SET title = #{title} WHERE project_id = #{pid} AND id = #{dashId} |]
+selectNavDashboards :: DB es => Projects.ProjectId -> Eff es [NavDashboard]
+selectNavDashboards pid =
+  Hasql.interp
+    $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
+    <> listOrder
+    <> "title"
+
+
+searchNavDashboards :: DB es => Projects.ProjectId -> Maybe Text -> Int -> Eff es [NavDashboard]
+searchNavDashboards pid qM lim =
+  let pat = ("%" <>) . (<> "%") <$> mfilter (not . T.null) (T.strip <$> qM)
+   in Hasql.interp
+        $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
+        <> foldMap (\p -> [HI.sql| AND title ILIKE #{p} |]) pat
+        <> listOrder
+        <> [HI.sql| title LIMIT #{lim} |]
+
+
+overviewTemplate :: Text
+overviewTemplate = "_overview.yaml"
+
+
+-- | Every dashboard list leads with the Overview, then starred; callers append their tie-break column.
+listOrder :: HI.Sql
+listOrder = [HI.sql| ORDER BY base_template IS DISTINCT FROM #{overviewTemplate}, starred_since DESC NULLS LAST, |]
+
+
+dashTitle :: Text -> Text
+dashTitle "" = "Untitled"
+dashTitle t = t
+
+
+-- | The @read_only@ template a built-in dashboard renders, whatever its row stores, so every deploy reaches it.
+readOnlyTemplate :: [Dashboard] -> DashboardVM -> Maybe Dashboard
+readOnlyTemplate templates vm = vm.baseTemplate >>= \file -> find (\t -> t.readOnly == Just True && t.file == Just file) templates
+
+
+-- | Absent tab variable lists retain the dashboard's full filter bar.
+variablesForTab :: Dashboard -> Maybe Tab -> [Variable]
+variablesForTab dash tab = filter (\v -> all (v.key `elem`) (tab >>= (.variables))) (fold dash.variables)
+
+
+-- | Replace (@Just@) or delete (@Nothing@) one named view atomically; concurrent saves of other views survive.
+setSavedView :: DB es => Projects.ProjectId -> DashboardId -> Text -> Maybe (Map Text Text) -> Eff es (Maybe (V.Vector DashboardView))
+setSavedView pid did viewName variables =
+  HI.getOneColumn
+    <<$>> Hasql.interpOne
+      [HI.sql|
+  UPDATE projects.dashboards SET saved_views =
+    ARRAY(SELECT v FROM unnest(saved_views) v WHERE v->>'name' <> #{viewName}) || #{replacement}
+  WHERE project_id = #{pid} AND id = #{did} RETURNING saved_views
+|]
+  where
+    replacement = foldMap (V.singleton . DashboardView viewName) variables
 
 
 updateTags :: DB es => Projects.ProjectId -> DashboardId -> V.Vector Text -> Eff es Int64

@@ -28,6 +28,7 @@ module Models.Apis.LogPatterns (
   getLogPatternsByIds,
   knownPatternFields,
   sourceFieldLabel,
+  patternHasErrorStatus,
   getTotalEventCount,
   pruneStalePatterns,
   pruneOldHourlyStats,
@@ -53,7 +54,7 @@ import Effectful (Eff, type (:>))
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
 import Pkg.DeriveUtils (BaselineState (..), DB, WrappedEnumSC (..), selectFrom)
 import Relude hiding (id)
 import Utils (truncateHour)
@@ -235,6 +236,7 @@ upsertLogPattern = upsertLogPatternBatch . pure
 
 -- | Bulk update baselines for multiple patterns in a single query.
 -- Matches on (project_id, source_field, pattern_hash) since pattern_hash alone is not unique across source fields.
+-- Rows are locked in the order 'upsertLogPatternBatch' inserts them (the log patterns' 'lockOrder').
 updateBaselineBatch :: (DB es, Time :> es) => Projects.ProjectId -> V.Vector (Text, Text, BaselineState, Double, Double, Int) -> Eff es Int64
 updateBaselineBatch pid rows
   | V.null rows = pure 0
@@ -243,28 +245,36 @@ updateBaselineBatch pid rows
       let (srcFields, hashes, states, means, mads, samples) = V.unzip6 rows
       Hasql.interpExecute
         [HI.sql|
+              WITH v AS (SELECT unnest(#{srcFields}::text[]) AS source_field, unnest(#{hashes}::text[]) AS hash, unnest(#{states}::text[]) AS state, unnest(#{means}::float8[]) AS mean, unnest(#{mads}::float8[]) AS mad, unnest(#{samples}::bigint[]) AS samples),
+              locked AS (SELECT lp.id, v.state, v.mean, v.mad, v.samples FROM apis.log_patterns lp JOIN v ON lp.source_field = v.source_field AND lp.pattern_hash = v.hash WHERE lp.project_id = #{pid} ORDER BY lp.source_field, lp.pattern_hash FOR NO KEY UPDATE OF lp)
               UPDATE apis.log_patterns lp
-              SET baseline_state = v.state,
-                  baseline_volume_hourly_mean = v.mean,
-                  baseline_volume_hourly_mad = v.mad,
-                  baseline_samples = v.samples,
+              SET baseline_state = locked.state,
+                  baseline_volume_hourly_mean = locked.mean,
+                  baseline_volume_hourly_mad = locked.mad,
+                  baseline_samples = locked.samples,
                   baseline_updated_at = #{now}
-              FROM (SELECT unnest(#{srcFields}::text[]) AS source_field, unnest(#{hashes}::text[]) AS hash, unnest(#{states}::text[]) AS state, unnest(#{means}::float8[]) AS mean, unnest(#{mads}::float8[]) AS mad, unnest(#{samples}::bigint[]) AS samples) v
-              WHERE lp.project_id = #{pid} AND lp.source_field = v.source_field AND lp.pattern_hash = v.hash
+              FROM locked
+              WHERE lp.id = locked.id
             |]
 
 
--- | Batch version of upsertLogPattern using executeMany.
+-- | One statement for the whole batch (a statement per row was the ingestion path's N+1).
 -- Pre-merges rows with the same (projectId, sourceField, hash) to avoid
--- "ON CONFLICT DO UPDATE command cannot affect row a second time".
+-- "ON CONFLICT DO UPDATE command cannot affect row a second time"; key order keeps
+-- concurrent batches from deadlocking on each other's rows.
 upsertLogPatternBatch :: (DB es, Time :> es) => [UpsertPattern] -> Eff es Int64
 upsertLogPatternBatch [] = pure 0
 upsertLogPatternBatch ups = do
   now <- Time.currentTime
-  sum <$> forM (cap <$> dedup ups) \u ->
-    Hasql.interpExecute
-      [HI.sql| INSERT INTO apis.log_patterns (project_id, log_pattern, pattern_hash, source_field, service_name, log_level, trace_id, sample_message, occurrence_count, last_seen_at, is_error)
-        VALUES (#{u.projectId}, #{u.logPattern}, #{u.hash}, #{u.sourceField}, #{u.serviceName}, #{u.logLevel}, #{u.traceId}, #{u.sampleMessage}, #{u.eventCount}, #{now}, #{u.isError})
+  let rows = V.fromList (cap <$> dedup ups)
+      col :: (UpsertPattern -> a) -> V.Vector a
+      col = (`V.map` rows)
+  Hasql.interpExecute
+    [HI.sql| INSERT INTO apis.log_patterns (project_id, log_pattern, pattern_hash, source_field, service_name, log_level, trace_id, sample_message, occurrence_count, last_seen_at, is_error)
+        SELECT p, lp, h, sf, sn, ll, ti, sm, ec, #{now}, ie
+        FROM unnest(#{col (.projectId)}::uuid[], #{col (.logPattern)}::text[], #{col (.hash)}::text[], #{col (.sourceField)}::text[], #{col (.serviceName)}::text[], #{col (.logLevel)}::text[], #{col (.traceId)}::text[], #{col (.sampleMessage)}::text[], #{col (.eventCount)}::bigint[], #{col (.isError)}::bool[])
+          AS u(p, lp, h, sf, sn, ll, ti, sm, ec, ie)
+        ORDER BY p, sf, h
         ON CONFLICT (project_id, source_field, pattern_hash) DO UPDATE SET
           last_seen_at = EXCLUDED.last_seen_at,
           occurrence_count = apis.log_patterns.occurrence_count + EXCLUDED.occurrence_count,
@@ -292,17 +302,20 @@ upsertHourlyStat pid sourceField patHash hourBucket count =
   upsertHourlyStatBatch [(pid, sourceField, patHash, hourBucket, count)]
 
 
--- | Batch version of upsertHourlyStat using executeMany.
+-- | One statement for the whole batch, rows pre-summed per key and inserted in key order.
 upsertHourlyStatBatch :: DB es => [(Projects.ProjectId, Text, Text, UTCTime, Int64)] -> Eff es Int64
 upsertHourlyStatBatch rows =
-  sum <$> forM (Map.toList deduped) \((pid, sf, ph, hb), ec) ->
-    Hasql.interpExecute
-      [HI.sql| INSERT INTO apis.log_pattern_hourly_stats (project_id, source_field, pattern_hash, hour_bucket, event_count)
-        VALUES (#{pid}, #{sf}, #{ph}, #{hb}, #{ec})
-        ON CONFLICT (project_id, source_field, pattern_hash, hour_bucket)
-        DO UPDATE SET event_count = apis.log_pattern_hourly_stats.event_count + EXCLUDED.event_count |]
+  Hasql.interpExecute
+    [HI.sql| INSERT INTO apis.log_pattern_hourly_stats (project_id, source_field, pattern_hash, hour_bucket, event_count)
+      SELECT * FROM unnest(#{pids}::uuid[], #{fields}::text[], #{hashes}::text[], #{hours}::timestamptz[], #{counts}::bigint[])
+      ORDER BY 1, 2, 3, 4
+      ON CONFLICT (project_id, source_field, pattern_hash, hour_bucket)
+      DO UPDATE SET event_count = apis.log_pattern_hourly_stats.event_count + EXCLUDED.event_count |]
   where
-    deduped = Map.fromListWith (+) [((pid, sf, ph, truncateHour hb), ec) | (pid, sf, ph, hb, ec) <- rows]
+    deduped = Map.toList $ Map.fromListWith (+) [((pid, sf, ph, truncateHour hb), ec) | (pid, sf, ph, hb, ec) <- rows]
+    col :: (((Projects.ProjectId, Text, Text, UTCTime), Int64) -> a) -> V.Vector a
+    col f = V.fromList (map f deduped)
+    (pids, fields, hashes, hours, counts) = (col \((p, _, _, _), _) -> p, col \((_, f, _, _), _) -> f, col \((_, _, h, _), _) -> h, col \((_, _, _, t), _) -> t, col snd)
 
 
 -- | Baseline inputs for unmerged patterns with recent hourly statistics.
@@ -485,3 +498,13 @@ pruneOldHourlyStats pid now hoursBack = Hasql.interpExecute [HI.sql| DELETE FROM
 -- Prevents unbounded accumulation for low-volume projects that never trigger processNewLogPatterns.
 autoAcknowledgeStaleNewPatterns :: DB es => Projects.ProjectId -> UTCTime -> Int -> Eff es Int64
 autoAcknowledgeStaleNewPatterns pid now staleDays = Hasql.interpExecute [HI.sql| UPDATE apis.log_patterns SET state = #{LPSAcknowledged}, acknowledged_at = #{now} WHERE project_id = #{pid} AND state = #{LPSNew} AND created_at < #{now}::timestamptz - INTERVAL '1 day' * #{staleDays} |]
+
+
+-- | Error-status evidence is independent of an explicitly reported log level.
+--
+-- >>> map patternHasErrorStatus ["status_code;badge-5xx", "status_code;badge-4xx", "status;badge-error⇒ERROR", "plain message", ""]
+-- [True,True,True,False,False]
+-- >>> patternHasErrorStatus "status_code;badge-4xx status_code;badge-5xx"
+-- True
+patternHasErrorStatus :: Text -> Bool
+patternHasErrorStatus pat = any (`T.isInfixOf` pat) ["status;badge-error⇒ERROR", "status_code;badge-4xx", "status_code;badge-5xx"]

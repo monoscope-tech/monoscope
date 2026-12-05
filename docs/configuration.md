@@ -17,7 +17,9 @@ Monoscope can be configured through:
 |----------|-------------|---------|----------|
 | `PORT` | HTTP server port | 8080 | No |
 | `GRPC_PORT` | gRPC server port for OpenTelemetry | 4317 | No |
-| `ENVIRONMENT` | Environment (DEV/STAGING/PROD) | DEV | No |
+| `GRPC_HOSTS` | Comma-separated addresses the gRPC server listens on, one listener each. An IPv6 listener accepts only IPv6, so use `0.0.0.0,::` for dual-stack and `::` for IPv6-only | 0.0.0.0 | No |
+| `HTTP_HOST` | Address the HTTP server listens on: `*4` IPv4, `*6` IPv4 and IPv6 (where the OS defaults to dual-stack sockets, as Linux does), `!6` IPv6 only, or one address | *4 | No |
+| `ENVIRONMENT` | Environment (DEV/STAGING/PROD). DEV enables the unauthenticated `/dev` preview routes | PROD | No |
 | `HOST_URL` | Public URL of your Monoscope instance | http://localhost:8080 | No |
 
 ### Database Configuration
@@ -27,6 +29,7 @@ Monoscope can be configured through:
 | `DATABASE_URL` | PostgreSQL connection string | - | Yes |
 | `MIGRATE_AND_INITIALIZE_ON_START` | Run migrations on startup | True | No |
 | `MIGRATIONS_DIR` | Path to migration files | /app/static/migrations/ | No |
+| `TIMEFUSION_PG_URL` | [TimeFusion](https://github.com/monoscope-tech/timefusion) connection string; telemetry (logs, traces, metrics) is written to and read from it | - | Yes |
 
 Example DATABASE_URL:
 ```
@@ -131,6 +134,7 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 
 ```env
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/monoscope
+TIMEFUSION_PG_URL=postgresql://postgres:postgres@localhost:12345/postgres
 BASIC_AUTH_ENABLED=True
 BASIC_AUTH_USERNAME=admin
 BASIC_AUTH_PASSWORD=changeme
@@ -141,6 +145,7 @@ API_KEY_ENCRYPTION_SECRET_KEY=monoscope123456monoscope1234567
 
 ```env
 DATABASE_URL=postgresql://prod_user:secure_pass@db.example.com:5432/monoscope?sslmode=require
+TIMEFUSION_PG_URL=postgresql://tf_user:secure_pass@timefusion.example.com:5432/postgres
 ENVIRONMENT=PROD
 HOST_URL=https://monoscope.example.com
 

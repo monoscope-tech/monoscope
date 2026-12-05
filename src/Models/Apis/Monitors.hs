@@ -1,7 +1,19 @@
 module Models.Apis.Monitors (
   CronMonitor (..),
   CheckinStatus (..),
+  cronExpectedBy,
+  isValidCronSlug,
+  activeThreshold,
+  latestTrigger,
+  NotificationIntent (..),
+  notificationIntent,
+  monitorStatus,
+  evaluateThreshold,
+  SustainedState,
+  EvaluationGeneration,
   cronMonitorsByProject,
+  cronMonitorById,
+  updateCronMonitor,
   insertCronMonitor,
   deleteCronMonitor,
   claimDueCronMonitors,
@@ -20,7 +32,6 @@ module Models.Apis.Monitors (
   QueryMonitorId,
   pattern QueryMonitorId,
   unQueryMonitorId,
-  queryAlertKey,
   MonitorStatus (..),
   MeasurementFailure (..),
   getAlertsByTeam,
@@ -38,11 +49,13 @@ module Models.Apis.Monitors (
 
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
-import Data.Default (Default)
+import Data.Char (isAsciiLower, isDigit)
+import Data.Default (Default (def))
 import Data.Effectful.Hasql qualified as Hasql
 import Data.OpenApi (ToSchema)
+import Data.Text qualified as T
 import Data.Text.Display (Display)
-import Data.Time.Clock (UTCTime, addUTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types (CamelToSnake, Entity, FieldModifiers, GenericEntity, PrimaryKey, Schema, TableName)
@@ -58,12 +71,12 @@ import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Language.Haskell.TH.Syntax qualified as THS
 import Models.Apis.Issues qualified as Issues
+import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
+import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
-import Servant (FromHttpApiData)
+import Servant (FromHttpApiData, ToHttpApiData (..))
 import System.Types (DB)
 
 
@@ -77,16 +90,6 @@ pattern QueryMonitorId{unQueryMonitorId} = UUIDId unQueryMonitorId
 {-# COMPLETE QueryMonitorId #-}
 
 
--- | A query alert's issue identity (@target_hash@ and @query_id@): the derived @show@ of
--- the dedicated newtype 'QueryMonitorId' used to be, frozen because every stored row
--- dedups on it.
---
--- >>> queryAlertKey (QueryMonitorId UUID.nil)
--- "QueryMonitorId {unQueryMonitorId = 00000000-0000-0000-0000-000000000000}"
-queryAlertKey :: QueryMonitorId -> Text
-queryAlertKey mid = "QueryMonitorId {unQueryMonitorId = " <> mid.toText <> "}"
-
-
 data MeasurementFailure = NoMeasurements | NonFiniteMeasurements | EvaluationFailed
   deriving stock (Eq, Show)
 
@@ -95,6 +98,46 @@ data MonitorStatus = MSNormal | MSWarning | MSAlerting
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display, FromField, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToField, ToSchema) via WrappedEnumSC 'Nothing "MS" MonitorStatus
+
+
+-- | A definition change or explicit reset retires readings from the prior generation.
+type EvaluationGeneration = UUIDId "monitor_evaluation"
+
+
+data ThresholdRun = InRange | Pending UTCTime | Sustained UTCTime
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, Default, NFData, ToSchema)
+
+
+-- | Each severity qualifies independently; alert samples also sustain a warning.
+data SustainedState = SustainedState {warning :: ThresholdRun, alert :: ThresholdRun}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, Default, NFData, ToSchema)
+  deriving (FromField, HI.DecodeValue, HI.EncodeValue, ToField) via Aeson SustainedState
+
+
+data NotificationIntent = NoNotification | Recovery | StatusChanged | MissedInitial | Reminder
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" NotificationIntent
+
+
+-- | The most recent trigger across severity levels, matching SQL GREATEST.
+latestTrigger :: QueryMonitor -> Maybe UTCTime
+latestTrigger m = max m.alertLastTriggered m.warningLastTriggered
+
+
+-- | Decide intent before applying delivery muting. Recovery bypasses the count
+-- limit; an initial notification suppressed by muting remains due after unmuting.
+notificationIntent :: QueryMonitor -> MonitorStatus -> UTCTime -> NotificationIntent
+notificationIntent m next now
+  | next == MSNormal = if m.currentStatus == MSNormal then NoNotification else Recovery
+  | maybe False (m.notificationCount >=) m.stopAfterCount = NoNotification
+  | next /= m.currentStatus = StatusChanged
+  | m.notificationCount == 0 = MissedInitial
+  | Just minutes <- m.renotifyIntervalMins
+  , maybe True (\at -> diffUTCTime now at >= fromIntegral (minutes * 60)) (latestTrigger m) =
+      Reminder
+  | otherwise = NoNotification
 
 
 -- | The first completed evaluation at a timestamp is immutable. Retries must
@@ -148,6 +191,8 @@ data QueryMonitor = QueryMonitor
   , projectId :: Projects.ProjectId
   , createdAt :: UTCTime
   , updatedAt :: UTCTime
+  , evaluationGeneration :: EvaluationGeneration
+  , sustainedState :: SustainedState
   , checkIntervalMins :: Int
   , alertThreshold :: Double
   , warningThreshold :: Maybe Double
@@ -196,9 +241,16 @@ queryMonitorUpsert qm = do
   pure updated
 
 
+resetEvaluationSql :: HI.Sql
+resetEvaluationSql = [HI.sql|sustained_state=#{def @SustainedState}, evaluation_generation=gen_random_uuid()|]
+
+
+-- | A changed definition restarts pending qualification; evaluation owns its history.
 queryMonitorUpsertSql :: QueryMonitor -> HI.Sql
 queryMonitorUpsertSql qm =
-  [HI.sql|
+  -- New columns count as definition unless explicitly classified as runtime.
+  let runtimeFields = V.fromList ["created_at", "updated_at", "last_evaluated", "warning_last_triggered", "alert_last_triggered", "current_status", "current_value", "muted_until", "notification_count", "sustained_state", "evaluation_generation"] :: V.Vector Text
+   in [HI.sql|
     INSERT INTO monitors.query_monitors (id, project_id, alert_threshold, warning_threshold, log_query,
                   log_query_as_sql, last_evaluated, warning_last_triggered, alert_last_triggered, trigger_less_than,
                   threshold_sustained_for_mins, alert_config, check_interval_mins, visualization_type, teams,
@@ -206,13 +258,11 @@ queryMonitorUpsertSql qm =
                   renotify_interval_mins, stop_after_count, time_window_mins, deactivated_at, environment, service)
     VALUES (#{qm.id},#{qm.projectId},#{qm.alertThreshold},#{qm.warningThreshold},#{qm.logQuery},#{qm.logQueryAsSql},#{qm.lastEvaluated},#{qm.warningLastTriggered},#{qm.alertLastTriggered},#{qm.triggerLessThan},#{qm.thresholdSustainedForMins},#{qm.alertConfig},#{qm.checkIntervalMins},#{qm.visualizationType},#{qm.teams}::uuid[],#{qm.widgetId},#{qm.dashboardId},#{qm.alertRecoveryThreshold},#{qm.warningRecoveryThreshold},#{qm.renotifyIntervalMins},#{qm.stopAfterCount},#{qm.timeWindowMins},#{qm.deactivatedAt},#{qm.environment},#{qm.service})
     ON CONFLICT (id) DO UPDATE SET
+                  ^{resetEvaluationSql},
                   alert_threshold=EXCLUDED.alert_threshold,
                   warning_threshold=EXCLUDED.warning_threshold,
                   log_query=EXCLUDED.log_query,
                   log_query_as_sql=EXCLUDED.log_query_as_sql,
-                  last_evaluated=EXCLUDED.last_evaluated,
-                  warning_last_triggered=EXCLUDED.warning_last_triggered,
-                  alert_last_triggered=EXCLUDED.alert_last_triggered,
                   trigger_less_than=EXCLUDED.trigger_less_than,
                   threshold_sustained_for_mins=EXCLUDED.threshold_sustained_for_mins,
                   alert_config=EXCLUDED.alert_config,
@@ -229,6 +279,10 @@ queryMonitorUpsertSql qm =
                   deactivated_at=EXCLUDED.deactivated_at,
                   environment=EXCLUDED.environment,
                   service=EXCLUDED.service
+    -- Keyed on id alone, a caller authorised on one project overwrote another project's monitor.
+    WHERE monitors.query_monitors.project_id = EXCLUDED.project_id
+      AND (to_jsonb(query_monitors) - #{runtimeFields}::text[])
+          IS DISTINCT FROM (to_jsonb(EXCLUDED) - #{runtimeFields}::text[])
       |]
 
 
@@ -251,7 +305,7 @@ monitorToggleActiveById pid mid = do
   now <- Time.currentTime
   Hasql.interpExecute
     [HI.sql|
-        UPDATE monitors.query_monitors SET deactivated_at=CASE
+        UPDATE monitors.query_monitors SET ^{resetEvaluationSql}, deactivated_at=CASE
             WHEN deactivated_at IS NOT NULL THEN NULL
             ELSE #{now}::timestamptz
         END
@@ -270,7 +324,7 @@ monitorToggleActiveById pid mid = do
 -- ["deactivate","reactivate","mute","unmute","resolve","delete"]
 data MonitorBulkAction = BADeactivate | BAReactivate | BAMute | BAUnmute | BAResolve | BADelete
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "BA" MonitorBulkAction
+  deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "BA" MonitorBulkAction
 
 
 -- | Apply @action@ to monitors; @durationMinsM@ only matters for 'BAMute'
@@ -280,13 +334,13 @@ monitorsBulkUpdate pid action durationMinsM ids = do
   now <- Time.currentTime
   let mutedUntil = maybe Issues.indefiniteUntil (\mins -> addUTCTime (fromIntegral mins * 60) now) durationMinsM
       (set, cond) = case action of
-        BADeactivate -> ([HI.sql|deactivated_at = #{now}|], [HI.sql|deactivated_at IS NULL|])
-        BAReactivate -> ([HI.sql|deactivated_at = NULL|], [HI.sql|deactivated_at IS NOT NULL|])
+        BADeactivate -> ([HI.sql|deactivated_at = #{now}, ^{resetEvaluationSql}|], [HI.sql|deactivated_at IS NULL|])
+        BAReactivate -> ([HI.sql|deactivated_at = NULL, ^{resetEvaluationSql}|], [HI.sql|deactivated_at IS NOT NULL|])
         BAMute -> ([HI.sql|muted_until = #{mutedUntil}|], [HI.sql|TRUE|])
         BAUnmute -> ([HI.sql|muted_until = NULL|], [HI.sql|muted_until IS NOT NULL|])
-        BAResolve -> ([HI.sql|current_status = #{MSNormal}, alert_last_triggered = NULL, warning_last_triggered = NULL, notification_count = 0|], [HI.sql|current_status != #{MSNormal}|])
+        BAResolve -> ([HI.sql|current_status = #{MSNormal}, alert_last_triggered = NULL, warning_last_triggered = NULL, notification_count = 0, ^{resetEvaluationSql}|], [HI.sql|current_status != #{MSNormal} OR sustained_state != #{def @SustainedState}|])
         BADelete -> ([HI.sql|deleted_at = #{now}|], [HI.sql|deleted_at IS NULL|])
-  Hasql.interpExecute [HI.sql| UPDATE monitors.query_monitors SET ^{set} WHERE project_id = #{pid} AND id = ANY(#{ids}::uuid[]) AND ^{cond} |]
+  Hasql.interpExecute [HI.sql| UPDATE monitors.query_monitors SET ^{set} WHERE project_id = #{pid} AND id = ANY(#{ids}::uuid[]) AND (^{cond}) |]
 
 
 queryMonitorsAll :: DB es => Projects.ProjectId -> Eff es [QueryMonitor]
@@ -309,8 +363,8 @@ monitorRemoveTeam pid monitorId teamId =
   Hasql.interpExecute
     [HI.sql|
     UPDATE monitors.query_monitors
-    SET teams = array_remove(teams, #{teamId}::uuid)
-    WHERE project_id = #{pid} AND id = #{monitorId}
+    SET teams = array_remove(teams, #{teamId}::uuid), ^{resetEvaluationSql}
+    WHERE project_id = #{pid} AND id = #{monitorId} AND #{teamId}::uuid = ANY(teams)
     |]
 
 
@@ -406,6 +460,14 @@ cronMonitorsByProject :: DB es => Projects.ProjectId -> Eff es [CronMonitor]
 cronMonitorsByProject pid = Hasql.interp ([HI.sql| SELECT |] <> cronCols <> [HI.sql| FROM apis.cron_monitors WHERE project_id = #{pid} ORDER BY created_at |])
 
 
+cronMonitorById :: DB es => Projects.ProjectId -> UUID.UUID -> Eff es (Maybe CronMonitor)
+cronMonitorById pid mid = Hasql.interpOne ([HI.sql| SELECT |] <> cronCols <> [HI.sql| FROM apis.cron_monitors WHERE project_id = #{pid} AND id = #{mid} |])
+
+
+updateCronMonitor :: DB es => Projects.ProjectId -> UUID.UUID -> Text -> Int -> Int -> Eff es Int64
+updateCronMonitor pid mid name interval grace = Hasql.interpExecute [HI.sql| UPDATE apis.cron_monitors SET name = #{name}, interval_secs = #{interval}, grace_secs = #{grace} WHERE project_id = #{pid} AND id = #{mid} |]
+
+
 -- | @now@ is the app clock, not the DB's: the first missed window is measured from it.
 insertCronMonitor :: DB es => Projects.ProjectId -> Text -> Text -> Int -> Int -> UTCTime -> Eff es Int64
 insertCronMonitor pid slug name interval grace now =
@@ -422,7 +484,7 @@ claimDueCronMonitors :: DB es => Int -> Eff es [CronMonitor]
 claimDueCronMonitors limit =
   Hasql.interp
     ( [HI.sql| UPDATE apis.cron_monitors SET next_eval_at = now() + interval '1 minute'
-               WHERE id IN (SELECT id FROM apis.cron_monitors WHERE next_eval_at <= now() ORDER BY next_eval_at FOR UPDATE SKIP LOCKED LIMIT #{limit})
+               WHERE id IN (SELECT id FROM apis.cron_monitors cm WHERE next_eval_at <= now() AND ^{liveProjectSql "cm.project_id"} ORDER BY next_eval_at FOR UPDATE SKIP LOCKED LIMIT #{limit})
                RETURNING |]
         <> cronCols
     )
@@ -430,3 +492,119 @@ claimDueCronMonitors limit =
 
 recordCronCheckin :: DB es => UUID.UUID -> UTCTime -> CheckinStatus -> Eff es Int64
 recordCronCheckin mid at status = Hasql.interpExecute [HI.sql| UPDATE apis.cron_monitors SET last_checkin_at = #{at}, last_status = #{status} WHERE id = #{mid} |]
+
+
+-- | Deadline by which a cron monitor must check in before it is considered missed.
+cronExpectedBy :: CronMonitor -> Maybe UTCTime -> UTCTime
+cronExpectedBy m lastSeen = addUTCTime (fromIntegral $ m.intervalSecs + m.graceSecs) (fromMaybe m.createdAt lastSeen)
+
+
+-- | Valid cron monitor slug: non-empty lowercase ASCII, digits, or @_.-@.
+--
+-- >>> map isValidCronSlug ["daily-backup_1.0", "", "UPPER", "bad slug"]
+-- [True,False,False,False]
+isValidCronSlug :: Text -> Bool
+isValidCronSlug s = not (T.null s) && T.all (\c -> isAsciiLower c || isDigit c || c `elem` ("_.-" :: String)) s
+
+
+-- | Effective threshold for a monitor transitioning from @m.currentStatus@ into @nextStatus@,
+-- honoring hysteresis recovery thresholds when returning to 'MSNormal'.
+activeThreshold :: QueryMonitor -> MonitorStatus -> Double
+activeThreshold m = \case
+  MSWarning -> fromMaybe m.alertThreshold m.warningThreshold
+  MSAlerting -> m.alertThreshold
+  MSNormal
+    | m.currentStatus == MSWarning -> fromMaybe m.alertThreshold (m.warningRecoveryThreshold <|> m.warningThreshold)
+    | otherwise -> fromMaybe m.alertThreshold m.alertRecoveryThreshold
+
+
+-- | Determine monitor status with hysteresis support.
+-- Args: triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery previousStatus value
+-- For "above" (triggerLessThan=False): alert when value >= threshold, recover when value < recoveryThreshold
+-- For "below" (triggerLessThan=True): alert when value <= threshold, recover when value > recoveryThreshold
+--
+-- Trigger tests (above direction):
+-- >>> import "monoscope" Models.Apis.Monitors qualified as PM
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 100
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 150
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 Nothing Nothing PM.MSNormal 99
+-- MSNormal
+--
+-- Trigger tests (below direction):
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 100
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 50
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 Nothing Nothing PM.MSNormal 101
+-- MSNormal
+--
+-- Hysteresis: stays alerting until recovery threshold crossed (above)
+-- >>> PM.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 95
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 (Just 80) Nothing PM.MSAlerting 79
+-- MSNormal
+--
+-- Hysteresis: stays alerting until recovery threshold crossed (below)
+-- >>> PM.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 105
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 (Just 120) Nothing PM.MSAlerting 121
+-- MSNormal
+--
+-- Warning threshold with hysteresis
+-- >>> PM.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 75
+-- MSWarning
+-- >>> PM.monitorStatus False (Just 80) 100 Nothing (Just 60) PM.MSWarning 59
+-- MSNormal
+--
+-- Edge case: recovery > threshold (above) - no hysteresis band
+-- >>> PM.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 110
+-- MSAlerting
+-- >>> PM.monitorStatus False Nothing 100 (Just 120) Nothing PM.MSAlerting 99
+-- MSNormal
+--
+-- Edge case: recovery < threshold (below) - no hysteresis band
+-- >>> PM.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 95
+-- MSAlerting
+-- >>> PM.monitorStatus True Nothing 100 (Just 80) Nothing PM.MSAlerting 101
+-- MSNormal
+monitorStatus :: Bool -> Maybe Double -> Double -> Maybe Double -> Maybe Double -> MonitorStatus -> Double -> MonitorStatus
+monitorStatus triggerLessThan warnThreshold alertThreshold alertRecovery warnRecovery prev value
+  | breached alertThreshold = MSAlerting
+  | maybe False breached warnThreshold = MSWarning
+  | otherwise = case prev of
+      MSAlerting -> holdUnless (recovered alertRecovery alertThreshold)
+      MSWarning -> holdUnless (recovered warnRecovery (fromMaybe alertThreshold warnThreshold))
+      MSNormal -> MSNormal
+  where
+    dir = Issues.thresholdDirection triggerLessThan
+    holdUnless r = if r then MSNormal else prev
+    breached t = Issues.meetsThreshold dir t value
+    recovered r t = Issues.recoveredFrom dir (fromMaybe t r) value
+
+
+-- | Qualify threshold breaches over successive readings. Recovery remains immediate;
+-- an already-confirmed severity stays confirmed until its recovery condition holds.
+evaluateThreshold :: QueryMonitor -> UTCTime -> Double -> (MonitorStatus, SustainedState)
+evaluateThreshold m now value
+  | m.thresholdSustainedForMins <= 0 = (candidate, def)
+  | otherwise =
+      let next =
+            SustainedState
+              { warning = advance (m.currentStatus /= MSNormal) (candidate /= MSNormal) m.sustainedState.warning
+              , alert = advance (m.currentStatus == MSAlerting) (candidate == MSAlerting) m.sustainedState.alert
+              }
+          status = case (next.alert, next.warning) of
+            (Sustained _, _) -> MSAlerting
+            (_, Sustained _) -> MSWarning
+            _ -> MSNormal
+       in (status, next)
+  where
+    candidate = monitorStatus m.triggerLessThan m.warningThreshold m.alertThreshold m.alertRecoveryThreshold m.warningRecoveryThreshold m.currentStatus value
+    advance active breached previous
+      | not breached = InRange
+      | active || diffUTCTime now since >= fromIntegral m.thresholdSustainedForMins * 60 = Sustained since
+      | otherwise = Pending since
+      where
+        since = case previous of InRange -> now; Pending at -> at; Sustained at -> at

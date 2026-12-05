@@ -16,6 +16,7 @@ import {
   resolveColor,
   getSeriesPalette,
   TAILWIND_TO_HEX,
+  hexToHsl,
 } from '../src/colorMapping';
 
 const isHex = (c: string) => /^#[0-9a-f]{6}$/i.test(c);
@@ -79,6 +80,11 @@ describe('percentile colours', () => {
     const colors = ['p50', 'p75', 'p90', 'p95', 'p99'].map(getPercentileColor);
     colors.forEach((c) => expect(isHex(c)).toBe(true));
     expect(new Set(colors).size).toBeGreaterThan(1);
+  });
+
+  test('every step of the ramp has its own colour', () => {
+    // p50/p75 and p90/p95 rendered as near-identical pairs on Request Latency Percentiles.
+    expect(new Set(['p50', 'p75', 'p90', 'p95', 'p99'].map(getPercentileColor)).size).toBe(5);
   });
 
   test('casing and surrounding whitespace do not change the colour', () => {
@@ -210,6 +216,11 @@ describe('getSeriesColor', () => {
   test('auto-detection routes a value the same way an explicit context does', () => {
     expect(getSeriesColor('503')).toBe(getStatusCodeColor('503'));
     expect(getSeriesColor('p95')).toBe(getPercentileColor('p95'));
+    // The long-tail bucket is neutral like "unknown", never a service's hue.
+    expect(getSeriesColor('Other (18)')).toBe(getSeriesColor('unknown'));
+    // A lone series ("postgresql" on Query Volume) hashed to red, the error colour; semantic names keep theirs.
+    expect(getSeriesColor('postgresql', undefined, '#123456')).toBe('#123456');
+    expect(getSeriesColor('500', undefined, '#123456')).toBe(getSeriesColor('500'));
     expect(getSeriesColor('error')).toBe(getLogLevelColor('error'));
   });
 
@@ -295,6 +306,12 @@ describe('server ↔ client service palette contract', () => {
   test('every colour the server can assign has a hex on the client', () => {
     const missing = serverPalette.filter((c) => !TAILWIND_TO_HEX[c]);
     expect(missing).toEqual([]);
+  });
+
+  // Red is reserved for errors; a service hashed to it made every one of its spans look failed.
+  test('no service colour sits in the error hue', () => {
+    const hue = (c: string) => hexToHsl(TAILWIND_TO_HEX[c])[0];
+    expect(serverPalette.filter((c) => Math.min(hue(c), 360 - hue(c)) < 15)).toEqual([]);
   });
 
   test('no two server palette entries collapse to the same hex', () => {

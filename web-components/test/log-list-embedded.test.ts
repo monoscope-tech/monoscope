@@ -63,6 +63,19 @@ describe('embedded log widget: fetch URL', () => {
     expect(url.searchParams.get('to')).toBe('2024-01-02T00:00:00Z');
   });
 
+  // #743: the list kept the variable value resolved at render until the page was reloaded.
+  test('a dashboard variable changed after render re-resolves the widget query', async () => {
+    setPageUrl('?var-service=service-b');
+    const el = await embedded({
+      initialFetchUrl: '/p/proj-1/log_explorer/data?json=true&layout=1&query=resource.service.name%20%3D%3D%20%22service-a%22',
+      queryTemplate: 'resource.service.name == "{{var-service}}"',
+    });
+
+    expect(new URL((el as any).buildJsonUrl()).searchParams.get('query')).toBe('resource.service.name == "service-b"');
+    setPageUrl('');
+    expect(new URL((el as any).buildJsonUrl()).searchParams.get('query')).toBe('resource.service.name == "service-a"');
+  });
+
   test('a standalone list ignores initialFetchUrl and derives the path from its mode', async () => {
     setPageUrl('?since=1H');
     const el = await mountList({ projectId: 'proj-1', mode: 'patterns' } as any);
@@ -112,11 +125,12 @@ describe('embedded log widget: refresh triggers', () => {
   // while every chart around it updated.
   test('refetches when the dashboard auto-refresh fires on window', async () => {
     const el = await embedded();
-    const refetch = vi.spyOn(el as any, 'refetchLogs').mockResolvedValue(undefined);
+    const fetchData = vi.spyOn(el as any, 'fetchData').mockResolvedValue(undefined);
 
     window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } }));
 
-    await vi.waitFor(() => expect(refetch).toHaveBeenCalled());
+    // A background refresh, so the dashboard tick keeps the reader's columns and scroll.
+    await vi.waitFor(() => expect(fetchData).toHaveBeenCalledWith(expect.stringContaining('json=true'), true, false, false, false, 'auto-refresh'));
   });
 
   test('a widened-time-range refetch from the list itself does not loop', async () => {
@@ -150,6 +164,15 @@ describe('embedded log widget: chrome', () => {
 
     expect(el.textContent).toContain('No events match this query.');
     expect(el.textContent).toContain('Clear query');
+  });
+
+  test('a list scoped by its page says why it is empty and offers no query to clear', async () => {
+    const el = await embedded({ emptyMessage: 'No logs share this event’s trace.' });
+    el.transport = serverTransport(logPage([], { hasMore: false }));
+    await el.fetchData('first', true);
+
+    expect(el.textContent).toContain('No logs share this event’s trace.');
+    expect(el.textContent).not.toContain('Clear query');
   });
 
   test('offers no "load newer" edge — a widget is a window, not a live tail', async () => {

@@ -60,10 +60,11 @@ describe('Log Explorer chart auto-refresh', () => {
     (globalThis as any).triggerIntersection();
     await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(1));
     const sent = new URL(String(vi.mocked(fetch).mock.calls[0][0]), location.origin);
-    expect(sent.searchParams.get('query')).toBe(filter + ' | ' + (query || 'summarize count(*) by bin_auto(timestamp)'));
+    // The server adds the default aggregation for the widget type (Widget.chartQuery).
+    expect(sent.searchParams.get('query')).toBe([filter, query].filter(Boolean).join(' | '));
   });
 
-  // The data response replaces the whole option (notMerge), so layout and markers must be reapplied.
+  // The data response replaces the whole option but the tooltip, so layout and markers must be reapplied.
   test('release markers and compact spacing survive the data response', async () => {
     const instance = chart();
     (window as any).echarts = { getInstanceByDom: () => null, init: () => instance };
@@ -72,19 +73,19 @@ describe('Log Explorer chart auto-refresh', () => {
       clientWidth: { value: 1000 }, clientHeight: { value: 180 },
     });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
-      ...chartData, headers: ['timestamp', 'count'], dataset: [[0, 1]],
+      ...chartData, headers: ['timestamp', 'GET', 'POST'], dataset: [[0, 1, 2]],
     }), { headers: { 'Content-Type': 'application/json' } })) as any;
     const config = widget('marker-series');
     chartWidget({ ...config, opt: { ...config.opt, grid: { top: 8, bottom: 36 }, legend: { show: true, bottom: 2 }, xAxis: { axisLabel: { margin: 8 } } }, markers: [{ label: '1.0', at: '2026-09-25T10:00:00Z' }, { label: 'bad', at: 'nope' }] });
     (globalThis as any).triggerIntersection();
     await vi.waitFor(() => expect(instance.hideLoading).toHaveBeenCalled());
-    const [option, notMerge] = instance.setOption.mock.calls.at(-1)!;
-    expect(notMerge).toBe(true);
+    const [option, merge] = instance.setOption.mock.calls.at(-1)!;
+    expect(merge.replaceMerge).toContain('series');
     const markers = option.series.filter((s: any) => s.id === '__markers');
     expect(markers).toHaveLength(1);
     expect(markers[0].markLine.data).toEqual([{ xAxis: Date.parse('2026-09-25T10:00:00Z'), name: '1.0' }]);
     expect(option.series[0].id).not.toBe('__markers');
-    expect(option.grid.bottom).toBe(8);
+    expect(option.grid.bottom).toBe(20); // one legend row; 8 drew the axis labels over it
     expect(option.xAxis.axisLabel.margin).toBe(4);
   });
 
@@ -116,6 +117,40 @@ describe('Log Explorer chart auto-refresh', () => {
     const empty = { min: Infinity, max: -Infinity };
     expect(Number.isFinite(option.yAxis.min(empty))).toBe(true);
     expect(Number.isFinite(option.yAxis.max(empty))).toBe(true);
+  });
+
+  // Query Latency Percentiles headlined a sum of p99s and "88.3M/min"; zero error rows read as "—".
+  test.each([
+    { extra: { unit: 'ns', summarizeBy: 'max' }, dataset: [[0, 5]], subtitle: '' },
+    { extra: { unit: 'errors', seriesIntent: 'error' }, dataset: [], value: '0 errors' },
+  ])('$extra: no rate on a non-additive series; no error rows reads as zero', async ({ extra, dataset, subtitle, value }) => {
+    const instance = chart();
+    (window as any).echarts = { getInstanceByDom: () => null, init: () => instance, graphic, color };
+    document.body.innerHTML = '<span id="kindSubtitle">stale</span><span id="kindValue"></span><div id="kind" data-chart-widget></div>';
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+      ...chartData, headers: ['timestamp', 'value'], dataset, rows_per_min: 42, stats: dataset.length ? chartData.stats : { count: 0 },
+    }), { headers: { 'Content-Type': 'application/json' } })) as any;
+    chartWidget({ ...widget('kind'), ...extra });
+    (globalThis as any).triggerIntersection();
+    await vi.waitFor(() => expect(instance.hideLoading).toHaveBeenCalled());
+    if (subtitle !== undefined) expect(document.getElementById('kindSubtitle')!.textContent).toBe(subtitle);
+    if (value !== undefined) await vi.waitFor(() => expect(document.getElementById('kindValue')!.textContent).toBe(value));
+  });
+
+  // Error Rate's sparkline sat flat at 0.02% under dashed 2% and 5% lines stretched across it.
+  test('a sparkline keeps its own scale and shows a threshold only once the data nears it', async () => {
+    const instance = chart();
+    (window as any).echarts = { getInstanceByDom: () => null, init: () => instance, graphic, color };
+    document.body.innerHTML = '<div id="threshold-spark" data-chart-widget></div>';
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+      ...chartData, headers: ['timestamp', 'value'], dataset: [[0, 0.02]], stats: { count: 1, max: 0.02, max_group_sum: 0.02 },
+    }), { headers: { 'Content-Type': 'application/json' } })) as any;
+    chartWidget({ ...widget('threshold-spark'), widgetType: 'timeseries_stat', chartType: 'line', alertThreshold: 5 });
+    (globalThis as any).triggerIntersection();
+    await vi.waitFor(() => expect(instance.hideLoading).toHaveBeenCalled());
+    const option = instance.setOption.mock.calls.at(-1)![0];
+    expect(option.yAxis.max).toBe(0.02);
+    expect(option.series[0].markLine.data.map((line: any) => line.yAxis)).toEqual([5]);
   });
 
   // The label used to print echarts' raw `{c}`, so a millisecond widget read "Alert: 1800"
@@ -270,6 +305,8 @@ describe('Log Explorer chart auto-refresh', () => {
     expect(document.getElementById('volume_error')!.classList.contains('hidden')).toBe(true);
     await tick(3);
     expect(document.getElementById('volume_errorMsg')!.textContent).toContain('last successful data');
+    // Data is still on screen: a warning (a corner chip on stat tiles), not the failure banner.
+    expect(document.getElementById('volume_error')!.hasAttribute('data-stale')).toBe(true);
     expect(document.getElementById('latency_error')!.classList.contains('hidden')).toBe(true);
     history.replaceState({}, '', '/?query=level%20%3D%3D');
     await tick(4);
@@ -279,7 +316,7 @@ describe('Log Explorer chart auto-refresh', () => {
   test.each(['network', 'query'])('%s failures keep data quiet until the third consecutive background failure', async (failure) => {
     const instance = chart();
     (window as any).echarts = { getInstanceByDom: () => null, init: () => instance };
-    document.body.innerHTML = '<div id="volume" data-chart-widget></div><div id="volumeValue"></div>' +
+    document.body.innerHTML = '<div id="volume" data-chart-widget></div><div id="volumeValue"></div><div id="volume_bordered"></div>' +
       '<div id="volume_error" class="hidden"><span id="volume_errorMsg"></span><button id="volume_retry">Retry</button></div>';
     vi.spyOn(console, 'error').mockImplementation(() => {});
     let fail = false;
@@ -292,6 +329,7 @@ describe('Log Explorer chart auto-refresh', () => {
     await vi.waitFor(() => expect(instance.hideLoading).toHaveBeenCalledTimes(1));
     const value = document.getElementById('volumeValue')!.textContent;
     const banner = document.getElementById('volume_error')!;
+    const failed = () => document.getElementById('volume_bordered')!.dataset.widgetState === 'error';
     let completed = 1;
     const refresh = async (background = true) => {
       vi.setSystemTime(Date.now() + 600_000);
@@ -302,24 +340,53 @@ describe('Log Explorer chart auto-refresh', () => {
     fail = true;
     await refresh();
     await refresh();
-    expect(banner.classList.contains('hidden')).toBe(true);
+    expect(failed()).toBe(false);
     expect(document.getElementById('volumeValue')!.textContent).toBe(value);
     fail = false;
     await refresh(); // recovery resets the count
     fail = true;
     await refresh();
     await refresh();
-    expect(banner.classList.contains('hidden')).toBe(true);
+    expect(failed()).toBe(false);
     await refresh();
-    expect(banner.classList.contains('hidden')).toBe(false);
+    expect(failed()).toBe(true);
     expect(document.getElementById('volume_errorMsg')!.textContent).toContain('last successful data');
+    // Data is still on screen: a warning (a corner chip on stat tiles), not the failure banner.
+    expect(banner.hasAttribute('data-stale')).toBe(true);
     expect(document.getElementById('volumeValue')!.textContent).toBe(value);
     fail = false;
     await refresh();
-    expect(banner.classList.contains('hidden')).toBe(true);
+    expect(failed()).toBe(false);
     fail = true;
     await refresh(false); // an explicit request reports failure immediately
-    expect(banner.classList.contains('hidden')).toBe(false);
+    expect(failed()).toBe(true);
+  });
+
+  // The metrics explorer froze on scroll: every 15s tick refetched all ~100 mounted charts through the
+  // 4-slot fetch queue, so a card scrolled into view waited behind refreshes of cards nobody could see.
+  test('autoRefresh_skipsOffscreenCharts_refreshesThemOnReturn', async () => {
+    (window as any).echarts = { getInstanceByDom: () => null, init: () => chart() };
+    document.body.innerHTML = '<div id="seen" data-chart-widget></div><div id="away" data-chart-widget></div>';
+    globalThis.fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => ({ ...chartData, pid: new URL(url, location.origin).searchParams.get('pid') }) })) as any;
+    for (const id of ['seen', 'away']) {
+      const config = widget(id);
+      (config.opt.dataset as any).source = [['timestamp', 'count'], [0, 1]];
+      chartWidget({ ...config, pid: id });
+    }
+    const away = document.getElementById('away')!;
+    const fetched = () => vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin).searchParams.get('pid'));
+    (globalThis as any).triggerIntersection(away, false);
+    window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } }));
+    await vi.waitFor(() => expect(fetched()).toEqual(['seen']));
+    window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'auto-refresh' } }));
+    await frame();
+    (globalThis as any).triggerIntersection(away, true);
+    await vi.waitFor(() => expect(fetched().filter(pid => pid === 'away')).toHaveLength(1)); // two missed ticks, one refresh
+    window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'user' } }));
+    await vi.waitFor(() => expect(fetched().filter(pid => pid === 'away')).toHaveLength(2));
+    (globalThis as any).triggerIntersection(away, false);
+    window.dispatchEvent(new CustomEvent('update-query', { detail: { source: 'user' } }));
+    await vi.waitFor(() => expect(fetched().filter(pid => pid === 'away')).toHaveLength(3)); // a user's change reaches every chart
   });
 
   // An issue chart whose query hits TimeFusion's 90s timeout was re-issued on every 15s tick.
@@ -463,7 +530,9 @@ describe('Log Explorer chart auto-refresh', () => {
       '<div id="volume_bordered"></div><div id="volume_error" class="hidden"><div id="volume_errorMsg"></div><button id="volume_retry" hidden>Retry</button></div>';
 
     const logged: string[] = [];
-    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    // Warned, not console.error'd: the chart banner shows it and the server records its own 502.
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
       logged.push(args.map(String).join(' '));
     });
     // A gateway returning HTML: `ok` is false and json() rejects exactly the way Safari's does.
@@ -477,11 +546,13 @@ describe('Log Explorer chart auto-refresh', () => {
     chartWidget(widget('volume'));
     (globalThis as any).triggerIntersection();
     await vi.waitFor(() => expect(logged.length).toBeGreaterThan(0));
+    expect(errors).not.toHaveBeenCalled();
     spy.mockRestore();
+    errors.mockRestore();
 
     const retry = document.getElementById('volume_retry') as HTMLButtonElement;
     expect(retry.hidden).toBe(false);
-    expect(document.getElementById('volume_error')?.classList.contains('hidden')).toBe(false);
+    expect(document.getElementById('volume_bordered')?.dataset.widgetState).toBe('error');
     const refetchList = vi.fn();
     (window as any).logListTable = { refetchLogs: refetchList };
     const response = Promise.withResolvers<typeof chartData>();

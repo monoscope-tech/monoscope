@@ -11,15 +11,15 @@ import Data.Time (addUTCTime)
 import Data.Vector qualified as V
 import Effectful.Time qualified as Time
 import Lucid
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
 import Models.Telemetry.ServiceGraph (ServiceGraph (..), ServiceNode (..), drawnEdges, drawnNodes, endpointDependencyGraphForRange, serviceGraphForRange)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
-import Pages.Components (searchInput_)
+import Pages.Components (explorerNavTabs_, searchInput_)
 import Pkg.Components.ServiceMap (endpointDependencyMapPanel_, serviceMapPanel_)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Relude
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (explorerNavTabs_, faSprite_, getServiceColors, nonEmptyT, parseTime)
+import Utils (countNoun, faSprite_, fmtInt, getServiceColors, nonEmptyT)
 
 
 newtype ServiceMapGet = ServiceMapPage (PageCtx ServiceMapPageData)
@@ -45,7 +45,7 @@ serviceMapGetH pid fromM toM sinceM envM endpointHashM = do
   (_, _, bw) <- mkPageCtx pid
   now <- Time.currentTime
   -- An empty ?env= is "all environments", so clearing the facet is a link like any other.
-  let (from, to, currentRange) = parseTime fromM toM sinceM now
+  let (from, to, currentRange) = TimePicker.parseTimeRange now $ TimePicker.TimePicker sinceM fromM toM
       env = nonEmptyT envM
       endpointHash = nonEmptyT endpointHashM
       scope = maybe (GlobalServiceMap env) EndpointServiceMap endpointHash
@@ -70,7 +70,7 @@ serviceMapPage_ pd = div_ [class_ "w-full h-full overflow-y-auto c-scroll p-4 pt
     faSprite_ "diagram-project" "regular" "w-3.5 h-3.5 text-iconNeutral"
     toHtml $ case pd.scope of
       EndpointServiceMap{} -> show (V.length (drawnEdges pd.graph)) <> " direct dependencies"
-      GlobalServiceMap{} -> show (V.length (drawnNodes pd.graph)) <> " services · " <> show (V.length (drawnEdges pd.graph)) <> " dependencies"
+      GlobalServiceMap{} -> countNoun (V.length (drawnNodes pd.graph)) "service" <> " · " <> fmtInt (V.length (drawnEdges pd.graph)) <> " dependencies"
     -- Search dims rather than removes, so a filtered view never silently severs a path.
     searchInput_ "ml-auto border-strokeWeak bg-fillWeaker w-56 max-md:w-32" "Filter services" [term "hx-on:input" "window.serviceMapFilter(this.value)"]
   case pd.scope of

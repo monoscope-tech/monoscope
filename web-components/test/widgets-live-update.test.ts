@@ -60,8 +60,7 @@ test('a morph-swapped panel updates its live chart in place; a replaced element 
   vi.stubGlobal('fetch', vi.fn(async () => new Response(panel([[1, 10], [2, 20]]), { headers: { 'Content-Type': 'text/html' } })));
   htmx.process(document.body);
   await vi.waitFor(() => expect(instances[0]?.setOption).toHaveBeenCalledTimes(1));
-  // Tooltips stay inside the grid so they layer under the sticky variables bar.
-  expect(instances[0].setOption.mock.calls[0][0].tooltip.appendTo).toBe(document.querySelector('.dashboard-grid-wrapper'));
+  expect(instances[0].setOption.mock.calls[0][0].tooltip).toBeUndefined(); // built on first hover
   const chartEl = document.getElementById('lcp')!;
   expect(chartEl.hasAttribute('hx-morph-skip')).toBe(true);
 
@@ -72,9 +71,9 @@ test('a morph-swapped panel updates its live chart in place; a replaced element 
   expect(instances[0].dispose).not.toHaveBeenCalled();
   expect(document.getElementById('lcp')).toBe(chartEl); // morph kept the node, and its canvas
   expect(chartEl.querySelector('canvas')).not.toBeNull();
-  const [option, notMerge] = instances[0].setOption.mock.calls[1];
+  const [option, merge] = instances[0].setOption.mock.calls[1];
   expect(option.dataset.source).toEqual([['timestamp', 'P75'], [1, 10], [2, 20]]);
-  expect(notMerge).toBe(true);
+  expect(merge.replaceMerge).toContain('series');
 
   // outerHTML: the old node is gone, so the same id gets a fresh instance and the old one is torn down.
   document.getElementById('panel')!.outerHTML = panel([[3, 30]]);
@@ -82,6 +81,10 @@ test('a morph-swapped panel updates its live chart in place; a replaced element 
   await vi.waitFor(() => expect(instances).toHaveLength(2));
   expect(instances[0].dispose).toHaveBeenCalledTimes(1);
   expect(document.getElementById('lcp')!.hasAttribute('hx-morph-skip')).toBe(true);
+  // Tooltips stay inside the grid so they layer under the sticky variables bar.
+  await vi.waitFor(() => expect(instances[1].setOption).toHaveBeenCalled());
+  document.getElementById('lcp')!.dispatchEvent(new Event('pointerenter'));
+  expect(instances[1].setOption.mock.calls.at(-1)![0].tooltip.appendTo).toBe(document.querySelector('.dashboard-grid-wrapper'));
 });
 
 test('an in-place update with a changed query aborts the pending fetch; an unchanged one refreshes quietly', async () => {
@@ -109,6 +112,31 @@ test('an in-place update with a changed query aborts the pending fetch; an uncha
   expect(new URL(String(vi.mocked(fetch).mock.calls[1][0]), location.origin).searchParams.get('query')).toMatch(/^b\b/);
 });
 
+test.each(['host', 'chart', 'replacement'])('unchanged chart metadata reacquires a rendered owner after %s removal', async mode => {
+  fakeECharts();
+  document.body.innerHTML = panel([[0, 12]]);
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await vi.waitFor(() => expect(instances).toHaveLength(1));
+  const chart = document.getElementById('lcp')!;
+  if (mode === 'replacement') {
+    chart.replaceWith(chart.cloneNode(false));
+  } else {
+    const removed = mode === 'host' ? document.getElementById('panel')! : chart;
+    const parent = removed.parentNode!;
+    removed.remove();
+    document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+    expect(instances[0].dispose).toHaveBeenCalledOnce();
+    parent.appendChild(removed);
+  }
+  document.dispatchEvent(new CustomEvent('htmx:after:settle'));
+  await vi.waitFor(() => expect(instances).toHaveLength(2));
+  expect(instances[0].dispose).toHaveBeenCalledOnce();
+  expect(document.querySelector('#lcp canvas')).not.toBeNull();
+  document.dispatchEvent(new CustomEvent('htmx:after:process'));
+  await new Promise(resolve => requestAnimationFrame(() => resolve()));
+  expect(instances).toHaveLength(2);
+});
+
 test('a loader fetch keeps the rendered stat value until the response replaces it', async () => {
   fakeECharts();
   document.body.innerHTML = '<div id="pv" data-chart-widget></div><span id="pvValue">8.7K views</span>';
@@ -123,16 +151,47 @@ test('a loader fetch keeps the rendered stat value until the response replaces i
   expect(document.getElementById('pvValue')!.textContent).toBe('12');
 });
 
+test.each(['pending', 'complete'])('a retired %s fetch cannot change the loader on a replacement chart that already has data', async phase => {
+  fakeECharts();
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  const responses: ((response: Response) => void)[] = [];
+  vi.stubGlobal('fetch', vi.fn((_url, { signal }) => new Promise<Response>((resolve, reject) => {
+    responses.push(resolve);
+    signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  })));
+  const markup = '<div id="retired-loader" data-chart-widget></div><div id="retired-loader_loader" class="hidden"></div><div id="retired-loader_bordered"></div>';
+  document.body.innerHTML = markup;
+  chartWidget({ ...config('retired-loader', []), opt: { dataset: {}, series: [], legend: {}, yAxis: {} }, pid: 'p', query: 'summarize count(*)' });
+  (globalThis as any).triggerIntersection();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  if (phase === 'complete') {
+    responses[0](new Response(JSON.stringify({ headers: ['timestamp', 'P75'], dataset: [[0, 12]] }), { headers: { 'Content-Type': 'application/json' } }));
+    await vi.waitFor(() => expect(instances[0].hideLoading).toHaveBeenCalled());
+  }
+  document.body.innerHTML = markup;
+  chartWidget(config('retired-loader', [[0, 12]]));
+  expect(instances[0].dispose).toHaveBeenCalledOnce();
+  const mutations = new MutationObserver(() => {});
+  for (const id of ['retired-loader_loader', 'retired-loader_bordered']) mutations.observe(document.getElementById(id)!, { attributes: true });
+  frames.splice(0).forEach(callback => callback(0));
+  expect.soft(document.getElementById('retired-loader_loader')!.classList.contains('hidden')).toBe(true);
+  expect.soft(document.getElementById('retired-loader_bordered')!.classList.contains('spotlight-border')).toBe(false);
+  const writes = mutations.takeRecords();
+  mutations.disconnect();
+  expect(writes).toHaveLength(0);
+});
+
 test('a 401 fails the chart unless a second 401 confirms it, and then reloads at most once per cooldown', async () => {
   fakeECharts();
   sessionStorage.removeItem('monoscope:session-reload');
-  document.body.innerHTML = '<div id="s" data-chart-widget></div><div id="s_error" class="hidden"><span id="s_errorMsg"></span><button id="s_retry" hidden></button></div>';
+  document.body.innerHTML = '<div id="s" data-chart-widget></div><div id="s_bordered"></div><div id="s_error" class="hidden"><span id="s_errorMsg"></span><button id="s_retry" hidden></button></div>';
   const statuses = [401, 200, 401, 401];
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: statuses.shift() ?? 200, headers: { 'Content-Type': 'application/json' } })));
   const widget = { ...config('s', []), opt: { tooltip: {}, dataset: {}, series: [], legend: {}, yAxis: {} }, pid: 'p', query: 'a' };
   chartWidget(widget);
   (globalThis as any).triggerIntersection();
-  await vi.waitFor(() => expect(document.getElementById('s_error')!.classList.contains('hidden')).toBe(false), { timeout: 5000 });
+  await vi.waitFor(() => expect(document.getElementById('s_bordered')!.dataset.widgetState).toBe('error'), { timeout: 5000 });
   expect(fetch).toHaveBeenCalledTimes(2); // the transient 401 was re-checked, not reloaded
   expect(sessionStorage.getItem('monoscope:session-reload')).toBeNull();
   expect(document.getElementById('s_errorMsg')!.textContent).toBe('Session expired. Retry reloads the page.');

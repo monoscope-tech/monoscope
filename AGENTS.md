@@ -13,9 +13,9 @@ This file provides guidance to coding agents working in this repository.
 
 Monoscope is an open-source observability platform (Haskell, GHC 9.12.2) that ingests logs, traces, and metrics via OpenTelemetry and stores them in S3-compatible storage via TimeFusion (custom time-series DB backed by PostgreSQL/TimescaleDB). Frontend is server-side rendered HTML (Lucid + HTMX) with TypeScript web components (Vite).
 
-### Storage migration: PG + TF dual-write is temporary
+### Storage: telemetry lives in TimeFusion only
 
-Telemetry is currently dual-written to both Postgres (`otel_logs_and_spans`) and TimeFusion. **The end-state is TimeFusion only** — Postgres is the legacy store and is being phased out as TF features reach parity. When designing changes that touch the dual-write path (e.g. `bulkInsertOtelLogsAndSpansTF`, ingestion durability, idempotency), bias decisions toward TF correctness and treat PG as best-effort. Don't invest in PG-side complexity (e.g. `ON CONFLICT` ceremony, PG-specific reconciliation jobs) that will be deleted with the migration.
+Logs, traces and metrics (`otel_logs_and_spans`, `otel_metrics`) are written to and read from TimeFusion only; Postgres holds app state (projects, users, monitors, issues, endpoints, the metric catalog) and no telemetry tables (migration 0313). Telemetry queries go through `withHasqlTimefusion` / the `timefusionPgPool`; there is no Postgres fallback, so don't add one. Tests read a real TimeFusion (`TIMEFUSION_PG_TEST_URL`, `make timefusion-start`); e2e seeds staging tables in its own database and copies them over with `mirrorToTf`.
 
 ## File Structure
 
@@ -70,8 +70,7 @@ monoscope/
 │   ├── Pkg/                   # Shared libs: DeriveUtils (DB types/newtype/TH; re-exports Pkg.Deriving), Parser (KQL, Megaparsec), AI, Mail, Queue (Pub/Sub+Kafka), QueryCache, TestUtils, Drain, ErrorFingerprint, PatternMerge, GitHub, EmailTemplates, Components/, Parser/
 │   ├── Opentelemetry/         # OtlpServer.hs (gRPC OTLP, port 4317), OtlpMockValues.hs
 │   └── Data/Effectful/        # Custom effects: LLM, Notify, UUID, Wreq
-├── test/                      # doctests/, unit/ (no DB), integration/ (needs DB), bench/
-├── tests/golden/              # Golden files for external API mocking
+├── test/                      # doctests/, unit/ (no DB), integration/ (needs DB), bench/, golden/
 ├── static/                    # migrations/ (numbered SQL), public/ (CSS/JS/images/fonts)
 ├── web-components/src/        # TypeScript frontend (Vite): web components, chart-cli, workers
 ├── proto/opentelemetry/       # OpenTelemetry .proto files
@@ -91,7 +90,13 @@ A `make live-reload` process is always running in a tmux pane, logging to `build
 - **Change which tests run by editing `.test-args`, not by restarting.** `echo '--match "LiveTail"' > .test-args` reruns the live watcher on that focus (measured: 9 s, against ~10 min for a restart). `TEST_MATCH=…` only seeds the file at startup.
 - **Never `tmux new-window`/`new-session` for a watcher or dependency.** Use the `make tmux-*` targets (`tmux-live-reload`, `tmux-live-test-dev`, `tmux-web-components-watch`, `tmux-minio-local`): one pane per worktree+job in the shared `services` window, reused from any window.
 - Restart a watcher only when it has crashed or wedged (see below), not to change focus.
+- **Live GHCi sessions are capped.** `live-reload` and `live-test-dev` refuse to start once `GHCI_MAX` (default 6) are running (`scripts/reap-ghci.sh`), since each holds 5–15 GB and too many hang Docker. Stop an idle watcher (Ctrl-C in its pane) rather than raising the cap.
 - `monoscope-shared` (`shared/`) is a separate package the test watcher loads prebuilt. Edits there are invisible to a running watcher, so that is the one case that needs a restart.
+- **`test/unit` is not in `live-test-dev`.** Run `make live-test-unit` in the background for unit specs. A one-shot `make test-unit` recompiles the whole library each time, about 10 minutes per run.
+- **Batch edits to widely imported modules.** Nearly every spec imports `Pkg.TestUtils`, so each save to it recompiles most of the suite, taking 1–5 minutes. Make all edits to such a module, then save once.
+- **One full-suite run per PR.** Iterate with a focused `.test-args`. Clear `.test-args` for the full suite (about 8 minutes) only once the change is complete. Changes to test infrastructure, such as clocks or fixtures, need that full run, and need it only once.
+- **Address review findings before `make ci-signoff`, not after.** A sign-off takes 15–25 minutes, and any fix after it means another full run. Run the review skills, apply their findings, then sign off once. A dashboard e2e test flakes locally. Before investigating, rerun it alone with `make ci-signoff CHECKS="e2e"`.
+- **Wait on the watcher by reading its newest block.** The `grep` on this machine is ugrep, which mis-handles some extended patterns. Ad-hoc `grep`/`until` loops have stalled until timeout or reported "compiled" while errors were present. Read the text after the last `Reloading` in `build-test-dev.log` with a small script, and check the result for `error`.
 
 ### Pull requests only
 
@@ -202,6 +207,23 @@ Not every finding has to be taken: if one is wrong or the cost outweighs it, say
 so explicitly and move on. What is not acceptable is updating the pull request
 without having run them.
 
+### Build production images on this Mac
+
+**Generate production images on this Mac with OrbStack.** Use `linux/amd64`
+emulation through Rosetta. Do not use production servers, SSH builders, or
+GitHub runners to generate these images.
+
+A command started on this Mac can still compile on a remote host. Inspect the
+Docker context and builder endpoint before an image build. The endpoint must
+use the local `orbstack` context, whose Docker socket is local to this Mac.
+
+Set `DOCKER_CONTEXT=orbstack` and `MONOSCOPE_BUILDER=monoscope-local-amd64`
+explicitly for `ci-signoff`, `deploy-image`, and `ship`. Image generation checks
+the Mac host, local Unix socket, builder name, and sole OrbStack node; missing or
+remote builders cannot fall back. GitHub can reuse a completed image, but a cache
+miss fails instead of compiling there. `builder-setup` creates only a local node
+and rejects `BUILD_HOST`. See the procedure in `docs/local-ci.md`.
+
 ### Sign off locally before updating the pull request — never push and wait on CI
 
 **Run sign-off only at the end, after all requested work, reviews, and focused
@@ -218,14 +240,19 @@ attestations, which CI's gate then reuses — a signed-off pull-request update c
 reuse those results instead of re-running everything.
 
 ```bash
-make ci-signoff                     # everything, attesting each pass
-make ci-signoff CHECKS="fmt lint"   # scoped to a limited change
+DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ci-signoff
+DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ci-signoff CHECKS="fmt lint"
 ```
 
 This is a rule, not a preference: on 2026-09-08 five consecutive deploys failed,
 each burning ~85 minutes of wall clock before reporting an e2e expectation that a
 local run would have shown in minutes. Never treat "push it and see what CI says"
 as a way to test a change.
+
+**Even when told to skip sign-off, run `make ci-signoff CHECKS="e2e"` for any change to visible text**
+(button/link labels, headings, messages): Playwright selects by accessible name, so a renamed label
+passes every Haskell check and still breaks master (#1031 renamed two repository-connect links).
+`grep -rn "<old text>" e2e/tests` first shows which specs to update.
 
 **Sign-off must stay fast, every time — treat a slower sign-off as a regression.**
 The cabal store, `dist-newstyle`, npm and Playwright caches are docker volumes shared
@@ -236,11 +263,15 @@ never slow every check down for it. The precedent: after another branch built in
 the shared `dist`, GHC left some live modules without `.hie` files and weeder reported
 their callees dead, so the weeder check recompiles any tracked module missing one.
 
+**`make land PR=<n>` merges without losing the race to a busy master**: it signs off, waits for
+the tree's image, and merges only while `origin/master` is still the base; if master moved, it
+rebases and repeats. Merging after master moved leaves a tree with no image, so the deploy fails.
+
 **`make ship` is the whole deploy from here** — checks, image, push, CapRover —
 so the slow half stops being a queue you wait on:
 
 ```bash
-make ship          # checks → image → push → deploy, stopping at the first failure
+DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ship
 make deploy-status # what production is running right now
 ```
 
@@ -248,19 +279,17 @@ It refuses to deploy a commit `origin/master` does not contain, and refuses when
 any deploy-path check (`build doctests unit-tests cli-tests integration-tests
 e2e`) lacks an attestation for that exact tree. CI still runs, but the gate skips
 every attested check, the image is already in the registry, and the deploy job
-asks `ci.sh deployed <sha>` and skips too. Do this **once per machine** so the
-amd64 image build is native instead of emulated:
-
-```bash
-BUILD_HOST=ubuntu@your-amd64-box make builder-setup
-```
+asks `ci.sh deployed <sha>` and skips too. Use the local OrbStack builder for
+image generation, as required above. Production hosts receive completed images
+only when deployment is authorized.
 
 Two things this does **not** cover, so check them yourself:
 
 - **The image build is outside the fingerprinted checks** (it produces an
   artifact, not a verdict), so `ci-signoff` cannot prove it. When a change
   touches the `Dockerfile`, `static/`, or the web-components build, run
-  `make deploy-image` locally first — that is the only local proof of the stage
+  `DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make deploy-image`
+  first — that is the only local proof of the stage
   that has failed most often.
 - **If a check genuinely cannot run here** (missing service or tool), say so in
   the PR/commit and let CI run that one. Never publish an attestation for a check
@@ -314,6 +343,8 @@ path refuses a dirty tree and records who built it; the deploy job prints
 
 ## Testing
 
+**In a fix or review sandbox VM** (no Docker, no tmux, no running database) the watcher rules below do not apply. Run one suite directly, with `USE_EXTERNAL_DB` unset so the tests start their own TimescaleDB through tmp-postgres (the VM has `initdb`/`postgres` on PATH): `cabal test monoscope:test:integration-tests --test-options='--match "…"'`. Run `cabal build monoscope:test:integration-tests` first (a bare suite name is an ambiguous target): it is incremental, while each recorded check costs a full run.
+
 ### NEVER run `cabal test` / `stack test` to verify tests
 
 **Read `build-test-dev.log`.** `make live-test-dev` is the way to run and iterate on the test suite in this repo. It runs as a ghcid watcher (in a tmux pane or as a backgrounded process), compiles `src/` + `test/integration/` as a single GHCi target (no library re-link between edits), and re-runs the suite automatically on every file save, streaming results into `build-test-dev.log`.
@@ -329,6 +360,8 @@ echo '--match "/MonitoringSpec/"' > .test-args  # refocus the running watcher (n
 If you catch yourself about to run `cabal test integration-tests` or `cabal test --test-options=...`, **stop and read `build-test-dev.log` instead.** It applies to every test verification, including the one you just decided was "quick" or "scoped." If the watcher isn't running, start it with `make tmux-live-test-dev` (or `make live-test-dev` in the background); do **not** fall back to a one-shot `cabal test`. If the watcher seems stuck or crashed, restart it the same way — never invoke the compiler directly.
 
 The one acceptable exception is a CI-style reproduction with a fixed seed (e.g. chasing a flake) — and even then, prefer rerunning under live-test-dev, focused through `.test-args`, first.
+
+**`live-test-dev` runs against a real TimeFusion, as CI does.** It runs `make timefusion-start` first (a release build of `origin/master` in a detached `../timefusion-test` worktree, so a WIP branch in `../timefusion` never serves tests, plus MinIO, configured like CI's container; a no-op once up, `TIMEFUSION_DIR=` overrides the repo) and sets `TIMEFUSION_PG_TEST_URL`, which turns on `tfEnabled` in `TestUtils`. TF logs go to `/tmp/timefusion.log`; `make timefusion-status` / `make timefusion-stop`.
 
 ### Other test commands (rarely needed)
 
@@ -380,7 +413,7 @@ So: run the make target. If you invoke `cabal test integration-tests` directly, 
 `USE_EXTERNAL_DB=true` yourself — and before blaming a change for integration failures,
 run one spec it did not touch.
 
-**Golden files** (`tests/golden/`): integration tests cache external API responses. Update with `UPDATE_GOLDEN=true`.
+**Golden files** (`test/golden/`): integration tests cache external API responses; `UPDATE_GOLDEN=true` re-records them with **real outbound HTTP/LLM calls**. HTML/text/JSON snapshots (`goldenText`/`goldenHtml`) regenerate with `UPDATE_SNAPSHOTS=true` instead — never set `UPDATE_GOLDEN` to refresh a snapshot.
 
 **Testing is critical — always write tests for new features and bug fixes.** Prefer high-level e2e integration tests that exercise handlers or real user actions end-to-end (from HTTP request through DB and back). Tests should assert on responses as users would see them. Only use doctests for isolated pure functions. Avoid low-level unit tests that mock internals — test real behavior through the actual stack. Keep tests concise: no redundant tests, prefer single tests that cover multiple cases implicitly or explicitly rather than many narrow tests.
 
@@ -394,6 +427,8 @@ When you doctest a smart constructor or refined type, **doctest the invariant, n
 4. Skipping the failing-test step is **not** acceptable just because the fix "looks obvious" — the day's experience is full of "obvious" fixes that didn't actually cover the real path (e.g. fixing simple-query ABORT while Hasql uses extended-query). A failing test forces you to exercise the actual code path.
 
 Test helpers in `Pkg.TestUtils`: `withTestResources` (pool, caches, auth), `toServantResponse` (for handler responses), `runQueryEffect` (for DB effects), `ingestLog`/`ingestTrace`/`ingestMetric` (OTLP ingestion).
+
+`Pkg.TestUtils` is also the test prelude: it re-exports Relude, the Hspec vocabulary, `sql`, `Only`, `def` and `UUIDId`, so specs import it instead of those. Fixture SQL goes through `dbExec`/`dbQuery`/`dbOne` (on the test clock), handler payloads through `call`, presentation through `goldenHtml`/`goldenText` (`UPDATE_SNAPSHOTS=true` rewrites; `UPDATE_GOLDEN=true` instead re-records external HTTP/LLM responses).
 
 - <http://localhost:8080/p/00000000-0000-0000-0000-000000000000/> project is a demo project which can be accessed with no auth.
 
@@ -427,8 +462,8 @@ Data enters via gRPC OTLP (port 4317), Google Pub/Sub, or Kafka → `ProcessMess
 
 ### Database
 
-- Primary: PostgreSQL + TimescaleDB (pg-entity + postgresql-simple)
-- Secondary: TimeFusion (S3-backed, PostgreSQL wire protocol)
+- App state: PostgreSQL + TimescaleDB (pg-entity + postgresql-simple)
+- Telemetry: TimeFusion (S3-backed, PostgreSQL wire protocol)
 - Migrations: `static/migrations/` (numbered, run on startup when `MIGRATE_AND_INITIALIZE_ON_START=True`)
 - **Migrations are append-only — never edit an applied migration.** The runner checksums each file; changing one that already ran causes a checksum mismatch that silently halts the runner mid-list, so every later migration never applies. To change schema, add a new numbered follow-up migration.
 - **Ordering is the filename, not the number — check the highest number on `master` before claiming one.** Two branches that both add `0125_*` merge cleanly and both apply, in `sort` order of the full filename (`0125_git_hosts.sql` before `0125_issue_ack_window.sql`). `0125` is already taken twice for this reason. It is only a naming hazard, not a live bug, and it is **not** fixable after the fact: renaming an applied file changes the checksum and halts the runner.
@@ -484,6 +519,7 @@ The type system is the primary tool for correctness here. Lean on it before writ
 - **Exhaustive `case`, no catch-all `_ ->` on your own sum types.** Spell out every constructor. A wildcard silently swallows variants you add later; explicit arms turn "added a constructor" into a compile error that points you at every site that must handle it. This is what makes invalid-states-unrepresentable hold up over time. (`_ ->` is fine on truly open/foreign enums where you genuinely don't care about the tail.)
 - **Derive traversals; don't hand-roll them.** You already mandate deriving for JSON/DB — extend it: if you're pattern-matching a structure just to map/fold/collect over it, derive `Functor`/`Foldable`/`Traversable` (or go via `Generic`) instead of writing the recursion by hand. Less code, and it can't drift out of sync with the type.
 - **`ki` structured concurrency over raw `forkIO`.** We already depend on `ki`; use it. Scoped threads don't leak on exception and propagate failures to the parent — raw `forkIO` orphans threads and swallows errors (we've had shutdown incidents from exactly this). No bare `forkIO`/`async` where a `ki` scope fits.
+- **Bracket operator sections so fourmolu keeps them on one line.** fourmolu breaks a chain of mixed-fixity operators (`&`, `.`, `.~`, `%~`, `<>`, `$`) into one operator per line, scattering a single lens update across five lines. Wrap each step in parentheses so it formats as one atom: `& (LSF.resourceLogs . traverse . PLF.resource .~ mkResource key [...])`, not a bare `& LSF.resourceLogs . traverse . PLF.resource .~ …`. Same for `$` chains: prefer `f (g x)` when `$` would push a short tail onto its own line.
 - **`fourmolu` + `hlint` before every commit.** `make fmt` and `make lint` are not optional — run them (or rely on the watcher) so no commit introduces formatting churn or lint regressions.
 - **`generic-lens` for nested record updates.** `generic-lens` is already a dep — use it (`#field` / `field @"x"`) for deep updates on `PageCtx`, config, and other nested records instead of verbose record-wildcard rebuilds. Shorter and it can't silently desync from the type.
 - **`witch` (`From`/`into`) for boundary conversions** (add the dep) — one consistent conversion vocabulary instead of ad-hoc `toText`/`fromIntegral`/`pack`/`unpack` scattered across call sites. Define a `From` instance once at the boundary; convert with `into`/`from` everywhere after.

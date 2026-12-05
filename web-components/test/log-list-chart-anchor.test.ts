@@ -30,6 +30,33 @@ describe('LogList pagination affordance + chart anchor', () => {
     el = await mountList();
   });
 
+  test.each(['disconnect', 'replace'])('a deferred chart update is retired on %s', async (action) => {
+    let paint: (() => void) | undefined;
+    vi.stubGlobal('requestIdleCallback', (callback: () => void) => { paint = callback; return 1; });
+    vi.stubGlobal('echarts', { color: { modifyAlpha: () => '#000000' } });
+    try {
+      el.transport = serverTransport(logPage(['row']));
+      await el.fetchData('initial');
+      const chart = { setOption: vi.fn(), off: vi.fn() };
+      (el as any).barChart = chart;
+      (el as any).lastVisibilityRange = { first: 1, last: 1 };
+      (el as any).isScrolling = false;
+      paint = undefined;
+      (el as any).updateChartMarkArea();
+      expect(paint).toBeTypeOf('function');
+      const obsolete = paint;
+      if (action === 'disconnect') el.remove();
+      else {
+        el.transport = serverTransport(logPage(['replacement-row']));
+        await el.fetchData('replacement', true);
+      }
+      obsolete!();
+      expect(chart.setOption).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test('a full page offers "Load more", not "Show earlier events"', async () => {
     el.transport = serverTransport(logPage(['1', '2', '3'], { hasMore: true, count: 50 }));
     await el.fetchData('initial', false, false, false);

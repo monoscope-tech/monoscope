@@ -47,12 +47,12 @@ export class QueryBuilderComponent extends LitElement {
 
   // Precompiled regex patterns for performance - created once, reused many times
   private readonly QUERY_PATTERNS = {
-    summarize: /\|\s*summarize\s+([^|]+?)(?:by\s+([^|]+?))?(?:\||$)/i,
+    summarize: /(?:^|\|)\s*summarize\s+([^|]+?)(?:by\s+([^|]+?))?(?:\||$)/i,
     groupBy: /\bgroup\s+by\s+([^|]+?)(?:\||$)/i,
     sortBy: /\|\s*(sort|order)\s+by\s+([^|]+?)(?:\||$)/i,
     take: /\|\s*take\s+(\d+)/i,
-    summarizeClause: /\|\s*summarize\s+[^|]+/i,
-    summarizeClauseWithCapture: /\|\s*summarize\s+[^|]+?(?=\||$)/i,
+    summarizeClause: /(?:^|\|)\s*summarize\s+[^|]+/i,
+    summarizeClauseWithCapture: /(?:^|\|)\s*summarize\s+[^|]+?(?=\||$)/i,
     sortByClause: /\|\s*(sort|order)\s+by\s+[^|]+/i,
     sortByClauseWithCapture: /\|\s*(sort|order)\s+by\s+[^|]+?(?=\||$)/i,
     takeClause: /\|\s*take\s+\d+/i,
@@ -70,10 +70,13 @@ export class QueryBuilderComponent extends LitElement {
   }
   private schemaUnsubscribe?: () => void;
 
-  async firstUpdated(): Promise<void> {
-    // Manual method binding is not needed with arrow functions in the template
-    await this.initializeFields();
+  protected firstUpdated(): void {
+    this.mount();
+  }
+
+  private mount(): void {
     if (!this.isConnected) return;
+    this.refreshFieldSuggestions();
     this.extractQueryParts();
 
     // Listen to changes in the query editor
@@ -84,7 +87,7 @@ export class QueryBuilderComponent extends LitElement {
       }, { signal: this.listeners.signal });
 
       this.schemaUnsubscribe?.();
-      this.schemaUnsubscribe = schemaManager.subscribe(() => { void this.refreshFieldSuggestions(); });
+      this.schemaUnsubscribe = schemaManager.subscribe(() => this.refreshFieldSuggestions());
 
     }
 
@@ -212,13 +215,6 @@ export class QueryBuilderComponent extends LitElement {
   }
 
   /**
-   * Load available fields from the schema manager
-   */
-  private async initializeFields(): Promise<void> {
-    await this.refreshFieldSuggestions();
-  }
-
-  /**
    * Extract all fields including deeply nested ones from schema data
    */
   private extractAllFields(schema: any, prefix: string = ''): { label: string; value: string; type: string }[] {
@@ -278,7 +274,7 @@ export class QueryBuilderComponent extends LitElement {
    * Refreshes field suggestions based on current schema
    * This method is public to allow external components to trigger a refresh
    */
-  public async refreshFieldSuggestions(path: string = ''): Promise<void> {
+  public refreshFieldSuggestions(path: string = ''): void {
     try {
 
       // Get raw schema data
@@ -747,9 +743,7 @@ export class QueryBuilderComponent extends LitElement {
       // Make sure we have fields loaded
       if (this.fieldsOptions.length === 0) {
         // If fields aren't loaded yet, try loading them again
-        this.initializeFields().then(() => {
-          this.requestUpdate();
-        });
+        this.refreshFieldSuggestions();
       }
 
       this.requestUpdate();
@@ -780,14 +774,9 @@ export class QueryBuilderComponent extends LitElement {
     // When the fields column is showing, filter fields
     if (this.showFieldsColumn) {
       if (this.fieldsOptions.length === 0) {
-        // Try to load fields if they're not available
-        this.initializeFields().then(() => {
-          this.filterFieldsBySearchTerm(searchTerm);
-          this.requestUpdate();
-        });
-      } else {
-        this.filterFieldsBySearchTerm(searchTerm);
+        this.refreshFieldSuggestions();
       }
+      this.filterFieldsBySearchTerm(searchTerm);
     }
 
     this.requestUpdate();
@@ -801,14 +790,9 @@ export class QueryBuilderComponent extends LitElement {
     this.groupBySearchTerm = searchTerm;
 
     if (this.fieldsOptions.length === 0) {
-      // Try to load fields if they're not available
-      this.initializeFields().then(() => {
-        this.filterGroupByFieldsBySearchTerm(searchTerm);
-        this.requestUpdate();
-      });
-    } else {
-      this.filterGroupByFieldsBySearchTerm(searchTerm);
+      this.refreshFieldSuggestions();
     }
+    this.filterGroupByFieldsBySearchTerm(searchTerm);
 
     this.requestUpdate();
   }
@@ -967,7 +951,8 @@ export class QueryBuilderComponent extends LitElement {
 
   connectedCallback(): void {
     super.connectedCallback();
-    if (this.listeners.signal.aborted) { this.listeners = new AbortController(); void this.updateComplete.then(() => this.firstUpdated()); }
+    if (this.listeners.signal.aborted) this.listeners = new AbortController();
+    if (this.hasUpdated) this.mount();
     this.addEventListener('pointerdown', this.handleComponentClick);
   }
 

@@ -1,6 +1,7 @@
 packages: .
           shared/
           cli/
+          proto/
 with-compiler: ghc-9.12.2
 multi-repl: True
 write-ghc-environment-files: always
@@ -24,7 +25,7 @@ source-repository-package
 source-repository-package
   type: git
   location: https://github.com/tonyalaribe/odd-jobs.git
-  tag: eccaca05da4234571839e0dd808c7760065ec171
+  tag: abbe2b866c107c847733fd21edce7426f226cc2c
   subdir: .
 
 source-repository-package
@@ -77,17 +78,20 @@ source-repository-package
 -- Bumping this tag no longer needs a manual audit: runSharedKafkaProducer in
 -- src/Pkg/Queue.hs now spells out every KafkaProducer constructor instead of
 -- using a wildcard, so a newly-added op is a compile error there (and in the
--- mock in KafkaConsumerSpec) rather than a runtime panic in production.
+-- Kafka mock in Opentelemetry.IngestionSpec) rather than a runtime panic in production.
 source-repository-package
   type: git
   location: https://github.com/shinzui/kafka-effectful.git
   tag: f9e1eb14e6e769754130aabc6027ebc3e32e380b
   subdir: .
 
+-- Fork of iand675's 484370c plus one commit: http-client records a low-cardinality error.type
+-- (status code / constructor) and a short status. Upstream set both to the shown exception,
+-- whose per-request headers made every failed call its own issue (prod 2026-11-22).
 source-repository-package
   type: git
-  location: https://github.com/iand675/hs-opentelemetry
-  tag: 484370c7faf8af6ca4cb7bede8f5f29099ede5c0
+  location: https://github.com/tonyalaribe/hs-opentelemetry
+  tag: 6306ddded00cb72d56f71834d651ebcc84a9e4ca
   subdir: api-types
   subdir: semantic-conventions
   subdir: api
@@ -103,7 +107,17 @@ source-repository-package
   subdir: propagators/jaeger
   subdir: propagators/xray
   subdir: instrumentation/wai
+  subdir: instrumentation/conduit
+  subdir: instrumentation/http-client
+  subdir: instrumentation/postgresql-simple
   subdir: utils/exceptions
+
+-- Kafka delivery callbacks; keep the remaining SDK packages at their existing pin.
+source-repository-package
+  type: git
+  location: https://github.com/iand675/hs-opentelemetry
+  tag: 5a267e690941bc3817b1de8dbd496cb35bb4788c
+  subdir: instrumentation/hw-kafka-client
 
 source-repository-package
   type: git
@@ -134,6 +148,13 @@ source-repository-package
   location: https://github.com/tonyalaribe/hs-opentelemetry-instrumentation-hasql
   tag: bb90850a0eeed02a0b03244283a1236b5ce03471
   subdir: .
+
+-- 1.4.2.1+ discards a connection hasql closed after a failed interruption cleanup; 1.4.2
+-- returned it to the pool (prod 2026-11-20 03:45). Past the pinned index-state.
+source-repository-package
+  type: git
+  location: https://github.com/nikita-volkov/hasql-pool
+  tag: aa55681c21e4b5183878ae2a9959b59a936cbb3e
 
 -- Upstream merge of haskell-src-meta -> ghc-hs-meta (PR #32) not yet on
 -- Hackage; pin to the merge commit until next release.

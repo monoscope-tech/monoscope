@@ -30,6 +30,8 @@ css-start:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --watch 2>&1 | tee css.log
 post-css:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css
+# The conventional name the proof guest's prepare.sh builds before any cabal build.
+css: post-css
 
 kill-web-components-watch:
 	@PIDS=$$(pgrep -f '$(CURDIR)/web-components/node_modules/.bin/[v]ite build --watch' 2>/dev/null || true); \
@@ -48,31 +50,61 @@ run:
 cypress:
 	set -a && . ./.env && npx cypress run --record
 
-# Kill any prior live-reload app + its ghcid/cabal-repl/ghci tree by the PROCESS
-# GROUP of every process holding $(PORT). Group-killing is what avoids orphaned
-# `cabal repl` processes + stale :8080 that pile up when ghcid is C-c'd: SIGINT
-# doesn't reliably reach the GHCi-hosted Warp server, so the old app keeps the
-# port and each restart's `:run Start.startApp` silently fails to rebind. Safe
-# by construction — port owners are in different process groups than this make
-# invocation, so we never kill ourselves.
+# Stop only this checkout's listeners. Snapshot their identities before signalling:
+# clients and a replacement server on the same port belong to different lifetimes.
 kill-live-reload:
-	@PIDS=$$(lsof -ti tcp:$(PORT) 2>/dev/null); \
-	if [ -n "$$PIDS" ]; then \
-		for PID in $$PIDS; do \
-			PGID=$$(ps -o pgid= -p $$PID 2>/dev/null | tr -d ' '); \
-			[ -n "$$PGID" ] && echo "Freeing :$(PORT) — killing process group $$PGID" && kill -TERM -$$PGID 2>/dev/null || true; \
-		done; \
-		sleep 1; \
-		for PID in $$(lsof -ti tcp:$(PORT) 2>/dev/null); do \
-			PGID=$$(ps -o pgid= -p $$PID 2>/dev/null | tr -d ' '); \
-			[ -n "$$PGID" ] && kill -KILL -$$PGID 2>/dev/null || true; \
+	@SELF=$$(ps -o pgid= -p $$$$ | tr -d ' '); \
+	[ -n "$$SELF" ] || exit 1; \
+	PIDS=$$(lsof -ntiTCP:$(PORT) -sTCP:LISTEN 2>/dev/null); \
+	owned() { \
+		PGID=$$(ps -o pgid= -p "$$1" 2>/dev/null | tr -d ' '); \
+		[ -n "$$PGID" ] && [ "$$PGID" != "$$SELF" ] && \
+		[ "$$(lsof -a -p "$$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = "$(CURDIR)" ]; \
+	}; \
+	listening() { lsof -a -p "$$1" -ntiTCP:$(PORT) -sTCP:LISTEN >/dev/null 2>&1; }; \
+	TARGETS=$$(for PID in $$PIDS; do \
+		if ! owned "$$PID"; then \
+			listening "$$PID" || continue; \
+			echo "Refusing port $(PORT) listener $$PID: it is not a separate server job in $(CURDIR)" >&2; exit 1; \
+		fi; \
+		STARTED=$$(ps -o lstart= -p "$$PID" 2>/dev/null | xargs); \
+		if [ -z "$$STARTED" ]; then \
+			listening "$$PID" || continue; \
+			echo "Refusing port $(PORT) listener $$PID: its start time is unavailable" >&2; exit 1; \
+		fi; \
+		printf '%s %s %s\n' "$$PID" "$$PGID" "$$STARTED"; \
+	done) || exit 1; \
+	if [ -n "$$TARGETS" ]; then \
+		for SIGNAL in TERM KILL; do \
+			printf '%s\n' "$$TARGETS" | while read -r PID GROUP STARTED; do \
+				if owned "$$PID" && [ "$$PGID" = "$$GROUP" ] && \
+					[ "$$(ps -o lstart= -p "$$PID" 2>/dev/null | xargs)" = "$$STARTED" ] && \
+					listening "$$PID"; then \
+					echo "Stopping $(CURDIR) listener $$PID ($$SIGNAL)"; \
+					kill -$$SIGNAL -$$GROUP 2>/dev/null || true; \
+				fi; \
+			done; \
+			[ "$$SIGNAL" != TERM ] || sleep 1; \
 		done; \
 	else \
-		echo "Port :$(PORT) already free"; \
+		echo "No original listeners remain on :$(PORT)"; \
 	fi
 
+# ghcid gives up for good ("No files loaded, nothing to wait for") when a branch switch
+# changes the module graph under it, so both watchers restart it and say so in the log.
+# Each ghcid restart orphans its old GHCi (5-50 GB, sometimes still holding :8080), so
+# reap before every start and after every load. -M caps a runaway session's heap.
+REAP_GHCI = scripts/reap-ghci.sh
+GHCI_RTS = -M16g
+GHCID_RESTART = echo "── ghcid exited at $$(date +%T) (a branch switch or cabal change usually does this); restarting"; sleep 2
+
 live-reload: kill-live-reload
-	ghcid --command 'cabal repl monoscope --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings
+	@GHCI_MAX=$${GHCI_MAX:-6} $(REAP_GHCI)
+	@trap 'exit 130' INT TERM; while :; do \
+	  $(REAP_GHCI); \
+	  ghcid --command 'cabal repl monoscope --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --repl-options="+RTS $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' --test ':! $(REAP_GHCI)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings; \
+	  $(GHCID_RESTART); \
+	done
 
 # The CLI is its own package with no libpq/librdkafka/grpc linkage — see
 # cli/monoscope-cli.cabal. Build it on its own; it does not need the server
@@ -84,16 +116,19 @@ live-reload: kill-live-reload
 cli-build:
 	cabal build monoscope-cli:exe:monoscope --ghc-options="-O0"
 
-# Release-shaped build: optimised, section-split, stripped, and checked for
-# native-library linkage the way cli-release.yml does it.
+# Keep release objects separate from the shared library loaded by ghcid.
 cli-release-build:
-	cabal build monoscope-cli:exe:monoscope -j --ghc-options="-O2 -split-sections +RTS -A64m -n2m -RTS"
-	@BIN=$$(cabal list-bin monoscope-cli:exe:monoscope | tail -n1); \
-	cp "$$BIN" ./monoscope && strip -x ./monoscope 2>/dev/null || strip -s ./monoscope; \
-	./scripts/check-cli-linkage.sh ./monoscope
+	@case "$$(uname -s)" in \
+	  Darwin) dead_code="-optl-Wl,-dead_strip" ;; \
+	  *) dead_code="-split-sections -optl-Wl,--gc-sections" ;; \
+	esac; \
+	release_opts="-O2 $$dead_code +RTS -A64m -n2m -RTS"; \
+	cabal build monoscope-cli:exe:monoscope -j --builddir=dist-newstyle/cli-release --write-ghc-environment-files=never --ghc-options="$$release_opts" && \
+	BIN=$$(./scripts/cli-bin.sh --builddir=dist-newstyle/cli-release --write-ghc-environment-files=never --ghc-options="$$release_opts") && \
+	./scripts/package-cli.sh "$$BIN" ./monoscope
 
 cli-test:
-	cabal test monoscope-cli:cli-tests --test-show-details=direct
+	cabal test monoscope-cli:cli-tests --ghc-options="-O0" --test-show-details=direct
 
 live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log
@@ -124,12 +159,24 @@ live-test-reload-all:
 TEST_MATCH ?=
 # Hspec args live in .test-args, read on every run: refocus a running watcher with
 # `echo '--match LiveTail' > .test-args` instead of restarting it. TEST_MATCH seeds the file.
-live-test-dev: build-chart-cli
+# The impact-review specs launch the worker's Node host; CI installs its packages, and a fresh
+# checkout has an empty node_modules, so those specs failed only locally. Reinstalls on a lock change.
+IMPACT_WORKER_DEPS := impact-review-worker/node_modules/.package-lock.json
+$(IMPACT_WORKER_DEPS): impact-review-worker/package-lock.json
+	cd impact-review-worker && npm ci --ignore-scripts --no-audit
+
+# Reads and writes go through a real TimeFusion, as in CI.
+live-test-dev: build-chart-cli $(IMPACT_WORKER_DEPS) timefusion-start
+	@GHCI_MAX=$${GHCI_MAX:-6} $(REAP_GHCI)
 	@$(if $(TEST_MATCH),echo '--match "$(TEST_MATCH)"' > .test-args,touch .test-args)
 	@echo "live-test-dev: hspec args from .test-args: [$$(cat .test-args)] (empty = whole suite)" | tee build-test-dev.log
-	USE_EXTERNAL_DB=true LOG_LEVEL=attention \
-	ghcid --command 'cabal repl monoscope:test:test-dev --no-semaphore --ghc-options="-j$(NCPUS) -O0" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T -RTS" --with-compiler=$(GHC)' \
-		--test ':cmd Prelude.fmap (":main " Prelude.++) (Prelude.readFile ".test-args")' --reload=.test-args $(RELOAD_ENV) --warnings 2>&1 | tee -a build-test-dev.log
+	@trap 'exit 130' INT TERM; while :; do \
+	  $(REAP_GHCI); \
+	  USE_EXTERNAL_DB=true LOG_LEVEL=attention TIMEFUSION_PG_TEST_URL=$(TIMEFUSION_PG_TEST_URL) \
+	  ghcid --command 'cabal repl monoscope:test:test-dev --no-semaphore --ghc-options="-j$(NCPUS) -O0" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
+		--test ':! $(REAP_GHCI)' --test ':cmd Prelude.fmap (":main " Prelude.++) (Prelude.readFile ".test-args")' --reload=.test-args $(RELOAD_ENV) --warnings 2>&1; \
+	  $(GHCID_RESTART); \
+	done | tee -a build-test-dev.log
 
 hot-reload:
 	livereload -f reload.trigger static/public/ & \
@@ -159,7 +206,7 @@ test: test-shards
 # on a stock (100) server; bump SHARDS with the tmpfs DB (`make timescaledb-docker-tmp`,
 # max_connections=200). Per-shard output: build-shard-<i>.log.
 SHARDS ?= 6
-test-shards:
+test-shards: $(IMPACT_WORKER_DEPS)
 	cabal build integration-tests --ghc-options="-O0 +RTS -A64m -RTS"
 	@bin=$$(cabal list-bin integration-tests); echo "sharding $(SHARDS)x: $$bin"; \
 	rm -f build-shard-*.log; \
@@ -182,26 +229,48 @@ test-unit:
 
 # doctest loads the libraries from the inplace package db, so they must be built first (as CI does).
 test-doctests:
-	cabal build monoscope:lib:monoscope monoscope-shared:lib:monoscope-shared monoscope-cli:lib:monoscope-cli -f-devtest -j --ghc-options="-O0"
+	cabal build monoscope:lib:monoscope monoscope-shared:lib:monoscope-shared monoscope-cli:lib:monoscope-cli monoscope-proto:lib:monoscope-proto -f-devtest -j --ghc-options="-O0"
 	cabal test doctests -f-devtest -j --ghc-options="-O0" --test-show-details=direct
 
 # USE_EXTERNAL_DB=true is load-bearing on every target below that touches the DB: it selects
 # the TimescaleDB container. Drop it and the harness boots tmp-postgres from the homebrew
 # postgres on PATH, which has no timescaledb_toolkit — migration 0001 fails and EVERY example
 # dies in setup with SomePostgreSqlException, looking for all the world like a broken change.
-test-integration:
+test-integration: $(IMPACT_WORKER_DEPS)
 	LOG_LEVEL=attention USE_EXTERNAL_DB=true cabal test integration-tests -j --ghc-options="-O0" --test-show-details=direct --test-options='--color --jobs=$(NCPUS)'
 
-# TimeFusion bring-up for integration tests. Delegates to the timefusion repo.
-# Override TIMEFUSION_DIR if your checkout lives elsewhere.
+# TimeFusion bring-up for integration tests: origin/master of the timefusion repo, built in its own
+# detached worktree, so a WIP branch checked out in TIMEFUSION_DIR never becomes the test server.
 TIMEFUSION_DIR ?= ../timefusion
-TIMEFUSION_PG_TEST_URL ?= postgresql://postgres:postgres@localhost:12345/postgres
+TIMEFUSION_BUILD ?= $(abspath $(TIMEFUSION_DIR)-test)
+TIMEFUSION_PG_TEST_URL ?= postgresql://postgres:postgres@127.0.0.1:12345/postgres
 
+# TimeFusion configured as CI's container (pullrequest.yml): only its settings, plus .env.minio's
+# MinIO credentials. Its own table prefix pairs with the worktree's own data dir: a WAL publishing
+# into another data dir's tables fails. A no-op once one answers on :12345. TZ=UTC as in CI: it
+# reads bound timestamp parameters in the host's zone, which shifts every Hasql time window here.
 timefusion-start:
-	$(MAKE) -C $(TIMEFUSION_DIR) tf-start
+	@nc -z 127.0.0.1 12345 2>/dev/null && { echo "TimeFusion already up on :12345"; git -C $(TIMEFUSION_DIR) fetch -q origin master; \
+	  [ "$$(git -C $(TIMEFUSION_BUILD) rev-parse HEAD)" = "$$(git -C $(TIMEFUSION_DIR) rev-parse origin/master)" ] || \
+	    echo "⚠ it runs $$(git -C $(TIMEFUSION_BUILD) log --oneline -1), behind origin/master: make timefusion-stop timefusion-start"; } || { \
+	  git -C $(TIMEFUSION_DIR) fetch -q origin master && \
+	  { [ -d $(TIMEFUSION_BUILD) ] || git -C $(TIMEFUSION_DIR) worktree add -q --detach $(TIMEFUSION_BUILD) origin/master; } && \
+	  git -C $(TIMEFUSION_BUILD) checkout -q --detach origin/master && echo "TimeFusion $$(git -C $(TIMEFUSION_BUILD) log --oneline -1)" && \
+	  $(MAKE) -C $(TIMEFUSION_BUILD) minio-start && cd $(TIMEFUSION_BUILD) && cargo build --release > /tmp/timefusion.log 2>&1 && \
+	  { set -a; eval "$$(grep '^AWS_' .env.minio)"; set +a; \
+	    PGWIRE_PORT=12345 PGWIRE_USER=postgres PGWIRE_PASSWORD=postgres TIMEFUSION_ALLOW_INSECURE_AUTH=true \
+	    TIMEFUSION_TABLE_PREFIX=monoscope-tests TIMEFUSION_DATA_DIR=./data/monoscope-tests \
+	    TIMEFUSION_BUFFER_FLUSH_IMMEDIATELY=true TIMEFUSION_FOYER_DISABLED=true TIMEFUSION_BUFFER_MAX_MEMORY_MB=512 OTEL_TRACES_EXPORTER=none \
+	    TZ=UTC nohup ./target/release/timefusion >> /tmp/timefusion.log 2>&1 & echo $$! > /tmp/timefusion.pid; } && \
+	  for i in $$(seq 1 900); do nc -z 127.0.0.1 12345 2>/dev/null && { echo "TimeFusion up on :12345"; exit 0; }; sleep 1; done; \
+	  tail -50 /tmp/timefusion.log; exit 1; }
 
 timefusion-stop:
-	$(MAKE) -C $(TIMEFUSION_DIR) tf-stop
+	$(MAKE) -C $(TIMEFUSION_BUILD) tf-stop
+
+# Whether a local TimeFusion answers on the PGWire port the TF watcher and tests use.
+timefusion-status:
+	@nc -z 127.0.0.1 12345 && echo "TimeFusion up on :12345" || (echo "TimeFusion is not running — make timefusion-start"; exit 1)
 
 # Run integration tests against a real TimeFusion (started + stopped automatically).
 test-integration-tf: timefusion-start
@@ -243,6 +312,11 @@ fmt: $(FOURMOLU)
 
 fmt-check: $(FOURMOLU)
 	@$(FOURMOLU) --mode check $(HS_FILES) >/dev/null 2>&1 || { echo "── not fourmolu-formatted: run \`make fmt\` and commit (CI would rewrite the tree)"; exit 1; }
+
+# CI regenerates monoscope.cabal itself, so a stale committed copy only breaks local
+# builds (a migration missing from extra-source-files, a module ghcid can't see).
+hpack-check:
+	@committed=$$(grep -v '^-- ' monoscope.cabal); generated=$$(hpack - | grep -v '^-- '); [ "$$committed" = "$$generated" ] || { echo "── monoscope.cabal is stale: run \`hpack\` and commit"; exit 1; }
 
 fix-imports:
 	fix-imports $$(find ./src -name '*.hs') <$$(find ./src -name '*.hs')
@@ -298,8 +372,8 @@ timescaledb-docker-tmp:
 		--user root \
 		--entrypoint /bin/bash \
 		docker.io/timescale/timescaledb-ha:pg16-all \
-		-c "apt-get update -qq && apt-get install -y -qq faketime > /dev/null 2>&1 && \
-		    exec gosu postgres faketime '2025-01-01 01:00:00' docker-entrypoint.sh postgres \
+		-c "chown -R postgres:postgres /home/postgres/pgdata && \
+		    exec gosu postgres docker-entrypoint.sh postgres \
 		    -c shared_preload_libraries='pg_stat_statements,timescaledb' \
 		    -c max_connections=200"
 
@@ -453,7 +527,7 @@ ci:
 # Run local checks, publish passing results, then show what GitHub still needs.
 # A committed, clean tree also gets its deploy image, built alongside the checks so
 # `make ship` only has to deploy it.
-ci-signoff: fmt-check
+ci-signoff: fmt-check hpack-check
 	@result=0; image_pid=''; mkdir -p .ci; \
 	if [ -z "$$(git status --porcelain)" ]; then \
 	  ./scripts/ci/ci.sh image > .ci/image.log 2>&1 & image_pid=$$!; \
@@ -470,6 +544,11 @@ ci-status:
 ci-shell:
 	./scripts/ci/ci.sh shell
 
+# Sign off, wait for this tree's image, and merge PR=<n> only while master is still its base.
+land:
+	@test -n "$(PR)" || { echo "usage: make land PR=<number>"; exit 1; }
+	./scripts/land.sh $(PR)
+
 ci-down:
 	./scripts/ci/ci.sh down
 
@@ -481,13 +560,28 @@ ci-clean:
 ci-selftest:
 	./scripts/ci/ci.sh selftest
 
-# Build and push the production image for HEAD yourself, so CI's build-image
-# job finds it already in the registry and skips ~4 minutes. Requires a clean
+# Build and push the production image for HEAD locally, so CI's build-image
+# job can resolve the completed registry artifact. Requires a clean
 # tree (the image must match the SHA it is tagged with) and `docker login ghcr.io`.
-# Prod is amd64: with a native builder (`make builder-setup`) this is a real
-# build; without one it is emulated on Apple Silicon and much slower.
+# Generate linux/amd64 locally through OrbStack/Rosetta; missing or remote
+# builders are rejected. Set DOCKER_CONTEXT and MONOSCOPE_BUILDER explicitly.
 deploy-image:
 	./scripts/ci/ci.sh image $(SHA)
+
+# Builds the image for master's head, and only that one, so deploys never wait on a missing
+# image; a newer head cancels an older build. Leave it running in a pane (tmux-image-follow).
+image-follow:
+	DOCKER_CONTEXT=$${DOCKER_CONTEXT:-orbstack} MONOSCOPE_BUILDER=$${MONOSCOPE_BUILDER:-monoscope-local-amd64} scripts/ci/image-follow.sh
+
+# Keep image-follow running permanently under launchd (survives reboots and closed panes).
+image-follow-install:
+	./scripts/ci/ci.sh image-follow-install
+
+image-follow-uninstall:
+	./scripts/ci/ci.sh image-follow-uninstall
+
+tmux-image-follow:
+	$(call tmux_pane,image-follow,make image-follow)
 
 # Deploy an already merged master locally: checks → image → CapRover. CI then has
 # nothing left to do but confirm it, because every check is attested and the
@@ -508,13 +602,20 @@ rollback-app:
 deploy-status:
 	./scripts/ci/ci.sh deploy-status
 
+deploy-worker:
+	./scripts/ci/ci.sh deploy-worker
+
+# Install the worker host's timer that follows every production deploy (CI's included) onto the
+# proof worker, restarting it only when the worker's inputs changed. Once per host.
+worker-follow-install:
+	./scripts/ci/ci.sh worker-follow-install
+
 # Converge broker-side config (retention, segment roll) for topics monoscope owns.
 kafka-topics:
 	./scripts/kafka-topics.sh
 
-# One-time, per machine: a native amd64 buildx builder over SSH, so the image
-# build is not emulated. BUILD_HOST is any amd64 docker host you can ssh to.
-#   BUILD_HOST=ubuntu@build.example.com make builder-setup
+# One-time local OrbStack builder setup; BUILD_HOST/SSH builders are rejected.
+#   DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make builder-setup
 builder-setup:
 	./scripts/ci/ci.sh builder setup
 
@@ -538,18 +639,20 @@ TF_REF ?= origin/master
 # NEON), so use the portable Graviton/Neoverse baseline for native Apple
 # Silicon integration images.  Callers can still override this for a known
 # deployment target.
-TF_TARGET_CPU ?= $(shell test "$(shell uname -m)" = arm64 && echo neoverse-n1 || echo x86-64-v3)
+HOST_ARCH := $(shell test "$$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 && echo arm64 || uname -m)
+TF_TARGET_CPU ?= $(shell test "$(HOST_ARCH)" = arm64 && echo neoverse-n1 || echo x86-64-v3)
 tf-image:
 	git -C $(TF_REPO) fetch -q origin
-	@echo "building timefusion:local-$(shell uname -m) ($(TF_TARGET_CPU)) from $(TF_REF) ($$(git -C $(TF_REPO) rev-parse --short $(TF_REF)))"
+	@echo "building timefusion:local-$(HOST_ARCH) ($(TF_TARGET_CPU)) from $(TF_REF) ($$(git -C $(TF_REPO) rev-parse --short $(TF_REF)))"
 	git -C $(TF_REPO) archive --format=tar $(TF_REF) \
-		| docker build --platform linux/$(shell uname -m | sed 's/x86_64/amd64/') \
+		| docker build --platform linux/$(shell echo $(HOST_ARCH) | sed 's/x86_64/amd64/') \
 			--build-arg TARGET_CPU=$(TF_TARGET_CPU) \
-			-t timefusion:local-$(shell uname -m) -
+			--label org.opencontainers.image.revision=$$(git -C $(TF_REPO) rev-parse $(TF_REF)) \
+			-t timefusion:local-$(HOST_ARCH) -
 
 builder-rm:
 	./scripts/ci/ci.sh builder rm
 
-.PHONY: ci ci-signoff ci-status ci-shell ci-down ci-clean ci-selftest deploy-image ship kafka-topics deploy-app rollback-app deploy-status builder-setup builder-status builder-rm tf-image
+.PHONY: ci ci-signoff ci-status ci-shell land ci-down ci-clean ci-selftest deploy-image image-follow image-follow-install image-follow-uninstall tmux-image-follow ship kafka-topics deploy-app rollback-app deploy-status deploy-worker worker-follow-install builder-setup builder-status builder-rm tf-image
 
-.PHONY: all test fmt fmt-check lint fix-lint live-reload kill-live-reload live-reload-cli live-reload-doctests live-test-dev tmux-live-test-dev build-chart-cli build-chart-cli-linux tmux-live-reload tmux-live-reload-cli tmux-pin-here tmux-unpin tmux-web-components-watch tmux-minio-local kill-web-components-watch web-components-watch e2e-install test-e2e test-e2e-real test-e2e-ui gen-proto sync-otel-proto update-otel-proto minio-local timefusion-start timefusion-stop test-integration-tf
+.PHONY: all test fmt fmt-check hpack-check lint fix-lint live-reload kill-live-reload live-reload-cli live-reload-doctests live-test-dev tmux-live-test-dev build-chart-cli build-chart-cli-linux tmux-live-reload tmux-live-reload-cli tmux-pin-here tmux-unpin tmux-web-components-watch tmux-minio-local kill-web-components-watch web-components-watch e2e-install test-e2e test-e2e-real test-e2e-ui gen-proto sync-otel-proto update-otel-proto minio-local timefusion-start timefusion-stop test-integration-tf

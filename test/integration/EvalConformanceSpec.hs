@@ -21,25 +21,15 @@ module EvalConformanceSpec (spec) where
 
 import Data.Aeson qualified as AE
 import Data.Map.Strict qualified as Map
+import Data.Text qualified as T
 import Data.Text.Display (display)
-import Data.UUID qualified as UUID
 import Data.Vector qualified as V
-import Database.PostgreSQL.Entity.DBT (withPool)
-import Database.PostgreSQL.Entity.DBT qualified as DBT
-import Database.PostgreSQL.Simple (Only (..))
-import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Pkg.DeriveUtils (AesonText (..), UUIDId (..))
+import Pkg.DeriveUtils (AesonText (..))
 import Pkg.Parser.Eval (evalExpr, filterExpr, resolveIn)
 import Pkg.Parser.Stats (parseQueryToAST)
-import Pkg.TestUtils (TestResources (..), frozenTime, withTestResources)
-import Relude
-import Test.Hspec (Spec, around, describe, it, shouldBe)
-
-
-pid :: Projects.ProjectId
-pid = UUIDId UUID.nil
+import Pkg.TestUtils
 
 
 rowId :: Text
@@ -51,7 +41,7 @@ record :: Telemetry.OtelLogsAndSpans
 record =
   Telemetry.OtelLogsAndSpans
     { id = rowId
-    , project_id = pid.toText
+    , project_id = testPid.toText
     , timestamp = frozenTime
     , observed_timestamp = Nothing
     , context = Nothing
@@ -93,35 +83,34 @@ record =
 
 -- | The same row as ingest stores it: JSON blobs plus the flattened projections the SQL side
 -- reads for aliased and @attributes.*@ fields.
-seedRow :: TestResources -> IO ()
-seedRow tr = withPool tr.trPool $ do
-  void $ DBT.execute [sql| DELETE FROM otel_logs_and_spans WHERE id = ? |] (Only rowId)
+seedRow :: TestResources -> Projects.ProjectId -> IO ()
+seedRow tr pid =
   -- The flattened columns carry literals rather than bound parameters so the whole row lands
   -- in one statement (postgresql-simple's ToRow tuples stop at ten). They are the constants
   -- above, mirrored: the SQL side reads these, the evaluator reads the JSON blobs, and a row
   -- that populated only one of the two would make every case agree for the wrong reason.
-  void
-    $ DBT.execute
-      [sql|
+  telemetryDbExec
+    tr
+    [sql|
         INSERT INTO otel_logs_and_spans
           (id, project_id, timestamp, start_time, date, summary, message_size_bytes,
            name, kind, level, status_message, attributes, resource,
            resource___service___name,
            attributes___http___request___method,
            attributes___http___response___status_code)
-        VALUES (?, ?, ?, ?, ?, '{}', 0, ?, ?, ?, NULL, ?, ?, 'checkout', 'GET', 503)
+        VALUES (?, ?, ?, ?, ?, ARRAY[]::text[], 0, ?, ?, ?, NULL, ?, ?, 'checkout', 'GET', 503)
       |]
-      ( rowId
-      , pid.toText
-      , frozenTime
-      , frozenTime
-      , frozenTime
-      , record.name
-      , record.kind
-      , record.level
-      , AesonText (maybe mempty (\(AesonText m) -> m) record.attributes)
-      , AesonText (maybe mempty (\(AesonText m) -> m) record.resource)
-      )
+    ( rowId
+    , pid.toText
+    , frozenTime
+    , frozenTime
+    , frozenTime
+    , record.name
+    , record.kind
+    , record.level
+    , AesonText (maybe mempty (\(AesonText m) -> m) record.attributes)
+    , AesonText (maybe mempty (\(AesonText m) -> m) record.resource)
+    )
 
 
 -- | One case per documented semantic decision.
@@ -160,16 +149,13 @@ evalVerdict q = do
 
 
 -- | The database's verdict on the same row: does the generated WHERE clause select it?
-sqlVerdict :: TestResources -> Text -> IO (Either Text Bool)
-sqlVerdict tr q = case clauseFor q of
+sqlVerdict :: TestResources -> Projects.ProjectId -> Text -> IO (Either Text Bool)
+sqlVerdict tr pid q = case clauseFor q of
   Left err -> pure (Left err)
   Right clause -> do
     -- The clause is interpolated, not bound: it *is* SQL, generated from the same AST the
     -- evaluator ran. Test-only, and the inputs are the literals in `cases` below.
-    rows <-
-      withPool tr.trPool
-        $ DBT.query_
-          (fromString (toString ("SELECT count(*) FROM otel_logs_and_spans WHERE id = '" <> rowId <> "' AND (" <> clause <> ")")))
+    rows <- telemetryDbQuery tr (fromString (toString (T.replace "?" "??" ("SELECT count(*) FROM otel_logs_and_spans WHERE project_id = '" <> pid.toText <> "' AND id = '" <> rowId <> "' AND (" <> clause <> ")")))) ()
     pure $ Right $ case rows of
       [Only (n :: Int64)] -> n > 0
       _ -> False
@@ -180,9 +166,10 @@ sqlVerdict tr q = case clauseFor q of
 spec :: Spec
 spec = around withTestResources $ describe "EvalSqlConformance" do
   it "agrees with the generated SQL on every documented semantic decision" \tr -> do
-    seedRow tr
+    pid <- createTestProject tr "eval-conformance"
+    seedRow tr pid
     results <- forM cases \q -> do
-      sqlV <- sqlVerdict tr q
+      sqlV <- sqlVerdict tr pid q
       pure (q, evalVerdict q, sqlV)
     -- Reported as a list of (query, in-memory, sql) so a drift names the operator that broke
     -- rather than just failing.

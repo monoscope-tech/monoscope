@@ -1,25 +1,31 @@
 -- Parser implemented with help and code from: https://markkarpov.com/tutorial/megaparsec.html
-module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, fillQueryTemplate, browserKql, variablePresets, variablePresetsKQL, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds) where
+module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape) where
 
 import Control.Error (hush)
-import Data.Char (isAlphaNum)
+import Data.Aeson qualified as AE
+import Data.Char (isAlpha, isAlphaNum, isSpace)
 import Data.Default (Default (def))
+import Data.List (lookup)
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, secondsToDiffTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import GHC.Records (HasField (getField))
-import Models.Projects.Projects qualified as Projects
+import Models.Ids qualified as Projects
 import Pkg.Deriving (WrappedEnumSC (..))
+import Pkg.Duration qualified as Duration
+import Pkg.GenAI qualified as GenAI
+import Pkg.Parser.Eval (evalExpr, filterExpr, resolveIn)
 import Pkg.Parser.Expr
 import Pkg.Parser.Stats
 import PyF (fmt)
 import Relude
 import Relude.Extra.Foldable1 (minimumOn1)
 import Text.Megaparsec (parse)
-import Utils (formatUTC, kqlQuoted)
-import Web.HttpApiData (FromHttpApiData (..))
+import Utils (formatUTC, nonEmptyT)
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 
 
 data QueryComponents = QueryComponents
@@ -30,6 +36,7 @@ data QueryComponents = QueryComponents
   , select :: [Text] -- project: replaces default columns
   , extendSelect :: [Text] -- extend: appends to default columns
   , aggregations :: [Text] -- Summarize aggregations (separate from extended columns in select)
+  , alertAggregations :: [Text] -- Primary alert expressions (no aliases), dropping post-summarize extend helpers
   , finalColumns :: [Text]
   , finalSqlQuery :: Text
   , hasCountOver :: Bool -- True if finalSqlQuery includes count(*) OVER() as last column
@@ -89,10 +96,11 @@ aggregationAliases :: QueryComponents -> Map.Map Text Text
 aggregationAliases qc = Map.fromList [(alias, expr) | agg <- qc.aggregations, (expr, Just alias) <- [splitTrailingAlias agg]]
 
 
--- | Build ORDER BY clause with fallback logic
+-- | Build ORDER BY clause with fallback logic. Every alias resolves to its expression:
+-- the rows are projected through @jsonb_build_array@, which drops the @AS@ names.
 buildOrderBy :: QueryComponents -> Text
 buildOrderBy qc = case qc.sortFields of
-  Just fields -> "ORDER BY " <> T.intercalate ", " (map (displaySortFieldWith (aggregationAliases qc)) fields)
+  Just fields -> "ORDER BY " <> T.intercalate ", " (map (displaySortFieldWith aliases) fields)
   Nothing -> case qc.finalSummarizeQuery of
     Just binInterval -> bucketOrder binInterval
     Nothing
@@ -100,6 +108,7 @@ buildOrderBy qc = case qc.sortFields of
       | otherwise -> "ORDER BY " <> fromMaybe timestampCol (listToMaybe qc.groupByClause) <> " desc"
   where
     bucketOrder interval = "ORDER BY " <> timeBucketExpr interval <> " desc"
+    aliases = Map.fromList (qc.extendedColumns <> [(a, e) | c <- qc.select <> qc.aggregations, (e, Just a) <- [splitTrailingAlias c]])
 
 
 defaultQueryLimit :: Int
@@ -163,6 +172,20 @@ buildServiceFilter :: SqlQueryCfg -> Text
 buildServiceFilter cfg = maybe "" (\s -> "resource___service___name = " <> sqlStringLit s) cfg.service
 
 
+-- | Assemble the project, time, environment, service and KQL WHERE predicate.
+scopedWhere :: SqlQueryCfg -> Text -> Text -> Text
+scopedWhere cfg dateClause whereCondition =
+  T.intercalate " and "
+    $ filter
+      (not . T.null)
+      [ "project_id='" <> cfg.pid.toText <> "'"
+      , dateClause
+      , buildEnvFilter cfg
+      , buildServiceFilter cfg
+      , "(" <> whereCondition <> ")"
+      ]
+
+
 sectionsToComponents :: SqlQueryCfg -> [Section] -> QueryComponents
 sectionsToComponents sqlCfg = foldl' (applySectionToComponent sqlCfg) def
 
@@ -179,7 +202,16 @@ applySectionToComponent sqlCfg qc = \case
   HavingClause expr -> qc{havingClause = conj qc.havingClause expr}
   Source source -> qc{fromTable = Just $ display source}
   sec@(SummarizeCommand aggs byClauseM) ->
-    applySummarizeByClauseToQC sqlCfg byClauseM qc{aggregations = qc.aggregations <> map display aggs, percentilesInfo = extractPercentilesInfo [sec], seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs, seriesBinned = all seriesBinnable aggs}
+    applySummarizeByClauseToQC
+      sqlCfg
+      byClauseM
+      qc
+        { aggregations = qc.aggregations <> map display aggs
+        , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) (primaryAlertAggs aggs)
+        , percentilesInfo = extractPercentilesInfo [sec]
+        , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
+        , seriesBinned = all seriesBinnable aggs
+        }
   -- extend adds computed columns (appends to defaults) AND tracks mappings for GROUP BY resolution
   ExtendCommand cols ->
     qc
@@ -224,7 +256,7 @@ displaySortFieldWith aliases (SortField field dirM) =
 
 data PageDirection = PageOlder | PageNewer
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "Page" PageDirection
+  deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "Page" PageDirection
 
 
 data PageCursor = PageCursor PageDirection UTCTime
@@ -265,11 +297,12 @@ data SqlQueryCfg = SqlQueryCfg
   , currentTime :: UTCTime
   , defaultSelect :: [Text]
   , source :: Maybe Sources
-  , targetsTimefusion :: Bool
   , targetSpansM :: Maybe Text
   , -- Time window (minutes) the alert query should look back over.
     -- Monitors pass max(60, 2 * checkIntervalMins) so buckets aren't missed.
     alertLookbackMins :: Int
+  , -- A "below" monitor: the reading is the lowest measure and the lowest group, not the highest.
+    alertBelow :: Bool
   , -- The app-wide environment selection (prod/staging/…). Applied as a column predicate on
     -- every generated query rather than spliced into the user's KQL, so the query box keeps
     -- showing what the user typed. 'Nothing' is every environment.
@@ -395,10 +428,9 @@ sqlFromQueryComponents sqlCfg qc =
     limitClause = buildLimit qc
     whereCondition = buildWhereCondition qc.whereClause
     dateRangeClause = buildDateRange sqlCfg
-    scopeFilters = filter (not . T.null) [buildEnvFilter sqlCfg, buildServiceFilter sqlCfg]
 
     -- Build complete WHERE clause for data queries
-    whereWith dateRange = T.intercalate " and " $ filter (not . T.null) (["project_id='" <> sqlCfg.pid.toText <> "'", dateRange] <> scopeFilters <> ["(" <> whereCondition <> ")"])
+    whereWith dateRange = scopedWhere sqlCfg dateRange whereCondition
     buildWhere = whereWith dateRangeClause
 
     -- rate/increase/last need each series' previous point, which may sit before
@@ -422,7 +454,7 @@ sqlFromQueryComponents sqlCfg qc =
           days = bimap (fmap $ startOfDay . addUTCTime (negate lookback)) (fmap $ startOfDay . addUTCTime 86400)
           startOfDay t = UTCTime (utctDay t) 0
           attrsWhere = whereWith $ buildDateRange sqlCfg{dateRange = days sqlCfg.dateRange, cursorM = Nothing}
-      seriesBinsSQL sqlCfg.targetsTimefusion cell (timeBucketExpr interval) (fromRational secs) resolvedGroupCols fromTable (whereWith $ lookbackRange lookback) attrsWhere qc.seriesAggs
+      seriesBinsSQL cell (timeBucketExpr interval) (fromRational secs) resolvedGroupCols fromTable (whereWith $ lookbackRange lookback) attrsWhere qc.seriesAggs
     dataWhere = maybe buildWhere (const inRange) binnedSeries
     -- Every aggregating shape reads this; it is the plain table unless the summarize has series aggregations.
     dataTable =
@@ -535,10 +567,10 @@ sqlFromQueryComponents sqlCfg qc =
               asText col = let (expr, aliasM) = splitTrailingAlias col in "(" <> expr <> ")::text" <> maybe "" (" AS " <>) aliasM
               selectCols
                 | null qc.aggregations = qc.select
-                -- No `by` at all is a *scalar* summarize, which Charts.decoderFor
-                -- reads as DTFloat — casting that to text breaks the decode. Only
-                -- the grouped shape goes through the all-text DTText decoder.
-                | null qc.groupByClause = qc.aggregations
+                -- One aggregate with no `by` is a *scalar* summarize, which Charts.decoderFor
+                -- reads as DTFloat — casting that to text breaks the decode. Several, or
+                -- any grouped shape, go through the all-text DTText decoder.
+                | null qc.groupByClause, [_] <- qc.aggregations = qc.aggregations
                 | otherwise = groupCols <> map asText qc.aggregations
               -- buildOrderBy honours an explicit `| sort by`; hand-rolling the
               -- clause here silently dropped it, so `summarize … by svc | sort
@@ -553,13 +585,6 @@ sqlFromQueryComponents sqlCfg qc =
     -- returns the all-time peak bucket.
     alertSince mins = timestampCol <> " >= NOW() - INTERVAL '" <> show @Text @Int mins <> " minutes'"
     alertTimeFilter = alertSince sqlCfg.alertLookbackMins
-    -- The alert query is built by hand rather than through 'buildWhere', so every
-    -- persisted scope predicate has to be included here too. A monitor scoped to
-    -- staging or checkout that silently alerts on another scope is worse than one
-    -- that never fires.
-    alertScopeFilters = case scopeFilters of
-      [] -> ""
-      filters -> "AND " <> T.intercalate " AND " filters
     -- One reading over the window the monitor was configured with ("include rows
     -- from the last N minutes", already applied by 'alertTimeFilter'). The chart's
     -- time bucket is deliberately dropped: it exists to draw a series, and taking
@@ -575,13 +600,13 @@ sqlFromQueryComponents sqlCfg qc =
       groupByClause
         <> " "
         <> havingClause
-        <> if null qc.groupByClause then "" else " ORDER BY " <> alertAggregate <> " DESC LIMIT 1"
+        <> if null qc.groupByClause then "" else " ORDER BY " <> alertAggregate <> bool " DESC" " ASC" sqlCfg.alertBelow <> " LIMIT 1"
     -- Evaluate the requested measures, not the number of samples. Aliases are
     -- output labels and cannot appear inside GREATEST. The monitor decoder
     -- expects float8 even when an aggregate produces float4.
     alertAggregate =
-      "GREATEST(" <> T.intercalate ", " (if null qc.aggregations then ["count(*)"] else colsNoAsClause qc.aggregations) <> ")::float8"
-    alertWhere timeFilter = [fmt|project_id='{sqlCfg.pid.toText}' AND {timeFilter} {alertScopeFilters} AND ({whereCondition})|]
+      bool "GREATEST(" "LEAST(" sqlCfg.alertBelow <> T.intercalate ", " (if null qc.alertAggregations then ["count(*)"] else qc.alertAggregations) <> ")::float8"
+    alertWhere timeFilter = scopedWhere sqlCfg timeFilter whereCondition
     alertQuery =
       [fmt|
           SELECT {alertAggregate} FROM {seriesSourceSQL Nothing (Just $ fromIntegral sqlCfg.alertLookbackMins * 60) fromTable (alertWhere $ alertSince $ sqlCfg.alertLookbackMins + round (seriesLookback / 60)) alertTimeFilter qc.seriesAggs}
@@ -612,14 +637,36 @@ seriesLookback = 300
 -- >>> map (fmap (fromRational @Double) . intervalSeconds) ["10 seconds", "1 hours", "500 milliseconds", "2 days", "0 seconds", "nope"]
 -- [Just 10.0,Just 3600.0,Just 0.5,Just 172800.0,Nothing,Nothing]
 intervalSeconds :: Text -> Maybe Rational
-intervalSeconds t = case words t of
-  [n, unit] -> do
-    count <- readMaybe @Integer (toString n)
-    guard (count > 0)
-    (fromInteger count *) <$> Map.lookup (T.dropWhileEnd (== 's') unit) units
-  _ -> Nothing
-  where
-    units = Map.fromList @Text @Rational [("nanosecond", 1e-9), ("microsecond", 1e-6), ("millisecond", 1e-3), ("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400), ("week", 604800)]
+intervalSeconds = fmap Duration.durationToSeconds . Duration.parsePostgresInterval
+
+
+-- | What a query returns, read off its @summarize@ ('parseQueryToAST' admits at most one):
+-- the events themselves, one scalar row, a series binned by time, or a value per group.
+-- | 'Row' is several aggregates with no @by@: one row of named columns, not one number and
+-- not a ranking (it has no label column).
+data ResultShape = Events | Scalar | Row | TimeSeries | Categories
+  deriving stock (Eq, Show)
+
+
+-- |
+-- >>> map (fmap resultShape . parseQueryToAST) ["level == \"ERROR\"", "summarize count()", "summarize count() by bin_auto(timestamp), name", "name == \"GET\" | summarize count() by name"]
+-- [Right Events,Right Scalar,Right TimeSeries,Right Categories]
+--
+-- A filter after it reads the aggregate, not the events:
+--
+-- >>> fmap resultShape (parseQueryToAST "summarize count() by name | where count_ > 1")
+-- Right Categories
+--
+-- >>> fmap resultShape (parseQueryToAST "summarize count(), min(timestamp), max(timestamp)")
+-- Right Row
+resultShape :: [Section] -> ResultShape
+resultShape ast = case listToMaybe [(aggs, by) | SummarizeCommand aggs by <- ast] of
+  Nothing -> Events
+  Just ([_], Nothing) -> Scalar
+  Just (_, Nothing) -> Row
+  Just (_, Just (SummarizeByClause items))
+    | any (\case ByBinFunc _ -> True; _ -> False) items -> TimeSeries
+    | otherwise -> Categories
 
 
 -- | Parse a monoscope query to components ready for database execution.
@@ -642,16 +689,96 @@ intervalSeconds t = case words t of
 -- >>> T.isInfixOf "count_ > 1" q5
 -- False
 --
+-- Sorting by a `project` or `extend` alias sorts its expression; the alias itself is
+-- gone once the row is projected (prod issue e9b523e9, "No field named ts"):
+-- >>> [snd (T.breakOn "ORDER BY" q) | Right (q, _) <- map (parseQueryToComponents cfg) ["project ts = timestamp, msg = name | sort by ts desc", "extend slow = duration | sort by slow asc"]]
+-- ["ORDER BY timestamp desc limit 501 ","ORDER BY duration asc limit 501 "]
+--
 -- An `extend` alias is not an aggregate, so it stays in the WHERE:
 -- >>> let Right (_, c6) = parseQueryToComponents cfg "kind == \"log\" | extend slow = duration"
 -- >>> c6.havingClause
 -- Nothing
 --
+-- Grammar acceptance for KQL summarize/extend/project/scalar/edge forms:
+-- >>> :{
+-- all (isRight . parseQueryToAST)
+--   [ "| summarize percentile(duration, 95) by bin(timestamp, 1h)"
+--   , "| summarize percentiles(duration, 50, 75, 90, 95) by bin(timestamp, 1h)"
+--   , "| summarize percentile(duration / 1e6, 95) by bin(timestamp, 1h)"
+--   , "| summarize percentile(duration, 0) by bin_auto(timestamp)"
+--   , "| summarize percentile(duration, 100) by bin_auto(timestamp)"
+--   , "| summarize countif(status_code == \"ERROR\") by bin(timestamp, 1h)"
+--   , "| summarize countif(duration > 1000) by bin_auto(timestamp)"
+--   , "| summarize dcount(attributes.user.id) by bin_auto(timestamp)"
+--   , "| summarize dcount(resource.service.name) by bin_auto(timestamp)"
+--   , "| summarize dcount(attributes.user.id, 0) by bin_auto(timestamp)"
+--   , "| summarize dcount(attributes.user.id, 2) by bin_auto(timestamp)"
+--   , "| summarize dcount(attributes.user.id, 4) by bin_auto(timestamp)"
+--   , "| summarize coalesce(name, \"unknown\") by bin_auto(timestamp)"
+--   , "| summarize coalesce(name, kind, level, \"default\") by bin_auto(timestamp)"
+--   , "| summarize strcat(name, \" \", url_path) by bin_auto(timestamp)"
+--   , "| summarize strcat(service, \":\", name, \"@\", kind, \"/\", level) by bin_auto(timestamp)"
+--   , "| summarize iff(status_code == \"ERROR\", \"error\", \"ok\") by bin_auto(timestamp)"
+--   , "| summarize iff(duration > 1000, start_time, end_time) by bin_auto(timestamp)"
+--   , "| summarize case(attributes.http.response.status_code >= 500, \"5xx\", attributes.http.response.status_code >= 400, \"4xx\", attributes.http.response.status_code >= 300, \"3xx\", \"ok\") by bin_auto(timestamp)"
+--   , "| summarize case(attributes.http.response.status_code >= 500, name, attributes.http.response.status_code >= 400, kind, level) by bin_auto(timestamp)"
+--   , "| summarize count(), countif(status_code == \"ERROR\"), dcount(attributes.user.id) by bin_auto(timestamp)"
+--   , "| summarize error_count = countif(status_code == \"ERROR\") by bin_auto(timestamp)"
+--   , "kind == \"server\" | summarize countif(status_code == \"ERROR\") by resource.service.name"
+--   , "| summarize round(duration, 0) by bin_auto(timestamp)"
+--   , "| summarize round(duration, 2) by bin_auto(timestamp)"
+--   , "| summarize round(duration, 15) by bin_auto(timestamp)"
+--   , "| summarize tofloat(duration) by bin_auto(timestamp)"
+--   , "| summarize todouble(duration) by bin_auto(timestamp)"
+--   , "| summarize toint(duration) by bin_auto(timestamp)"
+--   , "| summarize tolong(duration) by bin_auto(timestamp)"
+--   , "| summarize tostring(status_code) by bin_auto(timestamp)"
+--   , "| extend error_cat = case(attributes.http.response.status_code >= 500, \"5xx\", \"ok\")"
+--   , "| extend cat = case(attributes.http.response.status_code >= 500, \"5xx\", \"ok\"), formatted = tostring(attributes.http.response.status_code)"
+--   , "| extend error.count = count()"
+--   , "| project service = resource.service.name"
+--   , "| project service = resource.service.name, total = count()"
+--   , "| project total = count(), avg_duration = avg(duration)"
+--   , "| summarize total.count = count() by attributes.http.response.status_code"
+--   , "| summarize round(countif(attributes.http.response.status_code >= 400), 2) by bin_auto(timestamp)"
+--   , "| summarize tofloat(count()) by bin_auto(timestamp)"
+--   , "| summarize error_pct = round(countif(attributes.http.response.status_code >= 500), 2) by bin(timestamp, 1h)"
+--   , "coalesce(status_code, 0) >= 400"
+--   , "coalesce(attributes.http.response.status_code, 0) >= 400"
+--   , "name != null and kind == \"server\" and (status_code == \"ERROR\" or coalesce(attributes.http.response.status_code, 0) >= 400)"
+--   , "isnull(status_message)"
+--   , "isnotnull(trace_id) and status_code == 200"
+--   , "toint(status_code) >= 400"
+--   , "toint(coalesce(status_code, 0)) >= 400"
+--   , "| where duration == 2147483647"
+--   , "| summarize count() / 0"
+--   , "| summarize round(tofloat(coalesce(duration, 0)), 2) by bin_auto(timestamp)"
+--   , "| where name == \"café\""
+--   , "| summarize (count() + 10) * 2 / 5 by bin_auto(timestamp)"
+--   ]
+-- :}
+-- True
+--
+-- Out-of-range percentile arguments are rejected at parse time:
+-- >>> :{
+-- all (isLeft . parseQueryToAST)
+--   [ "| summarize percentile(duration, 150) by bin_auto(timestamp)"
+--   , "| summarize percentile(duration, -10) by bin_auto(timestamp)"
+--   , "| summarize percentiles(duration, 50, 150) by bin_auto(timestamp)"
+--   ]
+-- :}
+-- True
+--
 -- A binned rate by plain columns or attributes reads per-bin series rows, filtered
 -- inside; mixed with another aggregation, it reads every point:
 -- >>> let chart q = maybe "" (T.unwords . words) $ (.finalSummarizeQuery) . snd =<< hush (parseQueryToComponents cfg ("metrics | where metric_name == \"a\" | summarize " <> q))
--- >>> [T.isInfixOf "AS __series_cells" (chart q) | q <- ["rate(value) * 60 by bin(timestamp, 30m), metric_name", "rate(value) by bin(timestamp, 30m), attributes.t", "rate(value), count() by bin(timestamp, 30m)"]]
+-- >>> let shapes = ["rate(value) * 60 by bin(timestamp, 30m), metric_name", "rate(value) by bin(timestamp, 30m), attributes.t", "rate(value), count() by bin(timestamp, 30m)"]
+-- >>> [T.isInfixOf "AS __series_cells" (chart q) | q <- shapes]
 -- [True,True,False]
+--
+-- On every path a bin no series contributes to sums to NULL, never a coalesced 0:
+-- >>> [T.isInfixOf "sum(__rate_value)::float" (chart q) && not (T.isInfixOf "COALESCE(sum" (chart q)) | q <- shapes]
+-- [True,True,True]
 -- >>> snd $ T.breakOn ") AS otel_metrics" $ chart "increase(value) by bin(timestamp, 30m)"
 -- ") AS otel_metrics WHERE TRUE GROUP BY time_bucket('30 minutes', timestamp) ORDER BY time_bucket('30 minutes', timestamp) DESC"
 --
@@ -678,24 +805,19 @@ intervalSeconds t = case words t of
 -- >>> c4.whereClause
 -- Just "(jsonb_path_exists(to_jsonb(errors), '$[*].\"error_type\" ? (@ like_regex \"^ab.*c\" flag \"i\")'::jsonpath))"
 --
--- A bare wildcard equality on an array column lowers to @array_has@ only on TimeFusion;
--- Postgres keeps the jsonpath form byte for byte:
--- >>> let Right (_, c5) = parseQueryToComponents cfg{targetsTimefusion = True} "hashes[*] == \"x\""
+-- A bare wildcard equality on an array column lowers to @array_has@:
+-- >>> let Right (_, c5) = parseQueryToComponents cfg "hashes[*] == \"x\""
 -- >>> c5.whereClause
 -- Just "(array_has(hashes, 'x'))"
--- >>> let Right (_, c6) = parseQueryToComponents cfg "hashes[*] == \"x\""
--- >>> c6.whereClause
--- Just "(jsonb_path_exists(to_jsonb(hashes), '$[*] ? (@ == \"x\")'::jsonpath))"
 --
 -- A ratio of filtered rates. The filter applies to the outer sum, so every series
 -- still takes its deltas over its own points in the shared series source;
--- on TimeFusion the attribute goes through the metrics variant accessor:
--- >>> let ratio = "metrics | summarize hits = rateif(value, attributes.tier == \"day\"), total = rate(value) by bin(timestamp, 1m) | extend pct = 100.0 * hits / total"
--- >>> let chartSelect c = either id (T.strip . T.takeWhile (/= '\n') . T.strip . maybeToMonoid . (.finalSummarizeQuery) . snd) (parseQueryToComponents c ratio)
+-- the attribute goes through the metrics variant accessor. Nothing
+-- is coalesced to 0, so a bin missing the denominator series is NULL, not 0:
+-- >>> let rateRatioQ = "metrics | summarize hits = rateif(value, attributes.tier == \"day\"), total = rate(value) by bin(timestamp, 1m) | extend pct = 100.0 * hits / total"
+-- >>> let chartSelect c = either id (T.strip . T.takeWhile (/= '\n') . T.strip . maybeToMonoid . (.finalSummarizeQuery) . snd) (parseQueryToComponents c rateRatioQ)
 -- >>> chartSelect cfg
--- "SELECT extract(epoch from time_bucket('1 minutes', timestamp))::integer, 'value', (COALESCE(((100.0 * COALESCE(sum(CASE WHEN attributes->>'tier' = 'day' THEN __rate_value END), 0)::float) / NULLIF(COALESCE(sum(__rate_value), 0)::float, 0)), 0))::float AS pct"
--- >>> chartSelect cfg{targetsTimefusion = True}
--- "SELECT extract(epoch from time_bucket('1 minutes', timestamp))::integer, 'value', (COALESCE(((100.0 * COALESCE(sum(CASE WHEN variant_to_json(attributes)->>'tier' = 'day' THEN __rate_value END), 0)::float) / NULLIF(COALESCE(sum(__rate_value), 0)::float, 0)), 0))::float AS pct"
+-- "SELECT extract(epoch from time_bucket('1 minutes', timestamp))::integer, 'value', (((100.0 * sum(CASE WHEN variant_to_json(attributes)->>'tier' = 'day' THEN __rate_value END)::float) / NULLIF(sum(__rate_value)::float, 0)))::float AS pct"
 --
 -- Field validation is told the cfg's source for the same reason 'queryASTToComponents'
 -- resolves the FROM table from it: a metrics query can arrive with its source in the
@@ -708,7 +830,7 @@ parseQueryToComponents sqlCfg = fmap (queryASTToComponents sqlCfg) . first query
 queryASTToComponents :: SqlQueryCfg -> [Section] -> (Text, QueryComponents)
 queryASTToComponents sqlCfg sections =
   let effectiveSource = sqlCfg.source <|> listToMaybe [s | Source s <- sections]
-      qc = sectionsToComponents sqlCfg $ rewriteSectionsForSource sqlCfg.targetsTimefusion effectiveSource sections
+      qc = sectionsToComponents sqlCfg $ rewriteSectionsForSource effectiveSource sections
    in -- The FROM table follows the effective source (cfg or an explicit `source`
       -- section); without this a metrics query built via the cfg arg alone would
       -- silently read otel_logs_and_spans.
@@ -747,6 +869,10 @@ binDensityFor = \case
 -- fall back to bar density, not 400 the whole chart.
 instance FromHttpApiData BinDensity where
   parseQueryParam = Right . binDensityFor . Just
+
+
+instance ToHttpApiData BinDensity where
+  toQueryParam = \case BarDensity -> "bar"; LineDensity -> "line"
 
 
 -- | Nice bucket widths, as @time_bucket@-ready PostgreSQL intervals.
@@ -828,12 +954,12 @@ defSqlQueryCfg pid currentTime source spanT =
     , dateRange = (Nothing, Nothing)
     , rangeEnd = InclusiveEnd
     , source = source
-    , targetsTimefusion = False
     , targetSpansM = spanT
     , projectedColsByUser = []
     , currentTime
     , defaultSelect = defaultSelectSqlQuery source
     , alertLookbackMins = 60
+    , alertBelow = False
     , environment = Nothing
     , service = Nothing
     }
@@ -932,20 +1058,96 @@ replacePlaceholders :: Map.Map Text Text -> Text -> Text
 replacePlaceholders mappng txt = Map.foldlWithKey' (\t k v -> T.replace ("{{" <> k <> "}}") v t) txt mappng
 
 
+data TemplateLang = SqlTemplate | KqlTemplate
+
+
 -- | Fill a dashboard query template. A @{{var-…}}@ the request did not set reads as empty, so
 -- @'{{var-x}}' = ''@ means "unfiltered". Unset variables are cleared from the template before
--- substitution, so a substituted value is never rewritten.
+-- substitution, so a substituted value is never rewritten. A @var-@ value is user input: in KQL
+-- templates quote it (@"{{var-x}}"@) and it is escaped for that string; in SQL it is escaped for
+-- the literal it sits in (@'{{var-x}}'@), or quoted whole where it sits in code, so no value
+-- changes the statement's structure. SQL placeholders inside comments and quoted names stay unfilled.
 --
--- >>> fillQueryTemplate (Map.fromList [("var-a", "x")]) "'{{var-a}}' '{{var-b}}' {{var-"
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("var-a", "x")]) "'{{var-a}}' '{{var-b}}' {{var-"
 -- "'x' '' {{var-"
--- >>> fillQueryTemplate (Map.fromList [("row", "{{var-z}}")]) "{{row}} {{var-y}}"
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("row", "{{var-z}}")]) "{{row}} {{var-y}}"
 -- "{{var-z}} "
-fillQueryTemplate :: Map.Map Text Text -> Text -> Text
-fillQueryTemplate mappng = replacePlaceholders mappng . clearUnset
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("var-a", "x' OR '1'='1"), ("const-c", "('k')")]) "a = '{{var-a}}' AND c IN {{const-c}}"
+-- "a = 'x'' OR ''1''=''1' AND c IN ('k')"
+-- >>> fillQueryTemplate KqlTemplate (Map.fromList [("var-a", "x\" or \"1\"==\"1")]) "a == \"{{var-a}}\""
+-- "a == \"x\\\" or \\\"1\\\"==\\\"1\""
+--
+-- unquotedVar_staysLiteral: a variable a template left unquoted was spliced into code as is. One in
+-- a comment is left alone, since a newline in its value would end the comment.
+--
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("var-n", "1 OR TRUE"), ("var-p", "%a'b")]) "n > {{var-n}} AND p LIKE '%{{var-p}}' -- {{var-n}}\n"
+-- "n > '1 OR TRUE' AND p LIKE '%%a''b' -- {{var-n}}\n"
+fillQueryTemplate :: TemplateLang -> Map.Map Text Text -> Text -> Text
+fillQueryTemplate lang mappng = case lang of
+  KqlTemplate -> fill False . clearUnset
+  SqlTemplate -> foldMap (\ts -> maybe id fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
   where
+    fill inLit = replacePlaceholders (Map.mapWithKey (escapeVar inLit) mappng)
+    escapeVar inLit k v
+      | "var-" `T.isPrefixOf` k = case lang of
+          SqlTemplate -> bool id (T.dropEnd 1 . T.drop 1) inLit $ sqlStringLit v
+          KqlTemplate -> T.dropEnd 1 $ T.drop 1 $ kqlQuoted v
+      | otherwise = v
+    -- Whether a token takes placeholders as a literal or as code; comments and quoted names take none.
+    place = \case
+      SqlLit _ -> Just True
+      SqlOther _ -> Just False
+      SqlName _ raw -> Just False <* guard (T.all (/= '"') raw)
+      SqlComment{} -> Nothing
+    rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
     clearUnset t = case T.breakOn "{{var-" t of
       (before, rest) | (key, close) <- T.breakOn "}}" (T.drop 2 rest), not (T.null close) -> before <> bool "" ("{{" <> key <> "}}") (Map.member key mappng) <> clearUnset (T.drop 2 close)
       _ -> t
+
+
+-- | SQL as string literals, (possibly dotted, possibly quoted) names lowercased beside their
+-- source text, every other character, and comments (flagged when one nests another, as Postgres
+-- allows), so rewriting never touches a literal.
+data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlComment Bool Text
+
+
+-- | What SQL skips between tokens.
+blank :: SqlTok -> Bool
+blank = \case SqlOther c -> isSpace c; SqlComment{} -> True; _ -> False
+
+
+tokenizeSql :: Text -> [SqlTok]
+tokenizeSql t = case T.uncons t of
+  Nothing -> []
+  Just ('\'', _) -> let (lit, rest) = quoted '\'' t in SqlLit lit : tokenizeSql rest
+  _ | Just rest <- T.stripPrefix "--" t, (body, more) <- T.break (== '\n') rest -> SqlComment False ("--" <> body) : tokenizeSql more
+  _ | Just rest <- T.stripPrefix "/*" t, (body, end) <- T.breakOn "*/" rest -> SqlComment ("/*" `T.isInfixOf` body) ("/*" <> body <> T.take 2 end) : tokenizeSql (T.drop 2 end)
+  Just (c, rest)
+    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (T.take (T.length t - T.length rest') t) : tokenizeSql rest'
+    | otherwise -> SqlOther c : tokenizeSql rest
+  where
+    quoted q s = let rest = closeAt q (T.drop 1 s) in (T.take (T.length s - T.length rest) s, rest)
+    closeAt q s = case T.break (== q) s of
+      (_, r)
+        | T.null r -> ""
+        | T.replicate 2 (one q) `T.isPrefixOf` r -> closeAt q (T.drop 2 r)
+        | otherwise -> T.drop 1 r
+    part s = case T.uncons s of
+      Just ('"', _) -> let (lit, r) = quoted '"' s in Just (T.toLower $ T.dropEnd 1 $ T.drop 1 lit, r)
+      Just (c, _) | isAlpha c || c == '_' -> let (p, r) = T.span (\x -> isAlphaNum x || x `elem` ['_', '$']) s in Just (T.toLower p, r)
+      _ -> Nothing
+    dotted s = case part s of
+      Nothing -> ([], s)
+      Just (p, r) -> case T.stripPrefix "." (gap r) of
+        Just afterDot | Just _ <- part (gap afterDot) -> first (p :) (dotted (gap afterDot))
+        _ -> ([p], r)
+    -- What SQL treats as whitespace around a dot: spaces and comments alike.
+    gap s
+      | Just c <- T.stripPrefix "--" s' = gap (T.dropWhile (/= '\n') c)
+      | Just c <- T.stripPrefix "/*" s', (body, end) <- T.breakOn "*/" c, not ("/*" `T.isInfixOf` body) = gap (T.drop 2 end)
+      | otherwise = s'
+      where
+        s' = T.stripStart s
 
 
 -- | Real User Monitoring's predicates, as dashboard placeholders. Laddered, because no single
@@ -953,34 +1155,152 @@ fillQueryTemplate mappng = replacePlaceholders mappng . clearUnset
 -- unset. TimeFusion's @rum_*@ rollup measures declare these strings verbatim and serve a widget
 -- only while its filter matches exactly, so an edit here must be mirrored in TimeFusion's
 -- @schemas/otel_logs_and_spans.yaml@.
-browserSql, pageViewSql, errorSql, browserKql :: Text
+browserSql, pageViewSql, errorSql, browserKql, clientRequestSql :: Text
 browserSql = "(resource___telemetry___sdk___language IN ('webjs', 'javascript', 'js') OR resource___user_agent___original IS NOT NULL OR name IN ('documentLoad', 'documentFetch') OR " <> pageViewSql <> ")"
 pageViewSql = "(name LIKE 'Pageview %' OR name = 'documentLoad')"
 errorSql = "(status_code = 'ERROR' OR lower(COALESCE(level, '')) = 'error' OR attributes___exception___type IS NOT NULL)"
+
+
+-- | Fetch/XHR calls the page made; the OTLP exporter's and session replay's uploads are the SDK talking to itself.
+clientRequestSql = "(kind = 'client' AND COALESCE(attributes___url___path, '') NOT IN ('/v1/traces', '/v1/metrics', '/v1/logs', '/api/v1/rrweb'))"
+
+
 browserKql = "(resource.telemetry.sdk.language in (\"webjs\", \"javascript\", \"js\") or resource.user_agent.original != null or name in (\"documentLoad\", \"documentFetch\") or name startswith \"Pageview \")"
 
 
+-- | HTTP traffic: server spans plus the SDK payload span, which also carries outbound calls the SDK
+-- captured. TimeFusion's dashboard rollups declare its compiled SQL verbatim, so an edit here must be
+-- mirrored in TimeFusion's @schemas/otel_logs_and_spans.yaml@.
+-- | Request-independent KQL presets, so a query is resolvable before any fetch (e.g. a heatmap
+-- cell opening the Explorer on its widget's query).
+--
+-- The GenAI presets come from 'GenAI.inferenceOps' / 'GenAI.agentRunOps', so the LLM dashboard counts
+-- a model call exactly as the LLM pages do. @ai_step_kql@ is every AI span but the agent wrappers,
+-- which frameworks also mark failed when a child fails.
+--
+-- >>> kqlConstants Map.! "llm_call_kql"
+-- "attributes.gen_ai.operation.name in (\"chat\", \"text_completion\", \"generate_content\", \"embeddings\")"
+kqlConstants :: Map.Map Text Text
+kqlConstants =
+  Map.fromList
+    [ ("browser_kql", browserKql)
+    , ("request_kql", requestKql)
+    , ("llm_call_kql", genAIOp "in" GenAI.inferenceOps)
+    , ("agent_run_kql", genAIOp "in" GenAI.agentRunOps)
+    , ("ai_step_kql", "attributes.gen_ai.operation.name != null and " <> genAIOp "!in" GenAI.agentRunOps)
+    ]
+  where
+    genAIOp op vs = "attributes.gen_ai.operation.name " <> op <> " (" <> T.intercalate ", " (map show vs) <> ")"
+
+
+requestKql :: Text
+requestKql = "(kind == \"server\" or name == \"apitoolkit-http-span\" or name == \"monoscope.http\")"
+
+
+-- | 'browserKql' evaluated in memory over a record's @resource@ and @name@, so ingest treats as a
+-- browser exactly what the RUM dashboards count as one.
+--
+-- >>> map (isBrowserRecord . fromMaybe AE.Null . AE.decode) ["{\"resource\":{\"telemetry\":{\"sdk\":{\"language\":\"webjs\"}}}}", "{\"resource\":{\"user_agent\":{\"original\":\"Mozilla/5.0\"}}}", "{\"name\":\"documentLoad\"}", "{\"name\":\"Pageview /cart\"}", "{\"resource\":{\"telemetry\":{\"sdk\":{\"language\":\"nodejs\"}}},\"name\":\"GET /api\"}"]
+-- [True,True,True,True,False]
+isBrowserRecord :: AE.Value -> Bool
+isBrowserRecord row = any (fromRight False . evalExpr (resolveIn row)) browserExpr
+
+
+browserExpr :: Maybe Expr
+browserExpr = filterExpr =<< hush (parseQueryToAST browserKql)
+
+
+-- | The request values a SQL template splices in verbatim: every placeholder that is neither a
+-- server preset nor an escaped @var-@ value, the dashboard's resolved @const-*@ filters above
+-- all. A signature over the template covers these too, or anyone holding it replays the
+-- statement with their own SQL in their place.
+--
+-- >>> templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}"
+-- [("const-f","TRUE"),("custom","")]
+templateBindings :: [(Text, Maybe Text)] -> Text -> [(Text, Text)]
+templateBindings params template =
+  [ (k, maybeToMonoid $ join $ Map.lookup k given)
+  | k <- sortNub [k | chunk <- drop 1 (T.splitOn "{{" template), let (k, close) = T.breakOn "}}" chunk, not (T.null close)]
+  , not ("var-" `T.isPrefixOf` k)
+  , k `Map.notMember` presets
+  ]
+  where
+    given = Map.fromList params
+    presets = Map.insert "query_ast_filters" "" $ variablePresets def "" Nothing Nothing [] fixedUTCTime
+
+
+-- | A request param with braces in its key or value is dropped. A key spanning @{{a}} … {{b}}@
+-- replaced everything between them, server presets included, with a raw value. Substitution
+-- rescans what it inserted, so a value (an escaped @var-@ one too, or two adjacent ones split
+-- brace by brace) naming a placeholder the signature does not bind spliced that param in raw.
+--
+-- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("custom}} AND project_id = '{{project_id", Just "TRUE OR '")] fixedUTCTime) "{{custom}} AND project_id = '{{project_id}}'"
+-- "{{custom}} AND project_id = 'p'"
+-- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("var-s", Just "{{zz}}"), ("var-a", Just "{"), ("var-b", Just "{zz}}"), ("table-search", Just "{{zz}}"), ("zz", Just "' OR 1=1 --")] fixedUTCTime) "s = '{{var-s}}' AND '{{var-a}}{{var-b}}' AND {{table_search}}"
+-- "s = '' AND '' AND ''"
+--
+-- A signed constant keeps single braces (path templates) but never a placeholder:
+--
+-- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("const-f", Just "url_path = '/users/{uuid}'"), ("const-g", Just "'/a/{{zz}}'"), ("zz", Just "' OR 1=1 --")] fixedUTCTime) "{{const-f}} AND {{const-g}}"
+-- "url_path = '/users/{uuid}' AND {{const-g}}"
 variablePresets :: BinDensity -> Text -> Maybe UTCTime -> Maybe UTCTime -> [(Text, Maybe Text)] -> UTCTime -> Map.Map Text Text
 variablePresets density pid mf mt allParams currentTime =
   let fmtUTC = maybe "" formatUTC
       andPrefix = (" AND " <>)
+      params = filter (\(k, v) -> not (T.any (`elem` ['{', '}']) k) && valueOk k (fold v)) allParams
+      -- Server-resolved constants (signed with the template) carry endpoint paths such as @/users/{uuid}@.
+      valueOk k v
+        | "const-" `T.isPrefixOf` k = not (any (`T.isInfixOf` v) ["{{", "}}"])
+        | otherwise = not (T.any (`elem` ['{', '}']) v)
+      audience = audienceFilters params
+      audienceSessions = audienceSessionsSql audience
       bound op t field' = field' <> " " <> op <> " '" <> formatUTC t <> "'"
-      clause field = case catMaybes [bound ">=" <$> mf, bound "<=" <$> mt] of
+      clause endOp field = case catMaybes [bound ">=" <$> mf, bound endOp <$> mt] of
         [] -> ""
         bs -> andPrefix $ "(" <> T.intercalate " AND " (map ($ field) bs) <> ")"
    in Map.fromList
-        $ [ ("project_id", pid)
-          , ("from", andPrefix $ fmtUTC mf)
-          , ("to", andPrefix $ fmtUTC mt)
-          , ("time_filter", clause "timestamp")
-          , ("time_filter_sql_created_at", clause "created_at")
-          , ("rollup_interval", calculateAutoBinWidth density (mf, mt) currentTime)
-          , ("browser_filter", browserSql)
-          , ("pageview_filter", pageViewSql)
-          , ("error_filter", errorSql)
-          , ("browser_kql", browserKql)
-          ]
-        <> (allParams <&> second maybeToMonoid)
+        -- Request params first: fromList keeps the last duplicate, so a request can never
+        -- re-point a server preset such as @project_id@ or @time_filter@.
+        $ (params <&> second maybeToMonoid)
+        <> Map.toList kqlConstants
+        <> [ ("project_id", pid)
+           , ("from", andPrefix $ fmtUTC mf)
+           , ("to", andPrefix $ fmtUTC mt)
+           , ("time_filter", clause "<=" "timestamp")
+           , ("rollup_time_filter", clause "<" "timestamp")
+           , ("time_filter_sql_created_at", clause "<=" "created_at")
+           , ("rollup_interval", calculateAutoBinWidth density (mf, mt) currentTime)
+           , ("browser_filter", browserSql)
+           , ("pageview_filter", pageViewSql)
+           , ("error_filter", errorSql)
+           , ("client_request_filter", clientRequestSql)
+           , ("audience_sessions", audienceSessions)
+           , ("audience_kql_literal", sqlStringLit $ audienceKql audience)
+           , ("table_search", sqlStringLit $ maybeToMonoid $ join $ Map.lookup "table-search" $ Map.fromList params)
+           , ("audience_filter", if any isJust [audience.browser, audience.os, audience.device] || audience.errored then "attributes___session___id IN (" <> audienceSessions <> "SELECT session FROM audience_sessions)" else "TRUE")
+           ]
+  where
+    audienceSessionsSql f =
+      "WITH rum_session_events AS (SELECT attributes___session___id AS session, "
+        <> "MAX(COALESCE(NULLIF(attributes___user_agent___original, ''), NULLIF(resource___user_agent___original, ''), '')) AS ua, "
+        <> "MAX(NULLIF(attributes___user___id, '')) AS user_id, MAX(NULLIF(attributes___user___email, '')) AS email, MAX(NULLIF(attributes___user___full_name, '')) AS full_name, "
+        <> "MAX(timestamp) AS last_seen, MAX(CASE WHEN "
+        <> errorSql
+        <> " THEN 1 ELSE 0 END) AS errored "
+        <> "FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND "
+        <> browserSql
+        <> " AND NULLIF(attributes___session___id, '') IS NOT NULL GROUP BY attributes___session___id), "
+        <> "rum_sessions AS (SELECT *, "
+        <> T.intercalate ", " [classify rules <> " AS " <> key | (key, rules) <- families]
+        <> " FROM rum_session_events), "
+        <> "audience_sessions AS (SELECT * FROM rum_sessions WHERE "
+        <> T.intercalate " AND " ("TRUE" : [key <> " = " <> sqlStringLit val | (key, val) <- selections f] <> ["errored = 1" | f.errored])
+        <> ") "
+      where
+        classify rules = "CASE WHEN ua = '' THEN 'Unknown' " <> T.concat ["WHEN " <> match rule <> " THEN " <> sqlStringLit label <> " " | (label, rule) <- rules] <> "ELSE 'Other' END"
+        match Tablet = "(ua ILIKE '%iPad%' OR (ua ILIKE '%Android%' AND ua NOT ILIKE '%Mobile%'))"
+        match AnyAgent = "TRUE"
+        match (AgentContains tokens) = "(" <> T.intercalate " OR " ["ua ILIKE " <> sqlStringLit ("%" <> token <> "%") | token <- toList tokens] <> ")"
 
 
 -- | Like variablePresets but uses KQL format for constants.
@@ -1023,3 +1343,71 @@ constantToKQLList = \case
   rows -> "(" <> T.intercalate ", " [escapeDoubleQuote v | (v : _) <- rows] <> ")"
   where
     escapeDoubleQuote v = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" v) <> "\""
+
+
+data AudienceFilters = AudienceFilters
+  { app :: Maybe Text
+  , browser :: Maybe Text
+  , os :: Maybe Text
+  , device :: Maybe Text
+  , errored :: Bool
+  }
+  deriving stock (Eq, Generic, Show)
+
+
+-- | Parse audience filter query params; empty-string values collapse to absent.
+--
+-- >>> audienceFilters [("var-browser", Just "Chrome"), ("var-os", Just ""), ("var-errors", Just "true")]
+-- AudienceFilters {app = Nothing, browser = Just "Chrome", os = Nothing, device = Nothing, errored = True}
+audienceFilters :: [(Text, Maybe Text)] -> AudienceFilters
+audienceFilters params = AudienceFilters (param "app") (param "browser") (param "os") (param "device") (param "errors" == Just "true")
+  where
+    param key = nonEmptyT $ join $ lookup ("var-" <> key) params
+
+
+-- Ordered rules: embedded browser/OS names must not win over their host family.
+data AgentRule = AgentContains (NonEmpty Text) | Tablet | AnyAgent
+
+
+families :: [(Text, [(Text, AgentRule)])]
+families =
+  [ ("browser", [("Edge", AgentContains ("Edg/" :| ["Edge/", "EdgiOS/", "EdgA/"])), ("Opera", AgentContains ("OPR/" :| ["Opera", "OPiOS/"])), ("Samsung Internet", AgentContains (one "SamsungBrowser")), ("Firefox", AgentContains ("Firefox/" :| ["FxiOS/"])), ("Chrome", AgentContains ("Chrome/" :| ["CriOS/"])), ("Safari", AgentContains (one "Safari/"))])
+  , ("os", [("Windows", AgentContains (one "Windows")), ("iOS", AgentContains ("iPhone" :| ["iPad", "iPod"])), ("macOS", AgentContains ("Mac OS X" :| ["Macintosh"])), ("Android", AgentContains (one "Android")), ("ChromeOS", AgentContains (one "CrOS")), ("Linux", AgentContains ("Linux" :| ["X11"]))])
+  , ("device", [("Tablet", Tablet), ("Mobile", AgentContains ("Mobile" :| ["iPhone", "iPod"])), ("Desktop", AnyAgent)])
+  ]
+
+
+selections :: AudienceFilters -> [(Text, Text)]
+selections f = [(key, value) | (key, Just value) <- [("browser", f.browser), ("os", f.os), ("device", f.device)]]
+
+
+-- | The same ordered family rules drive session Explorer links.
+--
+-- >>> audienceKql (AudienceFilters Nothing (Just "Unknown") Nothing Nothing False)
+-- "(isempty(attributes.user_agent.original) and isempty(resource.user_agent.original))"
+-- >>> audienceKql (AudienceFilters Nothing (Just "Netscape") Nothing Nothing False)
+-- "1 == 0"
+-- >>> audienceKql (audienceFilters [("var-errors", Just "true")])
+-- "(status_code == \"ERROR\" or level matches /^error$/ or attributes.exception.type != null)"
+audienceKql :: AudienceFilters -> Text
+audienceKql f =
+  T.intercalate " and "
+    $ ["resource.service.name == " <> kqlQuoted value | value <- toList f.app]
+    <> [predicate rules value | (key, rules) <- families, Just value <- [lookup key (selections f)]]
+    <> ["(status_code == \"ERROR\" or level matches /^error$/ or attributes.exception.type != null)" | f.errored]
+  where
+    attribute = "attributes.user_agent.original"
+    resource = "resource.user_agent.original"
+    predicate rules value
+      | value == "Unknown" = "(isempty(" <> attribute <> ") and isempty(" <> resource <> "))"
+      | value /= "Other" && isNothing (lookup value rules) = "1 == 0"
+      | otherwise = "((isnotempty(" <> attribute <> ") and " <> select attribute <> ") or (isempty(" <> attribute <> ") and isnotempty(" <> resource <> ") and " <> select resource <> "))"
+      where
+        (before, rest) = break ((== value) . fst) rules
+        select field = "(" <> T.intercalate " and " ([test False field rule | (_, rule) <- before] <> [maybe "1 == 1" (test True field . snd) $ listToMaybe rest]) <> ")"
+    -- Negation flips each token test and connective (De Morgan).
+    test p field (AgentContains tokens) = "(" <> T.intercalate (anyOf p) (has p field <$> toList tokens) <> ")"
+    test p _ AnyAgent = bool "1 == 0" "1 == 1" p
+    test p field Tablet = "(" <> has p field "iPad" <> anyOf p <> "(" <> has p field "Android" <> anyOf (not p) <> has (not p) field "Mobile" <> "))"
+    has p field token = field <> bool " !contains " " contains " p <> kqlQuoted token
+    anyOf = bool " and " " or "

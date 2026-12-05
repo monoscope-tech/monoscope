@@ -240,6 +240,93 @@ describe('LiveStream lifecycle', () => {
     expect(calls.some(c => c.method === 'DELETE' && c.url.endsWith('/subscriptions/s1'))).toBe(true);
     expect(live.last!.closed).toBe(true);
   });
+
+  test.each(['expired', 'renewed', 'failed', 'body'] as const)('obsolete renewal (%s) cannot affect a replacement stream', async result => {
+    vi.useFakeTimers();
+    const calls = withFakes({ subscription_id: 'old', stream_url: '/stream/old' });
+    const states: string[] = [];
+    const s = new LiveStream({ projectId: 'p1', leaseSecs: 45, body: () => ({}), onRows: () => {}, onState: st => states.push(st) });
+    await s.start();
+    const immediateFetch = globalThis.fetch;
+    let resolve!: (value: unknown) => void;
+    let reject!: (reason: Error) => void;
+    const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
+    globalThis.fetch = ((url: string, init?: RequestInit) => url.endsWith('/renew')
+      ? result === 'body' ? Promise.resolve({ status: 200, json: () => pending }) : pending
+      : immediateFetch(url, init)) as typeof fetch;
+    const renewing = s.renew();
+    await Promise.resolve();
+    live.respond({ subscription_id: 'new', stream_url: '/stream/new' });
+    await s.start();
+    live.last!.emit('ready', {});
+    if (result === 'failed') reject(new Error('offline'));
+    else resolve(result === 'body' ? { expires_at: new Date(Date.now() + 300_000).toISOString() }
+      : { status: result === 'expired' ? 404 : 200, json: async () => ({ expires_at: new Date(Date.now() + 300_000).toISOString() }) });
+    await renewing;
+    expect(s.isRunning).toBe(true);
+    expect(live.openCount()).toBe(1);
+    expect(states.at(-1)).toBe('live');
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(calls.filter(c => c.url.endsWith('/new/renew'))).toHaveLength(1);
+    s.stop();
+  });
+
+  test('events queued by an obsolete source cannot change the current stream', async () => {
+    vi.useFakeTimers();
+    withFakes();
+    const rows: unknown[][] = [];
+    const states: string[] = [];
+    const dropped = vi.fn();
+    const s = new LiveStream({ projectId: 'p1', leaseSecs: 45, body: () => ({}), onRows: r => rows.push(r), onState: st => states.push(st), onDropped: dropped });
+    await s.start();
+    const old = live.last!;
+    await s.start();
+    live.last!.emit('ready', {});
+    old.emit('log', ['obsolete']);
+    old.emit('dropped', { count: 99 });
+    old.emit('notice', { message: 'obsolete fault' });
+    old.emit('ready', {});
+    old.emit('ping', {});
+    old.onerror!();
+    expect(rows).toEqual([]);
+    expect(dropped).not.toHaveBeenCalled();
+    expect(states).toEqual(['connecting', 'connecting', 'live']);
+    expect(live.openCount()).toBe(1);
+    s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test.each(['connecting', 'live', 'reconnecting'])('stopping from the %s callback releases all work', async stopAt => {
+    vi.useFakeTimers();
+    const calls = withFakes();
+    const s = new LiveStream({ projectId: 'p1', leaseSecs: 45, body: () => ({}), onRows: () => {}, onState: st => { if (st === stopAt) s.stop(); } });
+    await s.start();
+    if (stopAt !== 'connecting') {
+      live.last!.emit('ready', {});
+      if (stopAt === 'reconnecting') live.last!.onerror!();
+    }
+    expect(s.isRunning).toBe(false);
+    expect(live.openCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(calls.filter(c => c.method === 'POST')).toHaveLength(stopAt === 'connecting' ? 0 : 1);
+  });
+
+  test('a rejected renewal after stop cannot schedule more work', async () => {
+    vi.useFakeTimers();
+    withFakes();
+    const s = new LiveStream({ projectId: 'p1', leaseSecs: 45, body: () => ({}), onRows: () => {}, onState: () => {} });
+    await s.start();
+    const immediateFetch = globalThis.fetch;
+    let reject!: (reason: Error) => void;
+    globalThis.fetch = ((url: string, init?: RequestInit) => url.endsWith('/renew')
+      ? new Promise((_yes, no) => { reject = no; }) : immediateFetch(url, init)) as typeof fetch;
+    const renewing = s.renew();
+    s.stop();
+    reject(new Error('offline'));
+    await renewing;
+    expect(s.isRunning).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe('pushed Events rows', () => {

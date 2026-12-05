@@ -9,8 +9,10 @@ module Pkg.CLIFormat (
   extractInt,
   valToText,
   evalCond,
+  parseSummaryEl,
   renderSummaryItems,
   cleanSummaryValue,
+  escapeControls,
 ) where
 
 import Relude
@@ -18,6 +20,7 @@ import Relude
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
+import Data.Char (isControl, showLitChar)
 import Data.Map.Strict qualified as Map
 import Data.Scientific (FPFormat (..), Scientific, formatScientific, isInteger)
 import Data.Text qualified as T
@@ -34,12 +37,51 @@ padRight :: Int -> Text -> Text
 padRight n t = t <> T.replicate (max 0 (n - T.length t)) " "
 
 
+-- | Telemetry made terminal-inert: every C0/C1 control except tab (and DEL) becomes its visible
+-- escape, so a log body can't drive the terminal (OSC 52 clipboard writes, OSC 8 links, cursor moves).
+--
+-- >>> escapeControls "x\ESC]52;c;ZQ==\a\ESC[1A\r\n\tok\x9b"
+-- "x\\ESC]52;c;ZQ==\\a\\ESC[1A\\r\\n\tok\\155"
+escapeControls :: Text -> Text
+escapeControls = T.concatMap \c -> if isControl c && c /= '\t' then toText (showLitChar c "") else one c
+
+
+-- | Parse a @field;style⇒value@ segment. Splits on @⇒@ first so semicolons
+-- inside @value@ (e.g. SQL statements or HTTP headers) don't break the parse.
+-- Returns 'Nothing' for malformed input.
+--
+-- >>> parseSummaryEl "status;badge-2xx⇒200"
+-- Just ("status","badge-2xx","200")
+-- >>> parseSummaryEl "sql;text-textWeak⇒SELECT 1; SELECT 2"
+-- Just ("sql","text-textWeak","SELECT 1; SELECT 2")
+-- >>> parseSummaryEl "plain text without separator"
+-- Nothing
+parseSummaryEl :: Text -> Maybe (Text, Text, Text)
+parseSummaryEl seg = do
+  let (prefix, rest) = T.breakOn "⇒" seg
+  value <- T.stripPrefix "⇒" rest
+  let (field, styleSep) = T.breakOn ";" prefix
+  style <- T.stripPrefix ";" styleSep
+  pure (field, style, value)
+
+
+isHiddenSummaryEl :: Text -> Text -> Bool
+isHiddenSummaryEl field style =
+  field == "attributes" || "text-textWeak" `T.isPrefixOf` style || "text-weak" `T.isPrefixOf` style
+
+
 -- | Render summary items from `field;style⇒value` format into ANSI-colored text.
+-- Values are 'escapeControls'-ed before the renderer adds its own SGR.
+--
+-- >>> renderSummaryItems ["body;badge-neutral⇒\ESC[2Jgone\a"]
+-- "\ESC[2m\\ESC[2Jgone\\a\ESC[0m"
 --
 -- >>> renderSummaryItems ["kind;badge-neutral⇒internal", "span_name;badge-neutral⇒runBg"]
 -- "\ESC[2minternal\ESC[0m \ESC[2mrunBg\ESC[0m"
 -- >>> renderSummaryItems ["status;badge-2xx⇒200", "method;badge-GET⇒GET"]
 -- "\ESC[32m200\ESC[0m \ESC[32mGET\ESC[0m"
+-- >>> renderSummaryItems ["sql;badge-neutral⇒SELECT 1; SELECT 2"]
+-- "\ESC[2mSELECT 1; SELECT 2\ESC[0m"
 -- >>> renderSummaryItems ["attributes;text-textWeak⇒{\"foo\":1}"]
 -- ""
 -- >>> renderSummaryItems ["plain text without separator"]
@@ -47,15 +89,11 @@ padRight n t = t <> T.replicate (max 0 (n - T.length t)) " "
 renderSummaryItems :: [Text] -> Text
 renderSummaryItems = T.intercalate " " . mapMaybe renderItem
   where
-    renderItem item = case T.splitOn ";" item of
-      [field, rest] -> case T.splitOn "⇒" rest of
-        [style, value]
-          | field == "attributes" -> Nothing
-          | "text-textWeak" `T.isPrefixOf` style -> Nothing
-          | "text-weak" `T.isPrefixOf` style -> Nothing
-          | otherwise -> Just $ applyAnsi (stripRight style) value
-        _ -> Just item
-      _ -> Just item
+    renderItem item = case parseSummaryEl item of
+      Just (field, style, value)
+        | isHiddenSummaryEl field style -> Nothing
+        | otherwise -> Just $ applyAnsi (stripRight style) (escapeControls value)
+      Nothing -> Just $ escapeControls item
     stripRight s = fromMaybe s $ T.stripPrefix "right-" s
     applyAnsi style val = case styleToAnsi style of
       "" -> val
@@ -169,7 +207,7 @@ extractColIdxMap = \case
 -- >>> renderSummaryCell "not json"
 -- "not json"
 renderSummaryCell :: Text -> Text
-renderSummaryCell cell = either (const cell) renderSummaryItems (AE.eitherDecode @[Text] (encodeUtf8 cell))
+renderSummaryCell cell = either (const $ escapeControls cell) renderSummaryItems (AE.eitherDecode @[Text] (encodeUtf8 cell))
 
 
 -- | Like 'extractRows' but preserves the original JSON values (numbers stay
@@ -193,6 +231,8 @@ extractRawRows = withArray $ map extractRow . V.toList
 --
 -- >>> cleanSummaryValue (AE.Array (V.fromList [AE.String "method;badge-GET⇒GET", AE.String "attributes;text-textWeak⇒{}"]))
 -- Array [String "GET"]
+-- >>> cleanSummaryValue (AE.Array (V.fromList [AE.String "sql;badge-neutral⇒SELECT 1; SELECT 2"]))
+-- Array [String "SELECT 1; SELECT 2"]
 -- >>> cleanSummaryValue (AE.String "plain")
 -- String "plain"
 cleanSummaryValue :: AE.Value -> AE.Value
@@ -200,15 +240,11 @@ cleanSummaryValue (AE.Array arr) = AE.Array $ V.fromList $ mapMaybe clean (V.toL
   where
     clean (AE.String s) = AE.String . T.strip <$> stripMarkup s
     clean v = Just v
-    stripMarkup item = case T.splitOn ";" item of
-      [field, rest] -> case T.splitOn "⇒" rest of
-        [style, value]
-          | field == "attributes" -> Nothing
-          | "text-textWeak" `T.isPrefixOf` style -> Nothing
-          | "text-weak" `T.isPrefixOf` style -> Nothing
-          | otherwise -> Just value
-        _ -> Just item
-      _ -> Just item
+    stripMarkup item = case parseSummaryEl item of
+      Just (field, style, value)
+        | isHiddenSummaryEl field style -> Nothing
+        | otherwise -> Just value
+      Nothing -> Just item
 cleanSummaryValue v = v
 
 
