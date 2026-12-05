@@ -206,6 +206,9 @@ data Tab = Tab
   , icon :: Maybe Text
   , variables :: Maybe [Text]
   , requires :: Maybe Text -- Required variable name for tab to be active
+  , shownWhen :: Maybe Text
+  -- ^ A detail tab (one person, one endpoint): kept out of the strip until this variable is set,
+  -- then titled with the picked value's label instead of its name.
   , widgets :: [Widget.Widget]
   , link :: Maybe Text
   -- ^ A tab that leaves the dashboard for another page of the app (@{{project_id}}@ is filled in), so a

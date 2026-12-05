@@ -110,6 +110,9 @@ spec = around withTestResources $ describe "Product analytics" do
     overview [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf prompt)
     -- One missing step names only that one.
     overview [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
+    -- A person's profile is a detail of People: it joins the tab strip only once someone is picked.
+    overview [] >>= (`shouldNotSatisfy` T.isInfixOf "/tab/profile")
+    overview [("var-person", Just "u1")] >>= (`shouldSatisfy` T.isInfixOf "/tab/profile")
     -- Pickers don't re-render the page: the panel asks /widget again, which runs it once all are set.
     let waiting = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"{{var-step1}}\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
         widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)

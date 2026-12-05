@@ -125,7 +125,7 @@ tabs:
           - { field: user_id, title: With user.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
           - { field: session_id, title: With session.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
 
-  - name: Persons
+  - name: People
     icon: users
     variables: []
     widgets:
@@ -198,7 +198,7 @@ tabs:
         on_row_click:
           set_variable: person
           value: '{{row.person}}'
-          navigate_to_tab: 'Person'
+          navigate_to_tab: 'Profile'
         sql: |
           SELECT attributes___user___id AS person,
                  COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id) AS name,
@@ -229,10 +229,11 @@ tabs:
           - { field: entry_page, title: Entry page, description: Their first page in this range }
           - { field: last_page, title: Last page }
 
-  - name: Person
+  - name: Profile
     icon: user
     variables: [person]
     requires: person
+    shown_when: person
     widgets:
       - type: group
         title: '{{var-person}}'

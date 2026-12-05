@@ -485,7 +485,7 @@ dashboardPage_ pid dashId dash dashVM allParams = do
 
   when (isJust dash.variables || isJust dash.tabs) $ div_ [class_ "flex bg-bgRaised backdrop-blur-xs max-md:px-2 px-4 py-1 max-md:py-0.5 gap-4 max-md:gap-2 items-center flex-wrap md:flex-nowrap sticky top-0 z-10"] do
     -- Tabs section (on the left) - now using htmx for lazy loading
-    whenJust dash.tabs \tabs -> dashboardTabStrip_ pid dashId activeTabIdx tabs allParams []
+    whenJust dash.tabs \tabs -> dashboardTabStrip_ pid dashId activeTabIdx (fold dash.variables) tabs allParams []
 
     -- Views + variables, pushed to the right (variables collapsible on mobile)
     unless (null $ fold dash.variables) $ dashboardViews_ pid dashId dash dashVM allParams []
@@ -2807,7 +2807,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
       let paramsWithTab = (activeTabSlugKey, Just tabSlug) : allParamsWithConstants
       let page = PageCtx bwconf $ DashboardGet pid dashId dash'' dashVM paramsWithTab
           fragment = do
-            dashboardTabStrip_ pid dashId activeTabIdx (fold dash''.tabs) paramsWithTab [hxSwapOob_ "outerMorph"]
+            dashboardTabStrip_ pid dashId activeTabIdx (fold dash''.variables) (fold dash''.tabs) paramsWithTab [hxSwapOob_ "outerMorph"]
             whenJust dash''.variables \_ -> dashboardVariables_ pid dashId (Dashboards.variablesForTab dash'' (snd <$> activeTabInfo)) [hxSwapOob_ "true"]
             unless (null $ fold dash''.variables) $ dashboardViews_ pid dashId dash'' dashVM paramsWithTab [hxSwapOob_ "true"]
             div_ [class_ "dashboard-tabs-container", id_ "dashboard-tabs-content", data_ "constants" $ constantsJson paramsWithTab]
@@ -2831,8 +2831,8 @@ dashboardScopedParams environment params = [("environment", environment)] <> fil
 -- | The tab strip is rendered both in the full page and as an OOB replacement in a
 -- partial navigation response.  Its URL is always the canonical document URL; htmx
 -- merely asks for the shared fragment contract and preserves browser history/preload.
-dashboardTabStrip_ :: Projects.ProjectId -> Dashboards.DashboardId -> Int -> [Dashboards.Tab] -> [(Text, Maybe Text)] -> [Attribute] -> Html ()
-dashboardTabStrip_ pid dashId activeTabIdx tabs params extraAttrs =
+dashboardTabStrip_ :: Projects.ProjectId -> Dashboards.DashboardId -> Int -> [Dashboards.Variable] -> [Dashboards.Tab] -> [(Text, Maybe Text)] -> [Attribute] -> Html ()
+dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
   div_
     ( [ role_ "tablist"
       , class_ "tabs tabs-box tabs-outline flex-nowrap overflow-x-auto scrollbar-none min-w-0 max-md:[mask-image:linear-gradient(to_right,black_85%,transparent)]"
@@ -2841,7 +2841,7 @@ dashboardTabStrip_ pid dashId activeTabIdx tabs params extraAttrs =
       ]
         <> extraAttrs
     )
-    $ forM_ (zip [0 ..] tabs) \(idx, tab) -> case tab.link of
+    $ forM_ [(idx, tab) | (idx, tab) <- zip [0 ..] tabs, idx == activeTabIdx || all (isJust . picked) tab.shownWhen] \(idx, tab) -> case tab.link of
       Just link -> a_ [href_ $ T.replace "{{project_id}}" pid.toText link, class_ "tab flex items-center gap-2 whitespace-nowrap text-textWeak"] do
         whenJust tab.icon \icon -> faSprite_ icon "regular" "w-4 h-4"
         toHtml tab.name
@@ -2859,9 +2859,13 @@ dashboardTabStrip_ pid dashId activeTabIdx tabs params extraAttrs =
             -- The icon becomes the spinner in place, so the strip doesn't reflow mid-swap.
             whenJust tab.icon \icon -> faSprite_ icon "regular" "w-4 h-4 group-[.htmx-request]/tab:hidden"
             span_ [class_ "hidden group-[.htmx-request]/tab:inline-flex", role_ "status", Aria.label_ "Loading"] reloadSpinner_
-            toHtml tab.name
+            let title = fromMaybe tab.name $ labelOf =<< tab.shownWhen
+            span_ [class_ "max-w-64 truncate", title_ title] $ toHtml title
   where
     tabParams = filter (\(k, _) -> k `notElem` [activeTabSlugKey, "expand"]) params
+    picked k = nonEmptyT $ join $ lookup ("var-" <> k) params
+    -- The picked value's option label (a person's name, not their id), else the value itself.
+    labelOf k = picked k <&> \v -> fromMaybe v $ find ((== k) . (.key)) vars >>= (.options) >>= find ((== Just v) . (!!? 0)) >>= (!!? 1)
 
 
 -- | A dashboard (or tab) canvas: its widgets on a grid, or an "Add a widget" tile when empty.
