@@ -12,16 +12,12 @@ module Pkg.Metrics (
   gitWebhookRejections,
   reviewFailures,
   proofOutcomes,
-  reviewAsks,
-  reviewsFinished,
-  reviewBacklog,
   gitSyncHist,
   workspacePrepareHist,
   bump,
   recordMs,
   timed,
   count,
-  gauge,
 
   -- * Live Tail
   liveTailEvaluated,
@@ -87,7 +83,6 @@ import OpenTelemetry.Attributes (Attribute, Attributes, emptyAttributes, unsafeA
 import OpenTelemetry.Metric.Core (
   AdvisoryParameters (..),
   Counter (..),
-  Gauge (..),
   Histogram (..),
   Meter (..),
   defaultAdvisoryParameters,
@@ -187,29 +182,6 @@ proofOutcomes =
 {-# NOINLINE proofOutcomes #-}
 
 
--- | "@monoscope" ask comments, by @command@ and @reception@ (run_queued, joined_run,
--- not_reviewable, no_write_access).
-reviewAsks :: Counter Int64
-reviewAsks = mkCounter "monoscope.impact_review.asks" Nothing
-{-# NOINLINE reviewAsks #-}
-
-
--- | Reviews that ended for good, by @kind@ (auto, ask, setup), @outcome@ (published, superseded,
--- stopped, refused, withdrawn) and @cause@ ('Pkg.ImpactReview.failureCause'). Retried failures
--- are 'reviewFailures' only; the per-repository detail is on the "Production impact review finished" log.
-reviewsFinished :: Counter Int64
-reviewsFinished = mkCounter "monoscope.impact_review.finished" Nothing
-{-# NOINLINE reviewsFinished #-}
-
-
--- | System-wide review backlog read from Postgres each minute, by @signal@
--- ('Models.Projects.ImpactReviews.reviewBacklog'). Every node with job fibers records the same
--- values, so read it with last or max, never sum.
-reviewBacklog :: Gauge Int64
-reviewBacklog = unsafePerformIO $ meterCreateGaugeInt64 monoscopeMeter "monoscope.impact_review.backlog" Nothing Nothing defaultAdvisoryParameters
-{-# NOINLINE reviewBacklog #-}
-
-
 -- | Wall-time of one dashboard sync pull, by @host@.
 gitSyncHist :: Histogram
 gitSyncHist =
@@ -225,10 +197,6 @@ workspacePrepareHist =
   unsafePerformIO
     $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.workspace.prepare.duration" (Just "ms") Nothing defaultAdvisoryParameters
 {-# NOINLINE workspacePrepareHist #-}
-
-
-gauge :: MonadIO m => Gauge Int64 -> Int64 -> [(Text, Attribute)] -> m ()
-gauge g v attrs = liftIO $ gaugeRecord g v (toAttrs attrs)
 
 
 -- | Add one to a counter. Attributes must be bounded-cardinality; see 'gitApiErrors'.

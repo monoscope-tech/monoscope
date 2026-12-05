@@ -11,9 +11,9 @@ time_range:
 # Offered only to projects that ingest Monoscope's own review metrics (our own project).
 discovery_metrics:
   - 'monoscope.impact_review.'
-# Backlog gauges come from Postgres each minute on every node with job fibers (Pkg.Metrics.reviewBacklog),
-# so they read last/max, never sum. Counters are cumulative: read them with increase().
-# Per-repository tables read the "Production impact review finished" log line (attributes.data.*).
+# monoscope.impact_review.backlog and .problem come from the internal collector's sqlquery/reviews receiver
+# (static/public/internal-otelcol.yml), which reads the review tables each minute. Counters are cumulative:
+# read them with increase().
 
 widgets: []
 
@@ -96,21 +96,6 @@ tabs:
         layout: { w: 6, h: 4 }
 
       - type: timeseries
-        title: Reviews finished by outcome
-        description: Reviews that ended for good. Published answered the pull request; stopped, refused and withdrawn did not.
-        query: metrics | where metric_name == "monoscope.impact_review.finished" | summarize increase(value) by bin_auto(timestamp), attributes.outcome
-        layout: { w: 6, h: 4 }
-      - type: timeseries
-        title: Stopped reviews by cause
-        query: metrics | where metric_name == "monoscope.impact_review.finished" and attributes.outcome in ("stopped", "refused", "withdrawn") | summarize increase(value) by bin_auto(timestamp), attributes.cause
-        layout: { w: 6, h: 4 }
-
-      - type: timeseries
-        title: Asks by reception
-        description: How each @monoscope ask was taken. joined_run waits for the running review and reruns after it; not_reviewable and no_write_access are not answered.
-        query: metrics | where metric_name == "monoscope.impact_review.asks" | summarize increase(value) by bin_auto(timestamp), attributes.reception
-        layout: { w: 6, h: 4 }
-      - type: timeseries
         title: Retried review failures by cause
         description: Every failed attempt, including ones a retry recovered.
         query: metrics | where metric_name == "monoscope.review.failures" | summarize increase(value) by bin_auto(timestamp), attributes.cause
@@ -128,61 +113,50 @@ tabs:
         layout: { w: 6, h: 4 }
 
       - type: table
-        title: Repositories whose reviews ended without a reply
-        description: Per customer repository, reviews in this window that stopped, were refused or were withdrawn, with the latest cause.
+        title: Reviews that need a person
+        description: Reviews on a pull request's current head that stopped without a reply, have been queued over 30 minutes, or are marked reviewing with no live worker — across every customer repository, as of the last 5 minutes.
         layout: { w: 12, h: 5 }
         columns:
           - field: repository
             title: Repository
-          - field: project_id
-            title: Project
-          - field: ended
-            title: Ended without reply
+          - field: pull_request
+            title: PR
+          - field: state
+            title: State
+          - field: kind
+            title: Kind
+          - field: waiting_minutes
+            title: Minutes
             column_type: number
             progress: column_percent
             progress_variant: error
-          - field: published
-            title: Published
-            column_type: number
-          - field: last_cause
-            title: Latest cause
-          - field: last_at
-            title: Latest
+          - field: project_id
+            title: Project
         sql: |
-          SELECT attributes->'data'->>'repository' AS repository, MIN(attributes->'data'->>'project_id') AS project_id,
-            SUM(CASE WHEN attributes->'data'->>'outcome' IN ('stopped', 'refused', 'withdrawn') THEN 1 ELSE 0 END) AS ended,
-            SUM(CASE WHEN attributes->'data'->>'outcome' = 'published' THEN 1 ELSE 0 END) AS published,
-            MAX(attributes->'data'->>'cause') AS last_cause, MAX(timestamp)::text AS last_at
-          FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"Production impact review finished"' {{time_filter}}
-          GROUP BY attributes->'data'->>'repository'
-          HAVING SUM(CASE WHEN attributes->'data'->>'outcome' IN ('stopped', 'refused', 'withdrawn') THEN 1 ELSE 0 END) > 0
-          ORDER BY ended DESC
+          SELECT attributes->>'repository' AS repository, attributes->>'pull_request' AS pull_request, attributes->>'state' AS state,
+            attributes->>'kind' AS kind, attributes->>'project_id' AS project_id, ROUND(MAX(value) / 60) AS waiting_minutes
+          FROM otel_metrics
+          WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.impact_review.problem' AND timestamp > now() - interval '5 minutes'
+          GROUP BY 1, 2, 3, 4, 5
+          ORDER BY waiting_minutes DESC
           LIMIT 50
 
       - type: table
-        title: Time to answer by kind
-        description: Seconds from a run's creation to its published review. A rerun for a later ask counts from the run's creation, so ask times read high.
+        title: Asks by reception
+        description: How each @monoscope ask was taken in this window, from the app's "PR review ask received" log. JoinedRun waits for the running review and reruns after it; NotReviewable is not answered.
         layout: { w: 12, h: 3 }
         columns:
-          - field: kind
-            title: Kind
-          - field: published
-            title: Published
-            column_type: number
-          - field: avg_minutes
-            title: Avg minutes
-            column_type: number
-          - field: max_minutes
-            title: Max minutes
+          - field: command
+            title: Command
+          - field: reception
+            title: Reception
+          - field: asks
+            title: Asks
             column_type: number
             progress: column_percent
         sql: |
-          SELECT attributes->'data'->>'kind' AS kind, COUNT(*) AS published,
-            ROUND(AVG((attributes->'data'->>'since_created_seconds')::double precision) / 60) AS avg_minutes,
-            ROUND(MAX((attributes->'data'->>'since_created_seconds')::double precision) / 60) AS max_minutes
+          SELECT attributes->'data'->'data'->>3 AS command, attributes->'data'->'data'->>4 AS reception, COUNT(*) AS asks
           FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"Production impact review finished"'
-            AND attributes->'data'->>'outcome' = 'published' {{time_filter}}
-          GROUP BY attributes->'data'->>'kind'
-          ORDER BY published DESC
+          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"PR review ask received"' {{time_filter}}
+          GROUP BY 1, 2
+          ORDER BY asks DESC

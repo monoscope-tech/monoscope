@@ -29,8 +29,7 @@ import Data.Map.Strict qualified as Map
 import Data.OpenApi.Schema.Validation qualified as Schema
 import Data.Scientific (toRealFloat)
 import Data.Text qualified as T
-import Data.Text.Display qualified as Display
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime, nominalDay)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID.V5 qualified as UUID5
@@ -491,9 +490,8 @@ requestReview request = runErrorNoCallStack @Text do
           Just run -> do
             orThrow =<< redrawReview conn ref{Git.ref = run.revision} run
             acknowledge "+1"
-      asked reception = Metrics.bump Metrics.reviewAsks [("command", OA.toAttribute $ Display.display request.ask.command), ("reception", OA.toAttribute reception)]
   if not writer
-    then asked "no_write_access" >> Log.logInfo "Ignoring a PR review ask from someone without write access" (request.owner, request.repo, request.number)
+    then Log.logInfo "Ignoring a PR review ask from someone without write access" (request.owner, request.repo, request.number)
     else case request.ask.command of
       Reviews.Dismiss -> dismissal (Just request.ask.login)
       Reviews.Restore -> dismissal Nothing
@@ -502,7 +500,6 @@ requestReview request = runErrorNoCallStack @Text do
         reception <- Reviews.receiveEvent (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
         -- A queued review takes the ask over; one already running reruns for it when it finishes.
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
-        asked $ Display.display reception
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
         when (reception /= Reviews.NotReviewable) $ acknowledge "eyes"
   where
@@ -758,7 +755,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                               -- publication is left); without one it could only end "Saved progress was lost" and hide this failure.
                               published <- isJust . (>>= (.result)) <$> Reviews.getRun run.id
                               resumable <- (published ||) . isRight <$> runErrorNoCallStack @ReviewFailure (requireRetainedSession run.projectId (Usage.Review run.id) . join . rightToMaybe =<< Agent.readSessionContext (Agent.ReviewSubject run.id) context.rootId)
-                              if retries && (isJust run.result || execution.chainAttempt < 3 && resumable) then throwIO $ ReviewFailure message else finished run "stopped" (failureCause detail) >> stopProgress run message
+                              if retries && (isJust run.result || execution.chainAttempt < 3 && resumable) then throwIO $ ReviewFailure message else stopProgress run message
                     case outcome of
                       Left err
                         | Just (AI.AgentAwaitingReview identifier deadline) <- fromException err -> Jobs.deferOperationReview run.projectId identifier deadline
@@ -770,19 +767,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       Right (Just (Left (ReviewPublicationRefused reason))) -> whenM (Reviews.ownsRun lease) do
                         finish $ Issues.CancelledResult $ Just reason
                         Reviews.recordFailure lease reason
-                        finished run "refused" "publication_refused"
                         stopProgress run reason
                       Right (Just (Right ())) -> do
                         current <- Reviews.getRun run.id
                         case current of
                           -- Closing the routine run needs the run completed, so a joined ask requeues it afterwards.
-                          Just completed | completed.state == Reviews.Completed -> do
-                            completeReview completed{Reviews.request = run.request} execution.id execution.startedAt
-                            finished run "published" "none"
-                            Reviews.queueJoinedAsk run
+                          Just completed | completed.state == Reviews.Completed -> completeReview completed{Reviews.request = run.request} execution.id execution.startedAt >> Reviews.queueJoinedAsk run
                           _ -> whenM (Reviews.ownsRun lease) do
                             finish $ Issues.CancelledResult $ Just "The PR changed or review authorization was withdrawn before publication."
-                            finished run "withdrawn" "pr_changed"
                             stopProgress run "The pull request changed or review authorization was withdrawn before publication."
     -- Also ends a routine run still marked running: its worker died, and only this job would close it.
     retire :: Reviews.ReviewRun -> ATBackgroundCtx ()
@@ -790,21 +782,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       whenJustM (Issues.getEventRun run.projectId $ Issues.PullRequestReview run.id) \execution -> when (execution.status == Issues.RunRunning) do
         context <- AI.requireRunContext run.projectId $ Issues.FinalReviewClaim run.id execution.id execution.startedAt
         void $ Issues.completeRun context $ Issues.CancelledResult $ Just "A newer commit or the pull request closing replaced this review."
-      whenJustM (Reviews.getRun run.id) \latest -> do
-        let newCommit = latest.latestRevision /= run.revision
-        finished run "superseded" $ bool "closed" "new_commit" newCommit
+      whenJustM (Reviews.getRun run.id) \latest ->
         stopProgress run
-          $ if newCommit
+          $ if latest.latestRevision /= run.revision
             then "A newer commit, " <> T.take 8 latest.latestRevision <> ", replaced this review before its proofs finished."
             else "The pull request was closed, merged or moved out of review before the proofs finished."
-    -- A review that ended for good: a bounded count for the dashboard, and a log line naming its repository.
-    finished :: Reviews.ReviewRun -> Text -> Text -> ATBackgroundCtx ()
-    finished run outcome cause = do
-      now <- Time.currentTime
-      let kind = maybe "auto" (\a -> bool "ask" "setup" (a.command == Reviews.Setup)) run.request :: Text
-      Metrics.bump Metrics.reviewsFinished [("kind", OA.toAttribute kind), ("outcome", OA.toAttribute outcome), ("cause", OA.toAttribute cause)]
-      Log.logInfo "Production impact review finished"
-        $ AE.object ["kind" AE..= kind, "outcome" AE..= outcome, "cause" AE..= cause, "project_id" AE..= run.projectId, "repository" AE..= (run.owner <> "/" <> run.repo), "pull_request" AE..= run.number, "run_id" AE..= run.id, "since_created_seconds" AE..= (round (diffUTCTime now run.createdAt) :: Int)]
     -- A review that stops for good says so in its progress comment instead of leaving it running.
     stopProgress :: Reviews.ReviewRun -> Text -> ATBackgroundCtx ()
     stopProgress run reason = unless (Reviews.setupOnly run) $ whenJustM (Reviews.progressComment run) \cid -> whenRightM_ (reviewConnection (runRepository run)) \(_, _, _, conn) -> do
