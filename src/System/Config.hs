@@ -79,6 +79,8 @@ data EnvConfig = EnvConfig
   -- ^ One OTLP/gRPC listener per address. An IPv6 listener accepts only IPv6, so dual-stack is @0.0.0.0,::@.
   , httpHost :: Text
   -- ^ Warp host preference: @*4@ IPv4 (default), @*6@ dual-stack, @!6@ IPv6 only, or one address.
+  , trustedProxyCidrs :: [IP.IPRange]
+  -- ^ Peers whose @X-Real-IP@ names the client: the reverse proxy in front of the app. Loopback by default.
   , migrationsDir :: Text -- "MIGRATIONS_DIR"
   , chartCliPath :: Maybe Text -- "CHART_CLI_PATH"; unset means ./chart-cli. Local CI points it inside its container so its Linux build never replaces the host binary.
   , auth0ClientId :: Text
@@ -363,6 +365,7 @@ instance DefConfig EnvConfig where
         lsWebhookSigEnforce = True
       , grpcHosts = ["0.0.0.0"]
       , httpHost = "*4"
+      , trustedProxyCidrs = mapMaybe (readMaybe . toString @Text) ["127.0.0.0/8", "::1/128"]
       , environment = Prod
       , telemetryEndpoint = "https://app.monoscope.tech/telemetry/v1/report"
       , migrationsDir = "./static/migrations/"
@@ -437,6 +440,11 @@ instance Var [Projects.ProjectId] where
 instance Var [Text] where
   fromVar = Just . T.splitOn "," . toText
   toVar = toString . T.intercalate ","
+
+
+instance Var [IP.IPRange] where
+  fromVar = traverse (readMaybe . toString) . filter (not . T.null) . map T.strip . T.splitOn "," . toText
+  toVar = toString . T.intercalate "," . map show
 
 
 newtype AIPrice = AIPrice {aiPriceMicrousd :: Int}

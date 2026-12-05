@@ -121,7 +121,7 @@ spec = around withTestResources do
     -- approved in one click; the approver now types the code shown in their own terminal.
     -- deviceApproval_showsRequester: typing a phished code gave no hint the request was a stranger's,
     -- so the code records the requesting IP and agent, shown (escaped) before the approver confirms.
-    issuedResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.requestHeaders = [("X-Real-IP", "203.0.113.9"), ("User-Agent", "monoscope-cli/<b>1</b>")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+    issuedResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.remoteHost = SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)), Wai.requestHeaders = [("X-Real-IP", "203.0.113.9"), ("User-Agent", "monoscope-cli/<b>1</b>")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
     issued <- either fail pure $ AE.eitherDecode @Auth.DeviceCodeResponse issuedResp.simpleBody
     issued.userCode `shouldNotSatisfy` (`T.isInfixOf` issued.verificationUri)
     shown <- renderT <$> call tr (Auth.deviceApproveH (Just $ Auth.DeviceCodeForm (T.toLower issued.userCode) Nothing))
@@ -129,11 +129,13 @@ spec = around withTestResources do
     shown `shouldNotSatisfy` T.isInfixOf "<b>1</b>"
     dbOne @_ @Bool tr [sql| SELECT session_id IS NULL FROM users.device_auth_codes WHERE user_code = ? |] (Only issued.userCode) `shouldReturn` True
     -- deviceRequester_spoofedRealIp_showsPeer: a client-sent X-Real-IP was shown as the requester, so a
-    -- phisher could display the victim's own IP. Only a proxy on an internal address is believed.
-    spoofResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.remoteHost = SockAddrInet 0 (tupleToHostAddress (198, 51, 100, 1)), Wai.requestHeaders = [("X-Real-IP", "203.0.113.77")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
-    spoofed <- either fail pure $ AE.eitherDecode @Auth.DeviceCodeResponse spoofResp.simpleBody
-    spoofShown <- renderT <$> call tr (Auth.deviceApproveH (Just $ Auth.DeviceCodeForm spoofed.userCode Nothing))
-    (T.isInfixOf "198.51.100.1" spoofShown, T.isInfixOf "203.0.113.77" spoofShown) `shouldBe` (True, False)
+    -- phisher could display the victim's own IP. Only a configured proxy (TRUSTED_PROXY_CIDRS) is believed:
+    -- device/requester-ip-from-client-x-real-ip, any internal peer (a Docker bridge, a VPN) used to be.
+    for_ @[] [((198, 51, 100, 1), "198.51.100.1" :: Text), ((172, 17, 0, 1), "172.17.0.1")] \(peer, peerText) -> do
+      spoofResp <- WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = "POST", Wai.remoteHost = SockAddrInet 0 (tupleToHostAddress peer), Wai.requestHeaders = [("X-Real-IP", "203.0.113.77")]} "/api/device/code")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+      spoofed <- either fail pure $ AE.eitherDecode @Auth.DeviceCodeResponse spoofResp.simpleBody
+      spoofShown <- renderT <$> call tr (Auth.deviceApproveH (Just $ Auth.DeviceCodeForm spoofed.userCode Nothing))
+      (T.isInfixOf peerText spoofShown, T.isInfixOf "203.0.113.77" spoofShown) `shouldBe` (True, False)
 
     -- Device token is single-use: an approved code redeems once, a replay is refused, and a
     -- pending (unapproved) poll must not consume the row.

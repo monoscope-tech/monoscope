@@ -33,6 +33,7 @@ module Models.Projects.Projects (
   selectProjectsForUser,
   restrictedFreeProjectTitles,
   getProjectsByPhoneNumber,
+  linkPhoneNumber,
   activeProjects,
   activeNonOnboardingProjectIds,
   recentlyActiveProjectIds,
@@ -83,6 +84,8 @@ module Models.Projects.Projects (
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
   setRequireBoundPubsub,
+  markPubsubUnkeyed,
+  requireKeyOfQuietPubsub,
   QueryLibItemId,
   QueryLibType (..),
   QueryLibItem (..),
@@ -660,6 +663,24 @@ setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
 
 
+-- | Note that these projects just accepted Pub/Sub messages without their key, which holds off
+-- 'requireKeyOfQuietPubsub'. Every legacy batch calls it, so a fresh row is neither rewritten nor locked.
+markPubsubUnkeyed :: DB es => [ProjectId] -> Eff es ()
+markPubsubUnkeyed pids =
+  EHasql.interpExecute_
+    [HI.sql| WITH stale AS (UPDATE projects.pubsub_unkeyed SET seen_at = now() WHERE project_id = ANY(#{V.fromList pids}) AND seen_at < now() - interval '1 hour')
+             INSERT INTO projects.pubsub_unkeyed (project_id, seen_at) SELECT p, now() FROM unnest(#{V.fromList pids}) p ON CONFLICT DO NOTHING |]
+
+
+-- | Projects that predate the key requirement and sent no unkeyed Pub/Sub message for 30 days now
+-- require their key. An admin may opt out again; a project that resumes unkeyed traffic keeps it.
+requireKeyOfQuietPubsub :: DB es => Eff es Int64
+requireKeyOfQuietPubsub =
+  EHasql.interpExecute
+    [HI.sql| WITH quiet AS (DELETE FROM projects.pubsub_unkeyed WHERE seen_at < now() - interval '30 days' RETURNING project_id)
+             UPDATE projects.projects p SET require_bound_pubsub = TRUE FROM quiet WHERE p.id = quiet.project_id AND NOT p.require_bound_pubsub |]
+
+
 setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
 setRequireBoundPubsub pid required =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
@@ -736,14 +757,30 @@ updateSubItemIdBySubId :: DB es => Text -> Text -> Eff es Int64
 updateSubItemIdBySubId newItemId subId = EHasql.interpExecute [HI.sql| update projects.projects set first_sub_item_id=#{newItemId} where sub_id=#{subId}|]
 
 
--- | Every live project listing @number@: numbers are unverified, so one claimed by several is ambiguous.
+-- | The live project @number@ linked ('linkPhoneNumber') while that project still lists it, else every
+-- live project listing it: listings are unverified, so one claimed by several is ambiguous.
 getProjectsByPhoneNumber :: DB es => Text -> Eff es [Project]
 getProjectsByPhoneNumber number =
   EHasql.interp
-    [HI.sql| SELECT p.* FROM projects.projects p
-             JOIN projects.teams t ON t.project_id = p.id
-             WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
-               AND #{number} = ANY(t.phone_numbers) |]
+    [HI.sql| WITH claims AS (
+               SELECT p.* FROM projects.projects p
+               JOIN projects.teams t ON t.project_id = p.id
+               WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
+                 AND #{number} = ANY(t.phone_numbers))
+             SELECT c.* FROM claims c LEFT JOIN projects.whatsapp_links l ON l.phone_number = #{number}
+             WHERE c.id = l.project_id OR NOT EXISTS (SELECT 1 FROM claims WHERE id = l.project_id) |]
+
+
+-- | Route @number@ to a project listing it. Only the number's owner may call this: the sender of a
+-- Twilio-signed message, never a project editor.
+linkPhoneNumber :: DB es => Text -> ProjectId -> Eff es Bool
+linkPhoneNumber number pid =
+  (> 0)
+    <$> EHasql.interpExecute
+      [HI.sql| INSERT INTO projects.whatsapp_links (phone_number, project_id)
+               SELECT #{number}, t.project_id FROM projects.teams t
+               WHERE t.project_id = #{pid} AND t.is_everyone AND t.deleted_at IS NULL AND #{number} = ANY(t.phone_numbers)
+               ON CONFLICT (phone_number) DO UPDATE SET project_id = EXCLUDED.project_id, linked_at = now() |]
 
 
 activeProjects :: DB es => Eff es [Project]
