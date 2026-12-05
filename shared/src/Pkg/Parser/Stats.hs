@@ -547,7 +547,7 @@ data Sources = SSpans | SMetrics
 -- >>> map (fmap (fmap display . (\case [Search (Cmp _ s _)] -> Just s; _ -> Nothing)) . metrics) ["attributes.db.namespace == \"x\"", "attributes.db.system.name == \"x\"", "resource.host.name == \"x\""]
 -- [Right (Just "variant_to_json(attributes)->'db'->>'namespace'"),Right (Just "attributes___db___system___name"),Right (Just "resource___host___name")]
 rewriteSectionsForSource :: Maybe Sources -> [Section] -> [Section]
-rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) arrays
+rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) (const pass) arrays
   where
     arrays = \case
       Cmp Eq (Subject _ col [ArrayWildcard ""]) (Str v) | S.member col arrayColumns -> ArrayHas col v
@@ -562,13 +562,13 @@ rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) ar
       Nothing -> id
 
 
--- | Effectful walk over every Subject reachable from a Section list, with a pure bottom-up
--- Expr rewrite applied to each rebuilt predicate; 'rewriteSectionsForSource' (rewrite)
--- and 'collectSubjects' (gather) are both derived from this single traversal. Hand-rolled because generic-lens 'types' overflows
+-- | Effectful walk over every Subject reachable from a Section list, visiting each Values node
+-- with @visit@ and applying a pure bottom-up Expr rewrite to each rebuilt predicate;
+-- 'rewriteSectionsForSource' (rewrite) and 'collectSubjects' (gather) are both derived from this single traversal. Hand-rolled because generic-lens 'types' overflows
 -- GHC's reduction depth on this AST (Values/Expr mutual recursion). Any new
 -- Subject-bearing constructor needs its case added here.
-traverseAst :: forall m. Applicative m => (Subject -> m Subject) -> (Expr -> Expr) -> [Section] -> m [Section]
-traverseAst f g = traverse goSec
+traverseAst :: forall m. Applicative m => (Subject -> m Subject) -> (Values -> m ()) -> (Expr -> Expr) -> [Section] -> m [Section]
+traverseAst f visit g = traverse goSec
   where
     goSec = \case
       Search e -> Search <$> goE e
@@ -602,11 +602,11 @@ traverseAst f g = traverse goSec
         e@ArrayHas{} -> pure e
         -- Its columns are checked like any subject; the node stays, since it renders its own SQL.
         FreeText t -> FreeText t <$ goE (searchExpr t)
-    goV = \case
+    goV x = (visit x *>) $ case x of
       Field s -> Field <$> f s
       List vs -> List <$> traverse goV vs
       ScalarFunc n args -> ScalarFunc n <$> traverse goV args
-      v -> pure v
+      _ -> pure x
     goSE (SubjectExpr s p) = flip SubjectExpr p <$> f s
     goScalar = \case
       SVal v -> SVal <$> goV v
@@ -655,7 +655,7 @@ traverseAst f g = traverse goSec
 -- >>> fmap collectSubjects (parseQueryToAST "name==\"a\" | summarize count(*) by kind")
 -- Right [Subject "name" "name" [],Subject "*" "*" [],Subject "kind" "kind" []]
 collectSubjects :: [Section] -> [Subject]
-collectSubjects = getConst . traverseAst (\s -> Const [s]) id
+collectSubjects = getConst . traverseAst (\s -> Const [s]) (const pass) id
 
 
 -- | Parse a numeric value (float or int) for percentile values

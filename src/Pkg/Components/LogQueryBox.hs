@@ -17,7 +17,7 @@ import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
 import Pages.Components (dialogField_, filterInputAttr_, floatingDialog_, keyboardActivateAttr_, options_, searchInput_)
 import Pkg.Components.Widget (VizType (..), vizDraws, vizIsChart, vizWidget)
-import Pkg.Parser (parseQueryToAST, resultShape)
+import Pkg.Parser (analysisShapes, parseQueryToAST, resultShape)
 import Pkg.SchemaLearning (FacetData (..), FacetValue (..))
 import Relude
 import Utils (copyToClipboardAttr_, displayTimestamp, faSprite_, formatUTC, onpointerdown_, scriptJson, uiToggle_)
@@ -328,7 +328,7 @@ logQueryBox_ config = do
           -- alerting surface, which is a separate fact from whether a dashboard can hold it.
           -- An analysis tab draws only its own query's rows, so it is offered only for one.
           queryShape = resultShape <$> (rightToMaybe . parseQueryToAST =<< config.query)
-          hiddenHere v = (inWidgetEditor && isNothing (vizWidget v)) || (config.alert && v == VizSessions) || (v `elem` ([VizFunnel, VizRetention, VizSankey] :: [VizType]) && Just v /= config.vizType && not (any (vizDraws v) queryShape))
+          hiddenHere v = (inWidgetEditor && isNothing (vizWidget v)) || (config.alert && v == VizSessions) || (any (vizDraws v) analysisShapes && Just v /= config.vizType && not (any (vizDraws v) queryShape))
           -- Same reason Logs is not the default here: on a dashboard the chart types are
           -- what the reader wants, so they lead the strip and Logs moves to the end. The log
           -- explorer keeps Logs first, where it is the view the page is named after.

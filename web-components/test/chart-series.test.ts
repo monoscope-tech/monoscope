@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { collapseLongTail, createSeriesConfig, heatmapCellQuery, heatmapOptions, updateChartConfiguration, visibleMax } from '../src/widgets';
+import { chartRows, collapseLongTail, createSeriesConfig, heatmapCellQuery, heatmapOptions, updateChartConfiguration, visibleMax } from '../src/widgets';
 
 describe('collapseLongTail', () => {
   test('keeps the eight largest series and preserves the remainder as Other', () => {
@@ -105,5 +105,14 @@ describe('heatmapCellQuery', () => {
       to: '2026-11-08T01:00:30.000Z',
     });
     expect(heatmapCellQuery('summarize count() by bin_auto(timestamp), log_bin(attributes.db.duration)', true, [...cell.slice(0, 8), Infinity]).filter).toBe('attributes.db.duration >= 1000000 and status_code == "ERROR"');
+  });
+});
+
+// Regression: client refetches coerced every cell after the first to Number, so a paths row's
+// source/target and a funnel's step label rendered as NaN once the chart refreshed.
+describe('chartRows', () => {
+  test('keeps text cells as text and numbers as numbers, as the server-rendered dataset does', () => {
+    const data = { data_text: [['1', '/', '/pricing', '105'], ['2', '/pricing', '$exit', '']] };
+    expect(chartRows(data as any)).toEqual([['1', '/', '/pricing', 105], ['2', '/pricing', '$exit', '']]);
   });
 });

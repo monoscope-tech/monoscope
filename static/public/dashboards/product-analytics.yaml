@@ -35,10 +35,14 @@ variables:
     type: query
     sql:
       source: timefusion
+      # The id is the value; the label (name · tenant · email) is what the picker shows and searches.
       statement: |
-        SELECT DISTINCT attributes___user___id FROM otel_logs_and_spans
+        SELECT attributes___user___id,
+               concat_ws(' · ', COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id),
+                         max(variant_to_json(attributes)->'tenant'->>'name'), max(attributes___user___email))
+        FROM otel_logs_and_spans
         WHERE project_id='{{project_id}}' AND attributes___user___id IS NOT NULL {{time_filter}}
-        LIMIT 200
+        GROUP BY attributes___user___id ORDER BY max(timestamp) DESC LIMIT 200
     multi: false
 
 widgets: []
@@ -73,13 +77,15 @@ tabs:
 
       - type: timeseries_line
         title: Daily active users
+        description: People active each day. The number beside the title is the average day, not a total.
         query: isnotempty(attributes.user.id) | summarize dcount(attributes.user.id) by bin(timestamp, 1d)
         unit: users
+        summarize_by: mean
         layout: { w: 7, h: 5 }
 
       - type: top_list
         title: Top pages by users
-        query: isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize dcount(attributes.user.id) by attributes.url.path
+        query: isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.url.path | sort by users desc
         unit: users
         layout: { w: 5, h: 5 }
 
@@ -121,35 +127,112 @@ tabs:
 
   - name: Persons
     icon: users
+    variables: []
     widgets:
+      - type: group
+        title: People in this range
+        layout: { w: 12, h: 4 }
+        children:
+          - type: stat
+            title: People
+            icon: users
+            query: isnotempty(attributes.user.id) | summarize dcount(attributes.user.id)
+            unit: people
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Returning people
+            description: Active on two or more days in this range. Always 0 for ranges shorter than a day.
+            icon: arrows-rotate
+            sql: |
+              SELECT count(*)::float FROM (
+                SELECT attributes___user___id FROM otel_logs_and_spans
+                WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+                GROUP BY 1 HAVING count(DISTINCT date_trunc('day', timestamp)) > 1)
+            unit: people
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Sessions per person
+            icon: clock
+            sql: |
+              SELECT (count(DISTINCT attributes___session___id)::float / NULLIF(count(DISTINCT attributes___user___id), 0))::float
+              FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+            decimals: 1
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: People who hit an error
+            icon: triangle-exclamation
+            sql: |
+              SELECT (100.0 * count(DISTINCT CASE WHEN status_code = 'ERROR' THEN attributes___user___id END) / NULLIF(count(DISTINCT attributes___user___id), 0))::float
+              FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+            unit: '%'
+            decimals: 1
+            series_intent: error
+            layout: { w: 3, h: 2 }
+
+      - type: timeseries
+        title: New and returning people
+        description: People active each day, split by whether that day is the first this range has seen them. A person new before the range starts counts as new on their first day in it.
+        sql: |
+          WITH d AS (
+            SELECT attributes___user___id AS person, time_bucket('1 day', timestamp) AS day FROM otel_logs_and_spans
+            WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL GROUP BY 1, 2),
+          f AS (SELECT person, min(day) AS first_day FROM d GROUP BY 1)
+          SELECT extract(epoch from d.day)::integer, CASE WHEN d.day = f.first_day THEN 'new' ELSE 'returning' END, count(*)::float
+          FROM d JOIN f ON d.person = f.person GROUP BY 1, 2 ORDER BY 1 DESC
+        unit: people
+        hide_value: true
+        hide_subtitle: true
+        layout: { w: 8, h: 4 }
+
+      - type: top_list
+        title: People by tenant
+        description: From the tenant.name attribute. Set it on spans to group people by customer account.
+        query: isnotempty(attributes.user.id) and isnotempty(attributes.tenant.name) | summarize people = dcount(attributes.user.id) by attributes.tenant.name | sort by people desc
+        unit: people
+        layout: { w: 4, h: 4 }
+
       - type: table
         title: People
-        description: Click a person to see their timeline.
+        description: Most recently active first. Click a person to see their sessions, pages and errors. First seen and entry page are within this range.
         layout: { w: 12, h: 10 }
         on_row_click:
           set_variable: person
           value: '{{row.person}}'
           navigate_to_tab: 'Person'
         sql: |
-          SELECT attributes___user___id AS person, count(*)::float AS events,
-                 count(DISTINCT attributes___session___id)::float AS sessions,
+          SELECT attributes___user___id AS person,
+                 COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id) AS name,
+                 max(variant_to_json(attributes)->'tenant'->>'name') AS tenant, max(attributes___user___email) AS email,
+                 (extract(epoch from now() - max(timestamp)) * 1e9)::float AS last_active,
+                 max(timestamp) AS last_seen, min(timestamp) AS first_seen,
+                 count(DISTINCT date_trunc('day', timestamp))::float AS active_days,
+                 count(DISTINCT attributes___session___id)::float AS sessions, count(*)::float AS events,
                  sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::float AS errors,
-                 min(timestamp) AS first_seen, max(timestamp) AS last_seen
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS entry_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS last_page
           FROM otel_logs_and_spans
           WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
           GROUP BY 1 ORDER BY {{table_sort}} LIMIT 500
         default_sort: 'max(timestamp) DESC'
         columns:
-          - { field: person, title: Person, copyable: true }
-          - { field: events, title: Events, column_type: number, sortable: true }
-          - { field: sessions, title: Sessions, column_type: number, sortable: true }
-          - { field: errors, title: Errors, column_type: number, sortable: true, progress_variant: error }
+          - { field: person, title: ID, hidden: true }
+          - { field: name, title: Person, tooltip: '{{row.person}}', description: 'user.full_name, else user.name, else user.id' }
+          - { field: tenant, title: Tenant }
+          - { field: email, title: Email }
+          - { field: last_active, title: Last active, column_type: duration, unit: ns, sortable: true, tooltip: '{{row.last_seen}}', description: Time since their latest event }
+          - { field: last_seen, title: Last seen, hidden: true }
           - { field: first_seen, title: First seen, sortable: true }
-          - { field: last_seen, title: Last seen, sortable: true }
+          - { field: active_days, title: Active days, column_type: number, sortable: true, progress: column_percent }
+          - { field: sessions, title: Sessions, column_type: number, sortable: true }
+          - { field: events, title: Events, column_type: number, sortable: true }
+          - { field: errors, title: Errors, column_type: number, sortable: true, progress_variant: error }
+          - { field: entry_page, title: Entry page, description: Their first page in this range }
+          - { field: last_page, title: Last page }
 
   - name: Person
     icon: user
     variables: [person]
+    requires: person
     widgets:
       - type: group
         title: '{{var-person}}'
@@ -158,29 +241,69 @@ tabs:
           - type: stat
             title: Events
             query: &person attributes.user.id == "{{var-person}}" | summarize count()
-            layout: { w: 4, h: 2 }
+            layout: { w: 3, h: 2 }
           - type: stat
             title: Sessions
+            icon: clock
             query: attributes.user.id == "{{var-person}}" | summarize dcount(attributes.session.id)
-            layout: { w: 4, h: 2 }
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Active days
+            icon: calendar
+            sql: "SELECT count(DISTINCT date_trunc('day', timestamp))::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}'"
+            layout: { w: 3, h: 2 }
           - type: stat
             title: Errors
             icon: triangle-exclamation
             query: attributes.user.id == "{{var-person}}" and status_code == "ERROR" | summarize count()
-            layout: { w: 4, h: 2 }
+            series_intent: error
+            layout: { w: 3, h: 2 }
+
+      - type: table
+        title: Profile
+        description: Within this range.
+        layout: { w: 12, h: 2 }
+        sql: |
+          SELECT COALESCE(max(attributes___user___full_name), max(attributes___user___name), '{{var-person}}') AS name,
+                 max(attributes___user___email) AS email, max(variant_to_json(attributes)->'tenant'->>'name') AS tenant,
+                 min(timestamp) AS first_seen, max(timestamp) AS last_seen,
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS first_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS last_page,
+                 string_agg(DISTINCT resource___service___name, ', ') AS services
+          FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}'
+        columns:
+          - { field: name, title: Name }
+          - { field: email, title: Email, copyable: true }
+          - { field: tenant, title: Tenant }
+          - { field: first_seen, title: First seen }
+          - { field: last_seen, title: Last seen }
+          - { field: first_page, title: First page }
+          - { field: last_page, title: Last page }
+          - { field: services, title: Services }
 
       - type: timeseries
         title: Activity
-        query: attributes.user.id == "{{var-person}}" | summarize count() by bin_auto(timestamp), iff(status_code == "ERROR", "error", "ok")
-        layout: { w: 12, h: 4 }
+        description: Events per day; red are errors.
+        query: attributes.user.id == "{{var-person}}" | summarize count() by bin(timestamp, 1d), iff(status_code == "ERROR", "error", "ok")
+        layout: { w: 7, h: 4 }
+
+      - type: top_list
+        title: Pages visited
+        query: attributes.user.id == "{{var-person}}" and isnotempty(attributes.url.path) | summarize views = count() by attributes.url.path | sort by views desc
+        unit: views
+        layout: { w: 5, h: 4 }
 
       - type: table
         title: Sessions
         description: Open a session to watch its replay and the traces behind it.
         layout: { w: 12, h: 5 }
         sql: |
-          SELECT attributes___session___id AS session_id, min(timestamp) AS started, count(*)::float AS events,
-                 sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::float AS errors
+          SELECT attributes___session___id AS session_id, min(timestamp) AS started,
+                 (extract(epoch from max(timestamp) - min(timestamp)) * 1e9)::float AS duration,
+                 count(DISTINCT attributes___url___path)::float AS pages,
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS entry_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS exit_page,
+                 count(*)::float AS events, sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::float AS errors
           FROM otel_logs_and_spans
           WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}' AND attributes___session___id IS NOT NULL
           GROUP BY 1 ORDER BY {{table_sort}} LIMIT 100
@@ -190,6 +313,10 @@ tabs:
             title: Session
             link: '/p/{{project_id}}/log_explorer?viz_type=sessions&query=attributes.session.id%20%3D%3D%20%22{{row.session_id}}%22{{time_range}}'
           - { field: started, title: Started, sortable: true }
+          - { field: duration, title: Duration, column_type: duration, unit: ns, sortable: true, description: First to last event }
+          - { field: pages, title: Pages, column_type: number, sortable: true }
+          - { field: entry_page, title: Entry page }
+          - { field: exit_page, title: Exit page }
           - { field: events, title: Events, column_type: number, sortable: true }
           - { field: errors, title: Errors, column_type: number, sortable: true, progress_variant: error }
 

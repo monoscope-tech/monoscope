@@ -68,6 +68,7 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Ids qualified as Projects
 import OpenTelemetry.Attributes qualified as OA
@@ -441,64 +442,65 @@ validateSqlQuery query = "select" `T.isInfixOf` q && not (any (`T.isInfixOf` q) 
 
 
 selectLogTable :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> [Section] -> Text -> Maybe PageCursor -> (Maybe UTCTime, Maybe UTCTime) -> [Text] -> Maybe Sources -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es (Either Text (V.Vector (V.Vector AE.Value), [Text], Int))
-selectLogTable pid queryAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
+selectLogTable pid typedAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
   now <- Time.currentTime
-  let scope = mkScopedQuery pid dateRange environment service
-      cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser}
-      (q, queryComponents) = queryASTToComponents cfg queryAST
-      canonicalOrder = case cursorM of Just (PageCursor PageNewer _) -> V.reverse; _ -> identity
+  Cohorts.resolve pid now typedAST >>= fmap join . traverse \queryAST -> do
+    let scope = mkScopedQuery pid dateRange environment service
+        cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser}
+        (q, queryComponents) = queryASTToComponents cfg queryAST
+        canonicalOrder = case cursorM of Just (PageCursor PageNewer _) -> V.reverse; _ -> identity
 
-  Log.logTrace
-    "Query Debug Info"
-    ( AE.object
-        [ "original_query_input" AE..= queryText
-        , "parsed_query_ast" AE..= show queryAST
-        , "generated_sql_query" AE..= q
-        , "project_id" AE..= pid
-        , "source" AE..= source
-        , "target_spans" AE..= fromMaybe "" targetSpansM
-        , "time_range_from" AE..= fmap (toText . iso8601Show) (fst dateRange)
-        , "time_range_to" AE..= fmap (toText . iso8601Show) (snd dateRange)
-        , "current_time_used_for_defaults" AE..= toText (iso8601Show now)
+    Log.logTrace
+      "Query Debug Info"
+      ( AE.object
+          [ "original_query_input" AE..= queryText
+          , "parsed_query_ast" AE..= show queryAST
+          , "generated_sql_query" AE..= q
+          , "project_id" AE..= pid
+          , "source" AE..= source
+          , "target_spans" AE..= fromMaybe "" targetSpansM
+          , "time_range_from" AE..= fmap (toText . iso8601Show) (fst dateRange)
+          , "time_range_to" AE..= fmap (toText . iso8601Show) (snd dateRange)
+          , "current_time_used_for_defaults" AE..= toText (iso8601Show now)
+          ]
+      )
+
+    let tbl = display (fromMaybe SSpans source)
+    result <-
+      withSpan_
+        ("SELECT " <> tbl)
+        [ ("db.system.name", OA.toAttribute ("postgresql" :: Text))
+        , ("db.operation.name", OA.toAttribute ("SELECT" :: Text))
+        , ("db.collection.name", OA.toAttribute (tbl :: Text))
+        , ("db.query.text", OA.toAttribute q)
+        , ("monoscope.kql.query", OA.toAttribute queryText)
+        , ("monoscope.project.id", OA.toAttribute pid.toText)
+        , ("monoscope.kql.source", OA.toAttribute (maybe "" (toText . show) source :: Text))
+        , ("monoscope.kql.target_spans", OA.toAttribute (fromMaybe "" targetSpansM))
         ]
-    )
-
-  let tbl = display (fromMaybe SSpans source)
-  result <-
-    withSpan_
-      ("SELECT " <> tbl)
-      [ ("db.system.name", OA.toAttribute ("postgresql" :: Text))
-      , ("db.operation.name", OA.toAttribute ("SELECT" :: Text))
-      , ("db.collection.name", OA.toAttribute (tbl :: Text))
-      , ("db.query.text", OA.toAttribute q)
-      , ("monoscope.kql.query", OA.toAttribute queryText)
-      , ("monoscope.project.id", OA.toAttribute pid.toText)
-      , ("monoscope.kql.source", OA.toAttribute (maybe "" (toText . show) source :: Text))
-      , ("monoscope.kql.target_spans", OA.toAttribute (fromMaybe "" targetSpansM))
-      ]
-      $ try @SomeException
-      $ Hasql.retryTransientEff 500_000 "log-explorer.data"
-      $ checkpoint (toAnnotation ("selectLogTable", q))
-      $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
-  let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)
-      paged = case result of
-        Left e -> Left $ show e
-        Right logItemsV
-          | queryComponents.hasCountOver ->
-              let count = fromMaybe 0 do
-                    firstRow <- logItemsV V.!? 0
-                    AE.Number n <- firstRow V.!? (V.length firstRow - 1)
-                    pure $ round n
-               in Right (canonicalOrder $ V.map (\v -> V.take (V.length v - 1) v) logItemsV, queryComponents.toColNames, count)
-          -- No count(*) OVER(): the overflow row detects hasMore, signalled by
-          -- returning count > rows length.
-          | otherwise ->
-              let limit = fromMaybe defaultQueryLimit queryComponents.takeLimit
-                  hasOverflow = V.length logItemsV > limit
-                  page = if hasOverflow then V.take limit logItemsV else logItemsV
-                  rows = canonicalOrder page
-               in Right (rows, queryComponents.toColNames, V.length rows + bool 0 1 hasOverflow)
-  forM paged \(rows, cols, count) -> (,cols,count) <$> gateReplayTags pid cols rows
+        $ try @SomeException
+        $ Hasql.retryTransientEff 500_000 "log-explorer.data"
+        $ checkpoint (toAnnotation ("selectLogTable", q))
+        $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
+    let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)
+        paged = case result of
+          Left e -> Left $ show e
+          Right logItemsV
+            | queryComponents.hasCountOver ->
+                let count = fromMaybe 0 do
+                      firstRow <- logItemsV V.!? 0
+                      AE.Number n <- firstRow V.!? (V.length firstRow - 1)
+                      pure $ round n
+                 in Right (canonicalOrder $ V.map (\v -> V.take (V.length v - 1) v) logItemsV, queryComponents.toColNames, count)
+            -- No count(*) OVER(): the overflow row detects hasMore, signalled by
+            -- returning count > rows length.
+            | otherwise ->
+                let limit = fromMaybe defaultQueryLimit queryComponents.takeLimit
+                    hasOverflow = V.length logItemsV > limit
+                    page = if hasOverflow then V.take limit logItemsV else logItemsV
+                    rows = canonicalOrder page
+                 in Right (rows, queryComponents.toColNames, V.length rows + bool 0 1 hasOverflow)
+    forM paged \(rows, cols, count) -> (,cols,count) <$> gateReplayTags pid cols rows
 
 
 -- | Drop the @session;@ summary tag from rows whose session has no screen

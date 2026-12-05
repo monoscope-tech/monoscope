@@ -34,6 +34,7 @@ import Database.PostgreSQL.Simple.TypeInfo.Static (numeric, timestamptz, typoid)
 import Database.PostgreSQL.Simple.Types (Only (..), Query (Query), fromOnly)
 import Effectful (Eff, IOE, runEff, (:>))
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Labeled (runLabeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
@@ -117,7 +118,7 @@ queryProjectMetrics dbSource (maybeToMonoid -> respDataType) pid queryM querySQL
   authCtx <- Effectful.Reader.Static.ask @AuthContext
   now <- Time.currentTime
   let ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM binDensityM queryM querySQLM allParams
-  resolved <- either (pure . Left) (liftIO . Cohorts.resolve authCtx pid now) parsed
+  resolved <- liftIO $ resolveCohorts authCtx pid now parsed
   case (resolved, sql) of
     (Left err, _) -> pure (emptyMetricsFor now fromD toD){error = Just err}
     (Right queryAST, Just template) -> do
@@ -146,6 +147,10 @@ data ChartQuery = ChartQuery
   , parsed :: !(Either Text [Section])
   , liveRange :: !Bool
   }
+
+
+resolveCohorts :: AuthContext -> Projects.ProjectId -> UTCTime -> Either Text [Section] -> IO (Either Text [Section])
+resolveCohorts ctx pid now = either (pure . Left) (runEff . runHasqlPool ctx.hasqlPool . runLabeled @"timefusion" (runHasqlPool ctx.hasqlTimefusionPool) . Cohorts.resolve pid now)
 
 
 -- | A grouped result names its columns, so a chart can label its categories and series.
@@ -729,7 +734,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
   let requested = maybeToMonoid dataTypeM
       ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM densityM queryM querySQLM allParams
       run emit =
-        either (pure . Left) (Cohorts.resolve authCtx pid now) parsed >>= \case
+        resolveCohorts authCtx pid now parsed >>= \case
           Left message -> pure $ Left message
           Right ast -> do
             let actual = if isJust sql then requested else decoderFor requested ast

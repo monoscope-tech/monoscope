@@ -876,7 +876,7 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
   -- Carry a sanitized failure message alongside the (empty) table so the client
   -- can show an error state instead of a misleading "no events" list.
   let typed = parseQueryToAST (maybeToMonoid q.query)
-  parsed <- either (pure . Left) (liftIO . Cohorts.resolve authCtx pid now) typed
+  parsed <- either (pure . Left) (Cohorts.resolve pid now) typed
   (errM, tableData) <- case parsed of
     Left err ->
       Log.logInfo
@@ -1619,7 +1619,7 @@ apiLogExpandH pid kindM keyM skipM queryM sinceM fromM toM = do
     Just "pattern" -> pure (LogQueries.ExpandPattern key, 20)
     _ -> refuse ExpandUnknownKind
 
-  queryAST <- either (refuse . KqlInvalid) pure =<< either (pure . Left) (liftIO . Cohorts.resolve authCtx pid now) (parseQueryToAST (maybeToMonoid queryM))
+  queryAST <- either (refuse . KqlInvalid) pure =<< either (pure . Left) (Cohorts.resolve pid now) (parseQueryToAST (maybeToMonoid queryM))
 
   (rows, cols) <- LogQueries.fetchEventExamples pid queryAST (fromD, toD) expandKind (fromMaybe 0 skipM) (limitN + 1)
 

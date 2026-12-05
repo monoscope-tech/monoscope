@@ -397,9 +397,12 @@ const applyChartTheme = (opt: Record<string, any>) => {
   return styles;
 };
 
-// A grouped `summarize` arrives as text rows (a label, then its values) with no time column.
-const chartRows = (data: ChartDataResponse): ChartRow[] =>
-  data.dataset?.length ? data.dataset : (data.data_text ?? []).map(([label, ...values]) => [label, ...values.map(Number)]);
+// A grouped `summarize` arrives as text rows (a label, then its values) with no time column. Analysis
+// rows carry text past the first column (a path's source/target, a funnel step's label), which stays
+// text, as Widget.toWidgetDataset leaves it for the server-rendered first paint.
+const cell = (v: ChartCell): ChartCell => (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v);
+export const chartRows = (data: ChartDataResponse): ChartRow[] =>
+  data.dataset?.length ? data.dataset : (data.data_text ?? []).map(([label, ...values]) => [label, ...values.map(cell)]);
 
 const MAX_VISIBLE_SERIES = 8;
 

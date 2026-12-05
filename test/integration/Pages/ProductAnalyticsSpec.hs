@@ -1,16 +1,22 @@
 module Pages.ProductAnalyticsSpec (spec) where
 
+import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List (elemIndex)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addDays, addUTCTime)
 import Data.Vector qualified as V
+import Models.Apis.LogQueries qualified as LogQueries
+import Pages.Bots.Utils qualified as Bots
 import Pages.Charts.Charts qualified as Charts
 import Pages.Cohorts qualified as Cohorts
+import Pages.Dashboards qualified as Dashboards
 import Pages.LogExplorer.Log qualified as Log
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Parser (parseQueryToAST)
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
+import Web.Routes qualified as Routes
 
 
 spec :: Spec
@@ -75,3 +81,32 @@ spec = around withTestResources $ describe "Product analytics" do
     rows <- call tr $ Log.logExplorerDataH pid def{Log.query = Just "attributes.user.id in cohort(\"checkout\")", Log.since = Just "7D"}
     (rows.error, V.length rows.logsData) `shouldBe` (Nothing, 7)
     (.error) <$> chart "attributes.user.id in cohort(\"nope\") | funnel steps (name == \"GET /pricing\")" `shouldReturn` Just "Unknown cohort \"nope\""
+    -- Bots, the AI's kql tool and impact review read through selectLogTable, which resolves cohorts itself.
+    Right cohortAst <- pure $ parseQueryToAST "attributes.user.id in cohort(\"checkout\")"
+    fmap (\(t, _, _) -> V.length t) <$> runQueryEffect tr (LogQueries.selectLogTable pid cohortAst "" Nothing (Just (addUTCTime (-(7 * 86400)) now), Just now) [] Nothing Nothing Nothing Nothing) `shouldReturn` Right 7
+    -- A bot says which cohort is wrong instead of claiming the query didn't parse.
+    reply <- runQueryEffect tr $ Bots.queryTableReply Bots.Discord "" pid (Nothing, Nothing) "attributes.user.id in cohort(\"nope\")"
+    decodeUtf8 @Text (AE.encode reply) `shouldSatisfy` T.isInfixOf "Unknown cohort"
+    -- "Copy SQL" shows the members the query runs with, not a COHORT() call TimeFusion rejects.
+    copied <- call tr $ Dashboards.widgetSqlTextGetH pid (Just "attributes.user.id in cohort(\"checkout\")") Nothing (Just "7D") Nothing Nothing
+    copied `shouldSatisfy` \q -> all (`T.isInfixOf` q) ["'u1'", "'u6'"] && not ("COHORT" `T.isInfixOf` q)
+    -- cohort() anywhere but after in / !in is refused rather than sent to SQL.
+    (.error) <$> chart "attributes.user.id == cohort(\"checkout\") | funnel steps (name == \"GET /pricing\")" `shouldReturn` Just "Use cohort(\"checkout\") after in or !in"
+
+  -- Regression: with no funnel steps picked the funnel ran `url.path == ""` and said "No data in this
+  -- time range". A widget whose query needs an empty picker now asks for it and runs nothing.
+  it "a widget waiting on an empty picker asks for it instead of showing no data" \tr -> do
+    pid <- createTestProject tr "Product analytics pickers"
+    _ <- runAuthHandler tr $ Dashboards.entrypointRedirectGetH "product-analytics.yaml" pid []
+    did <- dbOne tr "SELECT id FROM projects.dashboards WHERE project_id = ? AND base_template = 'product-analytics.yaml'" (Only pid)
+    let overview ps = renderT <$> call tr (Dashboards.dashboardTabGetH pid did "overview" Nothing Nothing Nothing (Just "7D") Nothing ps)
+        prompt = "Choose Step 1, Step 2 and Step 3"
+    overview [] >>= (`shouldSatisfy` T.isInfixOf prompt)
+    overview [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    -- One missing step names only that one.
+    overview [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
+    -- Pickers don't re-render the page: the panel asks /widget again, which runs it once all are set.
+    let waiting = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"{{var-step1}}\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
+        widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)
+    widgetFor [] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 1")
+    widgetFor [("var-step1", Just "/")] >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1")

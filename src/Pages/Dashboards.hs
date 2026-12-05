@@ -46,6 +46,7 @@ module Pages.Dashboards (
   dashboardWidgetExpandGetH,
   WidgetEditor (..),
   processEagerWidget,
+  stillAwaiting,
   ownWindow,
   lazyWidget,
   widgetMetrics,
@@ -113,6 +114,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Base (makeElement)
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxExt_, hxGet_, hxPatch_, hxPost_, hxPut_, hxSwapOob_, hxSwap_, hxTarget_, hxTrigger_, hxVals_)
 import Lucid.Hyperscript (__)
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
@@ -142,8 +144,9 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, parseQueryToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
+import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude hiding (ask)
 import Servant (NoContent (..), ServerError, err302, err400, err404, errBody, errHeaders)
@@ -798,6 +801,8 @@ processWidget prefill pid now timeRange allParams widgetBase = do
         "dashboard.widget.render"
         [("monoscope.dashboard.widget.type", OA.toAttribute $ toText $ show widgetBase.wType)]
         if
+          -- Waiting on a picker: nothing to run until it is set ('markAwaiting').
+          | isJust widget.awaitingInput -> pure widget
           -- Server-rendered widgets first, ahead of the `eager` check. They read Postgres rather
           -- than TF, and their renderer consumes `html` directly — without it there is no
           -- client-side fetch to degrade to and a blown budget would blank the card. `eager` is a free `Maybe Bool` with no
@@ -1197,7 +1202,7 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
           dash'' <-
             if isJust $ findVarToPrompt Nothing (fold dash'.variables)
               then pure dash'
-              else forOf #widgets dash' $ processDashWidgets prefill pid dashId now timeParams allParamsWithConstants
+              else forOf #widgets dash' $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants
 
           bwconf <- dashboardBWConf bw pid dashId dashVM.title Nothing currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
           addRespHeaders $ PageCtx bwconf $ DashboardGet pid dashId dash'' dashVM allParamsWithConstants
@@ -2540,8 +2545,8 @@ widgetSqlTextGetH pid queryM dashboardIdM sinceStr fromDStr toDStr = do
   (session, _) <- Projects.sessionAndProject pid
   now <- Time.currentTime
   let cfg = widgetSqlCfg pid now (TimePicker.TimePicker sinceStr fromDStr toDStr) session dashboardIdM
-      generatedSql query = (\(_, qc) -> fromMaybe qc.finalSqlQuery qc.finalSummarizeQuery) <$> parseQueryToComponents cfg query
-  addRespHeaders $ either id id $ generatedSql =<< maybeToRight "No query provided" queryM
+  sqlText <- maybe (pure $ Left "No query provided") (widgetSqlComponents pid now cfg) queryM
+  addRespHeaders $ either id (\qc -> fromMaybe qc.finalSqlQuery qc.finalSummarizeQuery) sqlText
 
 
 -- | SQL preview endpoint for debugging KQL queries (shows generated SQL)
@@ -2550,7 +2555,12 @@ widgetSqlPreviewGetH pid queryM dashboardIdM sinceStr fromDStr toDStr = do
   (session, _) <- Projects.sessionAndProject pid
   now <- Time.currentTime
   let cfg = widgetSqlCfg pid now (TimePicker.TimePicker sinceStr fromDStr toDStr) session dashboardIdM
-  addRespHeaders $ maybe NoPreviewQuery (either PreviewParseError (GeneratedSql . snd) . parseQueryToComponents cfg) queryM
+  addRespHeaders =<< maybe (pure NoPreviewQuery) (fmap (either PreviewParseError GeneratedSql) . widgetSqlComponents pid now cfg) queryM
+
+
+-- | What a widget's KQL compiles to, with its cohorts expanded to the members it will run with.
+widgetSqlComponents :: (DB es, Effectful.Labeled.Labeled "timefusion" Data.Effectful.Hasql.Hasql :> es) => Projects.ProjectId -> UTCTime -> SqlQueryCfg -> Text -> Eff es (Either Text QueryComponents)
+widgetSqlComponents pid now cfg = fmap (fmap (snd . queryASTToComponents cfg)) . either (pure . Left) (Cohorts.resolve pid now) . first queryErrorText . parseQueryDiagnosed cfg.source
 
 
 data SqlPreview = NoPreviewQuery | PreviewParseError Text | GeneratedSql QueryComponents
@@ -2690,6 +2700,37 @@ resolveDashboardParams pid now timeParams allParams dash = do
   pure (dash', params)
 
 
+-- | Tag a widget, and each child, with the empty pickers its query uses. Such a query would compare
+-- against "" and report "no data"; the widget asks for the pickers instead and runs nothing.
+--
+-- >>> let var k t = either (Relude.error . toText) id $ AE.eitherDecode @Dashboards.Variable ("{\"key\":\"" <> k <> "\",\"title\":\"" <> t <> "\",\"type\":\"query\"}")
+-- >>> let vars = [var "step1" "Step 1", var "step2" "Step 2"]
+-- >>> let funnel = (def :: Widget.Widget){Widget.query = Just "funnel steps (url.path == \"{{var-step1}}\", url.path == \"{{var-step2}}\")"}
+-- >>> let group = (def :: Widget.Widget){Widget.wType = Widget.WTGroup, Widget.children = Just [funnel, def{Widget.query = Just "summarize count()"}]}
+-- >>> map (.awaitingInput) . fold . (.children) $ markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "")] group
+-- [Just (Awaiting (("step2","Step 2") :| [])),Nothing]
+-- >>> (markAwaiting vars [] funnel).awaitingInput
+-- Just (Awaiting (("step1","Step 1") :| [("step2","Step 2")]))
+-- >>> (markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "/pricing")] funnel).awaitingInput
+-- Nothing
+markAwaiting :: [Dashboards.Variable] -> [(Text, Maybe Text)] -> Widget.Widget -> Widget.Widget
+markAwaiting vars params w =
+  w
+    & #awaitingInput .~ (stillAwaiting params . Widget.Awaiting =<< nonEmpty [(v.key, fromMaybe v.key v.title) | v <- vars, ("{{var-" <> v.key <> "}}") `T.isInfixOf` queryText])
+    & #children . _Just . traverse %~ markAwaiting vars params
+  where
+    queryText = T.concat $ catMaybes $ [w.query, w.sql] <> concatMap (\q -> [q ^. #query, q ^. #sql]) (fold w.queries)
+
+
+-- | The pickers among these that are still empty in @params@.
+--
+-- >>> import Data.List.NonEmpty (NonEmpty (..))
+-- >>> stillAwaiting [("var-step1", Just "/"), ("var-step2", Just " ")] (Widget.Awaiting (("step1", "Step 1") :| [("step2", "Step 2")]))
+-- Just (Awaiting (("step2","Step 2") :| []))
+stillAwaiting :: [(Text, Maybe Text)] -> Widget.Awaiting -> Maybe Widget.Awaiting
+stillAwaiting params (Widget.Awaiting ks) = viaNonEmpty Widget.Awaiting [kt | kt@(k, _) <- toList ks, isNothing (nonEmptyT . fmap T.strip =<< lookup ("var-" <> k) params)]
+
+
 -- | Full render pipeline for a set of widgets: concurrent processing (tagged with
 -- the dashboard id), then alert statuses and PNG URLs.
 processDashWidgets
@@ -2698,12 +2739,13 @@ processDashWidgets
   -> Dashboards.DashboardId
   -> UTCTime
   -> (Maybe Text, Maybe Text, Maybe Text)
+  -> [Dashboards.Variable]
   -> [(Text, Maybe Text)]
   -> [Widget.Widget]
   -> ATAuthCtx [Widget.Widget]
-processDashWidgets prefill pid dashId now timeParams paramsWithConstants widgets = do
+processDashWidgets prefill pid dashId now timeParams vars paramsWithConstants widgets = do
   appCtx <- ask @AuthContext
-  pooledForConcurrently widgets (processWidget prefill pid now timeParams paramsWithConstants . (#_dashboardId ?~ dashId.toText))
+  pooledForConcurrently widgets (processWidget prefill pid now timeParams paramsWithConstants . markAwaiting vars paramsWithConstants . (#_dashboardId ?~ dashId.toText))
     >>= populateWidgetAlertStatuses
     >>= mapM (Widget.stampPngUrl appCtx.config.apiKeyEncryptionSecretKey appCtx.config.hostUrl pid sinceStr fromDStr toDStr)
   where
@@ -2757,7 +2799,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
         if isJust promptM
           then pure dash'
           else forOf (#tabs . _Just . ix activeTabIdx) dash' \tab ->
-            forOf #widgets tab $ processDashWidgets prefill pid dashId now timeParams allParamsWithConstants . map (#_tabSlug ?~ tab.slug)
+            forOf #widgets tab $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants . map (#_tabSlug ?~ tab.slug)
 
       bwconf <- dashboardBWConf bw pid dashId dashVM.title (Just (tabSlug, activeTabName)) currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
       -- Pass the active tab slug and computed constants in params for rendering

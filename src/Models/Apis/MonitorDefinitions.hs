@@ -10,6 +10,7 @@ import Data.OpenApi qualified as OpenApi
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.Monitors qualified as Monitors
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as PM
@@ -145,13 +146,21 @@ defaultVisualizationType = "timeseries"
 -- | The SQL alert evaluation runs for a monitor's KQL: its window, direction and scope.
 -- Evaluation recompiles on every check (so parser fixes reach existing monitors), with
 -- @tf@ set; writes store the PG form for display. A query that doesn't compile is a 'Left'.
+-- Cohorts are refused: their members change as the lookback window moves, which would make a
+-- monitor fire or clear with no edit, and checks would re-read every member each time.
+--
+-- >>> compileAlertSql Parser.defPid def{query = "attributes.user.id in cohort(\"trial\") | summarize count() by bin_auto(timestamp)"}
+-- Left "Monitors can't use cohort(\"trial\"); filter on the event that defines it instead."
 compileAlertSql :: Projects.ProjectId -> MonitorInput -> Either Text Text
 compileAlertSql pid inp =
   let scope = Parser.mkScopedQuery pid (Nothing, Nothing) inp.environment inp.service
       cfg = (Parser.applyScopedQuery scope $ Parser.defSqlQueryCfg pid Parser.fixedUTCTime Nothing Nothing){Parser.alertLookbackMins = inp.timeWindowMins, Parser.alertBelow = inp.triggerLessThan}
       -- A widget's query keeps its dashboard placeholders; a monitor reads every variable as unset ("all").
       query = Parser.fillQueryTemplate Parser.KqlTemplate (Parser.variablePresetsKQL def pid.toText Nothing Nothing [] Parser.fixedUTCTime) inp.query
-   in Parser.parseQueryToComponents cfg query >>= maybeToRight "The query produced no alert SQL" . (.finalAlertQuery) . snd
+   in Parser.parseQueryToComponents cfg query >>= \(_, qc) -> do
+        forM_ (listToMaybe . Cohorts.cohortRefs =<< rightToMaybe (Parser.parseQueryToAST query)) \n ->
+          Left $ "Monitors can't use cohort(\"" <> n <> "\"); filter on the event that defines it instead."
+        maybeToRight "The query produced no alert SQL" qc.finalAlertQuery
 
 
 -- | Build a 'QueryMonitor' from a 'MonitorInput', carrying over what an input can't supply

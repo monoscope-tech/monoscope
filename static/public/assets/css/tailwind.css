@@ -2350,10 +2350,12 @@ code, pre, .code, .monospace {
 }
 
 /* Variables sit at the toolbar's trailing edge: open leftward from the chip and stay
-   inside the viewport instead of widening the page. */
+   inside the viewport instead of widening the page. The dropdown is appended inside the
+   picker, but Tagify sets a page-relative top, which lands it a scroll's height too low. */
 .dash-variable .tagify { position: relative; }
 .dash-variable .tagify__dropdown {
   font-size: var(--text-sm);
+  top: 100% !important;
   left: auto !important;
   right: 0;
   min-width: 100% !important;
