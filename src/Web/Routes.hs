@@ -689,8 +689,7 @@ projectsServer =
 
 
 data Status = Status
-  { dbVersion :: Maybe Text
-  , gitHash :: Text
+  { gitHash :: Text
   , gitCommitDate :: Text
   }
   deriving stock (Generic)
@@ -698,7 +697,7 @@ data Status = Status
 
 
 statusH :: ATBaseCtx Status
-statusH = Status <$> Hasql.interpOne [HI.sql| select version() |] <*> envOr "GIT_HASH" <*> envOr "GIT_COMMIT_DATE"
+statusH = Hasql.interpOne @(Maybe Bool) [HI.sql| select true |] *> (Status <$> envOr "GIT_HASH" <*> envOr "GIT_COMMIT_DATE")
   where
     envOr k = maybe "dev" toText <$> lookupEnv k
 
