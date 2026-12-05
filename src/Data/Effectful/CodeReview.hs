@@ -348,7 +348,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
           prepared <-
             run Workspace.Lookup >>= \case
               Just cached -> pure cached
-              Nothing -> maybe (throwE "Workspace preparation returned no checkpoint") pure =<< ExceptT (join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ -> runExceptT $ run $ Workspace.Prepare fetched.directory))
+              Nothing -> maybe (throwE "Workspace preparation returned no checkpoint") pure =<< ExceptT (join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ -> runExceptT $ run $ Workspace.Prepare fetched.directory Workspace.buildSeconds))
           pure $ Workspace.preparedOutcome prepared
     _ -> pure $ Left "Workspace preparation is not configured on this host"
   ResolveImage -> liftIO case hostConfig of

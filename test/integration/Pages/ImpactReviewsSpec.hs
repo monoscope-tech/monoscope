@@ -777,7 +777,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let testPatch = shortHunks canonicalPatch
     writeFileBS scriptFile "test -f runtime.sh"
     writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
-    prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository) requestFile) >>= either (fail . toString) (maybe (fail "Fix workspace missing") (pure . AE.toJSON))
+    prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString) (maybe (fail "Fix workspace missing") (pure . AE.toJSON))
     baseRevision <- either (fail . show) pure $ Agent.mkRevision base
     imageId <- parse (field "manifest" >=> field "identity" >=> field "imageBuildId") prepared
     fingerprint <- parse (field "manifest" >=> field "sha256") prepared :: IO Text
@@ -1108,7 +1108,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         mapMaybe (leftToMaybe . (.validation)) rejected.submissions `shouldSatisfy` any (T.isInfixOf rejection)
       writeFileBS scriptFile "printf dependencies-ready > .prepared-proof"
       writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
-      checkpoint <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText profile) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository) requestFile) >>= either (fail . toString) (maybe (fail "Calibration preparation missing") (pure . AE.toJSON))
+      checkpoint <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText profile) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString) (maybe (fail "Calibration preparation missing") (pure . AE.toJSON))
       fingerprint <- parse (field "manifest" >=> field "sha256") checkpoint :: IO Text
       writeIORef
         plan
@@ -1748,7 +1748,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     headRevision <- commit repository [("runtime.cjs", "module.exports = () => require('monoscope-dependency-fixture')('lost');\n")]
     writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
     writeFileBS script preparation
-    prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository) requestFile) >>= either (fail . toString) (maybe (fail "Dependency preparation missing") (pure . AE.toJSON))
+    prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString) (maybe (fail "Dependency preparation missing") (pure . AE.toJSON))
     manifest <- parse (field "manifest") prepared
     parse (field "identity" >=> field "dependency") manifest `shouldReturn` dependency
     imageId <- parse (field "identity" >=> field "imageBuildId") manifest :: IO Text
@@ -2007,7 +2007,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       (exit, promoted) <- CLI.runCLILifecycleLive ["workspace", "prepare", "--request", request, "--cache", cache, "--image", profile, "--bridge", bridge, "--script", script, "--checkout", repository]
       exit `shouldBe` ExitSuccess
       promotedPrepared <- either fail pure $ AE.eitherDecodeStrict @AE.Value $ encodeUtf8 promoted
-      prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository) request) >>= either (fail . toString) (maybe (fail "Missing checkpoint") (pure . AE.toJSON))
+      prepared <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository Workspace.buildSeconds) request) >>= either (fail . toString) (maybe (fail "Missing checkpoint") (pure . AE.toJSON))
       loaded <- lookupPrepared original options >>= either (fail . toString) (maybe (fail "Missing cache hit") (pure . AE.toJSON))
       loaded `shouldBe` prepared
       parse (field "outcome") promotedPrepared `shouldReturn` AE.toJSON (Workspace.Built Workspace.Cold Nothing)
@@ -2029,7 +2029,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       fmap isNothing <$> lookupPrepared original options `shouldReturn` Right True
       writeFileBS script "echo modified > Main.hs"
       writeFileLBS request $ AE.encode original
-      isLeft <$> runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository) request) `shouldReturn` True
+      isLeft <$> runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository Workspace.buildSeconds) request) `shouldReturn` True
       writeFileBS script "exec make prepared-app"
       let regression snapshotPath snapshotHash = AE.object ["projectId" AE..= testPid, "runId" AE..= testPid, "attemptId" AE..= testPid, "sessionId" AE..= testPid, "base" AE..= base, "imageBuildId" AE..= imageId, "workspace" AE..= AE.object ["tag" AE..= ("PreparedCheckpoint" :: Text), "contents" AE..= AE.object ["path" AE..= (snapshotPath :: FilePath), "sha256" AE..= (snapshotHash :: Text)]], "artifact" AE..= AE.object ["script" AE..= ("exec make check" :: Text), "failureMessage" AE..= ("cached dependency decoding failed" :: Text)], "revisions" AE..= ([["base", base], ["head", headRevision]] :: [[Text]])]
       writeFileLBS request $ AE.encode $ regression checkpoint fingerprint
@@ -2161,7 +2161,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                 firstKey = toText $ takeFileName $ takeDirectory checkpoint
             -- A second real preparation has its own identity and no archived copy yet.
             writeFileBS script "exec make prepared-app\n# second cache identity\n"
-            other <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository) request) >>= either (fail . toString) (maybe (fail "Second cache missing") (pure . AE.toJSON))
+            other <- runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare repository Workspace.buildSeconds) request) >>= either (fail . toString) (maybe (fail "Second cache missing") (pure . AE.toJSON))
             otherPath <- parse (field "path") other :: IO FilePath
             otherHash <- parse (field "manifest" >=> field "sha256") other :: IO Text
             let otherKey = toText $ takeFileName $ takeDirectory otherPath
@@ -3274,7 +3274,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- to a registry or reach any other host, GitHub included.
     writeFileBS scriptFile "set -eu\ncurl -sSfI https://registry.npmjs.org/ >/dev/null\n# Node, pip and uv read their CA from the environment, which --reset-env clears; it must still trust the egress proxy.\ncurl -sSfI --cacert \"$NODE_EXTRA_CA_CERTS\" https://registry.npmjs.org/ >/dev/null\n! curl -sf -o /dev/null https://github.com/\ncurl -sSfI https://raw.githubusercontent.com/haskell/ghcup-metadata/master/ghcup-0.0.8.yaml >/dev/null\n! curl -sf -o /dev/null https://raw.githubusercontent.com/torvalds/linux/master/README\n! curl -sf -o /dev/null -X POST https://registry.npmjs.org/-/v1/search\n"
     writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= (base :: Text)]
-    runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository) requestFile) >>= either (fail . toString) (const pass)
+    runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString) (const pass)
 
   it "workspacePrepare_warmStartsFromTheRepositoryLatestBuild" \tr -> withTemp "native-ancestor" \directory -> do
     image <- guestImage
@@ -3285,7 +3285,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         requestFile = directory </> "request.json"
         prepareAt stage base = do
           writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
-          runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository) requestFile) >>= either (fail . toString . ((stage <> ": ") <>)) (maybe (fail "Workspace missing") (parse (\value -> (,) <$> (field "manifest" >=> field "identity" >=> field "base") value <*> field "outcome" value) . AE.toJSON))
+          runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString . ((stage <> ": ") <>)) (maybe (fail "Workspace missing") (parse (\value -> (,) <$> (field "manifest" >=> field "identity" >=> field "base") value <*> field "outcome" value) . AE.toJSON))
         built start = AE.toJSON $ Workspace.Built start Nothing
     initRepo repository
     original <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
@@ -3312,14 +3312,38 @@ spec = around withTestResources $ describe "Production impact reviews" do
       -- A build archives itself where storage is configured; nothing calls Archive in production.
       archived <- commit repository [("app.sh", "v3b\n")]
       writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= archived]
-      void $ run (Workspace.Prepare repository)
+      void $ run (Workspace.Prepare repository Workspace.buildSeconds)
       removePathForcibly $ store.cacheDir </> toString testPid.toText </> "workspaces"
-      run (Workspace.Prepare repository) >>= parse (field "outcome") >>= (`shouldBe` AE.toJSON Workspace.Restored)
+      run (Workspace.Prepare repository Workspace.buildSeconds) >>= parse (field "outcome") >>= (`shouldBe` AE.toJSON Workspace.Restored)
       -- A fresh node has no local ancestor: it restores the lineage's latest archived build and starts warm.
       removePathForcibly $ store.cacheDir </> toString testPid.toText </> "workspaces"
       fourth <- commit repository [("app.sh", "v4\n")]
       writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= fourth]
-      run (Workspace.Prepare repository) >>= parse (field "outcome" >=> field "contents") >>= (`shouldSatisfy` ((== Just (AE.toJSON Workspace.Warm)) . listToMaybe @AE.Value))
+      run (Workspace.Prepare repository Workspace.buildSeconds) >>= parse (field "outcome" >=> field "contents") >>= (`shouldSatisfy` ((== Just (AE.toJSON Workspace.Warm)) . listToMaybe @AE.Value))
+
+  it "workspacePrepare_resumesABuildThatRanOutOfTime" \_ -> withTemp "native-unfinished" \directory -> do
+    image <- guestImage
+    store <- storeIn directory
+    bridge <- canonicalizePath "test/fixtures/native-sandbox.sh"
+    let repository = directory </> "repository"
+        scriptFile = directory </> "prepare.sh"
+        requestFile = directory </> "request.json"
+        options = Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing
+        outcome operation = runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options operation requestFile) >>= either (fail . toString) (pure . fmap Workspace.preparedOutcome)
+        partials = filter ("partial-" `isPrefixOf`) <$> listDirectory (store.cacheDir </> toString testPid.toText </> "workspaces")
+    initRepo repository
+    base <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
+    writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= (base :: Text)]
+    -- A cold build longer than its budget: the first run only gets halfway.
+    writeFileBS scriptFile "set -eu\nmkdir -p build\nif [ ! -e build/half ]; then touch build/half; sleep 900; fi\ntouch build/done\n"
+    outcome (Workspace.Prepare repository 150) `shouldReturn` Just (Workspace.Unfinished 1)
+    -- Its progress is no base's workspace, so reviews do not use it as one.
+    outcome Workspace.Lookup `shouldReturn` Nothing
+    length <$> partials `shouldReturn` 1
+    -- The next build resumes from it and finishes; the partial build is then gone.
+    outcome (Workspace.Prepare repository 150) `shouldReturn` Just (Workspace.Built Workspace.Warm Nothing)
+    outcome Workspace.Lookup `shouldReturn` Just Workspace.Cached
+    partials `shouldReturn` []
 
   it "admission_capsReviewsPerProjectAndHostAndSavesProofRecipes" \tr -> do
     setup tr
