@@ -257,7 +257,7 @@ case "${1:-}" in
   build) shift; build "$@" ;;
   await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
-  deps-manifest) deps_manifest "$2" "$3" "$4" ;;
+  deps-manifest) deps_manifest "$2" "${3:-}" "${4:-}" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
   local-builder) require_local_builder ;;
