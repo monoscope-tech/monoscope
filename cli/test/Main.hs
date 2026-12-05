@@ -121,7 +121,7 @@ main = hspec do
       (bytes, out) <- mockTerminal (80, 24)
       dc <- VO.displayContext out (80, 24)
       VO.outputPicture dc $ B.renderWidget Nothing (drawList "t\ESC]2;x\a" (BL.list () (V.fromList [("x", "a\ESC]0;pwned\ab")]) 1)) (80, 24)
-      UTF8.toRep <$> readIORef bytes >>= (`shouldNotSatisfy` BS.elem 0x1b)
+      readIORef bytes >>= (`shouldNotSatisfy` BS.elem 0x1b) . UTF8.toRep
 
 
 opts :: ChartOpts

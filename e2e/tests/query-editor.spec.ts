@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { DEMO_PROJECT } from "./helpers";
+import { DEMO_PROJECT, asDemoAdmin } from "./helpers";
 
 const LOG_EXPLORER_URL = `/p/${DEMO_PROJECT}/log_explorer`;
 
@@ -164,7 +164,8 @@ test.describe("Query editor", () => {
 });
 
 // The only coverage of creating a monitor from the explorer, including its teams picker.
-test("the explorer creates a monitor with a working teams picker", async ({ page }) => {
+test("the explorer creates a monitor with a working teams picker", async ({ page, baseURL }) => {
+  await asDemoAdmin(page, baseURL!); // Alerts need a real member; the anonymous guest may not create them.
   const title = `E2E Explorer Monitor ${Date.now()}`;
   await page.goto(`/p/${DEMO_PROJECT}/log_explorer#create-alert-toggle`);
   const form = page.locator("#alert-form");

@@ -333,6 +333,8 @@ extra-source-files:
     static/migrations/0323_require_bound_pubsub.sql
     static/migrations/0324_pr_review_environments.sql
     static/migrations/0325_slack_event_redaction.sql
+    static/migrations/0327_ingest_billing_hardening.sql
+    static/migrations/0328_ai_usage_background_source.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -924,6 +926,7 @@ test-suite integration-tests
     , log-base
     , log-effectful
     , lucid
+    , megaparsec
     , memory
     , minio-hs
     , monad-time-effectful

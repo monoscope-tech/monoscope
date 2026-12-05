@@ -191,8 +191,9 @@ test.describe("adding widgets to a dashboard", () => {
     await expect(drawer.locator('[name="alertThreshold"]')).toHaveValue("7");
   });
 
-  test("a new widget saves its monitor from the same form", async ({ page }) => {
+  test("a new widget saves its monitor from the same form", async ({ page, baseURL }) => {
     test.slow(); // Monitor retry, reopen, and UI teardown share the same deadline.
+    await asDemoAdmin(page, baseURL!); // Alerts need a real member; the anonymous guest may not create them.
     const dash = await makeDashboard(page, `E2E New Widget Monitor ${Date.now()}`);
     try {
       await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
@@ -810,7 +811,8 @@ test("widget preview compacts when a desktop drawer has a short scroll range", a
   }
 });
 
-test("widget monitors persist independently across dashboards and reopen with saved settings", async ({ page }) => {
+test("widget monitors persist independently across dashboards and reopen with saved settings", async ({ page, baseURL }) => {
+  await asDemoAdmin(page, baseURL!);
   // Two dashboard lifecycles with repeated navigation to verify persistence; exceeded even slow()'s
   // 90s while sign-off compiled the image alongside.
   test.setTimeout(180_000);

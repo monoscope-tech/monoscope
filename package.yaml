@@ -213,6 +213,8 @@ tests:
       - hs-opentelemetry-exporter-in-memory
       # TracingSpec installs the W3C propagator the SDK's initializer would.
       - hs-opentelemetry-propagator-w3c
+      # DemoGuestSpec parses the explorer's bounded KQL.
+      - megaparsec
       - hspec
       - log-base
       - servant-queryparam-core
