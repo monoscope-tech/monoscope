@@ -248,9 +248,10 @@ spec = do
   around withTestResources do
     it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the rows request only" \tr -> do
       pid <- createTestProject tr "explorer-rows"
+      key <- createTestAPIKey tr pid "explorer-rows-key"
       let fetch = explorerRows tr pid
           ingest vs = do
-            msgs <- forM vs \v -> ("m",,Nothing) <$> freshMsg pid v
+            msgs <- forM vs \v -> ("m",,Just key) <$> freshMsg pid v
             bimap (show @Text) (length . fst) <$> runTestBackground frozenTime tr.trATCtx (processMessages msgs HM.empty)
           msgAt f s = f testRequestMsgs (stampAt s)
           recorded = (,) <$> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM projects.query_library WHERE project_id = ? AND query_type = 'history' |] (Only pid) <*> dbOne @_ @Bool tr [sql| SELECT 'explored_logs' = ANY(onboarding_steps_completed) FROM projects.projects WHERE id = ? |] (Only pid)

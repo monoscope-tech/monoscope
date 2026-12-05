@@ -55,7 +55,8 @@ module Models.Projects.Projects (
   CustomerId (..),
   projectById,
   activeProjectById,
-  subItemBilledElsewhere,
+  SubItemHolder (..),
+  subItemHolder,
   projectByOrderId,
   projectByCustomerId,
   UserBilling (..),
@@ -69,6 +70,9 @@ module Models.Projects.Projects (
   samplingToday,
   freeTierDailyMaxEvents,
   freeTierExceededMessage,
+  freeTierDailyReplayBytes,
+  freeTierReplayExceededMessage,
+  admitFreeTierReplay,
   freeTierDailyLimit,
   claimFreeTierNotice,
   FreeTierNotice (..),
@@ -576,6 +580,28 @@ freeTierExceededMessage :: Text
 freeTierExceededMessage = "Monoscope free tier daily limit (" <> show freeTierDailyMaxEvents <> " events) exceeded; data is dropped until 00:00 UTC. Upgrade to keep ingesting."
 
 
+-- | A capped project's daily session-replay allowance, in payload bytes. Replays are stored for
+-- 30 days and never count toward 'freeTierDailyMaxEvents'.
+freeTierDailyReplayBytes :: Int64
+freeTierDailyReplayBytes = 100 * 1024 * 1024
+
+
+freeTierReplayExceededMessage :: Text
+freeTierReplayExceededMessage = "Monoscope free tier daily session replay limit (" <> show (freeTierDailyReplayBytes `div` (1024 * 1024)) <> " MiB) exceeded; replays are dropped until 00:00 UTC. Upgrade to keep recording."
+
+
+-- | Count @bytes@ of replay against @pid@'s UTC day of @now@, unless that day already reached
+-- 'freeTierDailyReplayBytes'; False (nothing counted) when it had.
+admitFreeTierReplay :: DB es => UTCTime -> ProjectId -> Int64 -> Eff es Bool
+admitFreeTierReplay now pid bytes =
+  isJust
+    <$> EHasql.interpOne @(HI.OneColumn Bool)
+      [HI.sql| INSERT INTO projects.replay_free_usage AS r (project_id, day, bytes) VALUES (#{pid}, (#{now}::timestamptz AT TIME ZONE 'UTC')::date, #{bytes})
+               ON CONFLICT (project_id) DO UPDATE SET bytes = CASE WHEN r.day = EXCLUDED.day THEN r.bytes + EXCLUDED.bytes ELSE EXCLUDED.bytes END, day = EXCLUDED.day
+               WHERE r.day <> EXCLUDED.day OR r.bytes < #{freeTierDailyReplayBytes}
+               RETURNING true |]
+
+
 -- | Daily cap for a plan when free-tier limits are on (ENABLE_FREETIER); unpaid plans
 -- (Free, ONBOARDING) are capped, paid plans and self-hosted installs are not.
 --
@@ -639,15 +665,21 @@ setRequireBoundPubsub pid required =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
 
 
--- | Whether a live project other than @pid@ is already billed to this subscription item, or the
--- signed subscription_created webhook bound it to another project.
-subItemBilledElsewhere :: DB es => ProjectId -> Text -> Eff es Bool
-subItemBilledElsewhere pid itemId =
-  isJust
-    <$> EHasql.interpOne @(HI.OneColumn Bool)
-      [HI.sql| SELECT true FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL
-               UNION ALL SELECT true FROM apis.subscriptions WHERE first_sub_id::text = #{itemId} AND project_id NOT IN ('', #{pid}::text)
-               LIMIT 1 |]
+-- | Who a subscription item pays for, seen from @pid@: a live project other than @pid@ or the signed
+-- subscription_created webhook binding it to one ('HeldElsewhere'), that webhook binding it to
+-- @pid@ ('BoundHere'), or nobody yet.
+data SubItemHolder = HeldElsewhere | BoundHere | Unclaimed
+  deriving stock (Eq, Show)
+
+
+subItemHolder :: DB es => ProjectId -> Text -> Eff es SubItemHolder
+subItemHolder pid itemId =
+  maybe Unclaimed (\(HI.OneColumn elsewhere) -> bool BoundHere HeldElsewhere elsewhere)
+    <$> EHasql.interpOne
+      [HI.sql| SELECT bool_or(elsewhere) FROM (
+                 SELECT true AS elsewhere FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL
+                 UNION ALL SELECT project_id <> #{pid}::text FROM apis.subscriptions WHERE first_sub_id::text = #{itemId} AND project_id <> '') h
+               HAVING count(*) > 0 |]
 
 
 -- | The project only if it is live. A deactivated or soft-deleted project reads

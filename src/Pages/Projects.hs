@@ -1539,6 +1539,7 @@ data SubAttributes = SubAttributes
   { firstSubscriptionItem :: Settings.FirstSubItem
   , productName :: Text
   , status :: LSSubStatus
+  , userEmail :: Maybe (CI.CI Text)
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake SubAttributes
@@ -1578,7 +1579,7 @@ instance Outcome PricingUpdated where
     PricingSaved -> Just "Pricing updated successfully"
 
 
-data PricingRejection = SubscriptionLookupFailed | SubscriptionBilledElsewhere | SubscriptionNotActive
+data PricingRejection = SubscriptionLookupFailed | SubscriptionBilledElsewhere | SubscriptionNotActive | SubscriptionNotBound
   deriving stock (Eq, Generic, Show)
 
 
@@ -1587,6 +1588,7 @@ instance Refusal PricingRejection where
     SubscriptionLookupFailed -> "Something went wrong while fetching subscription id"
     SubscriptionBilledElsewhere -> "This subscription already belongs to another project"
     SubscriptionNotActive -> "This subscription is no longer active"
+    SubscriptionNotBound -> "We could not confirm this order was placed for this project. If you just paid, your plan updates once Lemon Squeezy confirms the payment."
 
 
 pricingUpdateH :: Projects.ProjectId -> PricingUpdateForm -> ATAuthCtx (ActionResult PricingRejection PricingUpdated)
@@ -1616,7 +1618,8 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
     _ -> case orderIdM of
       -- The order id comes from the form: it must be a number (it is spliced into the provider
       -- URL), its subscription must still be live (a cancelled, expired or refunded order kept its
-      -- ids after the downgrade), and must not already pay for another project, or one admin could
+      -- ids after the downgrade), must not already pay for another project, and must have been bought
+      -- for this one (its checkout's webhook named it, or the buyer is the caller), or one admin could
       -- meter their usage onto someone else's subscription.
       Just orderId | T.null orderId || not (T.all isDigit orderId) -> pure $ Left SubscriptionLookupFailed
       Just orderId ->
@@ -1625,14 +1628,19 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
             let subId = show target.attributes.firstSubscriptionItem.subscriptionId
                 firstSubId = show target.attributes.firstSubscriptionItem.id
                 productName = target.attributes.productName
+                attach = do
+                  _ <- updatePricing productName subId firstSubId orderId
+                  auditPlan productName
+                  handleOnboarding
+                  void $ ProjectMembers.activateAllMembers pid
+                  Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
             if target.attributes.status `notElem` [LSActive, LSOnTrial, LSPastDue]
               then pure $ Left SubscriptionNotActive
-              else ifM (Projects.subItemBilledElsewhere pid firstSubId) (pure $ Left SubscriptionBilledElsewhere) do
-                _ <- updatePricing productName subId firstSubId orderId
-                auditPlan productName
-                handleOnboarding
-                void $ ProjectMembers.activateAllMembers pid
-                Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
+              else
+                Projects.subItemHolder pid firstSubId >>= \case
+                  Projects.HeldElsewhere -> pure $ Left SubscriptionBilledElsewhere
+                  Projects.BoundHere -> attach
+                  Projects.Unclaimed -> if target.attributes.userEmail == Just sess.user.email then attach else pure $ Left SubscriptionNotBound
           _ -> pure $ Left SubscriptionLookupFailed
       Nothing -> do
         -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.

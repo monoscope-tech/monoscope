@@ -1309,7 +1309,7 @@ webhookPostH sigHeaderM rawBody = do
               }
       _ <- Projects.addSubscription sub
       -- Safety net: update project billing if frontend checkout callback failed
-      whenJust (Projects.projectIdFromText projectId) \pid -> ifM (Projects.subItemBilledElsewhere pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
+      whenJust (Projects.projectIdFromText projectId) \pid -> ifM ((== Projects.HeldElsewhere) <$> Projects.subItemHolder pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
         void $ Projects.updateProjectBilling pid (Projects.PlanName plan) (Projects.SubId $ show subItem.subscriptionId) (Projects.SubItemId $ show subItem.id) (Projects.OrderId $ show orderId)
         whenJustM (Projects.projectById pid) \project ->
           Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)

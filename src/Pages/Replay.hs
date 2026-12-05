@@ -42,7 +42,7 @@ import Network.Minio qualified as Minio
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.Metrics qualified as Metrics
 import Pkg.Minio qualified as Storage
-import Pkg.Queue (chunksByBytes, publishJSONToKafka, runSharedProducer)
+import Pkg.Queue (chunksByBytes, publishRawToKafka, runSharedProducer)
 import ProcessMessage (fetchProjectCache, overFreeTierQuota)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
@@ -97,12 +97,18 @@ instance AE.FromJSON ReplayPost where
 replayPostH :: Projects.ProjectId -> ReplayPost -> ATBaseCtx AE.Value
 replayPostH pid body = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
-  capped <- overFreeTierQuota <$> fetchProjectCache pid
-  let messagePayload = AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
+  cache <- fetchProjectCache pid
+  now <- Time.currentTime
+  let payload = toStrict $ AE.encode $ AE.object ["events" AE..= body.events, "sessionId" AE..= body.sessionId, "projectId" AE..= pid, "timestamp" AE..= body.timestamp, "userId" AE..= body.userId, "userEmail" AE..= body.userEmail, "userName" AE..= body.userName]
+  refusal <-
+    if
+      | overFreeTierQuota cache -> pure $ Just Projects.freeTierExceededMessage
+      | isJust cache.dailyLimit -> bool (Just Projects.freeTierReplayExceededMessage) Nothing <$> Projects.admitFreeTierReplay now pid (fromIntegral $ BS.length payload)
+      | otherwise -> pure Nothing
   pubResult <- case ctx.config.rrwebTopics of
-    _ | capped -> Left ("rejected", Projects.freeTierExceededMessage) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
+    _ | Just msg <- refusal -> Left ("rejected", msg) <$ Metrics.bump Metrics.freeTierBatchesDropped [("signal", OA.toAttribute ("replay" :: Text))]
     [] -> pure $ Left ("warning", "No rrweb pubsub topics configured")
-    (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishJSONToKafka topicName messagePayload (HM.fromList [("eventType", "replay")]))
+    (topicName : _) -> first (("warning",) . ("Failed to publish replay event: " <>)) <$> runSharedProducer ctx (publishRawToKafka topicName payload (HM.fromList [("eventType", "replay")]))
   pure $ AE.object $ ["sessionId" AE..= body.sessionId] <> case pubResult of
     Left (status, errMsg) -> ["status" AE..= (status :: Text), "message" AE..= errMsg]
     Right () -> ["status" AE..= ("ok" :: Text)]
@@ -412,12 +418,19 @@ data MergeError
 
 -- | Stream one object to raw (optionally gzip-decompressed) bytes. Shared
 -- transport primitive for both the viewer decode path and the byte-level merge
--- path so fetch/decompress behaviour can't drift between them.
+-- path so fetch/decompress behaviour can't drift between them. A project's own
+-- bucket is tenant-operated, so inflating past the largest shard a merge seals
+-- (one budget plus one message) fails instead of filling the heap.
 fetchRawObject :: Minio.Bucket -> Minio.Object -> Bool -> Minio.Minio BL.ByteString
 fetchRawObject bucket objKey gzipped = do
   src <- Minio.getObject bucket objKey Minio.defaultGetObjectOptions
   bs <- runConduit $ Minio.gorObjectStream src .| CC.sinkLazy
-  pure $ if gzipped then GZip.decompress bs else bs
+  let limit = shardSealBytes + fromIntegral maxReplayMessageBytes
+      inflated = BL.take (limit + 1) (GZip.decompress bs)
+  if
+    | not gzipped -> pure bs
+    | BL.length inflated > limit -> liftIO $ throwIO $ MergeDecodeFailed [(objKey, "inflates past " <> show limit <> " bytes")]
+    | otherwise -> pure inflated
 
 
 -- | Fetch one S3 object as raw decompressed bytes plus the first event's

@@ -180,7 +180,7 @@ import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow, usageCountableDays)
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -1249,18 +1249,14 @@ metricExemplars pid scope (lo, hi) limit = do
 -- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
 -- outside every window. Rows stored before TimeFusion stamped the column fall
 -- back to `timestamp`, as does a store that lacks the column, so this is safe to
--- deploy first. The `timestamp` bounds only prune: an event is at most an hour
--- past receipt ('Opentelemetry.OtlpServer.validTsOr') and retention deletes
--- anything older than 'usageCountableDays'.
+-- deploy first. Never prune on `timestamp`: a sender can date a row anywhere.
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
   stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
   pure \s e ->
-    let lo = addUTCTime (negate . fromInteger $ usageCountableDays * 86400) s
-        hi = addUTCTime 3600 e
-     in if stamped
-          then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e})) AND timestamp > #{lo} AND timestamp <= #{hi}|]
-          else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+    if stamped
+      then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|]
+      else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
