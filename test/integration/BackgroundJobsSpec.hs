@@ -186,8 +186,9 @@ spec = around withTestResources do
     worker <- ExtractionWorker.initWorkerState @() 1 8
     shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
     let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
-        task = ExtractionWorker.DrainFlushTask{projectId = testPid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
-    replicateM_ 32 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ task) `shouldReturn` True
+        task pid = ExtractionWorker.DrainFlushTask{projectId = pid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
+    -- One project may hold only half the queue, so two fill it.
+    for_ [testPid, UUIDId (UUID.fromWords 1 2 3 4)] \pid -> replicateM_ 16 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ (task pid)) `shouldReturn` True
     let refill = ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
     refill
     atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining

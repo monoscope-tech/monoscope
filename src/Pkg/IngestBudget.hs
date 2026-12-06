@@ -1,6 +1,7 @@
-module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, Tally (..), hardCap, rates, pace, keeps) where
+module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, reserveDecode, releaseDecode, Tally (..), hardCap, room, rates, pace, keeps) where
 
 import Control.Concurrent.QSemN qualified as Q
+import Control.Concurrent.STM (stateTVar)
 import Data.Default (Default)
 import Data.Digest.XXHash (xxHash)
 import Data.Fixed (mod')
@@ -10,10 +11,12 @@ import UnliftIO (MonadUnliftIO)
 import UnliftIO.Exception (bracket_)
 
 
--- | Shared by all Kafka consumers in an application context. Queue backpressure
--- bounds raw records; this bounds the raw bytes being expanded into decoded
--- telemetry and database parameters at the same time.
-newtype IngestBudget = IngestBudget Q.QSemN
+-- | Shared by every ingest path in an application context: it bounds the raw bytes being expanded
+-- into decoded telemetry at the same time. Kafka consumers wait for their share ('withIngestBytes');
+-- direct OTLP exports, decoded before their key is checked, are refused past a second, separate
+-- 'ingestByteLimit' ('reserveDecode') for the exporter to retry, since protobuf inflates a run of
+-- empty repeated messages ~100x.
+data IngestBudget = IngestBudget Q.QSemN (TVar Int)
 
 
 ingestByteLimit :: Int
@@ -21,16 +24,25 @@ ingestByteLimit = 64 * 1024 * 1024
 
 
 newIngestBudget :: IO IngestBudget
-newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit
+newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit <*> newTVarIO ingestByteLimit
 
 
 -- | QSemN serves waiters in FIFO order. A record larger than the budget reserves
 -- the whole budget and runs alone: rejecting or waiting for impossible capacity
 -- would strand a valid Kafka record. Cancellation releases acquired capacity.
 withIngestBytes :: MonadUnliftIO m => IngestBudget -> Natural -> m a -> m a
-withIngestBytes (IngestBudget sem) bytes =
+withIngestBytes (IngestBudget sem _) bytes =
   let reservation = fromIntegral $ min (fromIntegral ingestByteLimit) (max 1 bytes)
    in bracket_ (liftIO $ Q.waitQSemN sem reservation) (liftIO $ Q.signalQSemN sem reservation)
+
+
+-- | Reserve @n@ more bytes of the direct exports' decode budget, or nothing when they don't fit.
+reserveDecode :: IngestBudget -> Int -> IO Bool
+reserveDecode (IngestBudget _ free) n = atomically $ stateTVar free \f -> if n <= f then (True, f - n) else (False, f)
+
+
+releaseDecode :: IngestBudget -> Int -> IO ()
+releaseDecode (IngestBudget _ free) n = atomically $ modifyTVar' free (+ n)
 
 
 -- Free-tier sampling: spread a capped project's daily event budget across the UTC day
@@ -39,7 +51,7 @@ withIngestBytes (IngestBudget sem) bytes =
 -- Pacing is ad-budget pacing: each pool keeps with probability (budget left) / (traffic
 -- still expected today). Decisions hash a stable key (trace id, record id, metric series),
 -- so every record sharing a key gets the same answer and a kept trace stays whole. Pacing is
--- approximate: pods read counters a batch apart, and 'hardCap' bounds the overshoot.
+-- approximate, but a project's batches are judged one at a time against 'room', so 'hardCap' holds.
 
 -- | One pool's counters for a capped project, read from @projects.ingest_sampling@.
 -- @seen@ counts before sampling, so yesterday's hours are a usable forecast of today's.
@@ -82,11 +94,21 @@ hardCap budget = budget + budget `div` 5
 -- >>> rates noon 10000 0 (Tally 0 16000 0 0, Tally 2000 9000 0 0) -- error reserve spent
 -- (0.5,0.0)
 rates :: UTCTime -> Int -> Int -> (Tally, Tally) -> (Double, Double)
-rates now budget metered (events, errors)
-  | max metered (events.keptToday + errors.keptToday) >= hardCap budget = (0, 0)
+rates now budget metered pools@(events, errors)
+  | room budget metered pools == 0 = (0, 0)
   | otherwise = (pace now (budget - reserve) events, pace now reserve errors)
   where
     reserve = budget `div` 5
+
+
+-- | Events still keepable today before 'hardCap', by the hourly meter or the two pools' tallies.
+--
+-- >>> room 10000 0 (Tally 9000 0 0 0, Tally 2900 0 0 0)
+-- 100
+-- >>> room 10000 12500 (Tally 0 0 0 0, Tally 0 0 0 0)
+-- 0
+room :: Int -> Int -> (Tally, Tally) -> Int
+room budget metered (events, errors) = max 0 (hardCap budget - max metered (events.keptToday + errors.keptToday))
 
 
 -- | Keep probability for one pool: budget left over traffic still expected before 00:00 UTC.

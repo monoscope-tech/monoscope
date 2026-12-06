@@ -49,6 +49,7 @@ import Effectful.Exception (throwIO)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as Eff
+import Effectful.Time (Time)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers (TeamId)
@@ -58,6 +59,7 @@ import Network.Wreq (defaults, header)
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), liveProjectSql, unUUIDId)
 import Pkg.Prometheus qualified as Prom
+import ProcessMessage (fetchIngestCaches, sampleMetrics)
 import Relude
 import System.Config (AuthContext (..))
 import System.Logging qualified as Log
@@ -309,13 +311,15 @@ markScraped cid status =
 
 -- | Parse an exposition-format body and ingest its (finite) samples as metrics.
 -- Non-finite values (NaN/±Inf) are dropped — Aeson can't encode them — but never
--- silently: the dropped count is logged. Returns the number of samples ingested.
-ingestScrapedBody :: (Concurrent :> es, DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es) => PrometheusScrapeConfig -> UTCTime -> LByteString -> Eff es Int
+-- silently: the dropped count is logged. A capped project's samples are paced like its OTLP
+-- metrics ('sampleMetrics'). Returns the number of samples ingested.
+ingestScrapedBody :: (Concurrent :> es, DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time :> es) => PrometheusScrapeConfig -> UTCTime -> LByteString -> Eff es Int
 ingestScrapedBody cfg now body = do
   appCtx :: AuthContext <- Eff.ask
   let (finite, nonFinite) = partition Prom.isFiniteSample (Prom.parsePrometheus (decodeUtf8 body))
-      records = V.fromList (sampleToMetricRecord cfg now <$> finite)
   unless (null nonFinite) $ Log.logInfo "Prometheus scrape dropped non-finite samples" (AE.object ["config_id" AE..= cfg.id.toText, "dropped" AE..= length nonFinite])
+  caches <- fetchIngestCaches [cfg.projectId]
+  records <- sampleMetrics caches $ V.fromList (sampleToMetricRecord cfg now <$> finite)
   Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes records >>= \case
     Left failure -> throwIO failure
     Right () -> pure (V.length records)

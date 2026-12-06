@@ -128,31 +128,42 @@ data WorkerState s = WorkerState
   }
 
 
--- | Dequeuing acquires the single writer until its callback finishes.
-data WorkQueue a = WorkQueue !(TBQueue a) !(STM.TMVar ())
+-- | Dequeuing acquires the single writer until its callback finishes. An item naming a project
+-- ('keyOf') is refused once that project holds @share@ queued items, so one tenant filling a
+-- shard cannot refuse the tenants hashed beside it.
+data WorkQueue a = WorkQueue
+  { queue :: !(TBQueue a)
+  , available :: !(STM.TMVar ())
+  , keyOf :: a -> Maybe Projects.ProjectId
+  , share :: !Int
+  , held :: !(TVar (HashMap Projects.ProjectId Int))
+  }
 
 
-newWorkQueue :: Natural -> IO (WorkQueue a)
-newWorkQueue capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO ()
+-- | Half the capacity per project.
+newWorkQueue :: (a -> Maybe Projects.ProjectId) -> Natural -> IO (WorkQueue a)
+newWorkQueue keyOf capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO () <*> pure keyOf <*> pure (max 1 (fromIntegral capacity `div` 2)) <*> newTVarIO HM.empty
 
 
 enqueueWork :: WorkQueue a -> a -> STM Bool
-enqueueWork queue item = (True <$ writeWork queue item) `orElse` pure False
+enqueueWork q item = do
+  full <- maybe (pure False) (\pid -> (>= q.share) . HM.findWithDefault 0 pid <$> readTVar q.held) (q.keyOf item)
+  if full then pure False else (True <$ writeWork q item) `orElse` pure False
 
 
 writeWork :: WorkQueue a -> a -> STM ()
-writeWork (WorkQueue queue _) = writeTBQueue queue
+writeWork q item = writeTBQueue q.queue item >> whenJust (q.keyOf item) \pid -> modifyTVar' q.held (HM.insertWith (+) pid 1)
 
 
 withNextWork :: WorkQueue a -> (a -> IO b) -> NotInstrumented (IO b)
-withNextWork (WorkQueue queue available) =
+withNextWork q =
   bracket
-    (atomically $ STM.takeTMVar available >> readTBQueue queue)
-    (const $ atomically $ STM.putTMVar available ())
+    (atomically $ STM.takeTMVar q.available >> readTBQueue q.queue >>= \item -> item <$ whenJust (q.keyOf item) (modifyTVar' q.held . HM.update (\n -> n - 1 <$ guard (n > 1))))
+    (const $ atomically $ STM.putTMVar q.available ())
 
 
 workQueueDrained :: WorkQueue a -> STM Bool
-workQueueDrained (WorkQueue queue available) = (&&) <$> isEmptyTBQueue queue <*> (not <$> STM.isEmptyTMVar available)
+workQueueDrained q = (&&) <$> isEmptyTBQueue q.queue <*> (not <$> STM.isEmptyTMVar q.available)
 
 
 data ShardState s = ShardState
@@ -219,9 +230,9 @@ initWorkerState :: Int -> Int -> IO (WorkerState s)
 initWorkerState numShards queueCapacity = do
   shards <-
     V.replicateM (max 1 numShards) do
-      ingressQ <- newWorkQueue (fromIntegral (max 1 queueCapacity))
-      drainFlushQ <- newWorkQueue 32
-      rehydrationQ <- newWorkQueue 8
+      ingressQ <- newWorkQueue (Just . (.projectId)) (fromIntegral (max 1 queueCapacity))
+      drainFlushQ <- newWorkQueue (Just . (.projectId)) 32
+      rehydrationQ <- newWorkQueue (const Nothing) 8
       drainBuffers <- newIORef HM.empty
       drainTrees <- newIORef HM.empty
       pendingRehydrations <- newIORef HashSet.empty
@@ -233,7 +244,7 @@ initWorkerState numShards queueCapacity = do
   pure WorkerState{shards, lifecycle, droppedBatches, droppedFlushTasks}
 
 
--- | Non-blocking hand-off. Returns False if disabled/full (safety-net retries).
+-- | Non-blocking hand-off. Returns False if disabled, full, or the project holds its share; nothing retries a refused batch.
 submitBatch :: WorkerState s -> ExtractionBatch s -> STM Bool
 submitBatch st batch = do
   phase <- readTVar st.lifecycle

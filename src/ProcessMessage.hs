@@ -104,7 +104,6 @@ import System.Tracing (Tracing, batchSpanAttrs, withSpan_)
 import System.Types (DB)
 import Text.RE.TDFA (RE, re, reRegex)
 import Text.Regex.TDFA qualified as TDFA
-import UnliftIO.Exception (tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, replaceAllFormats, toXXHash)
 
 
@@ -135,16 +134,15 @@ processMessages msgs attrs =
           projects <- HM.fromList . fmapToFst (.id) <$> mapMaybeM Projects.activeProjectById (ordNub $ (\(_, _, _, m) -> UUIDId m.projectId) <$> rMsgs)
           Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projects]) []
           -- ...and only with that project's key when the message carries one, or when the project requires one.
-          keyPids <- HM.fromList <$> traverse (traverseToSnd ProjectApiKeys.getProjectIdByApiKey) (ordNub [k | (_, _, Just k, _) <- rMsgs])
+          keyPids <- HM.fromList . V.toList <$> ProjectApiKeys.projectIdsByProjectApiKeys (V.fromList [k | (_, _, Just k, _) <- rMsgs])
           let live = [(ackId, raw, apiKey, pid, m) | (ackId, raw, apiKey, m) <- rMsgs, let pid = UUIDId m.projectId, HM.member pid projects]
-              keyOf k pid = HM.lookup k keyPids == Just (Just pid)
+              keyOf k pid = HM.lookup k keyPids == Just pid
               requiresKey pid = any (.requireBoundPubsub) (HM.lookup pid projects)
               mismatched = [pid | (_, _, Just k, pid, _) <- live, not (keyOf k pid)]
               (refused, unbound) = L.partition requiresKey [pid | (_, _, Nothing, pid, _) <- live]
               accepted = [(ackId, raw, pid, m) | (ackId, raw, apiKey, pid, m) <- live, maybe (not $ requiresKey pid) (`keyOf` pid) apiKey]
           Metrics.count Metrics.pubsubCredentialMismatch (length mismatched) []
           for_ [(False, unbound), (True, refused)] \(r, ps) -> Metrics.count Metrics.pubsubUnbound (length ps) [("refused", OA.toAttribute r)]
-          unless (null unbound) $ Projects.markPubsubUnkeyed (ordNub unbound)
           unless (null mismatched && null refused)
             $ Log.logAttention "Pub/Sub messages dropped: missing or foreign API key" (AE.object ["mismatched_projects" AE..= ordNub mismatched, "unbound_refused_projects" AE..= ordNub refused])
           projectCaches <- fetchIngestCaches (ordNub [pid | (_, _, pid, _) <- accepted])
@@ -177,10 +175,11 @@ overFreeTierQuota cache = any ((cache.row.dailyUsage >=) . IngestBudget.hardCap)
 -- | Keep a capped project's share of the batch ("Pkg.IngestBudget") and record what it saw; records
 -- of uncapped or unknown projects pass through. Records sharing a key share a verdict: a key
 -- with any error in the batch is judged at the error rate, so a trace stays whole within a
--- batch (one split across batches can be judged at two rates). A sampled
--- record is stamped with its weight (1/p), so what it stands for can be counted back up.
+-- batch (one split across batches can be judged at two rates, and the last room before
+-- 'IngestBudget.hardCap' can split one). A sampled record is stamped with its weight (1/p), so
+-- what it stands for can be counted back up.
 sampleCapped
-  :: (DB es, IOE :> es, Log :> es, Time :> es)
+  :: (DB es, IOE :> es, Time :> es)
   => (r -> Text)
   -> (r -> Bool)
   -> (r -> Text)
@@ -192,24 +191,20 @@ sampleCapped projectOf isError keyOf stamp caches records
   | HM.null capped = pure records
   | otherwise = do
       now <- currentTime
-      tallies <- Projects.samplingTallies now (V.fromList $ HM.keys capped)
-      -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
-      let rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (tally pid False, tally pid True))) | (pid, (cache, budget)) <- HM.toList capped]
-          tally pid err = HM.findWithDefault def (pid, err) tallies
-          errorKeys = HashSet.fromList [keyOf r | r <- V.toList records, HM.member (projectOf r) rateOf, isError r]
-          judge r = case HM.lookup (projectOf r) rateOf of
-            Nothing -> (Just r, Nothing)
-            Just (pid, (pEvents, pErrors)) ->
-              let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
-                  keep = IngestBudget.keeps p (keyOf r)
-               in (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep))))
-          judged = V.map judge records
-          counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList judged)
-          total = fold counts
-      -- Counters only steer pacing: losing a batch's worth must not fail the ingest.
-      whenLeftM_ (tryAny $ Projects.recordSampling now (HM.toList counts))
-        $ Log.logAttention "Free-tier sampling counters not recorded; pacing may drift"
-        . show @Text
+      (judged, total) <- Projects.sampleUnderLock now (V.fromList $ HM.keys capped) \tallies ->
+        let pools pid = (HM.findWithDefault def (pid, False) tallies, HM.findWithDefault def (pid, True) tallies)
+            -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
+            rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
+            errorKeys = HashSet.fromList [keyOf r | r <- V.toList records, HM.member (projectOf r) rateOf, isError r]
+            judge left r = case HM.lookup (projectOf r) rateOf of
+              Nothing -> (left, (Just r, Nothing))
+              Just (pid, (pEvents, pErrors)) ->
+                let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
+                    keep = IngestBudget.keeps p (keyOf r) && HM.findWithDefault 0 pid left > 0
+                 in (bool left (HM.adjust (subtract 1) pid left) keep, (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep)))))
+            verdicts = snd $ mapAccumL judge (HM.mapWithKey (\pid (cache, budget) -> IngestBudget.room budget cache.row.dailyUsage (pools pid)) capped) records
+            counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList verdicts)
+         in ((verdicts, fold counts), HM.toList counts)
       Metrics.count Metrics.freeTierSampledOut (getSum $ total.seen - total.kept) []
       pure $ V.mapMaybe fst judged
   where
@@ -218,7 +213,7 @@ sampleCapped projectOf isError keyOf stamp caches records
 
 -- | 'sampleCapped' for spans and logs: a trace is kept or dropped whole, and a kept record
 -- carries @monoscope.sample_weight@.
-sampleSpans :: (DB es, IOE :> es, Log :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.OtelLogsAndSpans -> Eff es (V.Vector Telemetry.OtelLogsAndSpans)
+sampleSpans :: (DB es, IOE :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.OtelLogsAndSpans -> Eff es (V.Vector Telemetry.OtelLogsAndSpans)
 sampleSpans =
   sampleCapped
     (.project_id)
@@ -230,7 +225,7 @@ sampleSpans =
 -- | 'sampleCapped' for metrics: a series is kept or dropped whole, so no kept series has holes.
 -- Points carry no weight; a series stands for itself. Metrics share the events pool with
 -- non-error logs and spans.
-sampleMetrics :: (DB es, IOE :> es, Log :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.MetricRecord -> Eff es (V.Vector Telemetry.MetricRecord)
+sampleMetrics :: (DB es, IOE :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.MetricRecord -> Eff es (V.Vector Telemetry.MetricRecord)
 sampleMetrics = sampleCapped (UUID.toText . (.projectId)) (const False) Telemetry.metricSeriesId (\_ r -> r)
 
 

@@ -54,7 +54,7 @@ import Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields qualified as PMF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Servant (ServerError (..), getResponse)
 import Servant.API (ResponseHeader (..), lookupResponseHeader, parseUrlPiece)
-import System.Config (AuthContext (..))
+import System.Config (AuthContext (..), EnvConfig (..))
 import Text.Read (read)
 import Utils (formatUTC, formatUTCMicros, lookupIcon)
 
@@ -766,6 +766,14 @@ spec = do
       n `shouldBe` 3
       (sort <$> telemetryDbQuery @_ @(Text, Text, Maybe Text) tr [sql| SELECT metric_name, metric_type, aggregation_temporality FROM otel_metrics WHERE project_id = ? |] (Only pid.toText))
         `shouldReturn` [("http_requests_total", "SUM", Just "CUMULATIVE"), ("http_requests_total", "SUM", Just "CUMULATIVE"), ("temperature_celsius", "GAUGE", Nothing)]
+      -- scrapeIngest_overFreeTierCap_storesNothing: scrapes wrote past the free-tier cap the OTLP doors enforce.
+      capped <- createTestProject tr "prometheus-capped"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only capped)
+      dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, total_metrics, window_start, window_end) VALUES (?, ?, 0, ?, ?)|] (capped, 2 * Projects.freeTierDailyMaxEvents, frozenTime, addUTCTime 3600 frozenTime)
+      insert capped PromCfg.CKPrometheus "svc-capped" "http://capped/metrics" 60
+      cappedCfg <- maybe (fail "svc-capped missing") pure . viaNonEmpty head =<< configs capped
+      runTestBg frozenTime tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{enableFreetier = True}}} (PromCfg.ingestScrapedBody cappedCfg frozenTime promBody) `shouldReturn` 0
+      telemetryDbQuery tr [sql| SELECT COUNT(*)::INT FROM otel_metrics WHERE project_id = ? |] (Only capped.toText) `shouldReturn` [Only (0 :: Int)]
 
       -- A duplicate name hits UNIQUE(project_id, name) (migration 0103) and becomes an inline error
       -- that keeps the draft — not a 500, not a redirect, not a second row; so does a private URL.
