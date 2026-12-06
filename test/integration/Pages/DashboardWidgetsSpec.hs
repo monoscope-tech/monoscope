@@ -842,7 +842,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     _ <- testServant tr $ yaml $ "variables:\n  - {key: \"" <> key <> "\", title: Region, type: values, options: [[a]]}\nwidgets:\n  - {type: stat, title: Awaiting, query: 'name == \"{{var-" <> key <> "}}\"'}\n"
     (_, PageCtx _ awaiting) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
     let html = renderT awaiting
-    ("Choose Region" `T.isInfixOf` html, filter ("alert(1)" `T.isInfixOf`) $ map (T.takeWhile (/= '"')) $ drop 1 $ T.splitOn " _=\"" html) `shouldBe` (True, [])
+    ("Choose Region" `T.isInfixOf` html, [a | sep <- [" _=\"", " onclick=\""], a <- T.takeWhile (/= '"') <$> drop 1 (T.splitOn sep html), "alert(1)" `T.isInfixOf` a]) `shouldBe` (True, [])
 
     posted <- call tr $ Widget.widgetPostH testPid Nothing Nothing Nothing (widgetOf Widget.WTStat "Png")
     stamped <- maybe (pure Nothing) (Widget.decodeWidgetZ . decodeUtf8 . urlDecode True . encodeUtf8 . T.takeWhile (/= '&') . snd . T.breakOnEnd "widgetZ=") posted.pngUrl

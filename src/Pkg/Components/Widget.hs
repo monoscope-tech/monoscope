@@ -1475,7 +1475,7 @@ awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
       _ -> "draw this chart"
     pickFirst =
       button_
-        [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", data_ "key" firstKey, term "_" "on click set el to document.querySelector('.dash-variable:has([name=' + CSS.escape(@data-key) + ']) .tagify__input') then if el call el.focus() end"]
+        [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", data_ "key" firstKey, onclick_ "document.querySelector('.dash-variable:has([name=' + CSS.escape(this.dataset.key) + ']) .tagify__input')?.focus()"]
         $ toHtml ("Choose " <> firstTitle)
 
 
