@@ -115,7 +115,7 @@ export const buildAssets = async (config) => writeFileSync(process.env.ASSET_CON
 registerHooks({ resolve(specifier, context, next) {
   return specifier === '@earendil-works/gondolin' ? { url: ${JSON.stringify(sdk)}, shortCircuit: true } : next(specifier, context);
 } });`);
-      const env = { ...process.env, PATH: root, ENGINE_LOG: join(root, 'engine.jsonl'), ASSET_CONFIG: join(root, 'assets.json') };
+      const env = { ...process.env, PATH: root, ENGINE_LOG: join(root, 'engine.jsonl'), ASSET_CONFIG: join(root, 'assets.json'), IMPACT_REVIEW_DEPS_IMAGE: 'deps' };
       delete env.IMPACT_REVIEW_CONTAINER_ENGINE;
       if (preferred) env.IMPACT_REVIEW_CONTAINER_ENGINE = preferred;
       const build = () => exec(process.execPath, ['--import', hook, fileURLToPath(new URL('./build-guest.mjs', import.meta.url)), profile, join(root, 'output')], { env, timeout: 30000 });

@@ -1,0 +1,22 @@
+name: Verified dependency image
+
+# The deps image's latest tag is one any GH_TOKEN holder can move; containers run it by the digest master's
+# deps-image run signed. No login: fork PRs have no GH_TOKEN, and the package is public.
+on:
+  workflow_call:
+    outputs:
+      image:
+        description: monoscope-deps by signed digest
+        value: ${{ jobs.resolve.outputs.image }}
+
+jobs:
+  resolve:
+    name: Resolve
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.deps.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: deps
+        run: scripts/ci/release.sh deps-image

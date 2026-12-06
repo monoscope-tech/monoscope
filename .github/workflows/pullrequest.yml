@@ -45,6 +45,12 @@ jobs:
       - id: haskell
         run: scripts/ci/ci.sh gate build doctests unit-tests cli-tests integration-tests e2e
 
+  deps:
+    name: Dependency image
+    needs: gate
+    if: needs.gate.outputs.skip_haskell != 'true'
+    uses: ./.github/workflows/verified-deps.yml
+
   # Build frontend once and share via artifacts
   frontend:
     name: Build Frontend
@@ -87,7 +93,7 @@ jobs:
 
   build-and-test:
     name: Build and Test
-    needs: [gate, frontend]
+    needs: [gate, frontend, deps]
     if: needs.gate.outputs.skip_haskell != 'true'
     runs-on: ubuntu-24.04
     # 60, matching Deploy. 30 was measured as below the floor there (~1.5m
@@ -99,7 +105,7 @@ jobs:
     # again — the wall would quietly defeat the caching.
     timeout-minutes: 60
     container: &hs-container
-      image: ghcr.io/monoscope-tech/monoscope-deps:latest
+      image: ${{ needs.deps.outputs.image }}
       env:
         CABAL_DIR: /root/.cabal
     services: &hs-services
@@ -274,7 +280,7 @@ jobs:
   # win the key from the job that builds every suite.
   e2e:
     name: E2E
-    needs: [gate, frontend]
+    needs: [gate, frontend, deps]
     if: needs.gate.outputs.skip_e2e != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40

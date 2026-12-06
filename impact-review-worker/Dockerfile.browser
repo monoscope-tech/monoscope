@@ -3,7 +3,7 @@
 # packages build against, mise for whatever else a repository pins, and the proof kit at /opt/proof-kit.
 # Nothing here knows a repository: services (Postgres, MySQL, …) install on demand through
 # `proof-service`, and prepare.sh builds each checkout from its own lockfiles.
-ARG DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps:latest
+ARG DEPS_IMAGE
 FROM ${DEPS_IMAGE} AS cabal-store
 FROM node:24-bookworm-slim AS node
 FROM golang:1.24-bookworm AS go

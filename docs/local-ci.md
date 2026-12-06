@@ -89,7 +89,8 @@ the repo. Fork PRs can't create them, and can't be affected by them.
 ## Fidelity, and where your laptop falls short
 
 `make ci` runs in `ghcr.io/monoscope-tech/monoscope-deps` — the same image the
-workflow uses, and it is multi-arch, so it runs natively on Apple Silicon. The
+workflow uses, by the digest master's `deps-image.yml` run signed (`release.sh deps-image`, so the
+host needs `cosign`), and it is multi-arch, so it runs natively on Apple Silicon. The
 service containers, their env, and the tuning in `ci/compose.yml` are kept
 identical to the workflows for the same reason.
 
@@ -298,7 +299,9 @@ To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
 `ghcr.io/monoscope-tech/monoscope-deps@sha256:<digest>`. Mutable tags are rejected.
 Without that pin, `monoscope-deps:latest` is used only if master's `deps-image.yml` signed it
 (or the Mac key did); that run signs the index over the digests its own arch builds pushed, never a tag lookup.
-No image build imports a registry layer cache, which any GH_TOKEN holder can write.
+No image build imports a registry layer cache, which any GH_TOKEN holder can write, and the runner
+fallback restores no Actions cache, which any job in master's cache scope can write. CI containers,
+CLI releases, `make ci` and the proof guest run the deps image by that same signed digest.
 CI consumes the completed commit image or its source-tree alias. It verifies
 Linux AMD64, the source-tree label and the builder's signature before reuse. Changes to floating base
 tags do not invalidate that completed artifact during a merge.

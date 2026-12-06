@@ -87,6 +87,19 @@ main() {
   curl -fsSL -o "${tmpdir}/checksums.txt" "$checksum_url" \
     || error "Failed to download checksums"
 
+  # The checksums are signed keylessly by this repository's release workflow for this exact tag.
+  if command -v cosign >/dev/null 2>&1; then
+    info "Verifying signature..."
+    { curl -fsSL -o "${tmpdir}/checksums.txt.sigstore.json" "${checksum_url}.sigstore.json" &&
+      cosign verify-blob --bundle "${tmpdir}/checksums.txt.sigstore.json" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-identity "https://github.com/${REPO}/.github/workflows/cli-release.yml@refs/tags/${version}" \
+        "${tmpdir}/checksums.txt" >/dev/null 2>&1; } \
+      || error "Signature verification failed: ${version}'s checksums were not signed by its release workflow"
+  else
+    info "cosign not found; skipping signature verification (checksum only)"
+  fi
+
   (cd "$tmpdir" && grep "$archive_name" checksums.txt | sha256sum -c --quiet 2>/dev/null) \
     || (cd "$tmpdir" && grep "$archive_name" checksums.txt | shasum -a 256 -c --quiet 2>/dev/null) \
     || error "Checksum verification failed"

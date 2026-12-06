@@ -35,4 +35,4 @@ hlint	hlint	src shared/src cli .hlint.yaml
 repo-lint	actionlint hpack	.github @hs monoscope.cabal auto-instrument-config.toml scripts/disk-guard
 ui-tests	node	@fe @uisrc
 e2e	ghc node pg	@hs @fe e2e scripts/e2e.sh
-release-tests	node docker make lsof ps	scripts/ci/release.sh scripts/ci/release-test.mjs Dockerfile scripts/disk-guard Makefile scripts/kill-live-reload-test.mjs .github/workflows/deps-image.yml
+release-tests	node docker make lsof ps	scripts/ci/release.sh scripts/ci/release-test.mjs Dockerfile scripts/disk-guard Makefile scripts/kill-live-reload-test.mjs .github scripts/install.sh impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs

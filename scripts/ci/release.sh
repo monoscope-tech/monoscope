@@ -33,10 +33,15 @@ pushed_digest() {
   node -p 'const m = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); m["containerimage.digest"] ?? m["containerimage.descriptor"].digest' "$1"
 }
 DEPS=ghcr.io/monoscope-tech/monoscope-deps
-# The build base: an explicit operator pin, else monoscope-deps:latest only if master's deps-image run signed it.
+# Every build base and CI container: an explicit operator pin, else monoscope-deps:latest only if master's
+# deps-image run signed it.
 deps_image() {
   local digest
-  [ -z "${MONOSCOPE_DEPS_IMAGE:-}" ] || { echo "$MONOSCOPE_DEPS_IMAGE"; return; }
+  if [ -n "${MONOSCOPE_DEPS_IMAGE:-}" ]; then
+    [[ "$MONOSCOPE_DEPS_IMAGE" =~ ^ghcr\.io/monoscope-tech/monoscope-deps@sha256:[a-f0-9]{64}$ ]] || die "MONOSCOPE_DEPS_IMAGE must name an immutable monoscope-deps digest"
+    echo "$MONOSCOPE_DEPS_IMAGE"
+    return
+  fi
   digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
 }
 # deps-image.yml's index over the digests its own arch builds pushed; their tags stay writable until this signs.
@@ -167,7 +172,6 @@ build() {
     [ -z "$digest" ] || return 0
   fi
   deps=$(deps_image)
-  [[ "$deps" =~ ^ghcr\.io/monoscope-tech/monoscope-deps@sha256:[a-f0-9]{64}$ ]] || die "MONOSCOPE_DEPS_IMAGE must name an immutable monoscope-deps digest"
   runtime="debian@$(registry_digest debian:12-slim)"
   fingerprint=$(printf 'monoscope-image-v1\nlinux/amd64\n%s\n%s\n%s\n' "$tree" "$deps" "$runtime" | sha256)
   need_signing_key
@@ -257,16 +261,18 @@ case "${1:-}" in
   build) shift; build "$@" ;;
   await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
+  deps-image) deps=$(deps_image); output image "$deps"; echo "$deps" ;;
   deps-manifest) deps_manifest "$2" "${3:-}" "${4:-}" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
   local-builder) require_local_builder ;;
   current-master) current_master "$2" ;;
+  on-master) newer_trees "$(git rev-parse "$2^{commit}")" >/dev/null || die "$2 is not on master" ;;
   verified) verified_digest "$2" "${3:-}" ;;
   latest)
     current_master "$2"
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | await | worker sha | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | await | worker sha | deps-image | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
 esac
