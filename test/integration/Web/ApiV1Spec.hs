@@ -386,8 +386,11 @@ spec = describe "API v1" do
       clone busy 40 noisy.id
       lone <- runB $ ApiH.apiMonitorCreate quiet (input 1 15)
       now <- getTestTime tr.trTestClock
+      -- A row written below its plan's minimum (before the limit, or by another writer) waits it out.
+      dbExec tr [sql|UPDATE monitors.query_monitors SET check_interval_mins = 1, last_evaluated = ? WHERE id = ?|] (addUTCTime (-600) now, hourly.id)
       due <- map (.id) <$> runTestBg now tr (Monitors.getActiveQueryMonitors now)
       take 3 due `shouldContain` [lone.id]
+      due `shouldNotContain` [hourly.id]
 
     it "dashboards: create into everyone, star, apply idempotently without taking over repository-owned paths, bulk and single delete" \tr -> do
       let runB :: ATBaseCtx a -> IO a

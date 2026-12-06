@@ -77,7 +77,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins)
+import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins, planLimits)
 import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -395,22 +395,22 @@ monitorRemoveTeam pid monitorId teamId =
     |]
 
 
--- | The monitors due at @now@, round-robin across projects (each project's longest-waiting first),
--- so one project's many monitors can't hold every other project's behind them in the tick.
+-- | The monitors due at @now@, every project's longest-waiting first, so one project's many monitors
+-- can't hold every other project's behind them. A plan's minimum interval holds whoever wrote the row.
 getActiveQueryMonitors :: DB es => UTCTime -> Eff es [QueryMonitor]
 getActiveQueryMonitors now =
   Hasql.interp
     ( selectFrom @QueryMonitor
         <> [HI.sql|
-          JOIN (
-            SELECT m.id AS due_id, row_number() OVER (PARTITION BY m.project_id ORDER BY m.last_evaluated NULLS FIRST, m.id) AS turn
-            FROM monitors.query_monitors m JOIN projects.projects p ON p.id = m.project_id AND p.active AND p.deleted_at IS NULL
-            WHERE m.deactivated_at IS NULL AND m.deleted_at IS NULL
-              AND (m.last_evaluated IS NULL OR m.last_evaluated <= #{now}::timestamptz - m.check_interval_mins * interval '1 minute')
-          ) due ON due.due_id = query_monitors.id
-          ORDER BY due.turn, query_monitors.last_evaluated NULLS FIRST
+          JOIN projects.projects p ON p.id = query_monitors.project_id AND p.active AND p.deleted_at IS NULL
+          WHERE query_monitors.deactivated_at IS NULL AND query_monitors.deleted_at IS NULL
+            AND (query_monitors.last_evaluated IS NULL OR query_monitors.last_evaluated <= #{now}::timestamptz - interval '1 minute'
+                  * GREATEST(query_monitors.check_interval_mins, CASE lower(p.payment_plan) WHEN 'free' THEN #{minOf "Free"} WHEN 'onboarding' THEN #{minOf "ONBOARDING"} ELSE #{minOf ""} END))
+          ORDER BY row_number() OVER (PARTITION BY query_monitors.project_id ORDER BY query_monitors.last_evaluated NULLS FIRST, query_monitors.id), query_monitors.last_evaluated NULLS FIRST
         |]
     )
+  where
+    minOf = (.minCheckIntervalMins) . planLimits
 
 
 queryMonitorByWidgetId :: DB es => Projects.ProjectId -> Maybe (UUIDId "dashboard") -> Text -> Eff es (Maybe QueryMonitor)

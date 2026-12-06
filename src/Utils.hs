@@ -2259,6 +2259,16 @@ addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) emb
       IP.IPv4 _ -> Nothing
 
 
+-- | Same scheme, host and port.
+--
+-- >>> map (sameOrigin "https://a.example.com/metrics") ["https://A.example.com/other?x=1", "http://a.example.com/metrics", "https://a.example.com.evil.io/metrics", "https://a.example.com:8443/metrics", "nonsense"]
+-- [True,False,False,False,False]
+sameOrigin :: Text -> Text -> Bool
+sameOrigin a b = maybe False ((== origin b) . Just) (origin a)
+  where
+    origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
+
+
 -- | Reject non-http(s) schemes and hosts that resolve to the internal network
 -- (loopback, link-local, RFC-1918, ULA, IPv4-mapped IPv6, and obfuscated numeric
 -- literals — octal/decimal/short forms), to blunt SSRF via the scrape URL. This vets the
@@ -2272,16 +2282,6 @@ addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) emb
 -- [False,False]
 -- >>> map safeScrapeUrl ["http://[fe9f::1]/m", "http://[fc00::1]/m", "http://[2001:db8::1]/m"]
 -- [False,False,True]
--- | Same scheme, host and port.
---
--- >>> map (sameOrigin "https://a.example.com/metrics") ["https://A.example.com/other?x=1", "http://a.example.com/metrics", "https://a.example.com.evil.io/metrics", "https://a.example.com:8443/metrics", "nonsense"]
--- [True,False,False,False,False]
-sameOrigin :: Text -> Text -> Bool
-sameOrigin a b = isJust (origin a) && origin a == origin b
-  where
-    origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
-
-
 safeScrapeUrl :: Text -> Bool
 safeScrapeUrl u = case parseURI (toString (T.strip u)) of
   Nothing -> False

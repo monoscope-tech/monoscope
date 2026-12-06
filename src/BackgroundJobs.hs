@@ -4865,7 +4865,7 @@ serviceMapEdgeLimit = 20000
 dispatchPrometheusScrapes :: Config.AuthContext -> ATBackgroundCtx ()
 dispatchPrometheusScrapes authCtx = do
   -- A lease lasts one interval, so jobs still queued past it would be leased and queued again.
-  backlog <- Hasql.interpScalar [HI.sql|SELECT count(*)::int8 FROM background_jobs WHERE status IN ('queued', 'retry') AND payload->>'tag' = 'PrometheusScrapeOne'|]
+  backlog <- Hasql.interpScalar [HI.sql|SELECT count(*)::int8 FROM (SELECT 1 FROM background_jobs WHERE status IN ('queued', 'retry') AND payload->>'tag' = 'PrometheusScrapeOne' LIMIT #{prometheusScrapeBatchLimit}) q|]
   when (backlog >= fromIntegral prometheusScrapeBatchLimit) $ Log.logAttention "Prometheus scrape backlog at the batch limit; claiming nothing this tick" backlog
   due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion (max 0 $ prometheusScrapeBatchLimit - fromIntegral @Int64 backlog)
   unless (null due) do

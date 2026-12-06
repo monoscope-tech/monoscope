@@ -304,7 +304,8 @@ importDefinition resource observed definition = runExceptT do
           pure
             ( [HI.sql| INSERT INTO apis.prometheus_scrape_configs (id, project_id, kind, name, url, scrape_interval_seconds, extra_labels, expected_status, enabled)
               VALUES (#{resource.localId}, #{resource.projectId}, 'uptime', #{name}, #{url}, #{input.intervalSeconds}, '{}', #{input.expectedStatus}, #{input.enabled})
-              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, url = EXCLUDED.url, scrape_interval_seconds = EXCLUDED.scrape_interval_seconds, expected_status = EXCLUDED.expected_status, enabled = EXCLUDED.enabled, updated_at = #{now}
+              -- Headers can hold credentials the file never carries: a new URL doesn't inherit them.
+              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, url = EXCLUDED.url, request_headers = CASE WHEN apis.prometheus_scrape_configs.url = EXCLUDED.url THEN apis.prometheus_scrape_configs.request_headers ELSE EXCLUDED.request_headers END, scrape_interval_seconds = EXCLUDED.scrape_interval_seconds, expected_status = EXCLUDED.expected_status, enabled = EXCLUDED.enabled, updated_at = #{now}
               WHERE apis.prometheus_scrape_configs.project_id = EXCLUDED.project_id |]
             , incoming
             )

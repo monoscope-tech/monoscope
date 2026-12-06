@@ -133,7 +133,7 @@ import Relude hiding (ask, asks)
 import Servant (FromHttpApiData (..), Header, Headers, addHeader, err400, err503, errBody)
 import System.Config
 import System.Types (ATAuthCtx, ATBaseCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addReswap, addSuccessToast, addTriggerEvent, done, successToast)
-import Utils (LoadingSize (..), calculateCycleStartDate, countNoun, faSprite_, fmtDate, fmtInt, formatBytes, formatFixedCommas, formatUTC, freshWebhookTimestamp, hmacSha256, hmacSha256Hex, hostPath, htmxIndicator_, uiToggle_)
+import Utils (LoadingSize (..), calculateCycleStartDate, constEqText, countNoun, faSprite_, fmtDate, fmtInt, formatBytes, formatFixedCommas, formatUTC, freshWebhookTimestamp, hmacSha256, hmacSha256Hex, hostPath, htmxIndicator_, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -1314,8 +1314,8 @@ webhookPostH sigHeaderM rawBody = do
       -- Unsigned, the subscription is stored unbound: pricingUpdateH still attaches it for the buyer.
       let signedPid = do
             CustomData{projectId = Just p, projectSig = Just sig} <- dat.meta.customData
-            guard $ verifyLemonSqueezySignature sig ("checkout:" <> encodeUtf8 p) secret
-            Projects.projectIdFromText p
+            pid <- Projects.projectIdFromText p
+            pid <$ guard (constEqText sig $ lsCheckoutSig envConfig.lemonSqueezyWebhookSecret pid)
           projectId = maybe "" (.toText) signedPid
           sub =
             Projects.LemonSub
