@@ -134,7 +134,7 @@ import Models.Projects.ProjectApiKeys (decryptAPIKey, decryptSecret, encryptSecr
 import Models.Projects.Projects (PersistentSessionId, ProjectId)
 import Network.HTTP.Client (Manager)
 import Network.Wreq qualified as Wreq
-import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), selectFrom)
+import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), columnsAs, selectFrom)
 import Pkg.Git qualified as Git
 import Relude hiding (Reader)
 import Relude.Extra.Bifunctor (bimapF)
@@ -219,7 +219,7 @@ connectRepository pid cid repository =
                  SELECT project_id, host, api_base, projects.git_identity_name(host, #{owner}), projects.git_identity_name(host, #{repo}), id, #{repository.private} FROM projects.git_credentials
                  WHERE project_id = #{pid} AND id = #{cid}
                  ON CONFLICT (project_id, host, api_base, owner, repo) DO UPDATE SET credential_id = EXCLUDED.credential_id, private = EXCLUDED.private
-                 RETURNING * |]
+                 RETURNING ^{columnsAs @Repository "repositories"} |]
 
 
 data RemovalError = ConnectionMissing | SyncRunning
@@ -262,7 +262,7 @@ enableRepositoryDashboardSync pid rid cid branch prefix secret =
              SELECT r.project_id, r.host, r.api_base, r.owner, r.repo, #{branch}, c.installation_id, c.access_token, #{secret}, #{prefix}
              FROM connected r JOIN projects.git_credentials c ON c.id = r.credential_id
              ON CONFLICT (project_id, host, api_base, owner, repo) DO NOTHING
-             RETURNING * |]
+             RETURNING ^{columnsAs @GitHubSync "git_sync"} |]
 
 
 -- | Dashboard file configuration for one repository.
@@ -555,7 +555,7 @@ insertGitHubSync encKey pid host apiBase ownerVal repoVal branchVal creds webhoo
                ON CONFLICT (project_id, host, api_base, owner, repo) DO NOTHING
              )
              INSERT INTO projects.git_sync (project_id, host, api_base, owner, repo, branch, installation_id, access_token, webhook_secret, path_prefix)
-             VALUES (#{pid}, #{host}, #{apiBase}, projects.git_identity_name(#{host}, #{ownerVal}), projects.git_identity_name(#{host}, #{repoVal}), #{branchVal}, #{instM}, #{tokenM}, #{webhookSecretVal}, #{prefix}) RETURNING * |]
+             VALUES (#{pid}, #{host}, #{apiBase}, projects.git_identity_name(#{host}, #{ownerVal}), projects.git_identity_name(#{host}, #{repoVal}), #{branchVal}, #{instM}, #{tokenM}, #{webhookSecretVal}, #{prefix}) RETURNING ^{columnsAs @GitHubSync "git_sync"} |]
 
 
 -- | Re-point a sync row at a repository. 'Nothing' keeps what is stored: a form that left the
@@ -582,7 +582,7 @@ updateGitHubSync encKey sid ownerVal repoVal branchVal tokenM prefixM = do
              SET owner = projects.git_identity_name(host, #{ownerVal}), repo = projects.git_identity_name(host, #{repoVal}), branch = #{branchVal}, sync_enabled = true, updated_at = #{now}
                , access_token = COALESCE(#{encrypted}, access_token)
                , path_prefix = COALESCE(#{prefixM}, path_prefix)
-             WHERE id = #{sid} RETURNING * |]
+             WHERE id = #{sid} RETURNING ^{columnsAs @GitHubSync "git_sync"} |]
 
 
 -- | Record a pull, and retire the announcement it satisfied.
@@ -623,7 +623,7 @@ clearAnnouncedRevision sid =
 pauseGitSync :: (DB es, Time :> es) => ProjectId -> GitHubSyncId -> Eff es (Maybe GitHubSync)
 pauseGitSync pid sid = do
   now <- Time.currentTime
-  Hasql.interp [HI.sql| UPDATE projects.git_sync SET sync_enabled = false, updated_at = #{now} WHERE project_id = #{pid} AND id = #{sid} RETURNING * |]
+  Hasql.interp [HI.sql| UPDATE projects.git_sync SET sync_enabled = false, updated_at = #{now} WHERE project_id = #{pid} AND id = #{sid} RETURNING ^{columnsAs @GitHubSync "git_sync"} |]
 
 
 deleteGitHubSync :: (DB es, Time :> es) => GitHubSyncId -> Eff es (Either RemovalError ())

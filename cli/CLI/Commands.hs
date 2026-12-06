@@ -1170,8 +1170,8 @@ runStatus cfg opts mode = do
   issues <- apiGetJson @_ @(Wire.Paged AE.Value) cfg "/api/v1/issues" [("status", "open"), ("per_page", "5")]
   monitorsE <- apiGetJson @_ @AE.Value cfg "/api/v1/monitors" []
   -- Nothing answered (a refused login, a wrong project, no network): zeros would read as a quiet project.
-  let failures = mapMaybe (.error) [volume, errors, byService] <> map renderAPIError (lefts [void issues, void monitorsE])
-  whenJust (guard (length failures == 5) *> viaNonEmpty head failures) dieWith
+  let outcomes = map (maybeToLeft ()) ((.error) <$> [volume, errors, byService]) <> map (first renderAPIError) [void issues, void monitorsE]
+  whenJust (nonEmpty (lefts outcomes)) \fs -> when (length fs == length outcomes) $ dieWith (head fs)
   let monitors = fromRight AE.Null monitorsE
       total md = if isJust md.error then AE.Null else AE.toJSON $ sum (mapMaybe (join . (V.!? 1)) (V.toList md.dataset))
       summary =

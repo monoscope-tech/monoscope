@@ -3,6 +3,7 @@
 module Pages.Projects.ProjectsSpec (spec) where
 
 import BackgroundJobs qualified
+import BackgroundJobs.Types qualified as Jobs
 import Control.Exception (bracket_, try)
 import Control.Lens (cosmos, (.~), (^..), (^?))
 import Data.Aeson qualified as AE
@@ -274,10 +275,16 @@ spec = around withTestResources do
   it "projectLookups_columnAddedByNewerMigration_stillDecode" \tr -> do
     owner <- runQueryEffect tr (Projects.createEmptyUser "decode@example.com") >>= maybe (fail "user not created") pure
     void $ runQueryEffect tr $ ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers testPid owner PAdmin]
+    paying <- createTestProject tr "decode-billing"
+    dbExec tr [sql|UPDATE projects.projects SET sub_id = 'sub-decode', payment_plan = 'Pro' WHERE id = ?|] (Only paying)
     let lookups = do
           fmap (.id) <$> runQueryEffect tr (Projects.projectById testPid) `shouldReturn` Just testPid
           map (.id) <$> runQueryEffect tr Projects.activeProjects >>= (`shouldContain` [testPid])
           map (.id) <$> runQueryEffect tr (Projects.selectProjectsForUser owner) `shouldReturn` [testPid]
+          -- Plan changes decode the rows they update: a payment webhook landing mid-deploy.
+          void $ runQueryEffect tr $ Jobs.queuePlanChange $ Projects.downgradeToFreeBySubId "sub-decode" Projects.SubscriptionCancelled
+          void $ runQueryEffect tr $ Jobs.queuePlanChange $ Projects.setPlanBySubId (Projects.PlanName "Pro") (Projects.SubItemId "item-decode") (Projects.SubId "sub-decode")
+          (.paymentPlan) <$> projectOf tr paying `shouldReturn` "Pro"
     lookups
     bracket_
       (dbExec tr [sql|ALTER TABLE projects.projects ADD COLUMN from_newer_release int|] ())

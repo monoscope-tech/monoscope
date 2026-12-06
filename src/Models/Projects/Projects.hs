@@ -198,7 +198,6 @@ import Data.Text.Display
 import Data.Time (Day, UTCTime (..), ZonedTime, addUTCTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
-import Database.PostgreSQL.Entity.Internal (expandQualifiedFields')
 import Database.PostgreSQL.Entity.Types
 import Database.PostgreSQL.Simple (FromRow, ToRow)
 import Database.PostgreSQL.Simple.FromField (FromField)
@@ -216,7 +215,7 @@ import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Ids (ProjectId, UserId, pattern UserId)
 import Models.Projects.ApiKeyScope (announceKeys)
-import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), idFromText, rawSql, selectFrom)
+import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), columnsAs, idFromText, selectFrom)
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Parser.Stats (Section)
 import Relude
@@ -641,6 +640,10 @@ insertProject :: DB es => CreateProject -> Eff es ()
 insertProject p = EHasql.interpExecute_ [HI.sql| INSERT INTO projects.projects (id, title, description, payment_plan, time_zone, sub_id, first_sub_item_id, order_id, daily_notif, weekly_notif, endpoint_alerts, error_alerts) VALUES (#{p.id}, #{p.title}, #{p.description}, #{p.paymentPlan}, #{p.timeZone}, #{p.subId}, #{p.firstSubItemId}, #{p.orderId}, #{p.dailyNotif}, #{p.weeklyNotif}, #{p.endpointAlerts}, #{p.errorAlerts}) |]
 
 
+projectCols :: HI.Sql
+projectCols = columnsAs @Project "p"
+
+
 -- | The project row whatever its state — including deactivated and soft-deleted.
 --
 -- Correct only where the caller must see a project that is going away: the
@@ -648,12 +651,6 @@ insertProject p = EHasql.interpExecute_ [HI.sql| INSERT INTO projects.projects (
 -- teardown. Everywhere else, acting on a row this returns means alerting,
 -- billing or serving data for a project that is not supposed to exist —
 -- 'activeProjectById' is what those want.
--- | Named, not @p.*@: a migration adds its column while the previous release still
--- serves, and a positional decode of @p.*@ then fails every lookup until it is replaced.
-projectCols :: HI.Sql
-projectCols = rawSql $ expandQualifiedFields' (fields @Project) "p"
-
-
 projectById :: DB es => ProjectId -> Eff es (Maybe Project)
 projectById pid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where id=#{pid}|]
 

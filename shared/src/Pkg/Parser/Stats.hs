@@ -1514,13 +1514,16 @@ transformAST = reorderSections . combineWheres . markPostSummarizeFilters . fold
   where
     -- Every countif defaults to `countif_` (and two count()s to `count_`); a
     -- repeated name projects one column twice, which DataFusion refuses to plan.
+    -- Names the user chose are reserved first and never change; only defaults take a suffix.
     uniqueAggNames = \case
-      SummarizeCommand aggs by -> SummarizeCommand (snd $ mapAccumL rename S.empty aggs) by
+      SummarizeCommand aggs by -> SummarizeCommand (snd $ mapAccumL rename (S.fromList $ mapMaybe (view (typed @(Maybe Text))) aggs) aggs) by
       s -> s
-    rename taken a =
-      let n = aggName a
-          fresh = fromMaybe n $ find (`S.notMember` taken) (n : [n <> show i | i <- [1 :: Int ..]])
-       in (S.insert fresh taken, if fresh == n then a else set (typed @(Maybe Text)) (Just fresh) a)
+    rename taken a = case view (typed @(Maybe Text)) a of
+      Just _ -> (taken, a)
+      Nothing ->
+        let n = defaultAlias a
+            fresh = fromMaybe n $ find (`S.notMember` taken) (n : [n <> show i | i <- [1 :: Int ..]])
+         in (S.insert fresh taken, if fresh == n then a else set (typed @(Maybe Text)) (Just fresh) a)
     -- An extend after a summarize computes from its aggregates, so it becomes part
     -- of that summarize with the names it reads inlined — first, because a
     -- time-series chart draws the first aggregation. Left as an extend,
@@ -1839,6 +1842,8 @@ unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
 -- Right ["count_","slow"]
 -- >>> definedNames <$> parseQueryToAST "summarize countif(duration > 2000000000), countif(duration > 10000000000), count(), count() by kind"
 -- Right ["countif_","countif_1","count_","count_1"]
+-- >>> definedNames <$> parseQueryToAST "summarize countif(duration > 2000000000), countif(duration > 10000000000), countif_1 = count()"
+-- Right ["countif_","countif_2","countif_1"]
 definedNames :: [Section] -> [Text]
 definedNames sections =
   [ n
