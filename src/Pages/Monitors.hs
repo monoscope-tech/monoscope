@@ -207,8 +207,8 @@ alertUpsertPostH pid form = do
   case monitorFromInput pid now queryMonitorId existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
     Left err -> addToast "error" "Monitor query is invalid" (Just err) Nothing >> addRespHeaders (AlertNoContent "")
     Right queryMonitor ->
-      Monitors.monitorLimitBreach (Projects.planLimits $ Projects.parsePlan project.paymentPlan) (isNothing existingMonitor) queryMonitor >>= \case
-        Just breach -> addToast "error" "Monitor not saved" (Just breach) Nothing >> addRespHeaders (AlertNoContent "")
+      Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) (isNothing existingMonitor) queryMonitor >>= \case
+        Just breach -> addToast "error" "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach) Nothing >> addRespHeaders (AlertNoContent "")
         Nothing -> do
           _ <- Monitors.queryMonitorUpsert queryMonitor
           Projects.logAudit pid Projects.AEMonitorSaved sess (Just $ Projects.AuditTarget Projects.ATMonitor queryMonitorId.toText queryMonitor.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing alertId])

@@ -587,8 +587,8 @@ data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int,
   deriving stock (Eq, Show)
 
 
-planLimits :: Plan -> PlanLimits
-planLimits = \case
+planLimits :: Text -> PlanLimits
+planLimits plan = case parsePlan plan of
   Paid -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
   Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, uptimeChecks = 20}
   Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, uptimeChecks = 20}

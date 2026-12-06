@@ -284,7 +284,7 @@ onboardingCreateUptimesPostH pid form = do
             , contains = Nothing
             , teams = []
             }
-    void $ PromCfg.insertUptime (Projects.planLimits $ Projects.parsePlan project.paymentPlan).uptimeChecks pid spec
+    void $ PromCfg.insertUptime (Projects.planLimits project.paymentPlan).uptimeChecks pid spec
     configs <- PromCfg.configsByProjectId pid PromCfg.CKUptime
     let cfgM = find ((== u) . (.url)) configs
     whenJust cfgM \cfg ->

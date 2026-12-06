@@ -25,6 +25,8 @@ module Models.Apis.Monitors (
   queryMonitorUpsert,
   queryMonitorUpsertSql,
   monitorLimitBreach,
+  MonitorLimit (..),
+  monitorLimitMessage,
   monitorToggleActiveById,
   MonitorBulkAction (..),
   monitorsBulkUpdate,
@@ -243,15 +245,27 @@ queryMonitorUpsert qm = do
   pure updated
 
 
--- | Why a project under @limits@ may not save @qm@: its schedule, or a new monitor past the count.
-monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe Text)
+-- | Why a project's plan refuses a monitor save.
+data MonitorLimit = IntervalBelowPlan Int | WindowTooLong | MonitorCapReached Int
+  deriving stock (Eq, Show)
+
+
+monitorLimitMessage :: MonitorLimit -> Text
+monitorLimitMessage = \case
+  IntervalBelowPlan m -> "This plan checks a monitor at most every " <> show m <> " minutes"
+  WindowTooLong -> "A monitor's time window is at most " <> show maxMonitorWindowMins <> " minutes"
+  MonitorCapReached n -> "This plan allows " <> show n <> " monitors per project"
+
+
+-- | The schedule is checked on every save, the count only for a new monitor.
+monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe MonitorLimit)
 monitorLimitBreach limits isNew qm
-  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ "This plan checks a monitor at most every " <> show limits.minCheckIntervalMins <> " minutes"
-  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just $ "A monitor's time window is at most " <> show maxMonitorWindowMins <> " minutes"
+  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
+  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just WindowTooLong
   | not isNew = pure Nothing
   | otherwise = do
       n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
-      pure $ ("This plan allows " <> show limits.queryMonitors <> " monitors per project") <$ guard (n >= limits.queryMonitors)
+      pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
 
 
 resetEvaluationSql :: HI.Sql

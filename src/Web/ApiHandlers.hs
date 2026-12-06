@@ -553,8 +553,8 @@ saveMonitor pid mid existingM inp = do
   when (inp.timeWindowMins <= 0) $ refuse NonPositiveTimeWindow
   now <- Time.currentTime
   mon <- either (refuse . InvalidMonitorQuery) pure $ monitorFromInput pid now mid existingM inp
-  plan <- maybe Projects.Paid (Projects.parsePlan . (.paymentPlan)) <$> Projects.projectById pid
-  whenJustM (Monitors.monitorLimitBreach (Projects.planLimits plan) (isNothing existingM) mon) (refuse . InvalidRequest)
+  limits <- Projects.planLimits . maybe "" (.paymentPlan) <$> Projects.projectById pid
+  whenJustM (Monitors.monitorLimitBreach limits (isNothing existingM) mon) (refuse . MonitorOverLimit)
   void $ Monitors.queryMonitorUpsert mon
   apiMonitorGet pid mid
 

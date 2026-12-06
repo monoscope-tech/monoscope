@@ -428,7 +428,7 @@ uptimeCheckPostH pid form = act do
   case validUptime form of
     Left r -> pure $ Left r
     Right v -> do
-      let cap = (Projects.planLimits $ Projects.parsePlan project.paymentPlan).uptimeChecks
+      let cap = (Projects.planLimits project.paymentPlan).uptimeChecks
       PromCfg.insertUptime cap pid v >>= \case
         0 -> pure $ Left $ CheckLimitReached cap
         _ -> do

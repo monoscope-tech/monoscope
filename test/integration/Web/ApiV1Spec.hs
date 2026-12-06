@@ -375,7 +375,7 @@ spec = describe "API v1" do
       for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate free i) `shouldThrow` anyException
       count free `shouldReturn` 0
       hourly <- runB $ ApiH.apiMonitorCreate free (input 60 15)
-      clone free (Projects.planLimits Projects.Free).queryMonitors hourly.id
+      clone free (Projects.planLimits "Free").queryMonitors hourly.id
       runB (ApiH.apiMonitorCreate free (input 60 15)) `shouldThrow` anyException
       -- Past the cap, existing monitors still save.
       void $ runB $ ApiH.apiMonitorUpdate free hourly.id (input 120 15)
