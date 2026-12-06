@@ -1,4 +1,4 @@
-module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, Tally (..), hardCap, rates, pace, keeps) where
+module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, Tally (..), hardCap, room, rates, pace, keeps) where
 
 import Control.Concurrent.QSemN qualified as Q
 import Data.Default (Default)
@@ -39,7 +39,7 @@ withIngestBytes (IngestBudget sem) bytes =
 -- Pacing is ad-budget pacing: each pool keeps with probability (budget left) / (traffic
 -- still expected today). Decisions hash a stable key (trace id, record id, metric series),
 -- so every record sharing a key gets the same answer and a kept trace stays whole. Pacing is
--- approximate: pods read counters a batch apart, and 'hardCap' bounds the overshoot.
+-- approximate, but a project's batches are judged one at a time against 'room', so 'hardCap' holds.
 
 -- | One pool's counters for a capped project, read from @projects.ingest_sampling@.
 -- @seen@ counts before sampling, so yesterday's hours are a usable forecast of today's.
@@ -82,11 +82,21 @@ hardCap budget = budget + budget `div` 5
 -- >>> rates noon 10000 0 (Tally 0 16000 0 0, Tally 2000 9000 0 0) -- error reserve spent
 -- (0.5,0.0)
 rates :: UTCTime -> Int -> Int -> (Tally, Tally) -> (Double, Double)
-rates now budget metered (events, errors)
-  | max metered (events.keptToday + errors.keptToday) >= hardCap budget = (0, 0)
+rates now budget metered pools@(events, errors)
+  | room budget metered pools == 0 = (0, 0)
   | otherwise = (pace now (budget - reserve) events, pace now reserve errors)
   where
     reserve = budget `div` 5
+
+
+-- | Events still keepable today before 'hardCap', by the hourly meter or the two pools' tallies.
+--
+-- >>> room 10000 0 (Tally 9000 0 0 0, Tally 2900 0 0 0)
+-- 100
+-- >>> room 10000 12500 (Tally 0 0 0 0, Tally 0 0 0 0)
+-- 0
+room :: Int -> Int -> (Tally, Tally) -> Int
+room budget metered (events, errors) = max 0 (hardCap budget - max metered (events.keptToday + errors.keptToday))
 
 
 -- | Keep probability for one pool: budget left over traffic still expected before 00:00 UTC.

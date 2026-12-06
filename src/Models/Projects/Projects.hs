@@ -65,8 +65,7 @@ module Models.Projects.Projects (
   projectBySubId,
   updateSubItemIdBySubId,
   projectCacheById,
-  samplingTallies,
-  recordSampling,
+  sampleUnderLock,
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
@@ -527,12 +526,16 @@ data SamplingTally = SamplingTally {projectId :: ProjectId, isError :: Bool, kep
   deriving anyclass (HI.DecodeRow)
 
 
-samplingTallies :: DB es => UTCTime -> V.Vector ProjectId -> Eff es (HM.HashMap (ProjectId, Bool) IngestBudget.Tally)
-samplingTallies now pids =
-  HM.fromList
-    . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
-    <$> EHasql.interp
-      [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
+-- | Run @decide@ on capped projects' tallies and add the counts it returns to the hour containing
+-- @now@, under each project's lock: concurrent batches of one project are judged one after another,
+-- each seeing what the last kept, so none can spend the same room ('IngestBudget.room').
+sampleUnderLock :: DB es => UTCTime -> V.Vector ProjectId -> (HM.HashMap (ProjectId, Bool) IngestBudget.Tally -> (a, [((ProjectId, Bool), SampleCounts)])) -> Eff es a
+sampleUnderLock now pids decide = EHasql.transaction TxS.ReadCommitted TxS.Write do
+  void $ EHasql.queryTx @[Text] [HI.sql| SELECT pg_advisory_xact_lock(k)::text FROM (SELECT hashtextextended('ingest_sampling:' || p::text, 0) k FROM unnest(#{pids}) p ORDER BY 1) l |]
+  (result, counts) <-
+    decide . HM.fromList . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
+      <$> EHasql.queryTx
+        [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
                SELECT s.project_id, s.is_error,
                  COALESCE(SUM(s.kept) FILTER (WHERE s.hour >= b.d), 0)::bigint,
                  COALESCE(SUM(s.seen) FILTER (WHERE s.hour >= b.h - interval '1 day' AND s.hour < b.d), 0)::bigint,
@@ -541,28 +544,23 @@ samplingTallies now pids =
                FROM projects.ingest_sampling s, b
                WHERE s.project_id = ANY(#{pids}) AND s.hour >= b.d - interval '1 day'
                GROUP BY s.project_id, s.is_error |]
+  let (cpids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]
+  unless (null counts)
+    $ EHasql.executeTx
+      [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
+             SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
+             FROM unnest(#{V.fromList cpids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
+             -- A batch can still name a project deleted since it was cached; the FK would abort
+             -- every other project's counter in that statement, so skip the orphan row instead.
+             JOIN projects.projects pr ON pr.id = u.p
+             ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
+  pure result
 
 
 -- | One batch's sampling outcome for one pool of a project.
 data SampleCounts = SampleCounts {seen, kept :: Sum Int}
   deriving stock (Generic)
   deriving (Monoid, Semigroup) via Generically SampleCounts
-
-
--- | Add one batch's counts per (project, is_error) pool to the hour containing @now@.
-recordSampling :: DB es => UTCTime -> [((ProjectId, Bool), SampleCounts)] -> Eff es ()
-recordSampling _ [] = pass
-recordSampling now counts =
-  EHasql.interpExecute_
-    [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
-             SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
-             FROM unnest(#{V.fromList pids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
-             -- A batch can still name a project deleted since it was cached; the FK would abort
-             -- every other project's counter in that statement, so skip the orphan row instead.
-             JOIN projects.projects pr ON pr.id = u.p
-             ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
-  where
-    (pids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]
 
 
 -- | (seen, kept) today for one project: what its sampling looks like to the people reading it.
