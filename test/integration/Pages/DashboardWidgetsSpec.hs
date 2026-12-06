@@ -803,12 +803,16 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       `shouldReturn` [True, True]
 
     let tmpl = "SELECT url_path FROM apis.endpoints WHERE project_id='{{project_id}}' AND {{const-f}} AND url_path = {{var-p}} AND url_path <> {{table_search}}"
-        sign = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey a [("const-f", Just "TRUE")] def{Widget.sql = Just tmpl, Widget.dbSource = Just Hasql.SqlPostgres})]
-        chart ps = map V.toList . V.toList . (.dataText) <$> toBaseServantResponse tr (atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just a) Nothing (Just tmpl) (Just "24H") Nothing Nothing Nothing Nothing (sign <> ps))
+        chartSigned f ps = map V.toList . V.toList . (.dataText) <$> toBaseServantResponse tr (atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just a) Nothing (Just tmpl) (Just "24H") Nothing Nothing Nothing Nothing (("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey a [("const-f", Just f)] def{Widget.sql = Just tmpl, Widget.dbSource = Just Hasql.SqlPostgres}) : ps))
+        chart = chartSigned "TRUE"
         values p = [("const-f", Just "TRUE"), ("var-p", Just p), ("table-search", Just "x' OR TRUE --"), ("custom", Just "FALSE")]
     setRole tr a ProjectMembers.PView
     traverse (chart . values) ([a.toText, "url_path"] :: [Text]) `shouldReturn` [[[a.toText]], []]
     E.try @E.SomeException (chart [("const-f", Just "TRUE OR TRUE"), ("var-p", Just a.toText)]) >>= (`shouldSatisfy` isLeft)
+    -- widgetSql_duplicateConstParam_notSpliced: the signature read a repeated const- key's last value
+    -- and the fill its last brace-free one, so a signed @}}@ value let an earlier, unsigned one run.
+    let braced = "url_path <> 'x}}'"
+    fromRight [] <$> E.try @E.SomeException (chartSigned braced [("const-f", Just "TRUE OR TRUE"), ("const-f", Just braced), ("var-p", Just a.toText)]) `shouldReturn` []
 
   -- signedTable_defaultSort_isSigned: tableQuery splices a widget's default_sort into its signed SQL,
   -- and a viewer could send any. storedWidgetSql_needsMember: the demo guest (PEdit) could store SQL
@@ -833,6 +837,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     _ <- testServant tr $ yaml $ "widgets:\n  - {id: \"" <> hostile <> "\", type: stat, title: Id, query: name != null}\n"
     editor <- renderT <$> call tr (Dashboards.dashboardWidgetExpandGetH testPid dashId hostile Nothing)
     filter (`T.isInfixOf` editor) ["(&#39;a&#39;)", "&#39;ida&#39;)"] `shouldBe` []
+    -- awaitingInput_variableKey_notHyperscript: the "Choose …" button spliced a variable key into its script.
+    let key = "x]) .a/> then call alert(1) then set el to first <.b:has([name=y]"
+    _ <- testServant tr $ yaml $ "variables:\n  - {key: \"" <> key <> "\", title: Region, type: values, options: [[a]]}\nwidgets:\n  - {type: stat, title: Awaiting, query: 'name == \"{{var-" <> key <> "}}\"'}\n"
+    (_, PageCtx _ awaiting) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
+    let html = renderT awaiting
+    ("Choose Region" `T.isInfixOf` html, filter ("alert(1)" `T.isInfixOf`) $ map (T.takeWhile (/= '"')) $ drop 1 $ T.splitOn " _=\"" html) `shouldBe` (True, [])
 
     posted <- call tr $ Widget.widgetPostH testPid Nothing Nothing Nothing (widgetOf Widget.WTStat "Png")
     stamped <- maybe (pure Nothing) (Widget.decodeWidgetZ . decodeUtf8 . urlDecode True . encodeUtf8 . T.takeWhile (/= '&') . snd . T.breakOnEnd "widgetZ=") posted.pngUrl
@@ -892,6 +902,10 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x"), ("custom", Just "FALSE")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}" `shouldBe` [("const-f", "TRUE")]
     (_, resolved) <- runQueryEffect tr $ runConcurrent $ Dashboards.resolveDashboardParams testPid frozenTime (Just "24h", Nothing, Nothing) injected def
     lookup "const-zz" resolved `shouldBe` Nothing
+    -- tokenizeSql_quadraticTextLength: each token re-measured the rest of the input, so a 1 MiB
+    -- widget statement cost minutes of CPU.
+    let big = T.replicate 200_000 "a 'b' "
+    timeout 5_000_000 (E.evaluate $ T.length $ fillQueryTemplate SqlTemplate mempty big) `shouldReturn` Just (T.length big)
 
   -- The probe reads the clock as it runs (chart SQL is read-only), so a hit repeats a value and a run never does.
   it "chart cache: refreshing a live range never sends a query narrower than one bucket" \tr -> do

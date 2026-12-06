@@ -153,7 +153,7 @@ import Relude hiding (ask)
 import Servant (NoContent (..), ServerError, err302, err400, err404, errBody, errHeaders)
 import Servant.API (Header)
 import Servant.API.ResponseHeaders (Headers, addHeader)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlotEff)
 import System.FilePath.Posix (takeDirectory)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
@@ -2691,7 +2691,7 @@ processConstantsAndExtendParams pid now timeParams allParams haystack constants 
 -- | Resolve a dashboard's constants then its variables, returning the enriched
 -- dashboard and the params extended with variable defaults and constant results.
 resolveDashboardParams :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Dashboard -> Eff es (Dashboards.Dashboard, [(Text, Maybe Text)])
-resolveDashboardParams pid now timeParams allParams dash = do
+resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid do
   endpointParams <- case dash.file of
     Just "endpoint-stats.yaml" -> do
       let endpointHash = fromMaybe "" $ join $ lookup "var-endpointHash" allParams

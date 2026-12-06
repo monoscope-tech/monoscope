@@ -9,6 +9,7 @@ import Data.List (lookup)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Text.Unsafe qualified as TU
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, secondsToDiffTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
@@ -1210,10 +1211,12 @@ tokenizeSql t = case T.uncons t of
   _ | Just rest <- T.stripPrefix "--" t, (body, more) <- T.break (== '\n') rest -> SqlComment False ("--" <> body) : tokenizeSql more
   _ | Just rest <- T.stripPrefix "/*" t, (body, end) <- T.breakOn "*/" rest -> SqlComment ("/*" `T.isInfixOf` body) ("/*" <> body <> T.take 2 end) : tokenizeSql (T.drop 2 end)
   Just (c, rest)
-    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (T.take (T.length t - T.length rest') t) : tokenizeSql rest'
+    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (consumed t rest') : tokenizeSql rest'
     | otherwise -> SqlOther c : tokenizeSql rest
   where
-    quoted q s = let rest = closeAt q (T.drop 1 s) in (T.take (T.length s - T.length rest) s, rest)
+    quoted q s = let rest = closeAt q (T.drop 1 s) in (consumed s rest, rest)
+    -- @rest@ is always a suffix of @s@, so their byte lengths give the prefix in O(1); 'T.length' rescanned the input per token.
+    consumed s rest = TU.takeWord8 (TU.lengthWord8 s - TU.lengthWord8 rest) s
     closeAt q s = case T.break (== q) s of
       (_, r)
         | T.null r -> ""
@@ -1334,11 +1337,19 @@ rawParam k = "const-" `T.isPrefixOf` k || k == "table-search"
 --
 -- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("const-f", Just "url_path = '/users/{uuid}'"), ("const-g", Just "'/a/{{zz}}'"), ("zz", Just "' OR 1=1 --")] fixedUTCTime) "{{const-f}} AND {{const-g}}"
 -- "url_path = '/users/{uuid}' AND {{const-g}}"
+--
+-- widgetSql_duplicateConstParam_notSpliced: the fill resolves a repeated key as the signature does.
+--
+-- >>> let ps = [("const-f", Just "EVIL"), ("const-f", Just "a}}")]
+-- >>> (templateBindings ps "{{const-f}}", fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing ps fixedUTCTime) "{{const-f}}")
+-- ([("const-f","a}}")],"{{const-f}}")
 variablePresets :: BinDensity -> Text -> Maybe UTCTime -> Maybe UTCTime -> [(Text, Maybe Text)] -> UTCTime -> Map.Map Text Text
 variablePresets density pid mf mt allParams currentTime =
   let fmtUTC = maybe "" formatUTC
       andPrefix = (" AND " <>)
-      params = filter (\(k, v) -> not (T.any (`elem` ['{', '}']) k) && valueOk k (fold v)) allParams
+      -- A repeated key resolves to its last value before the brace check, as 'templateBindings' signs
+      -- it: filtering first let a dropped, signed value fall back to an earlier, unsigned one.
+      params = filter (\(k, v) -> not (T.any (`elem` ['{', '}']) k) && valueOk k (fold v)) $ Map.toList $ Map.fromList allParams
       -- Server-resolved constants (signed with the template) carry endpoint paths such as @/users/{uuid}@.
       valueOk k v
         | "const-" `T.isPrefixOf` k = not (any (`T.isInfixOf` v) ["{{", "}}"])

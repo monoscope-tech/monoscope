@@ -10,8 +10,10 @@ import Data.Time (addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
+import Effectful.Concurrent (runConcurrent)
 import Effectful.Error.Static (catchError)
 import Models.Apis.Uptime qualified as UptimeM
+import Models.Projects.Dashboards qualified as DashboardsM
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (hCookie)
 import Network.HTTP.Types qualified as H
@@ -28,6 +30,7 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
+import Pkg.Components.Widget qualified as Widget
 import Pkg.Parser.Expr (Expr (And, FreeText), Subject (..), ToQueryText (toQText), pExpr)
 import Pkg.Parser.Stats (AggFunction (Count), ArithOp (Add), ScalarExpr (SAgg, SArith))
 import Pkg.TestUtils
@@ -128,6 +131,11 @@ spec = around withTestResources $ describe "Shared demo guest" do
       `shouldReturn` [Nothing, Nothing, Nothing]
     let member = [(hCookie, "monoscope_session=" <> UUID.toASCIIBytes (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId)]
     traverse (fetch member . (demo <>) . (<> epoch)) ["/metrics/datapoints/counts", "/metrics/details/http.server.duration/exemplars"] `shouldReturn` [Nothing, Nothing]
+    -- demoReads_cohortsAndDashboardParams_takeTheSlot: cohort() expansion ran on a TimeFusion handler of
+    -- its own, and a dashboard's constant and variable SQL ran unslotted for signed-in visitors.
+    fetch [] ("/chart_data?pid=" <> UUID.toASCIIBytes testPid.unUUIDId <> "&since=1H&query=attributes.user.id%20in%20cohort(%22active-7d%22)%20and%20attributes.user.id%20in%20cohort(%22zz-unknown%22)") `shouldReturn` Nothing
+    let dash = def{DashboardsM.constants = Just [DashboardsM.Constant "c" (Just $ Hasql.SecuredSql Hasql.SqlTimefusion $ "SELECT name FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "' LIMIT 1") Nothing Nothing Nothing], DashboardsM.widgets = [def{Widget.query = Just "{{const-c}}"}]}
+    timeout 1_000_000 (runQueryEffect tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}} $ runConcurrent $ Dashboards.resolveDashboardParams testPid frozenTime (Just "24h", Nothing, Nothing) [] dash) >>= (`shouldSatisfy` isNothing)
 
   it "eventsQuery_kqlTake_staysWithinTheDemoRowCap" \tr -> do
     apiKey <- createTestAPIKey tr testPid "take-cap"
@@ -147,6 +155,14 @@ spec = around withTestResources $ describe "Shared demo guest" do
         lengths n = (T.length (display (chain n)), T.length (toQText (chain n)))
         linear f = f (lengths 1) + (f (lengths 2) - f (lengths 1)) * 199_999
     timeout 5_000_000 (evaluateNF (lengths 200_000)) `shouldReturn` Just (linear fst, linear snd)
+
+  -- kqlScalarFunc_nested_rendersLinearly: isempty/isnotempty spliced their argument twice, so each level
+  -- doubled the SQL inside the 4000-character cap; /widget and /chart_data took KQL of any length.
+  it "kqlScalarFunc_nested_rendersLinearly" \tr -> do
+    let rendered d = either (const 0) (T.length . display) $ parse pExpr "" $ T.replicate d "isempty(" <> "x" <> T.replicate d ")"
+    timeout 5_000_000 (evaluateNF $ rendered 20) `shouldReturn` Just (rendered 10 + 10 * (rendered 11 - rendered 10))
+    md <- runQueryEffect tr $ Charts.queryMetrics Nothing Nothing (Just testPid) (Just $ unwords $ replicate 50000 "a") Nothing (Just "1h") Nothing Nothing Nothing Nothing []
+    (("the limit is" `T.isInfixOf`) <$> md.error) `shouldBe` Just True
 
   it "eventsQuery_oversizedKql_isRefusedBeforeParse" \tr -> do
     refusal <- toBaseServantResponse tr $ catchError @Servant.ServerError (Log.queryEvents testPid (Just $ unwords $ replicate 50000 "a") (Just "1h") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing $> Nothing) (\_ err -> pure $ Just err)

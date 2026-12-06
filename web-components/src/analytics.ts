@@ -1,3 +1,4 @@
+import escape from 'lodash/escape';
 import { formatDuration, formatNumber } from './stat-value';
 
 // Product analytics charts. Each reads the text rows its KQL operator returns (Parser.analysisColumns):
@@ -46,7 +47,7 @@ export const funnelOptions = (opt: any, source: Source, styles: AnalyticsStyles)
     };
   });
   const tip = ({ data: d, seriesName }: any) =>
-    [`<b>${d.label}</b>${groups.length > 1 ? ` · ${seriesName}` : ''}`, `${formatNumber(d.value)} people · ${pctText(d.ofFirst)} of step 1 · ${pctText(d.ofPrev)} of previous`,
+    [`<b>${escape(d.label)}</b>${groups.length > 1 ? ` · ${escape(seriesName)}` : ''}`, `${formatNumber(d.value)} people · ${pctText(d.ofFirst)} of step 1 · ${pctText(d.ofPrev)} of previous`,
       Number.isFinite(d.p50) && d.p50 > 0 ? `Median time to reach: ${formatDuration(d.p50 * 1e6)}` : '', Number.isFinite(d.p95) ? `p95 duration: ${formatDuration(d.p95 * 1e6)}` : '',
       `Error rate: ${pctText(d.err * 100)}`].filter(Boolean).join('<br/>');
   return {
@@ -112,7 +113,7 @@ export const sankeyOptions = (opt: any, source: Source, styles: AnalyticsStyles,
   const name = (k: string) => k.slice(k.indexOf('|') + 1);
   return {
     ...blank(opt, source, styles),
-    tooltip: { ...opt.tooltip, trigger: 'item', formatter: (p: any) => p.dataType === 'edge' ? `${name(p.data.source)} → ${name(p.data.target)}<br/><b>${formatNumber(p.data.value)}</b> · ${pctText(pct(p.data.value, total))}` : `${name(p.name)}<br/><b>${formatNumber(p.value)}</b> · ${pctText(pct(p.value, total))}` },
+    tooltip: { ...opt.tooltip, trigger: 'item', formatter: (p: any) => p.dataType === 'edge' ? `${escape(name(p.data.source))} → ${escape(name(p.data.target))}<br/><b>${formatNumber(p.data.value)}</b> · ${pctText(pct(p.data.value, total))}` : `${escape(name(p.name))}<br/><b>${formatNumber(p.value)}</b> · ${pctText(pct(p.value, total))}` },
     series: [{
       type: 'sankey', left: 8, right: 120, top: 8, bottom: 8, nodeAlign: 'left', nodeGap: 10, draggable: false, emphasis: { focus: 'adjacency' },
       data: nodes.map((k) => ({ name: k, itemStyle: { color: name(k) === '$exit' || name(k) === 'Other' ? styles.strokeStrong : styles.brandColor, borderWidth: 0 } })),
