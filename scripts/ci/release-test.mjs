@@ -574,7 +574,7 @@ test('CI containers and the local CI runner use only the dependency image master
   for (const path of ['.github/workflows/haskell.yml', '.github/workflows/pullrequest.yml', '.github/workflows/cli-release.yml']) {
     const source = read(path);
     for (const [, ref] of source.matchAll(/^ +container:.*\n +image: (.+)$/gm)) assert.equal(ref, '${{ needs.deps.outputs.image }}', path);
-    assert.match(source, /^  deps:\n(?: +.*\n)*? +uses: \.\/\.github\/workflows\/verified-deps\.yml$/m, path);
+    assert.match(source, /^  deps:\n(?: [^\n]*\n)*? +uses: \.\/\.github\/workflows\/verified-deps\.yml$/m, path);
   }
   const run = jobRuns('.github/workflows/verified-deps.yml', 'resolve');
   const resolve = () => spawnSync('bash', ['-euo', 'pipefail', '-c', run], { cwd: repo, env: { ...env, GITHUB_ACTIONS: 'true' }, encoding: 'utf8' });
