@@ -8,7 +8,6 @@ module Pkg.Queue (
   pollKafkaBatch,
   parseKafkaFetchQueues,
   ConsumerEff,
-  publishJSONToKafka,
   publishRawToKafka,
   publishToDeadLetterQueue,
   getOrInitKafkaProducer,
@@ -363,8 +362,8 @@ pubsubKeyAttr = "x-api-key"
 
 -- | Publish a value to a Kafka topic verbatim, with the given headers. The
 -- bytes are written exactly as given — structured-data callers must encode
--- themselves ('publishJSONToKafka'); binary callers (the DLQ) pass the original
--- message bytes so the consumer decodes them unchanged.
+-- themselves; binary callers (the DLQ) pass the original message bytes so the
+-- consumer decodes them unchanged.
 publishRawToKafka :: KE.KafkaProducer :> es => Text -> ByteString -> HM.HashMap Text Text -> Eff es ()
 publishRawToKafka topicName messageData attributes =
   KE.produceMessage
@@ -375,13 +374,6 @@ publishRawToKafka topicName messageData attributes =
       , prValue = Just messageData
       , prHeaders = KP.headersFromList $ map (bimap (BC.pack . toString) (BC.pack . toString)) $ HM.toList attributes
       }
-
-
--- | Publish JSON-encoded structured data. ONLY for genuine JSON payloads —
--- never raw binary (protobuf): JSON-string-encoding quotes and escapes the
--- bytes into an undecodable blob (the DLQ uses 'publishRawToKafka' directly).
-publishJSONToKafka :: (AE.ToJSON a, KE.KafkaProducer :> es) => Text -> a -> HM.HashMap Text Text -> Eff es ()
-publishJSONToKafka topicName jsonData = publishRawToKafka topicName (BC.toStrict $ AE.encode jsonData)
 
 
 -- | Which consumer loop this is. 'KafkaDlqReplay' consumes the dead-letter
@@ -1000,7 +992,7 @@ publishToDeadLetterQueue base messages attributes = do
       -- due time so the replay consumer enforces the tier's backoff.
       let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
           attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
-          -- Raw message bytes verbatim — NEVER via publishJSONToKafka, which would
+          -- Raw message bytes verbatim — never JSON-encoded, which would
           -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
           publish t attrs = Nothing <$ publishRawToKafka t msgData attrs
       case retryDestination tiers park errorReason attempt of
