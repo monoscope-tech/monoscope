@@ -93,6 +93,11 @@ demo = ("X-Project-Id", "00000000-0000-0000-0000-000000000000")
 json = (H.hContentType, "application/json")
 
 
+-- | The audit actor of a full-access key on the test project.
+keyActor :: Projects.AuditActor
+keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
+
+
 bearer :: Text -> H.Header
 bearer k = ("Authorization", encodeUtf8 $ "Bearer " <> k)
 
@@ -297,7 +302,6 @@ spec = describe "API v1" do
     it "monitors: CRUD, persisted active/scope/compiled SQL, notification fields, bulk results and 404" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
-          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
           stored mid = runQueryEffect tr (Monitors.queryMonitorById mid) >>= maybe (fail "monitor not stored") pure
           input t q = (def :: ApiT.MonitorInput){ApiT.title = t, ApiT.query = q, ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
       created <- runB $ ApiH.apiMonitorCreate testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
@@ -397,7 +401,6 @@ spec = describe "API v1" do
     it "dashboards: create into everyone, star, apply idempotently without taking over repository-owned paths, bulk and single delete" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
-          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
           input t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Just ["a"], ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
           doc p t = ApiT.DashboardYAMLDoc{ApiT.filePath = p, ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
       created <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid (input "d1")
@@ -424,7 +427,6 @@ spec = describe "API v1" do
     it "teams, members, API keys, project and /me round-trip" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
-          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
       created <- runB $ ApiH.apiTeamCreate testPid $ ApiT.TeamInput "ops" "ops-team" (Just "Ops oncall") Nothing (Just ["ops@example.com"]) Nothing Nothing Nothing Nothing
       (created.summary.name, created.summary.handle, created.summary.isEveryone) `shouldBe` ("ops", "ops-team", False)
       (.summary.id) <$> runB (ApiH.apiTeamGet testPid created.summary.id) `shouldReturn` created.summary.id

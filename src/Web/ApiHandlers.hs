@@ -871,7 +871,7 @@ apiKeyCreate who pid inp = do
   encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
   k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
-  Projects.logAuditAs who pid Projects.AEApiKeyCreated Nothing (Just $ AE.object ["title" AE..= inp.title, "scope" AE..= k.keyScope])
+  Projects.logAuditAs who pid Projects.AEApiKeyCreated Nothing (Just $ AE.object ["key_title" AE..= inp.title, "scope" AE..= k.keyScope])
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
 
