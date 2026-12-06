@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { chartRows, collapseLongTail, createSeriesConfig, heatmapCellQuery, heatmapOptions, updateChartConfiguration, visibleMax } from '../src/widgets';
+import { attachExemplars, chartRows, collapseLongTail, createSeriesConfig, heatmapCellQuery, heatmapOptions, updateChartConfiguration, visibleMax } from '../src/widgets';
 
 describe('collapseLongTail', () => {
   test('keeps the eight largest series and preserves the remainder as Other', () => {
@@ -115,4 +115,15 @@ describe('chartRows', () => {
     const data = { data_text: [['1', '/', '/pricing', '105'], ['2', '/pricing', '$exit', '']] };
     expect(chartRows(data as any)).toEqual([['1', '/', '/pricing', 105], ['2', '/pricing', '$exit', '']]);
   });
+});
+
+// exemplars_tooltipFormatter_escapesTelemetry: metric names and trace ids come from ingested telemetry.
+test('exemplar tooltips escape telemetry', async () => {
+  const evil = '<img src=x onerror=1>';
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [{ trace_id: evil, timestamp: '2026-01-01T00:00:00Z', value: 1, metric_name: evil, url: '/t' }] })));
+  const chart = { isDisposed: () => false, getOption: () => ({ series: [] }), setOption: vi.fn(), on: vi.fn() };
+  await attachExemplars(chart, '/exemplars', new AbortController().signal);
+  const tip = chart.setOption.mock.calls[0][0].series[0].tooltip.formatter({ data: [0, 1, { trace_id: evil, value: 1, metric_name: evil }] });
+  expect([tip.match(/&lt;img/g)?.length, tip.includes('<img')]).toEqual([2, false]);
+  vi.unstubAllGlobals();
 });

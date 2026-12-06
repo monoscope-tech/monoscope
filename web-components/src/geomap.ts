@@ -1,3 +1,4 @@
+import escape from 'lodash/escape';
 import { formatStatValue } from './stat-value';
 
 // Shared by the dashboard widget and chart-cli's PNG export, which hand in their own echarts.
@@ -38,7 +39,7 @@ export const geomapOptions = (ec: any, opt: any, source: unknown[][], unit: stri
     tooltip: {
       ...opt.tooltip,
       trigger: 'item',
-      formatter: ({ name, value }: { name: string; value: number }) => `${countryNames.get(name) ?? name}: <b>${Number.isFinite(value) ? fmt(value) : 'no data'}</b>`,
+      formatter: ({ name, value }: { name: string; value: number }) => `${escape(countryNames.get(name) ?? name)}: <b>${Number.isFinite(value) ? escape(fmt(value)) : 'no data'}</b>`,
     },
     // Low to high under the map, in the ramp's own colours.
     graphic: max > 0 ? [{ type: 'group', left: 4, bottom: 2, children: [

@@ -18,3 +18,10 @@ describe('geomapOptions', () => {
     expect([opt.series[0].data, opt.graphic]).toEqual([[], []]);
   });
 });
+
+// geomap_tooltipFormatter_escapesHtml: ECharts sets a string tooltip as innerHTML; the unit is widget config.
+it('escapes the tooltip', () => {
+  const opt = geomapOptions(echarts, { tooltip: {} }, [['country', 'n'], ['US', 1]], '<img src=x onerror=1>', styles);
+  const tip = opt.tooltip.formatter({ name: '<img src=x onerror=1>', value: 1 });
+  expect([tip.includes('&lt;img'), tip.includes('<img')]).toEqual([true, false]);
+});
