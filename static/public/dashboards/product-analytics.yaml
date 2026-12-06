@@ -5,8 +5,8 @@ icon: chart-line
 description: Trends, funnels, retention and user flows from the OpenTelemetry spans and logs you already send
 refresh_interval: 300s
 
-# A person is a value of attributes.user.id. Rows without one are left out of person counts; set
-# user.id on spans (OTel semantic conventions) to fill them in. Funnels and flows follow browser page
+# A person is a value of attributes.user.id, which ingest fills from user.email when a span sets only
+# that. Rows with neither are left out of person counts. Funnels and flows follow browser page
 # views (name == "pageview"), counting a person by user.id, else session.id, through TimeFusion's
 # window_funnel / path_edges aggregates (Pkg.Parser.analysisSQL).
 
@@ -108,7 +108,7 @@ tabs:
 
       - type: table
         title: Identity coverage
-        description: Share of each service's events that say who and which session. Low coverage undercounts every chart above; set user.id and session.id on spans.
+        description: Share of each service's events that say who and which session. Low coverage undercounts every chart above; set user.id (or user.email) and session.id on spans.
         layout: { w: 12, h: 4 }
         sql: |
           SELECT resource___service___name AS service, count(*)::float AS events,

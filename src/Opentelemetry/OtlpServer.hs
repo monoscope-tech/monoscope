@@ -682,6 +682,12 @@ migrateElasticsearchPathParts keyVals =
 -- [("http.host",String "proxy.test.com"),("server.address",String "real.test.com")]
 -- >>> OS.migrateHttpSemanticConventions [("net.host.name", AE.String "api.test.com"), ("net.peer.name", AE.String "peer.test.com")]
 -- [("net.host.name",String "api.test.com"),("server.address",String "peer.test.com")]
+--
+-- A person is @user.id@; a producer that only sets @user.email@ is identified by it:
+-- >>> OS.migrateHttpSemanticConventions [("user.email", AE.String "ada@acme.test")]
+-- [("user.email",String "ada@acme.test"),("user.id",String "ada@acme.test")]
+-- >>> OS.migrateHttpSemanticConventions [("user.email", AE.String "ada@acme.test"), ("user.id", AE.String "u1")]
+-- [("user.email",String "ada@acme.test"),("user.id",String "u1")]
 fieldMappingsMap :: HM.HashMap Text Text
 fieldMappingsMap =
   HM.fromList
@@ -806,7 +812,7 @@ migrateHttpSemanticConventions !keyVals =
     -- the proxy's address (or nothing) in attributes___client___address.
     migrateClientAddress = deriveClientAddress kvMap
    in
-    mgVals ++ migrateHttpTarget ++ migrateUrlFullPath ++ migrateMethodOther ++ migrateConnectionString ++ migrateElasticsearchPathParts keyVals ++ migrateRedisIndex ++ migrateBrowserError ++ migrateServerAddress ++ migrateClientAddress
+    mgVals ++ migrateHttpTarget ++ migrateUrlFullPath ++ migrateMethodOther ++ migrateConnectionString ++ migrateElasticsearchPathParts keyVals ++ migrateRedisIndex ++ migrateBrowserError ++ migrateServerAddress ++ migrateClientAddress ++ emit "user.id" (pick "user.email")
 
 
 -- | Derive @client.address@ from common proxy/CDN headers when not explicitly set.

@@ -126,8 +126,8 @@ spec = around withTestResources $ describe "Product analytics" do
         widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)
     widgetFor [] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 1")
     widgetFor [("var-step1", Just "/")] >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1")
-    -- Page views name their page in page.url only; ingest derives url.path. A person is user.id, else
-    -- session.id, and an empty user.id (a signed-out visitor) is no one's: sc and sd are two people.
+    -- Page views name their page in page.url only; ingest derives url.path. A person is user.id (else
+    -- user.email), else session.id, and an empty user.id (a signed-out visitor) is no one's: sc and sd are two people.
     now <- getTestTime tr.trTestClock
     let view attrs (url, mins) = do
           (trId, spanId) <- (,) <$> hexId <*> (T.take 16 <$> hexId)
@@ -135,8 +135,11 @@ spec = around withTestResources $ describe "Product analytics" do
     mapM_ (view [mkAttr "user.id" "a", mkAttr "session.id" "sa"]) ([("/", 0), ("/pricing", 1), ("/signup", 2)] :: [(Text, NominalDiffTime)])
     mapM_ (view [mkAttr "session.id" "sb"]) ([("/", 0), ("/pricing", 1)] :: [(Text, NominalDiffTime)])
     mapM_ (\sid -> view [mkAttr "user.id" "", mkAttr "session.id" sid] ("/", 0)) ["sc", "sd"]
+    -- No user.id but an email: the email is the person, so two sessions are one person reaching step 2.
+    view [mkAttr "user.email" "eve@acme.test", mkAttr "session.id" "se"] ("/", 0)
+    view [mkAttr "user.email" "eve@acme.test", mkAttr "session.id" "sf"] ("/pricing", 1)
     let (query, decoder) = Widget.chartQuery (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.query = Just "name == \"pageview\" | funnel within 1d steps (attributes.url.path == \"/\", attributes.url.path == \"/pricing\", attributes.url.path == \"/signup\")"}
     md <- runQueryEffect tr $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just decoder) (Just pid) query Nothing (Just "7D") Nothing Nothing Nothing Nothing []
     md.error `shouldBe` Nothing
     let persons = mapMaybe (\r -> (V.toList r !!?) =<< elemIndex "persons" (V.toList md.headers)) (V.toList md.dataText)
-    persons `shouldBe` ["4", "2", "1"]
+    persons `shouldBe` ["5", "3", "1"]
