@@ -25,9 +25,9 @@
 <input class="input input-sm w-full" value="fixture-access" name="accessKey" id="accessKey" type="text" placeholder="Access Key ID" required="true">
 </fieldset>
 <fieldset class="fieldset flex-1 min-w-0">
-<label class="label text-xs text-textStrong" for="secretKey">Secret Access Key<span class="text-textError">*</span>
-</label>
-<input class="input input-sm w-full" value="replacement-secret" name="secretKey" id="secretKey" type="password" placeholder="Secret Access Key" required="true">
+<label class="label text-xs text-textStrong" for="secretKey">Secret Access Key</label>
+<input class="input input-sm w-full" value name="secretKey" id="secretKey" type="password" placeholder="Secret Access Key" aria-describedby="secretKey-hint">
+<p id="secretKey-hint" class="text-xs text-textWeak">Leave blank to keep the saved key.</p>
 </fieldset>
 <fieldset class="fieldset flex-1 min-w-0">
 <label class="label text-xs text-textStrong" for="region">Region<span class="text-textError">*</span>
@@ -97,7 +97,7 @@
 </div>
 <div class="flex justify-end gap-2 mt-6">
 <button type="button" class="btn btn-sm btn-ghost" _="on click call (closest &lt;dialog/&gt;).close()">Cancel</button>
-<button type="button" class="btn btn-sm bg-fillError-strong text-white hover:opacity-90" data-hx-delete="/p/<uuid>/byob_s3" data-hx-swap="outerHTML" data-hx-target="#storage-connection-content">Remove bucket</button>
+<button type="button" data-human-confirm class="btn btn-sm bg-fillError-strong text-white hover:opacity-90" data-hx-delete="/p/<uuid>/byob_s3" data-hx-swap="outerHTML" data-hx-target="#storage-connection-content">Remove bucket</button>
 </div>
 <button type="button" aria-label="Close Remove bucket?" _="on click call (closest &lt;dialog/&gt;).close()" class="btn btn-xs btn-circle btn-ghost absolute top-4 end-4 text-iconNeutral hover:bg-fillWeak hover:text-textStrong">
 <svg class="icon h-3.5 w-3.5" width="1em" height="1em" viewBox="0 0 8 8">

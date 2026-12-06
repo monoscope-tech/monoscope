@@ -4,13 +4,22 @@
 -- @cli\/CLI@ — so anything that fits on one line does not belong here.
 module Main (main) where
 
+import Brick qualified as B
+import Brick.Widgets.List qualified as BL
 import CLI.Chart
 import CLI.Core (APIError (..), renderAPIError)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView
+import CLI.UI (drawList)
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ.Simple (aesonQQ)
+import Data.ByteString qualified as BS
+import Data.Char (isControl)
+import Data.String.UTF8 qualified as UTF8
 import Data.Text qualified as T
+import Data.Vector qualified as V
+import Graphics.Vty.Output qualified as VO
+import Graphics.Vty.Output.Mock (mockTerminal)
 import Relude
 import Test.Hspec
 
@@ -100,6 +109,19 @@ main = hspec do
 
     it "shows a widget's query error instead of an empty box" do
       Dash.renderDashboard False 80 (decodeOrDie sampleDashboard) `shouldSatisfy` any (T.isInfixOf "query failed")
+
+    it "dashboardRender_telemetryControlChars_areEscaped" do
+      let osc = "\ESC]52;c;SGVsbG8=\a" :: Text
+          widget = AE.object ["title" AE..= osc, "w_type" AE..= ("table" :: Text), "headers" AE..= [osc], "rows" AE..= ([] :: [Text]), "columns" AE..= ([] :: [Text]), "text_rows" AE..= [[osc]], "children" AE..= ([] :: [Text])]
+          d = decodeOrDie $ AE.object ["title" AE..= osc, "tab" AE..= osc, "tabs" AE..= [osc, osc], "widgets" AE..= [widget]]
+      Dash.renderDashboard False 80 d `shouldSatisfy` (not . any (T.any (\c -> isControl c && c /= '\t')))
+
+  describe "CLI.UI" do
+    it "pickerLabels_notControlEscaped_reachTerminalInert" do
+      (bytes, out) <- mockTerminal (80, 24)
+      dc <- VO.displayContext out (80, 24)
+      VO.outputPicture dc $ B.renderWidget Nothing (drawList "t\ESC]2;x\a" (BL.list () (V.fromList [("x", "a\ESC]0;pwned\ab")]) 1)) (80, 24)
+      readIORef bytes >>= (`shouldNotSatisfy` BS.elem 0x1b) . UTF8.toRep
 
 
 opts :: ChartOpts

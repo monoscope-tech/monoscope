@@ -15,6 +15,7 @@ module Pages.Settings (
   apiGetH,
   apiPostH,
   apiActivateH,
+  apiRestrictH,
   apiDeleteH,
   GenerateAPIKeyForm (..),
   ApiGet (..),
@@ -107,9 +108,11 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxIndicator_, hxPatch_, hxPost_, hxSwapOob_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.PrometheusScrapeConfigs (safeScrapeUrl)
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Projects.Activation qualified as Activation
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (Team (..), getTeamsById, resolveTeamEmails)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -122,6 +125,7 @@ import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail (NotificationAlerts (..), sampleAlertByIssueTypeText, sendDiscordAlert, sendPagerdutyAlertToService, sendRenderedEmail, sendSlackAlert, sendWhatsAppAlert)
+import Pkg.Minio qualified as Storage
 import Pkg.Prometheus qualified as Prom
 import Relude hiding (ask, asks)
 import Servant (FromHttpApiData (..), Header, Headers, addHeader, err400, err503, errBody)
@@ -180,18 +184,27 @@ storagePage pid = do
 
 
 brings3PostH :: Projects.ProjectId -> Projects.ProjectS3Bucket -> ATAuthCtx (RespHeaders StorageGet)
-brings3PostH pid s3Form = do
-  -- ...AtLeastMember: probes a tenant S3 endpoint (no SSRF guard) and stores creds; keep the demo guest out.
+brings3PostH pid submitted = do
+  -- ...AtLeastMember: probes a tenant S3 endpoint and stores creds; keep the demo guest out.
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  ctx <- ask @AuthContext
   page <- storagePage pid
-  let connectInfo =
+  -- The page never shows the saved secret: left blank, it is kept for the same key and endpoint.
+  let s3Form = case page.content.savedBucket of
+        Just saved | T.null submitted.secretKey && (saved.accessKey, saved.endpointUrl) == (submitted.accessKey, submitted.endpointUrl) -> submitted{Projects.secretKey = saved.secretKey}
+        _ -> submitted
+      endpoint = s3Form.endpointUrl
+      connectInfo =
         Minio.setCreds (Minio.CredentialValue (Minio.AccessKey s3Form.accessKey) (fromString $ toString s3Form.secretKey) Nothing)
           $ Minio.setRegion s3Form.region
-          $ bool (fromString $ toString s3Form.endpointUrl) Minio.awsCI (T.null s3Form.endpointUrl)
-  res <- liftIO $ Minio.runMinio connectInfo $ Minio.bucketExists s3Form.bucket
-  let validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+          $ bool (fromString $ toString endpoint) Minio.awsCI (T.null endpoint)
+      validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
+  res <-
+    if T.null endpoint || ctx.config.environment == Dev || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
+      then first humanizeMinioErr <$> liftIO (Storage.runMinio ctx.tenantManager connectInfo $ Minio.bucketExists s3Form.bucket)
+      else pure $ Left "The custom endpoint must be a public https:// URL."
   case res of
-    Left err -> validationFailed $ humanizeMinioErr err
+    Left msg -> validationFailed msg
     Right False -> validationFailed "Bucket does not exist"
     Right True -> do
       void $ Projects.updateProjectS3Bucket pid $ Just s3Form
@@ -211,7 +224,7 @@ brings3RemoveH pid = do
 
 
 bringS3GetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx StorageGet))
-bringS3GetH pid = addRespHeaders =<< storagePage pid
+bringS3GetH pid = ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid *> (addRespHeaders =<< storagePage pid)
 
 
 instance ToHtml StorageGet where
@@ -234,7 +247,7 @@ instance ToHtml StorageGet where
         form_ [class_ "space-y-4", hxPost_ (urls.bringS3Post pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content", hxIndicator_ "#indicator"] do
           div_ [class_ "grid grid-cols-1 gap-3 md:grid-cols-2"] do
             formField_ FieldSm def{value = form.accessKey, placeholder = "Access Key ID"} "Access Key ID" "accessKey" True Nothing
-            formField_ FieldSm def{inputType = "password", value = form.secretKey, placeholder = "Secret Access Key"} "Secret Access Key" "secretKey" True Nothing
+            formField_ FieldSm def{inputType = "password", placeholder = "Secret Access Key", hint = "Leave blank to keep the saved key." <$ page.savedBucket} "Secret Access Key" "secretKey" (isNothing page.savedBucket) Nothing
             formField_ FieldSm def{value = form.region, placeholder = "us-east-1", extraAttrs = [term "list" "aws-regions"]} "Region" "region" True Nothing
             formField_ FieldSm def{value = form.bucket, placeholder = "Bucket Name"} "Bucket Name" "bucket" True Nothing
           datalist_ [id_ "aws-regions"] $ options_ Nothing awsRegions
@@ -280,6 +293,7 @@ instance ToHtml StorageGet where
 data GenerateAPIKeyForm = GenerateAPIKeyForm
   { title :: Text
   , from :: Maybe Text
+  , scope :: Maybe ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
@@ -290,8 +304,8 @@ apiPostH pid apiKeyForm = do
   sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   authCtx <- ask @AuthContext
   projectKeyUUID <- UUIDEff.genUUID
-  let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
-  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title encryptedKeyB64
+  encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey projectKeyUUID
+  pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID apiKeyForm.title (fromMaybe ScopeIngest apiKeyForm.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey pApiKey
   apiKeys <- apiKeysForProject pid
   Projects.logAuditS pid Projects.AEApiKeyCreated sess
@@ -310,7 +324,11 @@ apiActivateH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCt
 apiActivateH pid = apiKeySetActive pid ActivateApiKey
 
 
-data ApiKeyMutation = ActivateApiKey | RevokeApiKey
+apiRestrictH :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATAuthCtx (ActionResult ApiKeyNotFound ApiMut)
+apiRestrictH pid = apiKeySetActive pid RestrictToIngest
+
+
+data ApiKeyMutation = ActivateApiKey | RevokeApiKey | RestrictToIngest
 
 
 data ApiKeyNotFound = ApiKeyNotFound
@@ -323,14 +341,15 @@ apiKeySetActive pid mutation keyid = act do
   sess <- fst <$> ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   currentKeys <- ProjectApiKeys.projectApiKeysByProjectId pid
   let ownedKey = find ((== keyid) . (.id)) currentKeys
-      (apply, event, cachedProject) = case mutation of
-        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, Just pid)
-        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, Nothing)
+      (apply, event, cached) = case mutation of
+        ActivateApiKey -> (ProjectApiKeys.activateApiKey, Projects.AEApiKeyActivated, \key -> Just (pid, key.keyScope))
+        RevokeApiKey -> (ProjectApiKeys.revokeApiKey, Projects.AEApiKeyRevoked, const Nothing)
+        RestrictToIngest -> (ProjectApiKeys.restrictToIngest, Projects.AEApiKeyRestricted, const $ Just (pid, ScopeIngest))
   res <- maybe (pure 0) (const $ apply keyid) ownedKey
   if res > 0
     then do
       appCtx <- ask @AuthContext
-      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix cachedProject
+      whenJust ownedKey \key -> liftIO $ Cache.insert appCtx.projectKeyCache key.keyPrefix (cached key)
       Projects.logAuditS pid event sess Nothing
       Right . ApiKeyToggled mutation pid <$> apiKeysForProject pid
     else pure $ Left ApiKeyNotFound
@@ -357,6 +376,7 @@ instance Outcome ApiMut where
       ApiPostCopy _ -> "Created API Key successfully"
       ApiKeyToggled ActivateApiKey _ _ -> "Activated API Key Successfully"
       ApiKeyToggled RevokeApiKey _ _ -> "Revoked API Key Successfully"
+      ApiKeyToggled RestrictToIngest _ _ -> "Restricted the API key to ingest"
 
 
 -- | apiGetH renders the api keys list page which includes a modal for creating the apikeys.
@@ -364,7 +384,8 @@ apiGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders ApiGet)
 apiGetH pid = do
   (session, _, bw) <- mkPageCtx pid
   apiKeys <- apiKeysForProject pid
-  permission <- ProjectMembers.getSessionPermission pid session.user.id
+  -- The public demo guest edits the sandbox but never sees its credentials.
+  permission <- if Projects.isDemoGuest session.user then pure Nothing else ProjectMembers.getSessionPermission pid session.user.id
   addRespHeaders $ ApiGet $ PageCtx bw{pageTitle = "API Keys", isSettingsPage = True} (ApiKeySettings pid apiKeys permission)
 
 
@@ -398,6 +419,13 @@ apiKeysPage settings = do
           p_ [class_ "mt-1 text-sm text-textWeak text-pretty"] "Keys authenticate the telemetry your services send to this project."
           form_ [hxPost_ $ urls.apiPost pid, class_ "flex flex-col gap-6 pt-4", hxTarget_ settingsContentTarget] do
             formField_ FieldMd def{placeholder = "Production collector", hint = Just "Name it after the service or environment that uses it.", inputId = Just "api-key-title", extraAttrs = [maxlength_ "100", autocomplete_ "off"]} "Key title" "title" True Nothing
+            fieldset_ [class_ "flex flex-col gap-2"] do
+              legend_ [class_ "mb-1 text-sm font-medium text-textStrong"] "Access"
+              forM_ [minBound .. maxBound] \scope -> label_ [class_ "flex cursor-pointer items-start gap-3 rounded-lg border border-strokeWeak p-3 has-[:checked]:border-strokeBrand-strong"] do
+                input_ $ [type_ "radio", name_ "scope", value_ (display scope), class_ "radio radio-sm mt-0.5"] <> [checked_ | scope == ScopeIngest]
+                span_ [class_ "flex flex-col"] do
+                  span_ [class_ "text-sm text-textStrong"] $ toHtml $ fst $ scopeText scope
+                  span_ [class_ "text-xs text-textWeak text-pretty"] $ toHtml $ snd $ scopeText scope
             div_ [class_ "mt-3 flex justify-end gap-2"] do
               button_ [type_ "button", class_ "btn", onclick_ "this.closest('dialog').close()"] "Cancel"
               button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Create key"
@@ -406,6 +434,14 @@ apiKeysPage settings = do
   where
     pid = settings.projectId
     canEdit = maybe False (>= ProjectMembers.PEdit) settings.permission
+
+
+-- | A scope's name and what a key with it may do, as the key form and list show them.
+scopeText :: ApiKeyScope -> (Text, Text)
+scopeText = \case
+  ScopeIngest -> ("Ingest only", "Sends telemetry and session replays. Use it in services and browser SDKs.")
+  ScopeRead -> ("Read only", "Queries telemetry through the API, CLI, or MCP. Cannot change anything.")
+  ScopeFull -> ("Full access", "Reads and changes monitors, dashboards, and settings. Keep it out of apps.")
 
 
 apiMainContent :: Projects.ProjectId -> Bool -> V.Vector ProjectApiKeys.ProjectApiKey -> Maybe (ProjectApiKeys.ProjectApiKey, Text) -> Html ()
@@ -434,6 +470,20 @@ makeApiKeysTable pid canEdit apiKeys elemId =
     apiKeyColumns =
       [ Table.col "Title" \apiKey ->
           span_ [class_ "text-textStrong font-semibold text-sm truncate min-w-0 block max-w-48"] $ toHtml apiKey.title
+      , Table.col "Access" \apiKey -> span_ [class_ "text-sm text-textWeak whitespace-nowrap"] $ toHtml $ fst $ scopeText apiKey.keyScope
+      , -- A full key that never called the API only ingests: offer to narrow it, saying since when.
+        Table.col "Last used" \apiKey -> div_ [class_ "flex flex-col gap-1 text-xs text-textWeak whitespace-nowrap"] do
+          forM_ ([("Ingest ", apiKey.lastIngestAt), ("API ", apiKey.lastApiAt)] :: [(Text, Maybe UTCTime)]) \(use, at) -> span_ $ toHtml use >> maybe "never" (localTimeFmt_ "MMM d") at
+          when (canEdit && apiKey.active && apiKey.keyScope == ScopeFull && isNothing apiKey.lastApiAt)
+            $ button_
+              [ type_ "button"
+              , class_ "btn btn-xs btn-ghost w-fit px-1 text-textBrand"
+              , hxPost_ $ urls.apiRestrict pid apiKey.id
+              , hxConfirm_ $ "Restrict " <> apiKey.title <> " to ingest? It will no longer read telemetry or change settings."
+              , hxTarget_ settingsContentTarget
+              , title_ $ "No API use recorded since " <> fmtDate "%b %-e, %Y" apiKey.usageSince
+              ]
+              "Restrict to ingest"
       , -- Titles repeat (two "js-sdk2"); the creation date is what tells such keys apart.
         Table.col "Created" \apiKey -> span_ [class_ "text-sm text-textWeak tabular-nums whitespace-nowrap"] $ localTimeFmt_ "MMM d, yyyy" apiKey.createdAt
       , Table.col "Key" \apiKey ->
@@ -568,18 +618,25 @@ instance ToHtml AuditLogGet where
 -- | Who did what in this project: people's changes, issue lifecycle, and AI agent operations, newest first.
 auditLogGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> ATAuthCtx (RespHeaders AuditLogGet)
 auditLogGetH pid sourceM actorM beforeM = do
-  (_, _, bw) <- mkPageCtx pid
-  entries <- Projects.projectActivity pid sourceM actorM beforeM 100
+  (sess, _, bw) <- mkPageCtx pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM beforeM 100
   addRespHeaders $ AuditLogGet $ PageCtx bw{pageTitle = "Audit log", isSettingsPage = True} (pid, sourceM, actorM, entries)
 
 
 auditLogCsvGetH :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> ATAuthCtx (Headers '[Header "Content-Disposition" Text] Text)
 auditLogCsvGetH pid sourceM actorM = do
-  _ <- Projects.sessionAndProject pid
-  entries <- Projects.projectActivity pid sourceM actorM Nothing 10000
+  (sess, _) <- Projects.sessionAndProject pid
+  entries <- viewerActivity pid sess.user.id sourceM actorM Nothing 10000
   let row = T.intercalate "," . map (\t -> "\"" <> T.replace "\"" "\"\"" t <> "\"")
       rows = row ["time", "source", "actor_kind", "actor", "event", "target_kind", "target", "target_id"] : [row [formatUTC e.at, display e.source, display e.actorKind, fold e.actor, e.event, fold e.targetKind, fold e.targetTitle, fold e.targetId] | e <- entries]
   pure $ addHeader ("attachment; filename=\"audit-log-" <> pid.toText <> ".csv\"") $ unlines rows
+
+
+viewerActivity :: Projects.ProjectId -> Projects.UserId -> Maybe Projects.ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> ATAuthCtx [Projects.ActivityEntry]
+viewerActivity pid uid sourceM actorM beforeM limit = do
+  role <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid uid
+  visible <- Investigations.visibleConversationIds pid role (Investigations.MemberViewer uid)
+  Projects.projectActivity pid visible sourceM actorM beforeM limit
 
 
 auditLogPage_ :: Projects.ProjectId -> Maybe Projects.ActivitySource -> Maybe Text -> [Projects.ActivityEntry] -> Html ()
@@ -634,7 +691,7 @@ auditLogPage_ pid sourceM actorM entries = settingsSection_ do
 
 
 requireSettingsWrite :: Projects.ProjectId -> ATAuthCtx Projects.Session
-requireSettingsWrite = fmap fst . ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit
+requireSettingsWrite = fmap fst . ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit
 
 
 -- | A 'PrometheusForm' that passed validation: trimmed, SSRF-checked, interval floored.
@@ -983,13 +1040,14 @@ instance Outcome TestOutcome where
 
 notificationsTestPostH :: Projects.ProjectId -> TestForm -> ATAuthCtx (RespHeaders (Done TestOutcome))
 notificationsTestPostH pid TestForm{..} = do
+  -- Sends through operator accounts, so Editors only and never the demo guest.
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   -- Rate limit: check if test was sent in last 60 seconds
   now <- Time.currentTime
   recentCount <- fromMaybe (0 :: Int) <$> Hasql.interpOne [HI.sql|SELECT COUNT(*)::BIGINT FROM apis.notification_test_history WHERE project_id = #{pid} AND created_at > #{now}::timestamptz - interval '60 seconds'|]
   when (recentCount > 0)
     $ throwError err400{errBody = "Rate limit: Please wait 60 seconds between test notifications"}
 
-  (_, project) <- Projects.sessionAndProject pid
   let baseAlert = sampleAlertByIssueTypeText issueType project.title
   -- Build a real signed widget URL so the test exercises the same image path
   -- as production alerts (webhook transport lifts it into attachments.image_url).
@@ -1034,7 +1092,13 @@ notificationsTestPostH pid TestForm{..} = do
             )
         TCSlack -> Just (Just ProjectMembers.Slack, \t -> forM_ t.slack_channels (sendSlackAlert Nothing alert pid project.title . Just) $> V.length t.slack_channels)
         TCDiscord -> Just (Just ProjectMembers.Discord, \t -> forM_ t.discord_channels (sendDiscordAlert Nothing alert pid project.title . Just) $> V.length t.discord_channels)
-        TCWhatsapp -> Just (Just ProjectMembers.Phone, \t -> if V.null t.phone_numbers then pure 0 else sendWhatsAppAlert alert pid project.title t.phone_numbers $> V.length t.phone_numbers)
+        TCWhatsapp ->
+          Just
+            ( Just ProjectMembers.Phone
+            , \t -> do
+                phones <- Projects.projectPhoneRecipients pid (V.toList t.phone_numbers)
+                if null phones then pure 0 else sendWhatsAppAlert alert pid project.title (V.fromList phones) $> length phones
+            )
         TCPagerduty -> Just (Just ProjectMembers.Pagerduty, \t -> forM_ t.pagerduty_services (\k -> sendPagerdutyAlertToService k alert project.title projectUrl) $> V.length t.pagerduty_services)
 
   (attempts, skipReason) <- case senderFor channel of
@@ -1245,7 +1309,7 @@ webhookPostH sigHeaderM rawBody = do
               }
       _ <- Projects.addSubscription sub
       -- Safety net: update project billing if frontend checkout callback failed
-      whenJust (Projects.projectIdFromText projectId) \pid -> ifM (Projects.subItemBilledElsewhere pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
+      whenJust (Projects.projectIdFromText projectId) \pid -> ifM ((== Projects.HeldElsewhere) <$> Projects.subItemHolder pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
         void $ Projects.updateProjectBilling pid (Projects.PlanName plan) (Projects.SubId $ show subItem.subscriptionId) (Projects.SubItemId $ show subItem.id) (Projects.OrderId $ show orderId)
         whenJustM (Projects.projectById pid) \project ->
           Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)

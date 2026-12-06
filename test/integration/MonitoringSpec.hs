@@ -63,6 +63,7 @@ import Pkg.Components.Widget qualified as Widget
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
+import System.Tracing qualified as Tracing
 import ProcessMessage (processMessages)
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
@@ -179,7 +180,7 @@ spec = describe "Monitoring" do
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg f = toStrict $ AE.encode $ Unsafe.fromJust $ convert $ f nowTxt
           (m1, m2) = (msg testRequestMsgs.reqMsg1, msg testRequestMsgs.reqMsg2)
-      runTestBg frozenTime tr (processMessages [("m1", m1), ("m2", m1), ("m4", m1), ("m5", m1), ("m5", m2)] HashMap.empty) >>= \case
+      runTestBg frozenTime tr (processMessages [("m1", m1, Nothing), ("m2", m1, Nothing), ("m4", m1, Nothing), ("m5", m1, Nothing), ("m5", m2, Nothing)] HashMap.empty) >>= \case
         Right (ids, _) -> ids `shouldBe` ["m1", "m2", "m4", "m5", "m5"]
         Left _ -> expectationFailure "processMessages returned Left WriteFailure"
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
@@ -582,6 +583,19 @@ spec = describe "Monitoring" do
       evaluateAt 8120
       dbQuery tr [sql|SELECT checked_at, ok, message FROM apis.check_results WHERE check_id = ? ORDER BY checked_at|] (Only m.id)
         `shouldReturn` [(at 0, True, "Run completed"), (at 3900, False, "Missed run" :: Text), (at 4200, True, "Run completed"), (at 8000, False, "Run reported an error")]
+      -- cronCheckin_isWhatACronMonitorWatches: our own periodic work checks in through Tracing.cronCheckin,
+      -- and a run that throws reports error. Its spans carry wall-clock time, so evaluation uses it too.
+      void $ call tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "review-worker-heartbeat" "Review worker" 60 120))
+      let ownRun action = withOwnTelemetry tr apiKey \traced -> void $ tryAny $ runTestBg frozenTime traced $ Tracing.cronCheckin "review-worker-heartbeat" action
+          heartbeatStatus = do
+            now <- getCurrentTime
+            [hb] <- filter ((== "review-worker-heartbeat") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+            runTestBg now tr (Jobs.evaluateCronMonitor now hb)
+            fmap (.lastStatus) . find ((== "review-worker-heartbeat") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+      ownRun pass
+      eventually heartbeatStatus (== Just (Just Monitors.CSOk)) `shouldReturn` Just (Just Monitors.CSOk)
+      ownRun $ throwIO $ ErrorCall "heartbeat failed"
+      eventually heartbeatStatus (== Just (Just Monitors.CSError)) `shouldReturn` Just (Just Monitors.CSError)
 
     it "sustainedThreshold_unchangedApplyAndGenerationMigrationPreserveQualification" \tr -> do
       -- Classify schema additions in queryMonitorUpsertSql before updating this partition.

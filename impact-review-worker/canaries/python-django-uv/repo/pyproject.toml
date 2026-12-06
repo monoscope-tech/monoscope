@@ -1,0 +1,9 @@
+[project]
+name = "canary"
+version = "0.1.0"
+requires-python = ">=3.11"
+# psycopg2, not psycopg2-binary: the canary proves native packages build against the guest's libpq.
+dependencies = ["django>=5.2,<5.3", "psycopg2==2.9.13"]
+
+[tool.uv]
+package = false

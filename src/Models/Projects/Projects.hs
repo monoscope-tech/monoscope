@@ -23,14 +23,17 @@ module Models.Projects.Projects (
   projectIdFromText,
   demoProjectId,
   demoGuestEmail,
+  isDemoGuest,
   usersByProjectId,
   projectEmailRecipients,
+  projectPhoneRecipients,
   accessibleMembership,
   freeTierOwner,
   usersByIds,
   selectProjectsForUser,
   restrictedFreeProjectTitles,
-  getProjectByPhoneNumber,
+  getProjectsByPhoneNumber,
+  linkPhoneNumber,
   activeProjects,
   activeNonOnboardingProjectIds,
   recentlyActiveProjectIds,
@@ -53,7 +56,8 @@ module Models.Projects.Projects (
   CustomerId (..),
   projectById,
   activeProjectById,
-  subItemBilledElsewhere,
+  SubItemHolder (..),
+  subItemHolder,
   projectByOrderId,
   projectByCustomerId,
   UserBilling (..),
@@ -66,6 +70,10 @@ module Models.Projects.Projects (
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
+  freeTierExceededMessage,
+  freeTierDailyReplayBytes,
+  freeTierReplayExceededMessage,
+  admitFreeTierReplay,
   freeTierDailyLimit,
   claimFreeTierNotice,
   FreeTierNotice (..),
@@ -75,6 +83,9 @@ module Models.Projects.Projects (
   updateProjectS3Bucket,
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
+  setRequireBoundPubsub,
+  markPubsubUnkeyed,
+  requireKeyOfQuietPubsub,
   QueryLibItemId,
   QueryLibType (..),
   QueryLibItem (..),
@@ -102,7 +113,10 @@ module Models.Projects.Projects (
   AIUsageTotals (..),
   AIUsageSource (..),
   recordAIUsage,
+  meteredAI,
   getAIUsageTotals,
+  aiDailyTokenCap,
+  withinAIBudget,
   -- Usage report submissions (chunked provider submissions)
   UsageSubmission (..),
   UsageSubmissionId,
@@ -149,6 +163,8 @@ module Models.Projects.Projects (
   getSession,
   insertSession,
   getPersistentSession,
+  SessionLapse (..),
+  sessionLapse,
   newPersistentSessionId,
   -- Audit Log
   AuditEvent (..),
@@ -179,7 +195,7 @@ import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display
-import Data.Time (Day, UTCTime (..), ZonedTime)
+import Data.Time (Day, UTCTime (..), ZonedTime, addUTCTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity.Types
@@ -198,6 +214,7 @@ import Hasql.Statement (Statement)
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Ids (ProjectId, UserId, pattern UserId)
+import Models.Projects.ApiKeyScope (announceKeys)
 import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), idFromText, selectFrom)
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Parser.Stats (Section)
@@ -323,6 +340,11 @@ demoGuestEmail :: Text
 demoGuestEmail = "hello@monoscope.tech"
 
 
+-- | Keyed on the account, not the shared session id: any other session the guest mints is the guest too.
+isDemoGuest :: User -> Bool
+isDemoGuest = (== demoGuestEmail) . CI.original . (.email)
+
+
 data Project = Project
   { id :: ProjectId
   , createdAt :: UTCTime
@@ -349,9 +371,10 @@ data Project = Project
   , errorAlerts :: Bool
   , customerId :: Maybe Text
   , -- Positional decode follows the trailing project settings: billing provider
-    -- (migration 0106), then alert identity privacy (migration 0185).
+    -- (migration 0106), alert identity privacy (migration 0185), Pub/Sub key binding (migration 0323).
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
+  , requireBoundPubsub :: Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromRow, HI.DecodeRow, NFData)
@@ -393,6 +416,7 @@ data ProjectListItem = ProjectListItem
     -- settings, before the joined columns below.
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
+  , requireBoundPubsub :: Bool
   , usersDisplayImages :: V.Vector Text
   }
   deriving stock (Generic, Show)
@@ -554,6 +578,33 @@ freeTierDailyMaxEvents :: Int
 freeTierDailyMaxEvents = 10000
 
 
+-- | What an ingest endpoint answers a project past its free-tier hard cap.
+freeTierExceededMessage :: Text
+freeTierExceededMessage = "Monoscope free tier daily limit (" <> show freeTierDailyMaxEvents <> " events) exceeded; data is dropped until 00:00 UTC. Upgrade to keep ingesting."
+
+
+-- | A capped project's daily session-replay allowance, in payload bytes. Replays are stored for
+-- 30 days and never count toward 'freeTierDailyMaxEvents'.
+freeTierDailyReplayBytes :: Int64
+freeTierDailyReplayBytes = 100 * 1024 * 1024
+
+
+freeTierReplayExceededMessage :: Text
+freeTierReplayExceededMessage = "Monoscope free tier daily session replay limit (" <> show (freeTierDailyReplayBytes `div` (1024 * 1024)) <> " MiB) exceeded; replays are dropped until 00:00 UTC. Upgrade to keep recording."
+
+
+-- | Count @bytes@ of replay against @pid@'s UTC day of @now@, unless that day already reached
+-- 'freeTierDailyReplayBytes'; False (nothing counted) when it had.
+admitFreeTierReplay :: DB es => UTCTime -> ProjectId -> Int64 -> Eff es Bool
+admitFreeTierReplay now pid bytes =
+  isJust
+    <$> EHasql.interpOne @(HI.OneColumn Bool)
+      [HI.sql| INSERT INTO projects.replay_free_usage AS r (project_id, day, bytes) VALUES (#{pid}, (#{now}::timestamptz AT TIME ZONE 'UTC')::date, #{bytes})
+               ON CONFLICT (project_id) DO UPDATE SET bytes = CASE WHEN r.day = EXCLUDED.day THEN r.bytes + EXCLUDED.bytes ELSE EXCLUDED.bytes END, day = EXCLUDED.day
+               WHERE r.day <> EXCLUDED.day OR r.bytes < #{freeTierDailyReplayBytes}
+               RETURNING true |]
+
+
 -- | Daily cap for a plan when free-tier limits are on (ENABLE_FREETIER); unpaid plans
 -- (Free, ONBOARDING) are capped, paid plans and self-hosted installs are not.
 --
@@ -612,9 +663,44 @@ setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
 
 
--- | Whether a live project other than @pid@ is already billed to this subscription item.
-subItemBilledElsewhere :: DB es => ProjectId -> Text -> Eff es Bool
-subItemBilledElsewhere pid itemId = isJust <$> EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL LIMIT 1 |]
+-- | Note that these projects just accepted Pub/Sub messages without their key, which holds off
+-- 'requireKeyOfQuietPubsub'. Every legacy batch calls it, so a fresh row is neither rewritten nor locked.
+markPubsubUnkeyed :: DB es => [ProjectId] -> Eff es ()
+markPubsubUnkeyed pids =
+  EHasql.interpExecute_
+    [HI.sql| WITH stale AS (UPDATE projects.pubsub_unkeyed SET seen_at = now() WHERE project_id = ANY(#{V.fromList pids}) AND seen_at < now() - interval '1 hour')
+             INSERT INTO projects.pubsub_unkeyed (project_id, seen_at) SELECT p, now() FROM unnest(#{V.fromList pids}) p ON CONFLICT DO NOTHING |]
+
+
+-- | Projects that predate the key requirement and sent no unkeyed Pub/Sub message for 30 days now
+-- require their key. An admin may opt out again; a project that resumes unkeyed traffic keeps it.
+requireKeyOfQuietPubsub :: DB es => Eff es Int64
+requireKeyOfQuietPubsub =
+  EHasql.interpExecute
+    [HI.sql| WITH quiet AS (DELETE FROM projects.pubsub_unkeyed WHERE seen_at < now() - interval '30 days' RETURNING project_id)
+             UPDATE projects.projects p SET require_bound_pubsub = TRUE FROM quiet WHERE p.id = quiet.project_id AND NOT p.require_bound_pubsub |]
+
+
+setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
+setRequireBoundPubsub pid required =
+  EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
+
+
+-- | Who a subscription item pays for, seen from @pid@: a live project other than @pid@ or the signed
+-- subscription_created webhook binding it to one ('HeldElsewhere'), that webhook binding it to
+-- @pid@ ('BoundHere'), or nobody yet.
+data SubItemHolder = HeldElsewhere | BoundHere | Unclaimed
+  deriving stock (Eq, Show)
+
+
+subItemHolder :: DB es => ProjectId -> Text -> Eff es SubItemHolder
+subItemHolder pid itemId =
+  maybe Unclaimed (\(HI.OneColumn elsewhere) -> bool BoundHere HeldElsewhere elsewhere)
+    <$> EHasql.interpOne
+      [HI.sql| SELECT bool_or(elsewhere) FROM (
+                 SELECT true AS elsewhere FROM projects.projects WHERE first_sub_item_id = #{itemId} AND id <> #{pid} AND deleted_at IS NULL
+                 UNION ALL SELECT project_id <> #{pid}::text FROM apis.subscriptions WHERE first_sub_id::text = #{itemId} AND project_id <> '') h
+               HAVING count(*) > 0 |]
 
 
 -- | The project only if it is live. A deactivated or soft-deleted project reads
@@ -671,14 +757,30 @@ updateSubItemIdBySubId :: DB es => Text -> Text -> Eff es Int64
 updateSubItemIdBySubId newItemId subId = EHasql.interpExecute [HI.sql| update projects.projects set first_sub_item_id=#{newItemId} where sub_id=#{subId}|]
 
 
-getProjectByPhoneNumber :: DB es => Text -> Eff es (Maybe Project)
-getProjectByPhoneNumber number =
-  EHasql.interpOne
-    [HI.sql| SELECT p.* FROM projects.projects p
-             JOIN projects.teams t ON t.project_id = p.id
-             WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
-               AND #{number} = ANY(t.phone_numbers)
-             LIMIT 1 |]
+-- | The live project @number@ linked ('linkPhoneNumber') while that project still lists it, else every
+-- live project listing it: listings are unverified, so one claimed by several is ambiguous.
+getProjectsByPhoneNumber :: DB es => Text -> Eff es [Project]
+getProjectsByPhoneNumber number =
+  EHasql.interp
+    [HI.sql| WITH claims AS (
+               SELECT p.* FROM projects.projects p
+               JOIN projects.teams t ON t.project_id = p.id
+               WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
+                 AND #{number} = ANY(t.phone_numbers))
+             SELECT c.* FROM claims c LEFT JOIN projects.whatsapp_links l ON l.phone_number = #{number}
+             WHERE c.id = l.project_id OR NOT EXISTS (SELECT 1 FROM claims WHERE id = l.project_id) |]
+
+
+-- | Route @number@ to a project listing it. Only the number's owner may call this: the sender of a
+-- Twilio-signed message, never a project editor.
+linkPhoneNumber :: DB es => Text -> ProjectId -> Eff es Bool
+linkPhoneNumber number pid =
+  (> 0)
+    <$> EHasql.interpExecute
+      [HI.sql| INSERT INTO projects.whatsapp_links (phone_number, project_id)
+               SELECT #{number}, t.project_id FROM projects.teams t
+               WHERE t.project_id = #{pid} AND t.is_everyone AND t.deleted_at IS NULL AND #{number} = ANY(t.phone_numbers)
+               ON CONFLICT (phone_number) DO UPDATE SET project_id = EXCLUDED.project_id, linked_at = now() |]
 
 
 activeProjects :: DB es => Eff es [Project]
@@ -771,12 +873,18 @@ usersByProjectId pid =
     <> accessibleMembership
 
 
-projectEmailRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
-projectEmailRecipients pid recipients =
+-- | On the free tier, alerts reach only the project's own members' addresses and numbers.
+projectEmailRecipients, projectPhoneRecipients :: DB es => ProjectId -> [Text] -> Eff es [Text]
+projectEmailRecipients = memberRecipients (Just . (.email))
+projectPhoneRecipients = memberRecipients (fmap CI.mk . (.phoneNumber))
+
+
+memberRecipients :: DB es => (User -> Maybe (CI.CI Text)) -> ProjectId -> [Text] -> Eff es [Text]
+memberRecipients key pid recipients =
   projectById pid >>= \case
     Just project | isFreeTier project.paymentPlan -> do
       users <- usersByProjectId pid
-      pure $ filter ((`elem` map (.email) users) . CI.mk) recipients
+      pure $ filter ((`elem` mapMaybe key users) . CI.mk) recipients
     Just _ -> pure recipients
     Nothing -> pure []
 
@@ -928,10 +1036,15 @@ updateProjectBilling pid paymentPlan subId firstSubItemId orderId =
   EHasql.interpExecute [HI.sql| UPDATE projects.projects SET payment_plan=#{paymentPlan}, sub_id=#{subId}, first_sub_item_id=#{firstSubItemId}, order_id=#{orderId}, billing_provider=#{LemonSqueezyProvider}, active=TRUE WHERE id=#{pid} AND (first_sub_item_id IS NULL OR first_sub_item_id = '');|]
 
 
-deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es Int64
+-- | Its keys stop resolving, so they are announced for every process to drop from its key cache.
+deleteProject :: (DB es, Time :> es) => ProjectId -> Eff es ()
 deleteProject pid = do
   now <- currentTime
-  EHasql.interpExecute [HI.sql| UPDATE projects.projects SET deleted_at=#{now}, active=False where id=#{pid};|]
+  void
+    $ EHasql.interpScalar @Int64
+    $ announceKeys
+      [HI.sql| p AS (UPDATE projects.projects SET deleted_at=#{now}, active=False WHERE id=#{pid} RETURNING id),
+               k AS (SELECT key_prefix FROM projects.project_api_keys WHERE project_id IN (SELECT id FROM p)) |]
 
 
 updateProjectS3Bucket :: DB es => ProjectId -> Maybe ProjectS3Bucket -> Eff es Int64
@@ -1132,19 +1245,59 @@ data AIUsageTotals = AIUsageTotals
   deriving anyclass (HI.DecodeRow)
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
 
-recordAIUsage :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> AIUsageTotals -> Eff es ()
+recordAIUsage :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> AIUsageTotals -> Eff es Int64
 recordAIUsage pid model source usage = do
   at <- currentTime
-  EHasql.interpExecute_
+  EHasql.interpScalar
     [HI.sql|
       INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
       VALUES (#{pid}, #{model}, #{source}, #{usage.inputTokens}, #{usage.outputTokens}, #{usage.costMicrousd}, #{at})
+      RETURNING id
     |]
+
+
+-- | An operator-key LLM call for @pid@, or Nothing when 'withinAIBudget' refuses it. The @estimate@d
+-- input tokens are recorded, unpriced, before the call, so a call cancelled or failed once sent still
+-- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
+meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
+meteredAI pid model source estimate usage call =
+  withinAIBudget pid >>= bool (pure Nothing) do
+    reserved <- recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+    result <- call
+    for_ (usage <$> result) \u ->
+      EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
+    pure $ Just result
+
+
+-- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
+-- nothing bills the public demo or an unpaid plan, so they are capped.
+--
+-- >>> let other = UUIDId (UUID.fromWords 0 0 0 1)
+-- >>> [aiDailyTokenCap pid plan | (pid, plan) <- [(demoProjectId, Paid), (other, Free), (other, Onboarding), (other, Paid)]]
+-- [Just 10000000,Just 10000000,Just 10000000,Nothing]
+aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
+aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
+
+
+-- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
+-- other unpaid project its admins administer or did, deleted or not, so creating more does not multiply it.
+withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
+withinAIBudget pid = do
+  since <- addUTCTime (-nominalDay) <$> currentTime
+  projects <-
+    EHasql.interp
+      [HI.sql| SELECT p.id, p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
+        FROM projects.projects p
+        WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.id IN (
+          SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
+          WHERE own.project_id = #{pid} AND own.permission = 'admin' AND sibling.permission = 'admin')) |]
+  let used = sum [spent | (p, plan, spent) <- projects, p == pid || not (isPaidPlan $ parsePlan plan)]
+  pure $ any (\(p, plan, _) -> p == pid && all (used <) (aiDailyTokenCap pid $ parsePlan plan)) projects
 
 
 getAIUsageTotals :: DB es => ProjectId -> UTCTime -> UTCTime -> Eff es AIUsageTotals
@@ -1729,23 +1882,54 @@ newPersistentSessionId = PersistentSessionId <$> genUUID
 insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es ()
 -- ON CONFLICT because one session id is fixed rather than generated: two concurrent first
 -- requests for the demo guest ('Web.Auth.demoGuestSession') would otherwise race, and the
--- loser would 500 a page that is meant to need no account. For generated ids it cannot fire.
-insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO NOTHING |]
+-- loser would 500 a page that is meant to need no account. That fixed row is re-inserted only
+-- once it stops resolving, so the conflict restarts its 'sessionMaxAgeDays' clock instead of
+-- leaving the demo locked out. For generated ids it cannot fire.
+insertSession psId uid sd = EHasql.interpExecute_ [HI.sql| insert into users.persistent_sessions(id, user_id, session_data) VALUES (#{psId}, #{uid}, #{sd}) ON CONFLICT (id) DO UPDATE SET created_at = now(), updated_at = now() |]
+
+
+-- | Idle lifetime of a persistent session (web cookie and CLI bearer alike): @updated_at@ is
+-- its last use, and once it is older than this the session stops resolving.
+-- NOTE: tunable policy — changing it is a product decision; a shorter value logs out
+-- older sessions (including CLI device-flow bearers) on the next request.
+sessionMaxAgeDays :: Int
+sessionMaxAgeDays = 30
 
 
 getPersistentSession :: DB es => PersistentSessionId -> Eff es (Maybe PersistentSession)
 getPersistentSession sessionId =
   EHasql.interpOne
-    $ [HI.sql| select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
+    -- Record the use, at most hourly, in the same round trip; only a session that still resolves is touched.
+    $ [HI.sql| WITH touched AS (
+          UPDATE users.persistent_sessions SET updated_at = now()
+          WHERE id = #{sessionId} AND updated_at < now() - interval '1 hour' AND updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
+            AND user_id IN (SELECT id FROM users.users WHERE active AND deleted_at IS NULL))
+        select ps.id, ps.created_at, ps.updated_at, ps.user_id, ps.session_data, to_jsonb(u) as user, u.is_sudo,
         COALESCE(jsonb_agg(to_jsonb(p.*) ORDER BY p.updated_at DESC) FILTER (WHERE p.id is not NULL AND p.deleted_at IS NULL),'[]') as projects
         from users.persistent_sessions as ps
         left join users.users u on (u.id=ps.user_id)
         left join projects.project_members pm on (ps.user_id=pm.user_id)
         left join projects.projects p on (p.id=pm.project_id) |]
     <> accessibleMembership
+    -- Refuse a session idle past its TTL, or whose user is deactivated or deleted.
     <> [HI.sql|
         where ps.id=#{sessionId}
+          AND u.active AND u.deleted_at IS NULL
+          AND ps.updated_at > now() - make_interval(days => #{sessionMaxAgeDays}::int)
         GROUP BY ps.created_at, ps.updated_at, ps.id, ps.user_id, ps.session_data, u.* ,u.is_sudo; |]
+
+
+-- | Why a session that 'getPersistentSession' refused no longer resolves, if it still exists.
+data SessionLapse = SessionIdle | SessionUserInactive
+  deriving stock (Eq, Show)
+
+
+sessionLapse :: DB es => PersistentSessionId -> Eff es (Maybe SessionLapse)
+sessionLapse sessionId =
+  fmap (\(HI.OneColumn inactive) -> bool SessionIdle SessionUserInactive inactive)
+    <$> EHasql.interpOne
+      [HI.sql| SELECT NOT u.active OR u.deleted_at IS NOT NULL FROM users.persistent_sessions ps JOIN users.users u ON u.id = ps.user_id
+        WHERE ps.id = #{sessionId} AND (NOT u.active OR u.deleted_at IS NOT NULL OR ps.updated_at <= now() - make_interval(days => #{sessionMaxAgeDays}::int)) |]
 
 
 getSession :: EffReader.Reader (Headers '[Header "Set-Cookie" SetCookie] Session) :> es => Eff es Session
@@ -1838,6 +2022,7 @@ data AuditEvent
   | AEApiKeyCreated
   | AEApiKeyRevoked
   | AEApiKeyActivated
+  | AEApiKeyRestricted
   | AEMonitorDeleted
   | AES3Configured
   | AES3Removed
@@ -1909,11 +2094,13 @@ data ActivityEntry = ActivityEntry
   deriving (ToSchema) via SnakeSchema ActivityEntry
 
 
--- | A blank actor filter is no filter.
-projectActivity :: DB es => ProjectId -> Maybe ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> Eff es [ActivityEntry]
-projectActivity pid sourceM actorM before limit =
+-- | A blank actor filter is no filter. Agent operations on a conversation outside @visible@
+-- keep their row but not the conversation's title or id.
+projectActivity :: DB es => ProjectId -> [UUIDId "conversation"] -> Maybe ActivitySource -> Maybe Text -> Maybe UTCTime -> Int -> Eff es [ActivityEntry]
+projectActivity pid visible sourceM actorM before limit =
   EHasql.interp
-    [HI.sql| SELECT at, source, actor_kind, actor, event, target_kind, target_title, target_id FROM projects.activity
+    [HI.sql| SELECT at, source, actor_kind, actor, event, target_kind, CASE WHEN shown THEN target_title END, CASE WHEN shown THEN target_id END
+             FROM projects.activity, LATERAL (SELECT source <> 'agent' OR target_id = ANY(#{map (.toText) visible}::text[]) AS shown) v
              WHERE project_id = #{pid}
                AND (#{sourceM}::text IS NULL OR source = #{sourceM})
                AND (NULLIF(btrim(#{actorM}), '') IS NULL OR strpos(lower(actor), lower(btrim(#{actorM}))) > 0)

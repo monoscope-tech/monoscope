@@ -30,6 +30,8 @@ css-start:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --watch 2>&1 | tee css.log
 post-css:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css
+# The conventional name the proof guest's prepare.sh builds before any cabal build.
+css: post-css
 
 kill-web-components-watch:
 	@PIDS=$$(pgrep -f '$(CURDIR)/web-components/node_modules/.bin/[v]ite build --watch' 2>/dev/null || true); \

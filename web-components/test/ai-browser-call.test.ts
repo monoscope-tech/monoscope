@@ -121,3 +121,52 @@ test('a stale page reference cannot click a replacement control', async () => {
   expect(clicks).toBe(0);
   expect(result(vi.mocked(fetch).mock.calls[0]).get('result')).toContain('No control');
 });
+
+test('clickFillReadonlyPolicy_destructiveControls_getNoRef', async () => {
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+  vi.stubGlobal('confirm', () => { throw new Error('a native confirm() must not be the only guard'); });
+  document.body.innerHTML = `<dialog open>
+    <button hx-delete="/p/1/repositories/1">Remove repository</button>
+    <button data-hx-delete="/p/1/code_mappings/1">Unlink</button>
+    <button data-human-confirm data-hx-post="/p/1/uptime/1/delete">Delete check</button>
+    <form hx-delete="/p/1/s3"><button>Remove bucket</button></form>
+    <button>Cancel</button>
+  </dialog>`;
+  const page = snapshot();
+  expect([...document.querySelectorAll<HTMLElement>('[data-ai-ref]')].map(el => el.textContent)).toEqual(['Cancel']);
+  for (const control of ['Remove repository', 'Unlink', 'Delete check', 'Remove bucket']) expect(page).not.toContain(control);
+});
+
+test('clickFillReadonlyPolicy_reachesUncataloguedUiMutations: changes and human reviews get no ref', () => {
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+  document.body.innerHTML = `<form id="bulk"><input type="checkbox" name="itemId" value="1">
+      <button class="btn-disabled" data-hx-post="/p/1/monitors/alerts/bulk_action/delete" data-hx-include="#bulk">Delete</button></form>
+    <button data-hx-post="/p/1/settings/integrations/pagerduty/disconnect">Disconnect</button>
+    <form data-hx-post="/p/1/settings/integrations/pagerduty"><input name="integration_key"><button type="submit">Connect</button><button type="button">Help</button></form>
+    <form data-human-confirm data-hx-post="/p/1/ai/operations/1/review"><button name="decision" value="approved">Approve action</button></form>
+    <form data-human-confirm data-hx-post="/p/1/ai/1/routine/policy"><select name="policy"><option>autonomous</option></select><button>Save policy</button></form>`;
+  snapshot();
+  expect([...document.querySelectorAll<HTMLElement>('[data-ai-ref]')].map(el => el.getAttribute('name') ?? el.textContent)).toEqual(['itemId', 'integration_key', 'Help']);
+});
+
+test('agentDrivenRequest_mutatingRoute_isRefused: requests after an assistant action carry the marker until the person acts', async () => {
+  const config = () => {
+    const detail = { ctx: { request: { headers: {} as Record<string, string> } } };
+    document.body.dispatchEvent(new CustomEvent('htmx:config:request', { bubbles: true, detail }));
+    return detail.ctx.request.headers['X-Monoscope-Agent'];
+  };
+  let during: string | undefined;
+  document.querySelector('button')!.onclick = () => { clicks++; during = config(); };
+  mount('marked');
+  await vi.advanceTimersByTimeAsync(500);
+  expect([clicks, during, config()]).toEqual([1, '1', '1']);
+  // A page script cannot pose as the person.
+  document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  expect(config()).toBe('1');
+  // The model learns the site refused the change.
+  document.querySelector('button')!.dataset.aiRef = 'r1';
+  document.querySelector('button')!.onclick = () => document.body.dispatchEvent(new CustomEvent('htmx:after:request', { bubbles: true, detail: { ctx: { request: { headers: { 'X-Monoscope-Agent': '1' } }, response: { status: 403 } } } }));
+  mount('refused');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(result(vi.mocked(fetch).mock.calls[1]).get('result')).toContain('refused the change');
+});

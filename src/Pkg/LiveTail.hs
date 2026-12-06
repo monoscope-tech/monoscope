@@ -50,6 +50,7 @@ module Pkg.LiveTail (
   maxPerProject,
   maxCached,
   compileQuery,
+  boundedQuery,
   effectiveFilter,
 
   -- * Storage
@@ -145,7 +146,7 @@ import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils (AesonText (..), DB, UUIDId (..), WrappedEnumSC (..), unAesonText)
 import Pkg.Parser.Eval (EvalError, Resolver, evalExpr, filterExpr, resolveIn)
 import Pkg.Parser.Expr (Expr, FieldKey (..), Subject (..))
-import Pkg.Parser.Stats (parseQueryToAST)
+import Pkg.Parser.Stats (Section, parseQueryToAST)
 import Relude
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -415,12 +416,19 @@ maxColumns = 128
 -- Left (BadQuery "Live Tail can't filter by cohort; use the log explorer instead.")
 compileQuery :: Text -> Either RegisterError (Maybe Expr)
 compileQuery raw
-  | T.length raw > maxQueryLength = Left (QueryTooLong (T.length raw))
   | T.null (T.strip raw) = Right Nothing
   | otherwise = do
-      sections <- first BadQuery (parseQueryToAST raw)
+      sections <- boundedQuery raw
       unless (null $ Cohorts.cohortRefs sections) $ Left (BadQuery "Live Tail can't filter by cohort; use the log explorer instead.")
       maybe (Left NotAFilter) (Right . Just) (filterExpr sections)
+
+
+-- | 'parseQueryToAST' within 'maxQueryLength': re-rendering a query ('toQText') is quadratic in its
+-- terms, and Live Tail and the log explorer's endpoints are open to the anonymous demo reader.
+boundedQuery :: Text -> Either RegisterError [Section]
+boundedQuery raw
+  | T.length raw > maxQueryLength = Left (QueryTooLong (T.length raw))
+  | otherwise = first BadQuery (parseQueryToAST raw)
 
 
 -- | A subscription with its filter already parsed, as ingest pods hold it.

@@ -7,10 +7,15 @@ on:
         required: true
         type: string
       wait_minutes:
-        description: How long to wait for the Mac to push the image before failing
+        description: How long to wait for the Mac to push the image before building it here (or failing)
         required: false
         type: number
         default: 0
+      build:
+        description: Build and keylessly sign the image on the runner when the Mac has not pushed it in time
+        required: false
+        type: boolean
+        default: false
     secrets:
       GH_TOKEN:
         required: true
@@ -24,24 +29,44 @@ jobs:
     name: Production image
     runs-on: ubuntu-24.04
     timeout-minutes: 180 # covers the longest wait_minutes; expressions cannot do arithmetic
-    permissions:
-      contents: read
-      packages: write
+    # Permissions are the caller's, and any branch can grant id-token while calling this file @master,
+    # so release.sh verify trusts a keyless signature only from a master run of this repository.
     outputs:
-      digest: ${{ steps.image.outputs.digest }}
+      digest: ${{ steps.resolve.outputs.digest || steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.revision }}
       - uses: docker/setup-buildx-action@v4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GH_TOKEN }}
-      # Compilation happens on the local Mac; this waits up to wait_minutes for its push.
-      - name: Resolve locally built production image
-        id: image
+      # The Mac gets wait_minutes to push the image; after that, only a `build` caller compiles it here.
+      - name: Resolve production image
+        id: resolve
         env:
           IMAGE_WAIT_MINUTES: ${{ inputs.wait_minutes }}
+          IMAGE_BUILD_FALLBACK: ${{ inputs.build }}
+        run: scripts/ci/release.sh await
+      # Carry the Dockerfile's dist cache mount between runners. Only a build gets here, so a reused
+      # image never saves an empty or stale cache over a good one.
+      - if: steps.resolve.outputs.digest == ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/dist-cache
+          key: prod-dist-${{ inputs.revision }}
+          restore-keys: prod-dist-
+      - if: steps.resolve.outputs.digest == ''
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          cache-map: '{"${{ runner.temp }}/dist-cache": {"target": "/cache", "id": "monoscope-production-dist-v3"}}'
+          scratch-dir: ${{ runner.temp }}/cache-dance-scratch
+      - name: Build production image on the runner
+        if: steps.resolve.outputs.digest == ''
+        id: build
+        env:
+          IMAGE_BUILD_FALLBACK: true
         run: scripts/ci/release.sh build

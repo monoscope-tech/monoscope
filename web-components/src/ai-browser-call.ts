@@ -5,7 +5,23 @@
 const CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=switch]';
 // The assistant's own chrome is not part of the page it is asked about.
 const OUTSIDE = '#ai-dock, #cmd-palette-backdrop';
+// Deletions and confirmations a person must give stay theirs: such controls get no ref to click or fill.
+const HUMAN_ONLY = '[hx-delete], [data-hx-delete], [data-human-confirm]';
+// The server refuses changes from the assistant's requests (agentChangesRefused), so what would send one gets no ref.
+const CHANGES = ['post', 'put', 'patch'].map(verb => `[hx-${verb}], [data-hx-${verb}]`).join(', ');
 const LIMIT = 8000;
+
+// Requests the tab sends between an assistant action and the person's next own input are the assistant's.
+let assistantActed = false;
+let refused = false;
+document.addEventListener('htmx:config:request', e => {
+  if (assistantActed) (e as CustomEvent).detail.ctx.request.headers['X-Monoscope-Agent'] = '1';
+});
+document.addEventListener('htmx:after:request', e => {
+  const { request, response } = (e as CustomEvent).detail.ctx;
+  if (request.headers['X-Monoscope-Agent'] && response?.status === 403) refused = true;
+});
+for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, e => { if (e.isTrusted) assistantActed = false; }, true);
 
 const visible = (el: Element) => !el.closest(OUTSIDE) && el.getClientRects().length > 0;
 const label = (el: HTMLElement) =>
@@ -19,7 +35,8 @@ export function snapshot(): string {
   const lines = [`URL: ${location.pathname}${location.search}`, `Title: ${document.title}`];
   document.querySelectorAll<HTMLElement>('h1, h2, h3').forEach(h => visible(h) && label(h) && lines.push(`${h.tagName.toLowerCase()} ${label(h)}`));
   document.querySelectorAll<HTMLElement>(CONTROLS).forEach(el => {
-    if (!visible(el) || (el as HTMLButtonElement).disabled) return;
+    const submit = el as HTMLButtonElement;
+    if (!visible(el) || submit.disabled || el.closest(HUMAN_ONLY) || el.matches(CHANGES) || (submit.type === 'submit' && submit.form?.matches(CHANGES))) return;
     const ref = `r${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
     el.dataset.aiRef = ref;
     const input = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? el : null;
@@ -51,22 +68,25 @@ function target(ref: string): HTMLElement {
   return el;
 }
 
+async function act(ref: string, done: string, run: (el: HTMLInputElement) => void) {
+  const el = target(ref) as HTMLInputElement;
+  assistantActed = true;
+  refused = false;
+  run(el);
+  await settle();
+  return `${done} ${ref}.${refused ? " The site refused the change it started: changes need the person's own click, or a project tool." : ''}\n\n${snapshot()}`;
+}
+
 const tools: Record<string, (args: Record<string, string>) => Promise<string>> = {
   read_page: async () => snapshot(),
-  click: async ({ ref }) => {
-    target(ref).click();
-    await settle();
-    return `Clicked ${ref}.\n\n${snapshot()}`;
-  },
-  fill: async ({ ref, value }) => {
-    const el = target(ref) as HTMLInputElement;
-    // The prototype's setter, so frameworks that track the value see the change.
-    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set?.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    await settle();
-    return `Filled ${ref}.\n\n${snapshot()}`;
-  },
+  click: ({ ref }) => act(ref, 'Clicked', el => el.click()),
+  fill: ({ ref, value }) =>
+    act(ref, 'Filled', el => {
+      // The prototype's setter, so frameworks that track the value see the change.
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set?.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }),
 };
 
 type SavedCall = { kind: 'started' } | { kind: 'ready'; result: string } | { kind: 'answered' };

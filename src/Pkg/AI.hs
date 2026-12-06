@@ -74,6 +74,7 @@ module Pkg.AI (
   ReportDigest (..),
   ReportHighlight (..),
   parseReportDigest,
+  meteredLLM,
   reportRunAnswer,
   reportItems,
   reportComparison,
@@ -300,6 +301,10 @@ completeAgenticResponse config userQuery model apiKey answer = do
   pure $ parseAgenticResponse answer
 
 
+aiBudgetSpent :: Text
+aiBudgetSpent = "This project has used today's AI allowance. Try again later."
+
+
 ensureConversationTitle :: (DB es, ELLM.LLM :> es, IOE :> es, Time.Time :> es, W.HTTP :> es) => AgenticConfig -> Text -> Text -> Text -> Maybe AgenticChatResult -> Eff es (Maybe Text)
 ensureConversationTitle config userQuery model apiKey answer = do
   void $ requireConfigAccess config
@@ -313,9 +318,8 @@ ensureConversationTitle config userQuery model apiKey answer = do
                 <> encodeText (AE.object ["user" AE..= userQuery, "assistant" AE..= (T.take 1000 . (.response) <$> answer)])
             titleModel = maybe model (.openaiSmallModel) config.sourceConfig
             clean = T.take 100 . T.dropAround (`elem` ("\"' " :: String)) . T.takeWhile (/= '\n')
-        response <- ELLM.callLLM titleModel prompt apiKey
+        response <- meteredLLM config.sourceConfig config.projectId Projects.UsageConversationTitle titleModel apiKey prompt
         for_ response $ \title -> do
-          Projects.recordAIUsage config.projectId titleModel Projects.UsageConversationTitle $ pricedUsage config.sourceConfig (estimatedTokens prompt) (estimatedTokens title)
           void $ requireConfigAccess config
           unless (T.null $ clean title) $ Issues.setConversationTitle config.projectId conversation $ clean title
         Issues.getConversationTitle config.projectId conversation
@@ -365,8 +369,8 @@ data ReportHighlight = ReportHighlight {title :: Text, detail :: Text, widget ::
 -- >>> fmap (\d -> (d.headline, map (\h -> (h.title, isJust h.widget, h.link)) d.highlights)) (parseReportDigest Projects.demoProjectId raw)
 -- Just ("Checkout errors up 4.8x",[("Checkout 5xx",True,Just "/p/00000000-0000-0000-0000-000000000000/issues"),("Bad chart",False,Nothing)])
 -- >>> let linked l = (.link) <$> (listToMaybe . (.highlights) =<< parseReportDigest Projects.demoProjectId ("{\"headline\":\"h\",\"highlights\":[{\"title\":\"t\",\"link\":\"" <> l <> "\"}]}"))
--- >>> map linked ["/issues/42", "//evil.example/x", "/p/11111111-1111-1111-1111-111111111111/issues"]
--- [Just (Just "/p/00000000-0000-0000-0000-000000000000/issues/42"),Just Nothing,Just Nothing]
+-- >>> map linked ["/issues/42", "//evil.example/x", "/p/11111111-1111-1111-1111-111111111111/issues", "/issues?q=a b|<!channel>", "/x) [y](https://e.example"]
+-- [Just (Just "/p/00000000-0000-0000-0000-000000000000/issues/42"),Just Nothing,Just Nothing,Just (Just "/p/00000000-0000-0000-0000-000000000000/issues?q=a%20b%7C%3C!channel%3E"),Just (Just "/p/00000000-0000-0000-0000-000000000000/x%29%20%5By%5D%28https://e.example")]
 -- >>> let titles hs = map (.title) . (.highlights) <$> parseReportDigest Projects.demoProjectId ("{\"headline\":\"h\",\"highlights\":" <> hs <> "}")
 -- >>> titles "[{\"title\":\"noise\",\"previous\":1,\"current\":3,\"unit\":\"events\"},{\"title\":\"flat\",\"previous\":100,\"current\":105,\"unit\":\"ms\"},{\"title\":\"real\",\"previous\":1777,\"current\":835,\"unit\":\"events\"},{\"title\":\"same events again\",\"previous\":1777,\"current\":835,\"unit\":\"events\"}]"
 -- Just ["real"]
@@ -393,11 +397,14 @@ parseReportDigest pid response = do
   where
     -- The prompt's materiality rules, enforced: under 20% is no change, and event counts under 50 are noise.
     material unit (previous, current) = abs (current - previous) >= 0.2 * max (abs previous) 1 && (unit /= Just "events" || max previous current >= 50)
-    -- The agent writes project-relative paths; anything leaving the project is dropped.
-    projectLink l
-      | ("/p/" <> pid.toText <> "/") `T.isPrefixOf` l = Just l
-      | "/" `T.isPrefixOf` l && not (any (`T.isPrefixOf` l) ["//", "/p/"]) = Just $ "/p/" <> pid.toText <> l
-      | otherwise = Nothing
+    -- The agent writes project-relative paths; anything leaving the project is dropped, and what could
+    -- close the Slack/Discord link markup it is rendered into (| < > ( ) [ ] spaces) is percent-encoded.
+    projectLink l = toText . URI.escapeURIString (\c -> URI.isUnescapedInURI c && c `notElem` ("()[]" :: String)) . toString <$> scoped
+      where
+        scoped
+          | ("/p/" <> pid.toText <> "/") `T.isPrefixOf` l = Just l
+          | "/" `T.isPrefixOf` l && not (any (`T.isPrefixOf` l) ["//", "/p/"]) = Just $ "/p/" <> pid.toText <> l
+          | otherwise = Nothing
 
 
 -- | A report run's answer: the digest as markdown with each chart pinned to the report window,
@@ -1480,26 +1487,31 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
           let finalRound = step.iteration >= config.maxIterations
               request = if finalRound then step.request{OpenAIV1.tools = mfilter (not . V.null) $ V.filter ((== Just (toText $ encodeEnumSC @"" SaveArtifact)) . toolName) <$> step.request.tools <* guard (step.iteration == config.maxIterations)} else step.request
           Log.logTrace "AI agentic loop iteration" (AE.object ["iteration" AE..= step.iteration, "historySize" AE..= length step.history, "finalRound" AE..= finalRound])
-          response <- ELLM.callAgenticChat step.history request apiKey
+          let interactive = case config.access of
+                SlackInvestigationAccess{} -> Projects.UsageSlackInvestigation
+                (ServiceAccess; MemberAccess{}; SlackAccess{}; SlackCommandAccess{}) -> Projects.UsageInteractive
+              source = case config.invocationMode of
+                InteractiveReadOnly -> interactive
+                DurableRun context -> case context.source of
+                  (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
+                  (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
+              estimate = estimatedTokens (step.history, request)
+              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (estimatedTokens message) (round . (.output)) tokens)
+          response <- Projects.meteredAI config.projectId (show request.model) source estimate usage $ ELLM.callAgenticChat step.history request apiKey
           void $ requireConfigAccess config
           case response of
-            Left err -> do
+            Nothing -> do
+              record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
+              Log.logAttention "AI turn refused: the project's daily AI allowance is spent" (AE.object ["project_id" AE..= config.projectId])
+              pure $ Left aiBudgetSpent
+            Just (Left err) -> do
               record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
               Log.logAttention "LLM API error" (AE.object ["error" AE..= show @Text err])
               pure $ Left "LLM service temporarily unavailable"
-            Right (ELLM.Reply message usage) -> do
-              let interactive = case config.access of
-                    SlackInvestigationAccess{} -> Projects.UsageSlackInvestigation
-                    (ServiceAccess; MemberAccess{}; SlackAccess{}; SlackCommandAccess{}) -> Projects.UsageInteractive
-                  source = case config.invocationMode of
-                    InteractiveReadOnly -> interactive
-                    DurableRun context -> case context.source of
-                      (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
-                      (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
-              Projects.recordAIUsage config.projectId (show request.model) source $ pricedUsage config.sourceConfig (maybe (estimatedTokens (step.history, request)) (round . (.input)) usage) (maybe (estimatedTokens message) (round . (.output)) usage)
+            Just (Right (ELLM.Reply message _)) -> do
               -- Calls the round did not offer are dropped from the message too: a call left without a result is rejected by the provider.
               let requested = fromMaybe [] $ LLM.toolCalls $ LLM.messageData message
-                  offered t = not finalRound || any (V.elem (Just $ LLM.toolFunctionName $ LLM.toolCallFunction t) . V.map toolName) request.tools
+                  offered t = not finalRound || offeredBy request t
                   (kept, dropped) = L.partition offered requested
                   acted = message{LLM.messageData = (LLM.messageData message){LLM.toolCalls = kept <$ nonEmpty kept}}
                   next = case kept of
@@ -1525,7 +1537,11 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
             newTools = foldl' (\defs tool -> if any ((== toolName tool) . toolName) defs then defs else V.snoc defs tool) tools loaded
         advance $ Investigations.ModelPending step{Investigations.history = history, Investigations.request = step.request{OpenAIV1.tools = Just newTools}, Investigations.iteration = step.iteration + 1, Investigations.toolCalls = step.toolCalls <> zipWith Investigations.mkToolCallInfo calls results}
       tool : remaining
-        | LLM.toolFunctionName (LLM.toolCallFunction tool) `elem` map Catalog.localToolName [ReadPage, Click, Fill] -> do
+        -- Click and fill are offered only to turns allowed to act; a call this turn was not offered never reaches the tab.
+        | browserCall tool
+        , not (offeredBy step.request tool) ->
+            advance $ Investigations.ToolsPending step message (completed <> [(tool, ToolResult "This browser action was not offered for this turn." Nothing)]) remaining
+        | browserCall tool -> do
             deadline <- addUTCTime 90 <$> Time.currentTime
             void $ Investigations.commitProgress turn journal (Investigations.BrowserPending step message completed tool remaining deadline) $ Just $ Investigations.ToolStarted step.iteration tool
             throwIO $ AgentAwaitingBrowser deadline
@@ -1568,6 +1584,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     record event = for_ journal (`Investigations.recordEvent` event)
     continue updated = runAgenticLoopRaw updated journal config apiKey
     advance next = Investigations.commitProgress turn journal next Nothing >>= (`continue` next)
+    browserCall t = LLM.toolFunctionName (LLM.toolCallFunction t) `elem` map Catalog.localToolName [ReadPage, Click, Fill]
+    offeredBy request t = any (V.elem (Just $ LLM.toolFunctionName $ LLM.toolCallFunction t) . V.map toolName) request.tools
     toolName = \case
       OAITool.Tool_Function fn -> Just fn.name
       (OAITool.Tool_Code_Interpreter{}; OAITool.Tool_File_Search{}; OAITool.Tool_Web_Search) -> Nothing
@@ -1618,10 +1636,17 @@ callRoutineLLM config model context task = do
     then pure $ Left "Routine paused, stopped, or requester access revoked"
     else do
       let prompt = foldMap (<> "\n\n") context.instructions <> task
-      response <- ELLM.callLLM model prompt config.openaiApiKey
-      for_ response $ \answer -> Projects.recordAIUsage context.projectId model Projects.UsageRoutine $ pricedUsage (Just config) (estimatedTokens prompt) (estimatedTokens answer)
+      response <- meteredLLM (Just config) context.projectId Projects.UsageRoutine model config.openaiApiKey prompt
       stillActive <- isJust <$> Issues.runContextPolicy context
       pure $ if stillActive then response else Left "Routine paused, stopped, or requester access revoked"
+
+
+-- | 'Projects.meteredAI' for one prompt, priced by @config@ (unpriced without one); a spent allowance is a 'Left'.
+meteredLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Maybe Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Text -> Text -> Text -> Eff es (Either Text Text)
+meteredLLM config pid source model apiKey prompt =
+  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . estimatedTokens) (ELLM.callLLM model prompt apiKey)
+  where
+    estimate = estimatedTokens prompt
 
 
 estimatedTokens :: AE.ToJSON a => a -> Int
@@ -1935,7 +1960,7 @@ executeToolAt cursor config tc = do
       RunSqlQuery -> EffectfulOperation $ required "query" \query ->
         noRaw
           . either (\err -> "SQL Error: " <> err <> "\nNote: KQL queries (run_query) are preferred when possible.") (\results -> formatQueryResults config.limits.maxDisplayRows results (V.length results))
-          <$> executeSecuredQuery config.projectId (SecuredSql SqlTimefusion query) (limit config.limits.maxQueryResults config.limits.maxDisplayRows)
+          <$> Config.withDemoSlotEff config.projectId (executeSecuredQuery config.projectId (SecuredSql SqlTimefusion query) (limit config.limits.maxQueryResults config.limits.maxDisplayRows))
       -- A successful save carries its key as rawData, so renderers need not parse the message.
       SaveArtifact -> AtomicOperation $ inConversation \convId -> either (pure . noRaw) Relude.id do
         key' <- maybeToRight (failure "missing 'key'") (getTextArg "key" args) >>= Issues.mkArtifactKey
@@ -1993,7 +2018,7 @@ executeToolAt cursor config tc = do
             let timeRange = case config.timeRange of
                   (Nothing, Nothing) -> (Just $ addUTCTime (-3600) now, Just now)
                   configured -> configured
-            either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing
+            either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> Config.withDemoSlotEff config.projectId (selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing)
     recovery tool = case tool.agentPolicy of
       Just MCP.ReadOnly{} -> ReplayReads
       (Nothing; Just MCP.ConversationWrite; Just MCP.ProjectMemoryWrite; Just MCP.ProjectWrite; Just MCP.ExternalPublication; Just MCP.Administration{}) -> case tool.dispatch of

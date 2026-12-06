@@ -166,6 +166,7 @@ module Models.Apis.Issues (
   CommandOriginError (..),
   commandOrigin,
   routineRunActive,
+  runningConversationRuns,
   incidentReportAllowed,
   ExecutionPolicy (..),
   permitsActions,
@@ -2132,6 +2133,7 @@ data EventRoutine = EventRoutine
   , requestedBy :: Projects.UserId
   , instructions :: Text
   , templateVersion :: Int
+  , policy :: ExecutionPolicy
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
@@ -2810,7 +2812,7 @@ getEventRoutineFor :: DB es => Projects.ProjectId -> RoutineEvent -> HI.Sql -> E
 getEventRoutineFor pid event scope = do
   Investigations.classifyLegacyEvidence pid Nothing
   Hasql.interpOne
-    $ [HI.sql|SELECT r.id, r.project_id, r.schedule_kind, r.conversation_id, r.requested_by, r.instructions, r.template_version::bigint
+    $ [HI.sql|SELECT r.id, r.project_id, r.schedule_kind, r.conversation_id, r.requested_by, r.instructions, r.template_version::bigint, r.policy
       FROM apis.ai_routines r JOIN (|]
     <> ProjectMembers.memberPermissionsSql [HI.sql|member.project_id = #{pid}|]
     <> [HI.sql|) member ON member.user_id = r.requested_by
@@ -3237,6 +3239,14 @@ advanceRoutineScheduleTx now completion = do
   pure $ ScheduledRoutine completion.id <$> HI.getOneColumn at
 
 
+-- | A member's conversation turns started within a run's 20-minute cap and still running.
+runningConversationRuns :: DB es => Projects.UserId -> Eff es Int
+runningConversationRuns user =
+  Hasql.interpScalar
+    [HI.sql|SELECT count(*)::bigint FROM apis.ai_routine_runs WHERE requested_by = #{user} AND status = #{RunRunning}
+      AND source->>'tag' = 'ConversationRun' AND started_at > app_now() - interval '20 minutes'|]
+
+
 routineRunActive :: DB es => Projects.ProjectId -> UUIDId "ai_routine_run" -> Eff es Bool
 routineRunActive pid runId = isJust <$> readRunAuthority (routineRunAccessSql pid runId mempty)
 
@@ -3300,11 +3310,15 @@ getRoutineInstructions pid convId =
   (HI.getOneColumn =<<) <$> Hasql.interpOne [HI.sql|SELECT COALESCE(instructions, (SELECT content FROM apis.ai_chat_messages WHERE project_id = #{pid} AND conversation_id = #{convId} AND role = 'user' ORDER BY created_at, id LIMIT 1)) FROM apis.ai_routines WHERE project_id = #{pid} AND conversation_id = #{convId}|]
 
 
-setRoutineInstructions :: DB es => Projects.ProjectId -> UUIDId "conversation" -> Text -> Eff es ()
-setRoutineInstructions pid convId instructions =
-  Hasql.interpExecute_
-    [HI.sql|UPDATE apis.ai_routines SET instructions = #{instructions}
-    WHERE project_id = #{pid} AND conversation_id = #{convId}|]
+-- | The editor becomes the owner, like 'setRoutinePolicy': new instructions never run on a previous owner's authority.
+setRoutineInstructions :: DB es => Projects.UserId -> Projects.ProjectId -> UUIDId "conversation" -> Text -> Eff es ()
+setRoutineInstructions user pid convId instructions =
+  let owner = routineOwnerSql pid user [HI.sql|routine.requested_by|]
+   in Hasql.interpExecute_
+        [HI.sql|UPDATE apis.ai_routines routine SET
+      authority_version = authority_version + CASE WHEN requested_by IS DISTINCT FROM ^{owner} THEN 1 ELSE 0 END,
+      requested_by = ^{owner}, instructions = #{instructions}
+      WHERE project_id = #{pid} AND conversation_id = #{convId}|]
 
 
 saveRunResult :: DB es => RunContext -> Text -> Text -> Eff es ()

@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, ProofHooks (..), ProofProgress (..), ProofScript (..), SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -35,7 +35,7 @@ import Network.HTTP.Client qualified as HTTP
 import Network.HTTP.Types.Status qualified as HTTP
 import Pkg.DeriveUtils (UUIDId (..), UpTo, natInt, unrefine, upTo)
 import Relude
-import System.Config (newProbeManagers)
+import System.Config (newProbeManagers, resolveHost)
 import System.Directory (doesFileExist, listDirectory, removeFile, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.FilePath (takeDirectory, (</>))
@@ -47,7 +47,7 @@ import Text.HTML.TagSoup qualified as TagSoup
 import UnliftIO.Async (forConcurrently)
 import UnliftIO.Exception (catch, finally, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
-import Utils (internalAddress, safeScrapeUrl)
+import Utils (internalAddress, safeScrapeUrl, shellQuote)
 
 
 -- JSON-lines protocol: queries, usage, execution receipts, validation, and result.
@@ -348,11 +348,11 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
           prepared <-
             run Workspace.Lookup >>= \case
               Just cached -> pure cached
-              Nothing -> maybe (throwE "Workspace preparation returned no checkpoint") pure =<< ExceptT (join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ -> runExceptT $ run $ Workspace.Prepare fetched.directory))
+              Nothing -> maybe (throwE "Workspace preparation returned no checkpoint") pure =<< ExceptT (join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ -> runExceptT $ run $ Workspace.Prepare fetched.directory Workspace.buildSeconds))
           pure $ Workspace.preparedOutcome prepared
     _ -> pure $ Left "Workspace preparation is not configured on this host"
   ResolveImage -> liftIO case hostConfig of
-    Right (Just host) -> first show <$> tryAny (Workspace.withSandboxRelease Workspace.VerifierPool host.bridge (const pass) \rpc -> (\(Workspace.ImageId build) -> UUIDId build) . (.buildId) <$> rpc (Workspace.Resolve host.image))
+    Right (Just host) -> first show <$> tryAny (Workspace.withSandboxRelease (Workspace.VerifierPool Workspace.Standard) host.bridge (const pass) \rpc -> (\(Workspace.ImageId build) -> UUIDId build) . (.buildId) <$> rpc (Workspace.Resolve host.image))
     _ -> pure $ Left "Agent sandbox is not configured on this host"
   ReviewPatch request recordCall recordUsage check -> localSeqUnliftIO env \unlift ->
     liftIO
@@ -441,6 +441,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
       (Right host, Just command) -> do
         verifierSession <- UUID4.nextRandom
         proofCount <- newIORef (0 :: Int)
+        freeRetry <- newIORef True
         started <- getMonotonicTime
         -- A review's or fix's agent stops a minute before its job; both run on the long queue. At eight
         -- minutes a fix was killed before its first checkpoint, and its retry could only report the session lost.
@@ -693,37 +694,61 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             let covered = proof.claim :| fold proof.covers
                             hooks.progress $ Started covered
                             recorded <- recordSides request outbox identifier proof hooks
-                            recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
+                            -- One proof that Monoscope's environment could not run is free, so a broken setup cannot spend the budget.
+                            whenRight_ recorded \(fault, _) -> when (fault == Ours) $ whenM (atomicModifyIORef' freeRetry (False,)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
+                            snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
                     recordSides request outbox identifier proof hooks =
-                      active \session -> runExceptT do
-                        (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript proof.setup proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
-                        for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
-                        -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
-                        -- run review effects, which only this thread may unlift, so it happens before the sides render.
-                        for_ proof.setup \setup -> when (any (\r -> r.side == Head && r.status `elem` [Passed, Failed]) result.receipts)
-                          $ for_ (listToMaybe [path | (logged, path, _) <- logs, logged == Workspace.Head]) \logFile -> do
-                            reach <- Media.setupReach . decodeUtf8 <$> readFileBS logFile
-                            for_ (reach >>= (.failure)) $ lift . hooks.setupFailed setup
-                        -- Both sides render at once; each is an agg and ffmpeg pass under the review lease.
-                        recorded <-
-                          ExceptT $ sequence <$> forConcurrently result.receipts \receipt -> runExceptT do
-                            let side = case receipt.side of Base -> Workspace.Base; Head -> Workspace.Head
-                            logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
-                            logBytes <- readFileBS logFile
-                            let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (decodeUtf8 logBytes)
-                            (cast, output) <- except $ Media.proofCast logBytes
-                            let browser = Media.browserMedia logBytes
-                            (clip, window) <- except $ Media.clipCast proof.highlight cast
-                            (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
-                            -- Screenshots are the stills; without them, a plain terminal recording is one card.
-                            let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
-                            let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reach, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
-                            pure (ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reach}, summary)
-                        let (contrasted, contrast) = Media.contrastSides $ map fst recorded
-                        sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
-                        key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} sides
-                        lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
-                        pure $ AE.object ["key" AE..= key, "claim" AE..= proof.claim, "sides" AE..= map snd recorded, "advice" AE..= contrast, "note" AE..= ("Cite this key in a claim. The PR author sees both recordings." :: Text)]
+                      let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
+                          -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
+                          -- short enough to be flags or ports are no secret, and replacing them would garble the log.
+                          redact text = foldl' (\logged (_, value) -> T.replace value "[redacted]" logged) text (filter ((>= 8) . T.length . snd) hooks.environment)
+                       in active \session -> runExceptT do
+                            (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
+                            -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
+                            -- run review effects, which only this thread may unlift, so it happens before the sides render.
+                            for_ proof.setup \setup -> when (any (\r -> r.side == Head && r.status `elem` [Passed, Failed]) result.receipts)
+                              $ for_ (listToMaybe [path | (logged, path, _) <- logs, logged == Workspace.Head]) \logFile -> do
+                                reach <- Media.setupReach . redact . decodeUtf8 <$> readFileBS logFile
+                                for_ (reach >>= (.failure)) $ lift . hooks.setupFailed setup
+                            -- Both sides render at once; each is an agg and ffmpeg pass under the review lease.
+                            recorded <-
+                              ExceptT $ sequence <$> forConcurrently result.receipts \receipt -> runExceptT do
+                                let side = case receipt.side of Base -> Workspace.Base; Head -> Workspace.Head
+                                logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
+                                logBytes <- readFileBS logFile
+                                let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (redact $ decodeUtf8 logBytes)
+                                (cast, output) <- except $ bimap redact (fmap redact) $ Media.proofCast logBytes
+                                let browser = Media.browserMedia logBytes
+                                    -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
+                                    browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)
+                                    reached = (\r -> if r.stage == SessionsReady && browserPassed then r{stage = BrowserReady} else r) <$> reach
+                                    environmentFailed = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
+                                (clip, window) <- except $ Media.clipCast proof.highlight cast
+                                (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
+                                -- Screenshots are the stills; without them, a plain terminal recording is one card.
+                                let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
+                                let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
+                                pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, environmentFailed), summary)
+                            let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
+                                fault = proofFault [(receipt.status, environmentFailed) | (receipt, ((_, environmentFailed), _)) <- zip result.receipts recorded]
+                            sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
+                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
+                            lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
+                            pure
+                              ( fault
+                              , AE.object
+                                  [ "key" AE..= key
+                                  , "claim" AE..= proof.claim
+                                  , "fault" AE..= fault
+                                  , "sides" AE..= map snd recorded
+                                  , "advice" AE..= contrast
+                                  , "note" AE..= case fault of
+                                      PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
+                                      AgentError -> "The setup or command was wrong on a side (see its status); fix it and record again."
+                                      Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. One such attempt per review is not charged."
+                                  ]
+                              )
 
                     receive :: Maybe Checkout.Prepared -> Maybe GuestSession -> Int -> Int -> Maybe (Accepted result) -> IO (Either Text result)
                     receive supplied guestSession remaining submissions accepted = do
@@ -769,7 +794,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                             saved <- maybe (record $ Outbox.Allocation receipt) (\outbox -> Outbox.deliver outbox (Outbox.Allocation receipt) record) journal
                                             either (fail . toString) pure saved
                                           retain receipt = for_ journal $ \outbox -> Outbox.retain outbox $ Outbox.Allocation receipt
-                                      join <$> Guest.withGuest (case role of (Policy.Admission; Policy.Peer) -> Workspace.Child; (Policy.Patch; Policy.SourcePatch; Policy.Source; Policy.Advisory; Policy.Fix) -> Workspace.Parent) worker expected checkout.directory revision (maybe (Guest.Fresh setup) (Guest.ResumeSession . (.guest)) paused) (Just lease) request.attemptId allocate retain \session -> do
+                                      join <$> Guest.withGuest (case role of (Policy.Admission; Policy.Peer) -> Workspace.Child; (Policy.Patch; Policy.SourcePatch; Policy.Source; Policy.Advisory; Policy.Fix) -> Workspace.Parent) worker{Guest.shape = request.shape} expected checkout.directory revision (maybe (Guest.Fresh setup) (Guest.ResumeSession . (.guest)) paused) (Just lease) request.attemptId allocate retain \session -> do
                                         writeIORef guest $ Just session
                                         initialized <- case task of
                                           FixTask _ job -> case (journal, savedFix) of
@@ -1071,28 +1096,72 @@ validReviewContext request verified =
 
 
 -- | The review agent's page fetch. Its context holds production telemetry and text the PR author
--- wrote, so a fetched URL is an exfiltration channel: only short, plain document addresses go
--- out (at most 160 URL-safe characters: no query, fragment or userinfo), which caps what one
--- call can carry. Removing the tool from automatic runs is the full fix.
+-- wrote, so a fetched URL is an exfiltration channel: only short, plain document addresses on a
+-- known documentation host go out (at most 160 URL-safe characters: no query, fragment, userinfo
+-- or port), so no URL reaches a server whose logs the PR author could read.
 --
--- >>> map documentUrlOk ["https://docs.example.com/guide/install", "https://evil.example/?d=secret", "https://evil.example?d=secret", "https://evil.example/" <> T.replicate 200 "a", "https://evil.example/a#frag", "https://user:pw@evil.example/"]
--- [True,False,False,False,False,False]
+-- >>> map documentUrlOk ["https://docs.python.org/3/library/json.html", "https://evil.example/c2VjcmV0", "https://docs.python.org/?d=secret", "https://docs.python.org/" <> T.replicate 200 "a", "https://docs.python.org/a#frag", "https://user:pw@docs.python.org/", "https://docs.python.org:8443/", "https://docs.python.org.evil.example/"]
+-- [True,False,False,False,False,False,False,False]
 documentUrlOk :: Text -> Bool
-documentUrlOk = maybe False (\rest -> T.length rest <= 160 && T.all (\c -> isAlphaNum c || c `elem` ("/._-~:" :: String)) rest) . T.stripPrefix "https://"
+documentUrlOk = maybe False (\rest -> T.length rest <= 160 && T.all (\c -> isAlphaNum c || c `elem` ("/._-~" :: String)) rest && T.takeWhile (/= '/') rest `elem` documentHosts) . T.stripPrefix "https://"
+
+
+documentUrlRefusal :: Text
+documentUrlRefusal = "Only short https:// URLs on a known documentation host, without a query string, can be fetched"
+
+
+-- | Language, framework and registry documentation hosts, none of which hands its request logs to the
+-- people whose content it serves (unlike GitHub, npm package pages or hosted-docs subdomains).
+documentHosts :: [Text]
+documentHosts =
+  [ "docs.python.org"
+  , "docs.djangoproject.com"
+  , "flask.palletsprojects.com"
+  , "fastapi.tiangolo.com"
+  , "nodejs.org"
+  , "developer.mozilla.org"
+  , "www.typescriptlang.org"
+  , "react.dev"
+  , "nextjs.org"
+  , "pkg.go.dev"
+  , "go.dev"
+  , "doc.rust-lang.org"
+  , "docs.rs"
+  , "hackage.haskell.org"
+  , "www.stackage.org"
+  , "docs.oracle.com"
+  , "docs.spring.io"
+  , "kotlinlang.org"
+  , "learn.microsoft.com"
+  , "www.php.net"
+  , "laravel.com"
+  , "symfony.com"
+  , "ruby-doc.org"
+  , "api.rubyonrails.org"
+  , "guides.rubyonrails.org"
+  , "hexdocs.pm"
+  , "dart.dev"
+  , "api.flutter.dev"
+  , "opentelemetry.io"
+  , "www.postgresql.org"
+  , "redis.io"
+  , "docs.docker.com"
+  , "kubernetes.io"
+  ]
 
 
 -- | A documentation page for the agent, fetched by the host so the guest stays off the web: public
 -- https:// only ('documentUrlOk' and the scrape-target SSRF guard on the literal host, the scrape
 -- manager's on every address the name resolves to), no redirects, the first 512 KB, HTML reduced to text.
 --
--- >>> traverse fetchDocument ["https://127.0.0.1/admin", "http://example.com/docs", "https://169.254.169.254/latest"]
--- [Left "Only short public https:// document URLs, without a query string, can be fetched",Left "Only short public https:// document URLs, without a query string, can be fetched",Left "Only short public https:// document URLs, without a query string, can be fetched"]
+-- >>> (== replicate 4 (Left documentUrlRefusal)) <$> traverse fetchDocument ["https://127.0.0.1/admin", "http://example.com/docs", "https://169.254.169.254/latest", "https://attacker.example/c2VjcmV0"]
+-- True
 fetchDocument :: Text -> IO (Either Text AE.Value)
 fetchDocument url
-  | not (documentUrlOk url && safeScrapeUrl url) = pure $ Left "Only short public https:// document URLs, without a query string, can be fetched"
+  | not (documentUrlOk url && safeScrapeUrl url) = pure $ Left documentUrlRefusal
   | otherwise =
       first (const "The page could not be fetched") <$> tryAny do
-        (_, manager) <- newProbeManagers internalAddress
+        (_, _, manager) <- newProbeManagers resolveHost internalAddress
         request <- HTTP.parseRequest (toString url)
         HTTP.withResponse request{HTTP.redirectCount = 0, HTTP.requestHeaders = [("User-Agent", "monoscope-review")]} manager \response -> do
           body <- toStrict <$> HTTP.brReadSome (HTTP.responseBody response) 524288
@@ -1131,7 +1200,7 @@ reviewOutcome request verified decision = do
 workerHost :: [FilePath] -> Maybe FilePath -> Maybe FilePath -> Maybe FilePath -> Text -> FilePath -> Either Text Guest.Host
 workerHost skills script archive remote image agent = do
   when (isNothing script && isJust archive) $ Left "A dependency archive requires a trusted preparation script"
-  pure $ Guest.Host image (takeDirectory agent </> "sandbox.mjs") (skills <> [takeDirectory agent </> "skills" </> "superpowers"]) ((\prepare -> Guest.Workspace prepare archive remote) <$> script)
+  pure $ Guest.Host image (takeDirectory agent </> "sandbox.mjs") (skills <> [takeDirectory agent </> "skills" </> "superpowers"]) ((\prepare -> Guest.Workspace prepare archive remote) <$> script) Workspace.Standard
 
 
 nativeKey :: AE.ToJSON value => value -> FilePath

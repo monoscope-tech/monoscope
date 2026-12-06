@@ -150,7 +150,7 @@ import System.Logging qualified as Log
 import System.Posix.Process (getProcessID)
 import System.Posix.Unistd (SystemID (nodeName), getSystemID)
 import System.Random (randomRIO)
-import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
+import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, cronCheckin, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
@@ -256,7 +256,7 @@ processBackgroundJobWithTools :: Maybe AI.ProjectTools -> Config.AuthContext -> 
 processBackgroundJobWithTools projectTools authCtx bgJob =
   case bgJob of
     GenerateOtelFacetsBatch pids timestamp -> generateOtelFacetsBatch pids timestamp
-    DashboardsAutoProvision scheduledTime -> autoProvisionDashboards scheduledTime
+    DashboardsAutoProvision scheduledTime -> cronCheckin "dashboards-auto-provision" $ autoProvisionDashboards scheduledTime
     NewAnomaly{projectId, anomalyType, targetHashes} -> newAnomalyJob projectId anomalyType (V.fromList targetHashes)
     InviteUserToProject userId projectId reciever projectTitle' ->
       whenJustM (Projects.userById userId) \user -> do
@@ -312,8 +312,8 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           Log.logInfo
             "ErrorAssigned: skipped, project/error/assignee no longer exists"
             (AE.object ["project_id" AE..= pid.toText, "error_id" AE..= show @Text errId.unErrorPatternId, "has_project" AE..= isJust projectM, "has_error" AE..= isJust errM, "has_user" AE..= isJust userM])
-    DailyJob -> runDailyJobScheduling authCtx
-    HourlyJob scheduledTime hour -> unlessStale scheduledTime (2 * 3600) $ runHourlyJob scheduledTime hour
+    DailyJob -> cronCheckin "daily-job" $ runDailyJobScheduling authCtx
+    HourlyJob scheduledTime hour -> unlessStale scheduledTime (2 * 3600) $ cronCheckin "hourly-job" $ runHourlyJob scheduledTime hour
     -- Hourly and daily ticks both enqueue this at 00:00; two concurrent runs would read the same
     -- watermark and record (and bill) the window twice, so one run per project at a time.
     ReportUsage pid ->
@@ -322,7 +322,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     HostRetentionSweep pid -> runHostRetentionSweep authCtx pid
     TrialEndingReminder pid scheduledDaysLeft -> sendTrialEndingReminder authCtx pid scheduledDaysLeft
     CleanupDemoProject ->
-      -- ReadCommitted is sufficient: we need atomicity across the three deletes,
+      -- ReadCommitted is sufficient: we need atomicity across the deletes,
       -- not Serializable's anti-conflict guarantees (which would surface as opaque
       -- retryable errors that the current Hasql retry path does not handle).
       Hasql.transaction TxS.ReadCommitted TxS.Write $ do
@@ -330,6 +330,10 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         Tx.statement pid [resultlessStatement|DELETE FROM projects.project_members WHERE project_id = $1 :: uuid|]
         Tx.statement pid [resultlessStatement|DELETE FROM tests.collections WHERE project_id = $1 :: uuid AND title != 'Default Health check'|]
         Tx.statement pid [resultlessStatement|DELETE FROM projects.project_api_keys WHERE project_id = $1 :: uuid AND title != 'Default API Key'|]
+        -- Monitoring rows probe and publish from operator infrastructure; the demo keeps none of them.
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.prometheus_scrape_configs WHERE project_id = $1 :: uuid|]
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.cron_monitors WHERE project_id = $1 :: uuid|]
+        Tx.statement pid [resultlessStatement|DELETE FROM apis.status_pages WHERE project_id = $1 :: uuid|]
     SlackNotification pid message -> sendSlackMessage pid message
     ProcessSlackEvent eventId -> Slack.processSlackEventWithTools projectTools eventId
     RefreshSlackProgress publicationId -> Slack.refreshSlackProgress publicationId
@@ -349,7 +353,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     UsageReport -> UsageTelemetry.reportUsage
     PublishFix pid fid -> do
       github <- liftIO $ findExecutable "gh"
-      Publication.runGitPublicationReal (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
+      Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
     RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
@@ -468,7 +472,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         account <- ExceptT $ maybeToRight "Reconnect the repository account." <$> GitSync.getGitHubCredential (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid cid
         credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.credentialCreds account
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn account token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
         metadata <- ExceptT $ Git.fetchRepository conn (Git.RepoRef repository.owner repository.repo "HEAD")
         -- Visibility can change on the host; review evidence defaults follow it.
         lift $ Hasql.interpExecute_ [HI.sql| UPDATE projects.repositories SET private = #{metadata.private} WHERE id = #{rid} AND private IS DISTINCT FROM #{metadata.private} |]
@@ -605,15 +609,18 @@ deliverReport authCtx routine templateKey (from, to) digest = do
   let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
       body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
       reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
+  -- A report that read evidence not every member may see (e.g. its owner's private Slack) stays in its own conversation.
+  shared <- (&&) . (<= ProjectMembers.PView) <$> Investigations.conversationEvidencePermission pid routine.conversationId <*> ((== Investigations.ProjectAudience) <$> Investigations.conversationEvidenceAudience pid routine.conversationId)
+  unless shared $ Log.logAttention "Report drew on restricted evidence; kept to its conversation" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId])
   -- Home highlights are a side channel: failing to write them must not hold back the report itself.
-  whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
+  when shared $ whenLeftM_ (tryAny $ Hasql.transaction TxS.ReadCommitted TxS.Write $ for_ digest.highlights \h -> Issues.upsertHighlightTx pid (Just routine.conversationId) Issues.NewHighlight{kind = Issues.HKInsight, title = unwords (words h.title), detail = h.detail, link = h.link, source = "Report"}) \e ->
     Log.logAttention "Report highlights not saved" (AE.object ["project_id" AE..= pid, "conversation_id" AE..= routine.conversationId, "error" AE..= displayException e])
   for_ (rightToMaybe key) \k ->
     whenLeftM_ (Issues.saveArtifact pid routine.conversationId k (Just digest.headline) body Issues.ArtifactReplace) \rejection ->
       Log.logAttention "Report document was not saved" $ AE.object ["conversation_id" AE..= routine.conversationId, "project_id" AE..= pid, "reason" AE..= show @Text rejection]
   -- Delivered by code (a read-only report cannot post) through the team fan-out alerts use, so a
   -- report reaches the same channels and recipients an alert would: email when chosen, team chat always.
-  unless (routine.destination == Issues.DestinationConversation) $ whenJustM (Projects.activeProjectById pid) \project ->
+  unless (routine.destination == Issues.DestinationConversation || not shared) $ whenJustM (Projects.activeProjectById pid) \project ->
     whenJustM (ProjectMembers.getEveryoneTeam pid) \team -> do
       users <- Projects.usersByProjectId pid
       let (subject, html) = ET.routineReportEmail project.title period digest.headline reportUrl items
@@ -822,7 +829,7 @@ runUsageAuditReport authCtx = do
            AND p.deleted_at IS NULL
       |]
   rows <- forM paid \(pid, title, plan, reported) -> do
-    ingested <- sum <$> traverse (\tbl -> Telemetry.countRowsSince tbl pid since) [[HI.sql|otel_logs_and_spans|], [HI.sql|otel_metrics|]]
+    ingested <- (\t -> t.events + t.metrics) <$> Telemetry.getUsageTotals pid since now
     pure (pid, title, plan, reported, fromIntegral ingested)
   let mismatches =
         [ (pid, title, plan, reported, ingested, reported - ingested, pct)
@@ -1475,6 +1482,8 @@ runHourlyJob scheduledTime hour = do
   Hasql.interpExecute [HI.sql| DELETE FROM otel_metrics_meta WHERE last_seen_at < now() - interval '3 months' |] >>= logDeleted "Cleaned up stale metrics metadata"
   -- Pacing reads today and yesterday only.
   Hasql.interpExecute [HI.sql| DELETE FROM projects.ingest_sampling WHERE hour < now() - interval '3 days' |] >>= logDeleted "Cleaned up old free-tier sampling counters"
+  tryStep "pubsub-quiet-binding" $ Projects.requireKeyOfQuietPubsub >>= \n -> when (n > 0) $ Log.logInfo "Quiet legacy projects now require their key on Pub/Sub messages" ("project_count", AE.toJSON n)
+  tryStep "slack-event-retention" $ Integrations.redactSlackEvents (addUTCTime (-(30 * nominalDay)) scheduledTime) >>= \n -> when (n > 0) $ Log.logInfo "Redacted Slack message content past retention" ("redacted_count", AE.toJSON n)
 
   enqueueJobs ctx [Jobs.CompressReplaySessions, Jobs.DashboardsAutoProvision scheduledTime]
   tryStep "llm-signals" $ Hasql.interp @[Projects.ProjectId] [HI.sql| SELECT DISTINCT project_id FROM apis.llm_signals WHERE project_id = ANY(#{V.fromList activeProjects}) |] >>= enqueueJobs ctx . map Jobs.EvaluateLLMSignals
@@ -1551,7 +1560,7 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
             <$ Log.logAttention "Free tier ceiling reached; ingestion is being dropped" ("project_id", pid.toText, "kept", kept, "limit", limit)
         Projects.NoticeSampling -> pure (SLWarn, "system.free_tier.sampling", "Events are now sampled to fit the daily budget (" <> show kept <> " of " <> show seen <> " kept so far today).")
       let attrs = Map.fromList [("seen", AE.toJSON seen), ("kept", AE.toJSON kept), ("limit", AE.toJSON limit), ("payment_plan", AE.String project.paymentPlan)]
-      insertSystemLog ctx.hasqlTimefusionUsesPgTypes $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
+      insertSystemLog ctx.timefusionWrite $ mkSystemLog pid eventName sev bodyMsg attrs Nothing now
       users <- Projects.usersByProjectId pid
       let mail = ET.freeTierUsageEmail project.title (hostPath ctx.config.hostUrl $ urls.manageBillingGet pid) seen kept limit n
       forM_ users \user -> renderAndSend (CI.original user.email) mail
@@ -1719,7 +1728,7 @@ fanOutToTeam team fan alert pid title alertUrl = do
     QueuedSlack -> pure Nothing
     InlineSlack -> fanChannel ProjectMembers.Slack team.slack_channels (.slackTs) \parent cid -> sendSlackAlert parent alert pid title (Just cid)
   discordMsgId <- fanChannel ProjectMembers.Discord team.discord_channels (.discordMsgId) \parent cid -> sendDiscordAlert parent alert pid title (Just cid)
-  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title team.phone_numbers
+  ProjectMembers.whenChannelEnabled ProjectMembers.Phone team $ sendWhatsAppAlert alert pid title . V.fromList =<< Projects.projectPhoneRecipients pid (V.toList team.phone_numbers)
   ProjectMembers.whenChannelEnabled ProjectMembers.Pagerduty team $ forM_ team.pagerduty_services \k -> sendPagerdutyAlertToService k alert title alertUrl
   pure ThreadRefs{slackTs, discordMsgId}
   where
@@ -2694,7 +2703,7 @@ runSchemaFlusherFiber logger ctx tp
 
 runWorkspaceMaintenanceTimer :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspaceMaintenance \config -> forever do
-  inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" do
+  inRootSpan tp "workspace-maintenance" $ runBackground logger ctx tp $ tryStep "workspace-maintenance" $ cronCheckin "workspace-maintenance" do
     Workspace.maintainWorkspaces config >>= \case
       Left message -> Log.logAttention "Workspace maintenance failed" message
       Right report ->
@@ -2708,7 +2717,7 @@ runWorkspaceMaintenanceTimer logger ctx tp = for_ ctx.config.impactReviewWorkspa
 runReviewWorkerHeartbeat :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runReviewWorkerHeartbeat logger ctx tp =
   Workspace.hostSlots >>= \slots -> when (slots.agents > 0) $ forever do
-    inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
+    inRootSpan tp "review-worker-heartbeat" $ runBackground logger ctx tp $ tryStep "review-worker-heartbeat" $ cronCheckin "review-worker-heartbeat" $ Time.currentTime >>= (`ImpactReviews.announceReviewWorker` slots)
     threadDelay 60_000_000
 
 
@@ -2718,7 +2727,7 @@ runReviewWorkerHeartbeat logger ctx tp =
 runErrorDecayFiber :: Logger -> Config.AuthContext -> TracerProvider -> NotInstrumented (IO ())
 runErrorDecayFiber logger ctx tp = forever $ do
   threadDelay 60_000_000
-  inRootSpan tp "error-decay" $ runBackground logger ctx tp $ do
+  inRootSpan tp "error-decay" $ runBackground logger ctx tp $ cronCheckin "error-decay" do
     now <- Time.currentTime
     projects <- Projects.activeNonOnboardingProjectIds
     tryStep "propagateMergedCountsBatch" $ void $ ErrorPatterns.propagateMergedCountsBatch projects
@@ -3886,7 +3895,7 @@ embedAndMergeErrors pid ctx =
       { label = "error"
       , normalizeEmb = Drain.normalizeErrorForEmbedding
       , canMerge = Drain.errorCanMerge
-      , judgeFn = mkJudge Drain.buildErrorJudgePrompt
+      , judgeFn = mkJudge pid Drain.buildErrorJudgePrompt
       , verifyMerge = Nothing
       }
 
@@ -3900,16 +3909,21 @@ embedAndMergeLogPatterns pid ctx =
       { label = "log"
       , normalizeEmb = Drain.normalizePlaceholders
       , canMerge = Drain.logCanMerge
-      , judgeFn = mkJudge Drain.buildLogClusterJudgePrompt
+      , judgeFn = mkJudge pid Drain.buildLogClusterJudgePrompt
       , verifyMerge = Just PatternMergeDB.fetchLogSamples
       }
 
 
 -- | Build a judge from a prompt builder. Calls LLM and parses the response.
-mkJudge :: ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
-mkJudge buildPrompt pairs = do
+mkJudge :: Projects.ProjectId -> ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
+mkJudge pid buildPrompt pairs = fmap Drain.parseJudgeResponse <$> backgroundLLM pid (buildPrompt pairs)
+
+
+-- | The small model on the operator key for @pid@'s housekeeping: metered against its AI cap, unbilled.
+backgroundLLM :: Projects.ProjectId -> Text -> ATBackgroundCtx (Either Text Text)
+backgroundLLM pid prompt = do
   ctx <- ask @Config.AuthContext
-  ELLM.callLLM ctx.config.openaiSmallModel (buildPrompt pairs) ctx.config.openaiApiKey <&> fmap Drain.parseJudgeResponse
+  AI.meteredLLM Nothing pid Projects.UsageBackground ctx.config.openaiSmallModel ctx.config.openaiApiKey prompt
 
 
 data MergeConfig k = MergeConfig
@@ -3998,7 +4012,7 @@ endpointTemplateDiscovery pid = do
           foldMap
             (\(k, hs) -> let ch = Endpoints.hashEndpoint pid.toText k.host k.method k.canonicalPath in (map (,ch,k.canonicalPath) hs, [(pid, k.canonicalPath, k.method, k.host, ch)]))
             eligible
-    void $ Endpoints.setEndpointCanonical allUpdates
+    void $ Endpoints.setEndpointCanonical pid allUpdates
     Endpoints.insertCanonicalEndpoints allInserts
     Log.logInfo
       "Endpoint template discovery complete"
@@ -4199,7 +4213,7 @@ applyConfirmedGroups pid confirmed = do
           unless (null agreeing) do
             let canonOf method hst = Endpoints.hashEndpoint pid.toText hst method
                 canonicals = [canonOf m hst tp | ((m, hst, tp), _) <- agreeing]
-            void $ Endpoints.setEndpointCanonical [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
+            void $ Endpoints.setEndpointCanonical pid [(h, canonOf m hst tp, tp) | ((m, hst, tp), hs) <- agreeing, h <- hs]
             Endpoints.insertCanonicalEndpoints [(pid, tp, m, hst, canonOf m hst tp) | ((m, hst, tp), _) <- agreeing]
             -- Every canonical this verdict produced, so the quarantine covers
             -- all of them and a revert can find them all again.
@@ -4304,9 +4318,8 @@ reportUnwrittenIdRules = do
 
 -- | Ask the small model for group verdicts, logging and failing closed on error.
 askGroupVerdicts :: Projects.ProjectId -> Text -> Text -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
-askGroupVerdicts pid failMsg prompt = do
-  ctx <- ask @Config.AuthContext
-  ELLM.callLLM ctx.config.openaiSmallModel prompt ctx.config.openaiApiKey >>= \case
+askGroupVerdicts pid failMsg prompt =
+  backgroundLLM pid prompt >>= \case
     Left err -> Log.logAttention failMsg (pid, err) $> Nothing
     Right txt -> pure $ Just $ HM.fromList [(k, (v, sh)) | (k, v, sh) <- Drain.parseGroupReview txt]
 
@@ -4661,7 +4674,7 @@ withGitSync pid sidM operation k = do
           Just creds ->
             GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds >>= \case
               Left err -> failWith "Failed to get git host token" err
-              Right token -> case GitSync.syncConn sync token of
+              Right token -> case GitSync.syncConn ctx.tenantManager sync token of
                 Left err -> failWith "Git sync row does not describe a reachable host" (Git.gitConnErrorMessage err)
                 Right conn -> k conn sync
       where
@@ -4891,7 +4904,7 @@ scrapePrometheusTarget cid = whenJustM (PromCfg.getConfig cid) \cfg -> when cfg.
 emitProbeSpan :: PromCfg.PrometheusScrapeConfig -> Text -> (Text, Text) -> UTCTime -> UTCTime -> Maybe Int -> Maybe Uptime.ProbeFailure -> ATBackgroundCtx ()
 emitProbeSpan cfg region (trId, spanId) t0 t1 status failure = do
   ctx <- ask @Config.AuthContext
-  insertSystemLog ctx.hasqlTimefusionUsesPgTypes probe{Telemetry.summary = generateSummary probe}
+  insertSystemLog ctx.timefusionWrite probe{Telemetry.summary = generateSummary probe}
   where
     probe =
       (mkSystemLog cfg.projectId "uptime.probe" SLInfo reason Map.empty (Just durationNs) t0)
@@ -5313,7 +5326,7 @@ evaluateWithResults monitor startWall title total durationNs = do
       else Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
   when committed
     $ tryStep "monitor-evaluation-telemetry"
-    $ insertSystemLog ctx.hasqlTimefusionUsesPgTypes otelLog{Telemetry.summary = generateSummary otelLog}
+    $ insertSystemLog ctx.timefusionWrite otelLog{Telemetry.summary = generateSummary otelLog}
   unless committed $ whenJustM (Monitors.queryMonitorById monId) \current ->
     if current.evaluationGeneration /= monitor.evaluationGeneration
       then Log.logAttention "Monitor reading discarded after reset" (monitor.id, monitor.evaluationGeneration, current.evaluationGeneration)

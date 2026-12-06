@@ -63,7 +63,6 @@
         "chat:write",
         "commands",
         "incoming-webhook",
-        "files:write",
         "app_mentions:read",
         "channels:read",
         "groups:read",

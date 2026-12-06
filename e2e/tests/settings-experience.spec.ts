@@ -100,15 +100,18 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
     await page.context().addCookies([{ name: 'monoscope_session', value: sid, url: baseURL! }, { name: 'theme', value: theme, url: baseURL! }]);
     await page.setViewportSize({ width: 320, height: 800 });
     await page.goto(`/p/${pid}/byob_s3`);
-    await expect(page.locator('#secretKey')).toHaveValue('fixture-secret');
-    await page.locator('#secretKey').fill('rejected-secret');
+    // The saved secret is never rendered; a blank field keeps it.
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.getByText('Leave blank to keep the saved key.')).toBeVisible();
+    await expect(page.locator('#accessKey')).toHaveValue('fixture-access');
     await page.locator('#bucket').fill('INVALID_bucket');
     await page.getByRole('button', { name: 'Validate & Save', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('The saved connection is unchanged.');
     await expect(page.locator('#connectedInd')).toHaveText('Connected');
-    await expect(page.locator('#secretKey')).toHaveValue('rejected-secret');
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.locator('#bucket')).toHaveValue('INVALID_bucket');
     await expect(page.locator('#storage-connection-content')).toHaveCount(1);
-    expect(sql(`SELECT s3_bucket->>'bucket' FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('fixture-bucket');
+    expect(sql(`SELECT s3_bucket->>'bucket', s3_bucket->>'secretKey' FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('fixture-bucket|fixture-secret');
     await page.screenshot({ path: testInfo.outputPath('storage-rejected-replacement.png'), fullPage: true });
     await page.locator('#remove-modal-trigger').click();
     await page.getByRole('button', { name: 'Remove bucket', exact: true }).click();
@@ -128,7 +131,8 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
       page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith(`/p/${pid}/byob_s3`)),
       page.getByRole('button', { name: 'Validate & Save', exact: true }).click(),
     ]);
-    await expect(page.locator('#secretKey')).toHaveValue('replacement-secret');
+    await expect(page.locator('#secretKey')).toHaveValue('');
+    await expect(page.locator('#accessKey')).toHaveValue('replacement-access');
     await expect(page.locator('#connectedInd')).toHaveText('Not connected');
     await expect(page.getByRole('alert')).toContainText('valid bucket name');
     expect(sql(`SELECT s3_bucket IS NULL FROM projects.projects WHERE id = '${pid}'`).toString().trim()).toBe('t');

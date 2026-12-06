@@ -284,7 +284,8 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , slackEvidenceGet :: mode :- "p" :> ProjectId :> "slack" :> "evidence" :> Capture "slackUser" Text :> LocationRedirect NoContent
   , slackEvidenceDisconnectPost :: mode :- "p" :> ProjectId :> "slack" :> "evidence" :> "disconnect" :> Verb 'POST 303 '[HTML] (Headers '[Header "Location" Text] NoContent)
   , slackIdentityGet :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> Get '[HTML] (RespHeaders (Html ()))
-  , slackIdentityPost :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> ReqBody '[FormUrlEncoded] (Opaque "Slack.SlackLinkForm") :> Post '[HTML] (RespHeaders (Html ()))
+  , slackIdentityVerifyGet :: mode :- "slack" :> "link" :> Capture "linkId" (UUIDId "slack_link") :> "verify" :> QueryParam "projectId" Projects.ProjectId :> SessionRedirect NoContent
+  , slackIdentityCallbackGet :: mode :- "slack" :> "identity" :> "callback" :> QPT "code" :> QPT "state" :> Header "Cookie" Text :> Get '[HTML] (RespHeaders (Html ()))
   , slackLinkProjectGet :: mode :- "slack" :> "oauth" :> "callback" :> QPT "code" :> QPT "state" :> LocationRedirect (Opaque "BotUtils.BotResponse")
   , endpointDetailsRedirect :: mode :- "p" :> ProjectId :> "endpoints" :> "details" :> AllQueryParams :> LocationRedirect NoContent
   , dashboardViewPost :: mode :- "p" :> ProjectId :> "dashboards" :> Capture "dashboard_id" (UUIDId "dashboard") :> "views" :> ReqBody '[FormUrlEncoded] (Opaque "Dashboards.DashboardViewForm") :> Action 'POST (Opaque "Dashboards.InvalidViewName") (Opaque "Dashboards.SavedViews")
@@ -328,6 +329,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
     apiGet :: mode :- "p" :> ProjectId :> "apis" :> Get '[HTML] (RespHeaders (Opaque "Settings.ApiGet"))
   , apiDelete :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> Action 'DELETE (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
   , apiPatch :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> Action 'PATCH (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
+  , apiRestrict :: mode :- "p" :> ProjectId :> "apis" :> Capture "keyID" ProjectApiKeys.ProjectApiKeyId :> "restrict" :> Action 'POST (Opaque "Settings.ApiKeyNotFound") (Opaque "Settings.ApiMut")
   , apiPost :: mode :- "p" :> ProjectId :> "apis" :> ReqBody '[FormUrlEncoded] (Opaque "Settings.GenerateAPIKeyForm") :> Unrefusable 'POST (Opaque "Settings.ApiMut")
   , -- Charts and widgets
     chartsDataGet :: mode :- "chart_data" :> QueryParam "db_source" Hasql.SqlSource :> QueryParam "data_type" Charts.DataType :> QueryParam "pid" Projects.ProjectId :> QPT "query" :> QPT "query_sql" :> QPT "since" :> QPT "from" :> QPT "to" :> QPT "source" :> QueryParam "chart_type" Parser.BinDensity :> AllQueryParams :> Get '[JSON] Charts.MetricsData
@@ -381,7 +383,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , repositorySourceGet :: mode :- "p" :> ProjectId :> "repositories" :> Capture "repository_id" (UUIDId "repository") :> "source" :> QueryParam "credentialId" (UUIDId "github_credential") :> QueryParam "sample" Text :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "PageCodeContext.RepositorySourceGet")))
   , repositorySourcePost :: mode :- "p" :> ProjectId :> "repositories" :> Capture "repository_id" (UUIDId "repository") :> "source" :> ReqBody '[FormUrlEncoded] (Opaque "PageCodeContext.CodeMappingForm") :> Action 'POST (Opaque "PageCodeContext.MappingRejection") (Opaque "PageCodeContext.MappingsPanel")
   , repositorySourceDelete :: mode :- "p" :> ProjectId :> "repositories" :> Capture "repository_id" (UUIDId "repository") :> "source" :> Capture "mapping_id" (UUIDId "CodeMapping") :> Unrefusable 'DELETE (Opaque "PageCodeContext.MappingsPanel")
-  , repositoryReviewsPost :: mode :- "p" :> ProjectId :> "repositories" :> Capture "repository_id" (UUIDId "repository") :> "source" :> "reviews" :> ReqBody '[FormUrlEncoded] ImpactReviews.ReviewSettings :> Unrefusable 'POST ((Opaque1 "PageCodeContext.ReviewChange") (Opaque1 "PageCtx" (Opaque "PageCodeContext.RepositoryGet")))
+  , repositoryReviewsPost :: mode :- "p" :> ProjectId :> "repositories" :> Capture "repository_id" (UUIDId "repository") :> "source" :> "reviews" :> ReqBody '[FormUrlEncoded] ImpactReviews.ReviewSettingsForm :> Unrefusable 'POST ((Opaque1 "PageCodeContext.ReviewChange") (Opaque1 "PageCtx" (Opaque "PageCodeContext.RepositoryGet")))
   , gitSyncSettingsPost :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> ReqBody '[FormUrlEncoded] (Opaque "GitSync.GitSyncForm") :> Action 'POST Git.GitConnError (Opaque "GitSync.GitSyncSettings")
   , gitSyncSettingsDelete :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> Unrefusable 'DELETE (Opaque "GitSync.GitSyncRemoval")
   , gitSyncRepositoryUpdate :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> Capture "id" (UUIDId "github_sync") :> ReqBody '[FormUrlEncoded] (Opaque "GitSync.GitSyncForm") :> Action 'POST Git.GitConnError (Opaque "GitSync.GitSyncSettings")
@@ -391,7 +393,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , codeMappingsSettings :: mode :- "p" :> ProjectId :> "settings" :> "code-mappings" :> QueryParam "sample" Text :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "PageCodeContext.RepositoriesGet")))
   , codeMappingsEditor :: mode :- "p" :> ProjectId :> "settings" :> "code-mappings" :> "editor" :> QueryParam "credentialId" (UUIDId "github_credential") :> QueryParam "sample" Text :> Get '[HTML] (RespHeaders (Opaque "PageCodeContext.MappingsPanel"))
   , codeMappingsPost :: mode :- "p" :> ProjectId :> "settings" :> "code-mappings" :> ReqBody '[FormUrlEncoded] (Opaque "PageCodeContext.CodeMappingForm") :> Action 'POST (Opaque "PageCodeContext.MappingRejection") (Opaque "PageCodeContext.MappingsPanel")
-  , impactReviewSettingsPost :: mode :- "p" :> ProjectId :> "settings" :> "pr-reviews" :> ReqBody '[FormUrlEncoded] ImpactReviews.ReviewSettings :> Unrefusable 'POST ((Opaque1 "PageCodeContext.ReviewChange") (Opaque "PageCodeContext.MappingsPanel"))
+  , impactReviewSettingsPost :: mode :- "p" :> ProjectId :> "settings" :> "pr-reviews" :> ReqBody '[FormUrlEncoded] ImpactReviews.ReviewSettingsForm :> Unrefusable 'POST ((Opaque1 "PageCodeContext.ReviewChange") (Opaque "PageCodeContext.MappingsPanel"))
   , issueFixGet :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> Get '[HTML] (Headers '[Header "Cache-Control" Text] (Html ()))
   , issueFixPackage :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> "publication.tar" :> RawM
   , issueFixMedia :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> "media" :> Capture "asset" Artifacts.Asset :> RawM
@@ -437,8 +439,8 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , aiRoutineDestinationPost :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> "destination" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.RoutineDestinationForm") :> Action 'POST (Opaque "AIThreads.EmailOnlyForReports") (Opaque "AIThreads.AIPage")
   , aiRoutineDelete :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> Unrefusable 'DELETE (Opaque "AIThreads.AIPage")
   , -- Device auth
-    deviceApprove :: mode :- "device" :> QPT "code" :> Get '[HTML] (RespHeaders (Html ()))
-  , deviceApprovePost :: mode :- "device" :> QPT "code" :> Post '[HTML] (RespHeaders (Html ()))
+    deviceApprove :: mode :- "device" :> Get '[HTML] (RespHeaders (Html ()))
+  , deviceApprovePost :: mode :- "device" :> ReqBody '[FormUrlEncoded] (Opaque "Auth.DeviceCodeForm") :> Post '[HTML] (RespHeaders (Html ()))
   , -- Sub-route groups
     projects :: mode :- ProjectsRoutes
   , issues :: mode :- "p" :> ProjectId :> "issues" :> IssuesRoutes

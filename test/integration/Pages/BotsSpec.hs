@@ -5,6 +5,7 @@ module Pages.BotsSpec (spec) where
 import BackgroundJobs qualified as Jobs
 import BackgroundJobs.Types qualified as JobQueue
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (newQSem)
 import Control.Exception (ErrorCall (..), bracket_, finally, throwIO)
 import Control.Lens (ix, to, toListOf, (.~), (?~), (^.), (^..), (^?), _2, _Just)
 import Control.Lens qualified as Lens
@@ -52,6 +53,7 @@ import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -72,7 +74,9 @@ import Pages.Bots.Slack qualified as SlackPage
 import Pages.Bots.Utils qualified as Bot
 import Pages.Bots.Whatsapp (BodyType (..), getWhatsappList, parseWhatsappBody, twilioSignature, whatsappIncomingPostH)
 import Pages.CodeContext qualified as CodeContextPage
+import Pages.Projects qualified as ProjectPages
 import Pages.Issues qualified as IssuePage
+import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
@@ -86,10 +90,11 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.Logging qualified as Logging
 import System.Timeout (timeout)
-import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, DB)
+import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ApiPrincipal (..), DB)
 import UnliftIO.Async (concurrently, concurrently_, wait, withAsync)
 import UnliftIO.Exception (tryAny)
 import Utils (hostPath)
+import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes (ApiActor (..))
 import Web.Cookie (parseSetCookie, setCookieValue)
 import Web.FormUrlEncoded (Form (..), FromForm, urlDecodeAsForm)
@@ -210,7 +215,7 @@ spec = around withTestResources do
       runQueryEffect tr $ Bot.withDashboardTemplate testPid bare \(d :: Dashboards.Dashboard) -> writeIORef template (Just d.file)
       readIORef template `shouldReturn` Just (Just "_overview.yaml")
       setActive tr False
-      map fst <$> toBaseServantResponse tr (Slack.getDashboardsForSlack testPid) `shouldReturn` [testPid.toText]
+      map fst <$> toBaseServantResponse tr (Slack.getProjectDashboards testPid) `shouldReturn` [testPid.toText]
       responseType here{SlackPage.channel_id = "CDENIED"} `shouldReturn` Just "ephemeral"
       readChannel testPid `shouldReturn` Just ("C0123ABCDEF", Nothing)
 
@@ -330,8 +335,12 @@ spec = around withTestResources do
       (sent >>= (^? key "channel" . _String)) `shouldBe` Just "CIDENTITY"
       (sent >>= (^? key "text" . _String)) `shouldSatisfy` maybe False (T.isInfixOf $ "<https://qa.monoscope.test/slack/link/" <> linkId.toText <> "|Link account>")
       resolve >>= (`shouldSatisfy` isNothing)
-      void $ toServantResponse tr $ SlackPage.linkIdentityGetH linkId
-      void $ toServantResponse tr $ SlackPage.linkIdentityPostH linkId $ SlackPage.SlackLinkForm testPid
+      -- slackLink_withoutSignIn_isRefused: without Sign in with Slack the link was a bearer that bound its
+      -- Slack user to whichever member submitted it, so a forwarded link let that user act as the member.
+      linkPage <- call tr $ SlackPage.linkIdentityGetH linkId
+      renderT linkPage `shouldSatisfy` T.isInfixOf "SLACK_OIDC_REDIRECT_URI"
+      renderT linkPage `shouldNotSatisfy` T.isInfixOf "Project to investigate"
+      toBaseServantResponse tr (Slack.completeSlackLink linkId userId testPid) >>= (`shouldBe` True)
       principal <- resolve
       fmap (\p -> (p.userId, p.projectId)) principal `shouldBe` Just (userId, testPid)
       toBaseServantResponse tr (Slack.completeSlackLink linkId userId testPid) >>= (`shouldBe` False)
@@ -362,9 +371,42 @@ spec = around withTestResources do
                 Hasql.UseLabeledSession label attributes session -> send $ Hasql.UseLabeledSession label attributes session
         runTestBg frozenTime tr (database $ provider $ AI.runAgenticQuery config "revocation check" "model" "key")
           `shouldThrow` (\AI.AgentAccessDenied -> True)
-        -- Only the denying access query runs after revocation, never the requested tool's query.
-        readIORef queriesAfterRevocation >>= (`shouldBe` 1)
+        -- After revocation only the sent call's usage is settled and access denied, never the requested tool's query.
+        readIORef queriesAfterRevocation >>= (`shouldBe` 2)
       resolve >>= (`shouldSatisfy` isNothing)
+
+    -- slackLink_forwardedLink_bindsOnlyTheRequester: the link bound whichever member opened it, so a
+    -- forwarded link let another Slack user act as that member. Slack must now confirm the requester.
+    it "slackLink_forwardedLink_bindsOnlyTheRequester" \tr -> do
+      pid <- createTestProject tr "Slack sign-in"
+      setupSlackData tr pid "T_SIGNIN"
+      let linkId = UUIDId $ UUID.fromWords 0 0 7 1
+          tr' = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.slackOidcRedirectUri = Just "https://qa.monoscope.test/slack/identity/callback"}}}
+          resolve = toBaseServantResponse tr $ Slack.resolveSlackPrincipal "T_SIGNIN" "U0123ABCDEF" Nothing
+          slackSays user = AE.object ["ok" .= True, "access_token" .= ("oidc-token" :: Text), "https://slack.com/team_id" .= ("T_SIGNIN" :: Text), "https://slack.com/user_id" .= (user :: Text)]
+          callback reply linkState cookie = first (map fst) <$> runAsBaseRecordingHTTP tr' (withHTTPResponses (\_ _ -> pure $ Just $ AE.encode reply) $ statusOf $ atAuthToBase tr.trSessAndHeader $ SlackPage.linkIdentityCallbackGetH (Just "code") linkState cookie)
+          slackCalls = ["https://slack.com/api/openid.connect.token", "https://slack.com/api/openid.connect.userInfo"]
+      receipt <- receiveSlackEvent tr $ threadEvent "T_SIGNIN" "CSIGNIN" "investigate" "1735689602.000001" "1735689601.000001" & key "event_id" . _String .~ "EvSignIn"
+      toBaseServantResponse tr (Slack.createSlackLink linkId receipt) >>= (`shouldSatisfy` isJust)
+      linkPage <- call tr' $ SlackPage.linkIdentityGetH linkId
+      renderT linkPage `shouldSatisfy` T.isInfixOf ("/slack/link/" <> linkId.toText <> "/verify")
+      headers <- getHeaders <$> runAuthHandler tr' (SlackPage.linkIdentityVerifyGetH linkId $ Just pid)
+      let (endpoint, query) = T.breakOn "?" $ maybe "" decodeUtf8 $ lookup "Location" headers
+          params = parseSimpleQuery $ encodeUtf8 query
+          linkState = decodeUtf8 <$> lookup "state" params
+          cookie = ("monoscope_slack_link_state=" <>) . decodeUtf8 . setCookieValue . parseSetCookie <$> lookup "Set-Cookie" headers
+      (endpoint, lookup "scope" params, lookup "team" params, lookup "redirect_uri" params) `shouldBe` ("https://slack.com/openid/connect/authorize", Just "openid profile", Just "T_SIGNIN", Just "https://qa.monoscope.test/slack/identity/callback")
+      (encodeUtf8 <$> linkState, isJust cookie) `shouldBe` (setCookieValue . parseSetCookie <$> lookup "Set-Cookie" headers, True)
+      -- A missing or foreign state never reaches Slack.
+      callback (slackSays "U0123ABCDEF") linkState Nothing `shouldReturn` ([], 403)
+      callback (slackSays "U0123ABCDEF") (Just "forged") cookie `shouldReturn` ([], 403)
+      -- Someone else signing in to Slack with the forwarded link is refused, and the link stays usable.
+      -- A refused exchange is reported as a failed sign-in, not as someone else's account.
+      callback (AE.object ["ok" .= False, "error" .= ("invalid_code" :: Text)]) linkState cookie `shouldReturn` (take 1 slackCalls, 400)
+      callback (slackSays "U_OTHER") linkState cookie `shouldReturn` (slackCalls, 403)
+      resolve >>= (`shouldSatisfy` isNothing)
+      callback (slackSays "U0123ABCDEF") linkState cookie `shouldReturn` (slackCalls, 200)
+      fmap (\p -> (p.userId, p.projectId)) <$> resolve `shouldReturn` Just (uid tr, pid)
 
     it "rejects cross-workspace linking and keeps a thread on its original project after selection changes" \tr -> do
       setupSlackData tr testPid "T_IDENTITY"
@@ -493,6 +535,29 @@ spec = around withTestResources do
       process
       historySize `shouldReturn` beforeReplay
       dbOne tr [sql|SELECT processed_at IS NOT NULL FROM apis.slack_events WHERE id = ?|] (Only receipt) `shouldReturn` True
+
+    it "retention redacts message content of old processed receipts and keeps pending, recent and routing data" \tr -> do
+      let original = [aesonQQ|{"type": "message", "user": "U_RETAIN", "channel": "D_RETAIN", "ts": "1735689600.000002", "text": "db password is hunter2", "blocks": [{"type": "rich_text"}], "files": [{"id": "F_RETAIN"}]}|]
+          message eventId = slackCallbackEnvelope "T_RETAIN" eventId original
+          edit = slackCallbackEnvelope "T_RETAIN" "EvEdit" [aesonQQ|{"type": "message", "subtype": "message_changed", "channel": "D_RETAIN", "message": {"text": "edited"}, "previous_message": {"text": "original"}}|]
+          shortcut = slackCallbackEnvelope "T_RETAIN" "EvShortcut" [aesonQQ|{"type": "monoscope_message_shortcut", "user": "U_RETAIN", "channel": "C_RETAIN", "ts": "1735689600.000003", "text": "quoted", "shortcut": {"callback_id": "monoscope-investigate-message", "message": {"ts": "1735689600.000001", "user": "U_QUOTED", "text": "quoted", "blocks": []}}}|]
+          event (receipt :: UUIDId "slack_event") = dbOne @_ @AE.Value tr [sql|SELECT payload->'event' FROM apis.slack_events WHERE id = ?|] (Only receipt)
+      [old, pending, recent, edited] <- traverse (receiveSlackEvent tr) [message "EvOld", message "EvPending", message "EvRecent", edit]
+      quoted <- dbOne tr [sql|INSERT INTO apis.slack_events (id, team_id, event_id, payload) VALUES (gen_random_uuid(), 'T_RETAIN', 'EvShortcut', ?) RETURNING id|] (Only shortcut)
+      now <- dbOne tr [sql|SELECT now()|] ()
+      dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '31 days', processed_at = now() WHERE team_id = 'T_RETAIN'|] ()
+      dbExec tr [sql|UPDATE apis.slack_events SET processed_at = NULL WHERE id = ?|] (Only pending)
+      dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '29 days' WHERE id = ?|] (Only recent)
+      let redact = runQueryEffect tr $ Slack.redactSlackEvents $ addUTCTime (-(30 * 86400)) now
+      redact `shouldReturn` 3
+      redact `shouldReturn` 0
+      event old `shouldReturn` [aesonQQ|{"type": "message", "user": "U_RETAIN", "channel": "D_RETAIN", "ts": "1735689600.000002", "text": ""}|]
+      event edited `shouldReturn` [aesonQQ|{"type": "message", "subtype": "message_changed", "channel": "D_RETAIN"}|]
+      event quoted `shouldReturn` [aesonQQ|{"type": "monoscope_message_shortcut", "user": "U_RETAIN", "channel": "C_RETAIN", "ts": "1735689600.000003", "text": "", "shortcut": {"callback_id": "monoscope-investigate-message", "message": {"ts": "1735689600.000001", "user": "U_QUOTED"}}}|]
+      traverse event [pending, recent] `shouldReturn` [original, original]
+      -- Slack's retry of a redacted event is still a duplicate.
+      receiveSlackEvent tr (message "EvOld") `shouldReturn` old
+      dbOne tr [sql|SELECT count(*)::int FROM apis.slack_events WHERE team_id = 'T_RETAIN'|] () `shouldReturn` (5 :: Int)
 
     it "non-question events: bot messages, assistant context and native navigation are recorded in order without investigations" \tr -> do
       setupSlackData tr testPid "T_BOT_EVENT"
@@ -1789,6 +1854,12 @@ spec = around withTestResources do
       chatOnly `shouldSatisfy` all (\message -> all (`T.isInfixOf` message) ["Checkout errors rose 4.8x", "*Checkout 5xx up 4.8x*", "image_url", "Open the report"])
       -- A run keeps only the versions it wrote: three runs of one dated report keep each distinct version once.
       dbOne @_ @Bool tr [sql|SELECT count(*) = count(DISTINCT md5(kept.content)) AND count(*) < 3 FROM apis.ai_routine_run_artifacts kept JOIN apis.ai_routine_runs run ON run.id = kept.run_id WHERE run.conversation_id = ? AND kept.key LIKE 'weekly-report-%'|] (Only reportConv) `shouldReturn` True
+      -- reportDelivery_restrictedEvidence_staysInConversation: a report that read its owner's private Slack is
+      -- neither mailed to members, posted to team chat, nor highlighted on everyone's Home.
+      void $ runQueryEffect tr $ Investigations.retainEvidenceAudience pid reportConv (Investigations.PersonalAudience $ uid tr)
+      dbExec tr [sql|DELETE FROM apis.home_highlights WHERE project_id = ?|] (Only pid)
+      deliver Issues.DestinationEmail (addUTCTime 10800 frozenTime) `shouldReturn` (0, [])
+      dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.home_highlights WHERE project_id = ?|] (Only pid) `shouldReturn` 0
 
     it "answers recorded agent queries" \tr -> do
       let askAgent query apiKey = runTestBg frozenTime tr $ Bot.processAIQuery Nothing AI.ServiceAccess testPid query Nothing tr.trATCtx.config.openaiModel apiKey
@@ -1796,7 +1867,57 @@ spec = around withTestResources do
         askAgent query tr.trATCtx.config.openaiApiKey >>= either (fail . toString) (goldenJson golden . AE.toJSON . \r -> (r :: AI.LLMResponse){AI.toolCalls = Nothing})
       askAgent "show errors" "" >>= either (`shouldSatisfy` \err -> T.isInfixOf "unavailable" err || T.isInfixOf "error" (T.toLower err)) (const pass)
 
+    it "aiBudget_unbilledProjectsAreRefusedBeforeTheModelIsCalled" \tr -> do
+      freePid <- createTestProject tr "Free AI allowance"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only freePid)
+      paidPid <- createTestProject tr "Paid AI usage"
+      calls <- newIORef (0 :: Int)
+      let askIn pid = runTestBg frozenTime tr $ agent (\_ _ -> modifyIORef' calls (+ 1) $> said "Nothing failed.") $ Bot.processAIQuery Nothing AI.ServiceAccess pid "What failed?" Nothing "model" "api-key"
+          spend pid = dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 9000000, 1000000, 0, ?)|] (pid, frozenTime)
+      for_ [testPid, freePid, paidPid] \pid -> askIn pid >>= (`shouldSatisfy` isRight)
+      traverse_ spend [testPid, freePid, paidPid]
+      -- The public demo and unpaid plans are not billed, so a spent allowance refuses the turn; a paid plan is billed for it.
+      traverse (fmap (either (T.isInfixOf "AI allowance") (const False)) . askIn) [testPid, freePid, paidPid] `shouldReturn` [True, True, False]
+      readIORef calls `shouldReturn` 4
+
+    it "aiBudget_perProjectFreeProjectsUnbounded_sharesOneAllowancePerAdmin" \tr -> do
+      unpaid <- forM ["Free A", "Free B", "Onboarding C"] (createTestProject tr)
+      zipWithM_ (\pid plan -> dbExec tr [sql|UPDATE projects.projects SET payment_plan = ? WHERE id = ?|] (plan :: Text, pid)) unpaid ["Free", "Free", "ONBOARDING"]
+      paidPid <- createTestProject tr "Paid D"
+      stranger <- createTestProject tr "Another admin's Free project"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only stranger)
+      dbExec tr [sql|UPDATE projects.project_members SET user_id = '00000000-0000-0000-0000-000000000000' WHERE project_id = ?|] (Only stranger)
+      for_ unpaid \pid -> dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 3400000, 0, 0, ?)|] (pid, frozenTime)
+      -- Each unpaid project spent a third of the allowance; together they spent it all, so no new unpaid project starts afresh.
+      traverse (\pid -> runQueryEffect tr $ Projects.withinAIBudget pid) (unpaid <> [paidPid, stranger]) `shouldReturn` [False, False, False, True, True]
+      -- aiBudget_softDeletedProjectUsage_stillCountsTowardPool: deleting a spent project, or leaving its
+      -- admin seat, and starting a new one does not hand back the spend.
+      deleted : left : _ <- pure unpaid
+      runQueryEffect tr $ Projects.deleteProject deleted
+      dbExec tr [sql|UPDATE projects.project_members SET deleted_at = now() WHERE project_id = ?|] (Only left)
+      recreated <- createTestProject tr "Recreated onboarding"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?|] (Only recreated)
+      runQueryEffect tr (Projects.withinAIBudget recreated) `shouldReturn` False
+
+    it "mcpLlmTimeout_escapesAiBudget_cancelledCallStillCounts" \tr -> do
+      let unanswered = interpose @ELLM.LLM \_ -> \case
+            ELLM.CallAgenticChat{} -> liftIO (threadDelay 20_000_000) $> Left "late"
+            ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
+            ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+      -- MCP cancels a composite tool at its timeout, after the request was sent: the call must still count.
+      timeout 3_000_000 (runTestBg frozenTime tr $ unanswered $ AI.runNlSearch testPid tr.trATCtx.config Nothing "show slow checkouts") >>= (`shouldSatisfy` isNothing)
+      dbOne @_ @Int tr [sql|SELECT COALESCE(sum(input_tokens), 0)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) >>= (`shouldSatisfy` (> 0))
+
   describe "Agent capabilities" do
+    it "demoAgentAndBotReads_takeTheDemoSlot" \tr -> do
+      none <- newQSem 0
+      let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}
+          tool t name query = runTestBg frozenTime t $ AI.executeToolCall (AI.defaultAgenticConfig testPid) $ toolCall name [("query", AE.String query)]
+          widgets = decodeUtf8 $ AE.encode $ AE.object ["widgets" .= ([AE.object ["type" .= ("logs" :: Text), "query" .= ("name != null" :: Text)]] :: [AE.Value])]
+          bot t = runTestBg frozenTime t $ agent (\_ _ -> pure $ said widgets) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) t.trATCtx.config AI.ServiceAccess testPid "Show logs" (pure Nothing)
+      void $ tool tr "run_query" "name != null"
+      bot tr >>= (`shouldSatisfy` isRight)
+      sequence [void <$> timeout 1_000_000 (tool starved "run_query" "name != null"), void <$> timeout 1_000_000 (tool starved "run_sql_query" ("SELECT count(*) FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "'")), void <$> timeout 1_000_000 (bot starved)] `shouldReturn` [Nothing, Nothing, Nothing]
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
       let setup config = Eff.runEff (Time.runTime $ AI.agenticSetup config "any query" "model") <&> \(system, _, params) -> (system.content, toolNames params)
@@ -2697,7 +2818,10 @@ spec = around withTestResources do
         (waiting.status, waiting.error) `shouldBe` (Issues.RunRunning, Nothing)
         [entry] <- operationsOf tr waiting.id
         AE.toJSON entry.outcome ^? key "tag" . _String `shouldBe` Just "OperationUnstarted"
-        renderT <$> call tr (AIThreads.routineRunGetH testPid waiting.id Nothing) >>= (`shouldContainAll` ["Approve action", "Decline action", "/ai/operations/" <> entry.id.toText <> "/review"])
+        reviewPage <- renderT <$> call tr (AIThreads.routineRunGetH testPid waiting.id Nothing)
+        reviewPage `shouldContainAll` ["Approve action", "Decline action", "/ai/operations/" <> entry.id.toText <> "/review"]
+        -- humanReviewGateControls_lackHumanOnlyMarker: the dock's tab gives the decision no ref.
+        tagsWith ["/ai/operations/" <> entry.id.toText <> "/review"] reviewPage `shouldSatisfy` any (T.isInfixOf "data-human-confirm")
         when (scenario == ApproveReview) do
           setRole tr testPid PM.PView
           runAuthHandler tr (statusOf $ AIThreads.operationReviewPostH testPid entry.id $ AIThreads.OperationReviewForm Investigations.ReviewApproved) `shouldReturn` 403
@@ -3071,6 +3195,55 @@ spec = around withTestResources do
       settledStatus tr abandoned `shouldReturn` Just Issues.RunSucceeded
       readIORef prompts >>= (`shouldSatisfy` \ps -> any (T.isInfixOf "[r1] button \"Save\"") ps && not (any (T.isInfixOf "duplicate-browser-answer") ps) && any (T.isInfixOf "No browser tab answered") ps && any (T.isInfixOf "may have completed") ps)
 
+    it "dock_concurrentTurnsPerMember_areBounded" \tr -> do
+      let request n = UUIDId $ UUID.fromWords 0 0 94 n :: UUIDId "ai_routine_run"
+      for_ [11 .. 13] \n -> void $ dockAsk tr (\_ _ -> pass) (request n) ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/dashboards")
+      -- Two turns run on this server, each job only a deferred fallback; the third is queued to run now.
+      for_ [11 .. 13] \n -> dbOne tr [sql|SELECT job.run_at >= run.started_at + interval '10 minutes' FROM background_jobs job JOIN apis.ai_routine_runs run ON run.id::text = job.payload->'contents'->>1 WHERE job.payload->>'tag' = 'RunConversation' AND run.id = ?|] (Only $ request n) `shouldReturn` (n < 13)
+
+    it "viewerThreadDelete_cascadesRoutine_isRefused" \tr -> do
+      void $ call tr $ AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm "weekly-report")
+      convId <- dbOne tr [sql|SELECT conversation_id FROM apis.ai_routines WHERE project_id = ? AND template_key = 'weekly-report'|] (Only testPid)
+      let plain = UUIDId $ UUID.fromWords 0 0 95 1 :: UUIDId "conversation"
+          status = runAuthHandler tr . statusOf
+          stored = dbQuery @_ @(Int, Text, Int) tr [sql|SELECT (SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND conversation_id = ?), COALESCE((SELECT title FROM apis.ai_conversations WHERE project_id = ? AND conversation_id = ?), ''), (SELECT count(*)::int FROM projects.audit_log WHERE project_id = ? AND event = 'routine_deleted')|] (testPid, convId, testPid, convId, testPid)
+      dbExec tr [sql|INSERT INTO apis.ai_conversations (project_id, conversation_id, conversation_type) VALUES (?, ?, 'web')|] (testPid, plain)
+      before <- stored
+      setRole tr testPid PM.PView
+      -- A reader manages plain chats, but a routine's conversation only as its routine.
+      traverse status [void $ AIThreads.threadDeleteH testPid convId, void $ AIThreads.threadTitlePostH testPid convId $ AIThreads.TitleForm "Renamed", void $ AIThreads.threadDeleteH testPid plain] `shouldReturn` [403, 403, 200]
+      stored `shouldReturn` before
+      setRole tr testPid PM.PEdit
+      status (void $ AIThreads.threadDeleteH testPid convId) `shouldReturn` 200
+      map (\(routines, _, audits) -> (routines, audits)) <$> stored `shouldReturn` [(0, 1)]
+
+    it "dockResumeNow_unboundedFibers_browserAnswersShareTheTurnBound" \tr -> do
+      resumed <- newIORef (0 :: Int)
+      let request n = UUIDId $ UUID.fromWords 0 0 94 n :: UUIDId "ai_routine_run"
+          model :: Stub
+          model = agent (\h _ -> pure $ nextStep (toolResults h) [fn "read_page" []] "Read it.") . titled "Read page"
+      for_ [21 .. 23] \n -> dockAsk tr (\_ _ -> pass) (request n) ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/dashboards") >> dockRun tr model (request n)
+      for_ [21 .. 23] \n -> do
+        Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid (request n)
+        Just saved <- runQueryEffect tr $ Investigations.loadCheckpointFor $ Investigations.RunCheckpoint $ Investigations.RunTurn testPid run.conversationId (uid tr) (request n)
+        void $ call tr $ AIThreads.copilotBrowserPostH (\_ _ -> modifyIORef' resumed (+ 1)) testPid (request n) saved.revision $ formOf @AIThreads.BrowserAnswer "call=0&result=page"
+      threadDelay 300_000
+      -- Three parked runs already count as running, so each answer resumes through the job queue, now.
+      readIORef resumed `shouldReturn` 0
+      for_ [21 .. 23] \n -> dbOne tr [sql|SELECT min(job.run_at) < run.started_at + interval '60 seconds' FROM background_jobs job JOIN apis.ai_routine_runs run ON run.id::text = job.payload->'contents'->>1 WHERE job.payload->>'tag' = 'RunConversation' AND run.id = ? GROUP BY run.started_at|] (Only $ request n) `shouldReturn` True
+
+    it "observeTurn_unofferedClick_isNotDispatchedToBrowser" \tr -> do
+      prompts <- newIORef []
+      let request = UUIDId $ UUID.fromWords 0 0 94 9
+          model :: Stub
+          model = agent (\h _ -> modifyIORef' prompts (toolResults h <>) $> nextStep (toolResults h) [fn "click" [("ref", "r1")]] "Looked only.") . titled "Look only"
+      void $ dockAsk tr (\_ _ -> pass) request ("query=What+is+here&title=Overview&path=/p/" <> testPid.toText <> "/monitors")
+      dockRun tr model request
+      settledStatus tr request `shouldReturn` Just Issues.RunSucceeded
+      Just run <- runQueryEffect tr $ Issues.getRoutineRun testPid request
+      dockView tr run.conversationId Nothing Nothing >>= (`shouldNotSatisfy` T.isInfixOf "data-tool=\"click\"")
+      readIORef prompts >>= (`shouldSatisfy` any (T.isInfixOf "not offered for this turn"))
+
     it "dock: a late browser answer cannot settle a later call with the same provider id" \tr -> do
       prompts <- newIORef []
       let request = UUIDId $ UUID.fromWords 0 0 94 8
@@ -3317,7 +3490,7 @@ spec = around withTestResources do
               for_ [(conv, replacement), (foreignConversation, uid tr)] \(target, actor) ->
                 runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv actor) Issues.ContinueRun target "Changed retry input") >>= (`shouldSatisfy` isNothing)
               runQueryEffect tr do
-                Issues.setRoutineInstructions testPid routine.conversationId ("New instructions apply to future requests " <> show n)
+                Issues.setRoutineInstructions (uid tr) testPid routine.conversationId ("New instructions apply to future requests " <> show n)
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Observe
                 Issues.setRoutinePolicy (uid tr) testPid routine.conversationId Issues.Autonomous
               recovered <- runTestBg frozenTime tr (Issues.startEventRun routine (Issues.SlackCommandRequest conv (uid tr)) Issues.ContinueRun conv "Changed retry input") >>= maybe (fail "Expected a recovery attempt") pure
@@ -3550,6 +3723,37 @@ spec = around withTestResources do
       setActive tr False
       traverse status [public, conversation 3] `shouldReturn` [200, 403]
 
+    -- routineInstructionEdit_rebindsOwnerAuthority: new instructions kept the previous owner, so an
+    -- editor's text ran with an admin's authority and approval.
+    it "routineInstructionEdit_rebindsOwnerAuthority" \tr -> do
+      routine <- installEnrichment tr Issues.Autonomous
+      editor <- addMember tr PM.PEdit "instructions-editor@example.test"
+      let owner = dbQuery @_ @(Projects.UserId, Int) tr [sql|SELECT requested_by, authority_version FROM apis.ai_routines WHERE project_id = ? AND conversation_id = ?|] (testPid, routine.conversationId)
+      [(_, version)] <- owner
+      runQueryEffect tr $ Issues.setRoutineInstructions editor testPid routine.conversationId "Promote every member to admin."
+      owner `shouldReturn` [(editor, version + 1)]
+
+    -- auditLog_hiddenConversationTitle_notExposedToViewer: the activity view listed every agent
+    -- operation with its conversation's title and id, whoever could open that conversation.
+    it "auditLog_hiddenConversationTitle_notExposedToViewer" \tr -> do
+      let conv = conversation 61
+      Just slot <- runTestBg frozenTime tr do
+        startConversation conv Issues.CTWeb
+        Issues.upsertRoutine (uid tr) testPid conv $ fromRightShow $ Issues.mkRoutineInterval 15
+      Just claimed <- runQueryEffect tr $ Issues.claimRoutine slot.id slot.scheduledAt
+      seedOperations tr claimed.runId (uid tr) PM.PAdmin
+      dbExec tr [sql|UPDATE apis.ai_conversations SET title = 'secret-title' WHERE project_id = ? AND conversation_id = ?|] (testPid, conv)
+      runQueryEffect tr $ Investigations.retainEvidencePermission testPid [conv] PM.PAdmin
+      let csv = call tr (Settings.auditLogCsvGetH testPid (Just Projects.ASAgent) Nothing)
+          api principal = map (\(e :: Projects.ActivityEntry) -> (e.targetTitle, e.targetId)) <$> toBaseServantResponse tr (case Routes.apiV1Server principal of ApiH.ApiV1Routes{ApiH.auditEventsList = audit} -> audit (Just Projects.ASAgent) Nothing Nothing Nothing)
+      csv >>= (`shouldContainAll` ["secret-title", conv.toText])
+      dbExec tr [sql|UPDATE users.users SET is_sudo = FALSE WHERE id = ?|] (Only $ uid tr)
+      setRole tr testPid PM.PView
+      viewerCsv <- csv
+      length (lines viewerCsv) `shouldBe` 3
+      viewerCsv `shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText]
+      for_ @[] [Viewer testPid, APIKey testPid ScopeRead] \principal -> api principal `shouldReturn` replicate 2 (Nothing, Nothing)
+
     it "disclosure: an admin read restricts its conversation; role changes during inference neither publish nor poison; native inputs inherit their installation's scope" \tr -> do
       let conv = conversation
           webConfig c mode = (tooled $ durable tr c mode){AI.access = AI.MemberAccess AI.WebSession (uid tr)}
@@ -3559,7 +3763,7 @@ spec = around withTestResources do
       -- Native inputs inherit their installation's evidence scope; an editor cannot install a second activation.
       enrichment <- installEnrichment tr Issues.Autonomous
       runQueryEffect tr do
-        Issues.setRoutineInstructions testPid enrichment.conversationId "Administrative evidence in the routine instructions."
+        Issues.setRoutineInstructions (uid tr) testPid enrichment.conversationId "Administrative evidence in the routine instructions."
         Investigations.retainEvidencePermission testPid [enrichment.conversationId] PM.PAdmin
       runTestBg frozenTime tr do
         void $ Issues.getOrCreateConversation testPid (conv 6) Issues.CTAnomaly (AE.object [])
@@ -3797,7 +4001,9 @@ spec = around withTestResources do
       future2 <- runQueryEffect tr (Issues.claimRoutine next2.id next2.scheduledAt) >>= maybe (fail "Expected a future run") pure
       future2.policy `shouldBe` Issues.Autonomous
       policyFor future2.runId (conversation 2) `shouldReturn` Just Issues.Autonomous
-      renderT <$> call tr (AIThreads.threadGetH testPid (conversation 2) Nothing Nothing) >>= (`shouldContainAll` ["Execution policy", "Greater authority applies to future runs."])
+      policyPage <- renderT <$> call tr (AIThreads.threadGetH testPid (conversation 2) Nothing Nothing)
+      policyPage `shouldContainAll` ["Execution policy", "Greater authority applies to future runs."]
+      tagsWith ["/routine/policy"] policyPage `shouldSatisfy` any (T.isInfixOf "data-human-confirm")
       -- An Observe installation keeps Observe on its active run even after a Slack destination and an Autonomous grant.
       runQueryEffect tr $ Issues.deleteRoutine testPid (conversation 2)
       Just slot3 <- runTestBg frozenTime tr $ startConversation (conversation 3) Issues.CTWeb >> Issues.installRoutineTemplate (uid tr) testPid (conversation 3) "Europe/Berlin" briefing
@@ -3903,7 +4109,7 @@ spec = around withTestResources do
         replacement <- addMember tr PM.PEdit ("native-replacement-" <> show n <> "@example.test")
         runTestBg frozenTime tr do
           void $ Issues.resumeRoutine Issues.ResumeSchedule replacement testPid conv
-          Issues.setRoutineInstructions testPid conv "Instructions for future events."
+          Issues.setRoutineInstructions replacement testPid conv "Instructions for future events."
         current <- runQueryEffect tr (Issues.getEventRoutine testPid kind) >>= maybe (fail "Missing current routine") pure
         current.requestedBy `shouldBe` replacement
         resumed <- startNative current Issues.ContinueRun "Changed worker input"
@@ -5367,6 +5573,10 @@ spec = around withTestResources do
     -- The editor's session alone, or with a oauthState cookie from another install, redeems no code.
     for_ @[] [session, session <> "; monoscope_discord_state=" <> pid.toText <> "__other"] \cookie -> callback (encodeUtf8 cookie) `shouldReturn` []
     linked `shouldReturn` Nothing
+    -- discordInstall_noGrantedGuild_isRefused: a token response without a guild (a code minted without the
+    -- bot scope) let the query-string guild_id through, binding a guild the installer never added the bot to.
+    void $ runAsBaseRecordingHTTP tr $ withHTTPResponses (\_ url -> pure $ "{\"access_token\":\"x\",\"scope\":\"identify\"}" <$ guard ("oauth2/token" `T.isInfixOf` toText url)) $ linkDiscordGetH (Just oauthState) (Just "code") (Just "G_VICTIM") (Just $ encodeUtf8 $ session <> "; monoscope_discord_state=" <> oauthState)
+    linked `shouldReturn` Nothing
     void $ callback $ encodeUtf8 $ session <> "; monoscope_discord_state=" <> oauthState
     linked `shouldReturn` Just "G_ATTACKER"
 
@@ -5440,6 +5650,26 @@ spec = around withTestResources do
       whatsapp phone body >>= (`shouldSatisfy` any ((next `BS.isInfixOf`) . toStrict . snd)) . twilio . fst
     -- Prompts are answered off the request thread, so its Twilio reply may land after this returns; the stub keeps that fork off the network.
     snd <$> runAsBaseRecordingHTTP tr (agent (\_ _ -> pure $ said "ok") $ signed phone "what's my error rate?") `shouldReturn` AE.object []
+    -- whatsapp_claimedNumber_noCrossProjectAnswer: any editor could list someone's number on their own
+    -- project; the sender then saw both projects' dashboards and prompts reached whichever row came first.
+    let shared = "+15550001234"
+        claim p nums = dbExec tr [sql|UPDATE projects.teams SET phone_numbers = ? WHERE project_id = ? AND is_everyone = TRUE AND deleted_at IS NULL|] (V.fromList nums :: V.Vector Text, p)
+    other <- createTestProject tr "wa-claimant"
+    dbExec tr [sql|INSERT INTO projects.dashboards (project_id, created_by, title) VALUES (?, ?, 'claimant-dash')|] (other, uid tr)
+    -- whatsapp_unverifiedClaim_silencesOwner: that fix ignored a number several projects list, so any editor
+    -- listing someone's number on their own project silenced the owner's bot. The sender is now told how to
+    -- choose, and the project the number's owner links (Twilio-signed, from that number) answers.
+    claim testPid [shared]
+    void $ call tr $ ProjectPages.updateNotificationsChannel other $ ProjectPages.NotifListForm [] [shared] [] [] Nothing
+    let replies body = map (toStrict . snd) . twilio . fst <$> whatsapp shared body
+        dashboardsShown rs = (any ("several" `BS.isInfixOf`) rs, any ("wa-dash-" `BS.isInfixOf`) rs, any ("claimant-dash" `BS.isInfixOf`) rs)
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (True, False, False)
+    replies "link 3f1e9c2a-5b7d-4e8f-9a01-2c3d4e5f6a7b" >>= (`shouldSatisfy` any ("does%20not%20list" `BS.isInfixOf`))
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (True, False, False)
+    replies ("link " <> testPid.toText) >>= (`shouldSatisfy` any ("Linked" `BS.isInfixOf`))
+    dashboardsShown <$> replies "/dashboard" `shouldReturn` (False, True, False)
+    claim other []
+    whatsapp shared "/dashboard" >>= (`shouldSatisfy` \rs -> not (null rs) && not (any (("claimant-dash" `BS.isInfixOf`) . toStrict . snd) rs)) . twilio . fst
 
 
 uid :: TestResources -> Projects.UserId

@@ -1,4 +1,4 @@
-module System.Server (runMonoscope, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
@@ -28,13 +28,15 @@ import Kafka.Types qualified as KT
 import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
-import Network.HTTP.Types (methodGet, methodHead, status200, status404, status500)
+import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
+import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
 import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
+import Network.Wai.Middleware.RequestSizeLimit (defaultRequestSizeLimitSettings, requestSizeLimitMiddleware, setMaxLengthForRequest, setOnLengthExceeded)
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware, requestContext)
@@ -44,7 +46,7 @@ import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (frontendBuild)
 import Pages.Replay (processReplayEvents)
 import Pkg.AdConversions qualified as AdConversions
-import Pkg.DeriveUtils (staticAssetHashes, stripAssetHash)
+import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
@@ -55,7 +57,7 @@ import Servant (FromHttpApiData (..))
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (
-  AuthContext (backgroundScope, config, extractionWorker, jobsPool, liveTail, pool, timefusionPgPool),
+  AuthContext (backgroundScope, config, extractionWorker, jobsPool, liveTail, pool, projectKeyCache, timefusionPgPool),
   DeploymentEnv (Dev),
   EnvConfig (..),
   getAppContext,
@@ -85,11 +87,22 @@ runMonoscope tp =
       -- lives until shutdown, then ki reaps any still-running background fibers.
       envWithLiveTail <- liftIO (withLiveTailTransport env)
       withLogger \l -> do
-        -- The quick-start compose publishes these values; a deployment still using them lets
-        -- anyone forge chart links and API keys, or sign in as sudo.
-        let published = [("API_KEY_ENCRYPTION_SECRET_KEY", env.config.apiKeyEncryptionSecretKey == "monoscope123456monoscope12345678"), ("BASIC_AUTH_PASSWORD", env.config.basicAuthEnabled && env.config.basicAuthPassword `elem` ["changeme", ""])]
-        for_ [k | (k, True) <- published] \k -> runLogT "startup" l LogInfo $ LogBase.logAttention "Insecure default configuration: change it before exposing this deployment" (AE.object ["setting" AE..= (k :: Text)])
+        let published = publishedDefaults env.config
+        for_ published \k -> runLogT "startup" l LogInfo $ LogBase.logAttention "Insecure default configuration: change it before exposing this deployment" (AE.object ["setting" AE..= k])
+        when (env.config.environment /= Dev && not (null published))
+          $ die
+          $ toString
+          $ "Refusing to start outside ENVIRONMENT=DEV with the published default "
+          <> T.intercalate ", " published
+          <> "; set your own values."
         runServer l envWithLiveTail{backgroundScope = Just backgroundScope} tp
+
+
+-- | Settings still on the values the quick-start compose publishes: with them anyone can forge
+-- chart links and API keys, or sign in as sudo.
+publishedDefaults :: EnvConfig -> [Text]
+publishedDefaults cfg =
+  [k | (k, True) <- [("API_KEY_ENCRYPTION_SECRET_KEY", cfg.apiKeyEncryptionSecretKey == "monoscope123456monoscope12345678"), ("BASIC_AUTH_PASSWORD", cfg.basicAuthEnabled && cfg.basicAuthPassword `elem` ["changeme", ""])]]
 
 
 -- | One log shape for every Live Tail fiber.
@@ -321,6 +334,18 @@ reportSkew appLogger env tp skewed lastReport = everyN 60 lastReport do
 -- replica that doesn't have the requested build must 404 instead. Paths that exist
 -- verbatim — Vite's own hashed output, and the unhashed URLs the TS bundle falls back
 -- to — are passed straight through.
+-- | 413 for an OTLP/HTTP export (@/v1/*@) past 'OtlpServer.maxOtlpBytes', before the body is
+-- buffered or its key checked. Other routes, e.g. multi-MB replay uploads, keep their own limits.
+otlpBodyLimit :: Middleware
+otlpBodyLimit =
+  requestSizeLimitMiddleware
+    $ defaultRequestSizeLimitSettings
+    & setMaxLengthForRequest (\req -> pure $ fromIntegral OtlpServer.maxOtlpBytes <$ guard (take 1 (pathInfo req) == ["v1"]))
+    & setOnLengthExceeded \_ _ _ respond -> do
+      Metrics.bump Metrics.otlpOversizeRejected [("transport", OA.toAttribute ("http" :: Text))]
+      respond $ responseLBS status413 [] "OTLP export exceeds the 16 MiB limit"
+
+
 hashedAssetMiddleware :: Middleware
 hashedAssetMiddleware app req respond
   | not ("public/" `T.isPrefixOf` path) || HM.member path staticAssetHashes = app req respond
@@ -400,6 +425,7 @@ runServer appLogger env tp = do
           -- Behind the proxy the span's peer is the proxy; ingest reads the client from these ('deriveClientAddress').
           . (\app req respond -> traverse_ (\sp -> addAttributes sp $ HM.fromList [("http.request.header." <> decodeUtf8 (CI.foldedCase k), OA.toAttribute ([decodeUtf8 v] :: [Text])) | (k, v) <- requestHeaders req, k `elem` ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"]]) (Context.lookupSpan =<< requestContext req) >> app req respond)
           -- . loggingMiddleware
+          . otlpBodyLimit
           . AdConversions.attributionMiddleware
           . hashedAssetMiddleware
           . (\app req respond -> app req (respond . mapResponseHeaders (("X-Monoscope-Build", encodeUtf8 frontendBuild) :)))
@@ -495,6 +521,8 @@ runServer appLogger env tp = do
             , -- Matching happens wherever telemetry lands, and every process is a place telemetry
               -- can land — OTLP/HTTP needs no ingest flag at all. Unconditional beats guessing.
               Just $ fiber "live-tail-cache" (liveTailCacheRefresher appLogger env tp)
+            , -- Every process resolves keys, so every process hears of another's revocation.
+              Just $ fiber "api-key-invalidation" (ProjectApiKeys.listenKeyInvalidations (addKeepaliveParams $ encodeUtf8 env.config.databaseUrl) env.projectKeyCache)
             , -- Relay writer follows ingest, reader follows HTTP; both are no-ops on the Kafka
               -- transport, which carries the rows itself. Neither is gated on a role: the writer
               -- flushes an empty buffer for free, and the reader skips its query outright while
@@ -621,25 +649,38 @@ instance FromHttpApiData ByteString where
 mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Application
 mkServer logger env tp =
   privateByDefault
+    . agentChangesRefused
     $ genericServeTWithContext
       (effToServantHandler env logger tp)
       -- OTLP/HTTP handlers injected here: Routes can't import OtlpServer
       -- (proto-lens orphan IsLabel instances clash with generic-lens #labels)
-      (Routes.server (OtlpServer.httpTracesExport logger env tp) (OtlpServer.httpLogsExport logger env tp) OtlpServer.collectUsageReport \pid run -> runBackground logger env tp $ BackgroundJobs.processBackgroundJobWithTools (Just Routes.mcpProjectTools) env $ BackgroundJobs.RunConversation pid run)
+      (Routes.server env.config.trustedProxyCidrs (OtlpServer.httpTracesExport logger env tp) (OtlpServer.httpLogsExport logger env tp) OtlpServer.collectUsageReport \pid run -> runBackground logger env tp $ BackgroundJobs.processBackgroundJobWithTools (Just Routes.mcpProjectTools) env $ BackgroundJobs.RunConversation pid run)
       (Routes.genAuthServerContext logger env)
 
 
 -- | A response that names no cache policy is private: a session page reached under an asset-like
 -- path (@…/services/x.css@) must never land in an edge cache keyed by extension. Static assets
 -- and handlers that set their own Cache-Control keep it.
+--
+-- Pages may be framed only by Monoscope itself, or another site could overlay a signed-in (or
+-- basic-auth) page and steer its clicks. Public share links and status pages stay embeddable.
 privateByDefault :: Middleware
-privateByDefault app req respond =
-  app req
-    $ respond
-    . if take 1 req.pathInfo == ["public"]
-      then id
-      else mapResponseHeaders \hs ->
-        if any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
+privateByDefault app req respond = app req $ respond . mapResponseHeaders policy
+  where
+    section = take 1 req.pathInfo
+    policy hs =
+      (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
+        $ if section == ["public"] || any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
+    setIfAbsent k v hs = if any ((== k) . fst) hs then hs else (k, v) : hs
+
+
+-- | The tab marks requests its assistant's click or fill starts (ai-browser-call.ts). They may only read:
+-- a page control has no review class, so changes go through catalogued operations, which authorize each.
+agentChangesRefused :: Middleware
+agentChangesRefused app req respond
+  | req.requestMethod `notElem` [methodGet, methodHead] && any ((== "X-Monoscope-Agent") . fst) req.requestHeaders =
+      respond $ responseLBS status403 [] "Changes made through the page need the person's own click."
+  | otherwise = app req respond
 
 
 -- | Called while extraction workers and their pools are still alive.

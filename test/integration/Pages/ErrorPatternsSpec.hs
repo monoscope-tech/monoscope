@@ -417,6 +417,27 @@ spec = around withTestResources $ describe "Error patterns" do
     (canonicalOf . (.id) =<< byHash tr "premerge-next") `shouldReturn` Just pCanon.id
     bg tr (Issues.selectIssueByHash testPid "premerge-next" Issues.AnyIssue) >>= (`shouldSatisfy` isNothing)
 
+  it "patternJudge_unmeteredOperatorLlm_reviewIsMeteredAndCapped" \tr -> do
+    void $ seed tr "BudgetError" (Just "budget-shape") [("budget-a", "budget form a"), ("budget-b", "budget form b")]
+    calls <- newIORef (0 :: Int)
+    let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "group-review-test-key", enableErrorGroupReview = True}}
+        review = do
+          void $ bg tr $ PatternMerge.setReviewCursor testPid ""
+          runTestBg frozenTime tr $ Reader.local (const appCtx) $ (`interpose` BackgroundJobs.processBackgroundJob appCtx (BackgroundJobs.ErrorGroupReview frozenTime testPid)) \_ -> \case
+            LLM.CallLLM{} -> modifyIORef' calls (+ 1) $> Right "[]"
+            LLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
+            LLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+        background = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'background'|] (Only testPid)
+    -- The demo project's spent allowance stops the operator-key review before the model is called.
+    dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 10000000, 0, 0, ?)|] (testPid, frozenTime)
+    review
+    readIORef calls `shouldReturn` 0
+    -- Within the allowance the review runs and its spend is counted, unpriced.
+    dbExec tr [sql|DELETE FROM projects.ai_usage WHERE project_id = ?|] (Only testPid)
+    review
+    (,) <$> readIORef calls <*> background `shouldReturn` (1, 1)
+    dbOne @_ @Int tr [sql|SELECT sum(cost_microusd)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
+
   it "notifications: Slack and Discord alerts thread their reminders, and a regression alerts again" \tr -> do
     seedSlackChannel tr
     dbExec tr [sql| INSERT INTO apis.discord (project_id, guild_id) VALUES (?, 'G_TEST') ON CONFLICT (project_id) DO UPDATE SET guild_id = 'G_TEST' |] (Only testPid)

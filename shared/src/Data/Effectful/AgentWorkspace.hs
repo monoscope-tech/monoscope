@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -25,7 +25,7 @@ import Deriving.Aeson qualified as DAE
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
-import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Clock (getMonotonicTime, getMonotonicTimeNSec)
 import GHC.Conc (getNumProcessors)
 import GHC.TypeLits (Symbol)
 import Network.HTTP.Client.TLS qualified as TLS
@@ -99,10 +99,33 @@ agentResources :: (Word16, Word32)
 agentResources = (4, 6144)
 
 
--- | A check or workspace build VM. A proof compiles the head (GHC peaks near 4 GB building the server)
--- and then runs Postgres, the app and Chromium, so it gets more than the agent's VM.
+-- | A workspace build VM, and a check's at 'Standard'. A proof compiles the head (GHC peaks near 4 GB
+-- building the server) and then runs Postgres, the app and Chromium.
 checkResources :: Resources
-checkResources = Resources 4 6144
+checkResources = shapeResources Standard
+
+
+-- | A repository's check VM size. Shapes differ only in memory: the CPU count reaches cabal's
+-- configuration hash, so one warm workspace serves both. A request that names none is 'Standard'.
+--
+-- >>> map AE.encode [Standard, Large]
+-- ["\"standard\"","\"large\""]
+-- >>> map (AE.decode @VmShape) ["\"large\"", "\"huge\""]
+-- [Just Large,Nothing]
+data VmShape = Standard | Large
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" VmShape
+
+
+instance AE.FromJSON VmShape where
+  parseJSON = fmap (\(WrappedEnumSC shape) -> shape) . AE.parseJSON @(WrappedEnumSC 'Nothing "" VmShape)
+  omittedField = Just Standard
+
+
+shapeResources :: VmShape -> Resources
+shapeResources = \case
+  Standard -> Resources 4 6144
+  Large -> Resources 4 12288
 
 
 -- | A check's log carries a proof's recording, screenshots and video between markers.
@@ -213,7 +236,8 @@ data Request = Request {projectId :: ProjectId, repository :: Repository, base :
 data Options = Options {cacheDir :: FilePath, image :: Text, bridge :: FilePath, script :: FilePath, dependencyArchive :: Maybe FilePath, remote :: Maybe FilePath}
 
 
-data Operation = Lookup | Prepare FilePath | Archive | Restore
+-- | 'Prepare' builds within its budget in seconds, slot wait included.
+data Operation = Lookup | Prepare FilePath Int | Archive | Restore
 
 
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
@@ -368,8 +392,10 @@ data Prepared = Prepared {manifest :: Manifest, path :: FilePath, outcome :: Out
 
 
 -- | How a checkpoint reached this host: already here, restored from object storage, or built here.
--- A build carries why a configured restore did not supply it.
-data Outcome = Cached | Restored | Built Start (Maybe Text)
+-- A build carries why a configured restore did not supply it. An unfinished build ran out of time:
+-- its progress becomes the repository's latest build, which the next build resumes from, and it
+-- counts how many builds in a row ran out.
+data Outcome = Cached | Restored | Built Start (Maybe Text) | Unfinished Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
@@ -489,7 +515,7 @@ newtype Identifier (kind :: Symbol) = Identifier UUID
 
 -- | @sideSeconds@ bounds each side of a check, so a review near its deadline gets a timed-out check back
 -- in time to submit instead of the job ending first.
-data RegressionOptions = RegressionOptions {artifactDir :: FilePath, checkout :: FilePath, image :: Text, bridge :: FilePath, sideSeconds :: Int}
+data RegressionOptions = RegressionOptions {artifactDir :: FilePath, checkout :: FilePath, image :: Text, bridge :: FilePath, sideSeconds :: Int, shape :: VmShape}
 
 
 data Artifact = Artifact {script :: Text, testPatch :: Maybe Text, failureMessage :: Text}
@@ -597,7 +623,7 @@ data ReportState = Running | Completed | Incomplete
   deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" ReportState
 
 
-data CheckState = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | CleanupFailed
+data CheckState = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | CleanupFailed
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" CheckState
 
@@ -775,16 +801,18 @@ runWorkspaceReal = interpret $ \env -> \case
       withOwner request.ownerPid $ prune RetainUnarchived options request
     pure $ case outcome of Right (Just result) -> Right result; _ -> Left "Checkpoint pruning could not complete"
   RunWorkspace options operation requestFile -> liftIO do
-    let budget = case operation of Prepare{} -> buildSeconds; (Lookup; Archive; Restore) -> 420
+    let budget = case operation of Prepare _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
     outcome <- tryAny $ Timeout.timeout (budget * 1000000) do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ case operation of
         Lookup -> do
           root <- canonicalizePath options.cacheDir
           withProjectLock root request.projectId $ lookupWorkspace options operation request
-        Prepare{} ->
-          lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) ->
-            fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored) -> prepared) <$> lookupWorkspace options operation request
+        Prepare checkout seconds -> do
+          started <- getMonotonicTime
+          lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) -> do
+            left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
+            fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare checkout left) request
         (Archive; Restore) -> lookupWorkspace options operation request
     pure $ case outcome of
       Right (Just prepared) -> Right prepared
@@ -1199,7 +1227,7 @@ verifyArtifactRegression options request = do
           modifyIORef' executions (<> [Pending key])
           persist Running
           started <- getMonotonicTimeNSec
-          observation <- newIORef $ Measurement Blocked Nothing checkResources Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing
+          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing
           let logPath = directory </> (if side == Base then "base.log" else "head.log")
               change f = modifyIORef' observation f >> readIORef observation >>= update key
               checked :: RPC -> NonEmpty Text -> IO Text
@@ -1216,10 +1244,11 @@ verifyArtifactRegression options request = do
           privateWrite logPath ""
           -- A side's setup can build the head before it runs; a change to a widely imported Haskell module
           -- rebuilds much of the project even from a warm workspace.
-          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox VerifierPool options.bridge \rpc -> do
+          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
             image <- resolvePinned rpc options.image $ Just request.imageBuildId
             ensure $ image.buildId == request.imageBuildId
-            let sandbox = Sandbox image.assetDir checkResources.cpus checkResources.memoryMiB RegistryCow $ one ("/checkout", checkout)
+            let Resources{cpus, memoryMiB} = shapeResources options.shape
+                sandbox = Sandbox image.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", checkout)
             case baselineFor side of
               Pristine -> rpc @() $ Create sandbox
               PreparedCheckpoint snapshot -> do
@@ -1283,8 +1312,14 @@ verifyArtifactRegression options request = do
                 change $ \measured -> measured{exitCode = Just exit}
                 after <- sourceHash "/run/monoscope-baseline-paths"
                 logBytes <- readBounded logPath (fromIntegral checkLogLimit)
+                -- Build tools report a killed compiler in their own exit codes (cargo exits 101), so the guest kernel's count says whether memory ran out.
+                outOfMemory <-
+                  if exit == 0
+                    then pure False
+                    else (`notElem` ["", "0"]) . T.strip . (.stdout) <$> rpc @Execution (Execute $ GuestCommand ("/usr/bin/awk" :| ["$1 == \"oom_kill\" { print $2 }", "/proc/vmstat"]) (Just "/") False)
                 let (status, reason)
                       | before /= after = (Invalidated, Just "Tracked source changed during the check")
+                      | outOfMemory = (OutOfMemory, Just $ "The check VM ran out of memory at " <> show ((shapeResources options.shape).memoryMiB `div` 1024) <> " GiB")
                       | exit `elem` [126, 127] = (Blocked, Just "Check command or dependency unavailable")
                       | exit == 0 = (Passed, Nothing)
                       -- A compiler quotes the source line, so a test that never ran still "emits" its literal.
@@ -1304,7 +1339,7 @@ verifyArtifactRegression options request = do
           change $ \measured -> measured{durationMs = fromIntegral (ended - started) / 1000000, logBytes = fromIntegral $ BS.length log, logSha256 = sha log, tail = decodeUtf8With lenientDecode $ BS.drop (max 0 $ BS.length log - 4096) log, logPath = Just $ "/run/monoscope-review-output/check-" <> toText (identifierText checkId) <> "-" <> (if side == Base then "base" else "head") <> ".log"}
           measured <- readIORef observation
           let kind = case artifact.testPatch of Nothing -> Just $ ScriptCheck template.regressionSha256; Just _ -> case measured.testPatchDisposition of Just Injected -> Just $ InjectedTest template.regressionSha256; Just Retained -> Just $ RetainedTest template.regressionSha256; Nothing -> Nothing
-              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) checkResources.cpus checkResources.memoryMiB measured.logBytes measured.logSha256
+              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256
           publish (takeDirectory root </> identifierText receipt.id <> ".json") $ AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
           modifyIORef' receipts (<> [receipt])
       results <- readIORef executions
@@ -1376,6 +1411,7 @@ lineagePointer identity = projectPrefix identity.projectId <> "latest-" <> linea
 
 lookupWorkspace :: Options -> Operation -> Request -> IO (Maybe Prepared)
 lookupWorkspace options operation request = do
+  begun <- getMonotonicTime
   scriptBytes <- readBounded options.script (4 * 65536)
   scriptText <- either (const invalid) pure $ decodeUtf8' scriptBytes
   ensure $ T.length scriptText <= 65536 && not (T.null $ T.strip scriptText)
@@ -1397,6 +1433,8 @@ lookupWorkspace options operation request = do
         locked :: IO a -> IO a
         locked = withProjectLock root request.projectId
         latestPointer = parent </> ("latest-" <> toString (lineage identity) <> ".json")
+        -- The lineage's one unfinished build, until a build of it finishes; it is not any base's workspace.
+        partial = parent </> ("partial-" <> toString (lineage identity))
         -- The lineage's latest build at another base. Missing, evicted or mismatched means a cold
         -- start; restoring verifies the copied disk's hash.
         ancestorSnapshot =
@@ -1459,7 +1497,7 @@ lookupWorkspace options operation request = do
       Restore -> locked load >>= maybe (restoreFrom identity request.expectedCheckpoint =<< remoteFile) (pure . Just)
       -- The build runs outside the project lock, so this tenant's other reviews keep looking up and
       -- leasing while it compiles; only publication is locked, and a build that lost the race is discarded.
-      Prepare checkout -> do
+      Prepare checkout seconds -> do
         ensure $ isAbsolute checkout
         cleanCheckout <- canonicalizePath checkout
         saved <- locked load
@@ -1513,7 +1551,11 @@ lookupWorkspace options operation request = do
                   ensure $ actual == expected.sha256
                 writeFileBS (source </> "prepare.sh") scriptBytes
                 copy (source </> "prepare.sh") "/run/monoscope-prepare.sh"
-                void $ execute (Just "/workspace") True $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
+                -- The script stops with a fifth of the budget left, enough to checkpoint and publish what it built.
+                remaining <- (\now -> max 30 $ seconds - ceiling (now - begun) - seconds `div` 5) <$> getMonotonicTime
+                ran <- rpc @Execution $ Execute $ GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") True
+                let unfinished = ran.exitCode `elem` [124, 137]
+                unless (ran.exitCode == 0 || unfinished) $ throwIO $ userError $ "prepare.sh exited " <> show ran.exitCode <> ": " <> toString (T.takeEnd 2000 ran.stdout)
                 revision <- guestGit ["rev-parse", "HEAD"]
                 after <- sourceHash
                 ensure $ revision == baseText && before == after
@@ -1524,21 +1566,31 @@ lookupWorkspace options operation request = do
                 let manifest = Manifest 1 identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
                 Posix.setFileMode (temporary </> "manifest.json") 0o600
+                resumes <- if unfinished then maybe 1 (+ 1) . rightToMaybe <$> tryAny (decode @Int =<< readBounded (partial </> "resumes") 64) else pure 0
+                when unfinished $ writeFileLBS (temporary </> "resumes") $ AE.encode resumes
                 traverse_ sync [temporary </> "baseline.qcow2", temporary </> "manifest.json", temporary]
                 result <- locked do
                   published <- load
                   case published of
                     Just _ -> pure published
-                    Nothing -> do
-                      renameDirectory temporary directory
-                      sync parent
-                      publish latestPointer $ takeFileName directory
-                      let miss = restored >>= either (Just . toText . displayException) (const Nothing)
-                      fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
+                    Nothing
+                      | unfinished -> do
+                          removePathForcibly partial
+                          renameDirectory temporary partial
+                          sync parent
+                          publish latestPointer $ takeFileName partial
+                          pure $ Just $ Prepared manifest (partial </> "baseline.qcow2") (Unfinished resumes)
+                      | otherwise -> do
+                          renameDirectory temporary directory
+                          removePathForcibly partial
+                          sync parent
+                          publish latestPointer $ takeFileName directory
+                          let miss = restored >>= either (Just . toText . displayException) (const Nothing)
+                          fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
                 -- A fresh build is archived where storage is configured, so another node restores it or starts warm from it.
                 for_ ((,) <$> options.remote <*> result) \(remote', prepared) -> case prepared.outcome of
                   Built{} -> void $ locked $ transfer root identity Upload remote' \remote prefix connection -> uploadCheckpoint remote prefix connection prepared
-                  (Cached; Restored) -> pass
+                  (Cached; Restored; Unfinished _) -> pass
                 pure result
   where
     loadWorkspace :: Identity -> Image -> FilePath -> (FilePath -> IO CheckpointData) -> IO (Maybe Prepared)
@@ -1659,7 +1711,7 @@ prepareHead :: RegressionOptions -> FilePath -> ImageId -> Leased -> Revision ->
 prepareHead options script image leased revision directory
   -- A session at its base (a fix run) already has that build.
   | revision == leased.prepared.manifest.identity.base = pure $ leasedBaseline (Just leased)
-  | otherwise = withSandbox VerifierPool options.bridge \rpc -> do
+  | otherwise = withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
       resolved <- resolvePinned rpc options.image $ Just image
       ensure $ resolved.buildId == image
       let mutable = directory </> "head-resume.qcow2"
@@ -1668,7 +1720,8 @@ prepareHead options script image leased revision directory
             unless (result.exitCode == 0) $ throwIO $ userError $ "Head build step failed: " <> toString (T.takeEnd 600 result.stdout)
           git args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
       copySnapshot (Snapshot leased.prepared.path leased.prepared.manifest.sha256) mutable
-      rpc @() $ Resume (Sandbox resolved.assetDir checkResources.cpus checkResources.memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
+      let Resources{cpus, memoryMiB} = shapeResources options.shape
+      rpc @() $ Resume (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
       for_ ["/workspace", "/checkout/.git"] \path -> run (Just "/") $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
       traverse_ (run (Just "/") . git) [["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision], ["checkout", "--quiet", "--detach", revisionText revision]]
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"
@@ -1812,7 +1865,8 @@ buildSeconds = 3600
 -- start while their parent agent VM holds its slot, so they have their own pools and agents can
 -- never starve them; long workspace builds get one slot of their own so they cannot starve proofs.
 -- Image lookups start no VM.
-data Pool = AgentPool Seat | VerifierPool | PreparePool | NoVm
+-- | A 'Large' check holds two verifier slots, so slot counts keep bounding host memory.
+data Pool = AgentPool Seat | VerifierPool VmShape | PreparePool | NoVm
   deriving stock (Eq, Show)
 
 
@@ -1849,20 +1903,20 @@ withSlot pool action = do
   slots <- hostSlots
   directory <- fromMaybe "/tmp/monoscope-vm-slots" <$> lookupEnv "IMPACT_REVIEW_VM_SLOT_DIR"
   let paths name count = [directory </> name <> "-" <> show n | n <- [1 .. max 1 count :: Int]]
-      acquire patience candidates waited = do
-        free <- foldM (\found path -> maybe (tryLockFile path Exclusive) (pure . Just) found) Nothing candidates
-        case free of
-          Just lock -> pure lock
-          Nothing
-            | waited >= patience -> throwIO $ userError "Every sandbox slot on this host is busy; retry later"
-            | otherwise -> threadDelay 1000000 >> acquire patience candidates (waited + 1)
-      held name count patience = createDirectoryIfMissing True directory >> bracket (acquire patience (paths name count) (0 :: Int)) unlockFile (const action)
+      -- All or nothing, so two VMs that each need two slots cannot each hold one and wait out the other.
+      acquire weight patience candidates waited = do
+        locks <- foldM (\taken path -> if length taken >= weight then pure taken else maybe taken (: taken) <$> tryLockFile path Exclusive) [] candidates
+        if
+          | length locks >= weight -> pure locks
+          | waited >= patience -> traverse_ unlockFile locks >> throwIO (userError "Every sandbox slot on this host is busy; retry later")
+          | otherwise -> traverse_ unlockFile locks >> threadDelay 1000000 >> acquire weight patience candidates (waited + 1)
+      held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (paths name count) (0 :: Int)) (traverse_ unlockFile) (const action)
   case pool of
     NoVm -> action
-    AgentPool Parent -> held "agent" slots.agents 45
-    AgentPool Child -> held "child" slots.agents 45
-    VerifierPool -> held "verifier" slots.verifiers 300
-    PreparePool -> held "prepare" slots.builds buildSeconds
+    AgentPool Parent -> held "agent" slots.agents 45 1
+    AgentPool Child -> held "child" slots.agents 45 1
+    VerifierPool shape -> held "verifier" slots.verifiers 300 $ case shape of Standard -> 1; Large -> 2
+    PreparePool -> held "prepare" slots.builds buildSeconds 1
 
 
 data BridgePhase = Ready | ReplyPending

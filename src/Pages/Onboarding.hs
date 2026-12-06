@@ -52,13 +52,15 @@ import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.Wreq (HTTP)
-import Data.Effectful.Wreq qualified as W (get, responseBody)
+import Data.Effectful.Wreq qualified as W (defaults, getWith, responseBody)
 import Data.Text qualified as T
 import Data.Time (addUTCTime)
 import Data.Vector qualified as V (Vector, fromList, (!?))
 import Database.PostgreSQL.Simple.Newtypes (getAeson)
 import Effectful (Eff, (:>))
 import Effectful.Concurrent.Async (concurrently)
+import Effectful.Error.Static (Error, throwError)
+import Effectful.Exception (trySync)
 import Effectful.Reader.Static (ask)
 import Effectful.State.Static.Local qualified as State
 import Effectful.Time qualified as Time
@@ -78,6 +80,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (OnboardingStep (..))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
+import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), loadDeps, mkAIPageCtx, stepUrl)
 import Pages.Components
 import Pages.Uptime qualified as UptimePage
@@ -85,8 +88,10 @@ import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
+import Servant (ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done)
+import Text.HTML.SanitizeXSS (sanitizeBalance)
 import Utils (LoadingSize (..), LoadingType (..), faSprite_, loadingIndicator_, lookupValueText, safeScrapeUrl)
 import Web.FormUrlEncoded
 import Web.Links
@@ -105,7 +110,7 @@ onboardingGetH pid stepM = do
       host = T.dropWhileEnd (== '/') appCtx.config.hostUrl
       activeKey = do
         (perms, keys) <- concurrently (ProjectMembers.getSessionPermission pid sess.user.id) (ProjectApiKeys.projectApiKeysByProjectId pid)
-        pure $ if any (>= ProjectMembers.PEdit) perms then maybe "<API_KEY>" (.keyPrefix) (find (.active) keys) else "<API_KEY>"
+        pure $ if not (Projects.isDemoGuest sess.user) && any (>= ProjectMembers.PEdit) perms then maybe "<API_KEY>" (.keyPrefix) (find (.active) keys) else "<API_KEY>"
       loadInstrumentData initialTab = do
         ((creds, repos), (latestRun, apiKey)) <-
           concurrently
@@ -258,7 +263,7 @@ onboardingDiscoverUrlsPostH pid form = do
 
 onboardingCreateUptimesPostH :: Projects.ProjectId -> CreateUptimesForm -> ATAuthCtx (RespHeaders CreatedUptimesHtml)
 onboardingCreateUptimesPostH pid form = do
-  (sess, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
   now <- Time.currentTime
   let region = appCtx.config.uptimeProbeRegion
@@ -315,7 +320,7 @@ parseSelectedEndpoints = mapMaybe \entry -> case T.breakOn "||" entry of
 
 onboardingStartInstrumentPostH :: Projects.ProjectId -> StartInstrumentForm -> ATAuthCtx (RespHeaders InstrumentStatusHtml)
 onboardingStartInstrumentPostH pid form = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == T.strip form.repoFullName) repos
       branch = fromMaybe "main" $ mfilter (not . T.null . T.strip) form.branch
@@ -336,7 +341,7 @@ onboardingInstrumentStatusGetH pid runIdM = do
 -- | The repository's default branch and service folders; the picker shows only for monorepos.
 onboardingServiceRootsGetH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders ServiceRootsHtml)
 onboardingServiceRootsGetH pid repoFullNameM = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let repoFullName = maybe "" T.strip repoFullNameM
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == repoFullName) repos
@@ -650,7 +655,7 @@ newtype ProxiedPage = ProxiedPage Text
 
 
 instance ToHtml ProxiedPage where
-  toHtml (ProxiedPage t) = toHtmlRaw $ T.replace "href=\"/" "href=\"https://monoscopehq.com/" t
+  toHtml (ProxiedPage t) = toHtmlRaw $ T.replace "href=\"/" "href=\"https://monoscopehq.com/" $ sanitizeBalance t
   toHtmlRaw = toHtml
 
 
@@ -720,7 +725,7 @@ checkIntegrationGet pid languageM = act do
 
 onboardingInfoPostH :: Projects.ProjectId -> OnboardingInfoForm -> ATAuthCtx (RespHeaders (Done OnboardingStepPost))
 onboardingInfoPostH pid form = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   let answers = HI.AsJsonb $ AE.object ["companyName" AE..= form.companyName, "companySize" AE..= form.companySize, "foundUsFrom" AE..= form.whereDidYouHearAboutUs]
   Hasql.interpExecute_ [HI.sql| update projects.projects set title=#{form.companyName}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} where id=#{pid} |]
   markStepCompleted pid $ show Info
@@ -730,7 +735,7 @@ onboardingInfoPostH pid form = do
 
 onboardingConfPostH :: Projects.ProjectId -> OnboardingConfForm -> ATAuthCtx (RespHeaders (Done OnboardingStepPost))
 onboardingConfPostH pid form = do
-  void $ Projects.sessionAndProject pid
+  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   let answers = HI.AsJsonb $ AE.object ["functionality" AE..= form.functionality, "location" AE..= form.location]
   Hasql.interpExecute_ [HI.sql| update projects.projects set questions = COALESCE(questions, '{}'::jsonb) || #{answers} where id=#{pid} |]
   markStepCompleted pid $ show Survey
@@ -2007,7 +2012,11 @@ stepIndicatorOf total step title prevUrl = do
     span_ [class_ "text-textStrong text-xl md:text-4xl mt-1 md:mt-4"] $ toHtml title
 
 
-proxyLandingH :: (HTTP :> es, State.State HXRedirectDest :> es, State.State HXReswap :> es, State.State TriggerEvents :> es, State.State XWidgetJSON :> es) => [Text] -> Eff es (RespHeaders ProxiedPage)
-proxyLandingH path = do
-  response <- W.get $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path
-  addRespHeaders $ ProxiedPage $ decodeUtf8 $ fromMaybe "" $ response L.^? W.responseBody
+-- | The SDK guides the onboarding pages embed, and nothing else: this route is public.
+proxyLandingH :: (Error ServerError :> es, HTTP :> es, State.State HXRedirectDest :> es, State.State HXReswap :> es, State.State TriggerEvents :> es, State.State XWidgetJSON :> es) => [Text] -> Eff es (RespHeaders ProxiedPage)
+proxyLandingH = \case
+  path@("docs" : "sdks" : guide) | T.intercalate "/" guide `elem` [fw.docsPath | g <- integrationGroups, l <- g.languages, fw <- l.frameworks] -> do
+    -- The trailing slash is the docs site's canonical form; without it the site answers 308 and redirects aren't followed.
+    response <- trySync $ W.getWith (W.defaults & Wreq.redirects L..~ 0) $ toString $ "https://monoscopehq.com/" <> T.intercalate "/" path <> "/"
+    either (const $ throwError err502) (addRespHeaders . ProxiedPage . decodeUtf8 . L.view W.responseBody) response
+  _ -> throwError err404

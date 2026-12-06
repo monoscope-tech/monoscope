@@ -505,6 +505,9 @@ run_integration() {
   (cd impact-review-worker && npm test)
   prepare_web_deps
   prepare_browser
+  # The proof kit runs in review guests; its suite drives a real Chromium at the kit's own Playwright version.
+  npm_ci_if_stale impact-review-worker/proof-kit --no-audit
+  (cd impact-review-worker/proof-kit && npx playwright install chromium && npm test)
   # The checkout is bind-mounted from the host: building to ./chart-cli here would
   # replace the developer's native binary with a Linux one and break their PNG tests.
   export CHART_CLI_PATH=/tmp/ci-chart-cli
@@ -1056,8 +1059,8 @@ cmd_deploy() { # [sha] [rollback] — rollback must be explicitly requested
   git fetch -q "$REMOTE" 2>/dev/null || true
   git merge-base --is-ancestor "$sha" "$REMOTE/master" 2>/dev/null \
     || die "$sha is not on $REMOTE/master — push it before deploying"
-  digest=$(docker buildx imagetools inspect "$IMAGE:$sha" --format '{{json .Manifest}}' \
-    | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).digest.toString()')
+  # A rollback is a promotion too: only a digest the builder signed for $sha's tree deploys.
+  digest=$(scripts/ci/release.sh verified "$sha")
   if [ "${2:-}" != rollback ]; then
     scripts/ci/release.sh latest "$sha" "$digest"
     scripts/ci/release.sh current-master "$sha"
@@ -1153,28 +1156,29 @@ cmd_deploy_worker() { # [sha]
   refresh_guest "$sha"
 }
 
-# The proof guest bakes the toolchains, dependencies and browsers these files define; a stale one fails
-# proofs on missing packages (hasql-pool, cargo-nextest in Nov 2026). When they change, the worker
-# rebuilds it from $sha in the background, swaps it in keeping one previous guest, and restarts once
-# idle. Checkpoints are keyed by guest build, so the next workspace build after a swap is cold.
-# package.yaml, not monoscope.cabal: the generated file also changes with every new module and migration.
-GUEST_INPUTS='package.json package-lock.json web-components/package.json web-components/package-lock.json package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/monoscope-app.sh impact-review-worker/monoscope-traffic.mjs impact-review-worker/guest-init.sh impact-review-worker/package-lock.json'
+# The proof guest bakes the toolchains, proof kit and browsers these files define; a stale one fails
+# proofs on missing tools (cargo-nextest in Nov 2026). When they change, the worker rebuilds it from
+# $sha in the background, swaps it in keeping one previous guest, and restarts once idle. Checkpoints
+# are keyed by guest build, so the next workspace build after a swap is cold. The cabal files decide
+# the dependency image whose store seeds the guest's; package.yaml, not monoscope.cabal, since the
+# generated file also changes with every new module and migration.
+GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/package-lock.json impact-review-worker/proof-kit'
 refresh_guest() { # <sha>
   local inputs
   # shellcheck disable=SC2086
   inputs=$(git ls-tree -r "$1" -- $GUEST_INPUTS | sha256 | cut -c1-16)
   [ "$(ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" cat /srv/monoscope/guest.inputs 2>/dev/null)" != "$inputs" ] || return 0
-  git archive --format=tar "$1" -- package.json package-lock.json web-components/package.json web-components/package-lock.json monoscope.cabal cabal.project cabal.project.freeze shared cli proto impact-review-worker \
+  git archive --format=tar "$1" -- impact-review-worker \
     | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'systemctl is-active -q monoscope-guest-rebuild && { cat >/dev/null; exit 0; }; rm -rf /srv/monoscope/guest-src && mkdir -p /srv/monoscope/guest-src && tar -xf - -C /srv/monoscope/guest-src'"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "${IMAGE}:$1" "$inputs" <<'REMOTE'
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" <<'REMOTE'
 set -e
 systemctl is-active -q monoscope-guest-rebuild && { echo "guest rebuild already running"; exit 0; }
 cat > /srv/monoscope/guest-rebuild.sh <<'SCRIPT'
 set -eu
 cd /srv/monoscope/guest-src/impact-review-worker && npm ci --ignore-scripts --no-audit --no-fund
-docker pull -q "$SERVER_IMAGE" && docker pull -q ghcr.io/monoscope-tech/monoscope-deps:latest
+docker pull -q ghcr.io/monoscope-tech/monoscope-deps:latest
 rm -rf /srv/monoscope/guest.next
-IMPACT_REVIEW_CONTAINER_ENGINE=docker IMPACT_REVIEW_SERVER_IMAGE=$SERVER_IMAGE nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
+IMPACT_REVIEW_CONTAINER_ENGINE=docker nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
 chown -R root:root /srv/monoscope/guest.next && chmod 755 /srv/monoscope/guest.next && chmod 644 /srv/monoscope/guest.next/*
 rm -rf /srv/monoscope/guest.prev && mv /srv/monoscope/guest /srv/monoscope/guest.prev && mv /srv/monoscope/guest.next /srv/monoscope/guest
 echo "$INPUTS" > /srv/monoscope/guest.inputs
@@ -1182,7 +1186,7 @@ echo "$INPUTS" > /srv/monoscope/guest.inputs
 for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done
 systemctl restart monoscope-impact-worker
 SCRIPT
-systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=SERVER_IMAGE="$1" --setenv=INPUTS="$2" bash /srv/monoscope/guest-rebuild.sh
+systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" bash /srv/monoscope/guest-rebuild.sh
 echo "guest rebuild started (journalctl -u monoscope-guest-rebuild)"
 REMOTE
 }
@@ -1191,7 +1195,9 @@ REMOTE
 cmd_worker_follow_install() {
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"
+  [ -f scripts/ci/cosign.pub ] || die "scripts/ci/cosign.pub is missing; worker-follow only runs builder-signed images (docs/local-ci.md)"
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'mkdir -p /etc/monoscope && cat > /etc/monoscope/cosign.pub'" < scripts/ci/cosign.pub
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s <<'REMOTE'
 set -e
 printf '[Unit]\nDescription=Keep the proof worker on the build production runs\nAfter=docker.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/monoscope-worker-follow\n' > /etc/systemd/system/monoscope-worker-follow.service

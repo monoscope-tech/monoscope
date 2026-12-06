@@ -623,6 +623,7 @@ metricBreakdownGetH pid metricName label = metricFragmentH pid metricName Nothin
 -- Trace handler
 traceH :: Projects.ProjectId -> Text -> Maybe UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Int -> ATAuthCtx (RespHeaders TraceDetailsGet)
 traceH pid trId timestamp spanIdM nav embedM spansM = do
+  void $ Projects.sessionAndProject pid
   env <- (.config) <$> Reader.ask @AuthContext
   let embedded = isJust embedM
       loaded = fromMaybe Telemetry.defaultTraceSpanPage spansM

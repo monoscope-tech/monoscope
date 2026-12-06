@@ -55,7 +55,7 @@ import Servant.API (Header)
 import Servant.API.ResponseHeaders (Headers, addHeader)
 import Servant.Links (AsLink)
 import Servant.Server (ServerError, err503)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlotEff)
 import System.Logging qualified as Log
 import System.Tracing (Tracing)
 import System.Types (DB, ProjectToolCtx)
@@ -520,7 +520,7 @@ runBotQueryWithTools projectTools invocationMode target deliver envCfg access pi
       let (fromTimeM, toTimeM, _) = TP.parseTimeRange now $ fromMaybe (TP.TimePicker Nothing Nothing Nothing) resp.timeRange
           iso = fmap (toText . iso8601Show)
           renderWidget widget
-            | (queryM, Charts.DTText) <- Widget.chartQuery widget = send . ReplyText =<< queryTableReply target envCfg.hostUrl pid (fromTimeM, toTimeM) (fromMaybe "" queryM)
+            | (queryM, Charts.DTText) <- Widget.chartQuery widget = send . ReplyText =<< withDemoSlotEff pid (queryTableReply target envCfg.hostUrl pid (fromTimeM, toTimeM) (fromMaybe "" queryM))
             | otherwise = do
                 let query = fromMaybe "" widget.query
                     chartType = Widget.mapWidgetTypeToChartType widget.wType

@@ -2962,12 +2962,14 @@ export class LogList extends LitElement {
           ? html`<div class="flex flex-col items-center justify-center py-12 px-4 text-center gap-2">
               ${faSprite('inbox-full', 'regular', 'w-6 h-6 text-iconNeutral')}
               ${activeQuery
-                ? html`<span class="text-sm text-textWeak">No events match this query.</span>
-                    <button class="btn btn-sm btn-ghost" @click=${this.clearEmptyQuery}>Clear query</button>`
-                : html`<span class="text-sm text-textWeak">No events in this time range.</span>
-                    <button class="btn btn-sm btn-ghost" @click=${() => void this.fetchData(this.expandTimeRangeUrl(), true)}>
-                      Choose a wider time range
-                    </button>`}
+                ? html`<span class="text-sm text-textWeak">No events match this query.</span>`
+                : html`<span class="text-sm text-textWeak">No events in this time range.</span>`}
+              <div class="flex flex-wrap justify-center gap-2">
+                <button class="btn btn-sm btn-ghost" @click=${() => void this.fetchData(this.expandTimeRangeUrl(), true)}>
+                  Choose a wider time range
+                </button>
+                ${activeQuery ? html`<button class="btn btn-sm btn-ghost" @click=${this.clearEmptyQuery}>Clear query</button>` : nothing}
+              </div>
             </div>`
           : nothing}
         ${!isAggregate && !this.shouldScrollToBottom && this.flipDirection

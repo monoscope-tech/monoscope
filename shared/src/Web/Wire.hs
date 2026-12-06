@@ -53,6 +53,8 @@ data ProblemCode
   | PInvalidQuery
   | PUnknownField
   | PQueryFailed
+  | PSessionExpired
+  | PAccountDeactivated
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via WrappedEnumSC 'Nothing "P" ProblemCode
 

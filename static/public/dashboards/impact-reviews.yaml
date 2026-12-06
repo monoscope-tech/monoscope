@@ -1,0 +1,162 @@
+title: Impact reviews
+tags: [impact-reviews, proofs, monoscope]
+icon: shield-check
+preview: /public/assets/svgs/screens/http-stats.svg
+description: System-wide health of production impact reviews and proofs across every customer repository — backlog, unanswered asks, lost workers, outcomes and the repositories whose reviews end without a reply
+refresh_interval: 60s
+time_range:
+  since: 24h
+  from: now-24h
+  to: now
+# Offered only to projects that ingest Monoscope's own review metrics (our own project).
+discovery_metrics:
+  - 'monoscope.impact_review.'
+# monoscope.impact_review.backlog and .problem come from the internal collector's sqlquery/reviews receiver
+# (static/public/internal-otelcol.yml), which reads the review tables each minute. Counters are cumulative:
+# read them with increase().
+
+widgets: []
+
+tabs:
+  - name: Overview
+    icon: grid
+    widgets:
+      - type: group
+        title: Needs attention now
+        layout: { w: 12, h: 4 }
+        children:
+          - type: timeseries_stat
+            title: Asks waiting
+            description: '@monoscope asks on a pull request head that have not been answered yet (queued, running or stopped). An ask that stays here is a customer waiting.'
+            icon: comment
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "asks_pending" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            alert_threshold: 3
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Oldest queued wait
+            description: Minutes the longest-waiting queued review has waited since it was (re)queued.
+            icon: clock
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "oldest_wait_seconds" | summarize max(value) / 60 by bin_auto(timestamp)
+            unit: min
+            warning_threshold: 15
+            alert_threshold: 30
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Reviews without a worker
+            description: Runs marked reviewing that hold no live lease — their worker died or lost the claim. They finish only when a retry picks them up.
+            icon: alert-triangle
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "reviewing_unleased" | summarize max(value) by bin_auto(timestamp)
+            alert_threshold: 1
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Ended without a reply
+            description: Reviews of a pull request's current head, started this week, that stopped incomplete and were not retried.
+            icon: circle-xmark
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "runs_incomplete" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            alert_threshold: 5
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Worker last seen
+            description: Seconds since a review worker last checked in. Above 180 no node is taking reviews.
+            icon: activity
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "worker_stale_seconds" | summarize max(value) by bin_auto(timestamp)
+            unit: s
+            alert_threshold: 180
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Review slots in use
+            icon: microchip
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "slots_leased" | summarize max(value) by bin_auto(timestamp)
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Workspace builds pending
+            description: Review and base workspace builds queued or running. Reviews on a base wait for its build.
+            icon: cube
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "workspace_builds_pending" | summarize max(value) by bin_auto(timestamp)
+            layout: { w: 3, h: 2 }
+          - type: timeseries_stat
+            title: Failing proof setups
+            description: Repositories whose saved proof setup last failed.
+            icon: gear
+            query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal == "setups_failing" | summarize max(value) by bin_auto(timestamp)
+            warning_threshold: 1
+            layout: { w: 3, h: 2 }
+
+      - type: timeseries
+        title: Review backlog
+        description: Open runs on pull request heads by state, and the asks among them.
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("runs_queued", "runs_reviewing", "runs_incomplete", "asks_pending", "reviewing_unleased") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Review capacity
+        description: Agent slots on live workers against slots leased by running reviews. Leased at capacity means reviews queue.
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("slots_capacity", "slots_leased", "workspace_builds_pending") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+
+      - type: timeseries
+        title: Retried review failures by cause
+        description: Every failed attempt, including ones a retry recovered.
+        query: metrics | where metric_name == "monoscope.review.failures" | summarize increase(value) by bin_auto(timestamp), attributes.cause
+        layout: { w: 6, h: 4 }
+
+      - type: timeseries
+        title: Proof outcomes by fault
+        description: ours means Monoscope's environment, not the pull request, decided the proof.
+        query: metrics | where metric_name == "monoscope.impact_review.proof.outcome" | summarize increase(value) by bin_auto(timestamp), attributes.fault
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Proof setups by stage
+        description: Repositories by how far their best saved setup gets (0 failed … 4 browser proof passed).
+        query: metrics | where metric_name == "monoscope.impact_review.backlog" and attributes.signal in ("setups_stage_0", "setups_stage_1", "setups_stage_2", "setups_stage_3", "setups_stage_4") | summarize max(value) by bin_auto(timestamp), attributes.signal
+        layout: { w: 6, h: 4 }
+
+      - type: table
+        title: Reviews that need a person
+        description: Reviews on a pull request's current head that stopped without a reply, have been queued over 30 minutes, or are marked reviewing with no live worker — across every customer repository, as of the last 5 minutes.
+        layout: { w: 12, h: 5 }
+        columns:
+          - field: repository
+            title: Repository
+          - field: pull_request
+            title: PR
+          - field: state
+            title: State
+          - field: kind
+            title: Kind
+          - field: waiting_minutes
+            title: Minutes
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: project_id
+            title: Project
+        sql: |
+          SELECT attributes->>'repository' AS repository, attributes->>'pull_request' AS pull_request, attributes->>'state' AS state,
+            attributes->>'kind' AS kind, attributes->>'project_id' AS project_id, ROUND(MAX(value) / 60) AS waiting_minutes
+          FROM otel_metrics
+          WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.impact_review.problem' AND timestamp > now() - interval '5 minutes'
+          GROUP BY 1, 2, 3, 4, 5
+          ORDER BY waiting_minutes DESC
+          LIMIT 50
+
+      - type: table
+        title: Asks by reception
+        description: How each @monoscope ask was taken in this window, from the app's "PR review ask received" log. JoinedRun waits for the running review and reruns after it; NotReviewable is not answered.
+        layout: { w: 12, h: 3 }
+        columns:
+          - field: command
+            title: Command
+          - field: reception
+            title: Reception
+          - field: asks
+            title: Asks
+            column_type: number
+            progress: column_percent
+        sql: |
+          SELECT attributes->'data'->'data'->>3 AS command, attributes->'data'->'data'->>4 AS reception, COUNT(*) AS asks
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"PR review ask received"' {{time_filter}}
+          GROUP BY 1, 2
+          ORDER BY asks DESC

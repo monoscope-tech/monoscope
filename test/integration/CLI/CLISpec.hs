@@ -170,13 +170,14 @@ spec = around withCliResources $ describe "CLI" do
               , (["events", "search", "", "--since", "1H", "--limit", "1"], ["events"])
               , (["services", "list"], ["services", "count"])
               ]
-                <> [([resource, "list"], ["data", "pagination"]) | resource <- ["issues", "endpoints", "log-patterns", "monitors", "dashboards", "api-keys", "teams", "members", "incidents"]]
+                <> [([resource, "list"], ["data", "pagination"]) | resource <- ["issues", "endpoints", "log-patterns", "monitors", "dashboards", "teams", "members", "incidents"]]
             )
             \(args, keys) -> runJson args >>= (`shouldHaveKeys` keys)
           forM_ @[]
             [ (["events", "search", "", "--since", "1xyz", "--limit", "1"], "--since")
             , (["events", "search", "", "--kind", "banana"] <> search, "--kind")
             , (["events", "search", "|| invalid {{"] <> search, "invalid query: Syntax error")
+            , (["api-keys", "list"], "HTTP 403")
             ]
             \(args, message) -> do
               (ec, _, err) <- run args

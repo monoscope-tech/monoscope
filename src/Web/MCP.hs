@@ -51,6 +51,7 @@ import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.LiveTail (RegisterError (QueryTooLong), maxQueryLength, registerErrorMessage)
 import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
@@ -150,6 +151,7 @@ allTools spec nlSearch =
         Nothing -> pure $ toolError "input is required"
         Just inputT
           | T.null inputT -> pure $ toolError "input must be non-empty"
+          | T.length inputT > 4000 -> pure $ toolError "input must be at most 4000 characters"
           | otherwise ->
               nlSearch pid (textArg "timezone" args) inputT
                 <&> either (\err -> toolError ("AI translation failed: " <> err)) okResult
@@ -184,23 +186,15 @@ allTools spec nlSearch =
                   $issueJson
                   </issue>
                   |]
-          ELLM.callLLM authCtx.config.openaiModel prompt authCtx.config.openaiApiKey >>= \case
-            Left err -> pure $ toolError ("LLM call failed: " <> err)
-            Right analysis -> do
-              -- Attribute the operator-key spend to the project. Mirrors Pkg.AI.pricedUsage
-              -- (inlined to avoid the Pkg.AI -> Web.MCP import cycle); analyze_issue previously
-              -- called the LLM with no recordAIUsage, so this spend was unmetered and unbilled.
-              let cfg = authCtx.config
-                  estTokens t = (T.length t + 3) `div` 4
-                  cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
-                  inTok = estTokens prompt
-                  outTok = estTokens analysis
-              ProjectsM.recordAIUsage
-                pid
-                cfg.openaiModel
-                ProjectsM.UsageMcp
-                ProjectsM.AIUsageTotals{ProjectsM.inputTokens = inTok, ProjectsM.outputTokens = outTok, ProjectsM.costMicrousd = cost inTok cfg.aiInputMicrousdPerMillionTokens + cost outTok cfg.aiOutputMicrousdPerMillionTokens}
-              pure $ okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
+          -- Pricing mirrors Pkg.AI.pricedUsage, inlined to avoid the Pkg.AI -> Web.MCP import cycle.
+          let cfg = authCtx.config
+              estTokens t = (T.length t + 3) `div` 4
+              cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
+              priced analysis = ProjectsM.AIUsageTotals (estTokens prompt) (estTokens analysis) (cost (estTokens prompt) cfg.aiInputMicrousdPerMillionTokens + cost (estTokens analysis) cfg.aiOutputMicrousdPerMillionTokens)
+          ProjectsM.meteredAI pid cfg.openaiModel ProjectsM.UsageMcp (estTokens prompt) priced (ELLM.callLLM cfg.openaiModel prompt cfg.openaiApiKey) <&> \case
+            Nothing -> toolError "LLM call failed: this project has used today's AI allowance"
+            Just (Left err) -> toolError ("LLM call failed: " <> err)
+            Just (Right analysis) -> okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
     intArg :: Text -> AE.Object -> Maybe Int
     intArg k o = floor <$> (KM.lookup (AK.fromText k) o >>= preview _Number)
@@ -327,6 +321,11 @@ callOpenApi _ b _
       -- Defensive: the registry filters /mcp out, but if a future change accidentally
       -- adds an OpenApiBinding pointing at it, fail fast instead of recursing.
       pure $ toolError "MCP endpoint cannot be invoked as a tool"
+-- The internal request skips Warp's request-line limit, so a tool's KQL is bounded here.
+callOpenApi _ _ args
+  | Just (AE.String q) <- KM.lookup "query" args
+  , T.length q > maxQueryLength =
+      pure $ toolError $ registerErrorMessage (QueryTooLong (T.length q))
 callOpenApi app b args = do
   let look k = KM.lookup (AK.fromText k) args
       p = foldl' (\acc k -> maybe acc (\v -> T.replace ("{" <> k <> "}") (toUriStr (jsonToText v)) acc) (look k)) b.path b.pathParams

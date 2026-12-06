@@ -12,6 +12,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
@@ -50,6 +51,7 @@ import Pages.LogExplorer.Log qualified as Log
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as CreateProject
+import Pages.Replay qualified as Replay
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.IngestBudget qualified as IngestBudget
@@ -69,6 +71,8 @@ import System.Types (Done (..), RespHeaders)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
+import Web.Auth qualified as Auth
+import Web.I18n qualified as I18n
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
@@ -162,7 +166,20 @@ spec = around withTestResources do
     let pricing o = call tr $ CreateProject.pricingUpdateH pid def{CreateProject.orderIdM = Just o}
     pricing "42/../x" `shouldReturn` Left CreateProject.SubscriptionLookupFailed
     pricing "42" `shouldReturn` Left CreateProject.SubscriptionBilledElsewhere
+    -- pricingUpdateH_inactiveOrder_doesNotRestorePaidPlan: a downgrade keeps the order's ids, and
+    -- re-posting an expired or refunded order put the project straight back on the paid plan.
+    pricing "43" `shouldReturn` Left CreateProject.SubscriptionNotActive
+    -- The signed subscription_created webhook already bound order 44's subscription to `other`.
+    dbExec tr [sql|INSERT INTO apis.subscriptions (project_id, subscription_id, order_id, first_sub_id, product_name, user_email) VALUES (?, 74, 44, 7004, 'Pro', 'o@example.com') ON CONFLICT (subscription_id) DO UPDATE SET project_id = EXCLUDED.project_id|] (Only other.toText)
+    pricing "44" `shouldReturn` Left CreateProject.SubscriptionBilledElsewhere
+    -- billing_pricingUpdateHUnboundOrderId_isRefused: a live order no project held yet was taken by
+    -- whichever admin posted its id first. It now needs this project's checkout or the buyer's email.
+    pricing "45" `shouldReturn` Left CreateProject.SubscriptionNotBound
     (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    dbExec tr [sql|INSERT INTO apis.subscriptions (project_id, subscription_id, order_id, first_sub_id, product_name, user_email) VALUES (?, 75, 45, 7005, 'Pro', 'buyer@example.com')|] (Only pid.toText)
+    pricing "45" >>= (`shouldSatisfy` isRight)
+    pricing "46" >>= (`shouldSatisfy` isRight)
+    (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
   it "redesigned quick-start onboarding saves name/region, creates verified uptime checks, and queues durable repo instrumentation" \tr0 -> do
@@ -371,7 +388,7 @@ spec = around withTestResources do
         yes = Just "on"
     (title, description, timeZone, toggles) <- settings
     (title /= "", description, timeZone, toggles) `shouldBe` (True, "", "", (yes, yes))
-    _ <- testServant tr $ CreateProject.createProjectPostH pid CreateProject.CreateProjectForm{title = "ACME Corp", description = "", emails = [], permissions = [], timeZone = "America/New_York", errorAlerts = yes, endpointAlerts = yes}
+    _ <- testServant tr $ CreateProject.createProjectPostH pid CreateProject.CreateProjectForm{title = "ACME Corp", description = "", emails = [], permissions = [], timeZone = "America/New_York", errorAlerts = yes, endpointAlerts = yes, requireBoundPubsub = Nothing}
     settings `shouldReturn` ("ACME Corp", "", "America/New_York", (yes, yes))
     CreateProject.ManageMembersGet (PageCtx _ (_, members, _, _, _)) <- call tr $ CreateProject.manageMembersGetH pid
     V.length members `shouldBe` 1
@@ -384,6 +401,15 @@ spec = around withTestResources do
     rejected <- call tr $ Settings.brings3PostH pid saved{Projects.bucket = "INVALID_bucket", Projects.secretKey = "replacement-secret"}
     (rejected.savedBucket <&> (.bucket), rejected.rejected <&> (.secretKey) . fst) `shouldBe` (Just "fixture-bucket", Just "replacement-secret")
     bucketOf `shouldReturn` Just "fixture-bucket"
+    -- storagePageEchoedS3Secret: the editor's form carried the saved secret back in its HTML.
+    renderT <$> call tr (Settings.bringS3GetH pid) >>= (`shouldNotSatisfy` T.isInfixOf "fixture-secret")
+    -- byoS3EndpointUnvetted: a custom endpoint was probed (and stored) wherever it pointed.
+    let prod = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.environment = Config.Prod}}}
+    connectsTo (\port -> call prod $ Settings.brings3PostH pid saved{Projects.endpointUrl = "http://127.0.0.1:" <> show port}) `shouldReturn` False
+    fmap (.endpointUrl) . (.s3Bucket) <$> projectOf tr pid `shouldReturn` Just ""
+    -- The anonymous demo guest edits the demo project, but never sees its storage settings.
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    httpStatus tr{trSessAndHeader = guest} (void $ Settings.bringS3GetH Projects.demoProjectId) `shouldReturn` 403
     removed <- call tr $ Settings.brings3RemoveH pid
     for_ @[] ["fixture-access", "fixture-secret", "fixture-bucket"] \stale -> renderT removed `shouldNotSatisfy` T.isInfixOf stale
     bucketOf `shouldReturn` Nothing
@@ -755,7 +781,7 @@ spec = around withTestResources do
     (replayPid, replayPosts) <- paid \pid -> seedUsage tr pid frozenTime 0 0 2
     replayPosts `shouldBe` [("session_replays_usage", "2")]
     (,) <$> dailyUsage tr replayPid <*> metered tr replayPid `shouldReturn` ([(0, 0, 2)], [("session_replays", 2, "submitted")])
-    (aiPid, aiPosts) <- paid \pid -> runTestBg frozenTime tr $ Projects.recordAIUsage pid "test-model" Projects.UsageRoutine $ Projects.AIUsageTotals 1200 300 37
+    (aiPid, aiPosts) <- paid \pid -> void $ runTestBg frozenTime tr $ Projects.recordAIUsage pid "test-model" Projects.UsageRoutine $ Projects.AIUsageTotals 1200 300 37
     aiPosts `shouldBe` [("ai_usage_microusd", "37")]
     dbQuery tr [sql|SELECT total_ai_input_tokens::INT, total_ai_output_tokens::INT, total_ai_cost_microusd::INT FROM apis.daily_usage WHERE project_id = ?|] (Only aiPid)
       `shouldReturn` [(1200 :: Int, 300 :: Int, 37 :: Int)]
@@ -831,8 +857,8 @@ spec = around withTestResources do
     pid <- createTestProject tr "free"
     key <- createTestAPIKey tr pid "free-tier-key"
     -- frozenTime is 00:00 UTC, where a free window floored at the day is empty: run an hour in.
-    for_ @[] ["usage line 1", "usage line 2", "usage line 3"] \b -> ingestLog tr0 key b (addUTCTime 1800 frozenTime)
-    ingestLog tr0 key "three days ago" (addUTCTime (-86400 * 3) frozenTime)
+    for_ @[] ["usage line 1", "usage line 2", "usage line 3"] \b -> receiveLog tr0 key b (addUTCTime 1800 frozenTime)
+    receiveLog tr0 key "three days ago" (addUTCTime (-86400 * 3) frozenTime)
     setBilling tr pid "Free" (Just "sub_item_free") stripeSub (addUTCTime (-86400 * 5) frozenTime)
     report tr0 pid (addUTCTime 3600 frozenTime) `shouldReturn` []
     -- Recorded (the cap and billing page read it), never submitted, and weeks of backlog never land in one window.
@@ -847,9 +873,10 @@ spec = around withTestResources do
     ingestLog tr key "over the cap" frozenTime
     logCount tr pid `shouldReturn` 5
     -- Capped data is acked, not dead-lettered as unresolved (~10k capped messages/hour looped the
-    -- DLQ tiers, 2026-10-22). An unresolved key still is, as is a payload mixing one in, and zero
-    -- rows from a project that is not capped.
-    uncappedKey <- createTestProject tr "uncapped" >>= \p -> createTestAPIKey tr p "uncapped-key"
+    -- DLQ tiers, 2026-10-22). An unresolved key still is, as are zero rows from a project that is
+    -- not capped; a dead key mixed in beside a live one is dropped without holding the rest back.
+    uncappedPid <- createTestProject tr "uncapped"
+    uncappedKey <- createTestAPIKey tr uncappedPid "uncapped-key"
     let logs k = createOtelLogAtTime k ["capped?"] frozenTime
         mixed = logs key & LSF.resourceLogs %~ (<> (logs "no-such-key" ^. LSF.resourceLogs))
     Right (acks, poison) <-
@@ -857,11 +884,24 @@ spec = around withTestResources do
         $ OtlpServer.processList
           [("capped-ack", encodeMessage $ logs key), ("unknown-ack", encodeMessage $ logs "no-such-key"), ("mixed-ack", encodeMessage mixed), ("empty-ack", encodeMessage $ createOtelLogAtTime uncappedKey [] frozenTime)]
           (HM.singleton "ce-type" "org.opentelemetry.otlp.logs.v1")
-    (acks, map (^. _1) poison) `shouldBe` (["capped-ack"], ["unknown-ack", "mixed-ack", "empty-ack"])
+    (acks, map (^. _1) poison) `shouldBe` (["capped-ack", "mixed-ack"], ["unknown-ack", "empty-ack"])
     Right body <- OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["rejected"] frozenTime)
     Right (res :: LS.ExportLogsServiceResponse) <- pure $ decodeMessage body
     (res ^. LSF.partialSuccess . LSF.rejectedLogRecords, "00:00 UTC" `T.isInfixOf` (res ^. LSF.partialSuccess . LSF.errorMessage)) `shouldBe` (1, True)
     logCount tr pid `shouldReturn` 5
+    -- replayPost_overFreeTierCap_isRejected: session replays used to bypass the cap entirely.
+    let replay p = toBaseServantResponse tr $ Replay.replayPostH p Replay.ReplayPost{events = AE.Array mempty, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing}
+        field k = \case AE.Object o -> AEKM.lookup k o; _ -> Nothing
+    [capped, uncapped] <- traverse @[] replay [pid, uncappedPid]
+    -- The uncapped one goes on to publish, which the test env can't: "warning", not "rejected".
+    (field "status" capped, field "message" capped, field "status" uncapped) `shouldBe` (Just "rejected", Just (AE.String Projects.freeTierExceededMessage), Just "warning")
+    -- ingestBudget_replayIngestOutsideFreeTierBudget: the cap counted only events and metrics, so a free
+    -- project sending few events stored unbounded replays. Its replay bytes now have a daily cap of their own.
+    replayPid <- createTestProject tr "free-replays"
+    setBilling tr replayPid "Free" Nothing Nothing frozenTime
+    let large = AE.toJSON @[Text] [T.replicate (fromIntegral $ Projects.freeTierDailyReplayBytes `div` 2 + 1) "x"]
+    statuses <- replicateM 3 $ field "status" <$> toBaseServantResponse tr (Replay.replayPostH replayPid Replay.ReplayPost{events = large, sessionId = UUID.nil, timestamp = frozenTime, userId = Nothing, userEmail = Nothing, userName = Nothing})
+    statuses `shouldBe` [Just "warning", Just "warning", Just "rejected"]
     runTestBg frozenTime tr (traverse (Projects.claimFreeTierNotice pid) [Projects.NoticeSampling, Projects.NoticeSampling, Projects.NoticeExceeded, Projects.NoticeExceeded, Projects.NoticeSampling])
       `shouldReturn` [True, False, True, False, False]
 
@@ -1068,10 +1108,15 @@ stripeSub = Just "sub_test_reportusage"
 seedUsage :: TestResources -> Projects.ProjectId -> UTCTime -> Int -> Int -> Int -> IO ()
 seedUsage tr pid at logs metrics replays = do
   key <- createTestAPIKey tr pid "report-usage-key"
-  for_ @[] [1 .. logs] \i -> ingestLog tr key ("usage line " <> show i) at
-  for_ @[] [1 .. metrics] \i -> ingestMetric tr key [] [] ("usage.metric." <> show i) (fromIntegral i) at
+  for_ @[] [1 .. logs] \i -> receiveLog tr key ("usage line " <> show i) at
+  for_ @[] [1 .. metrics] \i -> runTestBg at tr $ OtlpServer.processMetricsRequest (Just key) (createGaugeMetricAtTime "" [] [] ("usage.metric." <> show i) (fromIntegral i) at)
   for_ @[] [1 .. replays] \i ->
     dbExec tr [sql|INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at, merged, created_at, updated_at) VALUES (gen_random_uuid(), ?, ?, FALSE, ?, ?)|] (pid, addUTCTime (-3600) at, addUTCTime (fromIntegral i - 3600) at, at)
+
+
+-- | A log dated and received at @at@ on the test clock: usage is metered on receive time.
+receiveLog :: TestResources -> Text -> Text -> UTCTime -> IO ()
+receiveLog tr key body at = runTestBg at tr $ OtlpServer.processLogsRequest (Just key) (createOtelLogAtTime "" [body] at)
 
 
 -- | Run ReportUsage at @t@ with provider calls recorded, never sent.

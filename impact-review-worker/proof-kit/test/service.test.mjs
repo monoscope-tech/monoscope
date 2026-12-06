@@ -1,0 +1,65 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { accepts, createBucket, freePort, parse, start, waitFor } from '../service.mjs';
+
+test('parse takes add-ons, keyed apart from the plain service', () => {
+  assert.deepEqual([parse('postgres@16+timescaledb').key, parse('postgres@16+timescaledb').version, parse('postgres@16+timescaledb').addons.length], ['postgres+timescaledb', '16', 1]);
+  assert.equal(parse('postgres+timescaledb').version, '18');
+  assert.throws(() => parse('redis+timescaledb'), /redis has no add-on "timescaledb"/);
+});
+
+// A signature only proves itself against a real S3: MinIO on :9000 (`make timefusion-start`), skipped without it.
+test('createBucket signs a CreateBucket MinIO accepts, and is idempotent', { skip: !await accepts(9000) && 'no MinIO on :9000' }, async () => {
+  const bucket = `proof-kit-${Date.now()}`;
+  await createBucket('http://minioadmin:minioadmin@127.0.0.1:9000', bucket);
+  await createBucket('http://minioadmin:minioadmin@127.0.0.1:9000', bucket);
+  await assert.rejects(createBucket('http://minioadmin:wrong@127.0.0.1:9000', `${bucket}-x`), /HTTP 403/);
+});
+
+test('parse takes name@version and rejects unknown services', () => {
+  assert.equal(parse('postgres').version, '18');
+  assert.deepEqual([parse('postgres@17').name, parse('postgres@17').version], ['postgres', '17']);
+  assert.equal(parse('redis').service.tool, 'conda:redis-server');
+  assert.throws(() => parse('redpanda'), /unknown service "redpanda"; known: postgres, timefusion, mysql, redis, minio, mongodb/);
+});
+
+test('waitFor gives up when nothing listens or the process died', async () => {
+  const port = await freePort();
+  assert.equal(await waitFor(port, { timeoutMs: 300 }), false);
+  const started = Date.now();
+  assert.equal(await waitFor(port, { alive: () => false }), false);
+  assert.ok(Date.now() - started < 100);
+});
+
+// A fake mise whose "redis" is a TCP listener, so start's install, readiness and reuse run for real.
+test('start installs through mise only when missing, waits for the port and reuses the running service', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'proof-service-')), tool = join(root, 'tool');
+  mkdirSync(join(tool, 'bin'), { recursive: true });
+  writeFileSync(join(tool, 'bin', 'redis-server'), `#!${process.execPath}
+require('node:net').createServer(s => s.end()).listen(Number(process.argv[3]), '127.0.0.1');`);
+  writeFileSync(join(root, 'mise'), `#!/bin/sh
+echo "$@" >> ${root}/calls
+[ "$1" = install ] && touch ${root}/installed
+[ "$1" = where ] && { [ -e ${root}/installed ] || exit 1; echo ${tool}; }
+exit 0`);
+  for (const file of [join(tool, 'bin', 'redis-server'), join(root, 'mise')]) chmodSync(file, 0o755);
+  const options = { root: join(root, 'services'), mise: join(root, 'mise') };
+  try {
+    const url = await start('redis@7', options);
+    assert.match(url, /^redis:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(await start('redis@7', options), url);
+    assert.deepEqual(readFileSync(join(root, 'calls'), 'utf8').trim().split('\n'), ['where conda:redis-server@7', 'install conda:redis-server@7', 'where conda:redis-server@7']);
+  } finally {
+    const { pid } = JSON.parse(readFileSync(join(root, 'services', 'redis', 'state.json'), 'utf8'));
+    process.kill(pid);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the CLI prints usage for a bad command', () => {
+  assert.throws(() => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, 'stop'], { stdio: 'pipe' }), /usage: proof-service start/);
+});

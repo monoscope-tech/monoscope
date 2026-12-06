@@ -19,7 +19,7 @@ import Data.OpenApi (ToSchema)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (Display)
-import Data.Time (UTCTime, defaultTimeLocale, diffUTCTime, parseTimeM, zonedTimeToUTC)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, parseTimeM, zonedTimeToUTC)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format (formatTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
@@ -30,6 +30,8 @@ import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified
+import Effectful.Time (Time)
+import Effectful.Time qualified as Time
 import Language.Haskell.TH.Syntax qualified as THS
 import Lucid
 import Lucid.Aria qualified as Aria
@@ -427,6 +429,7 @@ data Widget = Widget
   , alertStatus :: Maybe Monitors.MonitorStatus -- runtime
   , description :: Maybe Text -- Help text shown in info icon tooltip
   , pngUrl :: Maybe Text -- Pre-signed PNG download URL (runtime)
+  , pngExpiresAt :: Maybe UTCTime -- signed into a session's PNG link: widget.png refuses it after this
   , sqlSig :: Maybe Text -- runtime: 'sqlSignature' of sql/rollupSql, so a viewer's request may run them
   , pngProfile :: Maybe PngProfile
   , dbSource :: Maybe Hasql.SqlSource -- Nothing = default routing
@@ -720,41 +723,54 @@ widgetPngUrl secret hostUrl pid widget since fromM toM =
    in if T.length url > 8000 then Log.logAttention "Widget PNG URL too large" (AE.object ["projectId" AE..= pid, "urlLength" AE..= T.length url]) $> Nothing else pure (Just url)
 
 
-stampPngUrl :: Log :> es => Text -> Text -> Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> Eff es Widget
-stampPngUrl secret hostUrl pid since fromM toM w = widgetPngUrl secret hostUrl pid w since fromM toM <&> \url -> w{pngUrl = url <|> w.pngUrl}
+-- | The PNG link a member's page offers lapses after a day, so it cannot outlive their access;
+-- links the server sends to bots and reports ('widgetPngUrl' directly) stay permanent.
+stampPngUrl :: (Log :> es, Time :> es) => Text -> Text -> Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> Eff es Widget
+stampPngUrl secret hostUrl pid since fromM toM w = do
+  expires <- addUTCTime 86400 <$> Time.currentTime
+  widgetPngUrl secret hostUrl pid w{pngExpiresAt = Just expires} since fromM toM <&> \url -> w{pngUrl = url <|> w.pngUrl}
 
 
 signWidgetUrl :: Text -> Projects.ProjectId -> Text -> Text
 signWidgetUrl secret pid widgetJson = hmacSha256Hex secret $ encodeUtf8 (pid.toText <> ":" <> widgetJson)
 
 
--- | Proof that the server rendered this SQL for @pid@, with the values @params@ give the
--- placeholders it splices in verbatim ('templateBindings'). The browser echoes it back with
--- the statement and those params, and only an editor may run SQL that does not carry it.
+-- | Proof that the server rendered this widget's SQL for @pid@, with the values @params@ give
+-- the placeholders it splices in verbatim ('templateBindings'), on the store and with the
+-- default order it was rendered with. The browser echoes it back with the widget, and only an
+-- editor may run SQL that does not carry it.
 --
 -- >>> import Data.UUID qualified as UUID
 -- >>> import Pkg.DeriveUtils (UUIDId (..))
--- >>> let pid = UUIDId UUID.nil; sig ps = sqlSignature "k" pid ps (Just "SELECT 1 WHERE {{const-f}} AND '{{var-s}}' = ''") Nothing
--- >>> sqlSignature "k" pid [] (Just "SELECT 1") Nothing == sqlSignature "k" pid [] (Just "SELECT 1") Nothing
--- True
--- >>> sqlSignature "k" pid [] (Just "SELECT 1") Nothing == sqlSignature "k" pid [] (Just "SELECT 2") Nothing
--- False
--- >>> sqlSignature "k" pid [] (Just "a") (Just "b") == sqlSignature "k" pid [] (Just "ab") Nothing
--- False
--- >>> (sig [("const-f", Just "TRUE")] == sig [("const-f", Just "TRUE"), ("var-s", Just "x")], sig [("const-f", Just "TRUE")] == sig [("const-f", Just "TRUE OR 1=1")])
+-- >>> let sig = sqlSignature "k" (UUIDId UUID.nil); q s = (def :: Widget){sql = Just s}
+-- >>> (sig [] (q "SELECT 1") == sig [] (q "SELECT 1"), sig [] (q "SELECT 1") == sig [] (q "SELECT 2"))
 -- (True,False)
-sqlSignature :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Text
-sqlSignature secret pid params sql rollup = signWidgetUrl secret pid $ "sql\0" <> fold sql <> "\0" <> fold rollup <> "\0" <> encodeText (templateBindings params $ fold sql <> "\n" <> fold rollup)
+-- >>> sig [] (q "a"){rollupSql = Just "b"} == sig [] (q "ab")
+-- False
+-- >>> let t = q "SELECT 1 WHERE {{const-f}} AND '{{var-s}}' = ''"
+-- >>> (sig [("const-f", Just "TRUE")] t == sig [("const-f", Just "TRUE"), ("var-s", Just "x")] t, sig [("const-f", Just "TRUE")] t == sig [("const-f", Just "TRUE OR 1=1")] t)
+-- (True,False)
+--
+-- The default order fills @{{table_sort}}@ and the store picks the pool, so both are signed
+-- (an unset store routes to TimeFusion, so it signs as one):
+--
+-- >>> let sorted = (q "SELECT 1 ORDER BY {{table_sort}}"){defaultSort = mkSqlOrder "1"}
+-- >>> (sig [] sorted == sig [] sorted{defaultSort = mkSqlOrder "(SELECT 1)"}, sig [] sorted == sig [] sorted{dbSource = Just Hasql.SqlPostgres})
+-- (False,False)
+-- >>> sig [] sorted == sig [] sorted{dbSource = Just Hasql.SqlTimefusion}
+-- True
+sqlSignature :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Widget -> Text
+sqlSignature secret pid params w = signWidgetUrl secret pid $ T.intercalate "\0" ["sql", fold w.sql, fold w.rollupSql, encodeText (templateBindings params $ fold w.sql <> "\n" <> fold w.rollupSql), encodeText (fromMaybe Hasql.SqlTimefusion w.dbSource), foldMap (.unSqlOrder) w.defaultSort]
 
 
--- | Constant-time check of a signature the browser echoed back.
-verifySqlSignature :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Maybe Text -> Maybe Text -> Maybe Text -> Bool
-verifySqlSignature secret pid params sql rollup = maybe False (constEqText (sqlSignature secret pid params sql rollup))
+-- | Constant-time check of the 'sqlSig' the browser echoed back on a widget.
+verifySqlSignature :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Widget -> Bool
+verifySqlSignature secret pid params w = maybe False (constEqText (sqlSignature secret pid params w)) w.sqlSig
 
 
 -- | Stamp 'sqlSig' on a widget and its children, for those carrying SQL.
 signWidgetSql :: Text -> Projects.ProjectId -> [(Text, Maybe Text)] -> Widget -> Widget
-signWidgetSql secret pid params = transformOf (#children . _Just . traverse) \w -> w{sqlSig = sqlSignature secret pid params w.sql w.rollupSql <$ (w.sql <|> w.rollupSql)}
+signWidgetSql secret pid params = transformOf (#children . _Just . traverse) \w -> w{sqlSig = sqlSignature secret pid params w <$ (w.sql <|> w.rollupSql)}
 
 
 -- | Standalone timeseries panel with the shared infrastructure-page chrome:
@@ -1298,7 +1314,6 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
         let onDashboard = isJust widget._dashboardId
             dashId = maybeToMonoid widget._dashboardId
             pid = projectIdText widget
-            dashboardScope = foldMap ("&dashboard_id=" <>) widget._dashboardId
             modalTitle = bool @Text "Add to dashboard" "Copy to dashboard" onDashboard
         menuItem_
           (bool "Add this widget to a dashboard" "Copy this widget to another dashboard" onDashboard)
@@ -1326,7 +1341,8 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
           (toHtml modalTitle)
         menuItem_
           "Copy generated SQL to clipboard"
-          [ term
+          [ data_ "dashboard-id" dashId
+          , term
               "_"
               [text|
               on click
@@ -1334,7 +1350,9 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
               set widgetData to JSON.parse(widgetEl.dataset.widget)
               set txt to widgetData.sql
               if not txt and widgetData.query then
-                fetch ('/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query) + '${dashboardScope}') as text
+                set url to '/p/${pid}/widget/sql-text?query=' + encodeURIComponent(widgetData.query)
+                if my.dataset.dashboardId then set url to url + '&dashboard_id=' + encodeURIComponent(my.dataset.dashboardId) end
+                fetch (url) as text
                 set txt to it
               end
               if not txt then set txt to 'No SQL available' end
@@ -1468,9 +1486,21 @@ newtype Awaiting = Awaiting (NonEmpty (Text, Text))
   deriving (FromHttpApiData) via JSONHttpApiData Awaiting
 
 
--- | A template's card link, with its project placeholder resolved.
+-- | A template's card link, with its project placeholder resolved. Widget JSON comes from
+-- request params and stored dashboards, so the link is held to 'safeHref' too.
+--
+-- >>> ctaAction (def :: Widget){cta = Just (WidgetCta "Open" "javascript:alert(1)")}
+-- Just ("Open","#")
 ctaAction :: Widget -> Maybe (Text, Text)
-ctaAction w = (\c -> (c.title, replacePlaceholders (one ("project_id", projectIdText w)) c.url)) <$> w.cta
+ctaAction w = (\c -> (c.title, safeHref $ replacePlaceholders (one ("project_id", projectIdText w)) c.url)) <$> w.cta
+
+
+-- | Only web and same-site targets, never @javascript:@ or a protocol-relative host.
+--
+-- >>> map safeHref ["/p/x", "https://a.b", " JavaScript:alert(1)", "//evil.test", "/\\evil.test"]
+-- ["/p/x","https://a.b","#","#","#"]
+safeHref :: Text -> Text
+safeHref h = let t = T.toLower (T.strip h) in if any (`T.isPrefixOf` t) ["http://", "https://", "/", "?", "#"] && not (any (`T.isPrefixOf` t) ["//", "/\\"]) then h else "#"
 
 
 renderLogsWidget :: Widget -> Html ()
@@ -2326,10 +2356,8 @@ renderLongTextOr widget linkSubs col value
       | code = code_ [class_ "font-mono text-xs"] $ toHtml formatted
       | otherwise = toHtml formatted
     cell = maybe content (\template -> a_ [href_ $ safeHref $ tableLink template, class_ "text-textBrand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-strokeBrand-strong rounded-sm"] content) col.link
+    -- Column links come from stored widget JSON, which API-key holders write.
     tableLink = replacePlaceholders linkSubs
-    -- Column links come from stored widget JSON, which API-key holders write: only web and
-    -- same-site targets, never javascript:.
-    safeHref h = let t = T.toLower (T.strip h) in if any (`T.isPrefixOf` t) ["http://", "https://", "/", "?", "#"] && not (any (`T.isPrefixOf` t) ["//", "/\\"]) then h else "#"
 
 
 -- | A SQL statement broken before its clauses, for reading in a tooltip. Display only: a word

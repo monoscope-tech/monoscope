@@ -40,8 +40,9 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
 import Models.Projects.RepositorySync qualified as RepositorySync
-import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultRequest)
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultManagerSettings, defaultRequest, newManager)
 import Network.HTTP.Client.Internal (Response (..))
+import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.URI (urlEncode)
 import Network.Wai qualified as Wai
@@ -59,6 +60,7 @@ import Pkg.TestUtils
 import Servant (ServerError (..), getHeaders, getResponse)
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
 import System.Directory (doesFileExist)
 import System.Environment (getEnvironment)
 import System.Process.Typed (proc, readProcessStdout_, setEnv)
@@ -167,7 +169,8 @@ getOnly expected body = interpose @W.HTTP \_ -> \case
 onHost :: Git.GitHost -> Maybe Text -> [([Text], LBS.ByteString)] -> (Git.GitConn -> Eff '[W.HTTP, IOE] a) -> IO (a, [(Text, Text)])
 onHost host origin routes act = do
   seen <- newIORef []
-  conn <- either (fail . show) pure $ Git.mkGitConn host origin "tok"
+  mgr <- newManager defaultManagerSettings
+  conn <- either (fail . show) pure $ Git.mkGitConn mgr host origin "tok"
   let matches url fragment = maybe (fragment `T.isInfixOf` url) (`T.isSuffixOf` url) (T.stripSuffix "$" fragment)
       reply method endpoint = liftIO do
         modifyIORef' seen ((method, toText endpoint) :)
@@ -229,7 +232,7 @@ wikiApp :: TestResources -> Wai.Application
 wikiApp tr =
   genericServeTWithContext
     (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider)
-    (Routes.server (\_ _ _ -> pure $ Left "unused") (\_ _ _ -> pure $ Left "unused") OtlpServer.collectUsageReport \_ _ -> pass)
+    (Routes.server [] (\_ _ _ -> pure $ Left "unused") (\_ _ _ -> pure $ Left "unused") OtlpServer.collectUsageReport \_ _ -> pass)
     (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
 
 
@@ -303,7 +306,8 @@ spec = do
         map fst readRequests `shouldBe` ["GET", "GET", "GET"]
       fst <$> publish [pull, pull] `shouldReturn` Left "Multiple instrumentation pull requests claim this run."
       seen <- newIORef []
-      conn <- either (fail . show) pure $ Git.mkGitConn Git.GitHub Nothing "tok"
+      mgr <- newManager defaultManagerSettings
+      conn <- either (fail . show) pure $ Git.mkGitConn mgr Git.GitHub Nothing "tok"
       let reply endpoint
             | "/pulls?" `T.isInfixOf` endpoint || "/git/matching-refs/" `T.isInfixOf` endpoint = "[]"
             | "/commits/main" `T.isSuffixOf` endpoint = "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"
@@ -389,9 +393,10 @@ spec = do
   -- GIT_SMOKE_HOST (github|gitlab|bitbucket|gitea), GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER, GIT_SMOKE_REPO,
   -- and optionally GIT_SMOKE_ORIGIN (required for Gitea) and GIT_SMOKE_BRANCH (default main).
   smoke <-
-    runIO $ traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
-      [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn h origin token))
-      _ -> Nothing
+    runIO $ newManager tlsManagerSettings >>= \mgr ->
+      traverse (fmap (fmap toText) . lookupEnv) ["GIT_SMOKE_HOST", "GIT_SMOKE_TOKEN", "GIT_SMOKE_OWNER", "GIT_SMOKE_REPO", "GIT_SMOKE_ORIGIN", "GIT_SMOKE_BRANCH"] <&> \case
+        [Just host, Just token, Just owner, Just repo, origin, branch] -> (,Git.RepoRef owner repo (fromMaybe "main" branch)) <$> (Git.parseHostSlug host >>= \h -> rightToMaybe (Git.mkGitConn mgr h origin token))
+        _ -> Nothing
   it "live git host: lists repositories, names a default branch, and round-trips a write at the sha it reported" case smoke of
     Nothing -> pendingWith "set GIT_SMOKE_HOST, GIT_SMOKE_TOKEN, GIT_SMOKE_OWNER and GIT_SMOKE_REPO to run"
     Just (conn, ref) -> do
@@ -424,6 +429,25 @@ spec = do
       outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
       runJob tr provider job `shouldReturn` []
       outcome `shouldReturn` [("completed", "saved preview", frozenTime, "https://github.com/team/dashboards/pull/17")]
+
+    it "onboardingPublication_writesPlainNewPathsOnTheDefaultBranchOnly" \tr -> do
+      void $ grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+      let provider = gitHost [("/pulls?", "[]"), ("/matching-refs/", "[]"), ("/commits/", "{\"sha\":\"base\",\"commit\":{\"tree\":{\"sha\":\"base-tree\"}}}"), ("/pulls", "{\"number\":17,\"html_url\":\"https://github.com/team/dashboards/pull/17\"}")] "{\"sha\":\"revision\",\"default_branch\":\"trunk\"}"
+          publish branch files = do
+            run <- runQueryEffect tr (OI.createRun testPid Nothing "team/dashboards" branch "backend" "") >>= either (fail . show) pure
+            runQueryEffect tr do
+              OI.updateRunProgress run.id OI.RunVerifying "stack" (OI.initialPhases "team/dashboards") "preview" []
+              OI.queuePublication run.id (OI.PatchPlan "stack" "summary" [OI.PatchFile path "on: push" | path <- files]) (OI.initialPhases "team/dashboards") "preview" [] frozenTime
+            requests <- runJob tr provider (BackgroundJobs.PublishOnboardingInstrument testPid run.id (OI.PatchPlan "stack" "summary" [OI.PatchFile path "on: push" | path <- files]))
+            status <- dbOne tr "SELECT status FROM projects.onboarding_instrument_runs WHERE id = ?" (Only run.id)
+            pure (map fst requests, status :: Text)
+      -- A caller-chosen base ref is ignored: the PR builds on the repository's default branch.
+      (based, opened) <- publish "attacker-chosen-ref" ["otel.yaml"]
+      (opened, any ("/commits/trunk" `T.isInfixOf`) based, any ("attacker-chosen-ref" `T.isInfixOf`) based) `shouldBe` ("completed", True, False)
+      -- Workflow files, dotfiles and traversal never reach GitHub's write APIs.
+      for_ [[".github/workflows/ci.yml"], ["../package.json"], ["otel.yaml", ".gitlab-ci.yml"]] \files -> do
+        (refused, failed) <- publish "main" files
+        (failed, filter ("/git/" `T.isInfixOf`) refused) `shouldBe` ("failed", [])
 
     describe "Repository connections" do
       it "githubAppInstall_bindsOnlyAVerifiedSessionAttemptForTheAccountOwner" \tr -> do
@@ -683,6 +707,15 @@ spec = do
         dbExec tr "DELETE FROM projects.git_credentials WHERE project_id = ? AND id = ?" (testPid, account.id)
         map (.credentialId) <$> runQueryEffect tr (GitSync.getRepositories testPid) `shouldReturn` [Nothing, Nothing]
 
+      -- Git calls ran on the unguarded manager and followed redirects, so a self-hosted origin
+      -- (or a redirect from one) could point the server, and the token, at an internal address.
+      it "gitOrigin_internalAddress_isNeverContacted" \tr -> do
+        (tenant, _, _) <- Config.newProbeManagers Config.resolveHost Utils.internalAddress
+        let refusing = tr{trATCtx = tr.trATCtx{tenantManager = tenant}}
+        pid <- createTestProject tr "Internal git origin"
+        connectsTo (\port -> call refusing $ GitSyncPage.gitSyncSettingsPostH pid $ GitSyncPage.GitSyncForm (Just Git.Gitea) (Just $ "https://127.0.0.1:" <> show port) "team" "dashboards" "" "fixture" Nothing Nothing)
+          `shouldReturn` False
+
       it "repositoryIdentity_keepsTheSameNamesOnDifferentServersIndependent" \tr -> do
         let origins = [Nothing, Just "https://git.example.com"] :: [Maybe Text]
             apiBases xs = sort (map (.apiBase) xs)
@@ -876,7 +909,7 @@ spec = do
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettings "foreign" "private" ImpactReviews.WhenAsked False)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing)
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.
@@ -1162,7 +1195,7 @@ spec = do
             stored pid = dbQuery tr "SELECT r.instructions, r.template_version, r.report_when, (SELECT m.content FROM apis.ai_chat_messages m WHERE m.project_id = r.project_id AND m.conversation_id = r.conversation_id ORDER BY m.created_at LIMIT 1) FROM apis.ai_routines r WHERE r.project_id = ? AND r.template_key = 'issue-triage'" (Only pid)
         [unedited, edited] <- forM ["upgrade", "edited"] (createTestProject tr)
         convs <- forM [unedited, edited] \pid -> runTestBg frozenTime tr (Issues.ensureRoutineTemplate user pid "UTC" older) >>= either (fail . show) (pure . fst)
-        for_ (drop 1 convs) \conv -> runQueryEffect tr $ Issues.setRoutineInstructions edited conv "Our own triage instructions"
+        for_ (drop 1 convs) \conv -> runQueryEffect tr $ Issues.setRoutineInstructions user edited conv "Our own triage instructions"
         runQueryEffect tr Issues.upgradeRoutineTemplates `shouldReturn` 1
         stored unedited `shouldReturn` [(Issues.issueTriageTemplate.prompt, Issues.issueTriageTemplate.version, "writes", Issues.issueTriageTemplate.prompt)]
         stored edited `shouldReturn` [("Our own triage instructions" :: Text, 1 :: Int, "findings" :: Text, "Older triage instructions" :: Text)]

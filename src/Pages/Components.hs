@@ -17,7 +17,7 @@ import Pkg.ErrorFingerprint qualified as EF
 import PyF qualified
 import Relude
 import Text.Time.Pretty (prettyTimeAuto)
-import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), copyToClipboardAttr_, countNoun, deleteParam, faSprite_, fmtInt, formatUTC, htmxIndicator_, loadingIndicator_, navTabAttrs, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, uiToggle_)
+import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), copyToClipboardAttr_, countNoun, deleteParam, faSprite_, fmtInt, formatUTC, htmxIndicator_, loadingIndicator_, navTabAttrs, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, shellQuote, uiToggle_)
 import Web.Links
 
 
@@ -979,7 +979,7 @@ dangerAction_ dialogId icon label title description confirmAttrs confirmText = d
       p_ [class_ "text-sm text-textWeak"] $ toHtml description
     div_ [class_ "flex justify-end gap-2 mt-6"] do
       button_ [type_ "button", class_ "btn btn-sm btn-ghost", [__|on click call (closest <dialog/>).close()|]] "Cancel"
-      button_ ([type_ "button", class_ "btn btn-sm bg-fillError-strong text-white hover:opacity-90"] <> confirmAttrs) $ toHtml confirmText
+      button_ ([type_ "button", data_ "human-confirm" "", class_ "btn btn-sm bg-fillError-strong text-white hover:opacity-90"] <> confirmAttrs) $ toHtml confirmText
 
 
 -- | Error-bordered settings row with title, description, and trailing destructive control.
@@ -1175,9 +1175,7 @@ lastSeenCell_ now = \case
 --   -H 'Accept: */*' \
 --   -d '{"n":"it'\''s"}'
 curlCommand :: Text -> Text -> [(Text, Text)] -> Maybe Text -> Text
-curlCommand method url headers body = T.intercalate " \\\n  " $ ("curl -X " <> method <> " " <> q url) : ["-H " <> q (k <> ": " <> v) | (k, v) <- headers] <> ["-d " <> q b | b <- maybeToList body]
-  where
-    q t = "'" <> T.replace "'" "'\\''" t <> "'"
+curlCommand method url headers body = T.intercalate " \\\n  " $ ("curl -X " <> method <> " " <> shellQuote url) : ["-H " <> shellQuote (k <> ": " <> v) | (k, v) <- headers] <> ["-d " <> shellQuote b | b <- maybeToList body]
 
 
 -- | Type-to-filter attribute for a text input: hides each element matched by @sel@

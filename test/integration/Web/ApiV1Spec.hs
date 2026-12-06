@@ -7,7 +7,7 @@ import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
 import Data.Effectful.Hasql qualified as Hasql
-import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPWreq, withGoldenCache)
+import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
 import Data.List qualified as List
 import Data.Map qualified as Map
 import Data.OpenApi (OpenApi, info, title, version)
@@ -18,9 +18,12 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
+import Effectful.Dispatch.Dynamic (interpret)
+import Effectful.Exception (throwIO)
 import Hasql.Interpolate qualified as HI
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as PM
@@ -36,6 +39,7 @@ import Pages.Charts.Charts qualified as Charts
 import Pages.Charts.Types (MetricsData (..))
 import Pages.Dashboards qualified as DashPage
 import Pages.LogExplorer.Log qualified as Log
+import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
@@ -49,12 +53,13 @@ import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Environment (setEnv, unsetEnv)
+import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Types (ATBaseCtx, ApiPrincipal (..), effToServantHandlerTestHTTP)
+import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
-import Web.Auth (resolveApiKeyProject)
+import Web.Auth (resolveApiPrincipal)
 import Web.MCP qualified as MCP
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
@@ -67,7 +72,7 @@ topAppWithHTTP :: (forall x es. IOE :> es => Eff (HTTP ': es) x -> Eff es x) -> 
 topAppWithHTTP http tr =
   genericServeTWithContext
     (effToServantHandlerTestHTTP http tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider)
-    (Routes.server (OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider) (OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider) OtlpServer.collectUsageReport \_ _ -> pass)
+    (Routes.server [] (OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider) (OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider) OtlpServer.collectUsageReport \_ _ -> pass)
     (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
 
 
@@ -171,7 +176,7 @@ spec = describe "API v1" do
       (attrs ^? key "monoscope" . key "usage_report", "203.0.113.7" `T.isInfixOf` decodeUtf8 (AE.encode attrs)) `shouldBe` (Just (AE.toJSON report), False)
     it "HTTP auth: API keys gate /api/v1 and MCP, the demo project is open, secrets are never echoed or cached" \tr -> do
       apiKey <- createTestAPIKey tr testPid "ingestion-key-auth"
-      runQueryEffect tr (traverse (`resolveApiKeyProject` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
+      map (fmap (.projectId)) <$> runQueryEffect tr (traverse (`resolveApiPrincipal` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
       let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
           widgetBody extra = AE.encode $ case AE.toJSON ((def :: Widget.Widget){Widget.warningThreshold = Just 7}) of
             AE.Object fields -> AE.Object $ fields <> foldMap (\field -> AEKM.singleton field (AE.toJSON (7 :: Double))) extra
@@ -202,11 +207,23 @@ spec = describe "API v1" do
       noRoute <- request app H.methodGet "/api/v1/no-such-route" [demo] ""
       [(status r, (\p -> (p.error.code, p.error.field)) <$> AE.decode @ApiT.ApiProblemBody (WT.simpleBody r)) | r <- take 1 responses <> [missing, badKql, badSort, noRoute]]
         `shouldBe` [(401, Just (ApiT.PUnauthorized, Nothing)), (404, Just (ApiT.PNotFound, Nothing)), (400, Just (ApiT.PInvalidQuery, Nothing)), (400, Just (ApiT.PInvalidRequest, Nothing)), (404, Just (ApiT.PNotFound, Nothing))]
-      accepted <- getPath tr "/api/v1/ingestion-key" [demo, bearer apiKey]
+      -- ingestionKey_apiKey_isRefused: a full key was handed a sibling key that outlived its own revocation.
+      let member = bearer $ UUID.toText (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+      accepted <- getPath tr "/api/v1/ingestion-key" [demo, member]
       status accepted `shouldBe` 200
       List.lookup "Cache-Control" (WT.simpleHeaders accepted) `shouldBe` Just "no-store"
       returned <- either fail pure $ AE.eitherDecode @Wire.IngestionKey (WT.simpleBody accepted)
-      runQueryEffect tr (resolveApiKeyProject returned.key Nothing) `shouldReturn` Just testPid
+      fmap (.projectId) <$> runQueryEffect tr (resolveApiPrincipal returned.key Nothing) `shouldReturn` Just testPid
+      -- A member is handed an ingest-only key first; no API key gets one.
+      let scoped scope name =
+            call tr (Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = name, from = Nothing, scope = Just scope}) >>= \case
+              Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
+              _ -> fail "scoped key not created"
+      readKey <- scoped ScopeRead "read-only"
+      ingestKey <- scoped ScopeIngest "ingest-only"
+      traverse (\k -> status <$> getPath tr "/api/v1/ingestion-key" [demo, bearer k]) [readKey, ingestKey, apiKey] `shouldReturn` [403, 403, 403]
+      preferred <- either fail pure . AE.eitherDecode @Wire.IngestionKey . WT.simpleBody =<< getPath tr "/api/v1/ingestion-key" [demo, member]
+      preferred.key `shouldBe` ingestKey
       -- MCP through the real route with a key: the registry and a live toolCall call.
       mcpKey <- createTestAPIKey tr testPid "mcp-e2e"
       let mcp body = request app H.methodPost "/api/v1/mcp" [json, bearer mcpKey] (AE.encode body) <&> \r -> (status r, AE.decode @AE.Value (WT.simpleBody r))
@@ -235,6 +252,9 @@ spec = describe "API v1" do
       let formBody = decodeUtf8 @Text (WT.simpleBody newForm)
       formBody `shouldContainAll` ["id=\"newDashboardForm\"", "data-template=\"nginx.yaml\""]
       filter (`T.isInfixOf` formBody) ["<!DOCTYPE", "id=\"main-sidenav\"", "id=\"dashboardsTableContainer\""] `shouldBe` []
+      -- statusPublic_disclosesDbVersion: the unauthenticated health check printed Postgres' version().
+      health <- getPath tr "/status" []
+      (status health, AE.decode @AE.Value (WT.simpleBody health) <&> \v -> (isJust (v ^? key "git_hash"), isJust (v ^? key "db_version"))) `shouldBe` (200, Just (True, False))
       -- Old onboarding links carry free-text steps: unknown ones fall back to QuickStart.
       onboarding <- getPath tr "/p/00000000-0000-0000-0000-000000000000/onboarding?step=bogus" [demo]
       (status onboarding, "projectName" `T.isInfixOf` decodeUtf8 (WT.simpleBody onboarding)) `shouldBe` (200, True)
@@ -263,6 +283,16 @@ spec = describe "API v1" do
       status docs `shouldBe` 200
       filter ((== H.hContentType) . fst) (WT.simpleHeaders docs) `shouldBe` [(H.hContentType, "text/html;charset=utf-8")]
       decodeUtf8 @Text (WT.simpleBody docs) `shouldContainAll` ["<article id=\"mainArticle\">", "<h1>ExpressJS integration</h1>", "href=\"https://monoscopehq.com/docs/sdks/\""]
+      -- proxyAnyPath: any marketing-site path (a query smuggled in as %3F too) was fetched and served unsanitized.
+      fetched <- newIORef []
+      let proxied path = request (topAppWithHTTP (runHTTPRecordWith (const "<article id=\"mainArticle\"><script>alert(1)</script><a href=\"/docs\" onclick=\"x()\">Docs</a></article>") fetched) tr) H.methodGet path [] ""
+      traverse (fmap status . proxied) ["/proxy/x%3Fq%3D1", "/proxy/docs/sdks/nodejs/unknown"] `shouldReturn` [404, 404]
+      guide <- decodeUtf8 @Text . WT.simpleBody <$> proxied "/proxy/docs/sdks/nodejs/expressjs"
+      guide `shouldContainAll` ["<article id=\"mainArticle\">", "<a href=\"https://monoscopehq.com/docs\">Docs</a>"]
+      map (`T.isInfixOf` guide) ["<script", "onclick"] `shouldBe` [False, False]
+      -- proxyLandingH_slashlessGuide_isNot500: the site 308s slashless guides, which unfollowed surfaced as a 500.
+      map fst <$> readIORef fetched `shouldReturn` ["https://monoscopehq.com/docs/sdks/nodejs/expressjs/"]
+      status <$> request (topAppWithHTTP (interpret \_ _ -> throwIO $ userError "upstream 308") tr) H.methodGet "/proxy/docs/sdks/nodejs/expressjs" [] "" `shouldReturn` 502
 
     it "monitors: CRUD, persisted active/scope/compiled SQL, notification fields, bulk results and 404" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -380,7 +410,7 @@ spec = describe "API v1" do
       NoContent <- runB $ ApiH.apiMemberRemove testPid added.userId
       (runB (ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
 
-      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1"}
+      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
       (key'.summary.title, T.null key'.key) `shouldBe` ("k1", False)
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
@@ -401,7 +431,7 @@ spec = describe "API v1" do
       monitor <- runB $ ApiH.apiMonitorCreate otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
       dash <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       foreignTeam <- runB $ ApiH.apiTeamCreate otherPid (team "foreign" "foreign")
-      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign"}
+      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
       [ownId, foreignId] <- replicateM 2 (UUIDId <$> UUIDV4.nextRandom)
       sourceId <- UUIDV4.nextRandom
       runB
@@ -485,8 +515,11 @@ spec = describe "API v1" do
       liveSchemaFields (schema ^? key "result" . key "structuredContent") `shouldBe` Right (Map.keys (Schema.deriveSchema ParserExpr.flattenedOtelAttributes).fields)
       patterns <- send (toolCall "find_error_patterns" ["limit" AE..= (5 :: Int)])
       (isError patterns, isJust (patterns ^? key "result" . key "structuredContent" . key "patterns" . _Array), isJust (patterns ^? key "result" . key "structuredContent" . key "as_of")) `shouldBe` (Just (AE.Bool False), True, True)
-      failures <- traverse send [toolCall "does_not_exist" [], toolCall "search_events_nl" ["input" AE..= ("" :: Text)], toolCall "analyze_issue" ["issue_id" AE..= ("not-a-uuid" :: Text)]]
-      map (\r -> (isError r, r ^? key "error")) failures `shouldBe` replicate 3 (Just (AE.Bool True), Nothing)
+      failures <- traverse send [toolCall "does_not_exist" [], toolCall "search_events_nl" ["input" AE..= ("" :: Text)], toolCall "search_events_nl" ["input" AE..= T.replicate 4001 "a"], toolCall "analyze_issue" ["issue_id" AE..= ("not-a-uuid" :: Text)]]
+      map (\r -> (isError r, r ^? key "error")) failures `shouldBe` replicate 4 (Just (AE.Bool True), Nothing)
+      -- mcpQueryArg_longKql_refusedBeforeTheApp: a tool's KQL reached the REST app unbounded.
+      long <- send (toolCall "query_metrics" ["query" AE..= T.replicate 4001 "a"])
+      long ^.. key "result" . key "content" . _Array . traverse . key "text" . _String `shouldBe` ["Query is 4001 characters; the limit is 4000."]
       send (rpc "notifications/initialized" []) `shouldReturn` AE.Null
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])

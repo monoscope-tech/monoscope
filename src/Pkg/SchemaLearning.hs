@@ -95,6 +95,7 @@ import Relude
 import System.Tracing (NotInstrumented)
 import Utils (toXXHash)
 import Web.Wire (FacetValue (..))
+import "cryptonite" Crypto.Hash (SHA256, hash)
 
 
 -- $setup
@@ -233,9 +234,16 @@ emptyScope = Scope Nothing Nothing Nothing Nothing Nothing Nothing V.empty
 -- True
 -- >>> mk [f1] == mk [f2]
 -- False
+--
+-- Templates are shared across projects, so the hash must not collide: these two
+-- skeletons share a 32-bit XXH32.
+--
+-- >>> let bare p = (p, FieldStruct (HS.fromList [FTString]) HS.empty FCRequestBody False)
+-- >>> mk [bare "f37451"] == mk [bare "f134434"]
+-- False
 templateHash :: Template -> Text
 templateHash t =
-  toXXHash $ T.intercalate "\n" $ show t.keyKind : sort (renderField <$> HM.toList t.fields)
+  show . hash @_ @SHA256 . encodeUtf8 @_ @ByteString $ T.intercalate "\n" $ show t.keyKind : sort (renderField <$> HM.toList t.fields)
   where
     renderField (path, fs) =
       T.intercalate

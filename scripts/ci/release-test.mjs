@@ -11,13 +11,22 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('release.sh', import.meta.url));
 const digest = `sha256:${'c'.repeat(64)}`;
 const image = 'ghcr.io/monoscope-tech/monoscope';
+const masterSigner = 'https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master';
+const depsSigner = masterSigner.replace('production-image', 'deps-image');
+// What a keyless certificate also carries: the CALLER's repository and ref, whatever reusable workflow signed.
+const claims = (ref = 'refs/heads/master') => ['repo=monoscope-tech/monoscope', `ref=${ref}`];
+const signKeyless = (d, signer = depsSigner) => {
+  const state = existsSync(env.REGISTRY) ? registry() : {};
+  (state.signatures ??= {})[d] = [[`keyless:${signer}`, ...claims()]];
+  writeFileSync(env.REGISTRY, JSON.stringify(state));
+};
 let root, repo, env, sha;
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const builds = () => calls().filter(args => args[0] === 'buildx' && args[1] === 'build');
 const registry = () => JSON.parse(readFileSync(env.REGISTRY, 'utf8'));
-const release = (args, success = true) => {
-  const result = spawnSync('bash', [script, ...args], { cwd: repo, env, encoding: 'utf8' });
+const release = (args, success = true, overrides = {}) => {
+  const result = spawnSync('bash', [script, ...args], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
   assert.ifError(result.error);
   if (success) assert.equal(result.status, 0, result.stderr);
   else assert.notEqual(result.status, 0, result.stdout);
@@ -29,11 +38,13 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(join(repo, 'scripts/ci'), { recursive: true });
   copyFileSync(script, join(repo, 'scripts/ci/release.sh'));
-  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '' };
+  env = { ...process.env, REGISTRY: join(root, 'registry.json'), CALLS: join(root, 'calls'), CI_ROOT: repo, GITHUB_OUTPUT: join(root, 'outputs'), DOCKER_CONTEXT: 'orbstack', MONOSCOPE_BUILDER: 'monoscope-local-amd64', GITHUB_ACTIONS: '', GITHUB_REF: '', BUILD_HOST: '', MONOSCOPE_DEPS_IMAGE: '', COSIGN_KEY: join(root, 'cosign.key') };
   git('init', '-q');
   git('config', 'user.email', 'test@example.com');
   git('config', 'user.name', 'test');
   writeFileSync(join(repo, 'source'), 'original');
+  writeFileSync(join(repo, 'scripts/ci/cosign.pub'), 'public key');
+  writeFileSync(env.COSIGN_KEY, 'private key');
   git('add', '.');
   git('commit', '-qm', 'first');
   sha = git('rev-parse', 'HEAD');
@@ -85,11 +96,37 @@ else if (is('buildx', 'imagetools', 'inspect')) {
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('--metadata-file')) fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify({ 'containerimage.digest': digest }));
 } else if (is('buildx', 'imagetools', 'create')) {
-  args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = args.at(-1).split('@')[1]; });
+  // More than one source makes an index over those digests.
+  const opt = flag => args.flatMap((arg, i) => arg === flag ? [args[i + 1]] : []);
+  const sources = args.slice(3).filter((arg, i, xs) => !arg.startsWith('-') && !xs[i - 1]?.startsWith('-'));
+  const digest = sources.length === 1 ? sources[0].split('@')[1] : 'sha256:' + require('node:crypto').createHash('sha256').update(sources.join()).digest('hex');
+  if (sources.length > 1) (state.indexes ??= {})[digest] = sources;
+  for (const tag of opt('-t')) state[tag] = digest;
   fs.writeFileSync(path, JSON.stringify(state));
+  for (const file of opt('--metadata-file')) fs.writeFileSync(file, JSON.stringify({ 'containerimage.descriptor': { digest } }));
 } else process.exit(1);
 `, { mode: 0o755 });
+  // Signatures live in the fake registry, keyed by digest, as [signer, ...annotations]. The signer is the
+  // key, or keylessly the job's OIDC identity (TEST_OIDC_IDENTITY, else master's production-image
+  // workflow); verify matches the requested signer and every requested annotation.
+  writeFileSync(join(bin, 'cosign'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, ...args] = process.argv.slice(2);
+const state = fs.existsSync(process.env.REGISTRY) ? JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')) : {};
+const opt = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined, key = opt('--key');
+const digest = args.at(-1).split('@')[1], annotations = args.flatMap((arg, i) => arg === '-a' ? [args[i + 1]] : []);
+const signer = key ? fs.existsSync(key) && 'key'
+  : command === 'sign' ? process.env.ACTIONS_ID_TOKEN_REQUEST_URL && 'keyless:' + (process.env.TEST_OIDC_IDENTITY ?? '${masterSigner}')
+  : opt('--certificate-oidc-issuer') === 'https://token.actions.githubusercontent.com' && 'keyless:' + opt('--certificate-identity');
+if (!key && command === 'sign') annotations.push('repo=monoscope-tech/monoscope', 'ref=' + (process.env.TEST_OIDC_REF ?? 'refs/heads/master'));
+for (const [flag, claim] of [['--certificate-github-workflow-repository', 'repo'], ['--certificate-github-workflow-ref', 'ref']]) if (opt(flag)) annotations.push(claim + '=' + opt(flag));
+if (!digest || !signer) process.exit(2);
+const signatures = (state.signatures ??= {})[digest] ??= [];
+if (command === 'sign') signatures.push([signer, ...annotations]), fs.writeFileSync(process.env.REGISTRY, JSON.stringify(state));
+else if (!signatures.some(([by, ...signed]) => by === signer && annotations.every(a => signed.includes(a)))) { console.error('no matching signatures'); process.exit(1); }
+`, { mode: 0o755 });
   env.PATH = `${bin}:${env.PATH}`;
+  signKeyless(`sha256:${'a'.repeat(64)}`);
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -150,6 +187,7 @@ test('source and toolchain changes both rebuild', () => {
   release(['build']);
   const deps = `sha256:${'d'.repeat(64)}`;
   writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps }));
+  signKeyless(deps);
   release(['build']);
   assert.equal(builds().length, 3);
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${deps}`));
@@ -219,7 +257,90 @@ fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFil
   delete state2[`${image}:${sha}`];
   delete state2[`${image}:tree-${tree}`];
   writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
-  assert.match(release(['build'], false).stderr, /superseded/);
+  // Even where the runner may build, a commit that will never deploy gets no build.
+  assert.match(release(['build'], false, { IMAGE_BUILD_FALLBACK: 'true' }).stderr, /superseded/);
+  assert.equal(builds().length, 1);
+});
+
+test('GitHub builds and keylessly signs the image once the Mac misses the wait', () => {
+  // Master moved on during the wait; a shallow checkout could not see the ancestry either way.
+  git('commit', '--allow-empty', '-qm', 'newer master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  git('checkout', '-q', '--detach', sha);
+  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '0', IMAGE_BUILD_FALLBACK: 'true', TEST_PLATFORM: 'Linux',
+    DOCKER_CONTEXT: 'default', MONOSCOPE_BUILDER: '', COSIGN_KEY: join(root, 'absent.key'), ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
+  // The workflow's first step only resolves, leaving the build (and its compile cache) to the next.
+  release(['await'], true, gh);
+  assert.equal(builds().length, 0);
+  assert.ok(!existsSync(env.GITHUB_OUTPUT));
+  release(['build'], true, gh);
+  const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
+  assert.ok(!build.includes('--builder'));
+  // signedBuild_importsRegistryWritableCache: any GH_TOKEN holder, PR code included, can write a registry cache.
+  assert.ok(!build.some(arg => arg.startsWith('--cache-') || arg.startsWith('type=registry')), build.join(' '));
+  assert.ok(build.includes('CACHE_WRITE_BACK=true'));
+  assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
+  assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`, ...claims()]]);
+  release(['verified', sha]);
+  release(['build'], true, gh);
+  assert.equal(builds().length, 1);
+});
+
+test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {
+  const tree = git('rev-parse', 'HEAD^{tree}'), candidate = `sha256:${'e'.repeat(64)}`;
+  const keyless = (signer, signedTree = tree, ref) => [[`keyless:${signer}`, `io.monoscope.source-tree=${signedTree}`, ...claims(ref)]];
+  for (const [name, signatures, ok] of [
+    ['master workflow', keyless(masterSigner), true],
+    // keylessSigner_unboundToCaller: a branch or PR run calling production-image.yml@master gets master's SAN.
+    ['pull request calling production-image.yml@master', keyless(masterSigner, tree, 'refs/pull/1/merge'), false],
+    ['branch calling production-image.yml@master', keyless(masterSigner, tree, 'refs/heads/feature'), false],
+    ['pull request', keyless(masterSigner.replace('refs/heads/master', 'refs/pull/1/merge')), false],
+    ['other branch', keyless(masterSigner.replace('master', 'feature')), false],
+    ['other workflow', keyless(masterSigner.replace('production-image', 'pullrequest')), false],
+    ['other tree', keyless(masterSigner, 'f'.repeat(40)), false],
+    ['unsigned', [], false],
+  ]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ signatures: { [candidate]: signatures } }));
+    const result = release(['verified', sha, candidate], ok);
+    if (!ok) assert.match(result.stderr, /no image signed/, name);
+  }
+});
+
+// A tag and its labels are whatever the last pusher wrote; only the builder's signature for the
+// commit's tree may promote a digest, through CI's image lookup, latest, and a CapRover deploy.
+test('promotion refuses unsigned or other-tree digests and promotes the signed one', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`, signed = { ...registry(), [`${image}:latest`]: old }, planted = `sha256:${'e'.repeat(64)}`;
+  writeFileSync(join(repo, 'source'), 'next');
+  git('commit', '-qam', 'next master');
+  git('push', '-q', 'origin', 'HEAD:master');
+  const next = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+  const labels = { 'io.monoscope.source-tree': tree, 'io.monoscope.build-inputs': 'f'.repeat(64) };
+  writeFileSync(join(root, 'bin/curl'), '#!/bin/sh\necho called > "$CALLS-caprover"\nexit 1\n', { mode: 0o755 });
+  const deploy = () => spawnSync('bash', [join(dirname(script), 'ci.sh'), 'deploy', next], {
+    cwd: repo, env: { ...env, CAPROVER_URL: 'https://example.invalid', CAPROVER_APP: 'test', CAPROVER_APP_TOKEN: 'test' }, encoding: 'utf8',
+  });
+  for (const [name, candidate] of [['unsigned', planted], ['signed for another tree', digest]]) {
+    writeFileSync(env.REGISTRY, JSON.stringify({ ...signed, [`${image}:${next}`]: candidate, [`${image}:tree-${tree}`]: candidate,
+      config: { os: 'linux', architecture: 'amd64', config: { Labels: labels } } }));
+    assert.match(release(['latest', next, candidate], false).stderr, /refusing/, name);
+    assert.match(deploy().stderr, /refusing/, name);
+    assert.ok(!existsSync(`${env.CALLS}-caprover`), name);
+    assert.match(release(['build'], false, { GITHUB_ACTIONS: 'true' }).stderr, /refusing/, name);
+    assert.equal(registry()[`${image}:latest`], old, name);
+  }
+  release(['verified', sha]);
+  release(['latest', sha, digest]);
+  assert.equal(registry()[`${image}:latest`], digest);
+});
+
+test('promotion fails closed without the committed public key', () => {
+  release(['build']);
+  const old = `sha256:${'0'.repeat(64)}`;
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:latest`]: old }));
+  rmSync(join(repo, 'scripts/ci/cosign.pub'));
+  assert.match(release(['latest', sha, digest], false).stderr, /cosign\.pub is missing/);
+  assert.equal(registry()[`${image}:latest`], old);
 });
 
 test('unreachable master and dirty tree fail closed', () => {
@@ -258,7 +379,7 @@ test('failed build keeps lookup diagnostics and does not publish a digest or pro
   env.FAIL_BUILD = 'true';
   env.FAIL_LOOKUP = 'true';
   assert.match(release(['build'], false).stderr, /registry unavailable/);
-  assert.ok(!existsSync(env.REGISTRY));
+  assert.ok(!Object.keys(registry()).some(ref => ref.startsWith(image)));
   assert.ok(!existsSync(env.GITHUB_OUTPUT));
 });
 
@@ -270,7 +391,7 @@ for (const [name, overrides] of [
   ['remote Docker socket', { TEST_DOCKER_ENDPOINT: 'ssh://production.example' }],
   ['remote builder node', { TEST_BUILDER_ENDPOINT: 'ssh://production.example' }],
   ['extra remote node', { TEST_BUILDER_ENDPOINT: 'orbstack,ssh://production.example' }],
-  ['GitHub runner', { GITHUB_ACTIONS: 'true' }],
+  ['GitHub runner without build enabled', { GITHUB_ACTIONS: 'true' }],
   ['Linux host', { TEST_PLATFORM: 'Linux' }],
 ]) {
   test(`image generation rejects ${name} without falling back`, () => {
@@ -313,6 +434,56 @@ test('legacy BUILD_HOST is rejected before any SSH or Docker operation', () => {
   assert.match(result.stderr, /BUILD_HOST is prohibited/);
   assert.equal(existsSync(`${env.CALLS}-ssh`), false);
   assert.deepEqual(calls(), []);
+});
+
+// signedBuildDeps_registryWritable: monoscope-deps:latest and :buildcache are tags any GH_TOKEN holder can
+// move, so the Mac signed whatever toolchain and layers they pointed at.
+test('the Mac builds only on a dependency image master signed, and imports no registry cache', () => {
+  const planted = `sha256:${'d'.repeat(64)}`;
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: planted }));
+  assert.match(release(['build'], false).stderr, /no builder signature/);
+  assert.equal(builds().length, 0);
+  signKeyless(planted);
+  release(['build']);
+  assert.ok(builds()[0].includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${planted}`));
+  assert.ok(!builds()[0].includes('--cache-from'));
+});
+
+// depsImage_signsDigestResolvedFromMutableTags: between the arch builds and the merge, a GH_TOKEN holder
+// could move :<sha>-<arch> or :<sha>, and master's run signed whatever those tags named by then.
+test('deps-image signs the index over its own builds, never what its tags name later, and imports no registry cache', () => {
+  const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/deps-image.yml', import.meta.url)), 'utf8');
+  assert.doesNotMatch(workflow, /type=registry/);
+  const merge = workflow.slice(workflow.indexOf('merge-manifest:'));
+  const run = [...merge.matchAll(/^ +run: (.+)$/gm)].map(m => m[1]).join('\n');
+  const deps = 'ghcr.io/monoscope-tech/monoscope-deps', planted = `sha256:${'d'.repeat(64)}`;
+  const built = { amd64: `sha256:${'1'.repeat(64)}`, arm64: `sha256:${'2'.repeat(64)}` }, temp = join(root, 'runner');
+  mkdirSync(join(temp, 'deps-digests'), { recursive: true });
+  for (const [arch, d] of Object.entries(built)) writeFileSync(join(temp, 'deps-digests', arch), d);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${deps}:${sha}-amd64`]: planted, [`${deps}:${sha}-arm64`]: built.arm64 }));
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', run.replaceAll('${{ github.sha }}', sha)], { cwd: repo, encoding: 'utf8',
+    env: { ...env, GITHUB_ACTIONS: 'true', RUNNER_TEMP: temp, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: depsSigner } });
+  assert.equal(result.status, 0, result.stderr);
+  const { indexes, signatures, [`${deps}:latest`]: latest } = registry();
+  assert.deepEqual(indexes[latest], [`${deps}@${built.amd64}`, `${deps}@${built.arm64}`]);
+  assert.deepEqual(Object.keys(signatures).filter(d => d in indexes), [latest]);
+  // What master signed is what the Mac builds on.
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: latest }));
+  release(['build']);
+  assert.ok(builds().at(-1).includes(`DEPS_IMAGE=${deps}@${latest}`));
+});
+
+test('a worker is reused only under the Mac key for the same inputs', () => {
+  const worker = `${image}-impact-worker`, planted = `sha256:${'e'.repeat(64)}`;
+  release(['build']);
+  const fp = release(['worker-inputs', sha, `ghcr.io/monoscope-tech/monoscope-deps@sha256:${'a'.repeat(64)}`, `debian@sha256:${'b'.repeat(64)}`]).stdout.trim();
+  signKeyless(planted, masterSigner);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${worker}:inputs-${fp}`]: planted }));
+  release(['worker', sha]);
+  assert.equal(builds().length, 2);
+  assert.equal(registry()[`${worker}:${sha}`], digest);
+  release(['worker', sha]);
+  assert.equal(builds().length, 2);
 });
 
 test('CI can reuse a locally built image without generating another', () => {

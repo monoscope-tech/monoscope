@@ -87,6 +87,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (MonitorInput (..))
 import Models.Ids qualified as Projects
+import Models.Projects.ApiKeyScope (ApiKeyScope)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamId)
@@ -138,6 +139,8 @@ data ApiError
   | AuthenticationRequired
   | MissingAuthorization
   | InvalidCredentials
+  | SessionExpired
+  | AccountDeactivated
   | ProjectInactive
   | InvalidRequest Text
   | DemoReadOnly
@@ -167,6 +170,8 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       AuthenticationRequired -> (err401, PAuthenticationRequired, "Authentication required to retrieve an ingestion key", Nothing)
       MissingAuthorization -> (err401, PUnauthorized, "Missing Authorization header", Nothing)
       InvalidCredentials -> (err401, PUnauthorized, "Invalid API key, session, or project access", Nothing)
+      SessionExpired -> (err401, PSessionExpired, "Your Monoscope login has expired (sessions expire after 30 days of inactivity). Run `monoscope auth login` to sign in again, or use a project API key for long-running agents and MCP clients.", Nothing)
+      AccountDeactivated -> (err401, PAccountDeactivated, "This account is deactivated; ask a project admin to restore access.", Nothing)
       ProjectInactive -> (err403, PProjectInactive, "Project is deactivated or deleted", Nothing)
       InvalidRequest m -> (err400, PInvalidRequest, m, Nothing)
       DemoReadOnly -> (err401, PAuthenticationRequired, "The demo project is read-only without credentials", Nothing)
@@ -349,12 +354,14 @@ data ApiKeySummary = ApiKeySummary
   , keyPrefix :: Text
   , active :: Bool
   , createdAt :: UTCTime
+  , scope :: ApiKeyScope
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ApiKeySummary
 
 
-newtype ApiKeyCreate = ApiKeyCreate {title :: Text}
+-- | @scope@ omitted ⇒ 'ScopeFull' (preserves pre-scope behaviour for existing clients).
+data ApiKeyCreate = ApiKeyCreate {title :: Text, scope :: Maybe ApiKeyScope}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ApiKeyCreate
 

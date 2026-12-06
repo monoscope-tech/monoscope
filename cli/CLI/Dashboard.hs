@@ -15,10 +15,14 @@ module CLI.Dashboard (
 import Relude
 
 import CLI.Chart
+import Control.Lens (over)
 import Data.Aeson qualified as AE
+import Data.Data (Data)
+import Data.Data.Lens (template)
 import Data.Text qualified as T
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAES
+import Pkg.CLIFormat (escapeControls)
 
 
 -- | Wire shape of @GET /api/v1/dashboards/{id}/data@ (@Web.ApiTypes.DashboardData@).
@@ -29,7 +33,7 @@ data DashboardData = DashboardData
   , since :: Maybe Text
   , widgets :: [RenderedWidget]
   }
-  deriving stock (Generic, Show)
+  deriving stock (Data, Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake DashboardData
 
 
@@ -50,12 +54,12 @@ data RenderedWidget = RenderedWidget
   -- rather than taking them from the query's result headers.
   , children :: [RenderedWidget]
   }
-  deriving stock (Generic, Show)
+  deriving stock (Data, Generic, Show)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.CamelToSnake], DAE.OmitNothingFields] RenderedWidget
 
 
 data Layout = Layout {x, y, w, h :: Maybe Int}
-  deriving stock (Generic, Show)
+  deriving stock (Data, Generic, Show)
   deriving (AE.FromJSON) via DAES.Snake Layout
 
 
@@ -72,9 +76,11 @@ rowsPerUnit :: Int
 rowsPerUnit = 3
 
 
+-- | Titles, labels and table cells are telemetry: every string is made terminal-inert first.
 renderDashboard :: Bool -> Int -> DashboardData -> [Text]
-renderDashboard color termW d = header <> renderGrid color termW d.widgets
+renderDashboard color termW d0 = header <> renderGrid color termW d.widgets
   where
+    d = over template escapeControls d0
     header =
       [ bold color d.title <> maybe "" (\t -> dim color "  ▸ " <> t) d.tab
       , dim color $ T.intercalate "   " $ catMaybes [("range: " <>) <$> d.since, tabHint]

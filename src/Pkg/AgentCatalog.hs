@@ -234,8 +234,9 @@ data LocalOperation
 -- >>> map localPolicy [ReadProjectMemory, WriteProjectMemory, SaveArtifact, SendToSlack, HighlightOnHome]
 -- [ReadOnly PView,ProjectMemoryWrite,ConversationWrite,ExternalPublication,ProjectWrite]
 --
--- Click and Fill change nothing on this server: the requester's own tab acts with their own
--- session, and the agent is offered them only when the turn permits changes.
+-- Click and Fill act in the requester's tab with their session, offered only when the turn permits
+-- changes. They only read and stage input: the server refuses changes from the requests they start
+-- (agentChangesRefused), so a change goes through a catalogued operation and confirmations stay the person's.
 localPolicy :: LocalOperation -> AgentPolicy
 localPolicy = \case
   SendToSlack -> ExternalPublication

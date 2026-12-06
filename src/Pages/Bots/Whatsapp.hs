@@ -12,7 +12,7 @@ import Data.Vector qualified as V
 import Effectful.Error.Static (throwError)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
-import Models.Apis.Integrations (getDashboardsForWhatsapp)
+import Models.Apis.Integrations (getProjectDashboards)
 import Models.Projects.Dashboards (Dashboard (..))
 import Models.Projects.Projects qualified as Projects
 import Network.Wreq
@@ -69,23 +69,34 @@ whatsappIncomingPostH projectTools sigM form = do
     send = \case
       ReplyText v -> sendWhatsappResponse (AE.object []) val.from envCfg.whatsappBotText (v ^? AEL.key "body" . AEL._String)
       ReplyChart v -> sendWhatsappResponse v val.from envCfg.whatsappBotChart Nothing
-  projectM <- Projects.getProjectByPhoneNumber fromN
-  Log.logTrace ("WhatsApp project lookup" :: Text) $ AE.object ["fromN" AE..= fromN, "found" AE..= isJust projectM]
-  whenJust projectM $ \p -> case parseWhatsappBody val.body of
-    DashboardLoad skip -> do
-      dashboards <- V.fromList . map (second (("dash" <> joiner) <>)) <$> getDashboardsForWhatsapp fromN
-      sendWhatsappResponse (getWhatsappList "dashboard" "Please select a dashboard" dashboards skip) val.from envCfg.whatsappDashboardList Nothing
-    WidgetsLoad dashboardId skip -> withDashboardTemplate p.id dashboardId \dashboard -> do
-      let widgets = V.fromList $ (\w -> let t = fromMaybe "Untitled-" w.title in (t, "widg" <> joiner <> t <> joiner <> dashboardId)) <$> dashboard.widgets
-      sendWhatsappResponse (getWhatsappList ("widget" <> joiner <> dashboardId) "Please select a widget" widgets skip) val.from envCfg.whatsappDashboardList Nothing
-    WidgetSelect widget dashboardId -> withDashboardTemplate p.id dashboardId \dashboard ->
-      whenJust (find (\w -> fromMaybe "Untitled-" w.title == widget) dashboard.widgets) \w -> do
-        now <- Time.currentTime
-        -- Same Twilio chart template as an AI chart reply: "3" is the query
-        -- string appended to the chart endpoint, "4" the host-relative link.
-        let opts = "time=" <> toUriStr (show now) <> "&p=" <> p.id.toText <> "&widget=" <> toUriStr (decodeUtf8 @Text $ AE.encode w)
-        sendWhatsappResponse (AE.object ["1" AE..= ("*" <> val.body <> "*"), "2" AE..= ("`" <> widget <> "`"), "3" AE..= opts, "4" AE..= (p.id.toText <> "/dashboards")]) val.from envCfg.whatsappBotChart Nothing
-    Prompt -> forkBackground authCtx.backgroundScope ("WhatsApp prompt (" <> val.from <> ")") $ void $ runBotQueryWithTools (AI.viewerProjectTools <$> projectTools) AI.InteractiveReadOnly WhatsApp send envCfg AI.ServiceAccess p.id val.body (pure Nothing)
+    reply = sendWhatsappResponse (AE.object []) val.from envCfg.whatsappBotText . Just
+  claims <- Projects.getProjectsByPhoneNumber fromN
+  Log.logTrace ("WhatsApp project lookup" :: Text) $ AE.object ["fromN" AE..= fromN, "found" AE..= length claims]
+  -- Any editor can list a number, so the number's owner picks the project: Twilio signed this From.
+  case (claims, T.stripPrefix "link " (T.toLower $ T.strip val.body) >>= Projects.projectIdFromText . T.strip) of
+    ([], _) -> pass
+    (_, Just pid) ->
+      Projects.linkPhoneNumber fromN pid
+        >>= reply
+        . bool "That project does not list this number. Add it in the project's notification settings, then send the link message again." "Linked: this number now answers for that project."
+    (ps@(_ : _ : _), Nothing) -> do
+      Log.logAttention "WhatsApp sender asked to link: their number is listed by several projects" (AE.object ["projects" AE..= map (.id) ps])
+      reply "This number is listed by several Monoscope projects. Reply \"link <project id>\", with the id from your project's URL, to choose the one that answers."
+    ([p], Nothing) -> case parseWhatsappBody val.body of
+      DashboardLoad skip -> do
+        dashboards <- V.fromList . map (second (("dash" <> joiner) <>)) <$> getProjectDashboards p.id
+        sendWhatsappResponse (getWhatsappList "dashboard" "Please select a dashboard" dashboards skip) val.from envCfg.whatsappDashboardList Nothing
+      WidgetsLoad dashboardId skip -> withDashboardTemplate p.id dashboardId \dashboard -> do
+        let widgets = V.fromList $ (\w -> let t = fromMaybe "Untitled-" w.title in (t, "widg" <> joiner <> t <> joiner <> dashboardId)) <$> dashboard.widgets
+        sendWhatsappResponse (getWhatsappList ("widget" <> joiner <> dashboardId) "Please select a widget" widgets skip) val.from envCfg.whatsappDashboardList Nothing
+      WidgetSelect widget dashboardId -> withDashboardTemplate p.id dashboardId \dashboard ->
+        whenJust (find (\w -> fromMaybe "Untitled-" w.title == widget) dashboard.widgets) \w -> do
+          now <- Time.currentTime
+          -- Same Twilio chart template as an AI chart reply: "3" is the query
+          -- string appended to the chart endpoint, "4" the host-relative link.
+          let opts = "time=" <> toUriStr (show now) <> "&p=" <> p.id.toText <> "&widget=" <> toUriStr (decodeUtf8 @Text $ AE.encode w)
+          sendWhatsappResponse (AE.object ["1" AE..= ("*" <> val.body <> "*"), "2" AE..= ("`" <> widget <> "`"), "3" AE..= opts, "4" AE..= (p.id.toText <> "/dashboards")]) val.from envCfg.whatsappBotChart Nothing
+      Prompt -> forkBackground authCtx.backgroundScope ("WhatsApp prompt (" <> val.from <> ")") $ void $ runBotQueryWithTools (AI.viewerProjectTools <$> projectTools) AI.InteractiveReadOnly WhatsApp send envCfg AI.ServiceAccess p.id val.body (pure Nothing)
   pure $ AE.object []
 
 

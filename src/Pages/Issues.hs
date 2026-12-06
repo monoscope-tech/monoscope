@@ -156,7 +156,7 @@ import PyF (fmt)
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (minimum1)
 import Servant (Header, Headers, NoContent (..), ServerError (errBody), addHeader, err400, err403, err404, err409, err502)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
 import System.IO.Error (userError)
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast)
@@ -223,7 +223,7 @@ resolveIssueGetH pid issueId = setArchived pid issueId (Just Issues.ArchiveIndef
 
 setArchived :: Projects.ProjectId -> Issues.IssueId -> Maybe Issues.ArchiveWindow -> Issues.IssueEvent -> Text -> ATAuthCtx (RespHeaders IssueAction)
 setArchived pid issueId windowM event toast = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   now <- Time.currentTime
   void $ Issues.setArchiveState pid [issueId] ((now,) <$> windowM)
   Issues.logIssueActivity pid issueId event (Just sess.user.id) Nothing
@@ -577,7 +577,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
         $ PageCtx bwconf
         $ IssueFound
         $ let view = IssueView{pid, issue, requestId, apiEvidence, traceRef = mTraceRef, selectedAt, replaySession, errM = errorM, patternM, now, isFirst, tp, stateEvent, canResolve, members, tagCounts, errHourlyFrom, rollupSqlSig = Nothing}
-           in view{rollupSqlSig = issueRollupSql view <&> \(sql, _) -> Widget.sqlSignature secret pid [] Nothing (Just sql)}
+           in view{rollupSqlSig = issueRollupSql view <&> \(sql, _) -> Widget.sqlSignature secret pid [] def{Widget.rollupSql = Just sql}}
   where
     -- A lookup that only decides whether an optional panel renders: a throw or a 10s stall
     -- degrades to Nothing. A transient TF error used to 500 the whole issue, precisely
@@ -647,6 +647,7 @@ issueSampleGetH pid issueId sinceM fromM toM = do
       result <-
         tryWithin (Just 5_000_000) "ISSUE_SAMPLE" ["issue_id" AE..= issueId]
           $ liftIO
+          $ withDemoSlot appCtx pid
           $ withResource appCtx.timefusionPgPool \conn -> do
             previous <- PG.query_ conn "SHOW statement_timeout" :: IO [PG.Only Text]
             case previous of
@@ -1990,7 +1991,7 @@ instance ToHtml AssigneeChanged where
 
 assignErrorPostH :: Projects.ProjectId -> UUID.UUID -> AssignErrorForm -> ATAuthCtx (ActionResult ErrorPatternRejection AssigneeChanged)
 assignErrorPostH pid errUuid form = act do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   members <- ProjectMembers.selectActiveProjectMembers pid
   withErrorPattern pid errUuid \err -> forM (first ErrorAssignee $ parseAssignee members form.assigneeId) \assigneeIdM -> do
     -- An error older than issue tracking has no issue row to carry the assignee.
@@ -2061,7 +2062,7 @@ instance ToHtml ErrorSubscribed where
 
 errorSubscriptionPostH :: Projects.ProjectId -> UUID.UUID -> ErrorSubscriptionForm -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorSubscribed)
 errorSubscriptionPostH pid errUuid form = act do
-  _ <- Projects.sessionAndProject pid
+  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   withErrorPattern pid errUuid \err -> do
     let notifyEveryRaw = fromMaybe 0 form.notifyEveryMinutes
         notifyEvery = clamp (1, 1440) $ if notifyEveryRaw == 0 then 30 else notifyEveryRaw
@@ -3057,7 +3058,7 @@ instance Outcome ViewChanged where
 
 saveViewPostH :: Projects.ProjectId -> SaveViewForm -> ATAuthCtx (ActionResult UnnamedView ViewChanged)
 saveViewPostH pid form = act do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   let name = T.strip form.name
   if T.null name
     then pure $ Left UnnamedView
@@ -3066,7 +3067,7 @@ saveViewPostH pid form = act do
 
 deleteViewPostH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (RespHeaders (Done ViewChanged))
 deleteViewPostH pid vid = do
-  _ <- Projects.sessionAndProject pid
+  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   void $ Issues.deleteIssueView pid vid
   done $ ViewDeleted pid
 
@@ -3130,7 +3131,7 @@ linkPostH pid issueId form =
 -- | Log a user's timeline entry on an existing issue.
 logTimelineEntry :: Projects.ProjectId -> Issues.IssueId -> Either TimelineRejection (Issues.IssueEvent, [(AE.Key, AE.Value)]) -> ATAuthCtx (ActionResult TimelineRejection TimelineLogged)
 logTimelineEntry pid issueId entry = act do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   Issues.selectIssueById pid issueId >>= \case
     Nothing -> pure $ Left TimelineIssueMissing
     Just _ -> forM entry \(ev, meta) -> TimelineLogged <$ (Issues.logIssueActivity pid issueId ev (Just sess.user.id) (Just $ AE.object meta) >> addTriggerEvent "issueActivityChanged" AE.Null)
@@ -3186,7 +3187,7 @@ data PatternUnmerged = PatternUnmerged
 
 errorUnmergePostH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (RespHeaders (Done PatternUnmerged))
 errorUnmergePostH pid errorId = do
-  _ <- Projects.sessionAndProject pid
+  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
   void $ PatternMerge.unmergePattern pid (ErrorPatternId errorId)
   addTriggerEvent "issuePatternGroupChanged" AE.Null
   done PatternUnmerged

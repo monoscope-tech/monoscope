@@ -95,6 +95,11 @@ RUN cd e2e && npm ci --prefer-offline --no-audit && \
 # hung sign-off for 55 minutes on a stalled download. Last, so earlier layers stay cached.
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg graphviz && rm -rf /var/lib/apt/lists/*
 
+# CI's weeder check otherwise compiles weeder every run; without zstd, actions/cache
+# gzips the ~850MB dist-newstyle, which costs ~1.5min per save.
+RUN apt-get update && apt-get install -y --no-install-recommends zstd && rm -rf /var/lib/apt/lists/* && \
+  cabal install weeder --install-method=copy --installdir=/usr/local/bin --overwrite-policy=always
+
 # The resulting image contains:
 # - All system libraries
 # - GHC (from ARG GHC_VERSION above)

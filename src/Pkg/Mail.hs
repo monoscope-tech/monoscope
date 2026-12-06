@@ -117,9 +117,9 @@ sendDiscordAlert replyToMsgIdM alert pid pTitle channelIdM' = do
             Nothing -> Nothing
             Just (Left (headline, period, highlights, reportUrl)) ->
               Just
-                $ discordEmbedMsg ("📊 **" <> headline <> "**")
+                $ discordEmbedMsg ("📊 " <> renderDiscordInline (Bold headline))
                 $ AE.object
-                $ ["title" AE..= headline, "url" AE..= reportUrl, "color" AE..= snd (toneColor Calm), "description" AE..= T.intercalate "\n\n" (period : [("**" <> h.title <> "**\n" <> h.detail) <> foldMap (\l -> "\n[Explore](" <> l <> ")") h.link | h <- highlights])]
+                $ ["title" AE..= headline, "url" AE..= reportUrl, "color" AE..= snd (toneColor Calm), "description" AE..= T.intercalate "\n\n" (period : [renderDiscordInline (Bold h.title <> Plain ("\n" <> h.detail)) <> foldMap (\l -> "\n[Explore](" <> l <> ")") h.link | h <- highlights])]
                 <> maybeToList (listToMaybe (mapMaybe (.chart) highlights) <&> \c -> "image" AE..= AE.object ["url" AE..= c])
             Just (Right c) -> Just $ renderDiscordCard c
       join <$> forM payloadM \payload -> Notify.sendNotificationWithReply $ Notify.discordThreadedNotification cid payload replyToMsgIdM
@@ -147,10 +147,10 @@ sendSlackAlert threadTsM alert pid pTitle channelM = do
               fmap AE.toJSON
                 $ Incidents.slackPayload
                 $ AE.object
-                  [ "text" AE..= headline
+                  [ "text" AE..= slackEscape headline
                   , "blocks"
                       AE..= ( [slackHeader headline, slackContext [period]]
-                                <> concat [slackSection ("*" <> h.title <> "*\n" <> h.detail <> foldMap (\l -> "\n<" <> l <> "|Explore>") h.link) : maybeToList (slackImage (h.title <> " chart") Nothing <$> h.chart) | h <- highlights]
+                                <> concat [slackSection (renderSlackInline (Bold h.title <> Plain ("\n" <> h.detail)) <> foldMap (\l -> "\n<" <> l <> "|Explore>") h.link) : maybeToList (slackImage (h.title <> " chart") Nothing <$> h.chart) | h <- highlights]
                                 <> [slackActions [AE.object ["type" AE..= ("button" :: Text), "text" AE..= plainTxt "Open the report", "url" AE..= reportUrl]]]
                             )
                   ]
@@ -300,9 +300,17 @@ renderInline p b c (Inline xs) = flip foldMap xs \case
   CodePiece t -> c t
 
 
+-- | Telemetry text stays literal in Discord too: no masked link, emphasis or heading from a service name.
+--
+-- >>> renderDiscordInline (Bold "[Sign in](https://attacker.example)" <> Plain " *e*")
+-- "**\\[Sign in\\](https://attacker.example)** \\*e\\*"
 renderSlackInline, renderDiscordInline :: Inline -> Text
 renderSlackInline = renderInline slackEscape bold (\t -> "`" <> slackEscape (inertCode t) <> "`")
-renderDiscordInline = renderInline id (\t -> "**" <> t <> "**") (\t -> "`" <> inertCode t <> "`")
+renderDiscordInline = renderInline discordEscape (\t -> "**" <> discordEscape t <> "**") (\t -> "`" <> inertCode t <> "`")
+
+
+discordEscape :: Text -> Text
+discordEscape = T.concatMap \c -> if T.elem c "\\*_~`|[]<>#" then T.cons '\\' (one c) else one c
 
 
 -- | Transport-neutral evidence block inside a 'Card'.
@@ -397,7 +405,7 @@ renderDiscordCard c =
       CardText t -> t
       CardGroups groups ->
         T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
-          foldMap (\h -> "**" <> h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
+          foldMap (\h -> "**" <> discordEscape h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> discordEscape x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
 
 
 -- | Build the transport-neutral alert payload: 'Right' for alerts sharing the

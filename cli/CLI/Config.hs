@@ -37,6 +37,8 @@ data CLIConfig = CLIConfig
   { apiUrl :: Text
   , credential :: Maybe Credential
   , projectId :: Maybe Text
+  , untrustedBy :: Maybe Text
+  -- ^ The repo's @.monoscope.yaml@ when it, not the user, chose 'apiUrl'.
   }
   deriving stock (Show)
 
@@ -114,6 +116,7 @@ resolveConfig = do
       trustedUrl = fromMaybe "https://api.monoscope.tech" $ (toText <$> envApiUrl) <|> global.api_url
       apiUrl = fromMaybe trustedUrl $ (toText <$> envApiUrl) <|> merged.api_url
       trusted = apiUrl == trustedUrl
+      repoFile = maybe ".monoscope.yaml" (toText . fst) repo
   -- A cloned repo's .monoscope.yaml can point api_url anywhere, and the credentials were then
   -- sent there as a bearer token. The env key, the login and the global key go only to the URL
   -- they were configured for; a key in the repo's own file goes where that file says.
@@ -123,7 +126,7 @@ resolveConfig = do
     $ "MONOSCOPE_API_KEY is only sent to "
     <> trustedUrl
     <> ", but "
-    <> maybe ".monoscope.yaml" (toText . fst) repo
+    <> repoFile
     <> " sets api_url to "
     <> apiUrl
     <> ". Set MONOSCOPE_API_URL="
@@ -134,6 +137,7 @@ resolveConfig = do
       { apiUrl
       , credential = parseCredential <$> asum [guard trusted *> (toText <$> envApiKey), projCfg.api_key, guard trusted *> (global.api_key <|> storedKey)]
       , projectId = (toText <$> envProject) <|> merged.project
+      , untrustedBy = repoFile <$ guard (not trusted)
       }
 
 

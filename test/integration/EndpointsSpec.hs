@@ -98,6 +98,16 @@ spec = around withTestResources do
     routesOf pid `shouldReturn` ["GET /v1/ship/status", "GET /v1/ship/{param}"]
     openIssues `shouldReturn` sort [(shipHash "status", True), (shipHash "{param}", False)]
 
+    -- endpointDiscovery_crossProjectHashCollision_leavesOtherProjectIntact: hashes are only
+    -- unique per project, and the canonical UPDATE matched on hash alone, so one project's
+    -- merge re-pointed (and its cleanup then deleted) another project's endpoint.
+    merging <- seeded (viaGet $ map ("/v1/ship/" <>) ship)
+    other <- createTestProject tr "collision"
+    insertEndpoints tr [endpoint other "GET" host "/v1/own"]
+    dbExec tr [sql| UPDATE apis.endpoints SET hash = ? WHERE project_id = ? |] (Endpoints.hashEndpoint merging.toText host "GET" "/v1/ship/SB-D5AC39C066E5", other)
+    discover merging >> discover other
+    routesOf other `shouldReturn` ["GET /v1/own"]
+
   -- A "param" verdict deletes issues if wrong and nothing downstream checks it.
   it "merge evidence needs agreement across passes, a real population, and no route-word majority" \_ -> do
     let metrics = ["app.cart.get_cart.latency", "aspnetcore.routing.match_attempts", "k8s.container.cpu_limit", "app_recommendations_counter"]
@@ -190,6 +200,21 @@ spec = around withTestResources do
         waitCatch pending >>= (`shouldSatisfy` isLeft)
     (.catalogRowsWritten) <$> flush `shouldReturn` 2
     (.catalogRowsWritten) <$> flush `shouldReturn` 0
+
+  -- "f37451" and "f134434" skeletons share a 32-bit XXH32 template hash.
+  it "schemaTemplate_hashCollisionAcrossProjects_doesNotShareFields" \tr -> do
+    let learn pid path = do
+          let t = SchemaLearning.Template SchemaLearning.HttpEndpoint $ HM.singleton path $ SchemaLearning.FieldStruct (HS.singleton SchemaLearning.FTString) HS.empty SchemaLearning.FCRequestBody False
+              h = SchemaLearning.templateHash t
+          runHasqlEffect tr do
+            SchemaCatalog.upsertTemplates $ V.singleton $ SchemaCatalog.TemplateRow h t.keyKind t.fields frozenTime
+            SchemaCatalog.upsertCatalogRows $ V.singleton $ SchemaCatalog.CatalogRow pid t.keyKind "collide" h SchemaLearning.emptyScope HM.empty HM.empty 1 frozenTime frozenTime
+        learned pid = map (HM.keys . (.template.fields) . snd) . V.toList <$> runHasqlEffect tr (SchemaCatalog.endpointCatalog pid Nothing Nothing Nothing 10)
+    a <- createTestProject tr "template-a"
+    b <- createTestProject tr "template-b"
+    learn a "f37451" >> learn b "f134434"
+    learned a `shouldReturn` [["f37451"]]
+    learned b `shouldReturn` [["f134434"]]
 
   it "extractionDrain_persistsTheFinalLearnedSchemaBeforeStopping" \tr -> do
     let env = tr.trATCtx{Config.config = tr.trATCtx.config{Config.enableSchemaLearning = True}}
@@ -288,7 +313,8 @@ spec = around withTestResources do
     let stamp i = toText $ formatTime defaultTimeLocale "%FT%T%QZ" $ addUTCTime (negate $ fromIntegral i) now
         withPid = \case AE.Object o -> AE.Object $ KM.insert "project_id" (AE.String pid.toText) o; v -> v
         encoded mk i = toStrict $ AE.encode $ Unsafe.fromJust $ convert $ withPid $ mk (stamp i)
-    processMessagesAndBackgroundJobs tr $ concat [[("m1", encoded testRequestMsgs.reqMsg1 i), ("m2", encoded testRequestMsgs.reqMsg2 i)] | i <- [1 .. 100 :: Int]]
+    apiKey <- createTestAPIKey tr pid "api-catalog-key"
+    processMessagesAndBackgroundJobs tr $ concat [[("m1", encoded testRequestMsgs.reqMsg1 i, Just apiKey), ("m2", encoded testRequestMsgs.reqMsg2 i, Just apiKey)] | i <- [1 .. 100 :: Int]]
     dbQuery tr [sql| SELECT method, host, url_path, hash, outgoing FROM apis.endpoints WHERE project_id = ? ORDER BY url_path |] (Only pid)
       `shouldReturn` [("GET" :: Text, "172.31.29.11" :: Text, "/" :: Text, hashOf "172.31.29.11" "GET" "/", False), ("POST", "api.test.com", "/api/v1/user/login", hashOf "api.test.com" "POST" "/api/v1/user/login", False)]
     anomalyCounts tr pid `shouldReturn` (2, 2, 96, 96)

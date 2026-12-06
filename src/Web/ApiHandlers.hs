@@ -127,12 +127,14 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations (foreignDiscordChannels)
+import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -463,7 +465,10 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , issuesBulk = apiIssuesBulk actor pid
     , incidentsList = apiIncidentsList pid
     , incidentGet = apiIncidentGet pid
-    , auditEventsList = \source actorM before limit -> Projects.projectActivity pid source actorM before (maybe 100 (max 1 . min 500) limit)
+    , auditEventsList = \source actorM before limit -> do
+        let role = case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
+        visible <- Investigations.visibleConversationIds pid role $ maybe Investigations.ProjectViewer Investigations.MemberViewer (principalUser actor)
+        Projects.projectActivity pid visible source actorM before (maybe 100 (max 1 . min 500) limit)
     , -- Teams + Members
       teamsList = apiTeamsList pid
     , teamGet = apiTeamGet pid
@@ -825,6 +830,7 @@ toApiKeySummary k =
     , keyPrefix = T.take 12 k.keyPrefix
     , active = k.active
     , createdAt = k.createdAt
+    , scope = k.keyScope
     }
 
 
@@ -840,8 +846,8 @@ apiKeyCreate :: Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
 apiKeyCreate pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
-  let encryptedKeyB64 = ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
-  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title encryptedKeyB64
+  encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
+  k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
@@ -937,16 +943,17 @@ apiIngestionKey :: ApiPrincipal -> ATBaseCtx (Headers '[Header "Cache-Control" T
 apiIngestionKey = \case
   DemoReader _ -> refuse AuthenticationRequired
   Viewer _ -> refuse InsufficientRole
-  -- A key already holds the project credential; what it must not hold is the admin authority
-  -- that 'principalRefusal' now refuses a key.
-  APIKey pid -> ingestionKey pid
+  -- A key already is a credential: handing it a sibling key let it outlive its own revocation.
+  APIKey _ _ -> refuse InsufficientRole
   Authenticated pid -> ingestionKey pid
   -- Settings already shows editors the project's keys.
   Editor pid -> ingestionKey pid
   where
+    -- An ingest-only key is preferred: it is what an SDK needs, and the least a leak exposes.
     ingestionKey pid = do
       whenNothingM_ (Projects.activeProjectById pid) $ refuse ProjectInactive
-      k <- maybe (refuse NoActiveIngestionKey) pure . find (\key -> key.active && isNothing key.deletedAt) =<< ProjectApiKeys.projectApiKeysByProjectId pid
+      keys <- ProjectApiKeys.projectApiKeysByProjectId pid
+      k <- maybe (refuse NoActiveIngestionKey) pure $ viaNonEmpty head $ sortOn ((/= ScopeIngest) . (.keyScope)) [key | key <- keys, key.active, isNothing key.deletedAt, key.keyScope /= ScopeRead]
       pure $ addHeader ("no-store" :: Text) (Wire.IngestionKey k.keyPrefix)
 
 

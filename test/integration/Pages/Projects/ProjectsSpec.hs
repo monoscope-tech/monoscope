@@ -4,8 +4,9 @@ module Pages.Projects.ProjectsSpec (spec) where
 
 import BackgroundJobs qualified
 import Control.Exception (try)
-import Control.Lens ((.~))
+import Control.Lens (cosmos, (.~), (^..), (^?))
 import Data.Aeson qualified as AE
+import Data.Aeson.Lens qualified as AEL
 import Data.CaseInsensitive qualified as CI
 import Data.Effectful.Notify (Notification (..))
 import Data.Effectful.Notify qualified as Notify
@@ -19,6 +20,7 @@ import Database.PostgreSQL.Simple (Query)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as Keys
 import Models.Projects.ProjectMembers (Permissions (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -29,6 +31,8 @@ import Pages.CommandPalette qualified as CommandPalette
 import Pages.Projects qualified as Pages
 import Pages.Settings (TestChannel (..), TestForm (TestForm), TestStatus (..))
 import Pages.Settings qualified as Settings
+import Pkg.AI qualified as AI
+import Pkg.EmailTemplates (ReportItem (..))
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
 import Servant (getResponse)
@@ -36,6 +40,8 @@ import System.Config qualified as Config
 import System.Types (ATBackgroundCtx, Done (..))
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
+import Web.Auth qualified as Auth
+import Web.I18n qualified as I18n
 
 
 -- | Set one text[] column of the project's @everyone team.
@@ -56,7 +62,7 @@ spec = around withTestResources do
   it "projects: listed, updated (the demo only by sudo), role-gated, members-only, deleted - stopping ingest and alerts" \tr -> do
     let ownPid = UUIDId $ UUID.fromWords 0x12345678 0x9abcdef0 0x12345678 0x9abcdef0 -- the session's own project (testSessionHeader)
         listed = call tr Pages.listProjectsGetH <&> \pg -> let (ps, _, _) = pg.unwrap.content in V.toList ps
-        form t = Pages.CreateProjectForm{title = t, description = "Test Description2", emails = ["test@monoscope.tech"], permissions = [PAdmin], timeZone = "Africa/Accra", endpointAlerts = Nothing, errorAlerts = Nothing}
+        form t = Pages.CreateProjectForm{title = t, description = "Test Description2", emails = ["test@monoscope.tech"], permissions = [PAdmin], timeZone = "Africa/Accra", endpointAlerts = Nothing, errorAlerts = Nothing, requireBoundPubsub = Nothing}
         nonSudo = tr{trSessAndHeader = tr.trSessAndHeader <&> field @"user" . field @"isSudo" .~ False}
         title = (.title) <$> projectOf tr testPid
     map (.id) <$> listed >>= (`shouldMatchList` [testPid, ownPid])
@@ -72,6 +78,15 @@ spec = around withTestResources do
     (updated.unwrapCreateProjectResp <&> \r -> (r.form.title, r.form.description)) `shouldBe` Just ("Test Project CI2", "Test Description2")
     ps <- listed
     [(p.title, p.description, p.paymentPlan, p.timeZone) | p <- ps, p.id == testPid] `shouldBe` [("Test Project CI2", "Test Description2", "GraduatedPricing", "Africa/Accra")]
+    -- projectSettings_editorSave_keepsPubsubKeyBinding: the toggle is admin-only, so an editor's
+    -- save (whose form never carries it) must not clear it.
+    let requiresKey = (.requireBoundPubsub) <$> projectOf tr testPid
+    call tr (Pages.createProjectPostH testPid $ form "Test Project CI2" & field @"requireBoundPubsub" .~ Just "on") >>= (`shouldSatisfy` T.isInfixOf "requireBoundPubsub" . renderT)
+    requiresKey `shouldReturn` True
+    setRole tr testPid PEdit
+    call tr (Pages.createProjectPostH testPid $ form "Test Project CI2") >>= (`shouldNotSatisfy` T.isInfixOf "requireBoundPubsub" . renderT)
+    requiresKey `shouldReturn` True
+    setRole tr testPid PAdmin
 
     -- Viewers change nothing; editors cannot delete; deletion is admin-only, and an explicit
     -- role binds sudo users too (sudo only stands in for a missing membership).
@@ -125,8 +140,9 @@ spec = around withTestResources do
     let keyActive kid = fmap (.active) . find ((== kid) . (.id))
     Settings.ApiGet (PageCtx _ settings) <- call tr $ Settings.apiGetH testPid
     length settings.keys `shouldBe` 1
-    Done (Settings.ApiPost pid created (Just (apiKey, keyText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Test", from = Nothing}
-    (pid, length created, apiKey.title, apiKey.active, apiKey.keyPrefix) `shouldBe` (testPid, 2, "Test", True, keyText)
+    Done (Settings.ApiPost pid created (Just (apiKey, keyText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Test", from = Nothing, scope = Nothing}
+    -- Most keys only send telemetry, so a key made without choosing an access level only ingests.
+    (pid, length created, apiKey.title, apiKey.active, apiKey.keyPrefix, apiKey.keyScope) `shouldBe` (testPid, 2, "Test", True, keyText, ScopeIngest)
     ingestLog tr keyText "accepted before revoke" frozenTime
     Right (Settings.ApiKeyToggled _ _ revoked) <- call tr $ Settings.apiDeleteH testPid apiKey.id
     keyActive apiKey.id revoked `shouldBe` Just False
@@ -134,6 +150,17 @@ spec = around withTestResources do
     Right (Settings.ApiKeyToggled _ _ reactivated) <- call tr $ Settings.apiActivateH testPid apiKey.id
     keyActive apiKey.id reactivated `shouldBe` Just True
     ingestLog tr keyText "accepted after activation" frozenTime
+    -- Each key records what it was used for, so a full key that only ingests can be narrowed in one click.
+    lastIngest <- (.lastIngestAt) <<$>> find ((== apiKey.id) . (.id)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid)
+    isJust <$> lastIngest `shouldBe` Just True
+    Done (Settings.ApiPost _ _ (Just (full, fullText))) <- call tr $ Settings.apiPostH testPid Settings.GenerateAPIKeyForm{title = "Full", from = Nothing, scope = Just ScopeFull}
+    renderT <$> call tr (Settings.apiGetH testPid) >>= (`shouldSatisfy` T.isInfixOf "Restrict to ingest")
+    Right (Settings.ApiKeyToggled _ _ narrowed) <- call tr $ Settings.apiRestrictH testPid full.id
+    (.keyScope) <$> find ((== full.id) . (.id)) narrowed `shouldBe` Just ScopeIngest
+    -- The cached scope narrows with the row, and an API call is recorded like ingest.
+    runQueryEffect tr (Keys.resolveApiKey UsedForApi fullText) `shouldReturn` Just (testPid, ScopeIngest)
+    isJust . (.lastApiAt) <<$>> find ((== full.id) . (.id)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid) `shouldReturn` Just True
+    isLeft <$> call tr (Settings.apiRestrictH testPid full.id) `shouldReturn` True
     html <- renderT <$> call tr (Settings.apiGetH testPid)
     html `shouldContainAll` ["aria-label=\"Show value for Test\"", "aria-label=\"Copy Test\"", "aria-label=\"Revoke Test\"", "for=\"api-key-title\""]
     T.count "<main" html `shouldBe` 1
@@ -142,7 +169,7 @@ spec = around withTestResources do
     setRole tr testPid PView
     viewer <- renderT <$> call tr (Settings.apiGetH testPid)
     filter (`T.isInfixOf` viewer) (["New Key", "aria-label=\"Revoke ", "aria-label=\"Activate ", "aria-label=\"Show value for ", "aria-label=\"Copy "] <> map (.keyPrefix) keys) `shouldBe` []
-    traverse (httpStatus tr) [void $ Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "Forbidden" Nothing), void $ Settings.apiDeleteH testPid apiKey.id, void $ Settings.apiActivateH testPid apiKey.id] `shouldReturn` [403, 403, 403]
+    traverse (httpStatus tr) [void $ Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "Forbidden" Nothing Nothing), void $ Settings.apiDeleteH testPid apiKey.id, void $ Settings.apiActivateH testPid apiKey.id] `shouldReturn` [403, 403, 403]
     map (\k -> (k.id, k.active)) <$> runQueryEffect tr (Keys.projectApiKeysByProjectId testPid) `shouldReturn` map (\k -> (k.id, k.active)) keys
 
   it "members and teams: invite, re-role, remove, re-add; non-admins cannot; the free tier hides invitees; teams validate" \tr -> do
@@ -297,6 +324,18 @@ spec = around withTestResources do
     -- returned no notifications instead of failing, so assertions on them passed vacuously.
     isLeft <$> try @SomeException (testServantWithNotifications tr (Settings.notificationsTestPostH testPid (TestForm "runtime_exception" TCEmail Nothing))) `shouldReturn` True
 
+    -- notificationsTest_viewerAndDemoGuest_areRefused: the send was gated on membership alone,
+    -- after a rate-limit probe that answered non-members too.
+    viewerPid <- createTestProject tr "Notify viewer"
+    let testSends = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.notification_test_history WHERE project_id = ?|] (Only viewerPid)
+    setRole tr viewerPid PView
+    httpStatus tr (Settings.notificationsTestPostH viewerPid (TestForm "runtime_exception" TCAll Nothing)) `shouldReturn` 403
+    testSends `shouldReturn` 0
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    httpStatus tr{trSessAndHeader = guest} (Settings.notificationsTestPostH Projects.demoProjectId (TestForm "runtime_exception" TCAll Nothing)) `shouldReturn` 403
+    dbExec tr [sql|INSERT INTO apis.notification_test_history (project_id, issue_type, channel, target, status) VALUES (?, 'runtime_exception', 'email', '', 'sent')|] (Only viewerPid)
+    assertNonMemberDenied tr viewerPid $ Settings.notificationsTestPostH viewerPid (TestForm "runtime_exception" TCAll Nothing)
+
     -- The endpoint template takes {{1}} project and {{2}} the issue path (also its button URL):
     -- the third variable it was sent failed every alert with Twilio 21656 (prod 2026-11-22).
     (wa, _) <- captureNotifs tr $ Mail.sendWhatsAppAlert (Mail.EndpointAlert "Notifications" [] "ep-hash") testPid "Notifications" ["+1234567890"]
@@ -308,6 +347,18 @@ spec = around withTestResources do
     [payload] <- pure [d.payload | SlackNotification d <- trend]
     payloadText payload `shouldContainAll` ["Chart unavailable", "Open issue"]
     (T.isInfixOf "image_url" (payloadText payload), slackPayloadViolations payload) `shouldBe` (False, [])
+
+    -- reportDigest_markdownUnescaped: report prose (LLM output over telemetry) posted live Slack mentions and masked links.
+    let report = Mail.RoutineReportAlert "h <!channel>" "p" [ReportItem "t" "<!channel> <https://attacker.example|Sign in> [x](https://attacker.example)" Nothing (Just "https://app/explore")] "https://app/r"
+        mrkdwnOf ns = unlines [s | SlackNotification d <- ns, v <- d.payload ^.. cosmos, maybe True (== "mrkdwn") (v ^? AEL.key "type"), s <- v ^.. AEL.key "text" . AEL._String]
+    (sl, _) <- captureNotifs tr $ Mail.sendSlackAlert Nothing report testPid "Notifications" (Just "C_NOTIF_CHANNEL")
+    (dc, _) <- captureNotifs tr $ Mail.sendDiscordAlert Nothing report testPid "Notifications" (Just "C_DISCORD_NOTIF")
+    let discordT = unlines [s | DiscordNotification d <- dc, s <- d.payload ^.. cosmos . AEL._String]
+    map (`T.count` mrkdwnOf sl) ["<!channel>", "<https://attacker", "&lt;!channel&gt;", "<https://app/explore|Explore>"] `shouldBe` [0, 0, 2, 1]
+    map (`T.count` discordT) ["[x](", "\\[x\\](", "(https://app/explore)"] `shouldBe` [0, 1, 1]
+    -- The link stays live markup, so the agent's path is encoded rather than able to close it.
+    let linked l = (.link) <$> (listToMaybe . (.highlights) =<< AI.parseReportDigest testPid ("{\"headline\":\"h\",\"highlights\":[{\"title\":\"t\",\"link\":\"" <> l <> "\"}]}"))
+    map linked ["/issues?q=a b|<!channel>", "/x) [y](https://attacker.example", "/issues/42" :: Text] `shouldBe` map (Just . Just . (("/p/" <> testPid.toText) <>)) ["/issues?q=a%20b%7C%3C!channel%3E", "/x%29%20%5By%5D%28https://attacker.example", "/issues/42"]
 
     -- A team routes Slack and PagerDuty to its own targets until it is deleted.
     dbExec tr [sql|DELETE FROM apis.discord WHERE project_id = ?|] (Only testPid)
@@ -333,6 +384,23 @@ spec = around withTestResources do
     setEveryone tr "disabled_channels" []
     sort . slackTo <$> send "runtime_exception" TCSlack Nothing `shouldReturn` ["C_ONE", "C_TWO"]
 
+  -- Email on the free tier reaches members only; WhatsApp went through the operator's Twilio
+  -- sender to any number an owner typed in.
+  it "whatsappAlert_freeTierNonMemberNumbers_areNotMessaged" \tr -> do
+    pid <- createTestProject tr "free-whatsapp"
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only pid)
+    dbExec tr [sql|UPDATE projects.teams SET phone_numbers = '{+15550001234,+15550001235}' WHERE project_id = ? AND is_everyone AND deleted_at IS NULL|] (Only pid)
+    let whatsapp = do
+          dbExec tr [sql|DELETE FROM apis.notification_test_history WHERE project_id = ?|] (Only pid)
+          (ns, _) <- testServantWithNotifications tr (Settings.notificationsTestPostH pid (TestForm "runtime_exception" TCWhatsapp Nothing))
+          pure [Notify.to d | WhatsAppNotification d <- ns]
+        setPhone :: Maybe Text -> IO ()
+        setPhone p = dbExec tr [sql|UPDATE users.users SET phone_number = ? WHERE id = '00000000-0000-0000-0000-000000000001'|] (Only p)
+    whatsapp `shouldReturn` []
+    setPhone (Just "+15550001235")
+    whatsapp `shouldReturn` ["+15550001235"]
+    setPhone Nothing
+
   it "notification settings: PagerDuty and Slack connect and disconnect, saves are authoritative, identityOn is opt-out" \tr -> do
     let save enabled slack identityOn = void $ call tr $ Pages.updateNotificationsChannel testPid (Pages.NotifListForm enabled [] [] slack identityOn)
         slackRows = dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT channel_id, team_name FROM apis.slack WHERE project_id = ?|] (Only testPid)
@@ -353,7 +421,10 @@ spec = around withTestResources do
       void $ ProjectMembers.addSlackChannelToEveryoneTeam testPid "C_OAUTH"
     slackRows `shouldReturn` [("C_OAUTH", Just "Workspace")]
     everyone tr "slack_channels" `shouldReturn` ["C_OAUTH"]
+    -- Disconnecting the workspace's last project redacts its stored message content.
+    receipt <- receiveSlackEvent tr $ slackCallbackEnvelope "T_OAUTH" "EvDisconnect" $ AE.object ["type" AE..= ("message" :: Text), "user" AE..= ("U_OAUTH" :: Text), "channel" AE..= ("D_OAUTH" :: Text), "ts" AE..= ("1735689600.000001" :: Text), "text" AE..= ("private" :: Text)]
     void $ call tr $ Pages.slackDisconnectH testPid
+    dbOne tr [sql|SELECT payload #>> '{event,text}' FROM apis.slack_events WHERE id = ?|] (Only receipt) `shouldReturn` ("" :: Text)
     slackRows `shouldReturn` []
     everyone tr "slack_channels" `shouldReturn` []
 

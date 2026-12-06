@@ -1,8 +1,8 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
-import Data.Effectful.AgentWorkspace (AllocationReceipt, TestArtifact (..), allocationAttempt, allocationId)
+import Data.Effectful.AgentWorkspace (AllocationReceipt, TestArtifact (..), VmShape, allocationAttempt, allocationId)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -45,6 +45,7 @@ data Request run = Request
   , provider :: Text
   , model :: Model
   , thinkingLevel :: ThinkingLevel
+  , shape :: VmShape
   }
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON)
@@ -138,7 +139,8 @@ data ProofMedia = ProofMedia {side :: RevisionSide, revision :: Text, exitCode :
 
 
 -- | How far a proof's setup got, in order: a repository keeps the setup that got furthest.
-data SetupStage = SetupFailed | SetupRan | AppAnswers | SessionsReady
+-- 'BrowserReady' is the host's: logins worked and a browser recording on the head passed.
+data SetupStage = SetupFailed | SetupRan | AppAnswers | SessionsReady | BrowserReady
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 
@@ -152,6 +154,31 @@ data SetupReach = SetupReach {stage :: SetupStage, seconds :: Int, roles :: [Tex
 data ProofProgress = Planned (NonEmpty Text) | Started (NonEmpty Text) | Recorded (NonEmpty Text) Text | Unproved (NonEmpty Text)
 
 
+-- | Who owns a proof's outcome. 'Ours': Monoscope's environment could not run the command on either side
+-- (setup failed, app unreachable, login rejected, browser did not launch, out of memory, timed out), so it
+-- never counts against the pull request. 'AgentError': the reviewer's own script was wrong. 'PullRequest':
+-- the command ran, and its result grades the change.
+data ProofFault = Ours | AgentError | PullRequest
+  deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ProofFault
+
+
+-- | A proof's owner from each side's check status and whether its environment failed (its setup, or the
+-- proof kit's @monoscope-environment-failed@ marker: no browser, app unreachable, login rejected). A side
+-- whose environment failed while the other's ran means the pull request broke startup or login: the PR's.
+--
+-- >>> map proofFault [[(Passed, False), (Failed, False)], [(Failed, True), (Failed, True)], [(Passed, False), (Failed, True)]]
+-- [PullRequest,Ours,PullRequest]
+-- >>> map proofFault [[(OutOfMemory, False), (Passed, False)], [(Invalidated, False), (Passed, False)], [(Blocked, False), (Blocked, False)]]
+-- [Ours,AgentError,AgentError]
+proofFault :: [(CheckStatus, Bool)] -> ProofFault
+proofFault sides
+  | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst) sides = Ours
+  | any ((`elem` [Blocked, Invalidated]) . fst) sides = AgentError
+  | all snd sides = Ours
+  | otherwise = PullRequest
+
+
 -- | What one record_proof ran, so the next review of the pull request can replay it.
 data ProofScript = ProofScript {claim :: Text, command :: Text, setup :: Maybe Text}
   deriving stock (Generic, Show)
@@ -160,14 +187,15 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, setup :: Maybe T
 
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
-data ProofHooks m = ProofHooks {save :: ProofScript -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m ()}
+-- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
+data ProofHooks m = ProofHooks {save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 
 hoistHooks :: (forall a. m a -> n a) -> ProofHooks m -> ProofHooks n
-hoistHooks to hooks = ProofHooks{save = \script -> to . hooks.save script, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup}
+hoistHooks to hooks = ProofHooks{save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
 
 
-data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | Cancelled | CleanupFailed
+data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | Cancelled | CleanupFailed
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" CheckStatus
 

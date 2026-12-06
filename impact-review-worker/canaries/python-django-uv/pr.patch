@@ -1,0 +1,12 @@
+diff --git a/canary/urls.py b/canary/urls.py
+--- a/canary/urls.py
++++ b/canary/urls.py
+@@ -9,7 +9,7 @@
+     session = Session.objects.filter(id=request.COOKIES.get("sid", "")).first()
+     if not session:
+         return redirect("/login")
+-    return HttpResponse(f'<title>Canary</title><main style="width:600px"><h1>Orders</h1><p>Signed in as {session.name}</p></main>')
++    return HttpResponse(f'<title>Canary</title><main style="width:600px"><h1>Recent orders</h1><p>Signed in as {session.name}</p></main>')
+ 
+ 
+ urlpatterns = [

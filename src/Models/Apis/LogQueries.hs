@@ -71,12 +71,13 @@ import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Ids qualified as Projects
+import Models.Projects.Projects (demoProjectId)
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.DeriveUtils (DB, WrappedEnumSC (..), WrappedEnumShow (..), rawSql)
 import Pkg.Drain qualified as Drain
 import Pkg.Parser hiding (scopedWhere)
 import Pkg.Parser.Expr (flattenedOtelAttributes, isErrorSql, transformFlattenedAttribute)
-import Pkg.Parser.Stats (Section, Sources (..))
+import Pkg.Parser.Stats (Section (TakeCommand), Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
@@ -266,15 +267,12 @@ tenantTables :: [Text]
 tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.endpoint_dependency_edges", "apis.error_hourly_stats", "apis.log_pattern_hourly_stats", "apis.prometheus_scrape_configs", "apis.check_results", "projects.replay_sessions"]
 
 
-data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComment
-
-
 -- | Scope a user statement to its project at every tenant table it reads: a CTE filtering the
 -- table by @project_id@ goes ahead of the statement's own (spliced into its WITH, so its
 -- ORDER BY still holds). A bare name is shadowed by a CTE of the same name, which both
 -- Postgres and DataFusion resolve ahead of the table, in subqueries too; a qualified name is
 -- renamed to its CTE. String literals are left alone and comments are dropped, so neither
--- can hide a name. Refused rather than run: WITH RECURSIVE, names with three or more parts, any other schema-qualified name (a prefix
+-- can hide a name; a literal where a table name goes is refused. Refused rather than run: WITH RECURSIVE, names with three or more parts, any other schema-qualified name (a prefix
 -- reaches past the shadow) and public tables that are not tenant data. On Postgres the CTE is
 -- NOT MATERIALIZED: one read twice would otherwise be materialized as a full-project scan
 -- instead of inlining the statement's own time filter into each read.
@@ -303,9 +301,31 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 -- >>> isRight (scopeUserSql False pid "SELECT 'it''s; fine' AS e FROM otel_metrics;")
 -- True
 --
+-- sqlScope_stringLiteralTableName_isRefused: DataFusion reads a quoted string wherever a name goes,
+-- so @FROM 'otel_logs_and_spans'@ read the table past its shadow. A literal anywhere else is a value.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 FROM 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics JOIN ('otel_logs_and_spans') ON TRUE", "SELECT 1 FROM public.'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 2 FROM 'otel_metrics') s"] :: [Text])
+-- [True,True,True,True,True]
+-- >>> map (isRight . scopeUserSql False pid) (["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)"] :: [Text])
+-- [True,True,True]
+--
+-- A quoted keyword, or one after AS, is an alias and keeps the FROM list open; VALUES is a
+-- clause only straight after a parenthesis:
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT 1 FROM otel_metrics \"where\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics \"select\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, otel_logs_and_spans \"Group\", 'otel_metrics'", "SELECT 1 FROM otel_metrics AS where, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics values, 'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 1) \"order\" JOIN otel_metrics ON TRUE, 'otel_logs_and_spans'"] :: [Text])
+-- [True,True,True,True,True,True]
+-- >>> map (isRight . scopeUserSql False pid) (["SELECT \"where\".name, 'x' FROM otel_metrics \"where\" WHERE \"where\".name = 'y' ORDER BY 1", "SELECT \"order\", 'a' FROM otel_metrics GROUP BY 1, 2"] :: [Text])
+-- [True,True]
+--
 -- Sleeping only holds a connection every tenant shares.
 --
 -- >>> isLeft (scopeUserSql False pid "SELECT 1 FROM pg_sleep(600)")
+-- True
+--
+-- evalFunction_refused: the schema ships @eval(text)@, which runs its argument as SQL, so any table
+-- named inside that literal was read unscoped.
+--
+-- >>> isLeft (scopeUserSql True pid "SELECT eval('select count(*)::int from apis.endpoints') FROM otel_metrics")
 -- True
 --
 -- Postgres nests block comments, so one holding @/*@ ran on past where this lexer ended it, and a
@@ -317,6 +337,12 @@ data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlNestedComme
 -- [True,True,True,True,True,True,True,True,True,True,True,True,True,True,True,True]
 -- >>> isRight (scopeUserSql False pid "SELECT set_name, add_count, ts_start FROM otel_metrics /* a */")
 -- True
+--
+-- TimeFusion's own catalog and functions serve every tenant: its stats name other projects,
+-- and its profiler switch is process-wide.
+--
+-- >>> map (isLeft . scopeUserSql False pid) (["SELECT * FROM timefusion_stats", "SELECT timefusion_heap_profile(true)"] :: [Text])
+-- [True,True]
 --
 -- A TimeFusion raw query goes to the simple protocol unwrapped, so a bare admin verb would
 -- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
@@ -338,9 +364,11 @@ scopeUserSql postgres pid sql = do
       names = [ps | SqlName ps _ <- toks]
       singleNames = [n | SqlName [n] _ <- toks]
   Relude.when (any isSemicolon toks) $ Left "Only one statement is allowed"
-  Relude.when (any (\case SqlNestedComment -> True; _ -> False) toks) $ Left "Nested comments are not supported"
+  Relude.when (any (\case SqlComment nested _ -> nested; _ -> False) toks) $ Left "Nested comments are not supported"
   Relude.when (or $ zipWith unlexable toks (drop 1 toks)) $ Left "E'', U&'' and dollar-quoted strings are not supported"
   Relude.when (["with", "recursive"] `elem` zipWith (<>) names (drop 1 names)) $ Left "Recursive queries are not supported"
+  let code = filter (not . blank) toks
+  Relude.when (literalTable (one (False, False)) Nothing $ zip (zipWith keyword (Nothing : map Just code) code) code) $ Left "A table name cannot be a string literal"
   -- Read-only: must lead with SELECT/WITH (so a bare admin verb or DDL on the unwrapped
   -- TimeFusion simple-protocol path is refused), and no data-modifying verb anywhere (catches
   -- WITH x AS (…) DELETE and SELECT … INTO). Leading-only rejection keeps GROUP BY ROLLUP legal.
@@ -352,7 +380,7 @@ scopeUserSql postgres pid sql = do
       render = foldMap \case
         SqlLit l -> l
         SqlOther c -> one c
-        SqlNestedComment -> " "
+        SqlComment{} -> " "
         SqlName ps raw -> let t = T.intercalate "." ps in if length ps > 1 && t `elem` tenantTables then alias t else raw
       (lead, rest) = break isName toks
       isName = \case SqlName{} -> True; _ -> False
@@ -364,59 +392,47 @@ scopeUserSql postgres pid sql = do
       | otherwise -> "WITH " <> ctes <> " " <> render toks
   where
     isSemicolon = \case SqlOther ';' -> True; _ -> False
-    dropTrailingSemicolon ts = case dropWhile (\case SqlOther c -> isSpace c; _ -> False) (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
+    dropTrailingSemicolon ts = case dropWhile blank (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
     unlexable a b = case (a, b) of
       (SqlName ["e"] _, SqlLit _) -> True
       (SqlName ["u"] _, SqlOther '&') -> True
       (SqlOther '$', _) -> True
       _ -> False
+    bare = \case SqlName [k] raw | T.all (/= '"') raw -> Just k; _ -> Nothing
+    -- A quoted word, or any word straight after AS, is a name: as a keyword, the alias in
+    -- @FROM t "where", 'x'@ ended the FROM list and let @'x'@ through as a value.
+    keyword prev t = bare t <* guard ((bare =<< prev) /= Just "as")
+    -- Scopes nest by parenthesis as (opened by a SELECT, inside a FROM list).
+    literalTable scopes@((query, inFrom) :| outer) prev = \case
+      [] -> False
+      t@(k, tok) : rest ->
+        let lead = case prev of
+              Just (Just p, _) -> (p == "from" && query) || p `elem` ["join", "lateral", "only", "table"]
+              Just (_, SqlOther c) -> c == '.' || (c `elem` [',', '('] && inFrom)
+              _ -> False
+            next s = literalTable s (Just t) rest
+         in case (k, tok) of
+              (_, SqlLit _) -> lead || next scopes
+              (_, SqlOther '(') -> next ((False, lead) :| toList scopes)
+              (_, SqlOther ')') -> next (fromMaybe scopes (nonEmpty outer))
+              (Just "select", _) -> next ((True, False) :| outer)
+              (Just w, _)
+                | w `elem` ["from", "join"] -> next ((query, query || w == "join") :| outer)
+                | w `elem` ["where", "group", "having", "order", "limit", "offset", "window", "union", "intersect", "except", "qualify", "fetch"] -> next ((query, False) :| outer)
+                -- VALUES is no reserved word, so elsewhere it can be a table alias.
+                | w == "values", Just (_, SqlOther '(') <- prev -> next ((query, False) :| outer)
+              _ -> next scopes
     alias t = bool t ("tenant_" <> T.replace "." "_" t) ("." `T.isInfixOf` t)
     schemas = ["apis", "monitors", "projects", "telemetry", "tests", "users", "public", "information_schema"]
     disallowed = \case
       [n] ->
         n
-          `elem` ["background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
+          `elem` ["eval", "background_jobs", "background_jobs_long", "otel_metrics_meta", "query_cache", "rum_panel_cache", "schema_migrations", "current_setting", "set_config", "connectby", "ts_stat", "ts_rewrite", "drop_chunks", "compress_chunk", "decompress_chunk", "alter_job", "delete_job", "run_job", "add_job", "add_dimension", "create_hypertable", "move_chunk", "reorder_chunk", "refresh_continuous_aggregate", "set_chunk_time_interval", "set_integer_now_func", "set_number_partitions", "set_adaptive_chunking"]
           || ("otel_" `T.isPrefixOf` n && n `notElem` tenantTables)
-          || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb"]
+          || any (`T.isPrefixOf` n) ["pg_", "lo_", "dblink", "query_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml", "crosstab", "timescaledb_", "_timescaledb", "timefusion_"]
           || (any (`T.isPrefixOf` n) ["add_", "remove_"] && "_policy" `T.isSuffixOf` n)
-      [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb"]) && (q <> "." <> n) `notElem` tenantTables
+      [q, n] -> (q `elem` schemas || any (`T.isPrefixOf` q) ["pg_", "_timescaledb", "timescaledb", "timefusion"]) && (q <> "." <> n) `notElem` tenantTables
       _ -> True
-
-
--- | Split SQL into string literals, (possibly dotted, possibly quoted) names lowercased, and
--- every other character, so rewriting never touches a literal. Comments become a space.
-tokenizeSql :: Text -> [SqlTok]
-tokenizeSql t = case T.uncons t of
-  Nothing -> []
-  Just ('\'', _) -> let (lit, rest) = quoted '\'' t in SqlLit lit : tokenizeSql rest
-  _ | Just rest <- T.stripPrefix "--" t -> SqlOther ' ' : tokenizeSql (T.dropWhile (/= '\n') rest)
-  _ | Just rest <- T.stripPrefix "/*" t, (body, end) <- T.breakOn "*/" rest -> bool (SqlOther ' ') SqlNestedComment ("/*" `T.isInfixOf` body) : tokenizeSql (T.drop 2 end)
-  Just (c, rest)
-    | c == '"' || isAlpha c || c == '_' -> let (ps, rest') = dotted t in SqlName ps (T.take (T.length t - T.length rest') t) : tokenizeSql rest'
-    | otherwise -> SqlOther c : tokenizeSql rest
-  where
-    quoted q s = let rest = closeAt q (T.drop 1 s) in (T.take (T.length s - T.length rest) s, rest)
-    closeAt q s = case T.break (== q) s of
-      (_, r)
-        | T.null r -> ""
-        | T.replicate 2 (one q) `T.isPrefixOf` r -> closeAt q (T.drop 2 r)
-        | otherwise -> T.drop 1 r
-    part s = case T.uncons s of
-      Just ('"', _) -> let (lit, r) = quoted '"' s in Just (T.toLower $ T.dropEnd 1 $ T.drop 1 lit, r)
-      Just (c, _) | isAlpha c || c == '_' -> let (p, r) = T.span (\x -> isAlphaNum x || x `elem` ['_', '$']) s in Just (T.toLower p, r)
-      _ -> Nothing
-    dotted s = case part s of
-      Nothing -> ([], s)
-      Just (p, r) -> case T.stripPrefix "." (gap r) of
-        Just afterDot | Just _ <- part (gap afterDot) -> first (p :) (dotted (gap afterDot))
-        _ -> ([p], r)
-    -- What SQL treats as whitespace around a dot: spaces and comments alike.
-    gap s
-      | Just c <- T.stripPrefix "--" s' = gap (T.dropWhile (/= '\n') c)
-      | Just c <- T.stripPrefix "/*" s', (body, end) <- T.breakOn "*/" c, not ("/*" `T.isInfixOf` body) = gap (T.drop 2 end)
-      | otherwise = s'
-      where
-        s' = T.stripStart s
 
 
 -- | Each query path projects a single jsonb-array column per row (via
@@ -426,10 +442,25 @@ jsonArrayRows :: [AE.Value] -> V.Vector (V.Vector AE.Value)
 jsonArrayRows rows = V.fromList [arr | AE.Array arr <- rows]
 
 
--- | Check that query contains a project_id filter with the correct project ID
--- This validates that the query has been properly prepared with the project_id substituted
+-- | Whether the statement's own code compares @project_id@ with this project's id.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> import Pkg.DeriveUtils (UUIDId (..))
+-- >>> let pid = UUIDId UUID.nil; nil = "'00000000-0000-0000-0000-000000000000'"
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t WHERE project_id=" <> nil, "SELECT 1 FROM t e WHERE e.project_id = " <> nil <> " AND x"]
+-- [True,True]
+--
+-- projectIdFilter_inLiteralOrComment_doesNotCount: a substring check counted the id wherever the
+-- text held it, in a comment or a quoted column name too.
+--
+-- >>> map (`hasProjectIdFilter` pid) ["SELECT 1 FROM t -- project_id=" <> nil, "SELECT 1 AS \"project_id=" <> nil <> "\" FROM t", "SELECT 'project_id = ''00000000-0000-0000-0000-000000000000''' FROM t"]
+-- [False,False,False]
 hasProjectIdFilter :: Text -> Projects.ProjectId -> Bool
-hasProjectIdFilter query pid = any (`T.isInfixOf` query) ["project_id='" <> pid.toText <> "'", "project_id = '" <> pid.toText <> "'"]
+hasProjectIdFilter query pid = any isFilter $ tails $ filter (not . blank) $ tokenizeSql query
+  where
+    isFilter = \case
+      SqlName ps _ : SqlOther '=' : SqlLit l : _ -> viaNonEmpty last ps == Just "project_id" && l == "'" <> pid.toText <> "'"
+      _ -> False
 
 
 -- | Validate SQL query: must be a SELECT and must not contain any statement
@@ -444,8 +475,10 @@ validateSqlQuery query = "select" `T.isInfixOf` q && not (any (`T.isInfixOf` q) 
 selectLogTable :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> [Section] -> Text -> Maybe PageCursor -> (Maybe UTCTime, Maybe UTCTime) -> [Text] -> Maybe Sources -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es (Either Text (V.Vector (V.Vector AE.Value), [Text], Int))
 selectLogTable pid typedAST queryText cursorM dateRange projectedColsByUser source targetSpansM environment service = do
   now <- Time.currentTime
-  Cohorts.resolve pid now typedAST >>= fmap join . traverse \queryAST -> do
-    let scope = mkScopedQuery pid dateRange environment service
+  Cohorts.resolve pid now typedAST >>= fmap join . traverse \resolved -> do
+    -- The public demo, read anonymously, returns at most a page whatever its KQL asks for.
+    let queryAST = if pid == demoProjectId then resolved <> [TakeCommand $ foldr min defaultQueryLimit [n | TakeCommand n <- resolved]] else resolved
+        scope = mkScopedQuery pid dateRange environment service
         cfg = (applyScopedQuery scope $ defSqlQueryCfg pid now source targetSpansM){cursorM, projectedColsByUser}
         (q, queryComponents) = queryASTToComponents cfg queryAST
         canonicalOrder = case cursorM of Just (PageCursor PageNewer _) -> V.reverse; _ -> identity

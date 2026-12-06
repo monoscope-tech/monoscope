@@ -6,6 +6,8 @@ module Web.Auth (
   AuthPage (..),
   AuthMode (..),
   authCallbackH,
+  oauthStateCookie,
+  oauthStateMatches,
   setLanguageH,
   sessionByID,
   AuthChallenge (..),
@@ -13,7 +15,7 @@ module Web.Auth (
   authHandler,
   apiKeyAuthHandler,
   ApiKeyAuthContext,
-  resolveApiKeyProject,
+  resolveApiPrincipal,
   APItoolkitAuthContext,
   authorizeUserAndPersist,
   demoGuestSessionId,
@@ -30,13 +32,15 @@ module Web.Auth (
   deviceCodeH,
   deviceTokenH,
   deviceApproveH,
+  deviceLogoutH,
+  DeviceCodeForm (..),
 ) where
 
 import Control.Error (note)
 import Control.Lens qualified as L
 import Control.Monad.Except qualified as T
 import Data.Aeson qualified as AE
-import Data.Aeson.Lens (key, _Bool, _String)
+import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (ToJSON)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString qualified as BS
@@ -49,7 +53,7 @@ import Data.Effectful.Wreq qualified as W
 import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi qualified as UUIDQ
 import Data.Vector qualified as V
@@ -71,6 +75,7 @@ import Log (Logger)
 import Lucid (Html, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
+import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
@@ -96,6 +101,7 @@ import System.Types (ATAuthCtx, ATBaseCtx, ApiPrincipal (..), DB, RespHeaders, a
 import Utils (constEqText, escapedQueryPartial, faSprite_, hostPath, nonEmptyT, toUriStr)
 import Web.ApiTypes (ApiError (..), refusal)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
+import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -312,13 +318,23 @@ demoGuestSession =
 type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 
 
-resolveApiKeyProject :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe Projects.ProjectId)
-resolveApiKeyProject bearerToken pidM =
-  runMaybeT $ MaybeT (ProjectApiKeys.getProjectIdByApiKey token) <|> do
+-- | The principal behind a bearer: an API key with its scope, or a session token with its
+-- member's role, read from the one session row that proved it (a second read could miss a
+-- session deleted in between and fall back to a full key).
+resolveApiPrincipal :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe ApiPrincipal)
+resolveApiPrincipal bearerToken pidM =
+  -- A session id is never a key; trying it as one would count every CLI request as a malformed key.
+  runMaybeT $ (guard (isNothing $ UUID.fromText token) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
     sess <- MaybeT $ Projects.getPersistentSession sessId
-    pid <$ guard (V.any ((== pid) . (.id)) sess.projects.getProjects)
+    -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
+    guard $ not $ Projects.isDemoGuest sess.user.getUser
+    guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
+    fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
+      ProjectMembers.PAdmin -> Authenticated pid
+      ProjectMembers.PEdit -> Editor pid
+      ProjectMembers.PView -> Viewer pid
   where
     token = stripBearer bearerToken
 
@@ -335,31 +351,21 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
           & EHasql.runHasqlPool env.hasqlPool
           & Effectful.Reader.Static.runReader env
           & runEff
-  authed <- join <$> traverse (runEffs . (`resolveApiKeyProject` mbHeaderPid)) mbAuth
-  let member pid =
-        runEffs do
-          role <- sessionBearerRole (fromMaybe "" mbAuth) pid
-          pure $ case role of
-            Just r | r < ProjectMembers.PEdit -> Viewer pid
-            Just r | r < ProjectMembers.PAdmin -> Editor pid
-            Just _ -> Authenticated pid
-            -- No session row behind this bearer, so it is an API key: a project credential,
-            -- not an administrator.
-            Nothing -> APIKey pid
+  authed <- join <$> traverse (runEffs . (`resolveApiPrincipal` mbHeaderPid)) mbAuth
   principal <- case (mbHeaderPid, authed) of
     -- Demo project: world-readable, mirrors the web UI bypass in `sessionByID`.
-    (Just pid, _) | pid == Projects.demoProjectId, authed /= Just pid -> pure $ DemoReader pid
-    (_, Just pid) -> member pid
-    _ -> T.throwError $ refusal $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
+    (Just pid, _) | pid == Projects.demoProjectId, ((.projectId) <$> authed) /= Just pid -> pure $ DemoReader pid
+    (_, Just resolved) -> pure resolved
+    -- A lapsed login session says why and how to recover; anything else stays generic.
+    _ ->
+      T.throwError . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
+        Nothing -> pure $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
+        Just sid ->
+          runEffs (Projects.sessionLapse $ Projects.PersistentSessionId sid) <&> \case
+            Nothing -> InvalidCredentials
+            Just Projects.SessionIdle -> SessionExpired
+            Just Projects.SessionUserInactive -> AccountDeactivated
   maybe (pure principal) (T.throwError . refusal) (principalRefusal principal req)
-
-
--- | The role behind a session-token bearer on @pid@; 'Nothing' for an API key.
-sessionBearerRole :: DB es => Text -> Projects.ProjectId -> Eff es (Maybe ProjectMembers.Permissions)
-sessionBearerRole bearer pid = runMaybeT do
-  sid <- hoistMaybe $ UUID.fromText $ stripBearer bearer
-  sess <- MaybeT $ Projects.getPersistentSession $ Projects.PersistentSessionId sid
-  fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId)
 
 
 -- | Why @principal@ may not make this request, if it may not. A session token carries its
@@ -378,17 +384,31 @@ sessionBearerRole bearer pid = runMaybeT do
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Nothing]
 -- >>> map (principalRefusal (Viewer Projects.demoProjectId)) [req "GET" "/api/v1/api_keys", req "GET" "/api_keys/x", req "GET" "/api/v1/events", req "GET" "/api_keys/", req "GET" "/api/v1/api%5Fkeys"]
 -- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole,Just InsufficientRole]
--- >>> map (principalRefusal (APIKey Projects.demoProjectId)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "PATCH" "/api/v1/members/self", req "POST" "/api/v1/api_keys", req "GET" "/api/v1/api_keys"]
--- [Nothing,Nothing,Nothing,Just InsufficientRole,Just InsufficientRole,Nothing]
+--
+-- A 'ScopeFull' key writes but never reads keys: a legacy token is one deployment-wide keystream
+-- XOR its key id, so a listed id is that key's token. 'ScopeRead' may only read (like a viewer, so
+-- it also cannot enumerate keys); 'ScopeIngest' may only POST session-replay to @rrweb@ — a
+-- browser-published SDK key that leaks can neither read telemetry nor write anything else.
+-- (Telemetry ingest — OTLP @\/v1\/traces@ etc. — is a separate route that never reaches here.)
+--
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeFull)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/api_keys", req "GET" "/api/v1/api_keys"]
+-- [Nothing,Nothing,Nothing,Nothing,Just InsufficientRole,Just InsufficientRole]
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeRead)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/monitors", req "POST" "/api/v1/rrweb", req "GET" "/api/v1/api_keys"]
+-- [Nothing,Nothing,Just InsufficientRole,Just InsufficientRole,Just InsufficientRole]
+-- >>> map (principalRefusal (APIKey Projects.demoProjectId ScopeIngest)) [req "GET" "/api/v1/events", req "POST" "/api/v1/events/query", req "POST" "/api/v1/rrweb", req "POST" "/api/v1/monitors"]
+-- [Just InsufficientRole,Just InsufficientRole,Nothing,Just InsufficientRole]
 principalRefusal :: ApiPrincipal -> Request -> Maybe ApiError
 principalRefusal principal req = case principal of
   Authenticated _ -> Nothing
-  APIKey _ -> InsufficientRole <$ guard (write && any (`elem` ["members", "api_keys", "teams", "project"]) target)
-  Editor _ -> InsufficientRole <$ guard (write && any (`elem` ["members", "api_keys", "teams", "project"]) target)
+  APIKey _ ScopeFull -> InsufficientRole <$ guard (write && adminTarget || target == Just "api_keys")
+  APIKey _ ScopeRead -> InsufficientRole <$ guard (not readOnly || target == Just "api_keys")
+  APIKey _ ScopeIngest -> InsufficientRole <$ guard (target /= Just "rrweb")
+  Editor _ -> InsufficientRole <$ guard (write && adminTarget)
   Viewer _ -> InsufficientRole <$ guard (not readOnly || target == Just "api_keys")
   DemoReader _ -> DemoReadOnly <$ guard (not readOnly || target == Just "api_keys")
   where
     target = viaNonEmpty head unprefixed
+    adminTarget = any (`elem` ["members", "api_keys", "teams", "project"]) target
     write = requestMethod req `notElem` [methodGet, methodHead]
     readOnly = not write || requestMethod req == methodPost && any (`BS.isSuffixOf` rawPathInfo req) ["/events/query", "/mcp"]
     unprefixed = case decodePathSegments (rawPathInfo req) of "api" : "v1" : rest -> rest; ps -> ps
@@ -398,11 +418,19 @@ principalRefusal principal req = case principal of
 -- token kept working after logout. The shared demo guest session is never deleted.
 logoutH :: Maybe ByteString -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
 logoutH cookieM = do
-  whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) \sid ->
-    unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
+  whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) deleteSession
   envCfg <- asks @AuthContext (.config)
   let redirectTo = envCfg.auth0Domain <> "/v2/logout?client_id=" <> envCfg.auth0ClientId <> "&returnTo=" <> envCfg.auth0LogoutRedirect
   pure $ addHeader redirectTo $ addHeader Projects.emptySessionCookie NoContent
+
+
+-- | The CLI's logout: it holds its session as a bearer, not a cookie, so 'logoutH' never saw it.
+deviceLogoutH :: Maybe Text -> ATBaseCtx NoContent
+deviceLogoutH authM = NoContent <$ whenJust (Projects.PersistentSessionId <$> (UUID.fromText . stripBearer =<< authM)) deleteSession
+
+
+deleteSession :: DB es => Projects.PersistentSessionId -> Eff es ()
+deleteSession sid = unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
 
 
 -- | A post-login or post-switch destination, kept on this site: a path, never a scheme,
@@ -446,7 +474,7 @@ loginH redirectToM screenHintM loginHintM connectionM = do
   let escapedUri = escapedQueryPartial $ envCfg.auth0Callback <> "?redirect_to=" <> toUriStr (safeRedirect redirectToM)
       hintParam name = maybe "" (\v -> "&" <> name <> "=" <> decodeUtf8 (urlEncode True $ encodeUtf8 v))
       redirectTo = envCfg.auth0Domain <> "/authorize?response_type=code&client_id=" <> envCfg.auth0ClientId <> "&redirect_uri=" <> escapedUri <> "&state=" <> stateVar <> "&scope=openid profile email" <> hintParam "screen_hint" screenHintM <> hintParam "login_hint" loginHintM <> hintParam "connection" connectionM
-  pure $ addHeader redirectTo $ addHeader emptySessionCookie $ addHeader (oauthStateCookie stateVar) NoContent
+  pure $ addHeader redirectTo $ addHeader emptySessionCookie $ addHeader (oauthStateCookie loginStateCookie stateVar) NoContent
 
 
 data AuthMode = LogIn | SignUp
@@ -554,8 +582,16 @@ instance ToHtml AuthPage where
 -- | The browser that starts a login carries its @state@ back to 'authCallbackH'. Unchecked, any
 -- valid code was accepted from any browser: a link to the callback with the attacker's own
 -- code silently signed the victim into the attacker's account (login CSRF). Expired once redeemed.
-oauthStateCookie :: Text -> SetCookie
-oauthStateCookie st = defaultSetCookie{setCookieName = "monoscope_oauth_state", setCookieValue = encodeUtf8 st, setCookiePath = Just "/", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
+oauthStateCookie :: ByteString -> Text -> SetCookie
+oauthStateCookie name st = defaultSetCookie{setCookieName = name, setCookieValue = encodeUtf8 st, setCookiePath = Just "/", setCookieHttpOnly = True, setCookieSecure = True, setCookieSameSite = Just sameSiteLax, setCookieMaxAge = Just 600}
+
+
+oauthStateMatches :: ByteString -> Maybe Text -> Maybe ByteString -> Bool
+oauthStateMatches name stateM cookieM = or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup name (maybe [] parseCookies cookieM))
+
+
+loginStateCookie :: ByteString
+loginStateCookie = "monoscope_oauth_state"
 
 
 -- authCallbackH will accept a request with code and state, and use that code to queery auth- for an auth token, and then for user info
@@ -574,7 +610,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
   pool <- asks pool
   resp <- runExceptT do
     code <- hoistEither $ note "invalid code " codeM
-    unless (or $ liftA2 constEqText stateM (decodeUtf8 <$> L.lookup "monoscope_oauth_state" (maybe [] parseCookies cookieM)))
+    unless (oauthStateMatches loginStateCookie stateM cookieM)
       $ hoistEither (Left ("oauth state does not match this browser's login" :: Text))
     r <-
       ExceptT
@@ -593,11 +629,11 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
     let opts = defaults & header "Authorization" L..~ ["Bearer " <> encodeUtf8 @Text @ByteString accessToken]
     resp <- ExceptT $ tryHttp $ W.getWith opts (toString $ envCfg.config.auth0Domain <> "/userinfo")
     let field k = fromMaybe "" $ resp L.^? responseBody . key k . _String
-    -- Accounts are keyed by email, so an IdP login whose email is explicitly unverified could
-    -- claim whoever holds that address (or an invite pre-created for it), or create the account
-    -- its real owner later signs into while the creator keeps a session. A missing claim (some
-    -- enterprise IdPs omit it) is accepted.
-    when (resp L.^? responseBody . key "email_verified" . _Bool == Just False)
+    -- Accounts are keyed by email, so an IdP login whose email is not proven verified could
+    -- claim whoever holds that address (sudo users and invites included), or create the account
+    -- its real owner later signs into while the creator keeps a session.
+    let verified = resp L.^? responseBody . key "email_verified"
+    unless (verified == Just (AE.Bool True) || isNothing verified && envCfg.config.auth0TrustMissingEmailVerified)
       $ hoistEither (Left ("unverified email" :: Text))
     lift do
       (sessId, signin) <- authorizeUserAndPersist (Just envCfg.config.convertkitApiKey) False (field "given_name") (field "family_name") (field "picture") (field "email")
@@ -606,7 +642,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
         Created uid -> AdConversions.recordSignup uid $ catMaybes [(hCookie,) <$> cookieM, (hUserAgent,) <$> userAgentM, ("CF-IPCountry",) <$> countryM]
   case resp of
     Left err -> Logging.logAttention "unable to process auth callback page" err >> throwError err302{errHeaders = [("Location", "/login?auth0_callback_failure")]}
-    Right (persistentSessId, signupCookieM) -> pure $ addHeader (safeRedirect redirectToM) $ addHeader (oauthStateCookie ""){setCookieMaxAge = Just 0} $ addHeader (craftSessionCookie persistentSessId True) $ maybe noHeader addHeader signupCookieM do
+    Right (persistentSessId, signupCookieM) -> pure $ addHeader (safeRedirect redirectToM) $ addHeader (oauthStateCookie loginStateCookie ""){setCookieMaxAge = Just 0} $ addHeader (craftSessionCookie persistentSessId True) $ maybe noHeader addHeader signupCookieM do
       html_ do
         head_ $ meta_ [httpEquiv_ "refresh", content_ "1;url=/"]
         body_ $ a_ [href_ $ safeRedirect redirectToM] "Continue to Monoscope"
@@ -696,39 +732,24 @@ clientMetadataH :: Maybe Text -> NotInstrumented (ATBaseCtx ClientMetadata)
 clientMetadataH Nothing = throwError err401
 clientMetadataH (Just authTextB64) = do
   appCtx <- ask @AuthContext
-  -- Malformed keys are anyone's to send (a Go client posted a wrong-length one ~30 times a day,
-  -- each an attention log): a 401, not a page.
-  let keyIdM = rightToMaybe (B64.decodeBase64Untyped (encodeUtf8 $ stripBearer authTextB64)) >>= UUID.fromASCIIBytes . ProjectApiKeys.decryptAPIKey (encodeUtf8 appCtx.config.apiKeyEncryptionSecretKey)
-  case ProjectApiKeys.ProjectApiKeyId <$> keyIdM of
-    Nothing -> throwError err401
-    Just apiKeyUUID -> do
-      -- The project lookup is the SECOND half of authenticating this key, not
-      -- a decoration: an API key outlives the project it belongs to, so
-      -- without this a deleted or deactivated project's key still collects
-      -- pubsub credentials and keeps ingesting. It was previously fetched
-      -- and discarded, which validated nothing.
-      pApiKey <-
-        ProjectApiKeys.getProjectApiKey apiKeyUUID >>= \case
-          Nothing -> Logging.logAttention "clientMetadata: no api key with given id" () >> throwError err401
-          Just pApiKey ->
-            Projects.activeProjectById pApiKey.projectId >>= \case
-              Nothing -> Logging.logInfo "clientMetadata: api key for inactive or deleted project" pApiKey.projectId >> throwError err401
-              Just _ -> pure pApiKey
-      serviceAccountJson <-
-        maybe (Logging.logAttention "clientMetadata: failed to decode service account from env" () >> throwError Servant.err500) pure
-          $ AE.decodeStrict (B64.decodeBase64Lenient $ encodeUtf8 appCtx.config.monoscopePusherServiceAccountB64)
-      pure
-        $ ClientMetadata
-          { projectId = pApiKey.projectId
-          , pubsubProjectId = "past-3"
-          , topicId = fromMaybe "" $ listToMaybe appCtx.config.requestPubsubTopics
-          , pubsubPushServiceAccount = serviceAccountJson
-          }
+  -- Resolved exactly like ingest: the stored key_prefix, live key and project, and a scope that may ingest.
+  pid <- ProjectApiKeys.getProjectIdByApiKey (stripBearer authTextB64) >>= maybe (throwError err401) pure
+  serviceAccountJson <-
+    maybe (Logging.logAttention "clientMetadata: failed to decode service account from env" () >> throwError Servant.err500) pure
+      $ AE.decodeStrict (B64.decodeBase64Lenient $ encodeUtf8 appCtx.config.monoscopePusherServiceAccountB64)
+  pure
+    $ ClientMetadata
+      { projectId = pid
+      , pubsubProjectId = "past-3"
+      , topicId = fromMaybe "" $ listToMaybe appCtx.config.requestPubsubTopics
+      , pubsubPushServiceAccount = serviceAccountJson
+      }
 
 
--- | Device Authorization Flow (CLI login).
-deviceCodeH :: ATBaseCtx DeviceCodeResponse
-deviceCodeH = do
+-- | Device Authorization Flow (CLI login). Records who asked (client IP, user agent) so the
+-- approver can tell their own terminal's request from a code someone else sent them.
+deviceCodeH :: Maybe Text -> Maybe Text -> ATBaseCtx DeviceCodeResponse
+deviceCodeH requesterIp userAgent = do
   envCfg <- asks @AuthContext (.config)
   deviceCode <- UUID.toText <$> genUUID
   (w1, w2, w3, w4) <- UUID.toWords <$> genUUID
@@ -736,10 +757,12 @@ deviceCodeH = do
   now <- currentTime
   let expiresAt = addUTCTime 300 now
       userCode = deviceUserCode (w1, w2, w3, w4)
-      verificationUri = hostPath envCfg.hostUrl ("device?code=" <> userCode)
+      -- No code in the link: whoever approves types the code their own terminal shows.
+      verificationUri = hostPath envCfg.hostUrl "device"
   void
     $ EHasql.interpExecute
-      [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at) VALUES (#{rowId}, #{deviceCode}, #{userCode}, #{expiresAt}) |]
+      [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at, created_at, requester_ip, requester_agent)
+               VALUES (#{rowId}, #{deviceCode}, #{userCode}, #{expiresAt}, #{now}, #{T.take 64 <$> requesterIp}, #{T.take 200 <$> userAgent}) |]
   pure DeviceCodeResponse{expiresIn = 300, ..}
 
 
@@ -790,19 +813,32 @@ deviceTokenH mCode = do
               | otherwise -> errResp "invalid_device_code"
 
 
--- | GET shows the confirmation; only the POST approves. A GET that approved let any
--- link bind an attacker's CLI device code to whoever clicked it (the Lax session
--- cookie rides top-level GETs, not cross-site POSTs).
-deviceApproveH :: Bool -> Maybe Text -> ATAuthCtx (RespHeaders (Html ()))
-deviceApproveH approve codeM = do
+data DeviceCodeForm = DeviceCodeForm {code :: Text, confirm :: Maybe Bool}
+  deriving stock (Generic)
+  deriving anyclass (FromForm)
+
+
+-- | GET asks for the code; only the POST approves. A GET that approved let any link bind an
+-- attacker's CLI device code to whoever clicked it, and a link carrying the code still made
+-- approval one click, so the approver now types the code their own terminal shows. The first
+-- POST only shows who requested the code; the approver confirms with a second.
+deviceApproveH :: Maybe DeviceCodeForm -> ATAuthCtx (RespHeaders (Html ()))
+deviceApproveH formM = do
   sess <- Projects.getSession
-  result <- runExceptT $ do
-    userCode <- hoistEither $ note "Invalid request: no code provided" codeM
-    if approve
-      then do
-        -- Check before minting: each failed guess used to leave a live, orphaned session row.
-        pending <- lift $ EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT true FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-        when (isNothing pending) $ hoistEither $ Left "Invalid, expired, or already used code."
+  result <- runExceptT $ forM formM \form -> do
+    let userCode = T.toUpper $ T.strip form.code
+        gone = hoistEither $ Left "Invalid, expired, or already used code."
+    -- The shared demo guest is anyone on the internet; a session minted from it is no one's.
+    when (Projects.isDemoGuest sess.user) $ hoistEither $ Left "Sign in to authorize the CLI."
+    -- Check before minting: each failed guess used to leave a live, orphaned session row.
+    pending <-
+      lift
+        $ EHasql.interpOne @(Maybe Text, Maybe Text, Maybe UTCTime)
+          [HI.sql| SELECT requester_ip, requester_agent, created_at FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
+    requester <- maybe gone pure pending
+    if form.confirm /= Just True
+      then pure $ Just (userCode, requester)
+      else do
         persistentSessId <- lift Projects.newPersistentSessionId
         lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
         let sessUuid = persistentSessId.getPersistentSessionId
@@ -811,9 +847,7 @@ deviceApproveH approve codeM = do
             $ EHasql.interpExecute
               [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
                 WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-        when (updated == 0) $ hoistEither $ Left "Invalid, expired, or already used code."
-        pure True
-      else pure False
+        Nothing <$ when (updated == 0) gone
   addRespHeaders $ html_ do
     head_ do
       title_ "Monoscope - Device Authorization"
@@ -823,8 +857,28 @@ deviceApproveH approve codeM = do
       h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
       case result of
         Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
-        Right True -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
-        Right False -> whenJust codeM \code -> do
-          p_ [style_ "font-size:1.2rem"] $ "Confirm CLI login with code: " <> toHtml code
-          form_ [method_ "POST", action_ $ "/device?code=" <> toUriStr code]
-            $ button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+        Right (Just Nothing) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+        Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
+          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "?"
+          dl_ [style_ "display:grid;grid-template-columns:auto 1fr;gap:4px 12px;text-align:left;margin:16px 0"] do
+            let row k v = dt_ [style_ "color:#6b7280"] k >> dd_ [style_ "margin:0;word-break:break-all"] (toHtml $ fromMaybe "unknown" v)
+            row "Requested from" ip
+            row "Program" agent
+            row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
+          p_ [style_ "color:#b45309"] do
+            "Approve only if you just ran "
+            code_ "monoscope auth login"
+            " from this device and location. Anyone you approve gets access to your account."
+          form_ [method_ "POST", action_ "/device"] do
+            input_ [type_ "hidden", name_ "code", value_ userCode]
+            input_ [type_ "hidden", name_ "confirm", value_ "true"]
+            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+          a_ [href_ "/", style_ "display:inline-block;margin-top:12px"] "Cancel"
+        Right Nothing -> do
+          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
+          p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
+          form_ [method_ "POST", action_ "/device"] do
+            label_ [style_ "display:block;margin:16px 0"] do
+              "Code shown in your terminal"
+              input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
+            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Continue"

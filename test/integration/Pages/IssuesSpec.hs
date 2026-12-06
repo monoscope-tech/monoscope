@@ -40,7 +40,7 @@ import Web.ApiTypes qualified as ApiT
 spec :: Spec
 spec = around withTestResources $ describe "Issues" do
   it "api change: discovered, acked, drifts, evidence degrades, groups by host, deep-links by hash and range" \tr -> do
-    processMessagesAndBackgroundJobs tr [(k, encMsg $ testRequestMsgs.reqMsg1 isoNow) | k <- ["m1", "m2", "m3", "m4"]]
+    processMessagesAndBackgroundJobs tr [(k, encMsg $ testRequestMsgs.reqMsg1 isoNow, Nothing) | k <- ["m1", "m2", "m3", "m4"]]
     runAnomalyJobs tr
     dbOne tr [sql| SELECT count(*)::int FROM apis.endpoints WHERE project_id=? |] (Only testPid) `shouldReturn` (1 :: Int)
     [iid] <- apiChangeIds tr
@@ -54,7 +54,7 @@ spec = around withTestResources $ describe "Issues" do
     map issueIdOf <$> listRows tr "Acknowledged" [] `shouldReturn` [iid]
 
     -- Field drift reaches the open issue: new fields, then type changes, never critical.
-    let drift path body = processMessagesAndBackgroundJobs tr [("drift", encMsg $ apiMsg path body)] >> runAnomalyJobs tr
+    let drift path body = processMessagesAndBackgroundJobs tr [("drift", encMsg $ apiMsg path body, Nothing)] >> runAnomalyJobs tr
         driftIssue = do
           h <- dbOne tr [sql| SELECT hash FROM apis.endpoints WHERE project_id=? AND url_path='/v1/drift' |] (Only testPid)
           i <- runTestBg frozenTime tr (Issues.selectIssueByHash testPid h (Issues.OpenOfType Issues.ApiChange)) >>= maybe (fail "no open drift issue") pure
@@ -372,6 +372,44 @@ spec = around withTestResources $ describe "Issues" do
     (T.count "hx-post=" actions > 2, T.count "hx-get=" actions) `shouldBe` (True, 0)
     -- On a phone the buttons read only as icons; their labels stay visible at every width.
     actions `shouldNotSatisfy` T.isInfixOf "max-md:hidden"
+
+  -- issueWrites_viewer_areRefused: archive/resolve, self-assign (which then unlocked resolving),
+  -- subscription, unmerge, saved views and timeline entries were gated on membership alone.
+  it "issueWrites_viewer_areRefused" \tr -> do
+    let uid = (Servant.getResponse tr.trSessAndHeader).user.id
+    pid <- createTestProject tr "viewer writes"
+    iid <- seedIssue tr (issueSeed Issues.RuntimeException "viewer-writes"){pid}
+    [canonical, member] <- replicateM 2 UUID.nextRandom
+    let errData = [aesonQQ|{"when":"2026-01-01T00:00:00Z","error_type":"T","root_error_type":"T","message":"m","root_error_message":"m","stack_trace":"","hash":"viewer-member","is_framework":false}|]
+    dbExec tr [sql| INSERT INTO apis.error_patterns (id, project_id, hash, error_type, message, stacktrace, error_data) VALUES (?, ?, 'viewer-canonical', 'T', 'm', '', ?) |] (canonical, pid, errData)
+    dbExec tr [sql| INSERT INTO apis.error_patterns (id, project_id, hash, error_type, message, stacktrace, error_data, canonical_id, merge_override, subscribed) VALUES (?, ?, 'viewer-member', 'T', 'm', '', ?, ?, FALSE, TRUE) |] (member, pid, errData, canonical)
+    vid <- dbOne @_ @DataUUID.UUID tr [sql| INSERT INTO apis.issue_views (project_id, name, query, created_by) VALUES (?, 'Shared', 'q', ?) RETURNING id |] (pid, uid)
+    let snapshot =
+          (,,,)
+            <$> dbQuery @_ @(Bool, Bool) tr [sql| SELECT archived_at IS NOT NULL, acknowledged_at IS NOT NULL FROM apis.issues WHERE id = ? |] (Only iid)
+            <*> dbQuery @_ @(Bool, Bool, Bool, Text) tr [sql| SELECT assignee_id IS NOT NULL, subscribed, merge_override, state::text FROM apis.error_patterns WHERE id = ? |] (Only member)
+            <*> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_views WHERE project_id = ? |] (Only pid)
+            <*> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event <> 'viewed' |] (Only iid)
+    before <- snapshot
+    setRole tr pid ProjectMembers.PView
+    traverse
+      (httpStatus tr)
+      [ void $ IssuesPage.archiveIssueGetH pid iid (Just Issues.ArchiveIndefinite)
+      , void $ IssuesPage.resolveIssueGetH pid iid
+      , void $ IssuesPage.assignErrorPostH pid member (IssuesPage.AssignErrorForm (Just uid.toText))
+      , void $ IssuesPage.errorSubscriptionPostH pid member (IssuesPage.ErrorSubscriptionForm (Just 0))
+      , void $ IssuesPage.errorUnmergePostH pid member
+      , void $ IssuesPage.saveViewPostH pid (IssuesPage.SaveViewForm "Mine" "q")
+      , void $ IssuesPage.deleteViewPostH pid vid
+      , void $ IssuesPage.commentPostH pid iid (IssuesPage.CommentForm "viewer note")
+      , void $ IssuesPage.linkPostH pid iid (IssuesPage.LinkForm "https://github.com/acme/shop/issues/1" Nothing)
+      ]
+      `shouldReturn` replicate 9 403
+    -- Unassigned, the viewer's resolve is refused by the assignee rule.
+    void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
+    snapshot `shouldReturn` before
+    -- Recording that the viewer opened the issue is a read, not a write.
+    httpStatus tr (void $ IssuesPage.issueViewedPostH pid iid) `shouldReturn` 200
 
   it "the test clock drives auto-resolve stamps, the 24h window and scoped lists" \tr -> do
     let errHash = "auto-resolve-hash" :: Text

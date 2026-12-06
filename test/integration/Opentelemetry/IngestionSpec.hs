@@ -7,11 +7,12 @@ module Opentelemetry.IngestionSpec (spec) where
 import BackgroundJobs qualified
 import Control.Concurrent.STM (check, stateTVar)
 import Control.Exception (ErrorCall (..), evaluate)
-import Control.Lens ((%~), (.~))
+import Control.Lens ((%~), (.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AEL
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Sleep (sleepMicros)
@@ -49,7 +50,13 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry hiding (BulkCol (..))
-import Network.GRPC.Common (GrpcError (..), GrpcException (..))
+import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, withConnection, withRPC)
+import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
+import Network.GRPC.Common.Binary (RawRpc)
+import Network.GRPC.Common.Compression qualified as Compr
+import Network.HTTP.Types (status200, statusCode)
+import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
+import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
 import Network.GRPC.Common.Protobuf (Proto (..))
 import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
@@ -72,6 +79,7 @@ import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService qualified a
 import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields qualified as MSF
 import Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields qualified as TSF
 import Proto.Opentelemetry.Proto.Common.V1.Common qualified as PC
+import Proto.Opentelemetry.Proto.Common.V1.Common_Fields qualified as PCF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Metrics.V1.Metrics qualified as PM
 import Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields qualified as PMF
@@ -83,12 +91,22 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.IO qualified as IO
 import System.Process.Typed qualified as Process
+import System.Server qualified as Server
 import System.Timeout (timeout)
 import System.Types (ATBackgroundCtx, runBackground)
 import UnliftIO.Async (Async, race_, wait, withAsync)
 import UnliftIO.Concurrent (forkIO, threadDelay)
 import UnliftIO.Exception (bracket, finally, throwIO, try)
 import Utils (toXXHash)
+
+
+-- | The logs Export method as raw bytes, so a test can send any payload with any compression.
+type OtlpLogsRaw = RawRpc "opentelemetry.proto.collector.logs.v1.LogsService" "Export"
+
+
+type instance RequestMetadata OtlpLogsRaw = NoMetadata
+type instance ResponseInitialMetadata OtlpLogsRaw = NoMetadata
+type instance ResponseTrailingMetadata OtlpLogsRaw = NoMetadata
 
 
 spec :: Spec
@@ -202,6 +220,10 @@ spec = do
       OtlpServer.traceServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto traceReq) `shouldThrow` unauthenticated
       OtlpServer.metricsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ createGaugeMetricAtTime "definitely-not-a-valid-key" [] [] "rejected.metric" 99.9 frozenTime) `shouldThrow` unauthenticated
       runTestBg frozenTime tr (OtlpServer.processLogsRequest (Just "invalid-header-key") (createOtelLogAtTime "" ["Should not be stored"] frozenTime)) `shouldThrow` unauthenticated
+      -- otlpExport_manyDistinctKeys_isRefused: every distinct key in one export cost a lookup.
+      let manyKeys = createOtelLogAtTime k1 ["many keys"] frozenTime & LSF.resourceLogs %~ \rls -> [rl & PLF.resource . PRF.attributes .~ [mkAttr "at-project-key" (T.justifyLeft 48 'k' (show i))] | i <- [1 .. 64 :: Int], rl <- rls] <> rls
+          invalidArgument = \case GrpcException{grpcError = GrpcInvalidArgument} -> True; _ -> False
+      OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto manyKeys) `shouldThrow` invalidArgument
       -- An at-project-id alone wrote into any project whose UUID was known; only OTLP_KEYLESS_PROJECT_IDS keep it.
       legacy <- createTestProject tr "legacy sender"
       let keylessCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.otlpKeylessProjectIds = [legacy]}}
@@ -240,6 +262,35 @@ spec = do
         withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> traverse (\h -> eventually (connects h) id) hosts `shouldReturn` [True, True]
         timeout 500000 (OtlpServer.runServer tr.trLogger ctx{config = ctx.config{grpcHosts = []}} tr.trTracerProvider) `shouldReturn` Just ()
         timeout 500000 (atomically $ Ki.awaitAll scope) `shouldReturn` Just ()
+    it "otlpExportLimits_oversizeRefusedBeforeDecode: gRPC exports past the cap as sent or as inflated, HTTP /v1 bodies past it; replay uploads keep their own limit" \tr -> do
+      let mib :: Num a => a
+          mib = 1024 * 1024
+          ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = ["127.0.0.1"], grpcPort = 14318}}
+          -- Compression applies once a connection has negotiated it, so each export follows a small one.
+          -- Receive alongside the send, as real clients do: the server stops reading at the cap.
+          export (compr, body) =
+            withConnection def{connCompression = compr} (ServerInsecure $ Address "127.0.0.1" 14318 Nothing) \conn ->
+              for_ @[] [logOf 1, body] \b -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> withAsync (sendFinalInput rpc b) \_ -> void (recvFinalOutput rpc)
+          logOf n = BL.fromStrict $ encodeMessage $ createOtelLogAtTime "" [T.replicate n "a"] frozenTime
+      withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> do
+        void $ eventually (try @_ @SomeException $ export (Compr.none, logOf 1)) isRight
+        -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
+        traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
+          `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
+      let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
+          post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
+      traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
+
+    it "storedAttributes_neverKeepIngestCredentials: metric points and nested grpc.metadata / http.headers maps" \tr -> do
+      pid <- createTestProject tr "otlp-credential-strip"
+      key <- createTestAPIKey tr pid "strip-key"
+      let headers k = defMessage & PCF.key .~ k & PCF.value . PCF.kvlistValue . PCF.values .~ [mkAttr "x-api-key" key, mkAttr "Authorization" ("Bearer " <> key), mkAttr "user-agent" "sdk"]
+          resAttrs = [headers "grpc.metadata", headers "http.headers"]
+          stored tbl = telemetryDbQuery tr ("SELECT (attributes::text || resource::text) LIKE ?, resource::text LIKE '%user-agent%' FROM " <> tbl <> " WHERE project_id = ?") ("%" <> key <> "%", pid.toText)
+      ingestMetric tr key resAttrs [mkAttr "x-api-key" key, mkAttr "route" "/"] "strip.metric" 1 frozenTime
+      runTestBg frozenTime tr $ OtlpServer.processLogsRequest Nothing (createOtelLogAtTime key ["strip log"] frozenTime & LSF.resourceLogs . traverse . PLF.resource . PRF.attributes %~ (<> resAttrs))
+      traverse @[] stored ["otel_metrics", "otel_logs_and_spans"] `shouldReturn` [[(False, True)], [(False, True)]]
+
     it "HTTP credentials: header-only exports persist, keyed siblings stay isolated, and resource keys retain precedence" \tr -> do
       pid <- createTestProject tr "otlp-http-credentials"
       other <- createTestProject tr "otlp-http-other"
@@ -316,8 +367,6 @@ spec = do
       dataPoints `shouldContainAll` ["&amp;expand=cpu.usage", "tab=datapoints", "Last hour"]
       points <- runTestBg frozenTime tr $ Telemetry.getDataPointsData (Telemetry.CatalogWithCounts (addUTCTime (-1) frozenTime, addUTCTime 1 frozenTime)) mpid
       find ((== "cpu.usage") . (.metricName)) points `shouldSatisfy` isJust
-      totals <- runTestBg frozenTime tr $ Telemetry.getUsageTotals mpid (addUTCTime (-1) frozenTime) (addUTCTime 1 frozenTime)
-      totals.metrics `shouldSatisfy` (>= 4)
       let export resourceMetrics = void $ OtlpServer.metricsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto $ defMessage & MSF.resourceMetrics .~ [resourceMetrics])
           resourceWith metric = defMessage & PMF.resource .~ mkResource key [] & PMF.scopeMetrics .~ [defMessage & PMF.metrics .~ [metric]]
           countOf :: Text -> IO (V.Vector Int)
@@ -376,6 +425,34 @@ spec = do
       for_ ([("wt.live", Nothing), ("wt.replay", Just "tf-failed")] :: [(Text, Maybe Text)]) \(name, failure) -> do
         let send = processMetrics [("wt-ack", encodeMessage (createGaugeMetricAtTime key [] [] name 7 frozenTime))] (maybe id (HM.insert "monoscope-write-failure") failure metricsCeType)
         replicateM_ 2 $ send >> ((V.head <$> countOf name) `shouldReturn` 1)
+
+    it "usageTotals_backDatedRows_billedByReceiveTime: rows claiming an earlier time count in the window they arrive in, not the one they claim" \tr -> do
+      unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
+      pid <- createTestProject tr "usage-back-dated"
+      key <- createTestAPIKey tr pid "usage-back-dated-key"
+      now <- getCurrentTime
+      let backDated = addUTCTime (-2 * 86400) now
+          totalsIn t = runTestBg frozenTime tr $ Telemetry.getUsageTotals pid (addUTCTime (-60) t) (addUTCTime 600 t)
+      ingestLog tr key "back-dated log" backDated
+      ingestMetric tr key [] [] "back.dated" 1 backDated
+      received <- totalsIn now
+      claimed <- totalsIn backDated
+      (received.events, received.metrics, claimed.events, claimed.metrics) `shouldBe` (1, 1, 0, 0)
+
+    -- usageMeter_eventTimestampOutsideReceiptBand_isBilled: the meter prunes on the sender's timestamp, so
+    -- an OTLP log dated past the band and a Pub/Sub message dated a year ahead were stored but never billed.
+    it "usageMeter_eventTimestampOutsideReceiptBand_isBilled" \tr -> do
+      unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
+      pid <- createTestProject tr "usage-out-of-band"
+      key <- createTestAPIKey tr pid "usage-out-of-band-key"
+      now <- getCurrentTime
+      ingestLog tr key "ancient log" (addUTCTime (-9 * 86400) now)
+      let future = toText $ formatTime defaultTimeLocale "%FT%T%QZ" $ addUTCTime (365 * 86400) frozenTime
+          msg = toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 future & AEL.key "project_id" .~ AE.toJSON pid
+      runTestBg frozenTime tr (processMessages [("future", msg, Just key)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["future"]) . fst)
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+      let eventsAround t = (.events) <$> runTestBg frozenTime tr (Telemetry.getUsageTotals pid (addUTCTime (-3600) t) (addUTCTime 3600 t))
+      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (1, 1)
 
     it "sessions: aggregated by session and user identity with a reconciled summary, sorted, filtered, expanded, replay-flagged, isolated per project" \tr -> do
       -- Sessions derive from user identity, so project-wide totals are only meaningful over a
@@ -661,10 +738,11 @@ spec = do
 
     it "SDK request messages: acked, secrets redacted before storage, hashes and routes stamped at ingest, endpoints minted" \tr -> do
       pid <- createTestProject tr "sdk-request-messages"
+      key <- createTestAPIKey tr pid "sdk-request-messages-key"
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let scoped value = value & AEL.key "project_id" .~ AE.toJSON pid
           encoded = toStrict . AE.encode . Unsafe.fromJust . convert
-          process msgs = runTestBg frozenTime tr (processMessages msgs HM.empty)
+          process msgs = runTestBg frozenTime tr (processMessages [(a, m, Just key) | (a, m) <- msgs] HM.empty)
           acks msgs = process msgs >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
       -- Hashes once arrived only via the extraction worker's UPDATE, minting a duplicate row
       -- version per span in TimeFusion's merge-on-read store; rows carry them before any job runs.
@@ -687,6 +765,50 @@ spec = do
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
       endpoints <- fmap fst $ runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortEvents, page = 0, perPage = 200, period = Endpoints.Window24h, service = Nothing}
       sort (V.toList $ (.urlPath) <$> endpoints) `shouldBe` ["/", "/api/v1/user/login"]
+
+    -- pubsubMessage_inactiveProject_isDropped: the body names the project, and an unknown or deleted id
+    -- was written as a tenant of its own.
+    it "pubsubMessage_inactiveProject_isDropped" \tr -> do
+      gone <- createTestProject tr "sdk-request-deleted"
+      dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only gone)
+      unknown <- UUIDId <$> UUIDV4.nextRandom
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let msg pid = toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid
+      runTestBg frozenTime tr (processMessages [("gone", msg gone, Nothing), ("unknown", msg unknown, Nothing)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["gone", "unknown"]) . fst)
+      for_ [gone, unknown] \pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
+
+    -- pubsubMessage_keyOfOtherProject_isDropped: the body names the project, so any key holder could
+    -- publish into another tenant. A message's x-api-key attribute must resolve to the project it names;
+    -- a message without one is taken only by a project that opted out (pre-existing projects).
+    -- pubsub_legacyProjectIdUnboundToCredential_isRefused: new projects required no key by default.
+    it "pubsubMessage_keyOfOtherProject_isDropped" \tr -> do
+      (a, b) <- (,) <$> createTestProject tr "pubsub-bound-a" <*> createTestProject tr "pubsub-bound-b"
+      -- Keys must be well-formed (48 base64 chars), or they are refused before any lookup.
+      let apiKeyOf = T.justifyLeft 48 '0'
+      for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
+        dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
+      let legacy pid = dbExec tr [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
+                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |] (Only pid)
+      legacy a
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
+          rows pid = telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid)
+          process msgs = do
+            batch <- forM msgs \(ackId, pid, key) -> (ackId,,key) <$> msg pid
+            runTestBg frozenTime tr (processMessages batch HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") (pure . fst)
+      process [("own", a, Just (apiKeyOf "pubsubA")), ("forged", b, Just (apiKeyOf "pubsubA")), ("unknown", a, Just (apiKeyOf "nosuchkey")), ("unbound-a", a, Nothing), ("unbound-b", b, Nothing)]
+        `shouldReturn` ["own", "forged", "unknown", "unbound-a", "unbound-b"]
+      (,) <$> rows a <*> rows b `shouldReturn` (2 :: Int, 0 :: Int)
+      process [("own-b", b, Just (apiKeyOf "pubsubB"))] `shouldReturn` ["own-b"]
+      rows b `shouldReturn` 1
+      -- pubsub_legacyProjectIdUnboundToCredential_quietLegacyProjectIsBound: 0327 left every older project
+      -- taking unkeyed messages. One that has sent none for 30 days now requires its key; one still
+      -- sending them (a, last stamped 31 days ago, then by the batch above) keeps taking them.
+      c <- createTestProject tr "pubsub-legacy-quiet"
+      legacy c
+      runTestBg frozenTime tr $ BackgroundJobs.runHourlyJob frozenTime 0
+      process [("unbound-a2", a, Nothing), ("unbound-c", c, Nothing)] `shouldReturn` ["unbound-a2", "unbound-c"]
+      (,) <$> rows a <*> rows c `shouldReturn` (3, 0)
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
       -- Its own project: TimeFusion is shared, so a testPid read could see an earlier run's rows.
@@ -870,6 +992,20 @@ spec = do
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
 
+    -- kafka_oneUnresolvedKeyParksCobatchedTenantRecords: the public collector batches every sender into one
+    -- Kafka record, so a junk or read-only key beside a valid one withheld and parked the valid tenant's rows.
+    it "kafka_oneUnresolvedKeyParksCobatchedTenantRecords" \tr -> do
+      pid <- createTestProject tr "kafka-cobatched"
+      key <- createTestAPIKey tr pid "kafka-cobatched-key"
+      let readKey = T.justifyLeft 48 '0' "kafkaCobatchedRead"
+      dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix, key_scope) VALUES (gen_random_uuid(), ?, 'read', ?, 'read') |] (pid, readKey)
+      let resourcesOf other k = createOtelLogAtTime k ["cobatched beside " <> other] frozenTime ^. LSF.resourceLogs
+          cobatched other = encodeMessage $ createOtelLogAtTime key [] frozenTime & LSF.resourceLogs .~ resourcesOf other key <> resourcesOf other other
+      runTestBg frozenTime tr (OtlpServer.processList [("ack-junk", cobatched "no-such-project-key-cobatched"), ("ack-read", cobatched readKey)] logsAttrs)
+        >>= either (const $ fail "processList returned Left WriteFailure") (pure . second (map (\(a, _, r) -> (a, r))))
+        >>= (`shouldBe` (["ack-junk", "ack-read"], []))
+      telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])
       let props =
@@ -913,7 +1049,9 @@ spec = do
         let props = K.brokersList [K.BrokerAddress address] <> K.groupId (K.ConsumerGroupId "parking-delivery-regression") <> K.logLevel K.KafkaLogEmerg <> K.noAutoCommit <> K.extraProp "session.timeout.ms" "6000" <> K.extraProp "heartbeat.interval.ms" "1000"
             withConsumer :: Text -> (K.KafkaConsumer -> IO a) -> IO a
             withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify")) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
-            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 5000) [(K.TopicName parking, K.PartitionId 0)])
+            -- Each probe joins and abandons the replay's group mid-join; the mock coordinator then holds the next
+            -- join (and this probe's offset fetch) until that ghost member's session expires.
+            committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 15000) [(K.TopicName parking, K.PartitionId 0)])
             control command = do
               IO.hPutStrLn (Process.getStdin broker) command
               IO.hFlush $ Process.getStdin broker
@@ -932,7 +1070,7 @@ spec = do
           outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
           control "allow"
           publish "second"
-          timeout 20_000_000 (run producer 2) `shouldReturn` Just (Right 2)
+          timeout 45_000_000 (run producer 2) `shouldReturn` Just (Right 2)
           committed `shouldReturn` [K.PartitionOffset 2]
           withConsumer dlq \consumer -> do
             messages <- replicateM 2 $ either throwIO pure =<< K.pollMessage consumer (K.Timeout 10000)
@@ -1162,7 +1300,7 @@ pgTelemetryTable tr = do
 withPgBackedTf :: TestResources -> ByteString -> (TestResources -> IO a) -> IO a
 withPgBackedTf tr options action = bracket (mkHasqlPool 1 $ tr.trConnStr <> options) OHasql.release \pool ->
   let ctx = tr.trATCtx
-   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, hasqlTimefusionUsesPgTypes = True}}
+   in action tr{trATCtx = ctx{hasqlTimefusionPool = pool, timefusionWrite = Telemetry.TfWrite True False}}
 
 
 silentTfDDL :: [Query]

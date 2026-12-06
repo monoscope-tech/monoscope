@@ -17,7 +17,6 @@ import Data.Aeson.Types qualified as AET
 import Data.Algorithm.Diff qualified as Diff
 import Data.ByteString.Lazy qualified as LBS
 import Data.Cache qualified as Cache
-import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.CodeReview qualified as Agent
@@ -72,7 +71,6 @@ import System.Types (ATAuthCtx, ActionResult, DB, Done, Outcome (..), Refusal (.
 import Text.Slugify (slugify)
 import Utils (LoadingSize (..), TabStrip (..), countNoun, faSprite_, htmxIndicator_, navTabStrip_, nonEmptyT, renderMarkdown, sanitizeMarkdownHtml, textOnlyHtml)
 import Web.ApiTypes (readOnlyMessage)
-import Web.Auth (demoGuestSessionId)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), RepositoryTab (..), urls)
@@ -81,7 +79,7 @@ import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), RepositoryTab 
 issueFixForViewer :: (DB es, Error ServerError :> es) => Projects.ProjectId -> IssueFixes.FixId -> Projects.Session -> Eff es (Agent.FixResult, Agent.Explanation)
 issueFixForViewer pid fid session = do
   let missing = err404{errHeaders = [(Header.hCacheControl, "private, no-store")]}
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError missing
+  when (Projects.isDemoGuest session.user) $ throwError missing
   maybe (throwError missing) pure =<< IssueFixes.mediaFor pid fid session.user.id
 
 
@@ -105,7 +103,7 @@ issueFixGetH pid fid = do
 issueFixEvidenceH :: Projects.ProjectId -> IssueFixes.FixId -> ATAuthCtx (Html ())
 issueFixEvidenceH pid fid = do
   session <- Projects.getSession
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError err404
+  when (Projects.isDemoGuest session.user) $ throwError err404
   media <- IssueFixes.mediaFor pid fid session.user.id
   pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid) media
 
@@ -333,7 +331,7 @@ data WikiGet = WikiGet
 memoryPageH :: Projects.ProjectId -> WikiSelection -> Maybe Memory.PagePath -> Maybe Text -> Bool -> Maybe (MemoryForm, Text) -> ATAuthCtx (RespHeaders (PageCtx WikiGet))
 memoryPageH pid selection after search editRequested draft = do
   (session, _, bw) <- mkPageCtx pid
-  when (session.persistentSession.id == demoGuestSessionId) $ throwError err404
+  when (Projects.isDemoGuest session.user) $ throwError err404
   canEdit <- maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
   -- @newPath@ is the path a new page starts at; an editor following a link to a missing page gets one there.
   (selected, newPath) <- case selection of
@@ -560,7 +558,7 @@ repositoriesPageH pid selection = do
         ReviewsPage -> (PullRequests, Nothing)
         FixesPage -> (Fixes, Nothing)
         UsagePage -> (Usage, Nothing)
-      canReadWiki = session.persistentSession.id /= demoGuestSessionId
+      canReadWiki = not $ Projects.isDemoGuest session.user
   content <- case selection of
     OverviewPage sampleM _ -> do
       mappings <- CodeContext.getCodeMappings pid
@@ -718,6 +716,7 @@ repositoriesPageH pid selection = do
                       Agent.Invalidated -> "source changed"
                       Agent.TimedOut -> "timed out"
                       Agent.OutputLimit -> "output limit reached"
+                      Agent.OutOfMemory -> "out of memory"
                       Agent.Cancelled -> "cancelled"
                       Agent.CleanupFailed -> "cleanup failed"
                 li_ [class_ "flex flex-wrap items-baseline gap-2"] do
@@ -746,7 +745,7 @@ repositoriesPageH pid selection = do
             form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Close"
             when (canEdit && run.revision == run.latestRevision && run.state /= ImpactReviews.Reviewing) $ button_ ([type_ "button", class_ "btn btn-sm btn-primary", hxPost_ (urls.impactReviewRetry pid run.id), [__|on click call (closest <dialog/>).close()|]] <> morphTarget_ "repository-content") "Rerun review"
     FixesPage -> do
-      runs <- if session.persistentSession.id == demoGuestSessionId then pure [] else IssueFixes.latestMediaForUser pid session.user.id
+      runs <- if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id
       pure $ section_ [class_ "space-y-4"] do
         h2_ [class_ "text-base font-semibold text-textStrong"] "Issue fixes"
         p_ [class_ "text-sm text-textWeak"] "Completed fixes and their verification evidence. Available to project administrators."
@@ -823,14 +822,40 @@ triggerLabel = \case
 
 
 -- | One repository's review settings as form fields; a repository without saved settings shows the defaults.
-reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> HtmlT m ()
-reviewSettingsFields_ owner repo settings = do
+reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+reviewSettingsFields_ owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
   let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
   formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
+  let saved = any (.credentials) environment
+  formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = Just (owner <> "-" <> repo <> "-credentials"), hint = Just $ if saved then "Saved and encrypted. Enter KEY=value lines to replace them." else "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
+  when saved $ formCheckbox_ FieldSm "Remove saved test credentials" "removeCredentials" [value_ "true"]
+  environmentStatus_ environment
+
+
+-- | How far a repository's proof environment has got, so a reader sees why its proofs do or do not run.
+-- Monoscope learns it from setup runs; nothing here needs configuring.
+environmentStatus_ :: Monad m => Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
+  span_ [class_ "font-medium text-textStrong"] "Proof environment"
+  uncurry (`colorChip_` "flask") $ case (.stage) =<< environment of
+    Nothing -> (NeutralBadge, "Not learned yet; the next review sets it up")
+    Just 0 -> (ErrorBadge, "Setup failing")
+    Just 1 -> (WarningBadge, "Builds, but no app answers")
+    Just 2 -> (WarningBadge, "App answers, no logins yet")
+    Just 3 -> (WarningBadge, "Logins work, browser not proven")
+    Just _ -> (SuccessBadge, "Browser proofs ready")
+  for_ environment \env -> do
+    for_ env.setupSeconds \seconds -> span_ $ toHtml @Text $ show seconds <> " s to start"
+    for_ env.revision \revision -> span_ [class_ "font-mono"] $ toHtml $ "at " <> T.take 7 revision
+    when env.large $ span_ "12 GiB checks"
+    for_ env.failure \failure -> details_ [class_ "basis-full"] do
+      summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
+      pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
+  span_ [class_ "basis-full"] "Monoscope sets this up and repairs it on its own after reviews and merges."
 
 
 -- | Asks-only reviews are quiet until someone comments, so they read as neutral, not active.
@@ -859,6 +884,7 @@ data RepositoryGet = RepositoryGet
   , dashboardSync :: Maybe GitSync.GitHubSync
   , reviewReadiness :: ReviewReadiness
   , reviewSettings :: Maybe ImpactReviews.ReviewSettings
+  , proofEnvironment :: Maybe ImpactReviews.ProofEnvironment
   , resources :: [RepositorySync.Resource]
   , conflictVersions :: [(UUIDId "repository_resource", Maybe RepositorySync.Definition)]
   , folderCandidates :: [RepositorySync.FolderCandidate]
@@ -876,6 +902,7 @@ repositoryGetH pid rid = do
   allMappings <- CodeContext.getCodeMappings pid
   syncs <- GitSync.getGitSyncs pid
   settings <- ImpactReviews.repositorySettings pid
+  proofEnvironment <- find (\e -> (e.owner, e.repo) == (T.toLower repository.owner, T.toLower repository.repo)) <$> ImpactReviews.proofEnvironments pid
   routine <- Issues.getEventRoutine pid Issues.EventPullRequest
   workerRunning <- ImpactReviews.reviewWorkerRunning =<< Time.currentTime
   cfg <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
@@ -893,7 +920,7 @@ repositoryGetH pid rid = do
   conflictVersions <- forM (filter (.conflicted) resources) $ \resource -> (resource.id,) <$> RepositorySync.localDefinition resource
   folderCandidates <- RepositorySync.folderCandidates pid
   analysis <- GitSync.getRepositoryAnalysis pid rid
-  addRespHeaders $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = repository.owner <> "/" <> repository.repo, menuItem = Just "Repositories"} RepositoryGet{repository, mappings, dashboardSync, reviewReadiness, reviewSettings, resources, conflictVersions, folderCandidates, analysis, permission}
+  addRespHeaders $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = repository.owner <> "/" <> repository.repo, menuItem = Just "Repositories"} RepositoryGet{repository, mappings, dashboardSync, reviewReadiness, reviewSettings, proofEnvironment, resources, conflictVersions, folderCandidates, analysis, permission}
 
 
 newtype ConflictForm = ConflictForm {useGit :: Bool}
@@ -991,7 +1018,7 @@ withRepositoryPullRequest pid observed action = case observed.pullRequestNumber 
       sync <- ExceptT $ maybeToRight "This sync connection is unavailable." <$> GitSync.getGitSyncByIdDecrypted (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) pid observed.id GitSync.ExportDashboards
       credentials <- hoistEither $ maybeToRight "Reconnect the repository account." $ GitSync.syncCreds sync
       token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-      conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.syncConn sync token
+      conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.syncConn ctx.tenantManager sync token
       ExceptT $ action conn (GitSync.syncRepoRef sync) (fromIntegral number)
 
 
@@ -1087,7 +1114,7 @@ instance ToHtml RepositoryGet where
                 ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic pull request reviews currently support GitHub.com. Source context and configuration sync remain available for this host.", True)
           readiness
           when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ post (urls.repositoryReviewsPost pid rid) [class_ "grid items-end gap-3 sm:grid-cols-2"] do
-            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings
+            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings page.proofEnvironment
             button_ [type_ "submit", class_ $ "btn btn-sm mb-1 justify-self-start sm:col-span-2 " <> bool "btn-primary" "btn-outline" blocked] "Save review settings"
             when blocked $ p_ [class_ "text-xs text-textWeak sm:col-span-2"] "Saved settings take effect once setup is complete."
           div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
@@ -1210,13 +1237,28 @@ repositorySourceEnabledPostH pid rid form = do
   repositoryGetH pid rid
 
 
-repositoryReviewsPostH :: Projects.ProjectId -> GitSync.RepositoryId -> ImpactReviews.ReviewSettings -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoryGet))))
-repositoryReviewsPostH pid rid settings = do
+repositoryReviewsPostH :: Projects.ProjectId -> GitSync.RepositoryId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoryGet))))
+repositoryReviewsPostH pid rid form = do
   requireReviewWrite pid
   repository <- GitSync.getRepository pid rid >>= maybe (throwError err404) pure
   unless (repository.host == Git.GitHub && isNothing repository.apiBase) $ throwError err403
-  ImpactReviews.updateSettings pid settings{ImpactReviews.owner = T.toLower repository.owner, ImpactReviews.repo = T.toLower repository.repo}
+  saveReviewSettings pid repository.owner repository.repo form
   done . SettingsSaved . getResponse =<< repositoryGetH pid rid
+
+
+-- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
+saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
+saveReviewSettings pid owner repo form = do
+  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, includeEvidence = form.includeEvidence}
+  key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
+  let replacement
+        | form.removeCredentials == Just True = Just Nothing
+        | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
+  for_ replacement \credentials ->
+    whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
+      $ addErrorToast "Test credentials were not saved"
+      . Just
+      . ImpactReviews.credentialsErrorText
 
 
 -- | The view re-rendered after a review change.
@@ -1258,7 +1300,7 @@ codeMappingsContent :: Projects.ProjectId -> Maybe Text -> Maybe GitSync.GitHubC
 codeMappingsContent pid sampleM credentialM repositoryM = do
   session <- Projects.getSession
   -- The demo guest edits the demo, but its GitHub credential reaches operator repositories.
-  canEdit <- (CI.original session.user.email /= Projects.demoGuestEmail &&) . maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
+  canEdit <- (not (Projects.isDemoGuest session.user) &&) . maybe False (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid session.user.id
   allAccounts <- if canEdit then codeContextCredentials pid else GitSync.getGitHubCredentials pid
   let accounts = filter (\c -> maybe True (\r -> (r.host, r.apiBase) == (c.host, c.apiBase)) repositoryM) allAccounts
       requested = credentialM <|> (repositoryM >>= (.credentialId))
@@ -1267,7 +1309,9 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
   mappings <- filter (\m -> maybe True (\r -> mappingInRepository accounts r m) repositoryM) <$> CodeContext.getCodeMappings pid
   repoResult <- maybe (pure $ Right []) (credentialRepos ((\r -> (r.owner, r.repo)) <$> repositoryM)) credM
   reviewSettings <- filter (\settings -> maybe True (\r -> r.host == Git.GitHub && isNothing r.apiBase && (settings.owner, settings.repo) == (T.toLower r.owner, T.toLower r.repo)) repositoryM) <$> ImpactReviews.repositorySettings pid
+  environments <- ImpactReviews.proofEnvironments pid
   authConfig <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
+  let environmentOf settings = find (\e -> (e.owner, e.repo) == (settings.owner, settings.repo)) environments
   pure $ div_ [class_ "space-y-6"] do
     unless canEdit $ p_ [class_ "text-sm text-textWeak"] "A project editor can configure source context and pull request reviews."
     unless (null mappings) $ section_ [class_ "space-y-3 rounded-xl border border-strokeWeak p-4 sm:p-5"] do
@@ -1323,12 +1367,13 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
         if canEdit
           then form_ ([class_ "flex flex-wrap items-end gap-3 rounded-lg border border-strokeWeak p-3", hxPost_ (maybe (urls.impactReviewSettingsPost pid) (urls.repositoryReviewsPost pid . (.id)) repositoryM), hxTarget_ "#code-mappings-content"] <> scopedSwap) $ do
             span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml (settings.owner <> "/" <> settings.repo)
-            reviewSettingsFields_ settings.owner settings.repo (Just settings)
+            reviewSettingsFields_ settings.owner settings.repo (Just settings) (environmentOf settings)
             button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Save review settings"
           else div_ [class_ "space-y-1 rounded-lg border border-strokeWeak p-3"] do
             p_ [class_ "text-sm font-medium text-textStrong break-all"] $ toHtml $ settings.owner <> "/" <> settings.repo
             colorChip_ NeutralBadge "code-branch" $ triggerLabel settings.trigger
             p_ [class_ "text-xs text-textWeak"] $ if settings.includeEvidence then "Production evidence: aggregates and links" else "Production evidence: links only"
+            environmentStatus_ (environmentOf settings)
   where
     sample = fromMaybe "" sampleM
     editorUrl = maybe (urls.codeMappingsEditor pid Nothing Nothing) (\r -> urls.repositorySourceGet pid r.id Nothing Nothing) repositoryM
@@ -1430,7 +1475,7 @@ credentialRepos repositoryM cred = do
     Just repos -> pure $ Right repos
     Nothing ->
       ( runExceptT do
-          conn <- repoConn ctx.config cred
+          conn <- repoConn ctx cred
           case repositoryM of
             Nothing -> ExceptT $ maybe (Git.listTokenRepos conn) (const $ Git.listRepos conn) cred.installationId
             Just (owner, repo) -> pure <$> ExceptT (Git.fetchRepository conn $ Git.RepoRef owner repo "HEAD")
@@ -1580,7 +1625,7 @@ repositoryTokenPostH pid form = do
       token = T.strip form.accessToken
       safePage = page{content = (page.content :: RepositoryTokenGet){host = form.host, apiBase = form.apiBase, repoFullName = fullName}}
   result <- runExceptT do
-    conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn form.host form.apiBase token
+    conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager form.host form.apiBase token
     let (owner, name) = Git.splitFullName fullName
     when (T.null owner || T.null name) $ hoistEither $ Left "Enter the full repository name, such as team/checkout."
     repository <- ExceptT $ first (const "Could not access this repository. Check its name, server URL, and token permissions.") <$> Git.fetchRepository conn (Git.RepoRef owner name "HEAD")
@@ -1650,11 +1695,11 @@ codeContextCredential pid requested = do
 
 
 -- | A connection to the credential's host, minted per call because installation tokens expire.
-repoConn :: (IOE :> es, W.HTTP :> es) => EnvConfig -> GitSync.GitHubCredential -> ExceptT Text (Eff es) Git.GitConn
-repoConn cfg cred = do
+repoConn :: (IOE :> es, W.HTTP :> es) => AuthContext -> GitSync.GitHubCredential -> ExceptT Text (Eff es) Git.GitConn
+repoConn ctx cred = do
   creds <- hoistEither $ maybeToRight "That credential has neither an installation nor a token." $ GitSync.credentialCreds cred
-  token <- ExceptT $ GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey creds
-  hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn cred token
+  token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds
+  hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager cred token
 
 
 -- | Save a mapping. The two path fields are derived from the sample frame path when one is
@@ -1719,11 +1764,10 @@ saveCodeMapping pid form = do
     deriveFromRepo :: GitSync.GitHubCredential -> GitSync.RepoRef -> Text -> ATAuthCtx (Either MappingRejection (Text, Text))
     deriveFromRepo cred repoRef sample = do
       ctx <- Effectful.Reader.Static.ask @AuthContext
-      let cfg = ctx.config
       W.runHTTPWreqVia ctx.httpManager $ runExceptT do
         let unreadable :: Either Text b -> Either MappingRejection b
             unreadable = first (RepositoryUnreadable repoRef.repo)
-        conn <- ExceptT $ unreadable <$> runExceptT (repoConn cfg cred)
+        conn <- ExceptT $ unreadable <$> runExceptT (repoConn ctx cred)
         -- Whole tree, not a prefix: the point is to find where the frame path lands, and we do not
         -- yet know which directory that is. Paths only, so Bitbucket's missing blob shas cost nothing.
         (_, entries) <- ExceptT $ unreadable <$> Git.fetchTree conn repoRef ""
@@ -1754,10 +1798,10 @@ scopeLabel cm = from <> " → " <> to
     to = if T.null cm.sourceRoot then "repo root" else T.dropWhileEnd (== '/') cm.sourceRoot <> "/"
 
 
-impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettings -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
-impactReviewSettingsPostH pid settings = do
+impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
+impactReviewSettingsPostH pid form = do
   requireReviewWrite pid
-  ImpactReviews.updateSettings pid settings{ImpactReviews.owner = T.toLower settings.owner, ImpactReviews.repo = T.toLower settings.repo}
+  saveReviewSettings pid form.owner form.repo form
   done . SettingsSaved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
 
 

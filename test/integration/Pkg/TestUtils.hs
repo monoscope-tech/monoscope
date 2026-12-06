@@ -126,6 +126,7 @@ module Pkg.TestUtils (
   -- CLI test helpers
   runHTTPtoServant,
   withLiveServer,
+  connectsTo,
   testPid,
   -- OTLP mock data constructors
   createOtelLogAtTime,
@@ -148,6 +149,7 @@ where
 import BackgroundJobs qualified
 import Configuration.Dotenv qualified as Dotenv
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (newQSem)
 import Control.Exception (ErrorCall (..), bracket, finally, throwIO, try)
 import Control.Exception.Safe qualified as Safe
 import Control.Lens ((%~), (.~), (^.), (^..))
@@ -212,6 +214,7 @@ import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -223,6 +226,7 @@ import Network.HTTP.Types.Status (ok200)
 import Network.HTTP.Types.URI (parseQueryText)
 import Network.HTTP.Types.Version (http11)
 import Network.Minio qualified as Minio
+import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wreq qualified as W
 import OddJobs.Job (Job (..))
@@ -273,7 +277,7 @@ import Servant.API.UVerb (foldMapUnion)
 import Servant.Server qualified as ServantS
 import Servant.Types.SourceT qualified as Source
 import System.Clock (TimeSpec (TimeSpec))
-import System.Config (AuthContext (..), EnvConfig (..), mkTwilioContentSid)
+import System.Config (AuthContext (..), DeploymentEnv (Dev), EnvConfig (..), mkTwilioContentSid)
 import System.Config qualified as Config
 import System.Directory (doesFileExist, getFileSize, listDirectory)
 import System.Environment (setEnv)
@@ -912,6 +916,7 @@ withTestResources :: (TestResources -> IO ()) -> IO ()
 withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   projectCache <- newCache (Just $ TimeSpec (60 * 60) 0)
   projectKeyCache <- newCache (Just $ TimeSpec (60 * 60) 0)
+  keyUseStamps <- newCache (Just $ TimeSpec (60 * 60) 0)
   logsPatternCache <- newCache (Just $ TimeSpec (30 * 60) 0) -- Cache for log patterns, 30 minutes TTL
   hostStatsCache <- newCache (Just $ TimeSpec 300 0)
   endpointStatsCache <- newCache (Just $ TimeSpec 300 0)
@@ -927,6 +932,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   hasqlJobs <- mkHasqlPool 2 cstr
   hasqlTf <- mkHasqlPool 2 tfPgUrl
   tfChartPool <- newPool $ setNumStripes (Just 1) $ defaultPoolConfig (connectPostgreSQL tfPgUrl) close 60 2
+  stampsReceipt <- Config.storeHasReceiptColumn tfChartPool
   sessAndHeader <- testSessionHeader pool hasqlMain
 
   -- Load .env file for tests (to get OPENAI_API_KEY and other non-database configs)
@@ -953,11 +959,12 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
         Nothing -> (envConfig0, False)
       -- Bot and billing ingress verify signatures made with the test keys (signSlackBody, signDiscordPayload, BillingSpec).
       -- Tests never use a Kafka broker, whatever KAFKA_BROKERS the local .env sets.
-      envConfig = envConfig1{kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
+      envConfig = envConfig1{environment = Dev, kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
   extractionWorker <- ExtractionWorker.initWorkerState envConfig.extractionWorkerShards envConfig.extractionQueueCapacity
   atomically $ writeTVar extractionWorker.lifecycle ExtractionWorker.Accepting
   traceSessionCache <- QueryCache.newTraceSessionCache
   tfCircuit <- ExtractionWorker.newCircuitBreaker
+  demoReadSlots <- newQSem 4
   ingestBudget <- IngestBudget.newIngestBudget
   metricCatalogBuffer <- Telemetry.newMetricCatalogBuffer
   -- Tests are a single process, so the local hub is the honest transport: a test that
@@ -968,12 +975,15 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
   let liveTail = LiveTail.Runtime{transport = LiveTail.PostgresRelay, cache = liveTailCache, hub = liveTailHub, relayBuffer = liveTailBuffer, emit = LiveTail.deliver liveTailHub}
 
   httpManager <- Tracing.newTracedManager HCTLS.tlsManagerSettings
-  (scrapeManager, probeManager) <- Config.newProbeManagers internalAddress
+  -- A project's own destinations here are loopback fixtures (MinIO, Git hosts); specs of the refusal build their own.
+  (tenantManager, _, _) <- Config.newProbeManagers Config.resolveHost (const False)
+  (_, scrapeManager, probeManager) <- Config.newProbeManagers Config.resolveHost internalAddress
   -- MaxMind's published test database: 81.2.69.142 is London, 89.160.20.112 Linköping.
   geoDb <- GeoIP2.openGeoDB "test/fixtures/GeoIP2-City-Test.mmdb"
   let atAuthCtx =
         AuthContext
           httpManager
+          tenantManager
           scrapeManager
           probeManager
           pool
@@ -982,7 +992,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           hasqlMain
           hasqlJobs
           hasqlTf
-          False
+          (Telemetry.TfWrite False stampsReceipt)
           projectCache
           logsPatternCache
           hostStatsCache
@@ -992,9 +1002,11 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
           codeBlobCache
           repoListCache
           projectKeyCache
+          keyUseStamps
           extractionWorker
           traceSessionCache
           tfCircuit
+          demoReadSlots
           ingestBudget
           metricCatalogBuffer
           liveTail
@@ -1616,7 +1628,8 @@ drainExtractionWorker TestResources{..} = do
       unless drained $ ExtractionWorker.withNextWork queue process >> drainQueue queue process
 
 
-processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString)] -> IO ()
+-- | Pub/Sub messages as (ack id, body, x-api-key attribute); a new project takes none without its key.
+processMessagesAndBackgroundJobs :: TestResources -> [(Text, ByteString, Maybe Text)] -> IO ()
 processMessagesAndBackgroundJobs tr@TestResources{..} msgs = do
   _ <- runTestBg frozenTime tr $ ProcessMessage.processMessages msgs HM.empty
   drainExtractionWorker tr
@@ -1663,7 +1676,7 @@ mergeSpanRequests reqs = defMessage & TSF.resourceSpans .~ concatMap (^. TSF.res
 -- | Helper to create an API key for testing using handler
 createTestAPIKey :: TestResources -> Projects.ProjectId -> Text -> IO Text
 createTestAPIKey tr projectId keyName = do
-  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing)
+  (_, result) <- toServantResponse tr $ Api.apiPostH projectId (Api.GenerateAPIKeyForm keyName Nothing (Just ScopeFull))
   case result of
     Done (Api.ApiPost _ _ (Just (_, keyText))) -> pure keyText
     _ -> error "Failed to create API key via handler"
@@ -1907,6 +1920,15 @@ runHTTPtoServant tr = interpret $ \_ -> \case
 -- @send-event@, which ships OTLP/HTTP outside the 'HTTP' effect.
 withLiveServer :: TestResources -> (Int -> IO a) -> IO a
 withLiveServer tr = Warp.testWithApplication (pure $ Server.hashedAssetMiddleware $ Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+
+
+-- | Whether @k@, given a loopback listener's port, opened a TCP connection to it. The listener
+-- answers 200 to any HTTP request; what @k@ throws (a failed TLS handshake, a refusal) is ignored.
+connectsTo :: (Int -> IO a) -> IO Bool
+connectsTo k = do
+  opened <- newIORef False
+  Warp.testWithApplicationSettings (Warp.setOnOpen (\_ -> True <$ writeIORef opened True) Warp.defaultSettings) (pure \_ respond -> respond $ Wai.responseLBS ok200 [] "") (void . Safe.tryAny . k)
+  readIORef opened
 
 
 extractPath :: String -> Text

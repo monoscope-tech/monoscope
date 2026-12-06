@@ -8,7 +8,7 @@ module Pkg.Queue (
   pollKafkaBatch,
   parseKafkaFetchQueues,
   ConsumerEff,
-  publishJSONToKafka,
+  publishRawToKafka,
   publishToDeadLetterQueue,
   getOrInitKafkaProducer,
   kafkaSaslExtraProps,
@@ -223,17 +223,19 @@ runParkingReplayWith getProducer props dlq cap =
     -- Delivery reports, not an empty producer queue, authorize advancing offsets.
     let commit = KE.flushProducer >> KE.commitAllOffsets K.OffsetCommit
         dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]
-        go n misses
-          | n >= cap || misses >= 3 = pure n
+        -- An empty poll before the group assigns a partition says nothing about the topic: a slow
+        -- rebalance once ended the replay having moved nothing. Waiting for an assignment has its own bound.
+        go n misses unassigned
+          | n >= cap || misses >= 3 || unassigned >= 12 = pure n
           | otherwise =
               KE.pollMessage (K.Timeout 5000) >>= \case
-                Nothing -> go n (misses + 1)
+                Nothing -> KE.assignment >>= \assigned -> if null assigned then go n misses (unassigned + 1) else go n (misses + 1) unassigned
                 Just rec -> do
                   let headers = filter ((`notElem` dropHdrs) . fst) $ K.headersToList rec.crHeaders
                   KE.produceMessage $ KP.ProducerRecord (K.TopicName dlq) KP.UnassignedPartition rec.crKey rec.crValue (K.headersFromList headers)
                   when (n `mod` 200 == 199) commit
-                  go (n + 1) 0
-    moved <- go 0 0
+                  go (n + 1) 0 unassigned
+    moved <- go 0 0 0
     when (moved > 0) commit
     pure moved
 
@@ -280,7 +282,7 @@ runBatchSpan spanName system topic n headers attrs run = withSpanKind Consumer s
 -- pubsubService connects to the pubsub service and listens for  messages,
 -- then it calls the processMessage function to process the messages, and
 -- acknoleges the list message in one request.
-pubsubService :: Log.Logger -> AuthContext -> TracerProvider -> [Text] -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
+pubsubService :: Log.Logger -> AuthContext -> TracerProvider -> [Text] -> ([(Text, ByteString, Maybe Text)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
 pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
   let envConfig = appCtx.config
   creds <- case envConfig.googleServiceAccountB64 of
@@ -305,7 +307,7 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
           $ LogBase.logAttention
             "pubsubService: skipped messages with no ackId or data"
             (AE.object ["topic" AE..= topic, "skipped" AE..= length unreadable, "received" AE..= length messages, "message_ids" AE..= mapMaybe (^? field @"message" . _Just . field @"messageId" . _Just) unreadable])
-        let msgAttrs = maybeToMonoid $ messages ^? L.folded . field @"message" . _Just . field @"attributes" . _Just . field @"additional"
+        let msgAttrs = HM.delete pubsubKeyAttr . maybeToMonoid $ messages ^? L.folded . field @"message" . _Just . field @"attributes" . _Just . field @"additional"
 
         msgIds <-
           tryAny
@@ -323,7 +325,7 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
             >>= \batchRes ->
               liftIO
                 $ fromRight []
-                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks appCtx.config.kafkaDeadLetterTopic topic validMsgs msgAttrs batchRes)))
+                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks appCtx.config.kafkaDeadLetterTopic topic [(a, b) | (a, b, _) <- validMsgs] msgAttrs batchRes)))
 
         unless (null msgIds)
           $ void
@@ -340,18 +342,27 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
 
 
 -- | Split a pull into the messages the pipeline can read and those it cannot: no ackId or no data.
+-- A readable message carries its 'pubsubKeyAttr' attribute, the API key it was published with.
 --
 -- >>> import Gogol.Data.Base64 (Base64 (..))
 -- >>> let msg ack body = PubSub.newReceivedMessage & field @"ackId" L..~ ack & field @"message" L..~ Just (PubSub.newPubsubMessage & field @"data'" L..~ (Base64 <$> body))
--- >>> bimap length (map fst) $ readablePubsubMessages [msg (Just "a1") (Just "{}"), msg Nothing (Just "{}"), msg (Just "a3") Nothing]
--- (2,["a1"])
-readablePubsubMessages :: [PubSub.ReceivedMessage] -> ([PubSub.ReceivedMessage], [(Text, ByteString)])
-readablePubsubMessages = partitionWith \msg -> maybeToRight msg $ (,) <$> msg.ackId <*> msg ^? field @"message" . _Just . field @"data'" . _Just . _Base64
+-- >>> let keyed = msg (Just "a2") (Just "{}") & field @"message" . _Just . field @"attributes" L..~ Just (PubSub.newPubsubMessage_Attributes $ one (pubsubKeyAttr, "k2"))
+-- >>> bimap length (map \(a, _, k) -> (a, k)) $ readablePubsubMessages [msg (Just "a1") (Just "{}"), keyed, msg Nothing (Just "{}"), msg (Just "a3") Nothing]
+-- (2,[("a1",Nothing),("a2",Just "k2")])
+readablePubsubMessages :: [PubSub.ReceivedMessage] -> ([PubSub.ReceivedMessage], [(Text, ByteString, Maybe Text)])
+readablePubsubMessages = partitionWith \msg ->
+  maybeToRight msg $ (,,msg ^? field @"message" . _Just . field @"attributes" . _Just . field @"additional" . L.ix pubsubKeyAttr) <$> msg.ackId <*> msg ^? field @"message" . _Just . field @"data'" . _Just . _Base64
+
+
+-- | The Pub/Sub message attribute carrying the publisher's API key. Kept out of batch attributes,
+-- which reach span attributes and DLQ headers.
+pubsubKeyAttr :: Text
+pubsubKeyAttr = "x-api-key"
 
 
 -- | Publish a value to a Kafka topic verbatim, with the given headers. The
 -- bytes are written exactly as given — structured-data callers must encode
--- themselves ('publishJSONToKafka'); binary callers (the DLQ) pass the original
+-- themselves (e.g. 'AE.encode'); binary callers (the DLQ) pass the original
 -- message bytes so the consumer decodes them unchanged.
 publishRawToKafka :: KE.KafkaProducer :> es => Text -> ByteString -> HM.HashMap Text Text -> Eff es ()
 publishRawToKafka topicName messageData attributes =
@@ -363,13 +374,6 @@ publishRawToKafka topicName messageData attributes =
       , prValue = Just messageData
       , prHeaders = KP.headersFromList $ map (bimap (BC.pack . toString) (BC.pack . toString)) $ HM.toList attributes
       }
-
-
--- | Publish JSON-encoded structured data. ONLY for genuine JSON payloads —
--- never raw binary (protobuf): JSON-string-encoding quotes and escapes the
--- bytes into an undecodable blob (the DLQ uses 'publishRawToKafka' directly).
-publishJSONToKafka :: (AE.ToJSON a, KE.KafkaProducer :> es) => Text -> a -> HM.HashMap Text Text -> Eff es ()
-publishJSONToKafka topicName jsonData = publishRawToKafka topicName (BC.toStrict $ AE.encode jsonData)
 
 
 -- | Which consumer loop this is. 'KafkaDlqReplay' consumes the dead-letter
@@ -988,7 +992,7 @@ publishToDeadLetterQueue base messages attributes = do
       -- due time so the replay consumer enforces the tier's backoff.
       let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
           attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
-          -- Raw message bytes verbatim — NEVER via publishJSONToKafka, which would
+          -- Raw message bytes verbatim — NEVER JSON-encoded, which would
           -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
           publish t attrs = Nothing <$ publishRawToKafka t msgData attrs
       case retryDestination tiers park errorReason attempt of

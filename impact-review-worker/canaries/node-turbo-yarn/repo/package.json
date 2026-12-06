@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "packageManager": "yarn@1.22.22",
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "build": "turbo run build"
+  },
+  "devDependencies": {
+    "turbo": "2.11.13"
+  }
+}

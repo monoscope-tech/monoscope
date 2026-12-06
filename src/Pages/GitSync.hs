@@ -199,7 +199,7 @@ saveGitSyncH pid existingM form = act do
   let encKey = encodeUtf8 ctx.config.apiKeyEncryptionSecretKey
       host = fromMaybe Git.GitHub form.host
       validation = case existingM of
-        Nothing -> void $ Git.mkGitConn host form.apiBase form.accessToken
+        Nothing -> void $ Git.mkGitConn ctx.tenantManager host form.apiBase form.accessToken
         Just _ -> bimap Git.BadEndpoint (const ()) $ Git.validateOrigin host form.apiBase
   -- The host/origin pair is vetted on its own: an update that keeps the stored token has no
   -- token to build a connection with, and 'Git.validateOrigin' is the half of the check that
@@ -207,7 +207,7 @@ saveGitSyncH pid existingM form = act do
   forM validation \() -> do
     -- Detecting the default branch needs a token, so a form that kept the stored one falls
     -- back to "main" rather than asking the host with a credential it does not have.
-    branch <- case (T.null form.branch, Git.mkGitConn host form.apiBase form.accessToken) of
+    branch <- case (T.null form.branch, Git.mkGitConn ctx.tenantManager host form.apiBase form.accessToken) of
       (False, _) -> pure form.branch
       (True, Right conn) -> W.runHTTPWreqVia ctx.httpManager $ Git.defaultBranchOf conn (Git.RepoRef form.owner form.repo "HEAD")
       -- No usable token, so nothing to ask the host with; "main" is what the field would
@@ -572,7 +572,7 @@ repositoryDashboardPostH pid rid form = do
           if T.null (T.strip form.branch)
             then do
               token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey credentials
-              conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn account token
+              conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
               ExceptT $ first (const "Could not detect the default branch. Enter a branch or check this account’s repository access.") <$> Git.fetchDefaultBranch conn (Git.RepoRef page.content.repository.owner page.content.repository.repo "HEAD")
             else pure $ T.strip form.branch
         secret <-
@@ -862,7 +862,7 @@ githubAppSelectRepoH pid form = act do
       Just available -> pure available
       Nothing -> withExceptT RepositoryListFailed do
         token <- ExceptT $ GitSync.githubToken ctx.config.githubAppId ctx.config.githubAppPrivateKey creds
-        conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn Git.GitHub Nothing token
+        conn <- hoistEither $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing token
         available <- ExceptT $ Git.listRepos conn
         lift $ liftIO $ Cache.insert ctx.repoListCache account.id available
         pure available

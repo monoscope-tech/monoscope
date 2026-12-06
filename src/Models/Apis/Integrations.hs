@@ -16,10 +16,10 @@ module Models.Apis.Integrations (
   getProjectSlackData,
   updateSlackDefaultChannel,
   getDashboardsForDiscord,
-  getDashboardsForSlack,
-  getDashboardsForWhatsapp,
+  getProjectDashboards,
   getDiscordData,
   deleteSlackData,
+  redactSlackEvents,
   SlackInstall (..),
   createSlackInstall,
   SlackAuthorization (..),
@@ -947,24 +947,46 @@ dashboardsByProjectJoin :: DB es => HI.Sql -> Eff es [(Text, Text)]
 dashboardsByProjectJoin joinWhere = Hasql.interp ([HI.sql|SELECT d.title, d.id::text FROM projects.dashboards d |] <> joinWhere)
 
 
-getDashboardsForSlack :: DB es => Projects.ProjectId -> Eff es [(Text, Text)]
-getDashboardsForSlack pid = dashboardsByProjectJoin [HI.sql|WHERE d.project_id = #{pid}|]
-
-
-getDashboardsForWhatsapp :: DB es => Text -> Eff es [(Text, Text)]
-getDashboardsForWhatsapp number =
-  dashboardsByProjectJoin
-    [HI.sql|JOIN projects.teams t ON t.project_id = d.project_id
-            WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL
-              AND #{number} = ANY(t.phone_numbers) AND ^{liveProjectSql "d.project_id"}|]
+getProjectDashboards :: DB es => Projects.ProjectId -> Eff es [(Text, Text)]
+getProjectDashboards pid = dashboardsByProjectJoin [HI.sql|WHERE d.project_id = #{pid}|]
 
 
 getDashboardsForDiscord :: DB es => Text -> Eff es [(Text, Text)]
 getDashboardsForDiscord guildId = dashboardsByProjectJoin [HI.sql|JOIN apis.discord dd ON d.project_id = dd.project_id WHERE dd.guild_id = #{guildId} AND ^{liveProjectSql "d.project_id"}|]
 
 
+-- | A workspace's receipts lose their message content once no project keeps it installed.
 deleteSlackData :: DB es => Projects.ProjectId -> Eff es Int64
-deleteSlackData pid = Hasql.interpExecute [HI.sql|DELETE FROM apis.slack WHERE project_id = #{pid}|]
+deleteSlackData pid =
+  Hasql.interpScalar
+    [HI.sql|WITH removed AS (DELETE FROM apis.slack WHERE project_id = #{pid} RETURNING team_id),
+    redacted AS (^{redactSlackEventsSql uninstalled} RETURNING 1)
+    SELECT count(*) FROM removed|]
+  where
+    uninstalled =
+      [HI.sql|team_id IN (SELECT team_id FROM removed)
+      AND NOT EXISTS (SELECT 1 FROM apis.slack other WHERE other.team_id = slack_events.team_id AND other.project_id <> #{pid})|]
+
+
+-- | Retention for processed receipts received before the cutoff.
+redactSlackEvents :: DB es => UTCTime -> Eff es Int64
+redactSlackEvents cutoff = Hasql.interpExecute $ redactSlackEventsSql [HI.sql|processed_at IS NOT NULL AND received_at < #{cutoff}|]
+
+
+-- | Strip what users wrote (including a shortcut's quoted message). Identity and
+-- routing fields stay: dedup, run provenance and thread joins still read them, and
+-- @text@ stays as "" so stored human messages still decode.
+redactSlackEventsSql :: HI.Sql -> HI.Sql
+redactSlackEventsSql scope =
+  [HI.sql|UPDATE apis.slack_events SET redacted_at = now(), payload = payload || jsonb_build_object('event',
+    ((payload->'event') - #{content}::text[])
+    || CASE WHEN payload->'event' ? 'text' THEN '{"text": ""}'::jsonb ELSE '{}'::jsonb END
+    || CASE WHEN jsonb_typeof(payload #> '{event,shortcut,message}') = 'object'
+      THEN jsonb_build_object('shortcut', jsonb_set(payload #> '{event,shortcut}', '{message}', (payload #> '{event,shortcut,message}') - #{content}::text[]))
+      ELSE '{}'::jsonb END)
+  WHERE redacted_at IS NULL AND jsonb_typeof(payload->'event') = 'object' AND ^{scope}|]
+  where
+    content = V.fromList @Text ["text", "blocks", "attachments", "files", "message", "previous_message"]
 
 
 -- Slack Connect: a channel in Monoscope's own workspace shared with a customer project.

@@ -4,6 +4,7 @@
 module Pages.DashboardWidgetsSpec (spec) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (newQSem)
 import Control.Exception qualified as E
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
@@ -51,7 +52,7 @@ import Pages.Projects qualified as ManageMembers
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.Git qualified as Git
-import Pkg.Parser (SqlQueryCfg (..), TemplateLang (..), browserKql, defSqlQueryCfg, fillQueryTemplate, parseQueryToAST, variablePresets)
+import Pkg.Parser (SqlQueryCfg (..), TemplateLang (..), browserKql, defSqlQueryCfg, fillQueryTemplate, parseQueryToAST, templateBindings, variablePresets)
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.TestUtils
@@ -76,6 +77,7 @@ import Web.ApiTypes qualified as ApiTypes
 import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (fromForm, urlDecodeAsForm)
+import Web.I18n qualified as I18n
 import Web.Routes qualified as Routes
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -761,12 +763,14 @@ spec = around withTestResources $ describe "Dashboard widgets" do
         userId = (Servant.getResponse tr.trSessAndHeader).user.id
         setPermission p = dbExec tr "UPDATE projects.project_members SET permission = ? WHERE project_id = ? AND user_id = ?" (p, testPid, userId)
         chart source ps = toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just source) (Just Charts.DTText) (Just testPid) Nothing (Just clientSql) (Just "24H") Nothing Nothing Nothing Nothing ps
-        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] (Just clientSql) Nothing)]
+        signed = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] def{Widget.sql = Just clientSql, Widget.dbSource = Just Hasql.SqlTimefusion})]
     original <- dbOne tr "SELECT permission FROM projects.project_members WHERE project_id = ? AND user_id = ?" (testPid, userId)
     (.error) <$> chart Hasql.SqlTimefusion [] `shouldReturn` Nothing
     E.bracket_ (setPermission ProjectMembers.PView) (setPermission (original :: ProjectMembers.Permissions)) do
       E.try @E.SomeException (chart Hasql.SqlTimefusion []) >>= (`shouldSatisfy` isLeft)
       (.error) <$> chart Hasql.SqlTimefusion signed `shouldReturn` Nothing
+      -- signedSql_otherStore_refused: the store was not signed, so a viewer could move signed SQL onto the other pool.
+      E.try @E.SomeException (chart Hasql.SqlPostgres signed) >>= (`shouldSatisfy` isLeft)
 
     -- Dashboard variables reached widget SQL verbatim, so a quote ended the literal and the rest ran
     -- as SQL; and request params merged after the server presets could re-point `project_id`.
@@ -775,7 +779,121 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (md.error :: Maybe Text) `shouldBe` Nothing
     md.dataText `shouldBe` [["a' OR 'x'='x", testPid.toText]]
 
-  -- The probe counts real executions (each run advances the sequence), so a hit repeats a value.
+  -- postgresSqlScope_otherProject_neverReturned: every shape a statement can read a tenant table
+  -- through returns only the scoping project's rows. evalFunction_refused: eval(text) ran a table
+  -- named in a literal unscoped. projectIdFilter_inQuotedName_doesNotCount: a substring check took a
+  -- quoted column name for the filter. signedSql_requestValues_stayData: a variable left unquoted
+  -- was spliced into signed SQL as code.
+  it "user SQL binds to its project: every read shape, the filter check, and signed request values" \tr -> do
+    a <- createTestProject tr "Scope A"
+    b <- createTestProject tr "Scope B"
+    for_ [a, b] \p -> dbExec tr "INSERT INTO apis.endpoints (project_id, url_path) VALUES (?, ?)" (p, p.toText)
+    let own = "project_id='" <> a.toText <> "'"
+        run q = fmap (\rs -> ordNub [v | row <- V.toList rs, AE.String v <- V.toList row]) <$> runQueryEffect tr (LogQueries.executeSecuredQuery a (LogQueries.SecuredSql LogQueries.SqlPostgres q) 100)
+    for_
+      [ "SELECT url_path FROM apis.endpoints WHERE " <> own <> " OR TRUE"
+      , "SELECT url_path FROM \"APIS\".\"Endpoints\" WHERE " <> own <> " OR TRUE"
+      , "SELECT url_path FROM apis.endpoints WHERE url_path IN (SELECT url_path FROM apis . endpoints) AND (" <> own <> " OR TRUE)"
+      , "WITH e AS (SELECT * FROM apis.endpoints) SELECT url_path FROM e WHERE " <> own <> " OR TRUE"
+      , "SELECT e.url_path FROM generate_series(1, 2) g JOIN apis.endpoints e ON TRUE WHERE e." <> own <> " OR TRUE"
+      , "SELECT e.url_path FROM generate_series(1, 2) g, LATERAL (SELECT url_path FROM apis.endpoints WHERE " <> own <> " OR TRUE) e"
+      ]
+      \q -> run q `shouldReturn` Right [a.toText]
+    traverse (fmap isLeft . run) ["SELECT eval('SELECT count(*)::int FROM apis.endpoints')::text FROM apis.endpoints WHERE " <> own, "SELECT url_path AS \"" <> own <> "\" FROM apis.endpoints" :: Text]
+      `shouldReturn` [True, True]
+
+    let tmpl = "SELECT url_path FROM apis.endpoints WHERE project_id='{{project_id}}' AND {{const-f}} AND url_path = {{var-p}} AND url_path <> {{table_search}}"
+        sign = [("sql_sig", Just $ Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey a [("const-f", Just "TRUE")] def{Widget.sql = Just tmpl, Widget.dbSource = Just Hasql.SqlPostgres})]
+        chart ps = map V.toList . V.toList . (.dataText) <$> toBaseServantResponse tr (atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just a) Nothing (Just tmpl) (Just "24H") Nothing Nothing Nothing Nothing (sign <> ps))
+        values p = [("const-f", Just "TRUE"), ("var-p", Just p), ("table-search", Just "x' OR TRUE --"), ("custom", Just "FALSE")]
+    setRole tr a ProjectMembers.PView
+    traverse (chart . values) ([a.toText, "url_path"] :: [Text]) `shouldReturn` [[[a.toText]], []]
+    E.try @E.SomeException (chart [("const-f", Just "TRUE OR TRUE"), ("var-p", Just a.toText)]) >>= (`shouldSatisfy` isLeft)
+
+  -- signedTable_defaultSort_isSigned: tableQuery splices a widget's default_sort into its signed SQL,
+  -- and a viewer could send any. storedWidgetSql_needsMember: the demo guest (PEdit) could store SQL
+  -- that the next render signed for it. widgetEditor_storedId_notScript: the editor's save handler
+  -- spliced a stored widget id into JS. widgetPng_sessionLink_expires: a member's PNG link ran live
+  -- queries forever. demoChartReads_bounded: the demo's charts could hold every TimeFusion connection.
+  it "widget authority: signatures cover order and store, stored SQL needs a member, ids stay data, links lapse, demo reads are bounded" \tr -> do
+    let signed = Widget.signWidgetSql tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] tableWidget
+        widgetGet w = Routes.widgetGetH testPid (Just $ decodeUtf8 $ AE.encode w) Nothing Nothing Nothing Nothing []
+    setRole tr testPid ProjectMembers.PView
+    traverse (httpStatus tr . widgetGet) [signed, signed{Widget.defaultSort = Widget.mkSqlOrder "(SELECT 1)"}, signed{Widget.dbSource = Just Hasql.SqlTimefusion}] `shouldReturn` [200, 403, 403]
+    setRole tr testPid ProjectMembers.PAdmin
+
+    dashId <- newDashboard tr "overview.yaml" "Widget authority"
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    let asGuest = tr{trSessAndHeader = guest}
+        yaml = Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm
+    traverse (httpStatus asGuest . Dashboards.dashboardWidgetPutH testPid dashId Nothing Nothing) [widgetOf Widget.WTStat "KQL", (widgetOf Widget.WTStat "SQL"){Widget.query = Nothing, Widget.sql = Just "SELECT 1"}] `shouldReturn` [200, 403]
+    httpStatus asGuest (yaml "widgets:\n  - {type: stat, title: SQL, sql: SELECT 1}\n") `shouldReturn` 403
+
+    let hostile = "a'),window.__x=1,('"
+    _ <- testServant tr $ yaml $ "widgets:\n  - {id: \"" <> hostile <> "\", type: stat, title: Id, query: name != null}\n"
+    editor <- renderT <$> call tr (Dashboards.dashboardWidgetExpandGetH testPid dashId hostile Nothing)
+    filter (`T.isInfixOf` editor) ["(&#39;a&#39;)", "&#39;ida&#39;)"] `shouldBe` []
+
+    posted <- call tr $ Widget.widgetPostH testPid Nothing Nothing Nothing (widgetOf Widget.WTStat "Png")
+    stamped <- maybe (pure Nothing) (Widget.decodeWidgetZ . decodeUtf8 . urlDecode True . encodeUtf8 . T.takeWhile (/= '&') . snd . T.breakOnEnd "widgetZ=") posted.pngUrl
+    (stamped >>= AE.decodeStrict @Widget.Widget . encodeUtf8 >>= (.pngExpiresAt)) `shouldSatisfy` isJust
+    let lapsed = decodeUtf8 $ AE.encode (widgetOf Widget.WTStat "Png"){Widget.pngExpiresAt = Just $ addUTCTime (-60) frozenTime}
+        png = Routes.widgetPngGetH testPid (Just lapsed) Nothing Nothing Nothing Nothing Nothing Nothing (Just $ Widget.signWidgetUrl tr.trATCtx.config.apiKeyEncryptionSecretKey testPid lapsed) []
+    toBaseServantResponse tr (catchError @Servant.ServerError (png $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)) `shouldReturn` 403
+
+    none <- newQSem 0
+    other <- createTestProject tr "Not the demo"
+    let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}
+        chartOn pid = runQueryEffect starved $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just Charts.DTFloat) (Just pid) Nothing (Just "SELECT 1::float") (Just "24H") Nothing Nothing Nothing Nothing []
+    timeout 1_000_000 (chartOn testPid) >>= (`shouldSatisfy` isNothing)
+    (.error) <$> chartOn other `shouldReturn` Nothing
+
+  -- sqlScope_stringLiteralTableName_isRefused: DataFusion reads FROM 'otel_logs_and_spans' as the
+  -- table, past the project's shadow. chartSql_postgres_readOnly: chart SQL ran in autocommit, so a
+  -- SELECT calling setval moved a sequence every tenant shares. widgetSql_requestPlaceholder_notSpliced:
+  -- a placeholder that is no preset, var- or const- was filled from the page URL and signed for any
+  -- viewer. remoteDashboardFile_needsMember: the demo guest (PEdit) could have a remote dashboard's
+  -- SQL signed. copySql_storedDashboardId_staysData: a child's stored dashboard id was spliced into
+  -- the Copy SQL script.
+  it "chart SQL stays scoped: literal table names, read-only Postgres, unsigned placeholders, remote files, stored ids" \tr -> do
+    dashId <- newDashboard tr "" "Scoped SQL"
+    Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    let remote = Just "http://127.0.0.1:1/dashboard.yaml"
+    sequence [httpStatus tr{trSessAndHeader = guest} (Dashboards.dashboardGetH testPid dashId remote Nothing Nothing Nothing Nothing []), httpStatus tr{trSessAndHeader = guest} (Dashboards.dashboardTabGetH testPid dashId "main" remote Nothing Nothing Nothing Nothing [])] `shouldReturn` [403, 403]
+
+    addWidgets tr dashId [(widgetOf Widget.WTGroup "group"){Widget.children = Just [(widgetOf Widget.WTTimeseries "child"){Widget._dashboardId = Just "spec' + 'id"}]}]
+    (_, PageCtx _ page) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
+    T.isInfixOf "dashboard_id=spec" (renderT page) `shouldBe` False
+
+    other <- createTestProject tr "Literal table tenant"
+    theirs <- createTestAPIKey tr other "literal-table"
+    ingestTrace tr theirs "GET /literal-table" frozenTime
+    let literal = "SELECT count(*)::double precision FROM 'otel_logs_and_spans' WHERE project_id = '" <> other.toText <> "'"
+    (\md -> (isJust md.error, md.dataFloat)) <$> sqlChart tr (Just Hasql.SqlTimefusion) Charts.DTFloat literal [] `shouldReturn` (True, Nothing)
+    -- sqlScope_quotedKeywordAlias_keepsFromListOpen: a quoted alias spelled like a clause keyword
+    -- ended the FROM list, so the literal after its comma read the other project's rows.
+    mine <- createTestAPIKey tr testPid "literal-table-own"
+    ingestMetric tr mine [] [] "literal.table.alias" 1 frozenTime
+    let aliased = "SELECT count(*)::double precision FROM otel_metrics \"where\", 'otel_logs_and_spans' s WHERE s.project_id = '" <> other.toText <> "'"
+    (\md -> (isJust md.error, md.dataFloat)) <$> sqlChart tr (Just Hasql.SqlTimefusion) Charts.DTFloat aliased [] `shouldReturn` (True, Nothing)
+    map (isLeft . LogQueries.scopeUserSql False testPid) ["SELECT 1 FROM otel_metrics m, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics JOIN ('otel_logs_and_spans') ON TRUE", "SELECT 1 FROM public.'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 2 FROM 'otel_metrics') s", "SELECT 1 FROM otel_metrics \"select\", 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics m, otel_logs_and_spans \"Group\", 'otel_metrics'", "SELECT 1 FROM otel_metrics AS where, 'otel_logs_and_spans'", "SELECT 1 FROM otel_metrics values, 'otel_logs_and_spans'", "SELECT 1 FROM (SELECT 1) \"order\" JOIN otel_metrics ON TRUE, 'otel_logs_and_spans'"] `shouldBe` replicate 9 True
+    map (isRight . LogQueries.scopeUserSql False testPid) ["SELECT 'a', 'b' FROM otel_metrics WHERE name IN ('a', 'b')", "SELECT substring(m.name FROM 'x') FROM otel_metrics m JOIN otel_logs_and_spans s ON s.name = 'y'", "SELECT 1 FROM otel_metrics CROSS JOIN (VALUES ('p50', 0.5), ('p75', 0.75)) AS q(n, p)", "SELECT \"where\".name, 'x' FROM otel_metrics \"where\" WHERE \"where\".name = 'y' ORDER BY 1", "SELECT \"order\", 'a' FROM otel_metrics GROUP BY 1, 2"] `shouldBe` replicate 5 True
+
+    dbExec tr "CREATE SEQUENCE spec_readonly_probe" ()
+    isJust . (.error) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat "SELECT setval('spec_readonly_probe', 42)::double precision" [] `shouldReturn` True
+    dbOne tr "SELECT last_value FROM spec_readonly_probe" () `shouldReturn` (1 :: Int)
+
+    let undeclared = (def :: Widget.Widget){Widget.wType = Widget.WTTable, Widget.dbSource = Just Hasql.SqlPostgres, Widget.sql = Just "SELECT 'kept'::text AS v WHERE TRUE {{time_filter_sql}}"}
+        injected = [("time_filter_sql", Just "AND FALSE"), ("const-zz", Just "TRUE OR TRUE")]
+        secret = tr.trATCtx.config.apiKeyEncryptionSecretKey
+    md <- runQueryEffect tr $ runConcurrent $ Dashboards.widgetMetrics testPid (Just "24h", Nothing, Nothing) injected undeclared
+    isJust md.error `shouldBe` True
+    Widget.sqlSignature secret testPid injected undeclared `shouldBe` Widget.sqlSignature secret testPid [] undeclared
+    templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x"), ("custom", Just "FALSE")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}" `shouldBe` [("const-f", "TRUE")]
+    (_, resolved) <- runQueryEffect tr $ runConcurrent $ Dashboards.resolveDashboardParams testPid frozenTime (Just "24h", Nothing, Nothing) injected def
+    lookup "const-zz" resolved `shouldBe` Nothing
+
+  -- The probe reads the clock as it runs (chart SQL is read-only), so a hit repeats a value and a run never does.
   it "chart cache: refreshing a live range never sends a query narrower than one bucket" \tr -> do
     -- The partial-first-bucket re-read sent TimeFusion a 1-6s sliver per widget per 15s refresh.
     -- A `since` window ends at `now`, not Nothing (parseSince), which once disabled the alignment.
@@ -792,20 +910,21 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     [(lo, hi) | (Just lo, Just hi) <- ranges, diffUTCTime hi lo < 10] `shouldBe` []
 
   it "complete-result SQL cache: hits, isolates keys, shares across stream and JSON, expires, single-flights, degrades" \tr -> do
-    let probe = "SELECT (nextval('raw_cache_probe') - 1)::double precision"
-        reset = dbExec tr "DELETE FROM query_cache WHERE source = 'raw-sql'; DROP SEQUENCE IF EXISTS raw_cache_probe; CREATE SEQUENCE raw_cache_probe" ()
+    let probe = "SELECT extract(epoch FROM clock_timestamp())::double precision"
+        reset = dbExec tr "DELETE FROM query_cache WHERE source = 'raw-sql'" ()
         cached = dbOne tr "SELECT count(*)::int FROM query_cache WHERE source = 'raw-sql'" () :: IO Int
         floats q endpoint = (.dataFloat) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat q [("var-endpointHash", Just endpoint)]
         windowed from to endpoint = (.dataFloat) <$> runQueryEffect tr (Charts.queryMetrics (Just Hasql.SqlPostgres) (Just Charts.DTFloat) (Just testPid) Nothing (Just probe) Nothing from to Nothing Nothing [("var-endpointHash", Just endpoint)])
     reset
     (.error) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat "SELECT missing_cache_column::double precision" [("var-endpointHash", Just "endpoint-failure")] >>= (`shouldSatisfy` isJust)
     cached `shouldReturn` 0
-    traverse (floats probe) ["endpoint-a", "endpoint-a", "endpoint-b" :: Text] `shouldReturn` ([Just 0, Just 0, Just 1] :: [Maybe Double])
+    probes <- traverse (floats probe) ["endpoint-a", "endpoint-a", "endpoint-b" :: Text]
+    zipWith (==) probes (drop 1 probes) `shouldBe` [True, False]
 
     reset
     let shared = [("var-endpointHash", Just "stream-cache")]
         stream = (.dataFloat) <$> (completeFrame @Charts.MetricsData =<< sqlStream tr (Just Hasql.SqlPostgres) Charts.DTFloat probe shared)
-    sequence [stream, (.dataFloat) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat probe shared, stream] `shouldReturn` replicate 3 (Just 0)
+    (ordNub <$> sequence [stream, (.dataFloat) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTFloat probe shared, stream]) >>= (`shouldSatisfy` \case [Just _] -> True; _ -> False)
     cached `shouldReturn` 1
 
     -- A fixed window expires so late telemetry can replace it; an omitted range reuses the live one.
@@ -816,7 +935,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     fresh <- fixed
     advanceTestTime tr 2
     expired <- fixed
-    (initial, fresh, expired) `shouldBe` (Just 0, Just 0, Just 1)
+    (initial == fresh, initial == expired) `shouldBe` (True, False)
     advanceTestTime tr 601
     runQueryEffect tr QueryCache.cleanupExpiredCache `shouldReturn` 1
     reset
@@ -825,15 +944,15 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     windowed Nothing Nothing "default-range" `shouldReturn` live
 
     -- A follower waits for the leader's cache write instead of running the query again.
-    let slowWrite = dbExec tr "CREATE SEQUENCE cache_race_calls; CREATE FUNCTION slow_cache_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$; CREATE TRIGGER slow_cache_write BEFORE INSERT ON query_cache FOR EACH ROW EXECUTE FUNCTION slow_cache_write()" ()
-        dropSlowWrite = dbExec tr "DROP TRIGGER slow_cache_write ON query_cache; DROP FUNCTION slow_cache_write(); DROP SEQUENCE cache_race_calls" ()
-        race = floats "SELECT nextval('cache_race_calls')::double precision" "write-race"
+    let slowWrite = dbExec tr "CREATE FUNCTION slow_cache_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$; CREATE TRIGGER slow_cache_write BEFORE INSERT ON query_cache FOR EACH ROW EXECUTE FUNCTION slow_cache_write()" ()
+        dropSlowWrite = dbExec tr "DROP TRIGGER slow_cache_write ON query_cache; DROP FUNCTION slow_cache_write()" ()
+        race = floats probe "write-race"
         waitForWrite = dbOne tr "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep')" () >>= \sleeping -> unless sleeping (threadDelay 10000 >> waitForWrite)
     E.bracket_ slowWrite dropSlowWrite $ withAsync race \leader -> do
       timeout 5000000 waitForWrite `shouldReturn` Just ()
       follower <- race
       wait leader `shouldReturn` follower
-      follower `shouldBe` Just 1
+      follower `shouldSatisfy` isJust
 
     -- Results still return with the cache table gone; oversized results are not stored.
     let texts q = (\md -> (md.error, md.dataText)) <$> sqlChart tr (Just Hasql.SqlPostgres) Charts.DTText q [("var-endpointHash", Just "cache-fallback")]
@@ -853,19 +972,18 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     fst <$> rawTexts "SELECT 1::text FROM pg_sleep(0)" >>= (`shouldSatisfy` isJust)
 
     -- One backend execution per window across a cold request and ten cached ones, streamed or not.
-    let heavy = "SELECT q.call::text, n::text, repeat('x', 80) FROM (SELECT nextval('cache_benchmark_calls') AS call, spec_wait(0.1)) q CROSS JOIN generate_series(1, 1000) n"
+    let heavy = "SELECT q.call::text, n::text, repeat('x', 80) FROM (SELECT clock_timestamp() AS call, spec_wait(0.1)) q CROSS JOIN generate_series(1, 1000) n"
         fetch window streaming =
           if streaming
             then completeFrame @Charts.MetricsData =<< runQueryEffect tr (Charts.queryMetricsStream (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just testPid) Nothing (Just heavy) (Just window) Nothing Nothing Nothing Nothing [("var-endpointHash", Just "benchmark")])
             else runQueryEffect tr $ Charts.queryMetrics (Just Hasql.SqlPostgres) (Just Charts.DTText) (Just testPid) Nothing (Just heavy) (Just window) Nothing Nothing Nothing Nothing [("var-endpointHash", Just "benchmark")]
-    exec "CREATE SEQUENCE cache_benchmark_calls; CREATE FUNCTION spec_wait(seconds float8) RETURNS void LANGUAGE sql AS $$ SELECT pg_sleep(seconds) $$"
+    exec "CREATE FUNCTION spec_wait(seconds float8) RETURNS void LANGUAGE sql AS $$ SELECT pg_sleep(seconds) $$"
     for_ ["24H", "3D", "7D"] \window -> do
-      exec "DELETE FROM query_cache WHERE source = 'raw-sql'; ALTER SEQUENCE cache_benchmark_calls RESTART WITH 1"
+      exec "DELETE FROM query_cache WHERE source = 'raw-sql'"
       cold <- fetch window True
       (cold.error, V.length cold.dataText) `shouldBe` (Nothing, 1000)
       warm <- traverse (fetch window . even) [1 .. 10 :: Int]
       filter (/= cold.dataText) (map (.dataText) warm) `shouldBe` []
-      dbOne tr "SELECT last_value FROM cache_benchmark_calls" () `shouldReturn` (1 :: Int)
 
   it "table widgets sort on the server and resource tables group on the telemetry store" \tr' -> do
     now <- getTestTime tr'.trTestClock

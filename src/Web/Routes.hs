@@ -88,7 +88,7 @@ import Servant.HTML.Lucid (HTML)
 import Servant.QueryParam.Server.Record ()
 import Servant.Server.Generic (AsServerT, genericServeTWithContext)
 import Servant.Server.Internal.ServerError (responseServerError)
-import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..))
+import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..), withDemoSlotEff)
 import System.Exit (ExitCode (..))
 import System.Logging qualified as Log
 import System.Process.Typed (byteStringInput, proc, readProcess, setEnv, setStdin)
@@ -215,8 +215,9 @@ data Routes mode = Routes
   , proofRatingGet :: mode :- ProofRatingGet
   , proofRatingPost :: mode :- ProofRatingPost
   , proxyLanding :: mode :- "proxy" :> CaptureAll "path" Text :> Get '[HTML] (RespHeaders Onboarding.ProxiedPage)
-  , deviceCode :: mode :- "api" :> "device" :> "code" :> Post '[JSON] Auth.DeviceCodeResponse
+  , deviceCode :: mode :- "api" :> "device" :> "code" :> Header "X-Real-IP" Text :> RemoteHost :> Header "User-Agent" Text :> Post '[JSON] Auth.DeviceCodeResponse
   , deviceToken :: mode :- "api" :> "device" :> "token" :> QPT "device_code" :> Post '[JSON] Auth.DeviceTokenResponse
+  , deviceLogout :: mode :- "api" :> "device" :> "session" :> Header "Authorization" Text :> DeleteNoContent
   , emailPreviewList :: mode :- "dev" :> "emails" :> Get '[HTML] (Html ())
   , emailPreview :: mode :- "dev" :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
   , reportPreview :: mode :- "dev" :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
@@ -226,11 +227,14 @@ data Routes mode = Routes
   deriving stock (Generic)
 
 
-server :: OtlpHttpHandler -> OtlpHttpHandler -> (Maybe Text -> UsageTelemetry.Report -> ATBaseCtx NoContent) -> AIThreads.RunNow -> Routes (AsServerT ATBaseCtx)
-server otlpTraces otlpLogs collectUsage runNow =
+server :: [IP.IPRange] -> OtlpHttpHandler -> OtlpHttpHandler -> (Maybe Text -> UsageTelemetry.Report -> ATBaseCtx NoContent) -> AIThreads.RunNow -> Routes (AsServerT ATBaseCtx)
+server trustedProxies otlpTraces otlpLogs collectUsage runNow =
   let projectTools = Just mcpProjectTools
-      -- The proxy's X-Real-IP (nginx overwrites whatever a client sent), else the connecting socket.
-      sender realIp peer = realIp <|> show . fst <$> IP.fromSockAddr peer
+      -- X-Real-IP only from a configured proxy: any other peer, internal ones included, could
+      -- name any address, e.g. the victim's own on a device approval page.
+      sender realIp peer =
+        let addr = fst <$> IP.fromSockAddr peer
+         in (guard (any (Utils.addressIn trustedProxies) addr) *> (realIp >>= readMaybe @IP.IP . toString) <|> addr) <&> show
    in Routes
         { public = Servant.serveDirectoryWebApp "./static/public"
         , ping = pure "pong"
@@ -284,8 +288,9 @@ server otlpTraces otlpLogs collectUsage runNow =
               & State.evalState @HXRedirectDest Nothing
               & State.evalState @XWidgetJSON Nothing
               & State.evalState (HXReswap Nothing)
-        , deviceCode = Auth.deviceCodeH
+        , deviceCode = \realIp -> Auth.deviceCodeH . sender realIp
         , deviceToken = Auth.deviceTokenH
+        , deviceLogout = Auth.deviceLogoutH
         , emailPreviewList = emailPreviewListH
         , emailPreview = emailPreviewH
         , reportPreview = reportPreviewH projectTools
@@ -295,7 +300,8 @@ server otlpTraces otlpLogs collectUsage runNow =
             Servant.hoistServerWithContext
               (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
               (Proxy @'[APItoolkitAuthContext])
-              (atAuthToBase sessionWithCookies)
+              -- The anonymous guest's reads take the demo slot wherever they are made.
+              (bool id (withDemoSlotEff Projects.demoProjectId) (Projects.isDemoGuest (getResponse sessionWithCookies).user) . atAuthToBase sessionWithCookies)
               (cookieProtectedServer projectTools runNow)
         }
 
@@ -306,8 +312,9 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
-apiV1ServerAs actor principal = ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
-  withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
+apiV1ServerAs actor principal =
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
+    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
 
 
 apiV1App :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> Servant.Application
@@ -360,7 +367,8 @@ cookieProtectedServer projectTools runNow =
     , slackEvidenceGet = Slack.startEvidenceGetH
     , slackEvidenceDisconnectPost = Slack.disconnectEvidencePostH
     , slackIdentityGet = Slack.linkIdentityGetH
-    , slackIdentityPost = Slack.linkIdentityPostH
+    , slackIdentityVerifyGet = Slack.linkIdentityVerifyGetH
+    , slackIdentityCallbackGet = Slack.linkIdentityCallbackGetH
     , slackLinkProjectGet = Slack.linkProjectGetH
     , endpointDetailsRedirect = Dashboards.entrypointRedirectGetH "endpoint-stats.yaml"
     , rumRedirect = Dashboards.rumRedirectH
@@ -402,6 +410,7 @@ cookieProtectedServer projectTools runNow =
       apiGet = Settings.apiGetH
     , apiDelete = Settings.apiDeleteH
     , apiPatch = Settings.apiActivateH
+    , apiRestrict = Settings.apiRestrictH
     , apiPost = Settings.apiPostH
     , -- Chart and widget handlers
       chartsDataGet = chartsDataGetH
@@ -506,15 +515,19 @@ cookieProtectedServer projectTools runNow =
     , aiRoutineDestinationPost = AIThreads.routineDestinationPostH
     , aiRoutineDelete = AIThreads.routineDeleteH
     , -- Device auth
-      deviceApprove = Auth.deviceApproveH False
-    , deviceApprovePost = Auth.deviceApproveH True
+      deviceApprove = Auth.deviceApproveH Nothing
+    , deviceApprovePost = Auth.deviceApproveH . Just
     , -- Sub-route handlers
       projects = projectsServer
-    , logExplorer = logExplorerServer
+    , logExplorer = slotted (Proxy @LogExplorerRoutes) logExplorerServer
     , issues = issuesServer projectTools
     , monitors = monitorsServer
-    , traces = telemetryServer
+    , traces = slotted (Proxy @TelemetryRoutes) telemetryServer
     }
+  where
+    -- Signed-in visitors read the demo too, and only the guest's whole session is slotted.
+    slotted :: HasServer api '[APItoolkitAuthContext] => Proxy api -> (Projects.ProjectId -> ServerT api ATAuthCtx) -> Projects.ProjectId -> ServerT api ATAuthCtx
+    slotted api srv pid = hoistServerWithContext @_ @_ @ATAuthCtx @ATAuthCtx api (Proxy @'[APItoolkitAuthContext]) (withDemoSlotEff pid) (srv pid)
 
 
 logExplorerServer :: Projects.ProjectId -> Servant.ServerT LogExplorerRoutes ATAuthCtx
@@ -689,8 +702,7 @@ projectsServer =
 
 
 data Status = Status
-  { dbVersion :: Maybe Text
-  , gitHash :: Text
+  { gitHash :: Text
   , gitCommitDate :: Text
   }
   deriving stock (Generic)
@@ -698,7 +710,7 @@ data Status = Status
 
 
 statusH :: ATBaseCtx Status
-statusH = Status <$> Hasql.interpOne [HI.sql| select version() |] <*> envOr "GIT_HASH" <*> envOr "GIT_COMMIT_DATE"
+statusH = Hasql.interpOne @(Maybe Bool) [HI.sql| select true |] *> (Status <$> envOr "GIT_HASH" <*> envOr "GIT_COMMIT_DATE")
   where
     envOr k = maybe "dev" toText <$> lookupEnv k
 
@@ -834,7 +846,7 @@ chartDataH run dbSource0 dt pid q qSql0 since fromD toD src density params = do
   let param k = join $ L.lookup k params
   scopedParams <- chartScopeParams pid params
   case pid of
-    Just p -> Dashboards.authorizeClientSql p scopedParams qSql0 (param "rollup_sql") (param "sql_sig")
+    Just p -> Dashboards.authorizeClientSql p scopedParams def{Widget.sql = qSql0, Widget.rollupSql = param "rollup_sql", Widget.sqlSig = param "sql_sig", Widget.dbSource = dbSource0}
     Nothing -> when (isJust $ Utils.nonEmptyT qSql0 <|> Utils.nonEmptyT (param "rollup_sql")) $ Error.throwError err400{errBody = "SQL needs a project"}
   now <- Time.currentTime
   let (dbSource, qSql) = rollupRoute now (TimePicker.TimePicker since fromD toD) scopedParams (dbSource0, qSql0)
@@ -896,7 +908,8 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
   addRespHeaders processedWidget
 
 
--- | Signed links never expire, so verify both the HMAC signature and that the project is still active.
+-- | Verify both the HMAC signature and that the project is still active: a signed link carries no
+-- expiry unless its payload does (see 'Widget.stampPngUrl').
 withVerifiedProject :: Projects.ProjectId -> Text -> Maybe Text -> ATBaseCtx ()
 withVerifiedProject pid payload sigM = do
   ctx <- ask @AuthContext
@@ -938,6 +951,8 @@ widgetPngGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr widthM heightM s
   withVerifiedProject pid v sigM
 
   widget <- either (const $ Error.throwError err400{errBody = "Invalid or missing widgetJSON parameter"}) pure $ AE.eitherDecode (encodeUtf8 v)
+  now <- Time.currentTime
+  when (any (< now) widget.pngExpiresAt) $ Error.throwError err403{errBody = "This chart link has expired"}
   let (defaultWidth, defaultHeight) = Widget.pngExportSize widget.pngProfile
       width = clamp (100, 2000) $ fromMaybe defaultWidth widthM
       height = clamp (100, 2000) $ fromMaybe defaultHeight heightM
@@ -1050,9 +1065,9 @@ reportPreviewH :: Maybe AI.ProjectTools -> Projects.ProjectId -> Maybe Text -> A
 reportPreviewH tools pid templateM = do
   guardDevOnly
   ctx <- ask @AuthContext
-  -- This route is public, and ENVIRONMENT defaults to Dev: anyone could run the report agent
-  -- over any project's telemetry on the operator's LLM key. Off a developer's own machine it
-  -- previews only the demo project.
+  -- This route is public whenever ENVIRONMENT=DEV: anyone could run the report agent over any
+  -- project's telemetry on the operator's LLM key. Off a developer's own machine it previews only
+  -- the demo project.
   let onLoopback = any (`T.isInfixOf` ctx.config.hostUrl) ["://localhost", "://127.0.0.1", "://[::1]"]
   unless (onLoopback || pid == Projects.demoProjectId) $ Error.throwError err404
   now <- Time.currentTime
@@ -1120,6 +1135,7 @@ type instance Opaque "ApiCatalog.EnpReqStatsVM" = ApiCatalog.EnpReqStatsVM
 type instance Opaque "ApiCatalog.HostBulkActionForm" = ApiCatalog.HostBulkActionForm
 type instance Opaque "ApiCatalog.HostEventsVM" = ApiCatalog.HostEventsVM
 type instance Opaque "ApiT.LogResult" = ApiT.LogResult
+type instance Opaque "Auth.DeviceCodeForm" = Auth.DeviceCodeForm
 type instance Opaque "BotUtils.BotResponse" = BotUtils.BotResponse
 type instance Opaque "CommandPalette.RecentForm" = CommandPalette.RecentForm
 type instance Opaque "Containers.ContainersGet" = Containers.ContainersGet
@@ -1307,7 +1323,6 @@ type instance Opaque "Settings.StorageGet" = Settings.StorageGet
 type instance Opaque "Settings.TestForm" = Settings.TestForm
 type instance Opaque "Settings.TestOutcome" = Settings.TestOutcome
 type instance Opaque "Share.ShareLinkPost" = Share.ShareLinkPost
-type instance Opaque "Slack.SlackLinkForm" = Slack.SlackLinkForm
 type instance Opaque1 "Table.Table" = Table.Table
 type instance Opaque1 "Table.TableResponse" = Table.TableResponse
 type instance Opaque1 "Table.TableRows" = Table.TableRows

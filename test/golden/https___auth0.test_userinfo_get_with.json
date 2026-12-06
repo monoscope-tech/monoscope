@@ -1,7 +1,7 @@
 {
   "statusCode": 200,
   "statusMessage": "OK",
-  "respBody": "{\"email\":\"callback@example.com\",\"given_name\":\"Ada\",\"family_name\":\"Lovelace\",\"picture\":\"\"}",
+  "respBody": "{\"email\":\"callback@example.com\",\"email_verified\":true,\"given_name\":\"Ada\",\"family_name\":\"Lovelace\",\"picture\":\"\"}",
   "responseHeaders": [],
   "originalRequest": "",
   "responseEarlyHints": []

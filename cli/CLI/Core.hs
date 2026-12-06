@@ -39,6 +39,7 @@ import Control.Lens ((.~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.Encode.Pretty qualified as AE
 import Data.ByteString.Lazy qualified as LBS
+import Data.Char (isControl)
 import Data.Effectful.Wreq (HTTP, deleteWith, getWith, patchWith, postWith, putWith, responseBody)
 import Data.Effectful.Wreq qualified as W
 
@@ -239,11 +240,36 @@ data APIError = APIError {statusCode :: Int, message :: Text}
 --   The raw @details@ blob is only shown under @--debug@.
 -- - Otherwise, falls back to @HTTP N: <body>@.
 renderAPIError :: APIError -> Text
-renderAPIError e
-  | e.statusCode == 0 = e.message
-  | otherwise = case AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 e.message) of
-      Just (Wire.ApiProblemBody p) -> bool ("HTTP " <> show e.statusCode <> ": ") "" (p.code `elem` [Wire.PUnknownField, Wire.PInvalidQuery]) <> p.message <> foldMap (\s -> " (" <> s <> ")") p.suggestion
-      Nothing -> "HTTP " <> show e.statusCode <> ": " <> e.message
+renderAPIError e =
+  T.filter (\c -> c == '\n' || not (isControl c))
+    $ if e.statusCode == 0
+      then e.message
+      else case AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 e.message) of
+        Just (Wire.ApiProblemBody p) -> bool ("HTTP " <> show e.statusCode <> ": ") "" (p.code `elem` [Wire.PUnknownField, Wire.PInvalidQuery]) <> p.message <> foldMap (\s -> " (" <> s <> ")") p.suggestion
+        Nothing -> "HTTP " <> show e.statusCode <> ": " <> e.message
+
+
+-- | A login session the server refused is fixed by logging in again: say so, unless the
+-- server's message already does. API keys are left alone; they need a new key, not a login.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> let sess = Just (Session UUID.nil); refused = APIError 401 "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid API key, session, or project access\"}}"
+-- >>> renderAPIError (loginHint sess refused)
+-- "HTTP 401: Invalid API key, session, or project access (Run `monoscope auth login` to sign in again.)"
+-- >>> renderAPIError (loginHint sess (APIError 401 "{\"error\":{\"code\":\"session_expired\",\"message\":\"Your Monoscope login has expired. Run `monoscope auth login` to sign in again.\"}}"))
+-- "HTTP 401: Your Monoscope login has expired. Run `monoscope auth login` to sign in again."
+-- >>> renderAPIError (loginHint sess (APIError 401 "Unauthorized (GET https://x/api)"))
+-- "HTTP 401: Unauthorized (GET https://x/api) Run `monoscope auth login` to sign in again."
+-- >>> renderAPIError (loginHint (Just (ApiKey "k")) refused)
+-- "HTTP 401: Invalid API key, session, or project access"
+loginHint :: Maybe Credential -> APIError -> APIError
+loginHint (Just (Session _)) e
+  | e.statusCode == 401
+  , not ("monoscope auth login" `T.isInfixOf` e.message) =
+      APIError e.statusCode $ maybe (e.message <> " " <> hint) (\(Wire.ApiProblemBody p) -> decodeUtf8 $ AE.encode $ Wire.ApiProblemBody p{Wire.suggestion = Just hint}) (AE.decodeStrict (encodeUtf8 e.message))
+  where
+    hint = "Run `monoscope auth login` to sign in again."
+loginHint _ e = e
 
 
 -- | Build common request options (auth + project header + query params).
@@ -276,7 +302,7 @@ apiGet cfg path params = do
   withRetry 2
     $ catch
       (Right . (^. responseBody) <$> getWith opts (toString $ cfg.apiUrl <> path))
-      (pure . Left . httpExToError)
+      (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 -- | Retry once on transient failures: 502/503/504, gateway timeouts, and
@@ -335,7 +361,7 @@ apiDelete cfg path = do
   opts <- reqOpts cfg []
   catch
     (deleteWith opts (toString $ cfg.apiUrl <> path) $> Right ())
-    (pure . Left . httpExToError)
+    (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 jsonCall
@@ -356,7 +382,7 @@ jsonCall action cfg path params body = do
         resp <- action opts url (AE.encode body)
         pure $ decodeBody (Right (resp ^. responseBody))
     )
-    (pure . Left . httpExToError)
+    (pure . Left . loginHint cfg.credential . httpExToError)
 
 
 -- | Decode a JSON response body. Empty bodies are treated as an explicit error —
@@ -441,7 +467,8 @@ httpExToError (HttpExceptionRequest req (StatusCodeException resp body)) =
             _ -> "upstream error " <> show code <> " (HTML response, suppressed)"
         | T.null bodyTxt = statusMsg
         | otherwise = bodyTxt
-   in APIError code (friendly <> " (" <> reqSummary req <> ")")
+   in -- A structured body stays bare JSON so 'renderAPIError' can decode it.
+      APIError code $ if isJust (AE.decodeStrict @Wire.ApiProblemBody (encodeUtf8 bodyTxt)) then bodyTxt else friendly <> " (" <> reqSummary req <> ")"
 httpExToError (HttpExceptionRequest req (ConnectionFailure _)) =
   APIError 0 ("connection failed — is the server running? (" <> reqSummary req <> ")")
 httpExToError (HttpExceptionRequest req ResponseTimeout) =

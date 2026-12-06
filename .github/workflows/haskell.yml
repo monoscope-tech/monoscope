@@ -34,7 +34,7 @@ jobs:
       skip_e2e: ${{ steps.checks.outputs.skip_e2e }}
       skip_haskell: ${{ steps.haskell.outputs.skip_all }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
       - id: checks
         run: scripts/ci/ci.sh gate
       # Whether the whole container job (image pull + service containers + cabal
@@ -49,7 +49,7 @@ jobs:
     if: needs.gate.outputs.skip_haskell != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -179,7 +179,7 @@ jobs:
       CI_SHARDS: '4'
       CI_FINGERPRINTS: .ci/fingerprints.tsv
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Cache dist-newstyle
         uses: actions/cache@v6
@@ -271,11 +271,14 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     secrets:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
     with:
       revision: ${{ github.sha }}
-      wait_minutes: 150
+      # The Mac's head start; a cold runner build (~60 min) must still fit the job's 180-minute timeout.
+      wait_minutes: 45
+      build: true
 
   # The gate. `if` is what enforces it, and it is deliberately spelled out rather
   # than left to `needs`: build-and-test is now allowed to be SKIPPED, but only
@@ -303,8 +306,9 @@ jobs:
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -358,6 +362,7 @@ jobs:
         run: |
           # A merge can land between this lookup and the deployment request.
           scripts/ci/release.sh current-master "$GITHUB_SHA"
+          scripts/ci/release.sh verified "$GITHUB_SHA" "$IMAGE_DIGEST" >/dev/null
           npx -y caprover@2.3.1 deploy \
             --caproverUrl "$CAPROVER_URL" \
             --appToken "$CAPROVER_APP_TOKEN" \
@@ -381,7 +386,7 @@ jobs:
     name: Release regression tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '22'

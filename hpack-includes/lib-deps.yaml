@@ -37,6 +37,7 @@
 - annotated-exception
 - cryptonite
 - jose-jwt
+- crypton-connection
 - crypton-x509
 - crypton-x509-store
 - temporary
@@ -145,6 +146,7 @@
 - postgresql-libpq
 - ki-effectful
 - grapesy
+- http-semantics
 - langchain-hs
 - openai
 - minio-hs

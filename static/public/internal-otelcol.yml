@@ -38,6 +38,51 @@ receivers:
           static_configs:
             - targets: ['0.0.0.0:8888']
 
+  # Postgres server metrics (postgresql.* feeds the PostgreSQL dashboard) as the otel_monitor role
+  # (pg_monitor plus SELECT on the review tables). This file is served publicly, so the password comes
+  # from the service env only; without it these receivers log scrape errors and the collector still runs.
+  postgresql:
+    endpoint: ${env:PG_MONITOR_ENDPOINT:-srv-captain--timescaledb:5432}
+    username: otel_monitor
+    password: ${env:PG_MONITOR_PASSWORD:-unset}
+    databases: [monoscope-prod-eu-pg]
+    # Per-table and per-index series cover every TimescaleDB chunk (~350 tables, ~800 indexes), so
+    # scrape every 5 minutes and drop the per-object sizes the PostgreSQL dashboard does not read.
+    collection_interval: 300s
+    metrics:
+      postgresql.index.size:
+        enabled: false
+      postgresql.table.size:
+        enabled: false
+    tls:
+      insecure: true
+
+  # Impact-review health across every project, read from the review tables each minute: a review
+  # that never reports (a dropped ask, a lost worker, a stalled queue) shows here, not in any event.
+  # Feeds the Impact reviews dashboard and its monitors in past3.
+  sqlquery/reviews:
+    driver: postgres
+    datasource: postgres://otel_monitor:${env:PG_MONITOR_PASSWORD:-unset}@${env:PG_MONITOR_ENDPOINT:-srv-captain--timescaledb:5432}/monoscope-prod-eu-pg?sslmode=disable
+    collection_interval: 60s
+    queries:
+      # Every signal on each scrape, zero when nothing matches, so a drained queue reads 0.
+      - sql: "WITH open AS (SELECT r.state, r.request, now() - greatest(r.created_at, r.finished_at) AS waited, t.lease_owner = r.id AND t.lease_until > now() AS leased FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id WHERE r.revision = t.latest_revision AND r.state IN ('queued', 'reviewing', 'incomplete') AND greatest(r.created_at, r.finished_at) > now() - interval '7 days'), workers AS (SELECT max(seen_at) AS seen, sum(agents) FILTER (WHERE seen_at > now() - interval '3 minutes') AS agents FROM projects.review_workers) SELECT signal, coalesce(value, 0)::bigint AS value FROM (VALUES ('runs_queued', (SELECT count(*) FROM open WHERE state = 'queued')::numeric), ('runs_reviewing', (SELECT count(*) FROM open WHERE state = 'reviewing')), ('runs_incomplete', (SELECT count(*) FROM open WHERE state = 'incomplete')), ('reviewing_unleased', (SELECT count(*) FROM open WHERE state = 'reviewing' AND leased IS NOT TRUE)), ('asks_pending', (SELECT count(*) FROM open WHERE request IS NOT NULL AND request->>'command' <> 'setup')), ('oldest_wait_seconds', (SELECT extract(epoch FROM max(waited)) FROM open WHERE state = 'queued')), ('slots_capacity', (SELECT agents FROM workers)), ('slots_leased', (SELECT count(*) FROM projects.pr_review_threads WHERE lease_until > now())), ('worker_stale_seconds', (SELECT extract(epoch FROM now() - seen) FROM workers)), ('workspace_builds_pending', (SELECT count(*) FROM background_jobs_long WHERE payload->>'tag' IN ('PrepareReviewWorkspace', 'PrepareBaseWorkspace') AND status IN ('queued', 'retry', 'locked'))), ('setups_failing', (SELECT count(*) FROM projects.pr_review_proof_recipes WHERE failure IS NOT NULL))) v (signal, value) UNION ALL SELECT 'setups_stage_' || s, (SELECT count(*) FROM projects.pr_review_proof_recipes WHERE stage = s) FROM generate_series(0, 4) s"
+        metrics:
+          - metric_name: monoscope.impact_review.backlog
+            value_column: value
+            attribute_columns: [signal]
+            data_type: gauge
+            value_type: int
+      # One series per review on a pull request head that needs a person: stopped without a reply,
+      # queued over 30 minutes, or marked reviewing without a live worker lease. Value is its age.
+      - sql: "SELECT t.project_id::text AS project_id, t.owner || '/' || t.repo AS repository, t.number::text AS pull_request, r.state, coalesce(r.request->>'command', 'auto') AS kind, extract(epoch FROM now() - greatest(r.created_at, r.finished_at))::bigint AS age_seconds FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id WHERE r.revision = t.latest_revision AND greatest(r.created_at, r.finished_at) > now() - interval '7 days' AND (r.state = 'incomplete' OR (r.state = 'queued' AND greatest(r.created_at, r.finished_at) < now() - interval '30 minutes') OR (r.state = 'reviewing' AND NOT (t.lease_owner = r.id AND t.lease_until > now())))"
+        metrics:
+          - metric_name: monoscope.impact_review.problem
+            value_column: age_seconds
+            attribute_columns: [project_id, repository, pull_request, state, kind]
+            data_type: gauge
+            value_type: int
+
   file_log:
     include_file_path: true
     poll_interval: 500ms
@@ -189,7 +234,7 @@ exporters:
 service:
   pipelines:
     metrics:
-      receivers: [host_metrics, prometheus, otlp, docker_stats]
+      receivers: [host_metrics, prometheus, otlp, docker_stats, postgresql, sqlquery/reviews]
       processors: [batch, resourcedetection/system, attributes, resource]
       exporters: [otlp_grpc]
     traces:

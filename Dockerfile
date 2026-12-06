@@ -4,6 +4,7 @@ ARG DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps:latest
 ARG RUNTIME_IMAGE=debian:12-slim
 FROM ${DEPS_IMAGE} AS dependencies
 FROM dependencies AS builder
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install system dependencies if not using deps image (no-ops in <0.1s on monoscope-deps)
 RUN dpkg -s librdkafka-dev libgrpc-dev libpq-dev libsnappy-dev liblz4-dev libzstd-dev libldap2-dev libsasl2-dev libssl-dev >/dev/null 2>&1 || ( \
@@ -11,7 +12,7 @@ RUN dpkg -s librdkafka-dev libgrpc-dev libpq-dev libsnappy-dev liblz4-dev libzst
     curl ca-certificates lsb-release gnupg \
     libssl-dev librdkafka-dev libsnappy-dev libgrpc-dev \
     libpq-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev \
-    pkg-config git wget unzip \
+    pkg-config git unzip \
   && rm -rf /var/lib/apt/lists/* \
   )
 
@@ -19,16 +20,16 @@ RUN dpkg -s librdkafka-dev libgrpc-dev libpq-dev libsnappy-dev liblz4-dev libzst
 RUN which protoc || ( \
   PROTOC_VERSION=29.3 && \
   ARCH=$(dpkg --print-architecture | sed 's/arm64/aarch_64/;s/amd64/x86_64/') && \
-  wget -q https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${ARCH}.zip && \
-  unzip -q protoc-${PROTOC_VERSION}-linux-${ARCH}.zip -d /usr/local && \
-  rm protoc-${PROTOC_VERSION}-linux-${ARCH}.zip \
+  curl -fsSLo /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${ARCH}.zip" && \
+  unzip -q /tmp/protoc.zip -d /usr/local && \
+  rm /tmp/protoc.zip \
   )
 
 # Install postgresql-client if not present
 RUN which psql || ( \
   curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg && \
   echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
-  apt-get update && apt-get install -y postgresql-client-16 \
+  apt-get update && apt-get install -y --no-install-recommends postgresql-client-16 \
   )
 
 RUN rm -rf /var/lib/apt/lists/* || true
@@ -82,11 +83,12 @@ COPY app ./app
 COPY config ./config
 COPY static ./static
 COPY web-components ./web-components
-RUN npx tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --minify && \
-  cd web-components && bun build --compile src/chart-cli.ts --outfile /usr/local/bin/chart-cli && \
-  NODE_ENV=production npx vite build --mode production --sourcemap false && \
-  cd .. && \
-  entry="$(node -p "require('./static/public/assets/web-components/dist/manifest.json')['index.html'].file")" && \
+RUN npx tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --minify
+WORKDIR /build/web-components
+RUN bun build --compile src/chart-cli.ts --outfile /usr/local/bin/chart-cli && \
+  NODE_ENV=production npx vite build --mode production --sourcemap false
+WORKDIR /build
+RUN entry="$(node -p "require('./static/public/assets/web-components/dist/manifest.json')['index.html'].file")" && \
   printf 'module Pkg.AssetManifestFingerprint (assetManifestFingerprint) where\n\nimport Relude (String)\n\nassetManifestFingerprint :: String\nassetManifestFingerprint = "%s"\n' "$entry" \
     > src/Pkg/AssetManifestFingerprint.hs
 
@@ -145,6 +147,7 @@ RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/
     scripts/package-cli.sh "$(scripts/cli-bin.sh --project-file=cabal.project.cli --ghc-options="-O2 -split-sections -optl-Wl,--gc-sections +RTS -A128m -n4m -V0 -RTS")" /build/monoscope
 
 FROM node:24-bookworm-slim AS impact-sdk
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /opt/monoscope/impact-review-worker
 COPY impact-review-worker/package.json impact-review-worker/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
@@ -155,18 +158,19 @@ RUN node --input-type=module -e "await import('./review.mjs'); await import('./p
     test -f skills/superpowers/systematic-debugging/SKILL.md && \
     test -f skills/superpowers/test-driven-development/SKILL.md
 ARG GH_VERSION=2.103.0
+WORKDIR /tmp
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
     arch="$(dpkg --print-architecture)" && \
     archive="gh_${GH_VERSION}_linux_${arch}.tar.gz" && \
-    cd /tmp && \
     curl -fsSLO "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${archive}" && \
     curl -fsSLo checksums.txt "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" && \
     grep " ${archive}$" checksums.txt | sha256sum -c - && \
     tar -xzf "$archive" --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_${arch}/bin/gh" && \
-    gh pr edit --help | grep -q -- --attach
+    gh pr edit --help | grep -- --attach >/dev/null
 
 # Default server runtime; VM dependencies are only in the optional target below.
 FROM ${RUNTIME_IMAGE} AS runtime
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install runtime dependencies
 # Graphics libs needed for @napi-rs/canvas in chart-cli
@@ -190,14 +194,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
-RUN useradd -m -U -s /bin/false monoscope
+RUN useradd -m -U -u 1000 -s /bin/false monoscope
 
 WORKDIR /opt/monoscope
 
 # --chown on COPY, not a later `chown -R`, which would duplicate every file into another layer.
 RUN mkdir -p profiles && chown monoscope:monoscope . profiles
 
-USER monoscope
+USER 1000:1000
 
 EXPOSE 8080
 
@@ -250,20 +254,25 @@ FROM scratch AS agg-amd64
 ADD --checksum=sha256:ddcbf6ca044c8ac3a434dcb9ee89fb9e3be87209982b7c2adb55f782e8f0f390 --chmod=755 https://github.com/asciinema/agg/releases/download/v1.9.0/agg-x86_64-unknown-linux-musl /agg
 FROM scratch AS agg-arm64
 ADD --checksum=sha256:2b4be407b97e00e1c313a41d154ced8fa3d02c560c8f47a0db4950a2576444c9 --chmod=755 https://github.com/asciinema/agg/releases/download/v1.9.0/agg-aarch64-unknown-linux-gnu /agg
+# hadolint ignore=DL3006
 FROM agg-${TARGETARCH} AS agg
 
 FROM runtime AS impact-tools
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
-USER root
+USER 0
 COPY --from=agg /agg /usr/local/bin/agg
 RUN case "$(dpkg --print-architecture)" in \
-      amd64) qemu=qemu-system-x86 ;; \
-      arm64) qemu=qemu-system-arm ;; \
+      amd64) qemu='qemu-system-x86' ;; \
+      arm64) qemu='qemu-system-arm' ;; \
       *) exit 1 ;; \
     esac && \
     apt-get update && apt-get install -y --no-install-recommends \
       "$qemu" qemu-utils git ffmpeg graphviz libstdc++6 && \
     rm -rf /var/lib/apt/lists/* && \
+    qemu="qemu-system-$(uname -m)" && mkdir -p /usr/local/libexec/qemu-seccomp && \
+    printf '#!/bin/sh\nexec /usr/bin/%s -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny "$@"\n' "$qemu" > "/usr/local/libexec/qemu-seccomp/$qemu" && \
+    chmod 0755 "/usr/local/libexec/qemu-seccomp/$qemu" && \
     mkdir -p /var/lib/monoscope/cache /var/lib/monoscope/usage && \
     chown -R monoscope:monoscope /var/lib/monoscope && \
     chmod 0700 /var/lib/monoscope /var/lib/monoscope/cache /var/lib/monoscope/usage
@@ -272,15 +281,19 @@ RUN printf '#!/bin/sh\nunset GHCRTS\nexec /usr/local/libexec/monoscope "$@"\n' >
     chmod 0755 /usr/local/bin/monoscope
 COPY --from=impact-sdk --chmod=755 /usr/local/bin/node /usr/local/bin/gh /usr/local/bin/
 COPY --from=impact-sdk /opt/monoscope/impact-review-worker ./impact-review-worker
+# Gondolin runs QEMU by its bare name, so the wrapper first on PATH confines every guest's QEMU with seccomp:
+# guests run pull request code, and QEMU needs no forks, privilege changes or obsolete syscalls (its devices are sockets).
 ENV IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
     IMPACT_REVIEW_NATIVE_CLI=/usr/local/bin/monoscope \
     IMPACT_REVIEW_CACHE_DIR=/var/lib/monoscope/cache \
     IMPACT_REVIEW_PREPARE_SCRIPT=/opt/monoscope/impact-review-worker/prepare.sh \
     IMPACT_REVIEW_VM_SLOTS=4,2,1 \
     IMPACT_REVIEW_USAGE_DIR=/var/lib/monoscope/usage \
-    XDG_CACHE_HOME=/var/lib/monoscope/cache
-USER monoscope
-RUN monoscope --version && node --version && gh pr edit --help | grep -q -- --attach && bash -n /opt/monoscope/impact-review-worker/prepare.sh
+    XDG_CACHE_HOME=/var/lib/monoscope/cache \
+    PATH=/usr/local/libexec/qemu-seccomp:$PATH
+USER 1000:1000
+RUN monoscope --version && node --version && gh pr edit --help | grep -- --attach >/dev/null && bash -n /opt/monoscope/impact-review-worker/prepare.sh \
+  && [ "$(command -v "qemu-system-$(uname -m)")" = "/usr/local/libexec/qemu-seccomp/qemu-system-$(uname -m)" ]
 
 FROM impact-tools AS impact-worker
 ARG GIT_HASH=dev

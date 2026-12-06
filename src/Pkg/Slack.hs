@@ -10,6 +10,7 @@ module Pkg.Slack (
   SlackOAuthFailure (..),
   slackEvidenceScopes,
   exchangeUserToken,
+  slackSignIn,
 
   -- * Rate limits
   SlackRateLimited (..),
@@ -135,6 +136,18 @@ exchangeUserToken clientId clientSecret request = do
         (_, Just token, Just (seconds :: Int)) | not (T.null token) && seconds > 0 -> pure $ Rotating token $ addUTCTime (fromIntegral seconds) now
         _ -> fail "Incomplete token rotation credentials"
       pure SlackUserGrant{teamId, slackUserId, accessToken, lifetime, scopes}
+
+
+-- | Sign in with Slack (OpenID Connect): the workspace and user that Slack says approved @code@.
+slackSignIn :: HTTP.HTTP :> es => Text -> Text -> Text -> Text -> Eff es (Maybe (Text, Text))
+slackSignIn clientId clientSecret redirectUri code = fmap (join . rightToMaybe) . Exception.try @HttpException $ runMaybeT do
+  token <- lift $ HTTP.postWith HTTP.defaults "https://slack.com/api/openid.connect.token" (["client_id" Wreq.:= clientId, "client_secret" Wreq.:= clientSecret, "code" Wreq.:= code, "redirect_uri" Wreq.:= redirectUri, "grant_type" Wreq.:= ("authorization_code" :: Text)] :: [FormParam])
+  accessToken :: Text <- hoistMaybe $ slackOk token (AE..: "access_token")
+  info <- lift $ HTTP.getWith (HTTP.defaults & Wreq.auth ?~ Wreq.oauth2Bearer (encodeUtf8 accessToken)) "https://slack.com/api/openid.connect.userInfo"
+  hoistMaybe $ slackOk info \o -> (,) <$> o AE..: "https://slack.com/team_id" <*> o AE..: "https://slack.com/user_id"
+  where
+    slackOk :: HTTP.Response LByteString -> (AE.Object -> AE.Parser a) -> Maybe a
+    slackOk response field = AE.decode (response ^. HTTP.responseBody) >>= AE.parseMaybe (AE.withObject "Slack OpenID" \o -> guardM (o AE..: "ok") *> field o)
 
 
 newtype SlackRateLimited = SlackRateLimited UTCTime

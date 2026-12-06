@@ -132,6 +132,7 @@ import Models.Projects.Dashboards (Dashboard, DashboardId)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys (decryptAPIKey, decryptSecret, encryptSecret)
 import Models.Projects.Projects (PersistentSessionId, ProjectId)
+import Network.HTTP.Client (Manager)
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), selectFrom)
 import Pkg.Git qualified as Git
@@ -421,12 +422,12 @@ syncCreds s = mkGitCreds s.installationId s.accessToken
 -- The token is resolved separately — for GitHub it may be minted from an App installation,
 -- which is an HTTP round trip — so this stays pure and total: given the token, either the row
 -- describes a reachable host or it says why not.
-syncConn :: GitHubSync -> Text -> Either Git.GitConnError Git.GitConn
-syncConn s = Git.mkGitConn s.host s.apiBase
+syncConn :: Manager -> GitHubSync -> Text -> Either Git.GitConnError Git.GitConn
+syncConn mgr s = Git.mkGitConn mgr s.host s.apiBase
 
 
-credentialConn :: GitHubCredential -> Text -> Either Git.GitConnError Git.GitConn
-credentialConn c = Git.mkGitConn c.host c.apiBase
+credentialConn :: Manager -> GitHubCredential -> Text -> Either Git.GitConnError Git.GitConn
+credentialConn mgr c = Git.mkGitConn mgr c.host c.apiBase
 
 
 -- | A grant to read an account's repositories, held per project.

@@ -113,7 +113,7 @@ advance setup progress (Observe check) = do
   case check.status of
     Agent.Passed -> unless (check.exitCode == Just 0) $ Left InvalidCheck
     Agent.Failed -> unless (maybe False (\code -> code > 0 && code `notElem` [126, 127]) check.exitCode && check.logBytes > 0) $ Left InvalidCheck
-    (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> pass
+    (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> pass
   case progress of
     Collecting -> do
       expect Agent.Base setup.base
@@ -133,7 +133,7 @@ advance setup progress (Observe check) = do
           pure case check.status of
             Agent.Failed -> Checking repro candidate $ AwaitingCandidate $ Reproduction check
             Agent.Passed -> Collecting
-            (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate RerunBase
+            (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate RerunBase
         Agent.Head -> do
           expect Agent.Head candidate.revision
           case verification of
@@ -148,7 +148,7 @@ advance setup progress (Observe check) = do
               pure case check.status of
                 Agent.Passed -> Checked repro candidate baseline check
                 Agent.Failed -> Reproduced repro
-                (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate AwaitingBase
+                (Agent.Blocked; Agent.Invalidated; Agent.TimedOut; Agent.OutputLimit; Agent.OutOfMemory; Agent.Cancelled; Agent.CleanupFailed) -> Checking repro candidate AwaitingBase
     (Reproduced{}; Checked{}) -> Left UnexpectedCheck
   where
     digest text = T.length text == 64 && T.all isHexDigit text
@@ -195,6 +195,7 @@ autofixCandidates pid n =
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND i.created_at BETWEEN #{addUTCTime (-7 * nominalDay) now} AND #{addUTCTime (-3600) now}
       AND ^{appCredential}
+      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND j.result IS NOT NULL)
       AND (tried.n = 0 OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
     ORDER BY tried.n, i.created_at DESC, i.id, length(m.path_prefix) DESC LIMIT #{n}|]
 

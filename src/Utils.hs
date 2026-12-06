@@ -1,6 +1,8 @@
 module Utils (
+  shellQuote,
   safeScrapeUrl,
   internalAddress,
+  addressIn,
   scriptJson,
   constEqText,
   hmacSha256,
@@ -102,6 +104,7 @@ module Utils (
   renderSummaryElements,
   summaryForDetailView,
   calculateCycleStartDate,
+  usageCountableDays,
   usageSettleTime,
   usageWindowStart,
   -- NUL-byte scrubbing for PG `jsonb` ingest paths.
@@ -175,6 +178,14 @@ import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
 escapedQueryPartial :: Text -> Text
 escapedQueryPartial = toText . escapeURIString isUnescapedInURI . toString
+
+
+-- | One POSIX shell word, whatever it holds.
+--
+-- >>> putTextLn $ shellQuote "it's $HOME"
+-- 'it'\''s $HOME'
+shellQuote :: Text -> Text
+shellQuote t = "'" <> T.replace "'" "'\\''" t <> "'"
 
 
 -- | Drop empty text so \"\" and Nothing collapse to one absent case.
@@ -2221,18 +2232,30 @@ embeddedIcons =
 -- >>> map (maybe False internalAddress . readMaybe @IP.IP . toString @Text) ["127.0.0.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "8.8.8.8", "::", "::ffff:7f00:1", "fe80::1", "2606:4700::1111"]
 -- [True,True,True,True,False,True,True,True,False]
 internalAddress :: IP.IP -> Bool
-internalAddress = \case
-  IP.IPv4 a -> any (IP.isMatchedTo a) v4
-  IP.IPv6 a -> any (IP.isMatchedTo a) v6 || any (internalAddress . IP.IPv4) (embeddedV4 a)
+internalAddress =
+  addressIn
+    $ mapMaybe
+      (readMaybe . toString @Text)
+      ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96"]
+
+
+-- | Whether an address, or the IPv4 one an IPv6 address embeds (mapped or compatible), is in a range.
+--
+-- >>> map (addressIn ["127.0.0.0/8", "::1/128"]) ["127.0.0.1", "::ffff:127.0.0.1", "::1", "172.17.0.1"]
+-- [True,True,True,False]
+addressIn :: [IP.IPRange] -> IP.IP -> Bool
+addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) embeddedV4
   where
-    v4 :: [IP.AddrRange IP.IPv4]
-    v4 = mapMaybe (readMaybe . toString @Text) ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"]
-    v6 :: [IP.AddrRange IP.IPv6]
-    v6 = mapMaybe (readMaybe . toString @Text) ["::/127", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96"]
-    embeddedV4 a = case IP.fromIPv6w a of
-      (0, 0, 0xffff, w) -> Just (IP.toIPv4w w)
-      (0, 0, 0, w) | w > 1 -> Just (IP.toIPv4w w)
-      _ -> Nothing
+    inRange = \case
+      IP.IPv4Range r | IP.IPv4 a <- ip -> IP.isMatchedTo a r
+      IP.IPv6Range r | IP.IPv6 a <- ip -> IP.isMatchedTo a r
+      _ -> False
+    embeddedV4 = case ip of
+      IP.IPv6 a -> case IP.fromIPv6w a of
+        (0, 0, 0xffff, w) -> Just (IP.toIPv4w w)
+        (0, 0, 0, w) | w > 1 -> Just (IP.toIPv4w w)
+        _ -> Nothing
+      IP.IPv4 _ -> Nothing
 
 
 -- | Reject non-http(s) schemes and hosts that resolve to the internal network

@@ -326,7 +326,17 @@ extra-source-files:
     static/migrations/0316_review_lease_tokens.sql
     static/migrations/0317_request_stop_ownership.sql
     static/migrations/0318_endpoint_hash_tenant_scope.sql
-    static/migrations/0319_cohorts.sql
+    static/migrations/0319_api_key_scope.sql
+    static/migrations/0320_ai_usage_mcp_signal_sources.sql
+    static/migrations/0321_api_key_last_use.sql
+    static/migrations/0322_device_auth_requester.sql
+    static/migrations/0323_require_bound_pubsub.sql
+    static/migrations/0324_pr_review_environments.sql
+    static/migrations/0325_slack_event_redaction.sql
+    static/migrations/0327_ingest_billing_hardening.sql
+    static/migrations/0328_ai_usage_background_source.sql
+    static/migrations/0330_pubsub_quiet_binding_whatsapp_links.sql
+    static/migrations/0331_cohorts.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -353,6 +363,7 @@ extra-source-files:
     static/public/dashboards/heroku.yaml
     static/public/dashboards/host-prometheus.yaml
     static/public/dashboards/http-stats.yaml
+    static/public/dashboards/impact-reviews.yaml
     static/public/dashboards/kitchensink.yaml
     static/public/dashboards/kubernetes.yaml
     static/public/dashboards/llm-observability.yaml
@@ -424,6 +435,7 @@ library
       Models.Ids
       Models.Projects.Activation
       Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
@@ -581,6 +593,7 @@ library
     , containers
     , cookie
     , cryptohash-md5
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite
@@ -623,6 +636,7 @@ library
     , http-api-data
     , http-client
     , http-client-tls
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable
@@ -837,6 +851,7 @@ test-suite integration-tests
       System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
+      Web.DemoGuestSpec
   hs-source-dirs:
       test/integration
   default-extensions:
@@ -918,6 +933,7 @@ test-suite integration-tests
     , log-base
     , log-effectful
     , lucid
+    , megaparsec
     , memory
     , minio-hs
     , monad-time-effectful
@@ -1014,6 +1030,7 @@ test-suite test-dev
       Models.Ids
       Models.Projects.Activation
       Models.Projects.AgentUsage
+      Models.Projects.ApiKeyScope
       Models.Projects.CodeContext
       Models.Projects.Dashboards
       Models.Projects.DashboardTemplates
@@ -1152,6 +1169,7 @@ test-suite test-dev
       System.TracingSpec
       Web.ApiV1Spec
       Web.AuthSpec
+      Web.DemoGuestSpec
   hs-source-dirs:
       src
       test/integration
@@ -1209,6 +1227,7 @@ test-suite test-dev
     , containers
     , cookie
     , cryptohash-md5
+    , crypton-connection
     , crypton-x509
     , crypton-x509-store
     , cryptonite
@@ -1251,6 +1270,7 @@ test-suite test-dev
     , http-api-data
     , http-client
     , http-client-tls
+    , http-semantics
     , http-types
     , hw-kafka-client
     , indexed-traversable
