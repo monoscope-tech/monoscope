@@ -495,8 +495,8 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
 -- 'ApiKeyPrincipal' with only its role, so it is named by that role.
 apiAuditActor :: ApiActor -> ApiPrincipal -> Projects.AuditActor
 apiAuditActor actor principal = case actor of
-  MemberPrincipal uid -> Projects.AuditActor Projects.AKUser (Just uid) Nothing
-  ApiKeyPrincipal -> Projects.AuditActor Projects.AKApi Nothing $ Just case principal of
+  MemberPrincipal uid -> Projects.ByUser uid
+  ApiKeyPrincipal -> Projects.ByApi case principal of
     APIKey _ scope -> "API key (" <> display scope <> ")"
     Authenticated _ -> "API session (admin)"
     Editor _ -> "API session (editor)"

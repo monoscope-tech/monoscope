@@ -2082,18 +2082,20 @@ logAuditS pid event sess = logAudit pid event sess Nothing
 
 
 logAudit :: DB es => ProjectId -> AuditEvent -> Session -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
-logAudit pid event sess = logAuditAs (AuditActor AKUser (Just sess.user.id) (Just $ CI.original sess.user.email)) pid event
+logAudit pid event sess = logAuditAs (ByUser sess.user.id) pid event
 
 
--- | Who made an audited change; without a @label@ the user's email names them.
-data AuditActor = AuditActor {kind :: ActorKind, userId :: Maybe UserId, label :: Maybe Text}
+-- | Who made an audited change: a person (named by their email), or an @/api/v1@ or MCP caller
+-- the request cannot tie to a person, named by its credential.
+data AuditActor = ByUser UserId | ByApi Text
 
 
 logAuditAs :: DB es => AuditActor -> ProjectId -> AuditEvent -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
-logAuditAs actor pid event target metadataM =
+logAuditAs actor pid event target metadataM = do
+  let (kind, uid, label) = case actor of ByUser u -> (AKUser, Just u, Nothing); ByApi l -> (AKApi, Nothing, Just l)
   EHasql.interpExecute_
     [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_kind, actor_id, actor_email, metadata, target_kind, target_id, target_title)
-             VALUES (#{pid}, #{event}, #{actor.kind}, #{actor.userId}, COALESCE(#{actor.label}, (SELECT email::text FROM users.users WHERE id = #{actor.userId})), #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+             VALUES (#{pid}, #{event}, #{kind}, #{uid}, COALESCE(#{label}, (SELECT email::text FROM users.users WHERE id = #{uid})), #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
 
 
 -- | Which ledger an activity entry comes from: people's changes, issue lifecycle, or AI agent operations.
