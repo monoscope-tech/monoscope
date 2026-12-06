@@ -602,16 +602,23 @@ withDemoSlotEff pid act
 
 -- | Managers for user-supplied destinations, refusing every address @refused@ matches:
 -- (tenant, scrape, probe). The tenant one (Git origins, a project's own S3) follows no redirect,
--- since a redirect would carry its credentials elsewhere, and fails a body over 128 MB, above the
--- largest replay object we write. Scrape and probe time out after 10s; a scrape body over 10 MB
--- fails, a probe's stops at 1 MB. Reading any body gives up after 30s.
+-- since a redirect would carry its credentials elsewhere, fails a body over 128 MB, above the
+-- largest replay object we write, and gives up on a request not sent and answered within 30s:
+-- http-client times only the wait for the answer, so an endpoint that stopped reading the body
+-- held its caller (a shared kafka worker) forever. Scrape and probe time out after 10s; a scrape
+-- body over 10 MB fails, a probe's stops at 1 MB. Reading any body gives up after 30s.
 newProbeManagers :: (String -> Int -> IO [NS.AddrInfo]) -> (IP.IP -> Bool) -> IO (HC.Manager, HC.Manager, HC.Manager)
 newProbeManagers resolve refused = do
   ctx <- NC.initConnectionContext
   let public = HCTLS.tlsManagerSettings{HC.managerRawConnection = pure $ publicOnly resolve refused ctx False, HC.managerTlsConnection = pure $ publicOnly resolve refused ctx True}
       timed = public{HC.managerResponseTimeout = HC.responseTimeoutMicro 10_000_000}
   (,,)
-    <$> Tracing.newTracedManager public{HC.managerModifyRequest = \r -> pure r{HC.redirectCount = 0}, HC.managerModifyResponse = capBody False 134_217_728}
+    <$> Tracing.newTracedManager
+      public
+        { HC.managerModifyRequest = \r -> pure r{HC.redirectCount = 0}
+        , HC.managerModifyResponse = capBody False 134_217_728
+        , HC.managerWrapException = \r act -> HC.managerWrapException public r $ maybe (Safe.throwIO $ userError "request not sent and answered within 30s") pure =<< timeout 30_000_000 act
+        }
     <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody False 10_485_760}
     <*> Tracing.newTracedManager timed{HC.managerModifyResponse = capBody True 1_048_576}
   where

@@ -24,6 +24,7 @@ module Models.Apis.Monitors (
   queryMonitorByProjectId,
   queryMonitorUpsert,
   queryMonitorUpsertSql,
+  monitorLimitBreach,
   monitorToggleActiveById,
   MonitorBulkAction (..),
   monitorsBulkUpdate,
@@ -74,6 +75,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins)
 import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -241,6 +243,17 @@ queryMonitorUpsert qm = do
   pure updated
 
 
+-- | Why a project under @limits@ may not save @qm@: its schedule, or a new monitor past the count.
+monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe Text)
+monitorLimitBreach limits isNew qm
+  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ "This plan checks a monitor at most every " <> show limits.minCheckIntervalMins <> " minutes"
+  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just $ "A monitor's time window is at most " <> show maxMonitorWindowMins <> " minutes"
+  | not isNew = pure Nothing
+  | otherwise = do
+      n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
+      pure $ ("This plan allows " <> show limits.queryMonitors <> " monitors per project") <$ guard (n >= limits.queryMonitors)
+
+
 resetEvaluationSql :: HI.Sql
 resetEvaluationSql = [HI.sql|sustained_state=#{def @SustainedState}, evaluation_generation=gen_random_uuid()|]
 
@@ -368,19 +381,20 @@ monitorRemoveTeam pid monitorId teamId =
     |]
 
 
-getActiveQueryMonitors :: DB es => Eff es [QueryMonitor]
-getActiveQueryMonitors =
+-- | The monitors due at @now@, round-robin across projects (each project's longest-waiting first),
+-- so one project's many monitors can't hold every other project's behind them in the tick.
+getActiveQueryMonitors :: DB es => UTCTime -> Eff es [QueryMonitor]
+getActiveQueryMonitors now =
   Hasql.interp
     ( selectFrom @QueryMonitor
         <> [HI.sql|
-          WHERE deactivated_at IS NULL
-            AND deleted_at IS NULL
-            AND EXISTS (
-              SELECT 1 FROM projects.projects
-              WHERE id = query_monitors.project_id
-                AND active = TRUE
-                AND deleted_at IS NULL
-            )
+          JOIN (
+            SELECT m.id AS due_id, row_number() OVER (PARTITION BY m.project_id ORDER BY m.last_evaluated NULLS FIRST, m.id) AS turn
+            FROM monitors.query_monitors m JOIN projects.projects p ON p.id = m.project_id AND p.active AND p.deleted_at IS NULL
+            WHERE m.deactivated_at IS NULL AND m.deleted_at IS NULL
+              AND (m.last_evaluated IS NULL OR m.last_evaluated <= #{now}::timestamptz - m.check_interval_mins * interval '1 minute')
+          ) due ON due.due_id = query_monitors.id
+          ORDER BY due.turn, query_monitors.last_evaluated NULLS FIRST
         |]
     )
 

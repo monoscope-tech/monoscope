@@ -398,7 +398,7 @@ data UptimeForm = UptimeForm
   deriving anyclass (FromForm)
 
 
-data UptimeRejection = UnnamedCheck | UnsafeUrl | UnservedRegion Text | BadHeader Text | NoBodyToSearch
+data UptimeRejection = UnnamedCheck | UnsafeUrl | UnservedRegion Text | BadHeader Text | NoBodyToSearch | SecretHeadersMoved | CheckLimitReached Int
   deriving stock (Eq, Show)
 
 
@@ -409,6 +409,8 @@ instance Refusal UptimeRejection where
     UnservedRegion r -> "No worker probes from " <> Uptime.regionLabel r <> " yet, so the check would never run there"
     BadHeader l -> "Headers are one \"Name: value\" per line; this one isn't: " <> l
     NoBodyToSearch -> "A HEAD response has no body to search; use GET or clear \"Response contains\""
+    SecretHeadersMoved -> "Re-enter the masked header values to send them to a different host"
+    CheckLimitReached n -> "This plan allows " <> show n <> " uptime checks per project"
 
 
 newtype UptimeList = UptimeList UptimeOverview
@@ -426,13 +428,16 @@ uptimeCheckPostH pid form = act do
   case validUptime form of
     Left r -> pure $ Left r
     Right v -> do
-      void $ PromCfg.insertUptime pid v
-      configs <- PromCfg.configsByProjectId pid PromCfg.CKUptime
-      let newIds = maybeToList $ (.id.unUUIDId) <$> find ((== v.url) . (.url)) configs
-      void $ Uptime.ensureDefaultStatusPage pid project.title newIds
-      addSuccessToast "Uptime check added" Nothing
-      addTriggerEvent "monitorSaved" AE.Null
-      Right . UptimeList <$> uptimeOverview pid
+      let cap = (Projects.planLimits $ Projects.parsePlan project.paymentPlan).uptimeChecks
+      PromCfg.insertUptime cap pid v >>= \case
+        0 -> pure $ Left $ CheckLimitReached cap
+        _ -> do
+          configs <- PromCfg.configsByProjectId pid PromCfg.CKUptime
+          let newIds = maybeToList $ (.id.unUUIDId) <$> find ((== v.url) . (.url)) configs
+          void $ Uptime.ensureDefaultStatusPage pid project.title newIds
+          addSuccessToast "Uptime check added" Nothing
+          addTriggerEvent "monitorSaved" AE.Null
+          Right . UptimeList <$> uptimeOverview pid
 
 
 -- | GET and HEAD send no body, so one typed for them is dropped; unknown regions are too.
@@ -656,9 +661,13 @@ uptimeCheckEditH pid cid form = act do
   case validUptime form >>= \v -> maybe (Right v) (Left . UnservedRegion) (find (`notElem` served) v.regions) of
     Left r -> pure $ Left r
     Right v -> do
-      stored <- foldMap (.requestHeaders) <$> PromCfg.getConfigByProject pid cid
-      void $ PromCfg.updateUptime pid cid v{PromCfg.headers = PromCfg.unmaskHeaders stored v.headers}
-      pure $ Right $ Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check saved"
+      storedM <- PromCfg.getConfigByProject pid cid
+      let PromCfg.RequestHeaders submitted = v.headers
+      if any (\s -> PromCfg.movesMaskedSecret s v.url (map snd submitted)) storedM
+        then pure $ Left SecretHeadersMoved
+        else do
+          void $ PromCfg.updateUptime pid cid v{PromCfg.headers = PromCfg.unmaskHeaders (foldMap (.requestHeaders) storedM) v.headers}
+          pure $ Right $ Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check saved"
 
 
 -- Cron ----------------------------------------------------------------------------------

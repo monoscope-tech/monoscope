@@ -53,6 +53,8 @@ module Pages.Settings (
   MetaData (..),
   CustomData (..),
   Attributes (..),
+  lsCheckoutUrl,
+  lsCheckoutSig,
   FirstSubItem (..),
   manageBillingGetH,
   BillingGet (..),
@@ -131,7 +133,7 @@ import Relude hiding (ask, asks)
 import Servant (FromHttpApiData (..), Header, Headers, addHeader, err400, err503, errBody)
 import System.Config
 import System.Types (ATAuthCtx, ATBaseCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addReswap, addSuccessToast, addTriggerEvent, done, successToast)
-import Utils (LoadingSize (..), calculateCycleStartDate, countNoun, faSprite_, fmtDate, fmtInt, formatBytes, formatFixedCommas, formatUTC, freshWebhookTimestamp, hmacSha256, hostPath, htmxIndicator_, uiToggle_)
+import Utils (LoadingSize (..), calculateCycleStartDate, countNoun, faSprite_, fmtDate, fmtInt, formatBytes, formatFixedCommas, formatUTC, freshWebhookTimestamp, hmacSha256, hmacSha256Hex, hostPath, htmxIndicator_, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -578,7 +580,7 @@ instance ToHtml PrometheusGet where
 data PrometheusMut = PrometheusMut PrometheusSettings | PrometheusRejected ScrapeRejection
 
 
-data ScrapeRejection = ScrapeUrlRequired | ScrapeUrlNotPublic | ScrapeNameRequired | ScrapeTargetGone | ScrapeNameTaken Text
+data ScrapeRejection = ScrapeUrlRequired | ScrapeUrlNotPublic | ScrapeNameRequired | ScrapeTargetGone | ScrapeNameTaken Text | ScrapeSecretMoved
   deriving stock (Eq, Show)
 
 
@@ -589,6 +591,7 @@ instance Refusal ScrapeRejection where
     ScrapeNameRequired -> "A name is required — it groups the scraped metrics under service.name"
     ScrapeTargetGone -> "That Prometheus target no longer exists"
     ScrapeNameTaken name -> "A target named “" <> name <> "” already exists"
+    ScrapeSecretMoved -> "Re-enter the authorization header to send it to a different host"
 
 
 instance ToHtml PrometheusMut where
@@ -716,20 +719,22 @@ validateScrapeUrl raw
 
 
 prometheusPostH :: Projects.ProjectId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
-prometheusPostH pid form = promSave pid form "Added" \t -> PromCfg.insertConfig pid PromCfg.CKPrometheus t.name t.url t.interval t.authHeader t.labels Nothing
+prometheusPostH pid form = promSave pid form "Added" \t -> Right <$> PromCfg.insertConfig pid PromCfg.CKPrometheus t.name t.url t.interval t.authHeader t.labels Nothing
 
 
 prometheusUpdateH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusUpdateH pid cid form = promSave pid form "Updated" \t -> do
-  stored <- PromCfg.getConfigByProject pid cid <&> (>>= (.authHeader))
-  PromCfg.updateConfig pid cid t.name t.url t.interval (PromCfg.unmask stored =<< t.authHeader) t.labels
+  stored <- PromCfg.getConfigByProject pid cid
+  if any (\s -> PromCfg.movesMaskedSecret s t.url (toList t.authHeader)) stored
+    then pure $ Left ScrapeSecretMoved
+    else Right <$> PromCfg.updateConfig pid cid t.name t.url t.interval (PromCfg.unmask (stored >>= (.authHeader)) =<< t.authHeader) t.labels
 
 
 -- | Shared create/edit flow. The DB UNIQUE(project_id, name) constraint (migration 0103)
 -- is the real guard: catching its violation here — rather than a pre-check scan that two
 -- concurrent saves can both pass before either inserts — closes the race, saves a roundtrip,
 -- and still turns the collision into a friendly message.
-promSave :: Projects.ProjectId -> PrometheusForm -> Text -> (ScrapeTarget -> ATAuthCtx Int64) -> ATAuthCtx (RespHeaders PrometheusMut)
+promSave :: Projects.ProjectId -> PrometheusForm -> Text -> (ScrapeTarget -> ATAuthCtx (Either ScrapeRejection Int64)) -> ATAuthCtx (RespHeaders PrometheusMut)
 promSave pid form verb persist = do
   void $ requireSettingsWrite pid
   case validatePrometheusForm of
@@ -738,8 +743,9 @@ promSave pid form verb persist = do
       try (persist target) >>= \case
         -- 0 rows means the edit targeted a row that no longer matches (concurrently deleted,
         -- or a cid that isn't this project's) — don't claim success for a write that did nothing.
-        Right 0 -> rejected ScrapeTargetGone
-        Right _ -> do
+        Right (Left e) -> rejected e
+        Right (Right 0) -> rejected ScrapeTargetGone
+        Right (Right _) -> do
           addSuccessToast (verb <> " Prometheus target") Nothing
           addTriggerEvent "closeModal" ""
           prometheusMut pid
@@ -1158,8 +1164,9 @@ data FirstSubItem = FirstSubItem
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake FirstSubItem
 
 
-newtype CustomData = CustomData
+data CustomData = CustomData
   { projectId :: Maybe Text
+  , projectSig :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake CustomData
@@ -1246,6 +1253,16 @@ verifyLemonSqueezySignature sigHeader payload secret =
   maybe False (BA.constEq (hmacSha256 secret payload)) $ rightToMaybe $ B16.decode $ encodeUtf8 sigHeader
 
 
+-- | A checkout for @pid@. The buyer can edit its custom data, so the webhook binds the project only
+-- under 'lsCheckoutSig', which no one without the webhook secret can produce for another project.
+lsCheckoutUrl :: EnvConfig -> Text -> Projects.ProjectId -> Text
+lsCheckoutUrl env base pid = base <> "&checkout[custom][project_id]=" <> pid.toText <> "&checkout[custom][project_sig]=" <> lsCheckoutSig env.lemonSqueezyWebhookSecret pid
+
+
+lsCheckoutSig :: Text -> Projects.ProjectId -> Text
+lsCheckoutSig secret pid = hmacSha256Hex secret ("checkout:" <> encodeUtf8 pid.toText)
+
+
 -- | An HMAC under the empty key is anyone's to compute: an unset secret refuses every event.
 requireWebhookSecret :: Text -> Text -> ATBaseCtx ()
 requireWebhookSecret provider secret = when (T.null secret) do
@@ -1294,7 +1311,12 @@ webhookPostH sigHeaderM rawBody = do
     Right LSSubscriptionCreated -> withSubscription \subItem orderId plan -> do
       currentTime <- utcToZonedTime utc <$> Time.currentTime
       subId <- Projects.LemonSubId <$> UUIDEff.genUUID
-      let projectId = fromMaybe "" (dat.meta.customData >>= (.projectId))
+      -- Unsigned, the subscription is stored unbound: pricingUpdateH still attaches it for the buyer.
+      let signedPid = do
+            CustomData{projectId = Just p, projectSig = Just sig} <- dat.meta.customData
+            guard $ verifyLemonSqueezySignature sig ("checkout:" <> encodeUtf8 p) secret
+            Projects.projectIdFromText p
+          projectId = maybe "" (.toText) signedPid
           sub =
             Projects.LemonSub
               { id = subId
@@ -1309,7 +1331,8 @@ webhookPostH sigHeaderM rawBody = do
               }
       _ <- Projects.addSubscription sub
       -- Safety net: update project billing if frontend checkout callback failed
-      whenJust (Projects.projectIdFromText projectId) \pid -> ifM ((== Projects.HeldElsewhere) <$> Projects.subItemHolder pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
+      when (isNothing signedPid) $ Log.logAttention "LS subscription_created without a valid checkout signature; stored unbound" (dat.meta.customData, subItem.id)
+      whenJust signedPid \pid -> ifM ((== Projects.HeldElsewhere) <$> Projects.subItemHolder pid (show subItem.id)) (Log.logAttention "LS subscription_created: subscription already bills another project" (pid, subItem.id)) do
         void $ Projects.updateProjectBilling pid (Projects.PlanName plan) (Projects.SubId $ show subItem.subscriptionId) (Projects.SubItemId $ show subItem.id) (Projects.OrderId $ show orderId)
         whenJustM (Projects.projectById pid) \project ->
           Notify.runNotifyProduction $ notifyPlanChange envConfig project (ET.planUpgradedEmail plan)
@@ -1440,8 +1463,8 @@ manageBillingGetH pid = do
       aiCostMicrousd = sum $ map (.aiCostMicrousd) cycleRows
   let lastReported = fmtDate "%b %-d" project.usageLastReported
       bwconf = bw{pageTitle = "Billing", isSettingsPage = True}
-      lemonUrl = envCfg.lemonSqueezyUrl <> "&checkout[custom][project_id]=" <> pid.toText
-      critical = envCfg.lemonSqueezyCriticalUrl <> "&checkout[custom][project_id]=" <> pid.toText
+      lemonUrl = lsCheckoutUrl envCfg envCfg.lemonSqueezyUrl pid
+      critical = lsCheckoutUrl envCfg envCfg.lemonSqueezyCriticalUrl pid
       provider = Projects.projectProvider project
   addRespHeaders $ BillingGet $ PageCtx bwconf BillingData{pid, totalReqs = totalRequests, totalBytes, aiInputTokens, aiOutputTokens, aiCostMicrousd, aiInputRate = envCfg.aiInputMicrousdPerMillionTokens, aiOutputRate = envCfg.aiOutputMicrousdPerMillionTokens, lastReported, lemonUrl, critical, paymentPlan = project.paymentPlan, enableFreetier = envCfg.enableFreetier, basicAuthEnabled = envCfg.basicAuthEnabled, trialEligible = not billing.hasSubscribedBefore, provider, dailyUsage, cycleStart = utctDay cycleStart, cycleEnd, currentInvoice, pastCycles}
   where

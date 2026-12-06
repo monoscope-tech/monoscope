@@ -650,7 +650,7 @@ spec = around withTestResources do
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let webhook event = do
-          let body = toStrict $ AE.encode $ lsEvent event pid
+          let body = toStrict $ AE.encode $ lsEvent tr.trATCtx.config.lemonSqueezyWebhookSecret event pid
               sig = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
           (reqs, _) <- runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just sig) body
           -- No billing-provider call; the plan-change email now goes through the HTTP effect too.
@@ -669,7 +669,7 @@ spec = around withTestResources do
     plan `shouldReturn` "Test Plan"
     -- The subscription_created safety net must not move a subscription already billing one project onto another.
     other <- createTestProject tr "ls-billed-elsewhere"
-    let otherBody = toStrict $ AE.encode $ lsEvent "subscription_created" other
+    let otherBody = toStrict $ AE.encode $ lsEvent tr.trATCtx.config.lemonSqueezyWebhookSecret "subscription_created" other
     void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) otherBody :: HMAC.HMAC SHA256)) otherBody
     (.firstSubItemId) <$> projectOf tr other `shouldReturn` Nothing
     -- A Lemon Squeezy project keeps the locally-derived cycle, with no Stripe call made for it.
@@ -677,7 +677,7 @@ spec = around withTestResources do
     (billingReqs, d.cycleEnd, (.total) <$> d.currentInvoice) `shouldBe` ([], Nothing, Nothing)
     -- Enforced, an unsigned, malformed or wrong-secret event is refused and changes nothing.
     let enforced = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.lsWebhookSigEnforce = True}}}
-        cancel = toStrict $ AE.encode $ lsEvent "subscription_cancelled" pid
+        cancel = toStrict $ AE.encode $ lsEvent tr.trATCtx.config.lemonSqueezyWebhookSecret "subscription_cancelled" pid
         lsSig key = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString key) cancel :: HMAC.HMAC SHA256)
         deliver h = first (filter (not . T.isInfixOf "postmarkapp.com" . fst)) <$> runAsBaseRecordingHTTP enforced (catchError @ServantS.ServerError (Settings.webhookPostH h cancel $> 200) (\_ err -> pure err.errHTTPCode))
     for_ @[] [Nothing, Just "not-hex", Just (lsSig "wrong-secret")] \h -> deliver h `shouldReturn` ([], 400 :: Int)
@@ -707,6 +707,22 @@ spec = around withTestResources do
     (deleteReqs, _) <- runAsBaseRecordingHTTP tr $ atAuthToBase tr.trSessAndHeader $ CreateProject.deleteProjectGetH pid
     map fst deleteReqs `shouldContain` ["https://api.lemonsqueezy.com/v1/subscriptions/12345"]
 
+  -- The buyer edits checkout[custom][project_id]: Lemon Squeezy signs the event, not who chose the project.
+  it "ls_customDataProjectId_buyerControlled_isNotBound" \tr -> do
+    victim <- createTestProject tr "ls-checkout-victim"
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only victim)
+    let created custom item = do
+          let ev = lsEvent tr.trATCtx.config.lemonSqueezyWebhookSecret "subscription_created" victim
+              body = toStrict $ AE.encode ev{Settings.dataVal = ev.dataVal{Settings.attributes = ev.dataVal.attributes{Settings.firstSubscriptionItem = Just Settings.FirstSubItem{id = item, subscriptionId = item}}}, Settings.meta = ev.meta{Settings.customData = custom}}
+          void $ runAsBaseRecordingHTTP tr $ Settings.webhookPostH (Just $ decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString tr.trATCtx.config.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)) body
+          ((.paymentPlan) &&& (.firstSubItemId)) <$> projectOf tr victim
+    let custom sig = Just Settings.CustomData{projectId = Just victim.toText, projectSig = sig}
+    created (custom Nothing) 9101 `shouldReturn` ("Free", Nothing)
+    created (custom $ Just $ Settings.lsCheckoutSig tr.trATCtx.config.lemonSqueezyWebhookSecret testPid) 9102 `shouldReturn` ("Free", Nothing)
+    dbOne @_ @Text tr [sql|SELECT string_agg(project_id, ',') FROM apis.subscriptions WHERE first_sub_id IN (9101, 9102)|] () `shouldReturn` ","
+    -- The checkout the billing page builds for the project still binds it.
+    created (custom $ Just $ Settings.lsCheckoutSig tr.trATCtx.config.lemonSqueezyWebhookSecret victim) 9103 `shouldReturn` ("Test Plan", Just "9103")
+
   -- Anyone can compute an HMAC under the empty key: an unset secret must refuse, before the
   -- forged checkout cancels the victim's subscription or pays invoices out of band.
   it "billing webhooks refuse every event when their signing secret is unset" \tr0 -> do
@@ -714,7 +730,7 @@ spec = around withTestResources do
     now <- getTestTime tr0.trTestClock
     let tr = tr0{trATCtx = tr0.trATCtx{Config.config = tr0.trATCtx.config{Config.stripeWebhookSecret = "", Config.lemonSqueezyWebhookSecret = ""}}}
         checkout = stripeEvent "checkout.session.completed" $ AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_forged" :: Text), "customer" AE..= ("cus_forged" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["settles_invoices" AE..= ("in_victim" :: Text)]]
-        created = toStrict $ AE.encode $ lsEvent "subscription_created" pid
+        created = toStrict $ AE.encode $ lsEvent "" "subscription_created" pid
         lsForged = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac ("" :: ByteString) created :: HMAC.HMAC SHA256)
     stripeDeliver tr (\_ _ -> pure Nothing) (Just $ stripeSig "" now checkout) checkout `shouldReturn` ([], 503)
     runAsBaseRecordingHTTP tr (catchError @ServantS.ServerError (Settings.webhookPostH (Just lsForged) created $> 200) (\_ err -> pure err.errHTTPCode)) `shouldReturn` ([], 503 :: Int)
@@ -1031,7 +1047,7 @@ billingTransitionFixture tr0 provider = do
                             else AE.object ["id" AE..= ("sub_notice" :: Text)]
                   Settings.stripeWebhookPostH (Just $ stripeSig cfg.stripeWebhookSecret now body) body
                 LemonFixture -> do
-                  let body = toStrict $ AE.encode $ lsEvent (if upgraded then "subscription_resumed" else "subscription_cancelled") pid
+                  let body = toStrict $ AE.encode $ lsEvent cfg.lemonSqueezyWebhookSecret (if upgraded then "subscription_resumed" else "subscription_cancelled") pid
                       signature = decodeUtf8 $ B16.encode $ BA.convert (HMAC.hmac (encodeUtf8 @Text @ByteString cfg.lemonSqueezyWebhookSecret) body :: HMAC.HMAC SHA256)
                   Settings.webhookPostH (Just signature) body
             )
@@ -1083,11 +1099,12 @@ stripeSig secret at body = "t=" <> ts <> ",v1=" <> decodeUtf8 (B16.encode $ BA.c
     mac = HMAC.hmac (encodeUtf8 @Text @ByteString secret) (encodeUtf8 @Text @ByteString ts <> "." <> body) :: HMAC.HMAC SHA256
 
 
-lsEvent :: Text -> Projects.ProjectId -> Settings.WebhookData
-lsEvent eventName pid =
+-- | Signed with @secret@ as 'Settings.lsCheckoutUrl' signs a checkout for @pid@.
+lsEvent :: Text -> Text -> Projects.ProjectId -> Settings.WebhookData
+lsEvent secret eventName pid =
   Settings.WebhookData
     { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com"}}
-    , meta = Settings.MetaData{customData = Just Settings.CustomData{projectId = Just pid.toText}, eventName}
+    , meta = Settings.MetaData{customData = Just Settings.CustomData{projectId = Just pid.toText, projectSig = Just $ Settings.lsCheckoutSig secret pid}, eventName}
     }
 
 

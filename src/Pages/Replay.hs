@@ -549,17 +549,24 @@ migratedReplayKey pid at sid oldKey
 -- [True,True]
 -- >>> map (replayKeyScoped "p1" "s1") ["rrweb/p1/2026-05-08/s2/shard-000001-10.json.gz", "rrweb/p2/2026-05-08/s1/shard-000001-10.json.gz", "rrweb/p1/s1", "s1/merged.json.gz", "s1.json"]
 -- [False,False,False,False,False]
+-- >>> map (replayKeyScoped "p1" "s1") ["rrweb/p1/s1/../../p2/d/s2/x.json", "rrweb/p1/d/s1/./x.json", "rrweb/p1/d/s1//x.json"]
+-- [False,False,False]
 replayKeyScoped :: Text -> Text -> Text -> Bool
-replayKeyScoped pid sid k = any (`T.isPrefixOf` k) [replayObjectRoot <> pid <> "/", pid <> "/rrweb/"] && ("/" <> sid <> "/") `T.isInfixOf` k
+replayKeyScoped pid sid k = plainKey k && any (`T.isPrefixOf` k) [replayObjectRoot <> pid <> "/", pid <> "/rrweb/"] && ("/" <> sid <> "/") `T.isInfixOf` k
+
+
+-- | Prefix checks hold only for keys a store can't resolve elsewhere: no empty, @.@ or @..@ segment.
+plainKey :: Text -> Bool
+plainKey = all (`notElem` ["", ".", ".."]) . T.splitOn "/"
 
 
 -- | The pre-namespace flat shapes. The URL's session id is no tenant binding in a shared bucket,
 -- so they are served only for a session the route project has a row for.
 --
--- >>> map (legacyReplayKey "s1") ["s1/merged.json.gz", "s1.json", "s11/x.json", "rrweb/p1/s1"]
--- [True,True,False,False]
+-- >>> map (legacyReplayKey "s1") ["s1/merged.json.gz", "s1.json", "s11/x.json", "rrweb/p1/s1", "s1/../p2/s2.json"]
+-- [True,True,False,False,False]
 legacyReplayKey :: Text -> Text -> Bool
-legacyReplayKey sid k = (sid <> "/") `T.isPrefixOf` k || k == sid <> ".json"
+legacyReplayKey sid k = plainKey k && ((sid <> "/") `T.isPrefixOf` k || k == sid <> ".json")
 
 
 -- | One batch of per-key object fetches, split by how each one ended. Every read path in

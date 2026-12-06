@@ -191,7 +191,7 @@ minsToInterval = \case
 
 alertUpsertPostH :: Projects.ProjectId -> AlertUpsertForm -> ATAuthCtx (RespHeaders Alert)
 alertUpsertPostH pid form = do
-  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  (sess, project) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   everyoneM <- ManageMembers.getEveryoneTeam pid
   let alertId = form.alertId >>= UUID.fromText
       emailAll = null form.teams || maybe False (\team -> team.id `elem` form.teams) everyoneM
@@ -206,14 +206,17 @@ alertUpsertPostH pid form = do
       widgetTied e = input & #query .~ e.logQuery & #environment .~ e.environment & #service .~ e.service & #title .~ e.alertConfig.title
   case monitorFromInput pid now queryMonitorId existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
     Left err -> addToast "error" "Monitor query is invalid" (Just err) Nothing >> addRespHeaders (AlertNoContent "")
-    Right queryMonitor -> do
-      _ <- Monitors.queryMonitorUpsert queryMonitor
-      Projects.logAudit pid Projects.AEMonitorSaved sess (Just $ Projects.AuditTarget Projects.ATMonitor queryMonitorId.toText queryMonitor.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing alertId])
-      when (isNothing alertId)
-        $ void
-        $ Projects.completeOnboardingStep pid "created_monitor"
-      addSuccessToast "Monitor was updated successfully" Nothing
-      addRespHeaders $ AlertNoContent ""
+    Right queryMonitor ->
+      Monitors.monitorLimitBreach (Projects.planLimits $ Projects.parsePlan project.paymentPlan) (isNothing existingMonitor) queryMonitor >>= \case
+        Just breach -> addToast "error" "Monitor not saved" (Just breach) Nothing >> addRespHeaders (AlertNoContent "")
+        Nothing -> do
+          _ <- Monitors.queryMonitorUpsert queryMonitor
+          Projects.logAudit pid Projects.AEMonitorSaved sess (Just $ Projects.AuditTarget Projects.ATMonitor queryMonitorId.toText queryMonitor.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing alertId])
+          when (isNothing alertId)
+            $ void
+            $ Projects.completeOnboardingStep pid "created_monitor"
+          addSuccessToast "Monitor was updated successfully" Nothing
+          addRespHeaders $ AlertNoContent ""
 
 
 alertSingleToggleActiveH :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATAuthCtx (RespHeaders Alert)

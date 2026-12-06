@@ -1,6 +1,7 @@
 module Utils (
   shellQuote,
   safeScrapeUrl,
+  sameOrigin,
   internalAddress,
   addressIn,
   scriptJson,
@@ -152,7 +153,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import Network.HTTP.Types.URI qualified as URI
-import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriRegName)
+import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriAuthority, uriPort, uriRegName, uriScheme)
 import Numeric (showFFloat, showHex)
 import Pkg.CLIFormat (parseSummaryEl)
 import Pkg.DeriveUtils (embedIconEntries)
@@ -2271,6 +2272,16 @@ addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) emb
 -- [False,False]
 -- >>> map safeScrapeUrl ["http://[fe9f::1]/m", "http://[fc00::1]/m", "http://[2001:db8::1]/m"]
 -- [False,False,True]
+-- | Same scheme, host and port.
+--
+-- >>> map (sameOrigin "https://a.example.com/metrics") ["https://A.example.com/other?x=1", "http://a.example.com/metrics", "https://a.example.com.evil.io/metrics", "https://a.example.com:8443/metrics", "nonsense"]
+-- [True,False,False,False,False]
+sameOrigin :: Text -> Text -> Bool
+sameOrigin a b = isJust (origin a) && origin a == origin b
+  where
+    origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
+
+
 safeScrapeUrl :: Text -> Bool
 safeScrapeUrl u = case parseURI (toString (T.strip u)) of
   Nothing -> False
