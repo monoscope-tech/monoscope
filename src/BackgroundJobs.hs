@@ -121,7 +121,7 @@ import Pkg.AI qualified as AI
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, unAesonTextMaybe, withPgHeartbeat)
+import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, selectFrom, unAesonTextMaybe, withPgHeartbeat)
 import Pkg.Drain qualified as Drain
 import Pkg.EmailTemplates qualified as ET
 import Pkg.ErrorFingerprint qualified as EF
@@ -358,7 +358,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
     RepositorySyncTick scheduled -> unlessStale scheduled 300 do
-      syncs <- Hasql.interp @[GitSync.GitHubSync] [HI.sql| SELECT * FROM projects.git_sync WHERE sync_enabled |]
+      syncs <- Hasql.interp @[GitSync.GitHubSync] (selectFrom @GitSync.GitHubSync <> [HI.sql| WHERE sync_enabled |])
       enqueueAt authCtx scheduled [GitSyncRepository sync.projectId sync.id | sync <- syncs]
     GitSyncFromRepo pid -> gitSyncFromRepo pid Nothing
     GitSyncRepository pid sid -> gitSyncFromRepo pid (Just sid)

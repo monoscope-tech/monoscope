@@ -1168,12 +1168,17 @@ runStatus cfg opts mode = do
   errors <- metric "status_code==\"ERROR\" | summarize count(*) by bin_auto(timestamp)"
   byService <- metric "summarize count(*) by resource.service.name | sort by count_ desc | take 8"
   issues <- apiGetJson @_ @(Wire.Paged AE.Value) cfg "/api/v1/issues" [("status", "open"), ("per_page", "5")]
-  monitors <- either (const AE.Null) Relude.id <$> apiGetJson @_ @AE.Value cfg "/api/v1/monitors" []
-  let summary =
+  monitorsE <- apiGetJson @_ @AE.Value cfg "/api/v1/monitors" []
+  -- Nothing answered (a refused login, a wrong project, no network): zeros would read as a quiet project.
+  let outcomes = map (maybeToLeft ()) ((.error) <$> [volume, errors, byService]) <> map (first renderAPIError) [void issues, void monitorsE]
+  whenJust (nonEmpty (lefts outcomes)) \fs -> when (length fs == length outcomes) $ dieWith (head fs)
+  let monitors = fromRight AE.Null monitorsE
+      total md = if isJust md.error then AE.Null else AE.toJSON $ sum (mapMaybe (join . (V.!? 1)) (V.toList md.dataset))
+      summary =
         AE.object
           [ "since" AE..= since
-          , "events" AE..= sum (mapMaybe (join . (V.!? 1)) (V.toList volume.dataset))
-          , "errors" AE..= sum (mapMaybe (join . (V.!? 1)) (V.toList errors.dataset))
+          , "events" AE..= total volume
+          , "errors" AE..= total errors
           , "open_issues" AE..= either (const AE.Null) (AE.toJSON . (.totalCount)) issues
           , "alerting_monitors" AE..= alertingMonitors monitors
           ]

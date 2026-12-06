@@ -284,8 +284,14 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- Right "WITH otel_logs_and_spans AS (SELECT * FROM otel_logs_and_spans WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT name FROM otel_logs_and_spans WHERE name <> 'apis.endpoints' ORDER BY 1"
 -- >>> scopeUserSql False pid "with x as (select host from apis . endpoints e) select e.host from x e"
 -- Right "with tenant_apis_endpoints AS (SELECT * FROM apis.endpoints WHERE project_id = '00000000-0000-0000-0000-000000000000'), x as (select host from tenant_apis_endpoints e) select e.host from x e"
+-- >>> scopeUserSql True pid "SELECT 1 FROM apis.endpoints"
+-- Right "WITH tenant_apis_endpoints AS NOT MATERIALIZED (SELECT * FROM apis.endpoints WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT 1 FROM tenant_apis_endpoints"
+--
+-- Telemetry lives only in TimeFusion (0313 dropped it from Postgres). The CTE then shadowed
+-- a missing table, which Postgres reported as 42P01 on the CTE itself:
+--
 -- >>> scopeUserSql True pid "SELECT 1 FROM otel_metrics"
--- Right "WITH otel_metrics AS NOT MATERIALIZED (SELECT * FROM otel_metrics WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT 1 FROM otel_metrics"
+-- Left "otel_metrics lives in TimeFusion, not Postgres"
 -- >>> scopeUserSql False pid "SELECT 1 -- FROM users.users\nFROM otel_metrics /* x */"
 -- Right "WITH otel_metrics AS (SELECT * FROM otel_metrics WHERE project_id = '00000000-0000-0000-0000-000000000000') SELECT 1  \nFROM otel_metrics  "
 -- >>> map (isLeft . scopeUserSql False pid) (["SELECT * FROM users.users", "SELECT * FROM \"public\".otel_logs_and_spans", "SELECT * FROM datafusion.public.otel_logs_and_spans", "SELECT * FROM background_jobs", "WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "SELECT 1 FROM users/**/.users"] :: [Text])
@@ -376,7 +382,8 @@ scopeUserSql postgres pid sql = do
     Left $ "Only read-only SELECT queries are allowed (" <> v <> ")"
   whenJust (find disallowed names) \ps -> Left $ T.intercalate "." ps <> " is not available to queries"
   let used = filter (\t -> any ((== t) . T.intercalate ".") names) tenantTables
-      cte t = alias t <> bool " AS (" " AS NOT MATERIALIZED (" postgres <> "SELECT * FROM " <> t <> " WHERE project_id = '" <> pid.toText <> "')"
+  whenJust (guard postgres *> find (`elem` ["otel_logs_and_spans", "otel_metrics"]) used) \t -> Left $ t <> " lives in TimeFusion, not Postgres"
+  let cte t = alias t <> bool " AS (" " AS NOT MATERIALIZED (" postgres <> "SELECT * FROM " <> t <> " WHERE project_id = '" <> pid.toText <> "')"
       render = foldMap \case
         SqlLit l -> l
         SqlOther c -> one c

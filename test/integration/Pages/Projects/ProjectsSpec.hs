@@ -3,7 +3,8 @@
 module Pages.Projects.ProjectsSpec (spec) where
 
 import BackgroundJobs qualified
-import Control.Exception (try)
+import BackgroundJobs.Types qualified as Jobs
+import Control.Exception (bracket_, try)
 import Control.Lens (cosmos, (.~), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AEL
@@ -268,6 +269,27 @@ spec = around withTestResources do
     owns
     runQueryEffect tr $ ProjectMembers.deactivateNonOwnerMembers testPid
     owns
+
+  -- A migration adds its column while the previous binary still serves; `p.*` then
+  -- failed with "expected 24 actual 25" / "cached plan must not change result type".
+  it "projectLookups_columnAddedByNewerMigration_stillDecode" \tr -> do
+    owner <- runQueryEffect tr (Projects.createEmptyUser "decode@example.com") >>= maybe (fail "user not created") pure
+    void $ runQueryEffect tr $ ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers testPid owner PAdmin]
+    paying <- createTestProject tr "decode-billing"
+    dbExec tr [sql|UPDATE projects.projects SET sub_id = 'sub-decode', payment_plan = 'Pro' WHERE id = ?|] (Only paying)
+    let lookups = do
+          fmap (.id) <$> runQueryEffect tr (Projects.projectById testPid) `shouldReturn` Just testPid
+          map (.id) <$> runQueryEffect tr Projects.activeProjects >>= (`shouldContain` [testPid])
+          map (.id) <$> runQueryEffect tr (Projects.selectProjectsForUser owner) `shouldReturn` [testPid]
+          -- Plan changes decode the rows they update: a payment webhook landing mid-deploy.
+          void $ runQueryEffect tr $ Jobs.queuePlanChange $ Projects.downgradeToFreeBySubId "sub-decode" Projects.SubscriptionCancelled
+          void $ runQueryEffect tr $ Jobs.queuePlanChange $ Projects.setPlanBySubId (Projects.PlanName "Pro") (Projects.SubItemId "item-decode") (Projects.SubId "sub-decode")
+          (.paymentPlan) <$> projectOf tr paying `shouldReturn` "Pro"
+    lookups
+    bracket_
+      (dbExec tr [sql|ALTER TABLE projects.projects ADD COLUMN from_newer_release int|] ())
+      (dbExec tr [sql|ALTER TABLE projects.projects DROP COLUMN from_newer_release|] ())
+      lookups
 
   it "@everyone notify_emails follow member changes yet stay the single source of who is paged" \tr -> do
     [alice, bob] <- forM @[] ["Alice@Example.com", "bob@example.com"] \email -> do

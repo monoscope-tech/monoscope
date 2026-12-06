@@ -1,6 +1,5 @@
 module Models.DashboardTemplatesSpec (spec) where
 
-import Data.Effectful.Hasql (SqlSource (..))
 import Data.List qualified as L (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -102,20 +101,20 @@ spec = describe "dashboard templates" do
       w.title `shouldBe` Just "Endpoint Dependency Map"
       (w.layout >>= (.w)) `shouldBe` Just 12
 
-  it "endpoint analytics only advertises replay when its session index has a recording" $ withEndpointTemplate \d -> do
+  -- Telemetry is TimeFusion-only since 0313; these were pinned to Postgres and failed with 42P01.
+  it "endpoint analytics session widgets read telemetry from TimeFusion" $ withEndpointTemplate \d -> do
     let sessionWidget = find (\w -> w.title == Just "Endpoint Sessions") (Dashboards.allWidgets d)
-    (sessionWidget >>= (.dbSource)) `shouldBe` Just SqlPostgres
-    (sessionWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "projects.replay_sessions")
-    (sessionWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "'Available'")
+    (sessionWidget >>= (.dbSource)) `shouldBe` Nothing
+    (sessionWidget >>= (.sql)) `shouldSatisfy` maybe False (not . T.isInfixOf "replay_sessions")
 
   it "endpoint analytics only joins Web Vitals with an explicit browser session correlation" $ withEndpointTemplate \d -> do
     let vitalsWidget = find (\w -> w.title == Just "Request-linked Web Vitals") (Dashboards.allWidgets d)
-    (vitalsWidget >>= (.dbSource)) `shouldBe` Just SqlPostgres
+    (vitalsWidget >>= (.dbSource)) `shouldBe` Nothing
     (vitalsWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "endpoint_sessions")
     (vitalsWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "endpoint_sessions.session_id = vital_samples.session_id")
 
   it "endpoint analytics derives browser cohorts only from observed browser telemetry" $ withEndpointTemplate \d -> do
     let cohortWidget = find (\w -> w.title == Just "Browser Cohorts") (Dashboards.allWidgets d)
-    (cohortWidget >>= (.dbSource)) `shouldBe` Just SqlPostgres
+    (cohortWidget >>= (.dbSource)) `shouldBe` Nothing
     (cohortWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "resource___user_agent___original")
     (cohortWidget >>= (.sql)) `shouldSatisfy` maybe False (T.isInfixOf "COUNT(DISTINCT NULLIF(attributes___session___id, ''))")

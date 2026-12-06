@@ -215,7 +215,7 @@ import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Ids (ProjectId, UserId, pattern UserId)
 import Models.Projects.ApiKeyScope (announceKeys)
-import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), idFromText, selectFrom)
+import Pkg.DeriveUtils (DB, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), WrappedEnumShow (..), columnsAs, idFromText, selectFrom)
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Parser.Stats (Section)
 import Relude
@@ -412,7 +412,7 @@ data ProjectListItem = ProjectListItem
   , endpointAlerts :: Bool
   , errorAlerts :: Bool
   , customerId :: Maybe Text
-  , -- Positional: matches @pp.*@, including trailing billing and alert privacy
+  , -- Positional: matches 'projectCols', including trailing billing and alert privacy
     -- settings, before the joined columns below.
     billingProvider :: BillingProvider
   , includeUserIdentityInAlerts :: Bool
@@ -640,6 +640,10 @@ insertProject :: DB es => CreateProject -> Eff es ()
 insertProject p = EHasql.interpExecute_ [HI.sql| INSERT INTO projects.projects (id, title, description, payment_plan, time_zone, sub_id, first_sub_item_id, order_id, daily_notif, weekly_notif, endpoint_alerts, error_alerts) VALUES (#{p.id}, #{p.title}, #{p.description}, #{p.paymentPlan}, #{p.timeZone}, #{p.subId}, #{p.firstSubItemId}, #{p.orderId}, #{p.dailyNotif}, #{p.weeklyNotif}, #{p.endpointAlerts}, #{p.errorAlerts}) |]
 
 
+projectCols :: HI.Sql
+projectCols = columnsAs @Project "p"
+
+
 -- | The project row whatever its state — including deactivated and soft-deleted.
 --
 -- Correct only where the caller must see a project that is going away: the
@@ -648,7 +652,7 @@ insertProject p = EHasql.interpExecute_ [HI.sql| INSERT INTO projects.projects (
 -- billing or serving data for a project that is not supposed to exist —
 -- 'activeProjectById' is what those want.
 projectById :: DB es => ProjectId -> Eff es (Maybe Project)
-projectById pid = EHasql.interpOne [HI.sql| select p.* from projects.projects p where id=#{pid}|]
+projectById pid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where id=#{pid}|]
 
 
 -- | User identity in alerts is intentionally opt-out. The fallback keeps old
@@ -708,15 +712,15 @@ subItemHolder pid itemId =
 -- unauthenticated surfaces (share links) and for authenticating a key against
 -- the project that owns it.
 activeProjectById :: DB es => ProjectId -> Eff es (Maybe Project)
-activeProjectById pid = EHasql.interpOne [HI.sql| SELECT p.* FROM projects.projects p WHERE id=#{pid} AND active=TRUE AND deleted_at IS NULL |]
+activeProjectById pid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p WHERE id=#{pid} AND active=TRUE AND deleted_at IS NULL |]
 
 
 projectByOrderId :: DB es => Text -> Eff es (Maybe Project)
-projectByOrderId oid = EHasql.interpOne [HI.sql| select p.* from projects.projects p where order_id=#{oid}|]
+projectByOrderId oid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where order_id=#{oid}|]
 
 
 projectByCustomerId :: DB es => Text -> Eff es (Maybe Project)
-projectByCustomerId cid = EHasql.interpOne [HI.sql| select p.* from projects.projects p where customer_id=#{cid}|]
+projectByCustomerId cid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where customer_id=#{cid}|]
 
 
 -- | A user's billing footprint across every project they administer. Both fields
@@ -750,7 +754,7 @@ userBilling uid =
 
 
 projectBySubId :: DB es => Text -> Eff es (Maybe Project)
-projectBySubId subId = EHasql.interpOne [HI.sql| select p.* from projects.projects p where sub_id=#{subId}|]
+projectBySubId subId = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where sub_id=#{subId}|]
 
 
 updateSubItemIdBySubId :: DB es => Text -> Text -> Eff es Int64
@@ -763,7 +767,7 @@ getProjectsByPhoneNumber :: DB es => Text -> Eff es [Project]
 getProjectsByPhoneNumber number =
   EHasql.interp
     [HI.sql| WITH claims AS (
-               SELECT p.* FROM projects.projects p
+               SELECT ^{projectCols} FROM projects.projects p
                JOIN projects.teams t ON t.project_id = p.id
                WHERE t.is_everyone = TRUE AND t.deleted_at IS NULL AND p.active AND p.deleted_at IS NULL
                  AND #{number} = ANY(t.phone_numbers))
@@ -784,7 +788,7 @@ linkPhoneNumber number pid =
 
 
 activeProjects :: DB es => Eff es [Project]
-activeProjects = EHasql.interp [HI.sql|SELECT p.* FROM projects.projects p WHERE p.active = TRUE AND p.deleted_at IS NULL|]
+activeProjects = EHasql.interp [HI.sql|SELECT ^{projectCols} FROM projects.projects p WHERE p.active = TRUE AND p.deleted_at IS NULL|]
 
 
 activeNonOnboardingProjectIds :: DB es => Eff es (V.Vector ProjectId)
@@ -817,7 +821,7 @@ recentlyActiveProjectIds since =
 
 
 newProjectsSince :: DB es => UTCTime -> Eff es [Project]
-newProjectsSince since = EHasql.interp [HI.sql|SELECT p.* FROM projects.projects p WHERE p.created_at >= #{since}::timestamptz AND p.deleted_at IS NULL ORDER BY p.created_at DESC|]
+newProjectsSince since = EHasql.interp [HI.sql|SELECT ^{projectCols} FROM projects.projects p WHERE p.created_at >= #{since}::timestamptz AND p.deleted_at IS NULL ORDER BY p.created_at DESC|]
 
 
 -- | The user who keeps access on the free tier: the earliest current membership of the
@@ -841,7 +845,7 @@ selectProjectsForUser :: DB es => UserId -> Eff es [ProjectListItem]
 selectProjectsForUser uid =
   EHasql.interp
     $ [HI.sql|
-        SELECT p.*,
+        SELECT ^{projectCols},
                ARRAY_AGG('/api/avatar/' || us.id::text) OVER (PARTITION BY p.id)
         FROM projects.projects AS p
         JOIN projects.project_members AS pm ON (p.id = pm.project_id)
@@ -1500,7 +1504,7 @@ markUsageSubmissionFailed failure sids err =
 downgradeToFree :: Int -> DowngradeReason -> PlanTransition
 -- @projects.projects.order_id@ is TEXT but callers (LemonSqueezy webhooks) pass a
 -- numeric id; cast the bind parameter so PG doesn't reject @text = bigint@.
-downgradeToFree orderId reason = PlanTransition (PlanDowngraded reason) $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE order_id = #{orderId}::text AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
+downgradeToFree orderId reason = PlanTransition (PlanDowngraded reason) $ EHasql.queryTx [HI.sql|UPDATE projects.projects p SET payment_plan = #{freePlanName} WHERE order_id = #{orderId}::text AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING ^{projectCols}|]
 
 
 -- Match on sub_id when available (stable across plan/order changes), else fall back to order_id.
@@ -1517,7 +1521,7 @@ upgradeToPaid orderId subId subItemId plan =
       ), updated AS (
         UPDATE projects.projects p
         SET payment_plan = #{plan}, sub_id = #{subId}::text, first_sub_item_id = #{subItemId}::text, billing_provider = #{LemonSqueezyProvider}, active = TRUE
-        FROM previous old WHERE p.id = old.id RETURNING p.*
+        FROM previous old WHERE p.id = old.id RETURNING ^{projectCols}
       ) SELECT updated.* FROM updated JOIN previous old USING (id)
         WHERE old.payment_plan IS DISTINCT FROM #{plan} |]
 
@@ -1803,7 +1807,7 @@ isPaidPlan = \case
 downgradeToFreeBySubId :: Text -> DowngradeReason -> PlanTransition
 downgradeToFreeBySubId sid reason =
   PlanTransition (PlanDowngraded reason)
-    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{freePlanName} WHERE sub_id = #{sid} AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING *|]
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects p SET payment_plan = #{freePlanName} WHERE sub_id = #{sid} AND lower(payment_plan) <> lower(#{freePlanName}) RETURNING ^{projectCols}|]
 
 
 -- Re-enable a previously-downgraded subscription (paused → active, past_due → active).
@@ -1811,7 +1815,7 @@ downgradeToFreeBySubId sid reason =
 setPlanBySubId :: PlanName -> SubItemId -> SubId -> PlanTransition
 setPlanBySubId plan firstSubItemId sid =
   PlanTransition (PlanUpgraded plan)
-    $ EHasql.queryTx [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid} AND lower(payment_plan) = lower(#{freePlanName}) RETURNING *|]
+    $ EHasql.queryTx [HI.sql|UPDATE projects.projects p SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid} AND lower(payment_plan) = lower(#{freePlanName}) RETURNING ^{projectCols}|]
 
 
 updateStripeProjectBilling :: DB es => ProjectId -> PlanName -> SubId -> SubItemId -> CustomerId -> Eff es Int64

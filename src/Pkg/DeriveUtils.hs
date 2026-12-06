@@ -38,6 +38,7 @@ module Pkg.DeriveUtils (
   liveProjectSql,
   SqlEnum (..),
   selectFrom,
+  columnsAs,
   -- Text-backed enum helpers, for types whose stored spelling is not the snake-cased
   -- constructor (see 'Pkg.Git.GitHost') and so cannot use 'WrappedEnumSC'.
   enumFromField,
@@ -65,7 +66,8 @@ import Data.Time (DiffTime, UTCTime, ZonedTime, utc, utcToZonedTime, zonedTimeTo
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Entity (_select)
-import Database.PostgreSQL.Entity.Types (Entity)
+import Database.PostgreSQL.Entity.Internal (expandQualifiedFields')
+import Database.PostgreSQL.Entity.Types (Entity (fields))
 import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection, FromRow, ResultError (..), ToRow)
 import Database.PostgreSQL.Simple qualified as PG
@@ -550,6 +552,13 @@ instance (KnownSymbol prefix, Show a) => SqlEnum (WrappedEnumSC qualType prefix 
 -- a WHERE clause via @<> [HI.sql| WHERE ... |]@.
 selectFrom :: forall e. Entity e => HI.Sql
 selectFrom = rawSql $ decodeUtf8 $ fromQuery (_select @e)
+
+
+-- | An entity's columns, by name and qualified by @alias@, for a SELECT or RETURNING decoded
+-- into @e@. Not @alias.*@: a migration adds its column while the previous release still serves,
+-- and a positional decode then fails every query until that release is replaced.
+columnsAs :: forall e. Entity e => Text -> HI.Sql
+columnsAs = rawSql . expandQualifiedFields' (fields @e)
 
 
 -- | Read Font Awesome sprite sheets at compile time and embed their symbols as
