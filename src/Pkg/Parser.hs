@@ -644,7 +644,7 @@ analysisColumns = \case
 -- >>> let sql q = either id (\[Analyze a] -> analysisSQL "otel_logs_and_spans" "TRUE" a) (parseQueryToAST q)
 -- >>> T.isInfixOf "window_funnel(7200000, true, timestamp" (sql "funnel within 2h strict steps (name == \"a\", name == \"b\")")
 -- True
--- >>> T.isInfixOf "COALESCE(attributes___user___id, attributes___session___id) AS person" (sql "funnel steps (name == \"a\")")
+-- >>> T.isInfixOf "COALESCE(NULLIF(attributes___user___id, ''), NULLIF(attributes___session___id, '')) AS person" (sql "funnel steps (name == \"a\")")
 -- True
 -- >>> T.isInfixOf "path_edges(timestamp, CAST(attributes___url___path AS VARCHAR), true, 5)" (sql "paths node attributes.url.path")
 -- True
@@ -698,7 +698,7 @@ analysisSQL tbl whereSql = \case
       r AS (SELECT *, row_number() OVER (PARTITION BY depth ORDER BY persons DESC) AS rn FROM e)
       SELECT depth::text AS depth, src AS source, dst AS target, persons::text AS persons, (SELECT avg(sampled) FROM p)::text AS sampled_share FROM r WHERE rn <= {p.top * 4} ORDER BY depth, persons DESC|]
   where
-    person = maybe "COALESCE(attributes___user___id, attributes___session___id)" display
+    person = maybe "COALESCE(NULLIF(attributes___user___id, ''), NULLIF(attributes___session___id, ''))" display
     sqlBool = bool "false" "true" :: Bool -> Text
     -- A person any of whose rows were head-sampled (OTel probability sampling stamps @th:@ in tracestate).
     sampled = "max(CASE WHEN context___trace_state LIKE '%th:%' THEN 1.0 ELSE 0.0 END)" :: Text

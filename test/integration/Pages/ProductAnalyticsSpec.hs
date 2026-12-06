@@ -98,37 +98,48 @@ spec = around withTestResources $ describe "Product analytics" do
     -- cohort() anywhere but after in / !in is refused rather than sent to SQL.
     (.error) <$> chart "attributes.user.id == cohort(\"checkout\") | funnel steps (name == \"GET /pricing\")" `shouldReturn` Just "Use cohort(\"checkout\") after in or !in"
 
-  -- Regression: with no funnel steps picked the funnel ran `url.path == ""` and said "No data in this
-  -- time range". A widget whose query needs an empty picker now asks for it and runs nothing.
-  it "a widget waiting on an empty picker asks for it instead of showing no data" \tr -> do
+  -- Regressions: the Overview filled its funnel with three "commonest" steps nobody picked, and with
+  -- none picked ran `url.path == ""` and said "No data". The funnel now has its own tab that asks for
+  -- its steps, reached from a flows node, over browser page views that name their page in page.url only.
+  it "funnels live on their own tab over page views and ask for their steps" \tr -> do
     pid <- createTestProject tr "Product analytics pickers"
+    key <- createTestAPIKey tr pid "pickers"
     _ <- runAuthHandler tr $ Dashboards.entrypointRedirectGetH "product-analytics.yaml" pid []
     did <- dbOne tr "SELECT id FROM projects.dashboards WHERE project_id = ? AND base_template = 'product-analytics.yaml'" (Only pid)
-    let overview ps = renderT <$> call tr (Dashboards.dashboardTabGetH pid did "overview" Nothing Nothing Nothing (Just "7D") Nothing ps)
+    let tab slug ps = renderT <$> call tr (Dashboards.dashboardTabGetH pid did slug Nothing Nothing Nothing (Just "7D") Nothing ps)
+        funnelUrl = "/p/" <> pid.toText <> "/dashboards/" <> did.toText <> "/tab/funnel"
         prompt = "Choose Step 1, Step 2 and Step 3"
-    overview [] >>= (`shouldSatisfy` T.isInfixOf prompt)
-    overview [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf prompt)
-    -- One missing step names only that one.
-    overview [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
-    -- A person's profile is a detail of People: it joins the tab strip only once someone is picked.
-    overview [] >>= (`shouldNotSatisfy` T.isInfixOf "/tab/profile")
-    overview [("var-person", Just "u1")] >>= (`shouldSatisfy` T.isInfixOf "/tab/profile")
+    overview <- tab "overview" []
+    overview `shouldNotSatisfy` T.isInfixOf "name=\"step1\""
+    overview `shouldNotSatisfy` T.isInfixOf ("role=\"tab\" href=\"" <> funnelUrl)
+    -- A flows node's "Funnel from here" goes to the funnel tab.
+    overview `shouldSatisfy` T.isInfixOf ("data-href=\"" <> funnelUrl <> "\"")
+    -- Like a person's profile, the funnel joins the tab strip once its first step is picked.
+    tab "overview" [("var-step1", Just "/")] >>= (`shouldContainAll` ["role=\"tab\" href=\"" <> funnelUrl, "Funnel · /"])
+    tab "funnel" [] >>= (`shouldSatisfy` T.isInfixOf prompt)
+    tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
+    tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    tab "overview" [] >>= (`shouldNotSatisfy` T.isInfixOf "/tab/profile")
+    tab "overview" [("var-person", Just "u1")] >>= (`shouldSatisfy` T.isInfixOf "/tab/profile")
     -- Pickers don't re-render the page: the panel asks /widget again, which runs it once all are set.
     let waiting = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"{{var-step1}}\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
         widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)
     widgetFor [] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 1")
     widgetFor [("var-step1", Just "/")] >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1")
-    -- With sessions to read, the steps default to the commonest path: the first page, then what follows.
-    key <- createTestAPIKey tr pid "pickers"
+    -- Page views name their page in page.url only; ingest derives url.path. A person is user.id (else
+    -- user.email), else session.id, and an empty user.id (a signed-out visitor) is no one's: sc and sd are two people.
     now <- getTestTime tr.trTestClock
-    let view user sid (path, mins) = do
+    let view attrs (url, mins) = do
           (trId, spanId) <- (,) <$> hexId <*> (T.take 16 <$> hexId)
-          ingestSpanReq tr $ mkSpanRequest trId spanId Nothing ("GET " <> path) [] Nothing [mkAttr "user.id" user, mkAttr "session.id" sid, mkAttr "url.path" path] (mkResource key []) (addUTCTime (negate $ 3600 - mins * 60) now)
-    mapM_ (view "a" "sa") ([("/", 0), ("/pricing", 1), ("/signup", 2)] :: [(Text, NominalDiffTime)])
-    mapM_ (view "b" "sb") ([("/", 0), ("/pricing", 1)] :: [(Text, NominalDiffTime)])
-    defaulted <- overview []
-    defaulted `shouldNotSatisfy` T.isInfixOf prompt
-    -- The page carries the values it ran with, so the browser writes them into the URL its refetches read.
-    defaulted `shouldContainAll` ["var-step1&quot;:&quot;/&quot;", "var-step2&quot;:&quot;/pricing&quot;", "var-step3&quot;:&quot;/signup&quot;"]
-    -- A step the viewer cleared stays cleared rather than snapping back to its default.
-    overview [("var-step3", Just "")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
+          ingestSpanReq tr $ mkSpanRequest trId spanId Nothing "pageview" [] Nothing (mkAttr "page.url" ("https://app.test" <> url <> "?ref=x") : attrs) (mkResource key []) (addUTCTime (negate $ 3600 - mins * 60) now)
+    mapM_ (view [mkAttr "user.id" "a", mkAttr "session.id" "sa"]) ([("/", 0), ("/pricing", 1), ("/signup", 2)] :: [(Text, NominalDiffTime)])
+    mapM_ (view [mkAttr "session.id" "sb"]) ([("/", 0), ("/pricing", 1)] :: [(Text, NominalDiffTime)])
+    mapM_ (\sid -> view [mkAttr "user.id" "", mkAttr "session.id" sid] ("/", 0)) ["sc", "sd"]
+    -- No user.id but an email: the email is the person, so two sessions are one person reaching step 2.
+    view [mkAttr "user.email" "eve@acme.test", mkAttr "session.id" "se"] ("/", 0)
+    view [mkAttr "user.email" "eve@acme.test", mkAttr "session.id" "sf"] ("/pricing", 1)
+    let (query, decoder) = Widget.chartQuery (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.query = Just "name == \"pageview\" | funnel within 1d steps (attributes.url.path == \"/\", attributes.url.path == \"/pricing\", attributes.url.path == \"/signup\")"}
+    md <- runQueryEffect tr $ Charts.queryMetrics (Just Hasql.SqlTimefusion) (Just decoder) (Just pid) query Nothing (Just "7D") Nothing Nothing Nothing Nothing []
+    md.error `shouldBe` Nothing
+    let persons = mapMaybe (\r -> (V.toList r !!?) =<< elemIndex "persons" (V.toList md.headers)) (V.toList md.dataText)
+    persons `shouldBe` ["5", "3", "1"]

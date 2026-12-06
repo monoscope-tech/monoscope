@@ -1486,13 +1486,15 @@ newtype Awaiting = Awaiting (NonEmpty (Text, Text))
   deriving (FromHttpApiData) via JSONHttpApiData Awaiting
 
 
--- | A template's card link, with its project placeholder resolved. Widget JSON comes from
--- request params and stored dashboards, so the link is held to 'safeHref' too.
+-- | A template's card link, with its project and dashboard placeholders resolved. Widget JSON
+-- comes from request params and stored dashboards, so the link is held to 'safeHref' too.
 --
 -- >>> ctaAction (def :: Widget){cta = Just (WidgetCta "Open" "javascript:alert(1)")}
 -- Just ("Open","#")
+-- >>> ctaAction (def :: Widget){_dashboardId = Just "d1", cta = Just (WidgetCta "Funnel" "/dashboards/{{dashboard_id}}/tab/funnel")}
+-- Just ("Funnel","/dashboards/d1/tab/funnel")
 ctaAction :: Widget -> Maybe (Text, Text)
-ctaAction w = (\c -> (c.title, safeHref $ replacePlaceholders (one ("project_id", projectIdText w)) c.url)) <$> w.cta
+ctaAction w = (\c -> (c.title, safeHref $ replacePlaceholders (fromList [("project_id", projectIdText w), ("dashboard_id", maybeToMonoid w._dashboardId)]) c.url)) <$> w.cta
 
 
 -- | Only web and same-site targets, never @javascript:@ or a protocol-relative host.
@@ -1738,7 +1740,7 @@ renderChart actions widget = do
       isMap = widget.wType == WTGeomap
   div_ [class_ "gap-0.5 flex flex-col h-full justify-end"] do
     unless (or widget.naked || isStat)
-      $ renderWidgetHeader actions widget valueM rateM widget.expandBtnFn Nothing
+      $ renderWidgetHeader actions widget valueM rateM widget.expandBtnFn (ctaAction widget)
     div_ [class_ $ "flex-1 flex min-h-0 " <> bool "" (gridStackHandleClassFor widget) isStat] do
       div_
         [ class_
@@ -1805,10 +1807,15 @@ renderChart actions widget = do
               item "all" "All requests" "cell-count" ""
               item "errors" "Errors only" "cell-errors" "text-textError"
             -- A funnel step or flow node offers its events and the same path in the other view.
-            whenJust (lookup widget.wType ([(WTFunnel, "Where people went next"), (WTSankey, "Funnel from here")] :: [(WidgetType, Text)])) \other ->
+            -- A flows widget's call to action is the funnel tab its nodes start; without one it only opens events.
+            let other = case widget.wType of
+                  WTFunnel -> Just ("Where people went next", [])
+                  WTSankey -> ctaAction widget <&> \(_, href) -> ("Funnel from here", [data_ "href" href])
+                  _ -> Nothing
+            whenJust other \(otherLabel, otherAttrs) ->
               div_ [id_ $ chartId <> "_path_menu", term "popover" "auto", role_ "menu", Aria.label_ "Explore this step", class_ "m-0 w-52 origin-top-left rounded-lg border border-strokeWeak bg-bgRaised p-1 text-xs text-textStrong shadow-lg transition-[opacity,scale,display,overlay] transition-discrete duration-150 ease-(--ease-out-quint) starting:open:scale-95 starting:open:opacity-0"]
-                $ forM_ ([("events", "Open events"), ("other", other)] :: [(Text, Text)]) \(action, label) ->
-                  button_ [type_ "button", role_ "menuitem", data_ "path-action" action, class_ "flex w-full cursor-pointer items-center rounded px-2 py-1.5 text-left hover:bg-fillWeak active:bg-fillHover focus-visible:bg-fillWeak"] $ toHtml label
+                $ forM_ ([("events", "Open events", []), ("other", otherLabel, otherAttrs)] :: [(Text, Text, [Attribute])]) \(action, label, extra) ->
+                  button_ ([type_ "button", role_ "menuitem", data_ "path-action" action, class_ "flex w-full cursor-pointer items-center rounded px-2 py-1.5 text-left hover:bg-fillWeak active:bg-fillHover focus-visible:bg-fillWeak"] <> extra) $ toHtml label
             -- A stat tile's value already says "0"; the two-line overlay only clips inside it.
             unless isStat
               $ div_

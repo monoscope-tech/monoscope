@@ -644,6 +644,12 @@ migrateElasticsearchPathParts keyVals =
 -- >>> OS.migrateHttpSemanticConventions [("url.full", AE.String "https://api.example.com/orders/42?expand=true")]
 -- [("url.full",String "https://api.example.com/orders/42?expand=true"),("url.path",String "/orders/42")]
 --
+-- A browser pageview names its page in @page.url@ only; a fetch's own @url.full@ outranks it:
+-- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://app.test/pricing?ref=x")]
+-- [("page.url",String "https://app.test/pricing?ref=x"),("url.path",String "/pricing")]
+-- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://app.test/pricing"), ("url.full", AE.String "https://api.test/v1/cart")]
+-- [("page.url",String "https://app.test/pricing"),("url.full",String "https://api.test/v1/cart"),("url.path",String "/v1/cart")]
+--
 -- == HTTP method _OTHER migration
 -- >>> OS.migrateHttpSemanticConventions [("http.method", AE.String "_OTHER"), ("http.request.method_original", AE.String "PROPFIND")]
 -- [("http.request.method",String "PROPFIND")]
@@ -676,6 +682,12 @@ migrateElasticsearchPathParts keyVals =
 -- [("http.host",String "proxy.test.com"),("server.address",String "real.test.com")]
 -- >>> OS.migrateHttpSemanticConventions [("net.host.name", AE.String "api.test.com"), ("net.peer.name", AE.String "peer.test.com")]
 -- [("net.host.name",String "api.test.com"),("server.address",String "peer.test.com")]
+--
+-- A person is @user.id@; a producer that only sets @user.email@ is identified by it:
+-- >>> OS.migrateHttpSemanticConventions [("user.email", AE.String "ada@acme.test")]
+-- [("user.email",String "ada@acme.test"),("user.id",String "ada@acme.test")]
+-- >>> OS.migrateHttpSemanticConventions [("user.email", AE.String "ada@acme.test"), ("user.id", AE.String "u1")]
+-- [("user.email",String "ada@acme.test"),("user.id",String "u1")]
 fieldMappingsMap :: HM.HashMap Text Text
 fieldMappingsMap =
   HM.fromList
@@ -761,7 +773,7 @@ migrateHttpSemanticConventions !keyVals =
 
     migrateUrlFullPath
       | hasUrlPath || isJust httpTargetM = []
-      | Just (AE.String full) <- HM.lookup "url.full" kvMap <|> HM.lookup "http.url" kvMap, "://" `T.isInfixOf` full = [("url.path", AE.String $ urlPathFromRawUrl full)]
+      | Just (AE.String full) <- HM.lookup "url.full" kvMap <|> HM.lookup "http.url" kvMap <|> HM.lookup "page.url" kvMap, "://" `T.isInfixOf` full = [("url.path", AE.String $ urlPathFromRawUrl full)]
       | otherwise = []
 
     -- Migrate method "_OTHER" case
@@ -800,7 +812,7 @@ migrateHttpSemanticConventions !keyVals =
     -- the proxy's address (or nothing) in attributes___client___address.
     migrateClientAddress = deriveClientAddress kvMap
    in
-    mgVals ++ migrateHttpTarget ++ migrateUrlFullPath ++ migrateMethodOther ++ migrateConnectionString ++ migrateElasticsearchPathParts keyVals ++ migrateRedisIndex ++ migrateBrowserError ++ migrateServerAddress ++ migrateClientAddress
+    mgVals ++ migrateHttpTarget ++ migrateUrlFullPath ++ migrateMethodOther ++ migrateConnectionString ++ migrateElasticsearchPathParts keyVals ++ migrateRedisIndex ++ migrateBrowserError ++ migrateServerAddress ++ migrateClientAddress ++ emit "user.id" (pick "user.email")
 
 
 -- | Derive @client.address@ from common proxy/CDN headers when not explicitly set.
