@@ -34,10 +34,10 @@ import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.Char (isAlphaNum, isAscii)
-import Data.HashMap.Strict qualified as HM
-import Data.List qualified as L
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
+import Data.HashMap.Strict qualified as HM
+import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID

@@ -48,8 +48,8 @@ import Effectful.Concurrent (Concurrent)
 import Effectful.Exception (throwIO)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
-import Effectful.Time (Time)
 import Effectful.Reader.Static qualified as Eff
+import Effectful.Time (Time)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers (TeamId)

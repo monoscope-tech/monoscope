@@ -92,9 +92,9 @@ import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Trace (TracerProvider)
 import Pkg.DeriveUtils (AesonText (..), unAesonTextMaybe, unUUIDId)
 import Pkg.GenAI qualified as GenAI
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics (wireTypeErrorsRef)
-import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache

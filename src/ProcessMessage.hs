@@ -202,7 +202,7 @@ sampleCapped projectOf isError keyOf stamp caches records
               Just (pid, (pEvents, pErrors)) ->
                 let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
                     keep = IngestBudget.keeps p (keyOf r) && HM.findWithDefault 0 pid left > 0
-                 in (bool left (HM.adjust pred pid left) keep, (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep)))))
+                 in (bool left (HM.adjust (subtract 1) pid left) keep, (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep)))))
             verdicts = snd $ mapAccumL judge rooms records
             counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList verdicts)
          in ((verdicts, fold counts), HM.toList counts)

@@ -532,7 +532,9 @@ sampleUnderLock :: DB es => UTCTime -> V.Vector ProjectId -> (HM.HashMap (Projec
 sampleUnderLock now pids decide = EHasql.transaction TxS.ReadCommitted TxS.Write do
   void $ EHasql.queryTx @[Text] [HI.sql| SELECT pg_advisory_xact_lock(k)::text FROM (SELECT hashtextextended('ingest_sampling:' || p::text, 0) k FROM unnest(#{pids}) p ORDER BY 1) l |]
   (result, counts) <-
-    decide . HM.fromList . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
+    decide
+      . HM.fromList
+      . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
       <$> EHasql.queryTx
         [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
                SELECT s.project_id, s.is_error,
