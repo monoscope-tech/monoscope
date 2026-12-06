@@ -2131,7 +2131,7 @@ scrubNulText t = if T.any (== '\NUL') t then T.filter (/= '\NUL') t else t
 --
 -- >>> storableJson (AE.object ["n" AE..= AE.Number 1e400, "ok" AE..= AE.Number 1.5])
 -- Object (fromList [("n",String "1.0e400"),("ok",Number 1.5)])
--- >>> let nest n v = foldr ($) v (replicate n (AE.Array . one))
+-- >>> let nest n v = foldr ($) v (replicate n (AE.Array . pure))
 -- >>> (storableJson (nest 66 "x") == nest 64 (AE.String "[[\"x\"]]"), storableJson (nest 64 "x") == nest 64 "x")
 -- (True,True)
 storableJson :: AE.Value -> AE.Value
