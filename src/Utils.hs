@@ -2241,7 +2241,7 @@ internalAddress =
 
 -- | Whether an address, or the IPv4 one an IPv6 address embeds (mapped or compatible), is in a range.
 --
--- >>> map (addressIn [read "127.0.0.0/8", read "::1/128"] . read) ["127.0.0.1", "::ffff:127.0.0.1", "::1", "172.17.0.1"]
+-- >>> map (addressIn ["127.0.0.0/8", "::1/128"]) ["127.0.0.1", "::ffff:127.0.0.1", "::1", "172.17.0.1"]
 -- [True,True,True,False]
 addressIn :: [IP.IPRange] -> IP.IP -> Bool
 addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) embeddedV4
