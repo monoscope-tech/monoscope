@@ -77,7 +77,9 @@ services:
     # pgwire port from the runner container, which does have a shell.
 
   runner:
-    image: ${MONOSCOPE_CI_DEPS_IMAGE:-ghcr.io/monoscope-tech/monoscope-deps:latest}
+    # ci.sh sets the digest master signed (release.sh deps-image); unset, the image name is invalid and
+    # `run` fails, while `down` and `logs` still work.
+    image: ${MONOSCOPE_CI_DEPS_IMAGE:-run through ci.sh, which resolves the signed deps image}
     working_dir: /build
     # `ci.sh local` overrides this; the default makes `docker compose run runner`
     # by hand do the obvious thing.

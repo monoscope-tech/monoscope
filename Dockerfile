@@ -1,6 +1,7 @@
 # Single build stage using pre-built deps image
 # Contains: GHC, Node.js, bun, all npm/cabal deps pre-installed, chart-cli pre-built
-ARG DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps:latest
+# A signed digest from release.sh deps-image; the latest tag is writable by any GH_TOKEN holder.
+ARG DEPS_IMAGE
 ARG RUNTIME_IMAGE=debian:12-slim
 FROM ${DEPS_IMAGE} AS dependencies
 FROM dependencies AS builder

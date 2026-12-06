@@ -8,7 +8,7 @@ The `monoscope` CLI provides terminal access to your observability platform — 
 curl https://monoscopehq.com/install.sh | sh
 ```
 
-Detects your platform (Linux/macOS, x86_64/arm64), downloads the latest release, verifies the SHA256 checksum, and installs `monoscope` to `~/.local/bin`.
+Detects your platform (Linux/macOS, x86_64/arm64), downloads the latest release, verifies the SHA256 checksum, and installs `monoscope` to `~/.local/bin`. If `cosign` is installed, it also verifies that the checksums were signed by this repository's release workflow for that tag; releases are published only from commits on master.
 
 **No prerequisites.** The CLI is one binary. It does not need `libpq`, `librdkafka`, `protobuf` or Homebrew — it links only libraries every Linux distro and macOS already ship (libc, zlib, ncurses). This is enforced on every release build by `scripts/check-cli-linkage.sh`, not just intended.
 

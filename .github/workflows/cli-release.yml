@@ -26,8 +26,13 @@ env:
   CLI_GHC_OPTS: '-O2 +RTS -A64m -n2m -RTS'
 
 jobs:
+  deps:
+    name: Dependency image
+    uses: ./.github/workflows/verified-deps.yml
+
   build-linux:
     name: Build Linux ${{ matrix.arch }}
+    needs: deps
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
@@ -39,7 +44,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     container:
-      image: ghcr.io/monoscope-tech/monoscope-deps:latest
+      image: ${{ needs.deps.outputs.image }}
       credentials:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GH_TOKEN }}
@@ -47,15 +52,6 @@ jobs:
         CABAL_DIR: /root/.cabal
     steps:
       - uses: actions/checkout@v7
-
-      - name: Cache dist-newstyle
-        uses: actions/cache@v6
-        with:
-          path: dist-newstyle
-          key: cli-linux-${{ matrix.arch }}-${{ hashFiles('cli/*.cabal', 'shared/*.cabal', 'cabal.project*') }}-${{ github.sha }}
-          restore-keys: |
-            cli-linux-${{ matrix.arch }}-${{ hashFiles('cli/*.cabal', 'shared/*.cabal', 'cabal.project*') }}-
-            cli-linux-${{ matrix.arch }}-
 
       - name: Build CLI binary
         run: |
@@ -102,20 +98,7 @@ jobs:
           ghc-version: ${{ steps.ghc.outputs.version }}
           cabal-version: '3.14'
 
-      - name: Cache Cabal
-        uses: actions/cache@v6
-        with:
-          path: ~/.cabal
-          key: cli-macos-${{ matrix.arch }}-cabal-${{ hashFiles('cli/*.cabal', 'shared/*.cabal', 'cabal.project*') }}
-          restore-keys: cli-macos-${{ matrix.arch }}-cabal-
-
-      - name: Cache dist-newstyle
-        uses: actions/cache@v6
-        with:
-          path: dist-newstyle
-          key: cli-macos-${{ matrix.arch }}-dist-${{ hashFiles('cli/*.cabal', 'shared/*.cabal', 'cabal.project*') }}
-          restore-keys: cli-macos-${{ matrix.arch }}-dist-
-
+      # No Actions cache: the published binary would build on entries any master-scope job can write.
       - name: Build CLI binary
         run: |
           # No -split-sections: Mach-O already dead-strips per symbol via
@@ -145,8 +128,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write # keyless signature: cli-release.yml at this tag, which install.sh verifies
     steps:
       - uses: actions/checkout@v7
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # A tag can name any commit; only reviewed master code is published.
+      - name: Tagged commit is on master
+        run: scripts/ci/release.sh on-master "$GITHUB_SHA"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -154,23 +143,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate and sign checksums
         run: |
           cd artifacts
           sha256sum *.tar.gz > checksums.txt
           cat checksums.txt
+          cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
 
+      # Never replaces a published release's assets: a rerun of an existing tag fails here.
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd artifacts
-          ASSETS=$(ls *.tar.gz checksums.txt 2>/dev/null | tr '\n' ' ')
-          if gh release view "$GITHUB_REF_NAME" &>/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" $ASSETS --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" \
-              --title "Monoscope ${GITHUB_REF_NAME}" \
-              --generate-notes \
-              $ASSETS
-          fi
+          gh release create "$GITHUB_REF_NAME" --title "Monoscope ${GITHUB_REF_NAME}" --generate-notes ./*.tar.gz checksums.txt checksums.txt.sigstore.json

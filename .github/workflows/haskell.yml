@@ -42,6 +42,12 @@ jobs:
       - id: haskell
         run: scripts/ci/ci.sh gate build doctests unit-tests cli-tests integration-tests e2e
 
+  deps:
+    name: Dependency image
+    needs: gate
+    if: needs.gate.outputs.skip_haskell != 'true'
+    uses: ./.github/workflows/verified-deps.yml
+
   # Build frontend once and share via artifacts
   frontend:
     name: Build Frontend
@@ -82,7 +88,7 @@ jobs:
 
   build-and-test:
     name: Build and Test
-    needs: [gate, frontend]
+    needs: [gate, frontend, deps]
     if: needs.gate.outputs.skip_haskell != 'true'
     runs-on: ubuntu-24.04
     # 30 was under budget and the job was silently truncating: on 2026-08-11 the
@@ -94,7 +100,7 @@ jobs:
     # deploy rather than silently waving it through.
     timeout-minutes: 60
     container:
-      image: ghcr.io/monoscope-tech/monoscope-deps:latest
+      image: ${{ needs.deps.outputs.image }}
       credentials:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GH_TOKEN }}

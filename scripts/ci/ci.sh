@@ -73,7 +73,7 @@ PATHSET_cli='cli shared cabal.project cabal.project.freeze'
 # — an edit to the Claude review or CLI release workflow says nothing about the
 # test suite, and invalidating a 40-minute suite over it would train people to
 # distrust the cache.
-PATHSET_meta='Makefile Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml'
+PATHSET_meta='Makefile Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml .github/workflows/verified-deps.yml'
 
 pathset() { eval "printf '%s' \"\${PATHSET_$1:-}\""; }
 
@@ -738,6 +738,9 @@ cmd_gc() {
 COMPOSE_FILE=ci/compose.yml
 COMPOSE_PROJECT="monoscope-ci-$(printf '%s' "$ROOT" | sha256 | cut -c1-12)"
 SHARED_VOLUMES=(monoscope-ci_cabal monoscope-ci_npm monoscope-ci_dist monoscope-ci_playwright)
+# The runner holds the checkout and .git read-write, so it runs the deps image master signed, by digest:
+# the latest tag is one any GH_TOKEN holder can move.
+runner_image() { MONOSCOPE_CI_DEPS_IMAGE=$(scripts/ci/release.sh deps-image) && export MONOSCOPE_CI_DEPS_IMAGE; }
 compose() {
   local v; for v in "${SHARED_VOLUMES[@]}"; do docker volume create "$v" >/dev/null; done
   docker compose -f "$COMPOSE_FILE" --project-name "$COMPOSE_PROJECT" "$@"
@@ -824,6 +827,7 @@ with open(sys.argv[1], "w") as lock:
   set -- "${container_checks[@]}"
   command -v docker >/dev/null 2>&1 || die "docker is required for \`ci.sh local\`"
   docker compose version >/dev/null 2>&1 || die "docker compose v2 is required"
+  runner_image
   # Postgres and MinIO are deliberately cache-free integration fixtures (Postgres
   # is tmpfs-backed).  Keeping their *containers* after a run made a second local
   # integration invocation inherit the first run's deterministic test IDs and
@@ -902,6 +906,7 @@ with open(sys.argv[1], "w") as lock:
 }
 
 cmd_shell() {
+  runner_image
   compose up -d --wait postgres minio
   compose up -d --wait timefusion 2>/dev/null || note "TimeFusion did not start; the shell has no tf-real"
   compose run --rm runner bash
@@ -1164,19 +1169,20 @@ cmd_deploy_worker() { # [sha]
 # generated file also changes with every new module and migration.
 GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/package-lock.json impact-review-worker/proof-kit'
 refresh_guest() { # <sha>
-  local inputs
+  local inputs deps
   # shellcheck disable=SC2086
   inputs=$(git ls-tree -r "$1" -- $GUEST_INPUTS | sha256 | cut -c1-16)
   [ "$(ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" cat /srv/monoscope/guest.inputs 2>/dev/null)" != "$inputs" ] || return 0
+  deps=$(scripts/ci/release.sh deps-image)
   git archive --format=tar "$1" -- impact-review-worker \
     | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'systemctl is-active -q monoscope-guest-rebuild && { cat >/dev/null; exit 0; }; rm -rf /srv/monoscope/guest-src && mkdir -p /srv/monoscope/guest-src && tar -xf - -C /srv/monoscope/guest-src'"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" <<'REMOTE'
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" "$deps" <<'REMOTE'
 set -e
 systemctl is-active -q monoscope-guest-rebuild && { echo "guest rebuild already running"; exit 0; }
 cat > /srv/monoscope/guest-rebuild.sh <<'SCRIPT'
 set -eu
 cd /srv/monoscope/guest-src/impact-review-worker && npm ci --ignore-scripts --no-audit --no-fund
-docker pull -q ghcr.io/monoscope-tech/monoscope-deps:latest
+docker pull -q "$IMPACT_REVIEW_DEPS_IMAGE"
 rm -rf /srv/monoscope/guest.next
 IMPACT_REVIEW_CONTAINER_ENGINE=docker nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
 chown -R root:root /srv/monoscope/guest.next && chmod 755 /srv/monoscope/guest.next && chmod 644 /srv/monoscope/guest.next/*
@@ -1186,7 +1192,7 @@ echo "$INPUTS" > /srv/monoscope/guest.inputs
 for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done
 systemctl restart monoscope-impact-worker
 SCRIPT
-systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" bash /srv/monoscope/guest-rebuild.sh
+systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" --setenv=IMPACT_REVIEW_DEPS_IMAGE="$2" bash /srv/monoscope/guest-rebuild.sh
 echo "guest rebuild started (journalctl -u monoscope-guest-rebuild)"
 REMOTE
 }

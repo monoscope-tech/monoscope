@@ -25,7 +25,7 @@ try {
     execFileSync(engine, ['tag', imageId, pinned]);
     args.push('--build-arg', `${arg}=${pinned}`);
   };
-  if (profile !== 'minimal') pin(process.env.IMPACT_REVIEW_DEPS_IMAGE ?? 'ghcr.io/monoscope-tech/monoscope-deps:latest', 'deps', 'DEPS_IMAGE');
+  if (profile !== 'minimal') pin(z.string({ error: 'IMPACT_REVIEW_DEPS_IMAGE must name the signed deps image (scripts/ci/release.sh deps-image)' }).parse(process.env.IMPACT_REVIEW_DEPS_IMAGE), 'deps', 'DEPS_IMAGE');
   if (profile === 'browser') await cp(join(cwd, 'proof-kit'), join(context, 'proof-kit'), { recursive: true, filter: (path) => !path.includes('node_modules') });
   if (profile === 'monoscope') {
     // Send only CLI build inputs, never local credentials, artifacts, or caches.
