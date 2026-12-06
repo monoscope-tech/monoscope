@@ -35,6 +35,7 @@ import Models.Projects.Dashboards (overviewTemplate)
 import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types qualified as H
+import Network.Socket (SockAddr)
 import Network.Wai (Request)
 import Network.Wai qualified as Wai
 import Network.Wreq qualified as W
@@ -218,9 +219,9 @@ data Routes mode = Routes
   , deviceCode :: mode :- "api" :> "device" :> "code" :> Header "X-Real-IP" Text :> RemoteHost :> Header "User-Agent" Text :> Post '[JSON] Auth.DeviceCodeResponse
   , deviceToken :: mode :- "api" :> "device" :> "token" :> QPT "device_code" :> Post '[JSON] Auth.DeviceTokenResponse
   , deviceLogout :: mode :- "api" :> "device" :> "session" :> Header "Authorization" Text :> DeleteNoContent
-  , emailPreviewList :: mode :- "dev" :> "emails" :> Get '[HTML] (Html ())
-  , emailPreview :: mode :- "dev" :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
-  , reportPreview :: mode :- "dev" :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
+  , emailPreviewList :: mode :- "dev" :> RemoteHost :> "emails" :> Get '[HTML] (Html ())
+  , emailPreview :: mode :- "dev" :> RemoteHost :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
+  , reportPreview :: mode :- "dev" :> RemoteHost :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
   }
@@ -291,9 +292,9 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , deviceCode = \realIp -> Auth.deviceCodeH . sender realIp
         , deviceToken = Auth.deviceTokenH
         , deviceLogout = Auth.deviceLogoutH
-        , emailPreviewList = emailPreviewListH
-        , emailPreview = emailPreviewH
-        , reportPreview = reportPreviewH projectTools
+        , emailPreviewList = \peer -> guardDevOnly peer *> emailPreviewListH
+        , emailPreview = \peer -> (guardDevOnly peer *>) . emailPreviewH
+        , reportPreview = \peer pid -> (guardDevOnly peer *>) . reportPreviewH projectTools pid
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
         , cookieProtected = \sessionWithCookies ->
@@ -1009,10 +1010,12 @@ widgetPngGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr widthM heightM s
   pure $ addHeader @"Cache-Control" (if isLeft chart then "no-store" else bool "public, max-age=300" "public, max-age=31536000, immutable" $ isJust fromDStr && isJust toDStr) pngBytes
 
 
-guardDevOnly :: ATBaseCtx ()
-guardDevOnly = do
+-- | ENVIRONMENT=DEV is the compose default, so dev routes also need the TCP peer itself to be this
+-- machine; HOST_URL and X-Real-IP say nothing about who is asking.
+guardDevOnly :: SockAddr -> ATBaseCtx ()
+guardDevOnly peer = do
   ctx <- ask @AuthContext
-  unless (ctx.config.environment == Dev) $ Error.throwError err404
+  unless (ctx.config.environment == Dev && any (Utils.addressIn ["127.0.0.0/8", "::1/128"] . fst) (IP.fromSockAddr peer)) $ Error.throwError err404
 
 
 -- | Single source for both the index and the per-template preview, so a listed
@@ -1050,8 +1053,7 @@ emailTemplates =
 
 
 emailPreviewListH :: ATBaseCtx (Html ())
-emailPreviewListH = do
-  guardDevOnly
+emailPreviewListH =
   pure $ ET.emailWrapper "Email Templates" $ ET.emailBody do
     h1_ "Email Template Previews"
     p_ "Click a template to preview:"
@@ -1063,13 +1065,7 @@ emailPreviewListH = do
 -- sent) and shows the email it would produce, or the raw answer when it is not a valid digest.
 reportPreviewH :: Maybe AI.ProjectTools -> Projects.ProjectId -> Maybe Text -> ATBaseCtx (Html ())
 reportPreviewH tools pid templateM = do
-  guardDevOnly
   ctx <- ask @AuthContext
-  -- This route is public whenever ENVIRONMENT=DEV: anyone could run the report agent over any
-  -- project's telemetry on the operator's LLM key. Off a developer's own machine it previews only
-  -- the demo project.
-  let onLoopback = any (`T.isInfixOf` ctx.config.hostUrl) ["://localhost", "://127.0.0.1", "://[::1]"]
-  unless (onLoopback || pid == Projects.demoProjectId) $ Error.throwError err404
   now <- Time.currentTime
   let (template, days) = fromMaybe (Issues.weeklyReportTemplate, 7) $ Issues.reportTemplate =<< templateM
       (start, end) = Issues.reportWindow days now
@@ -1085,8 +1081,7 @@ reportPreviewH tools pid templateM = do
 
 
 emailPreviewH :: Text -> ATBaseCtx (Html ())
-emailPreviewH templateName = do
-  guardDevOnly
+emailPreviewH templateName =
   uncurry ET.emailWrapper <$> fromMaybe (pure ("Unknown", p_ "Template not found")) (L.lookup templateName emailTemplates)
 
 
