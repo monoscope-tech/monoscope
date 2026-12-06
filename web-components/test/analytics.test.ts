@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { analysisFilters, flowPathFrom, nextFlowsQuery } from '../src/analytics';
+import { analysisFilters, flowPathFrom, funnelOptions, nextFlowsQuery, sankeyOptions } from '../src/analytics';
 
 const flows = [
   ['depth', 'source', 'target', 'persons'],
@@ -41,5 +41,19 @@ describe('nextFlowsQuery', () => {
     expect(nextFlowsQuery('kind == "server" | funnel steps (name == "GET /a")', 'name == "GET /a"')).toBe(
       'kind == "server" | paths node name from (name == "GET /a") depth 3'
     );
+  });
+});
+
+// analytics_tooltipFormatter_escapesTelemetry: ECharts sets a string tooltip as innerHTML, and node names,
+// step labels and breakdowns are telemetry any ingest key can write.
+describe('tooltips', () => {
+  const evil = '<img src=x onerror=alert(1)>';
+  const styles = { brandColor: '', textColor: '', tooltipBg: '', tooltipBorderColor: '', errorColor: '', strokeStrong: '' };
+  test('escape telemetry values', () => {
+    const sankey = sankeyOptions({ tooltip: {} }, [['depth', 'source', 'target', 'persons'], ['1', '/', evil, '7']], styles).tooltip.formatter;
+    const funnel = funnelOptions({ tooltip: {} }, [['step', 'label', 'breakdown', 'persons'], ['1', evil, evil, '3'], ['1', '/', 'b', '2']], styles);
+    const tips = [sankey({ name: `1|${evil}`, value: 7 }), sankey({ dataType: 'edge', data: { source: '0|/', target: `1|${evil}`, value: 7 } }), funnel.tooltip.formatter({ data: funnel.series[0].data[0], seriesName: evil })];
+    tips.forEach((t: string) => expect(t).toContain('&lt;img'));
+    tips.forEach((t: string) => expect(t).not.toContain('<img'));
   });
 });

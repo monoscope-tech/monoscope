@@ -13,6 +13,7 @@ import { reviveFunctions } from './chart-functions';
 import { geomapOptions, registerWorld } from './geomap';
 import { analysisFilters, analysisNodeField, analysisTop, flowPathFrom, funnelOptions, nextFlowsQuery, retentionOptions, sankeyOptions } from './analytics';
 import debounce from 'lodash/debounce';
+import escape from 'lodash/escape';
 const INITIAL_FETCH_INTERVAL = 5000;
 const $ = (id: string) => document.getElementById(id);
 
@@ -1155,7 +1156,7 @@ type Exemplar = { trace_id: string; timestamp: string; value: number; metric_nam
  * so a marker can legitimately land outside the fetched series. The server already
  * filters to the requested window; anything left is real.
  */
-const attachExemplars = async (chart: any, url: string, signal: AbortSignal) => {
+export const attachExemplars = async (chart: any, url: string, signal: AbortSignal) => {
   const qs = new URLSearchParams();
   copyParams(new URLSearchParams(location.search), qs);
   const res = await fetch(qs.size ? `${url}?${qs}` : url, { headers: { Accept: 'application/json' }, signal });
@@ -1174,7 +1175,7 @@ const attachExemplars = async (chart: any, url: string, signal: AbortSignal) => 
     data: exemplars.map((e) => [new Date(e.timestamp).getTime(), e.value, e]),
     tooltip: {
       formatter: (p: { data: [number, number, Exemplar] }) =>
-        `<b>${p.data[2].metric_name}</b><br/>${p.data[2].value}<br/><span style="font-family:monospace">${p.data[2].trace_id}</span><br/>Click to open the trace`,
+        `<b>${escape(p.data[2].metric_name)}</b><br/>${escape(String(p.data[2].value))}<br/><span style="font-family:monospace">${escape(p.data[2].trace_id)}</span><br/>Click to open the trace`,
     },
   });
   chart.setOption({ series }, false);

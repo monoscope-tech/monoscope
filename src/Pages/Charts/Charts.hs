@@ -56,7 +56,7 @@ import Relude
 import Servant qualified
 import Servant.Server (ServerError (errBody), err400)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..), withDemoSlot)
+import System.Config (AuthContext (..), withDemoSlot, withDemoSlotEff)
 import System.IO.Error (ioeGetLocation)
 import System.Logging qualified as Log
 import System.Tracing (Tracing, withSpan_)
@@ -151,7 +151,7 @@ data ChartQuery = ChartQuery
 
 
 resolveCohorts :: AuthContext -> Projects.ProjectId -> UTCTime -> Either Text [Section] -> IO (Either Text [Section])
-resolveCohorts ctx pid now = either (pure . Left) (runEff . runHasqlPool ctx.hasqlPool . runLabeled @"timefusion" (runHasqlPool ctx.hasqlTimefusionPool) . Cohorts.resolve pid now)
+resolveCohorts ctx pid now = either (pure . Left) (runEff . Effectful.Reader.Static.runReader ctx . runHasqlPool ctx.hasqlPool . runLabeled @"timefusion" (runHasqlPool ctx.hasqlTimefusionPool) . withDemoSlotEff pid . Cohorts.resolve pid now)
 
 
 -- | A grouped result names its columns, so a chart can label its categories and series.
@@ -175,7 +175,12 @@ prepareChartQuery pid now timePicker sourceM densityM queryM querySQLM allParams
     mappingKQL = variablePresetsKQL density pid.toText fromD toD allParams now
     query = maybeToMonoid $ Utils.nonEmptyT queryM
     sql = Utils.nonEmptyT querySQLM
-    parsed = maybe (first queryErrorText $ parseQueryDiagnosed source $ fillQueryTemplate KqlTemplate mappingKQL query) Left (sql >>= rawSqlScopeError config.environment config.service . fillQueryTemplate SqlTemplate mapping)
+    kql = fillQueryTemplate KqlTemplate mappingKQL query
+    parsed = maybe kqlParsed Left (sql >>= rawSqlScopeError config.environment config.service . fillQueryTemplate SqlTemplate mapping)
+    -- Rendering nested KQL functions costs depth times length, and /widget inflates up to 1 MiB.
+    kqlParsed
+      | T.compareLength kql 65536 == GT = Left $ "Query is " <> show (T.length kql) <> " characters; the limit is 65536."
+      | otherwise = first queryErrorText $ parseQueryDiagnosed source kql
     liveRange = maybe False (T.null . snd) currentRange
 
 

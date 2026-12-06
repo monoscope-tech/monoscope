@@ -1309,8 +1309,9 @@ unaryFuncSQL =
   M.fromList
     [ ("isnull", (<> " IS NULL"))
     , ("isnotnull", (<> " IS NOT NULL"))
-    , ("isempty", \v -> "(" <> v <> " IS NULL OR (" <> v <> ")::text = '')")
-    , ("isnotempty", \v -> "(" <> v <> " IS NOT NULL AND (" <> v <> ")::text != '')")
+    , -- Each references its argument once: twice doubled the SQL per nesting level.
+      ("isempty", \v -> "COALESCE((" <> v <> ")::text, '') = ''")
+    , ("isnotempty", \v -> "COALESCE((" <> v <> ")::text, '') != ''")
     , -- A heatmap's latency bucket: four per decade (1, 1.78, 3.16, 5.62 × 10ⁿ), the lower bound.
       ("log_bin", \v -> "power(10, floor(log10(greatest((" <> v <> ")::float, 1)) * 4) / 4)")
     ]
@@ -1322,9 +1323,9 @@ unaryFuncSQL =
 -- >>> display (ScalarFunc "log_bin" [Field (Subject "duration" "duration" [])])
 -- "power(10, floor(log10(greatest((duration)::float, 1)) * 4) / 4)"
 -- >>> display (ScalarFunc "isnotempty" [Num "42"])
--- "(42 IS NOT NULL AND (42)::text != '')"
+-- "COALESCE((42)::text, '') != ''"
 -- >>> display (ScalarFunc "isempty" [Null])
--- "(null IS NULL OR (null)::text = '')"
+-- "COALESCE((null)::text, '') = ''"
 scalarFuncToSQL :: Text -> [Values] -> Text
 scalarFuncToSQL "coalesce" args = "COALESCE(" <> T.intercalate ", " (map display args) <> ")"
 scalarFuncToSQL "strcat" args = "CONCAT(" <> T.intercalate ", " (map display args) <> ")"
