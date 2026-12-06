@@ -838,6 +838,14 @@ spec = do
       tfHashes <- tf tr [HI.sql| SELECT array_to_string(hashes, chr(31)) FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND name = 'GET /api/parity/check' |]
       V.toList (tfHashes :: V.Vector Text) `shouldSatisfy` \hs -> not (null hs) && all (T.isInfixOf "pat:") hs
 
+    -- extractionShard_noisyProject_leavesRoomForCoTenants: one project filling its shard's queue
+    -- made every co-sharded project's batches be refused, so they were stored but never enriched.
+    it "extractionShard_noisyProject_leavesRoomForCoTenants" \_ -> do
+      worker <- ExtractionWorker.initWorkerState 1 4
+      atomically $ writeTVar worker.lifecycle ExtractionWorker.Accepting
+      let submit pid = atomically $ ExtractionWorker.submitBatch worker ExtractionWorker.ExtractionBatch{projectId = pid, projectCache = Projects.defaultProjectCache, spans = V.empty @(), spanIds = V.empty, traceIds = V.empty, batchMinTs = frozenTime, batchMaxTs = frozenTime}
+      (,) <$> replicateM 4 (submit testPid) <*> submit (UUIDId $ UUID.fromWords 1 2 3 4) `shouldReturn` ([True, True, False, False], True)
+
     -- processList surfaces dual-write outcomes as 'Either WriteFailure', never a swallowed
     -- exception or a silent ack: Pkg.Queue routes Left to the DLQ with side-tracking headers so
     -- the replay tool rewrites only the missing side.
