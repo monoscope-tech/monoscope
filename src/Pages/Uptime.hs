@@ -13,7 +13,7 @@ module Pages.Uptime (
   uptimeCheckDeleteH,
   UptimeCheckPage,
   uptimeCheckGetH,
-  Redirected,
+  Redirected (..),
   uptimeCheckEditH,
   CronMonitors,
   cronMonitorsGetH,

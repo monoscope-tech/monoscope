@@ -5,8 +5,8 @@ import BackgroundJobs.Types (BgJobs (AdConversion), Conversion (..))
 import Data.Aeson qualified as AE
 import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
-import Data.Cache qualified as Cache
 import Data.ByteString.Base64 qualified as B64
+import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List qualified as L
 import Data.Text qualified as T
@@ -23,8 +23,8 @@ import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
-import Network.Wai qualified as Wai
 import Network.Socket (SockAddr (..), tupleToHostAddress)
+import Network.Wai qualified as Wai
 import Network.Wai.Test qualified as WT
 import Pages.AIThreads qualified as AIThreads
 import Pages.BodyWrapper qualified as BodyWrapper
@@ -47,8 +47,8 @@ import System.Config (AuthContext (hasqlPool))
 import System.Config qualified as Config
 import System.Server qualified as Server
 import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..))
-import Web.Auth qualified as Auth
 import Web.ApiTypes (ApiProblem (..), ApiProblemBody (..), ProblemCode (..))
+import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
 import Web.I18n qualified as I18n
@@ -172,9 +172,10 @@ spec = around withTestResources do
     -- clientMetadata_readKeyOrForgedToken_isRefused: a read-only key collected the publisher credential, and
     -- the old fixed-IV encryption of any key's id was accepted as that key without matching key_prefix.
     keyId <- dbOne @_ @UUID.UUID tr [sql| SELECT id FROM projects.project_api_keys WHERE key_prefix = ? |] (Only key)
-    readKey <- toServantResponse tr (Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "metadata-read" Nothing (Just ScopeRead))) <&> snd >>= \case
-      Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
-      _ -> fail "read key not created"
+    readKey <-
+      toServantResponse tr (Settings.apiPostH testPid (Settings.GenerateAPIKeyForm "metadata-read" Nothing (Just ScopeRead))) <&> snd >>= \case
+        Done (Settings.ApiPost _ _ (Just (_, k))) -> pure k
+        _ -> fail "read key not created"
     for_ [Just readKey, Just (legacyFormat keyId)] \k -> base (Auth.clientMetadataH k) >>= (`shouldBe` Just 401) . leftToMaybe . first errHTTPCode
 
   it "roles: demo and viewer bearers only read, editors cannot administer, cross-site basic-auth writes and logged-out sessions are refused" \tr -> do

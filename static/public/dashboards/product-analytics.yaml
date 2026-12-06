@@ -1,0 +1,358 @@
+title: Product Analytics
+tags: [product, analytics, funnels, retention, users]
+read_only: true
+icon: chart-line
+description: Trends, funnels, retention and user flows from the OpenTelemetry spans and logs you already send
+refresh_interval: 300s
+
+# A person is a value of attributes.user.id. Rows without one are left out of person counts; set
+# user.id on spans (OTel semantic conventions) to fill them in. Funnels and flows run TimeFusion's
+# window_funnel / path_edges aggregates (Pkg.Parser.analysisSQL).
+
+variables:
+  - key: step1
+    title: Step 1
+    type: query
+    sql: &routes
+      source: timefusion
+      statement: |
+        SELECT attributes___url___path FROM otel_logs_and_spans
+        WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___user___id IS NOT NULL {{time_filter}}
+        GROUP BY 1 ORDER BY count(*) DESC LIMIT 50
+    multi: false
+    # Until picked, the steps follow the commonest path: the page most sessions start on, then the
+    # page that most often comes next, and the one after that.
+    default_sql:
+      source: timefusion
+      statement: |
+        SELECT p FROM (
+          SELECT first_value(attributes___url___path ORDER BY timestamp) AS p FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}}
+          GROUP BY attributes___session___id)
+        GROUP BY p ORDER BY count(*) DESC, p LIMIT 1
+  - key: step2
+    title: Step 2
+    type: query
+    sql: *routes
+    multi: false
+    default_sql:
+      source: timefusion
+      statement: |
+        WITH v AS (
+          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
+        SELECT n FROM v WHERE p = '{{var-step1}}' AND n IS NOT NULL AND n <> p GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
+  - key: step3
+    title: Step 3
+    type: query
+    sql: *routes
+    multi: false
+    default_sql:
+      source: timefusion
+      statement: |
+        WITH v AS (
+          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
+        SELECT n FROM v WHERE p = '{{var-step2}}' AND n IS NOT NULL AND n <> p AND n <> '{{var-step1}}' GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
+  - key: person
+    title: Person
+    type: query
+    sql:
+      source: timefusion
+      # The id is the value; the label (name · tenant · email) is what the picker shows and searches.
+      statement: |
+        SELECT attributes___user___id,
+               concat_ws(' · ', COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id),
+                         max(variant_to_json(attributes)->'tenant'->>'name'), max(attributes___user___email))
+        FROM otel_logs_and_spans
+        WHERE project_id='{{project_id}}' AND attributes___user___id IS NOT NULL {{time_filter}}
+        GROUP BY attributes___user___id ORDER BY max(timestamp) DESC LIMIT 200
+    multi: false
+
+widgets: []
+
+tabs:
+  - name: Overview
+    icon: users
+    variables: [step1, step2, step3]
+    widgets:
+      - type: group
+        title: Users
+        layout: { w: 12, h: 4 }
+        children:
+          - type: stat
+            title: Unique users
+            icon: users
+            query: isnotempty(attributes.user.id) | summarize dcount(attributes.user.id)
+            unit: users
+            layout: { w: 4, h: 2 }
+          - type: stat
+            title: Sessions
+            icon: clock
+            query: isnotempty(attributes.session.id) | summarize dcount(attributes.session.id)
+            unit: sessions
+            layout: { w: 4, h: 2 }
+          - type: stat
+            title: Users who hit an error
+            icon: triangle-exclamation
+            query: isnotempty(attributes.user.id) and status_code == "ERROR" | summarize dcount(attributes.user.id)
+            unit: users
+            layout: { w: 4, h: 2 }
+
+      - type: timeseries_line
+        title: Daily active users
+        description: People active each day. The number beside the title is the average day, not a total.
+        query: isnotempty(attributes.user.id) | summarize dcount(attributes.user.id) by bin(timestamp, 1d)
+        unit: users
+        summarize_by: mean
+        layout: { w: 7, h: 5 }
+
+      - type: top_list
+        title: Top pages by users
+        query: isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.url.path | sort by users desc
+        unit: users
+        layout: { w: 5, h: 5 }
+
+      - type: funnel
+        title: Funnel
+        description: Pick the steps above. Each bar is the share of users from step 1 who reached it within a day; red bars carry errors.
+        query: funnel by attributes.user.id within 1d steps (attributes.url.path == "{{var-step1}}", attributes.url.path == "{{var-step2}}", attributes.url.path == "{{var-step3}}")
+        layout: { w: 12, h: 6 }
+
+      - type: retention
+        title: Weekly retention
+        description: Of the users first seen each week, the share active again in each week after.
+        query: retention by attributes.user.id start (isnotempty(attributes.user.id)) return (isnotempty(attributes.user.id)) period 1w count 8
+        layout: { w: 6, h: 6 }
+
+      - type: sankey
+        title: User flows
+        description: The pages people move through from their first page view, and where they leave.
+        query: paths by attributes.user.id node attributes.url.path depth 4 top 6
+        layout: { w: 6, h: 6 }
+
+      - type: table
+        title: Identity coverage
+        description: Share of each service's events that say who and which session. Low coverage undercounts every chart above; set user.id and session.id on spans.
+        layout: { w: 12, h: 4 }
+        sql: |
+          SELECT resource___service___name AS service, count(*)::float AS events,
+                 (100.0 * count(attributes___user___id) / count(*))::float AS user_id,
+                 (100.0 * count(attributes___session___id) / count(*))::float AS session_id
+          FROM otel_logs_and_spans
+          WHERE {{query_ast_filters}} AND resource___service___name IS NOT NULL
+          GROUP BY 1 ORDER BY {{table_sort}} LIMIT 50
+        default_sort: 'count(*) DESC'
+        columns:
+          - { field: service, title: Service }
+          - { field: events, title: Events, column_type: number, sortable: true }
+          - { field: user_id, title: With user.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
+          - { field: session_id, title: With session.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
+
+  - name: People
+    icon: users
+    variables: []
+    widgets:
+      - type: group
+        title: People in this range
+        layout: { w: 12, h: 4 }
+        children:
+          - type: stat
+            title: People
+            icon: users
+            query: isnotempty(attributes.user.id) | summarize dcount(attributes.user.id)
+            unit: people
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Returning people
+            description: Active on two or more days in this range. Always 0 for ranges shorter than a day.
+            icon: arrows-rotate
+            sql: |
+              SELECT count(*)::float FROM (
+                SELECT attributes___user___id FROM otel_logs_and_spans
+                WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+                GROUP BY 1 HAVING count(DISTINCT date_trunc('day', timestamp)) > 1)
+            unit: people
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Sessions per person
+            icon: clock
+            sql: |
+              SELECT (count(DISTINCT attributes___session___id)::float / NULLIF(count(DISTINCT attributes___user___id), 0))::float
+              FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+            decimals: 1
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: People who hit an error
+            icon: triangle-exclamation
+            sql: |
+              SELECT (100.0 * count(DISTINCT CASE WHEN status_code = 'ERROR' THEN attributes___user___id END) / NULLIF(count(DISTINCT attributes___user___id), 0))::float
+              FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+            unit: '%'
+            decimals: 1
+            series_intent: error
+            layout: { w: 3, h: 2 }
+
+      - type: timeseries
+        title: New and returning people
+        description: People active each day, split by whether that day is the first this range has seen them. A person new before the range starts counts as new on their first day in it.
+        sql: |
+          WITH d AS (
+            SELECT attributes___user___id AS person, time_bucket('1 day', timestamp) AS day FROM otel_logs_and_spans
+            WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL GROUP BY 1, 2),
+          f AS (SELECT person, min(day) AS first_day FROM d GROUP BY 1)
+          SELECT extract(epoch from d.day)::integer, CASE WHEN d.day = f.first_day THEN 'new' ELSE 'returning' END, count(*)::float
+          FROM d JOIN f ON d.person = f.person GROUP BY 1, 2 ORDER BY 1 DESC
+        unit: people
+        hide_value: true
+        hide_subtitle: true
+        layout: { w: 8, h: 4 }
+
+      - type: top_list
+        title: People by tenant
+        description: From the tenant.name attribute. Set it on spans to group people by customer account.
+        query: isnotempty(attributes.user.id) and isnotempty(attributes.tenant.name) | summarize people = dcount(attributes.user.id) by attributes.tenant.name | sort by people desc
+        unit: people
+        layout: { w: 4, h: 4 }
+
+      - type: table
+        title: People
+        description: Most recently active first. Click a person to see their sessions, pages and errors. First seen and entry page are within this range.
+        layout: { w: 12, h: 10 }
+        on_row_click:
+          set_variable: person
+          value: '{{row.person}}'
+          navigate_to_tab: 'Profile'
+        sql: |
+          SELECT attributes___user___id AS person,
+                 COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id) AS name,
+                 max(variant_to_json(attributes)->'tenant'->>'name') AS tenant, max(attributes___user___email) AS email,
+                 (extract(epoch from now() - max(timestamp)) * 1e9)::float AS last_active,
+                 max(timestamp) AS last_seen, min(timestamp) AS first_seen,
+                 count(DISTINCT date_trunc('day', timestamp))::float AS active_days,
+                 count(DISTINCT attributes___session___id)::float AS sessions, count(*)::float AS events,
+                 sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::float AS errors,
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS entry_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS last_page
+          FROM otel_logs_and_spans
+          WHERE {{query_ast_filters}} AND attributes___user___id IS NOT NULL
+          GROUP BY 1 ORDER BY {{table_sort}} LIMIT 500
+        default_sort: 'max(timestamp) DESC'
+        columns:
+          - { field: person, title: ID, hidden: true }
+          - { field: name, title: Person, tooltip: '{{row.person}}', description: 'user.full_name, else user.name, else user.id' }
+          - { field: tenant, title: Tenant }
+          - { field: email, title: Email }
+          - { field: last_active, title: Last active, column_type: duration, unit: ns, sortable: true, tooltip: '{{row.last_seen}}', description: Time since their latest event }
+          - { field: last_seen, title: Last seen, hidden: true }
+          - { field: first_seen, title: First seen, sortable: true }
+          - { field: active_days, title: Active days, column_type: number, sortable: true, progress: column_percent }
+          - { field: sessions, title: Sessions, column_type: number, sortable: true }
+          - { field: events, title: Events, column_type: number, sortable: true }
+          - { field: errors, title: Errors, column_type: number, sortable: true, progress_variant: error }
+          - { field: entry_page, title: Entry page, description: Their first page in this range }
+          - { field: last_page, title: Last page }
+
+  - name: Profile
+    icon: user
+    variables: [person]
+    requires: person
+    shown_when: person
+    widgets:
+      - type: group
+        title: '{{var-person}}'
+        layout: { w: 12, h: 4 }
+        children:
+          - type: stat
+            title: Events
+            query: &person attributes.user.id == "{{var-person}}" | summarize count()
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Sessions
+            icon: clock
+            query: attributes.user.id == "{{var-person}}" | summarize dcount(attributes.session.id)
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Active days
+            icon: calendar
+            sql: "SELECT count(DISTINCT date_trunc('day', timestamp))::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}'"
+            layout: { w: 3, h: 2 }
+          - type: stat
+            title: Errors
+            icon: triangle-exclamation
+            query: attributes.user.id == "{{var-person}}" and status_code == "ERROR" | summarize count()
+            series_intent: error
+            layout: { w: 3, h: 2 }
+
+      - type: table
+        title: Profile
+        description: Within this range.
+        layout: { w: 12, h: 2 }
+        sql: |
+          SELECT COALESCE(max(attributes___user___full_name), max(attributes___user___name), '{{var-person}}') AS name,
+                 max(attributes___user___email) AS email, max(variant_to_json(attributes)->'tenant'->>'name') AS tenant,
+                 min(timestamp) AS first_seen, max(timestamp) AS last_seen,
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS first_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS last_page,
+                 string_agg(DISTINCT resource___service___name, ', ') AS services
+          FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}'
+        columns:
+          - { field: name, title: Name }
+          - { field: email, title: Email, copyable: true }
+          - { field: tenant, title: Tenant }
+          - { field: first_seen, title: First seen }
+          - { field: last_seen, title: Last seen }
+          - { field: first_page, title: First page }
+          - { field: last_page, title: Last page }
+          - { field: services, title: Services }
+
+      - type: timeseries
+        title: Activity
+        description: Events per day; red are errors.
+        query: attributes.user.id == "{{var-person}}" | summarize count() by bin(timestamp, 1d), iff(status_code == "ERROR", "error", "ok")
+        layout: { w: 7, h: 4 }
+
+      - type: top_list
+        title: Pages visited
+        query: attributes.user.id == "{{var-person}}" and isnotempty(attributes.url.path) | summarize views = count() by attributes.url.path | sort by views desc
+        unit: views
+        layout: { w: 5, h: 4 }
+
+      - type: table
+        title: Sessions
+        description: Open a session to watch its replay and the traces behind it.
+        layout: { w: 12, h: 5 }
+        sql: |
+          SELECT attributes___session___id AS session_id, min(timestamp) AS started,
+                 (extract(epoch from max(timestamp) - min(timestamp)) * 1e9)::float AS duration,
+                 count(DISTINCT attributes___url___path)::float AS pages,
+                 first_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS entry_page,
+                 last_value(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL) AS exit_page,
+                 count(*)::float AS events, sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::float AS errors
+          FROM otel_logs_and_spans
+          WHERE {{query_ast_filters}} AND attributes___user___id = '{{var-person}}' AND attributes___session___id IS NOT NULL
+          GROUP BY 1 ORDER BY {{table_sort}} LIMIT 100
+        default_sort: 'min(timestamp) DESC'
+        columns:
+          - field: session_id
+            title: Session
+            link: '/p/{{project_id}}/log_explorer?viz_type=sessions&query=attributes.session.id%20%3D%3D%20%22{{row.session_id}}%22{{time_range}}'
+          - { field: started, title: Started, sortable: true }
+          - { field: duration, title: Duration, column_type: duration, unit: ns, sortable: true, description: First to last event }
+          - { field: pages, title: Pages, column_type: number, sortable: true }
+          - { field: entry_page, title: Entry page }
+          - { field: exit_page, title: Exit page }
+          - { field: events, title: Events, column_type: number, sortable: true }
+          - { field: errors, title: Errors, column_type: number, sortable: true, progress_variant: error }
+
+      - type: logs
+        title: Errors
+        query: attributes.user.id == "{{var-person}}" and status_code == "ERROR"
+        layout: { w: 12, h: 5 }
+
+      - type: logs
+        title: Timeline
+        query: attributes.user.id == "{{var-person}}"
+        layout: { w: 12, h: 8 }

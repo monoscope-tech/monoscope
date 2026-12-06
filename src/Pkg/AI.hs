@@ -490,6 +490,11 @@ parseVisualizationType = flip Map.lookup vizTypeMap . T.toLower . T.strip
         , ("table", "table")
         , ("stat", "stat")
         , ("heatmap", "heatmap")
+        , ("funnel", "funnel")
+        , ("retention", "retention")
+        , ("sankey", "sankey")
+        , ("flows", "sankey")
+        , ("user flows", "sankey")
         ]
 
 
@@ -523,6 +528,7 @@ kqlGuide =
   - `top_list`: Ranked list ("top 5 …", "which X has the most …"). Use `summarize ... by <field>` WITHOUT `bin()`, then `| sort by <agg> desc | take N`.
   - `patterns`: Log lines grouped into message patterns ("common log patterns", "what kinds of errors"). Query is a plain filter, no `summarize`.
   - `sessions`: User sessions ("show sessions", "users who hit errors"). Query is a plain filter, no `summarize`.
+  - `funnel`, `retention`, `sankey`: product analytics, drawn from a `funnel`, `retention` or `paths` query (below).
   - `table`: Raw data rows as table.
   - `stat`: Single numeric value display.
   - `heatmap`: Latency distribution heatmap.
@@ -540,6 +546,14 @@ kqlGuide =
   - Gauges (memory, queue depth, connections): `last(value)` for the current level, `avg(value)`/`max(value)` for the trend.
   - Example: `metrics | where metric_name == "http.server.requests" | summarize rate(value) by bin_auto(timestamp), resource.service.name`
   - Ratios: `rateif(value, pred)`, `increaseif(value, pred)`, `lastif(value, pred)` aggregate only the series matching a predicate on `metric_name`/`attributes.*`/`resource.*` (never on `value`). Divide them in one expression, or name them and divide in an `extend` after the summarize (the computed column is what is charted). Example: `metrics | where metric_name in ("cache.hits", "cache.misses") | summarize hits = rateif(value, metric_name == "cache.hits"), total = rate(value) by bin_auto(timestamp) | extend hit_pct = 100.0 * hits / total`
+
+  ### Product Analytics (people, not events)
+  Each counts people (`by`, default `coalesce(attributes.user.id, attributes.session.id)`) and replaces `summarize`; filters may precede it.
+  - Funnel → `funnel`: `funnel [by <field>] [within 1d] [strict] [scope <field>] steps (<pred>, <pred>, …) [breakdown <field>]`. Example: `funnel by attributes.user.id within 1d steps (attributes.url.path == "/pricing", attributes.url.path == "/signup", name == "POST /api/checkout")`
+  - Retention → `retention`: `retention [by <field>] start (<pred>) return (<pred>) [period 1w] [count 8]`
+  - User flows → `sankey`: `paths [by <field>] node <field> [from (<pred>)] [depth 5] [top 10]`. Example: `paths by attributes.user.id node attributes.url.path from (attributes.url.path == "/")`
+  - Unique users over time is a plain trend: `summarize dcount(attributes.user.id) by bin(timestamp, 1d)`.
+  - A cohort filters any query except monitors and live tail: `attributes.user.id in cohort("trialists")`. Every project has the built-ins `active-7d`, `active-30d`, `hit-errors` and `slow-requests`.
 
   ### Time Binning Rules
   - DEFAULT: `bin_auto(timestamp)` — the system picks the bin size from the time range.
@@ -586,7 +600,7 @@ outputFormatInstructions =
   Return a single JSON object with these optional fields:
   - `explanation` (string, markdown): your data-driven analysis.
   - `query` (string): executable KQL only. Omit it when no telemetry query is needed; never put prose, a field description, or a placeholder here.
-  - `visualization` (string): one of `timeseries`, `timeseries_line`, `distribution`, `pie_chart`, `top_list`, `table`, `stat`, `heatmap`, `logs`, `patterns`, `sessions`.
+  - `visualization` (string): one of `timeseries`, `timeseries_line`, `distribution`, `pie_chart`, `top_list`, `table`, `stat`, `heatmap`, `funnel`, `retention`, `sankey`, `logs`, `patterns`, `sessions`.
   - `widgets` (array): widget configs of the form `{ "type": "...", "query": "...", "title": "..." }`.
   - `time_range` (object, snake_case keys):
     - Preferred: `{"since": "2H"}` for relative windows (`2H`, `30M`, `7D`, ...).

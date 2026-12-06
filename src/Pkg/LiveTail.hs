@@ -139,6 +139,7 @@ import Deriving.Aeson.Stock qualified as DAE
 import Effectful
 import GHC.Generics (Generically (..))
 import Hasql.Interpolate qualified as HI
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Ids qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
@@ -408,10 +409,18 @@ maxColumns = 128
 -- Right Nothing
 -- >>> compileQuery (mconcat (replicate 500 "level == \"error\" and ")) & isLeft
 -- True
+--
+-- A cohort's members are read from stored telemetry, which a single streamed row can't consult:
+--
+-- >>> compileQuery "attributes.user.id in cohort(\"trial\")"
+-- Left (BadQuery "Live Tail can't filter by cohort; use the log explorer instead.")
 compileQuery :: Text -> Either RegisterError (Maybe Expr)
 compileQuery raw
   | T.null (T.strip raw) = Right Nothing
-  | otherwise = boundedQuery raw >>= maybe (Left NotAFilter) (Right . Just) . filterExpr
+  | otherwise = do
+      sections <- boundedQuery raw
+      unless (null $ Cohorts.cohortRefs sections) $ Left (BadQuery "Live Tail can't filter by cohort; use the log explorer instead.")
+      maybe (Left NotAFilter) (Right . Just) (filterExpr sections)
 
 
 -- | 'parseQueryToAST' within 'maxQueryLength': re-rendering a query ('toQText') is quadratic in its

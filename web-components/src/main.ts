@@ -195,6 +195,19 @@ window.setParams = (newState: Record<string, unknown>, load = false) => {
 // which passes a form to the picker, still submits.
 window.dispatchQueryUpdate = () => window.dispatchEvent(new CustomEvent('update-query'));
 
+// A dashboard render can run with variable values the URL lacks (defaults); write them in, because
+// every refetch, picker and shared link reads the URL. Once per render, so clearing a picker sticks.
+export const syncVarValues = (root: ParentNode = document, location = window.location) => {
+  const url = new URL(location.href);
+  root.querySelectorAll<HTMLElement>('[data-var-values]:not([data-var-values-synced])').forEach((el) => {
+    el.dataset.varValuesSynced = '';
+    for (const [k, v] of Object.entries(JSON.parse(el.dataset.varValues || '{}') as Record<string, string>)) if (!url.searchParams.get(k)) url.searchParams.set(k, v);
+  });
+  if (url.href !== location.href) history.replaceState(history.state, '', url);
+};
+syncVarValues();
+document.addEventListener('htmx:after:settle', () => syncVarValues());
+
 const applyTimeRange = (timeRange: { since?: string; from?: string; to?: string }, opts?: { targetPr?: string; label?: string }) => {
   window.updateTimePicker(timeRange, opts);
   window.dispatchQueryUpdate();

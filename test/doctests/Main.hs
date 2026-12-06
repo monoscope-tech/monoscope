@@ -109,5 +109,9 @@ main = do
       results <- mapConcurrently (\s -> (s.pkgName,) <$> readProcessWithExitCode exe (["--pkg", s.pkgName] ++ filteredArgs) "") pkgSuites
       forM_ results \(name, (rc, out, err)) -> do
         unless (null out) $ putStr out
-        when (rc /= ExitSuccess && not (null err)) $ hPutStr stderr ("--- doctest " <> name <> " ---\n" <> err)
+        -- doctest writes its "Examples: … Failures: …" summary to stderr, after \r-separated progress.
+        let summary = find (T.isInfixOf "Examples:") . reverse . concatMap (T.splitOn "\r") . lines $ toText err
+        if rc /= ExitSuccess
+          then unless (null err) $ hPutStr stderr ("--- doctest " <> name <> " ---\n" <> err)
+          else whenJust summary \s -> putTextLn (toText name <> ": " <> T.strip s)
       when (any (\(_, (rc, _, _)) -> rc /= ExitSuccess) results) exitFailure

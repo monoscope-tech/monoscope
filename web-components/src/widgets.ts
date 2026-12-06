@@ -11,6 +11,7 @@ import { legendLayout } from './chart-legend';
 import { dayBarsOptions } from './day-bars';
 import { reviveFunctions } from './chart-functions';
 import { geomapOptions, registerWorld } from './geomap';
+import { analysisFilters, analysisNodeField, analysisTop, flowPathFrom, funnelOptions, nextFlowsQuery, retentionOptions, sankeyOptions } from './analytics';
 import debounce from 'lodash/debounce';
 const INITIAL_FETCH_INTERVAL = 5000;
 const $ = (id: string) => document.getElementById(id);
@@ -396,9 +397,12 @@ const applyChartTheme = (opt: Record<string, any>) => {
   return styles;
 };
 
-// A grouped `summarize` arrives as text rows (a label, then its values) with no time column.
-const chartRows = (data: ChartDataResponse): ChartRow[] =>
-  data.dataset?.length ? data.dataset : (data.data_text ?? []).map(([label, ...values]) => [label, ...values.map(Number)]);
+// A grouped `summarize` arrives as text rows (a label, then its values) with no time column. Analysis
+// rows carry text past the first column (a path's source/target, a funnel step's label), which stays
+// text, as Widget.toWidgetDataset leaves it for the server-rendered first paint.
+const cell = (v: ChartCell): ChartCell => (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v);
+export const chartRows = (data: ChartDataResponse): ChartRow[] =>
+  data.dataset?.length ? data.dataset : (data.data_text ?? []).map(([label, ...values]) => [label, ...values.map(cell)]);
 
 const MAX_VISIBLE_SERIES = 8;
 
@@ -605,6 +609,9 @@ export const updateChartConfiguration = (widgetData: WidGetData, opt: any, data:
   if (widgetData.chartType === 'heatmap') return heatmapOptions(opt, data, widgetData.unit || 'ns', getChartStyles());
   if (widgetData.chartType === 'daybars') return dayBarsOptions(opt, data, getChartStyles());
   if (widgetData.chartType === 'map') return geomapOptions(window.echarts, opt, data, widgetData.unit ?? '', getChartStyles());
+  if (widgetData.chartType === 'funnel') return funnelOptions(opt, data, getChartStyles());
+  if (widgetData.chartType === 'retention') return retentionOptions(window.echarts, opt, data, getChartStyles());
+  if (widgetData.chartType === 'sankey') return sankeyOptions(opt, data, getChartStyles(), analysisTop(widgetData.query ?? ''));
   const source = collapseLongTail(data, widgetData.summarizeBy && widgetData.summarizeBy !== 'sum' ? (vs) => Math.max(...vs) : undefined);
   opt.dataset = { ...opt.dataset, source };
   // Counts must not get fractional ticks (0.2, 0.6) when the peak is small.
@@ -1217,7 +1224,11 @@ const queueChartResize = (chartId: string) => {
   }
 };
 
-export const chartWidget = (widgetData: WidGetData) => {
+// A funnel widget whose query is not a `funnel` analysis predates the analysis renderer: it stays a bar chart.
+const asLegacyFunnel = (w: WidGetData): WidGetData => (w.chartType === 'funnel' && !/\|\s*funnel\b|^\s*funnel\b/.test(w.query ?? '') ? { ...w, chartType: 'bar' } : w);
+
+export const chartWidget = (raw: WidGetData) => {
+  let widgetData = asLegacyFunnel(raw);
   const { chartType, chartId } = widgetData,
     chartEl = $(chartId),
     liveStreamCheckbox = $('streamLiveData') as HTMLInputElement;
@@ -1245,7 +1256,7 @@ export const chartWidget = (widgetData: WidGetData) => {
   const chart = window.echarts.init(chartEl, theme);
   chart.group = 'default';
   // A heatmap's, map's or day strip's drawn option is built from the data, not the server shell: a resize rebuilds it whole.
-  const builtFromData = ['heatmap', 'map', 'daybars'].includes(chartType);
+  const builtFromData = ['heatmap', 'map', 'daybars', 'funnel', 'retention', 'sankey'].includes(chartType);
   chartLayoutUpdaters.set(chartId, () =>
     builtFromData
       ? drawSized(chart, chartEl, updateChartConfiguration(widgetData, opt, opt.dataset.source), widgetData.unit, true)
@@ -1293,6 +1304,54 @@ export const chartWidget = (widgetData: WidGetData) => {
       editor.handleAddQuery(filter);
       }
     });
+  // A funnel step or flow node offers the events behind it, and the same path in the other view:
+  // where a step's people went next, or a funnel along a node's busiest onward path.
+  if (chartType === 'funnel' || chartType === 'sankey')
+    chart.on('click', (p: any) => {
+      const query = widgetData.query ?? '';
+      const field = analysisNodeField(query);
+      const name = String(p.name ?? '');
+      const value = chartType === 'funnel' ? p.data?.label : p.dataType === 'node' && field ? name.slice(name.indexOf('|') + 1) : undefined;
+      if (!value || value === '$exit' || value === 'Other') return;
+      // A dashboard query still carries its variables; the page URL holds their values.
+      const vars = new URLSearchParams(window.location.search);
+      const filled = query.replace(/\{\{var-([\w-]+)\}\}/g, (_, k) => vars.get(`var-${k}`) ?? '');
+      const explore = (q: string, viz?: string) => {
+        const params = new URLSearchParams();
+        copyParams(vars, params);
+        params.set('query', q);
+        if (viz) params.set('viz_type', viz);
+        window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
+      };
+      const actions: Record<string, () => void> = {
+        events: () => explore([analysisFilters(filled), chartType === 'funnel' ? value : `${field} == ${JSON.stringify(value)}`].filter(Boolean).join(' | ')),
+        other: chartType === 'funnel'
+          ? () => explore(nextFlowsQuery(filled, value), 'sankey')
+          : () => {
+              const url = new URL(window.location.href);
+              const path = flowPathFrom(opt.dataset.source, Number(name.split('|')[0]), value);
+              // A path shorter than the funnel leaves the rest unset, to be picked, not a stale step.
+              [1, 2, 3].forEach((i) => (path[i - 1] ? url.searchParams.set(`var-step${i}`, path[i - 1]) : url.searchParams.delete(`var-step${i}`)));
+              window.location.href = url.href;
+            },
+      };
+      const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
+      const click = p.event?.event as MouseEvent | undefined;
+      // "Funnel from here" fills a dashboard's step pickers; without them only the events remain.
+      const otherItem = menu?.querySelector<HTMLElement>('[data-path-action=other]');
+      if (otherItem) otherItem.hidden = chartType === 'sankey' && !document.querySelector('.dash-variable-input[name=step1]');
+      if (!menu || !click || otherItem?.hidden) return actions.events();
+      menu.style.cssText = `position:fixed;inset:auto;left:${Math.min(click.clientX, window.innerWidth - 216)}px;top:${click.clientY + 8}px`;
+      menu.onclick = (e) => {
+        const action = (e.target as Element).closest<HTMLElement>('[data-path-action]')?.dataset.pathAction;
+        if (!action) return;
+        menu.hidePopover();
+        actions[action]?.();
+      };
+      chart.dispatchAction({ type: 'hideTip' });
+      menu.showPopover();
+      menu.querySelector<HTMLElement>('[data-path-action]')?.focus();
+    });
   chart.on('legendselectchanged', ({ name, selected }: { name: string; selected: Record<string, boolean> }) => {
     if (shiftClick) {
       const names = Object.keys(selected), prev = legendSelections.get(chart);
@@ -1322,7 +1381,7 @@ export const chartWidget = (widgetData: WidGetData) => {
   render();
   (chartEl as any).applyThresholds = (thresholds: Record<string, number>) => applyThresholds(chart, thresholds, widgetData.unit ?? '');
   chartUpdaters.set(chartId, (next) => {
-    widgetData = next;
+    widgetData = asLegacyFunnel(next);
     opt = next.opt;
     // A changed query replaces the drawn data (and any fetch still in flight for the old one);
     // an unchanged lazy widget keeps its drawing and refreshes quietly.

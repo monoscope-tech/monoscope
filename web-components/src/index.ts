@@ -28,6 +28,7 @@ const loadQueryEditor = () =>
     const { initializeDefaultSchema } = await import('./query-editor/schema-manager');
     initializeDefaultSchema();
     await import('./query-editor/query-builder');
+    await import('./query-editor/analysis-builder');
   })());
 
 const components: Array<[string, () => Promise<unknown>]> = [
@@ -46,7 +47,7 @@ const components: Array<[string, () => Promise<unknown>]> = [
     () => import('./session-replay'),
   ],
   ['[data-service-map]', () => import('./service-map').then(m => m.hydrateServiceMaps())],
-  ['query-editor, query-builder', loadQueryEditor],
+  ['query-editor, query-builder, analysis-builder', loadQueryEditor],
 ];
 
 // Hidden preview hosts arrive with the widget; load their highlighter only on opening.

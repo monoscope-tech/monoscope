@@ -1,4 +1,4 @@
-module Pkg.Components.Widget (Widget (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
+module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception.Safe qualified as Safe
@@ -47,7 +47,7 @@ import Pages.Charts.Charts qualified as Charts
 import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.DeriveUtils (JsonValueSchema (..), UUIDId (..), WrappedEnumSC (..))
-import Pkg.Parser (ResultShape (..), ToQueryText (..), parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
+import Pkg.Parser (ResultShape (..), ToQueryText (..), analysisShapes, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
 import Relude
@@ -129,6 +129,8 @@ data WidgetType
   | WTServiceMap -- Service dependency graph visualization
   | WTHeatmap -- Latency distribution heatmap
   | WTDayBars -- One bar per day, coloured by the day's failures, as status pages draw uptime
+  | WTRetention -- Cohort grid of a `retention` query
+  | WTSankey -- User flows of a `paths` query
   -- Bounded so every widget type can be enumerated ([minBound ..]) rather than listed by
   -- hand: adding a constructor then extends the round-trip/render specs automatically
   -- instead of silently shipping untested.
@@ -144,10 +146,10 @@ data WidgetType
 --
 -- >>> import Data.Text.Display (display)
 -- >>> map display [minBound .. maxBound :: VizType]
--- ["logs","timeseries","timeseries_line","top_list","heatmap","patterns","sessions"]
--- >>> [display w | Just w <- map vizWidget [minBound ..]] == map display [VizLogs .. VizHeatmap]
+-- ["logs","timeseries","timeseries_line","top_list","heatmap","funnel","retention","sankey","patterns","sessions"]
+-- >>> [display w | Just w <- map vizWidget [minBound ..]] == map display [VizLogs .. VizSankey]
 -- True
-data VizType = VizLogs | VizTimeseries | VizTimeseriesLine | VizTopList | VizHeatmap | VizPatterns | VizSessions
+data VizType = VizLogs | VizTimeseries | VizTimeseriesLine | VizTopList | VizHeatmap | VizFunnel | VizRetention | VizSankey | VizPatterns | VizSessions
   deriving stock (Bounded, Enum, Eq, Read, Show)
   deriving (AE.ToJSON, Display, FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "Viz" VizType
 
@@ -160,6 +162,9 @@ vizWidget = \case
   VizTimeseriesLine -> Just WTTimeseriesLine
   VizTopList -> Just WTTopList
   VizHeatmap -> Just WTHeatmap
+  VizFunnel -> Just WTFunnel
+  VizRetention -> Just WTRetention
+  VizSankey -> Just WTSankey
   VizPatterns -> Nothing
   VizSessions -> Nothing
 
@@ -175,13 +180,18 @@ vizIsChart = maybe False (/= WTLogs) . vizWidget
 -- is not refused; this only decides which view a query opens on.
 vizDraws :: VizType -> ResultShape -> Bool
 vizDraws = \case
-  VizTimeseries -> (/= Categories)
-  VizTimeseriesLine -> (/= Categories)
+  VizTimeseries -> (`elem` timeShapes)
+  VizTimeseriesLine -> (`elem` timeShapes)
   VizTopList -> (== Categories)
-  VizHeatmap -> (/= Categories)
+  VizHeatmap -> (`elem` timeShapes)
+  VizFunnel -> (== FunnelSteps)
+  VizRetention -> (== RetentionGrid)
+  VizSankey -> (== PathEdges)
   VizLogs -> (== Events)
   VizPatterns -> (== Events)
   VizSessions -> (== Events)
+  where
+    timeShapes = [Events, Scalar, Row, TimeSeries] :: [ResultShape]
 
 
 -- | The view for a query: the requested one when it can draw the result, else the result's own.
@@ -193,7 +203,7 @@ vizDraws = \case
 --
 -- The view picked always draws the result:
 --
--- >>> and [vizDraws (vizFor s v) s | s <- [Events, Scalar, Row, TimeSeries, Categories], v <- Nothing : map Just [minBound ..]]
+-- >>> and [vizDraws (vizFor s v) s | s <- [Events, Scalar, Row, TimeSeries, Categories, FunnelSteps, RetentionGrid, PathEdges], v <- Nothing : map Just [minBound ..]]
 -- True
 vizFor :: ResultShape -> Maybe VizType -> VizType
 vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
@@ -204,6 +214,9 @@ vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
       Row -> VizTimeseries
       TimeSeries -> VizTimeseries
       Categories -> VizTopList
+      FunnelSteps -> VizFunnel
+      RetentionGrid -> VizRetention
+      PathEdges -> VizSankey
 
 
 data SummarizeBy
@@ -420,6 +433,7 @@ data Widget = Widget
   , sqlSig :: Maybe Text -- runtime: 'sqlSignature' of sql/rollupSql, so a viewer's request may run them
   , pngProfile :: Maybe PngProfile
   , dbSource :: Maybe Hasql.SqlSource -- Nothing = default routing
+  , awaitingInput :: Maybe Awaiting -- runtime: the empty pickers its query needs; it asks for them and runs nothing
   }
   deriving stock (Generic, Show, THS.Lift)
   deriving anyclass (Default, FromForm, NFData)
@@ -440,8 +454,8 @@ instance ToHtml Widget where
 -- >>> let wire = "{\"type\":\"stat\",\"query\":\"summarize count()\",\"title\":\"Requests\"}"
 -- >>> fmap AE.toJSON (AE.eitherDecode @ModelWidget wire) == AE.eitherDecode @AE.Value wire
 -- True
--- >>> map (isLeft . AE.eitherDecode @ModelWidget) ["{\"type\":\"stat\",\"sql\":\"SELECT 1\"}", "{\"type\":\"stat\",\"html\":\"<b>untrusted</b>\"}", "{\"type\":\"timeseries\",\"queries\":[{\"sql\":\"SELECT 1\"}]}", "{\"type\":\"group\",\"children\":[{\"type\":\"stat\",\"sql\":\"SELECT 1\"}]}", "{\"type\":\"stat\",\"_project_id\":\"00000000-0000-0000-0000-000000000000\"}"]
--- [True,True,True,True,True]
+-- >>> map (isLeft . AE.eitherDecode @ModelWidget) ["{\"type\":\"stat\",\"sql\":\"SELECT 1\"}", "{\"type\":\"stat\",\"html\":\"<b>untrusted</b>\"}", "{\"type\":\"timeseries\",\"queries\":[{\"sql\":\"SELECT 1\"}]}", "{\"type\":\"group\",\"children\":[{\"type\":\"stat\",\"sql\":\"SELECT 1\"}]}", "{\"type\":\"stat\",\"_project_id\":\"00000000-0000-0000-0000-000000000000\"}", "{\"type\":\"stat\",\"awaiting_input\":[[\"step1\",\"Step 1\"]]}"]
+-- [True,True,True,True,True,True]
 --
 -- A dataset is data the model made up, so it is dropped at every depth and the chart runs its query.
 --
@@ -463,7 +477,7 @@ instance AE.FromJSON ModelWidget where
     pure $ ModelWidget $ transformOf (#children . _Just . traverse) (#dataset .~ Nothing) widget
     where
       safe widget =
-        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl])
+        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl, isJust widget.awaitingInput])
           && all (isNothing . (.sql)) (fold widget.queries)
           && all (isNothing . (.link)) (fold widget.columns)
           && all safe (fold widget.children)
@@ -528,10 +542,13 @@ chartQuery :: Widget -> (Maybe Text, Charts.DataType)
 chartQuery w
   | w.wType `elem` [WTLogs, WTTable, WTTopList] = (w.query, Charts.DTText)
   -- A categorical chart of a grouped result plots the groups; binning it would plot time.
-  | categoricalWidget w.wType, Just Categories <- resultShape <$> (rightToMaybe . parseQueryToAST =<< w.query) = (w.query, Charts.DTText)
+  | categoricalWidget w.wType, Just Categories <- astShape = (w.query, Charts.DTText)
+  -- An analysis returns its own rows, which no widget type re-bins.
+  | Just s <- astShape, s `elem` analysisShapes = (w.query, Charts.DTText)
   | otherwise = (shape <$> w.query, dataType)
   where
     isStat = w.wType == WTStat
+    astShape = resultShape <$> (rightToMaybe . parseQueryToAST =<< w.query)
     (summary, dataType)
       | isStat = ("summarize count(*)", Charts.DTFloat)
       -- Latency over time on log buckets, Datadog's default for span durations.
@@ -825,31 +842,34 @@ embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (conca
 -- latency card carries its Percentiles/Heatmap switch there. Not stored on the widget, so a
 -- chart copied to a dashboard does not take the page's controls with it.
 widgetWith_ :: Html () -> Widget -> Html ()
-widgetWith_ actions w' = case w.wType of
-  WTAnomalies ->
-    wgtCard_ $ withCardFrame False w (w._projectId <&> \pid -> ("View all", (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] [])) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
-  -- rounded-3xl: its cards are rounded-2xl inside the grid's ~8px margin, so corners stay concentric.
-  WTGroup -> gridItem_ $ div_ [class_ "h-full flex flex-col border border-strokeWeak rounded-3xl surface-raised overflow-hidden group/wgt"] do
-    -- Header: auto height (no flex), group-header class for CSS targeting when collapsed
-    div_ [class_ $ "group-header py-2 px-4 flex items-center justify-between " <> gridStackHandleClassFor w] do
-      div_ [class_ "inline-flex gap-2 items-center group/h"] do
-        span_ [class_ "hidden group-hover/h:inline-flex cursor-move"] $ Utils.faSprite_ "grip-dots-vertical" "regular" "w-4 h-4"
-        whenJust w.icon \icon -> span_ [] $ Utils.faSprite_ icon "regular" "w-5 h-5"
-        span_ ([class_ "text-lg font-medium"] <> varTemplateAttr w.title) $ toHtml $ maybeToMonoid w.title
-        descIcon_ w.description ""
-      -- Collapse chevron: only for full-width groups. A hidden checkbox drives both the
-      -- nested grid's visibility and the chevron rotation purely in CSS.
-      when isFullWidth $ label_ [class_ "p-2 rounded hover:bg-fillWeak transition-colors cursor-pointer tap-target has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong", Aria.label_ "Toggle group"] do
-        uiToggle_ [class_ "sr-only peer wgt-collapse"]
-        Utils.faSprite_ "chevron-up" "regular" "w-5 h-5 transition-transform peer-checked:rotate-180"
-    -- Nested grid: flex-1 fills remaining space
-    div_ (class_ "grid-stack grid-stack-preloaded nested-grid flex-1 group-has-[.wgt-collapse:checked]/wgt:hidden" : [data_ "stat-grid" (bool "" "plain" (all ((== WTStat) . (.wType)) normalizedChildren)) | not (null normalizedChildren) && all isStatWidget normalizedChildren] <> gridStackAttrs normalizedChildren) $ forM_ normalizedChildren (\wChild -> widget_ (wChild{_isNested = Just True}))
-  WTTable -> wgtCard_ $ renderTable w
-  WTTopList -> wgtCard_ $ renderTable w
-  WTLogs -> wgtCard_ $ renderLogsWidget w
-  WTServiceMap -> wgtCard_ $ withCardFrame True w (ctaAction w) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
-  WTFlamegraph -> gridItem_ $ div_ [class_ "h-full "] $ div_ [class_ "p-3"] "Flamegraph widget coming soon"
-  _ -> gridItem_ $ div_ [class_ " w-full h-full group/wgt "] $ renderChart actions w
+widgetWith_ actions w'
+  -- A group's children ask for their own inputs; the group stays a group.
+  | w.wType /= WTGroup, Just (Awaiting missing) <- w.awaitingInput = wgtCard_ $ withCardFrame True w Nothing $ awaitingInput_ w missing
+  | otherwise = case w.wType of
+      WTAnomalies ->
+        wgtCard_ $ withCardFrame False w (w._projectId <&> \pid -> ("View all", (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] [])) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
+      -- rounded-3xl: its cards are rounded-2xl inside the grid's ~8px margin, so corners stay concentric.
+      WTGroup -> gridItem_ $ div_ [class_ "h-full flex flex-col border border-strokeWeak rounded-3xl surface-raised overflow-hidden group/wgt"] do
+        -- Header: auto height (no flex), group-header class for CSS targeting when collapsed
+        div_ [class_ $ "group-header py-2 px-4 flex items-center justify-between " <> gridStackHandleClassFor w] do
+          div_ [class_ "inline-flex gap-2 items-center group/h"] do
+            span_ [class_ "hidden group-hover/h:inline-flex cursor-move"] $ Utils.faSprite_ "grip-dots-vertical" "regular" "w-4 h-4"
+            whenJust w.icon \icon -> span_ [] $ Utils.faSprite_ icon "regular" "w-5 h-5"
+            span_ ([class_ "text-lg font-medium"] <> varTemplateAttr w.title) $ toHtml $ maybeToMonoid w.title
+            descIcon_ w.description ""
+          -- Collapse chevron: only for full-width groups. A hidden checkbox drives both the
+          -- nested grid's visibility and the chevron rotation purely in CSS.
+          when isFullWidth $ label_ [class_ "p-2 rounded hover:bg-fillWeak transition-colors cursor-pointer tap-target has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong", Aria.label_ "Toggle group"] do
+            uiToggle_ [class_ "sr-only peer wgt-collapse"]
+            Utils.faSprite_ "chevron-up" "regular" "w-5 h-5 transition-transform peer-checked:rotate-180"
+        -- Nested grid: flex-1 fills remaining space
+        div_ (class_ "grid-stack grid-stack-preloaded nested-grid flex-1 group-has-[.wgt-collapse:checked]/wgt:hidden" : [data_ "stat-grid" (bool "" "plain" (all ((== WTStat) . (.wType)) normalizedChildren)) | not (null normalizedChildren) && all isStatWidget normalizedChildren] <> gridStackAttrs normalizedChildren) $ forM_ normalizedChildren (\wChild -> widget_ (wChild{_isNested = Just True}))
+      WTTable -> wgtCard_ $ renderTable w
+      WTTopList -> wgtCard_ $ renderTable w
+      WTLogs -> wgtCard_ $ renderLogsWidget w
+      WTServiceMap -> wgtCard_ $ withCardFrame True w (ctaAction w) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
+      WTFlamegraph -> gridItem_ $ div_ [class_ "h-full "] $ div_ [class_ "p-3"] "Flamegraph widget coming soon"
+      _ -> gridItem_ $ div_ [class_ " w-full h-full group/wgt "] $ renderChart actions w
   where
     normalizedChildren = fold $ listToMaybe (normalizeWidgetLayouts [w']) >>= (.children)
     w = (w' & #children .~ (normalizedChildren <$ w'.children)) & #id %~ (<|> (slugify <$> w'.title)) & #unit %~ (<|> (queryDurationUnit =<< w'.query))
@@ -1413,6 +1433,59 @@ withCardFrame flexCol widget extraAction body = do
         body
 
 
+-- | What a widget shows while a picker its query needs is empty: which ones, and a way to them.
+-- Pickers change the URL and fire @update-query@ without re-rendering the page, so the panel asks
+-- the widget endpoint again then and swaps in what it returns: the chart once all are set.
+--
+-- >>> let says w t = T.isInfixOf t . toStrict . renderText . awaitingInput_ (def :: Widget){wType = w} . fromList
+-- >>> says WTFunnel "Choose Step 1, Step 2 and Step 3 to draw this funnel" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
+-- True
+-- >>> says WTLogs "Choose Person to list these events" [("person", "Person")]
+-- True
+awaitingInput_ :: Widget -> NonEmpty (Text, Text) -> Html ()
+awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
+  div_
+    [ class_ "h-full flex items-center justify-center p-3"
+    , data_ "widget-state" "awaiting-input"
+    , hxGet_ $ widgetFetchUrl widget
+    , hxTrigger_ "update-query from:window"
+    , hxTarget_ $ idSelector bordered
+    , hxSelect_ $ idSelector bordered
+    , hxSwap_ "outerHTML"
+    , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
+    ]
+    $ emptyState_
+      def{icon = Just "sliders", size = ESCompact, action = ESCustom pickFirst}
+      ("Choose " <> joinAnd (toList $ snd <$> missing) <> " to " <> outcome)
+      "It runs once they're set, from the pickers above."
+  where
+    bordered = maybeToMonoid widget.id <> "_bordered"
+    joinAnd = \case
+      [] -> ""
+      [x] -> x
+      xs -> T.intercalate ", " (fromMaybe [] $ viaNonEmpty init xs) <> " and " <> fromMaybe "" (viaNonEmpty last xs)
+    outcome = case widget.wType of
+      WTFunnel -> "draw this funnel"
+      WTRetention -> "draw this retention grid"
+      WTSankey -> "draw these flows"
+      WTStat -> "show this number"
+      WTTable -> "fill this table"
+      WTTopList -> "fill this list"
+      WTLogs -> "list these events"
+      _ -> "draw this chart"
+    pickFirst =
+      button_
+        [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", term "_" [text|on click set el to first <.dash-variable:has([name=$firstKey]) .tagify__input/> then if el call el.focus() end|]]
+        $ toHtml ("Choose " <> firstTitle)
+
+
+-- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
+newtype Awaiting = Awaiting (NonEmpty (Text, Text))
+  deriving stock (Generic, Show, THS.Lift)
+  deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
+  deriving (FromHttpApiData) via JSONHttpApiData Awaiting
+
+
 -- | A template's card link, with its project placeholder resolved. Widget JSON comes from
 -- request params and stored dashboards, so the link is held to 'safeHref' too.
 --
@@ -1731,6 +1804,11 @@ renderChart actions widget = do
                       span_ [data_ countAttr "", class_ "tabular-nums text-textWeak"] ""
               item "all" "All requests" "cell-count" ""
               item "errors" "Errors only" "cell-errors" "text-textError"
+            -- A funnel step or flow node offers its events and the same path in the other view.
+            whenJust (lookup widget.wType ([(WTFunnel, "Where people went next"), (WTSankey, "Funnel from here")] :: [(WidgetType, Text)])) \other ->
+              div_ [id_ $ chartId <> "_path_menu", term "popover" "auto", role_ "menu", Aria.label_ "Explore this step", class_ "m-0 w-52 origin-top-left rounded-lg border border-strokeWeak bg-bgRaised p-1 text-xs text-textStrong shadow-lg transition-[opacity,scale,display,overlay] transition-discrete duration-150 ease-(--ease-out-quint) starting:open:scale-95 starting:open:opacity-0"]
+                $ forM_ ([("events", "Open events"), ("other", other)] :: [(Text, Text)]) \(action, label) ->
+                  button_ [type_ "button", role_ "menuitem", data_ "path-action" action, class_ "flex w-full cursor-pointer items-center rounded px-2 py-1.5 text-left hover:bg-fillWeak active:bg-fillHover focus-visible:bg-fillWeak"] $ toHtml label
             -- A stat tile's value already says "0"; the two-line overlay only clips inside it.
             unless isStat
               $ div_
@@ -1809,7 +1887,7 @@ unitValueExprJS unitWord unitM
 
 -- | Widgets that plot groups against each other rather than against time.
 categoricalWidget :: WidgetType -> Bool
-categoricalWidget = (`elem` [WTDistribution, WTPieChart, WTTopList, WTTreeMap, WTFunnel, WTGeomap])
+categoricalWidget = (`elem` [WTDistribution, WTPieChart, WTTopList, WTTreeMap, WTFunnel, WTGeomap, WTRetention, WTSankey])
 
 
 -- Function to convert Widget to ECharts options
@@ -2042,6 +2120,9 @@ mapWidgetTypeToChartType WTServiceMap = "graph" -- ECharts force-directed graph
 mapWidgetTypeToChartType WTHeatmap = "heatmap" -- ECharts heatmap
 mapWidgetTypeToChartType WTGeomap = "map" -- ECharts choropleth over static/public/assets/deps/world-110m.json
 mapWidgetTypeToChartType WTDayBars = "daybars" -- web-components/src/day-bars.ts
+mapWidgetTypeToChartType WTFunnel = "funnel" -- web-components/src/analytics.ts, as the next two
+mapWidgetTypeToChartType WTRetention = "retention"
+mapWidgetTypeToChartType WTSankey = "sankey"
 mapWidgetTypeToChartType _ = "bar"
 
 

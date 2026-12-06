@@ -293,6 +293,10 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , dashboardViewsGet :: mode :- "p" :> ProjectId :> "dashboards" :> Capture "dashboard_id" (UUIDId "dashboard") :> "views" :> AllQueryParams :> Get '[HTML] (RespHeaders (Opaque "Dashboards.SavedViews"))
   , rumRedirect :: mode :- "p" :> ProjectId :> "rum" :> CaptureAll "view" Text :> AllQueryParams :> LocationRedirect NoContent
   , llmDashboardRedirect :: mode :- "p" :> ProjectId :> "llm" :> "dashboard" :> AllQueryParams :> LocationRedirect NoContent
+  , productRedirect :: mode :- "p" :> ProjectId :> "product" :> AllQueryParams :> LocationRedirect NoContent
+  , cohortsGet :: mode :- "p" :> ProjectId :> "cohorts" :> Get '[HTML] (RespHeaders (Opaque "Cohorts.CohortsGet"))
+  , cohortsPost :: mode :- "p" :> ProjectId :> "cohorts" :> ReqBody '[FormUrlEncoded] (Opaque "Cohorts.CohortForm") :> Action 'POST (Opaque "Cohorts.CohortRejection") (Opaque "Uptime.Redirected")
+  , cohortDelete :: mode :- "p" :> ProjectId :> "cohorts" :> Capture "cohort_id" UUID.UUID :> "delete" :> Unrefusable 'POST (Opaque "Uptime.Redirected")
   , uptimeDashboardRedirect :: mode :- "p" :> ProjectId :> "uptime" :> "dashboard" :> AllQueryParams :> LocationRedirect NoContent
   , dashboardNewGet :: mode :- "p" :> ProjectId :> "dashboards" :> "new" :> Get '[HTML] (RespHeaders (Opaque "Dashboards.DashboardNew"))
   , dashboardsGet :: mode :- "p" :> ProjectId :> "dashboards" :> Capture "dashboard_id" (UUIDId "dashboard") :> QPT "file" :> QPT "from" :> QPT "to" :> QPT "since" :> HXRequest :> AllQueryParams :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "Dashboards.DashboardGet")))

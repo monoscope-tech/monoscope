@@ -46,6 +46,7 @@ import Pages.Bots.Utils qualified as BotUtils
 import Pages.Bots.Whatsapp qualified as Whatsapp
 import Pages.Charts.Charts qualified as Charts
 import Pages.CodeContext qualified as PageCodeContext
+import Pages.Cohorts qualified as Cohorts
 import Pages.CommandPalette qualified as CommandPalette
 import Pages.Containers qualified as Containers
 import Pages.Dashboards qualified as Dashboards
@@ -372,6 +373,10 @@ cookieProtectedServer projectTools runNow =
     , endpointDetailsRedirect = Dashboards.entrypointRedirectGetH "endpoint-stats.yaml"
     , rumRedirect = Dashboards.rumRedirectH
     , llmDashboardRedirect = Dashboards.entrypointRedirectGetH "llm-observability.yaml"
+    , productRedirect = Dashboards.entrypointRedirectGetH "product-analytics.yaml"
+    , cohortsGet = Cohorts.cohortsGetH
+    , cohortsPost = Cohorts.cohortPostH
+    , cohortDelete = Cohorts.cohortDeleteH
     , uptimeDashboardRedirect = Dashboards.entrypointRedirectGetH "uptime.yaml"
     , dashboardViewPost = Dashboards.dashboardViewPostH
     , dashboardViewDelete = Dashboards.dashboardViewDeleteH
@@ -893,11 +898,13 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
       widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query])
       isEager = widgetWithPid.eager == Just True || widgetWithPid.wType `elem` [Widget.WTTable, Widget.WTTopList, Widget.WTStat, Widget.WTAnomalies]
   processedWidget <-
-    if isEager
-      then Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
-      else
-        Dashboards.widgetMetrics pid (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
-          <&> \m -> widgetWithPid & #dataset ?~ Widget.toWidgetDataset m
+    if
+      -- A widget asking for pickers re-asks on each change; it runs once the last one is set.
+      | Just still <- Dashboards.stillAwaiting allParams =<< widget.awaitingInput -> pure $ widgetWithPid & #awaitingInput ?~ still
+      | isEager -> Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams (widgetWithPid & #awaitingInput .~ Nothing)
+      | otherwise ->
+          Dashboards.widgetMetrics pid (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
+            <&> \m -> widgetWithPid & #awaitingInput .~ Nothing & #dataset ?~ Widget.toWidgetDataset m
   addRespHeaders processedWidget
 
 
@@ -1320,6 +1327,9 @@ type instance Opaque1 "Table.Table" = Table.Table
 type instance Opaque1 "Table.TableResponse" = Table.TableResponse
 type instance Opaque1 "Table.TableRows" = Table.TableRows
 type instance Opaque "Uptime.Redirected" = Uptime.Redirected
+type instance Opaque "Cohorts.CohortsGet" = Cohorts.CohortsGet
+type instance Opaque "Cohorts.CohortForm" = Cohorts.CohortForm
+type instance Opaque "Cohorts.CohortRejection" = Cohorts.CohortRejection
 type instance Opaque "Uptime.CronEditForm" = Uptime.CronEditForm
 type instance Opaque "Uptime.CronForm" = Uptime.CronForm
 type instance Opaque "Uptime.CronList" = Uptime.CronList

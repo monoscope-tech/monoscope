@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pages.Bots.Utils (BotEmoji (..), BotType (..), BotReply (..), botReplyPayload, BotResponse (..), Channel (..), authHeader, contentTypeHeader, dcContainer, dcText, dcGallery, dcLinkButton, processAIQuery, processAIQueryWithTools, processAIQueryWithMode, buildIssuePrompt, verifyWidgetSignature, BotErrorType (..), formatBotError, botEmoji, runBotQueryWithTools, slackResponse, withBotThread, withDashboardTemplate, parseInstallState, installedResponse) where
+module Pages.Bots.Utils (BotEmoji (..), BotType (..), BotReply (..), botReplyPayload, BotResponse (..), Channel (..), authHeader, contentTypeHeader, dcContainer, dcText, dcGallery, dcLinkButton, processAIQuery, processAIQueryWithTools, processAIQueryWithMode, buildIssuePrompt, verifyWidgetSignature, BotErrorType (..), formatBotError, queryTableReply, botEmoji, runBotQueryWithTools, slackResponse, withBotThread, withDashboardTemplate, parseInstallState, installedResponse) where
 
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
@@ -26,6 +26,7 @@ import Effectful.Log (Log)
 import Effectful.Reader.Static (Reader)
 import Effectful.Time qualified as Time
 import Lucid hiding (for_)
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Integrations (Channel (..))
 import Models.Apis.Issues qualified as Issues
@@ -52,13 +53,14 @@ import Pkg.SchemaLearning (FacetData (..), FacetSummary (..), FacetValue (..))
 import Relude hiding (Reader, ask)
 import Servant.API (Header)
 import Servant.API.ResponseHeaders (Headers, addHeader)
+import Servant.Links (AsLink)
 import Servant.Server (ServerError, err503)
 import System.Config (AuthContext (..), EnvConfig (..), withDemoSlotEff)
 import System.Logging qualified as Log
 import System.Tracing (Tracing)
 import System.Types (DB, ProjectToolCtx)
 import UnliftIO.Exception (onException, throwIO)
-import Utils (constEqText, faSprite_, fmtInt, formatUTC, hostPath, prettyPrintCount, toUriStr)
+import Utils (constEqText, faSprite_, fmtInt, formatUTC, hostPath, prettyPrintCount, sanitizeBackendError, toUriStr)
 import Web.Links (CookieProtectedRoutes (..), LogExplorerRoutes' (..), ProjectsRoutes' (..), logExplorerLinks, urls)
 
 
@@ -80,7 +82,7 @@ botEmoji = \case
   EmojiTable -> "📋"
 
 
-data BotErrorType = QueryParseError Text | NoDataError | ServiceError
+data BotErrorType = QueryParseError Text | QueryFailed Text | NoDataError | ServiceError
   deriving (Eq, Show)
 
 
@@ -92,6 +94,7 @@ formatBotError target err = case target of
   where
     msg = case err of
       QueryParseError snippet -> botEmoji EmojiWarning <> " Couldn't parse query\n`" <> T.take 50 snippet <> "`\nTry: 'show errors in last hour'"
+      QueryFailed reason -> botEmoji EmojiWarning <> " " <> reason
       NoDataError -> botEmoji EmojiSearch <> " No data found for your query\nTry expanding the time range or adjusting filters."
       ServiceError -> botEmoji EmojiError <> " Something went wrong\nPlease try again in a moment."
 
@@ -491,7 +494,6 @@ runBotQueryWithTools projectTools invocationMode target deliver envCfg access pi
       >>= either (\err -> send (ReplyText $ formatBotError target ServiceError) $> Left err) (\response -> dispatchAIResponse threadM response $> Right ())
   where
     send reply = AI.requireAgentAccess access pid >> deliver reply
-    explore links viz q = links.logExplorerGet (Just q) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing viz Nothing Nothing Nothing
 
     -- Slack's markdown block renders the model's markdown natively, pipe tables
     -- included, so the answer needs no conversion to mrkdwn.
@@ -518,15 +520,7 @@ runBotQueryWithTools projectTools invocationMode target deliver envCfg access pi
       let (fromTimeM, toTimeM, _) = TP.parseTimeRange now $ fromMaybe (TP.TimePicker Nothing Nothing Nothing) resp.timeRange
           iso = fmap (toText . iso8601Show)
           renderWidget widget
-            | (queryM, Charts.DTText) <- Widget.chartQuery widget = do
-                let query = fromMaybe "" queryM
-                case parseQueryToAST query of
-                  Left _ -> send $ ReplyText $ formatBotError target (QueryParseError query)
-                  Right query' ->
-                    withDemoSlotEff pid (LogQueries.selectLogTable pid query' query Nothing (fromTimeM, toTimeM) [] Nothing Nothing Nothing Nothing)
-                      >>= send
-                      . ReplyText
-                      . tableReply query
+            | (queryM, Charts.DTText) <- Widget.chartQuery widget = send . ReplyText =<< withDemoSlotEff pid (queryTableReply target envCfg.hostUrl pid (fromTimeM, toTimeM) (fromMaybe "" queryM))
             | otherwise = do
                 let query = fromMaybe "" widget.query
                     chartType = Widget.mapWidgetTypeToChartType widget.wType
@@ -583,26 +577,42 @@ runBotQueryWithTools projectTools invocationMode target deliver envCfg access pi
           whenJust explanation sendText
           traverse_ renderWidget $ take 10 widgets
 
-    tableReply query = \case
-      Left _ -> formatBotError target (QueryParseError query)
-      Right (_, _, 0) -> formatBotError target NoDataError
-      Right (requestVecs, colNames, resultCount) ->
-        let rows = V.toList (V.take 15 requestVecs)
-            shownCount = length rows
-            cells = map (map $ T.take 60 . unwords . words) $ colNames : map (map CLIFormat.valToText . V.toList) rows
-            tableData = "```\n" <> inertCode (T.take 1200 (unlines $ map (CLIFormat.formatRow $ CLIFormat.colWidths cells) cells)) <> "\n```"
-            url' = hostPath envCfg.hostUrl $ explore (urls.logExplorer pid) Nothing query
-            moreText = if resultCount > shownCount then "\n_" <> show (resultCount - shownCount) <> " more results in Log Explorer_" else ""
-            content = botEmoji EmojiTable <> " **Query Results** (showing " <> fmtInt shownCount <> " of " <> fmtInt resultCount <> " rows)\n" <> codeSpan query <> "\n" <> tableData <> moreText <> "\n"
-         in case target of
-              Discord -> AE.object ["content" AE..= (content <> "\n[View in Log Explorer →](" <> url' <> ")")]
-              WhatsApp -> AE.object ["body" AE..= (content <> "\n" <> url')]
-              Slack ->
-                slackResponse
-                  [ slackContext ["*" <> prettyPrintCount shownCount <> "* of *" <> prettyPrintCount resultCount <> "* rows  ·  " <> codeSpan query]
-                  , AE.object ["type" AE..= ("table" :: Text), "rows" AE..= map (map (\cell -> AE.object ["type" AE..= ("raw_text" :: Text), "text" AE..= bool cell "—" (T.null cell)]) . take 10) cells]
-                  , slackActions [linkButton "view-log-explorer" "Open in Log Explorer" url']
-                  ]
+
+-- | A bot's reply to a table widget's query: its rows, or why there are none.
+queryTableReply :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Time.Time :> es, Tracing :> es) => BotType -> Text -> Projects.ProjectId -> (Maybe UTCTime, Maybe UTCTime) -> Text -> Eff es AE.Value
+queryTableReply target hostUrl pid range query = do
+  now <- Time.currentTime
+  result <- case parseQueryToAST query of
+    Left _ -> pure $ Left (QueryParseError query)
+    -- Cohorts resolve here so their errors reach the user verbatim; 'selectLogTable''s carry raw SQL.
+    Right ast ->
+      Cohorts.resolve pid now ast >>= \case
+        Left err -> pure $ Left (QueryFailed err)
+        Right resolved -> first (QueryFailed . sanitizeBackendError) <$> LogQueries.selectLogTable pid resolved query Nothing range [] Nothing Nothing Nothing Nothing
+  pure $ case result of
+    Left err -> formatBotError target err
+    Right (_, _, 0) -> formatBotError target NoDataError
+    Right (requestVecs, colNames, resultCount) ->
+      let rows = V.toList (V.take 15 requestVecs)
+          shownCount = length rows
+          cells = map (map $ T.take 60 . unwords . words) $ colNames : map (map CLIFormat.valToText . V.toList) rows
+          tableData = "```\n" <> inertCode (T.take 1200 (unlines $ map (CLIFormat.formatRow $ CLIFormat.colWidths cells) cells)) <> "\n```"
+          url' = hostPath hostUrl $ explore (urls.logExplorer pid) Nothing query
+          moreText = if resultCount > shownCount then "\n_" <> show (resultCount - shownCount) <> " more results in Log Explorer_" else ""
+          content = botEmoji EmojiTable <> " **Query Results** (showing " <> fmtInt shownCount <> " of " <> fmtInt resultCount <> " rows)\n" <> codeSpan query <> "\n" <> tableData <> moreText <> "\n"
+       in case target of
+            Discord -> AE.object ["content" AE..= (content <> "\n[View in Log Explorer →](" <> url' <> ")")]
+            WhatsApp -> AE.object ["body" AE..= (content <> "\n" <> url')]
+            Slack ->
+              slackResponse
+                [ slackContext ["*" <> prettyPrintCount shownCount <> "* of *" <> prettyPrintCount resultCount <> "* rows  ·  " <> codeSpan query]
+                , AE.object ["type" AE..= ("table" :: Text), "rows" AE..= map (map (\cell -> AE.object ["type" AE..= ("raw_text" :: Text), "text" AE..= bool cell "—" (T.null cell)]) . take 10) cells]
+                , slackActions [linkButton "view-log-explorer" "Open in Log Explorer" url']
+                ]
+
+
+explore :: LogExplorerRoutes' (AsLink Text) -> Maybe Text -> Text -> Text
+explore links viz q = links.logExplorerGet (Just q) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing viz Nothing Nothing Nothing
 
 
 -- | Resolve a bot thread's conversation, backfilling it from the platform's own

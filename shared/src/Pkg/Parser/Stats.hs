@@ -7,6 +7,11 @@ module Pkg.Parser.Stats (
   ArithOp (..),
   ScalarExpr (..),
   Section (..),
+  Analysis (..),
+  FunnelSpec (..),
+  RetentionSpec (..),
+  PathsSpec (..),
+  Timespan,
   rowFiltersOnly,
   SummarizeByClause (..),
   ByClauseItem (..),
@@ -54,6 +59,7 @@ module Pkg.Parser.Stats (
   subjectExprToSQL,
   rewriteSectionsForSource,
   collectSubjects,
+  traverseAst,
   parseQueryDiagnosed,
   QueryError (..),
   queryErrorText,
@@ -68,6 +74,7 @@ module Pkg.Parser.Stats (
 
 import Control.Lens (Traversal', allOf, foldMapOf, notNullOf, over, set, view)
 import Control.Monad.Combinators.Expr (Operator (..), makeExprParser)
+import Control.Monad.Combinators.NonEmpty qualified as NE
 import Data.Aeson qualified as AE
 import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.Generics.Product (typed)
@@ -77,6 +84,7 @@ import Data.Text qualified as T
 import Data.Text.Builder.Linear (fromText, runBuilder)
 import Data.Text.Display (Display, display, displayBuilder, displayPrec)
 import Pkg.Deriving (WrappedEnumSC (..))
+import Pkg.Duration qualified as Duration
 import Pkg.Parser.Expr (CmpOp (..), Expr (..), FieldKey (..), Parser, Subject (..), ToQueryText (..), Values (..), arrayColumns, defaultBinWidth, flattenedMetricsAttributes, knownFieldRoot, kqlTimespanToTimeBucket, metricsFieldUniverse, otelFieldUniverse, pExpr, pSubject, pValues, searchExpr, suggestFieldRoot, unsupportedTimespan)
 import Relude hiding (GT, LT, Last, Sum, many, some)
 import Text.Megaparsec
@@ -545,7 +553,7 @@ data Sources = SSpans | SMetrics
 -- >>> map (fmap (fmap display . (\case [Search (Cmp _ s _)] -> Just s; _ -> Nothing)) . metrics) ["attributes.db.namespace == \"x\"", "attributes.db.system.name == \"x\"", "resource.host.name == \"x\""]
 -- [Right (Just "variant_to_json(attributes)->'db'->>'namespace'"),Right (Just "attributes___db___system___name"),Right (Just "resource___host___name")]
 rewriteSectionsForSource :: Maybe Sources -> [Section] -> [Section]
-rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) arrays
+rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) (const pass) arrays
   where
     arrays = \case
       Cmp Eq (Subject _ col [ArrayWildcard ""]) (Str v) | S.member col arrayColumns -> ArrayHas col v
@@ -560,13 +568,13 @@ rewriteSectionsForSource src = runIdentity . traverseAst (Identity . subject) ar
       Nothing -> id
 
 
--- | Effectful walk over every Subject reachable from a Section list, with a pure bottom-up
--- Expr rewrite applied to each rebuilt predicate; 'rewriteSectionsForSource' (rewrite)
--- and 'collectSubjects' (gather) are both derived from this single traversal. Hand-rolled because generic-lens 'types' overflows
+-- | Effectful walk over every Subject reachable from a Section list, visiting each Values node
+-- with @visit@ and applying a pure bottom-up Expr rewrite to each rebuilt predicate;
+-- 'rewriteSectionsForSource' (rewrite) and 'collectSubjects' (gather) are both derived from this single traversal. Hand-rolled because generic-lens 'types' overflows
 -- GHC's reduction depth on this AST (Values/Expr mutual recursion). Any new
 -- Subject-bearing constructor needs its case added here.
-traverseAst :: forall m. Applicative m => (Subject -> m Subject) -> (Expr -> Expr) -> [Section] -> m [Section]
-traverseAst f g = traverse goSec
+traverseAst :: forall m. Applicative m => (Subject -> m Subject) -> (Values -> m ()) -> (Expr -> Expr) -> [Section] -> m [Section]
+traverseAst f visit g = traverse goSec
   where
     goSec = \case
       Search e -> Search <$> goE e
@@ -578,6 +586,11 @@ traverseAst f g = traverse goSec
       SortCommand fs -> SortCommand <$> traverse (\(SortField s d) -> flip SortField d <$> f s) fs
       s@TakeCommand{} -> pure s
       s@Source{} -> pure s
+      Analyze a ->
+        Analyze <$> case a of
+          Funnel x -> (\b ss sc bd -> Funnel x{by = b, steps = ss, scope = sc, breakdown = bd}) <$> traverse f x.by <*> traverse goE x.steps <*> traverse f x.scope <*> traverse f x.breakdown
+          Retention x -> (\b s0 r -> Retention x{by = b, start = s0, returning = r}) <$> traverse f x.by <*> goE x.start <*> goE x.returning
+          Paths x -> (\b n fr -> Paths x{by = b, node = n, from = fr}) <$> traverse f x.by <*> f x.node <*> traverse goE x.from
     sv :: (Subject -> Values -> a) -> Subject -> Values -> m a
     sv c s v = c <$> f s <*> goV v
     st :: (Subject -> t -> a) -> Subject -> t -> m a
@@ -595,11 +608,11 @@ traverseAst f g = traverse goSec
         e@ArrayHas{} -> pure e
         -- Its columns are checked like any subject; the node stays, since it renders its own SQL.
         FreeText t -> FreeText t <$ goE (searchExpr t)
-    goV = \case
+    goV x = (visit x *>) $ case x of
       Field s -> Field <$> f s
       List vs -> List <$> traverse goV vs
       ScalarFunc n args -> ScalarFunc n <$> traverse goV args
-      v -> pure v
+      _ -> pure x
     goSE (SubjectExpr s p) = flip SubjectExpr p <$> f s
     goScalar = \case
       SVal v -> SVal <$> goV v
@@ -648,7 +661,7 @@ traverseAst f g = traverse goSec
 -- >>> fmap collectSubjects (parseQueryToAST "name==\"a\" | summarize count(*) by kind")
 -- Right [Subject "name" "name" [],Subject "*" "*" [],Subject "kind" "kind" []]
 collectSubjects :: [Section] -> [Subject]
-collectSubjects = getConst . traverseAst (\s -> Const [s]) id
+collectSubjects = getConst . traverseAst (\s -> Const [s]) (const pass) id
 
 
 -- | Parse a numeric value (float or int) for percentile values
@@ -1056,6 +1069,18 @@ instance ToQueryText Section where
     "project " <> T.intercalate ", " [name <> " = " <> toQText expr | (name, expr) <- cols]
   toQText (SortCommand fields) = "sort by " <> T.intercalate ", " (map toQText fields)
   toQText (TakeCommand limit) = "take " <> show limit
+  toQText (Analyze a) = toQText a
+
+
+instance ToQueryText Analysis where
+  toQText = \case
+    Funnel f -> "funnel" <> by f.by <> " within " <> timespan f.within <> bool "" " strict" f.strict <> kw "scope" f.scope <> " steps (" <> T.intercalate ", " (toList $ toQText <$> f.steps) <> ")" <> kw "breakdown" f.breakdown
+    Retention r -> "retention" <> by r.by <> " start (" <> toQText r.start <> ") return (" <> toQText r.returning <> ") period " <> timespan r.period <> " count " <> show r.periods
+    Paths p -> "paths" <> by p.by <> " node " <> toQText p.node <> foldMap (\e -> " from (" <> toQText e <> ")") p.from <> " depth " <> show p.depth <> " top " <> show p.top
+    where
+      kw k = foldMap (((" " <> k <> " ") <>) . toQText)
+      by = kw "by"
+      timespan (n, u) = show n <> Duration.unitSuffix u
 
 
 -- | Sort direction; encodes to "asc"/"desc".
@@ -1082,6 +1107,35 @@ data Section
     -- it lowers to @HAVING@ — as a @WHERE@ it would run before the aggregation
     -- exists and reference a column the database has never heard of.
     HavingClause Expr
+  | -- | A product analysis over the filtered rows; it replaces any @summarize@.
+    Analyze Analysis
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | Product analytics counted per person: an explicit @by@, else the user, falling back to the session.
+data Analysis = Funnel FunnelSpec | Retention RetentionSpec | Paths PathsSpec
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+type Timespan = (Int, Duration.DurationUnit)
+
+
+-- | Ordered steps reached within @within@ of the first; @scope@ makes every step share a trace or session.
+data FunnelSpec = FunnelSpec {by :: Maybe Subject, within :: Timespan, strict :: Bool, scope :: Maybe Subject, steps :: NonEmpty Expr, breakdown :: Maybe Subject}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | Of the people who did @start@, how many did @returning@ in each later @period@, by cohort.
+data RetentionSpec = RetentionSpec {by :: Maybe Subject, start :: Expr, returning :: Expr, period :: Timespan, periods :: Int}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | The sequence of @node@ values each person moves through, from the first row matching @from@.
+data PathsSpec = PathsSpec {by :: Maybe Subject, node :: Subject, from :: Maybe Expr, depth :: Int, top :: Int}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -1102,6 +1156,7 @@ rowFiltersOnly = all \case
   SortCommand _ -> False
   TakeCommand _ -> False
   HavingClause _ -> False
+  Analyze _ -> False
 
 
 -- | Parse a bin function call like 'bin(timestamp, 60)' or 'bin_auto(timestamp)'
@@ -1319,6 +1374,36 @@ pAggArith =
     pNumericOnly = Num . toText <$> ((<>) <$> some digitChar <*> option "" (try ((:) <$> char '.' <*> some digitChar)))
 
 
+-- | @funnel@, @retention@ and @paths@: options in a fixed order, each optional unless shown bare.
+--
+-- >>> toQText <$> parse pAnalyzeSection "" "funnel by user.id within 2h strict steps (name == \"a\", name == \"b\")"
+-- Right "funnel by user.id within 2h strict steps (name == \"a\", name == \"b\")"
+-- >>> toQText <$> parse pAnalyzeSection "" "funnel steps (name == \"a\") breakdown country"
+-- Right "funnel within 1d steps (name == \"a\") breakdown country"
+-- >>> toQText <$> parse pAnalyzeSection "" "retention start (name == \"signup\") return (kind == \"server\")"
+-- Right "retention start (name == \"signup\") return (kind == \"server\") period 1w count 8"
+-- >>> toQText <$> parse pAnalyzeSection "" "paths by session.id node url.path from (url.path == \"/\") depth 3"
+-- Right "paths by session.id node url.path from (url.path == \"/\") depth 3 top 10"
+--
+-- Bounds the SQL relies on are rejected at parse time:
+--
+-- >>> map (isLeft . parse pAnalyzeSection "") ["paths node url.path depth 50", "retention start (a == 1) return (a == 1) count 0", "funnel within 3x steps (a == 1)", "funnel steps ()"]
+-- [True,True,True,True]
+pAnalyzeSection :: Parser Section
+pAnalyzeSection = Analyze <$> choice @[] [funnel, retention, paths]
+  where
+    word k = try (string k <* notFollowedBy (alphaNumChar <|> char '_')) <* space
+    opt k p = optional (word k *> p <* space)
+    by = opt "by" pSubject
+    parens = between (char '(' <* space) (space *> char ')' <* space)
+    bounded name lo hi d k = opt k L.decimal >>= \n -> let v = fromMaybe d n in v <$ unless (v >= lo && v <= hi) (fail $ toString name <> " must be between " <> show lo <> " and " <> show hi)
+    timespan d k = opt k (toText <$> some alphaNumChar) >>= maybe (pure d) \t -> maybe (fail $ "invalid timespan " <> toString t) pure (Duration.parseDuration Duration.CaseSensitive Duration.kqlUnits t)
+    funnel = word "funnel" *> fmap Funnel (FunnelSpec <$> by <*> timespan (1, Duration.Day) "within" <*> (isJust <$> optional (word "strict")) <*> opt "scope" pSubject <*> (word "steps" *> parens (NE.sepBy1 pExpr comma) >>= maxSteps) <*> opt "breakdown" pSubject)
+    maxSteps s = s <$ when (length s > 32) (fail "a funnel takes at most 32 steps")
+    retention = word "retention" *> fmap Retention (RetentionSpec <$> by <*> (word "start" *> parens pExpr) <*> (word "return" *> parens pExpr) <*> timespan (1, Duration.Week) "period" <*> bounded "count" 1 52 8 "count")
+    paths = word "paths" *> fmap Paths (PathsSpec <$> by <*> (word "node" *> pSubject <* space) <*> opt "from" (parens pExpr) <*> bounded "depth" 1 20 5 "depth" <*> bounded "top" 1 50 10 "top")
+
+
 -- | Parser for where clause section
 pWhereSection :: Parser Section
 pWhereSection = WhereClause <$> (string "where" *> space *> pExpr)
@@ -1333,12 +1418,13 @@ pSection =
       , pTakeSection
       , try pExtendSection
       , try pProjectSection
+      , pAnalyzeSection
       , try pWhereSection -- Try to parse 'where' clause first
       , try (Source <$> pSource) -- Try source before bare expressions
       , Search <$> (notFollowedBy reservedKeyword *> pExpr) -- Fall back to bare expression for backward compatibility
       ]
   where
-    reservedKeyword = choice @[] $ map (\k -> string k *> space) ["project", "extend", "summarize", "sort", "take", "where"]
+    reservedKeyword = choice @[] $ map (\k -> string k *> space) ["project", "extend", "summarize", "sort", "take", "where", "funnel", "retention", "paths"]
 
 
 -- find what source to use when processing a query. By default, the requests source is used
@@ -1489,6 +1575,7 @@ transformAST = reorderSections . combineWheres . markPostSummarizeFilters . fold
       ProjectCommand{} -> 6
       SortCommand{} -> 7
       TakeCommand{} -> 8
+      Analyze{} -> 4
 
 
 instance ToQueryText [Section] where
@@ -1727,6 +1814,7 @@ unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
       SortCommand{} -> Nothing
       TakeCommand{} -> Nothing
       Source{} -> Nothing
+      Analyze{} -> Nothing
     bare = \case
       Paren e -> bare e
       And a b -> bare a <> bare b

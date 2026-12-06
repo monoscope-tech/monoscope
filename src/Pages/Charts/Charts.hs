@@ -35,10 +35,12 @@ import Database.PostgreSQL.Simple.TypeInfo.Static (numeric, timestamptz, typoid)
 import Database.PostgreSQL.Simple.Types (Only (..), Query (Query), fromOnly)
 import Effectful (Eff, IOE, runEff, (:>))
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Labeled (runLabeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTimeNSec)
+import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Ids qualified as Projects
 import OpenTelemetry.Attributes qualified as OA
@@ -46,7 +48,7 @@ import Pages.Charts.Types (DataType (..), MetricsData (..), MetricsStats (..))
 import Pkg.Components.TimePicker qualified as Components
 import Pkg.DeriveUtils (DB, pgSpan)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
+import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), analysisShapes, applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
@@ -117,7 +119,8 @@ queryProjectMetrics dbSource (maybeToMonoid -> respDataType) pid queryM querySQL
   authCtx <- Effectful.Reader.Static.ask @AuthContext
   now <- Time.currentTime
   let ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM binDensityM queryM querySQLM allParams
-  case (parsed, sql) of
+  resolved <- liftIO $ resolveCohorts authCtx pid now parsed
+  case (resolved, sql) of
     (Left err, _) -> pure (emptyMetricsFor now fromD toD){error = Just err}
     (Right queryAST, Just template) -> do
       let tbl = display (fromMaybe SSpans source)
@@ -147,10 +150,14 @@ data ChartQuery = ChartQuery
   }
 
 
+resolveCohorts :: AuthContext -> Projects.ProjectId -> UTCTime -> Either Text [Section] -> IO (Either Text [Section])
+resolveCohorts ctx pid now = either (pure . Left) (runEff . runHasqlPool ctx.hasqlPool . runLabeled @"timefusion" (runHasqlPool ctx.hasqlTimefusionPool) . Cohorts.resolve pid now)
+
+
 -- | A grouped result names its columns, so a chart can label its categories and series.
 nameCategories :: SqlQueryCfg -> [Section] -> MetricsData -> MetricsData
 nameCategories cfg ast md
-  | resultShape ast `elem` [Categories, Row] = md{headers = V.fromList $ listToColNames (snd $ queryASTToComponents cfg ast).finalColumns}
+  | resultShape ast `elem` (Categories : Row : analysisShapes) = md{headers = V.fromList $ listToColNames (snd $ queryASTToComponents cfg ast).finalColumns}
   | otherwise = md
 
 
@@ -258,6 +265,7 @@ decoderFor requested queryAST = case (requested, resultShape queryAST) of
   (DTMetric, Events) -> DTText
   (DTMetric, Categories) -> DTText
   (DTMetric, Row) -> DTText
+  (_, s) | s `elem` analysisShapes -> DTText
   (r, _) -> r
 
 
@@ -726,51 +734,52 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
   pid <- requireProject pidM
   let requested = maybeToMonoid dataTypeM
       ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM densityM queryM querySQLM allParams
-      run emit = case parsed of
-        Left message -> pure $ Left message
-        Right ast -> do
-          let actual = if isJust sql then requested else decoderFor requested ast
-              convert = nameCategories cfg ast . convertTimestampsToMs . coerceBinnedScalar requested actual
-          let fetch cfg' ast' progress = do
-                let (_, parts) = queryASTToComponents cfg' ast'
-                    (start, end) = cfg'.dateRange
-                    key = QC.generateCacheKey pid source ast' cfg'
-                    fixed = QC.rewriteBinAutoToFixed key.binInterval ast'
-                    readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx pid dbSource
-                    runChunk chunkCfg = do
-                      let (_, chunkParts) = queryASTToComponents chunkCfg fixed
-                          (chunkFrom, chunkTo) = chunkCfg.dateRange
-                      result <- readMetrics Nothing (maybeToMonoid chunkParts.finalSummarizeQuery) chunkFrom chunkTo
+      run emit =
+        resolveCohorts authCtx pid now parsed >>= \case
+          Left message -> pure $ Left message
+          Right ast -> do
+            let actual = if isJust sql then requested else decoderFor requested ast
+                convert = nameCategories cfg ast . convertTimestampsToMs . coerceBinnedScalar requested actual
+            let fetch cfg' ast' progress = do
+                  let (_, parts) = queryASTToComponents cfg' ast'
+                      (start, end) = cfg'.dateRange
+                      key = QC.generateCacheKey pid source ast' cfg'
+                      fixed = QC.rewriteBinAutoToFixed key.binInterval ast'
+                      readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx pid dbSource
+                      runChunk chunkCfg = do
+                        let (_, chunkParts) = queryASTToComponents chunkCfg fixed
+                            (chunkFrom, chunkTo) = chunkCfg.dateRange
+                        result <- readMetrics Nothing (maybeToMonoid chunkParts.finalSummarizeQuery) chunkFrom chunkTo
+                        either throwIO pure result
+                  case (actual, chunkableChart ast', start, end) of
+                    (DTMetric, True, Just a, Just b) | QC.chunkIntervalSupported key.binInterval && b > addUTCTime 86400 a -> do
+                      result <-
+                        foldM
+                          ( \acc (lower, upper, endMode) -> do
+                              chunk <- runChunk cfg'{dateRange = (Just lower, Just upper), rangeEnd = endMode}
+                              let merged = (QC.mergeTimeseriesData acc chunk){from = acc.from, to = acc.to}
+                              liftIO $ forM_ progress ($ merged)
+                              pure merged
+                          )
+                          (emptyMetricsFor now start end)
+                          (QC.chartChunks key.binInterval (a, b))
+                      pure result{from = floor . utcTimeToPOSIXSeconds <$> Just a, to = floor . utcTimeToPOSIXSeconds <$> Just b}
+                    -- One aggregate query sends its rows in one burst once grouping finishes; framing
+                    -- that burst as partials only redraws the chart. The chunked path has real progress.
+                    _ -> do
+                      result <- readMetrics Nothing (maybeToMonoid parts.finalSummarizeQuery) start end
                       either throwIO pure result
-                case (actual, chunkableChart ast', start, end) of
-                  (DTMetric, True, Just a, Just b) | QC.chunkIntervalSupported key.binInterval && b > addUTCTime 86400 a -> do
-                    result <-
-                      foldM
-                        ( \acc (lower, upper, endMode) -> do
-                            chunk <- runChunk cfg'{dateRange = (Just lower, Just upper), rangeEnd = endMode}
-                            let merged = (QC.mergeTimeseriesData acc chunk){from = acc.from, to = acc.to}
-                            liftIO $ forM_ progress ($ merged)
-                            pure merged
-                        )
-                        (emptyMetricsFor now start end)
-                        (QC.chartChunks key.binInterval (a, b))
-                    pure result{from = floor . utcTimeToPOSIXSeconds <$> Just a, to = floor . utcTimeToPOSIXSeconds <$> Just b}
-                  -- One aggregate query sends its rows in one burst once grouping finishes; framing
-                  -- that burst as partials only redraws the chart. The chunked path has real progress.
-                  _ -> do
-                    result <- readMetrics Nothing (maybeToMonoid parts.finalSummarizeQuery) start end
-                    either throwIO pure result
-          result <- tryAny $ case sql of
-            Just template ->
-              runEff
-                $ runHasqlPool authCtx.hasqlPool
-                $ runRawQuery authCtx dbSource actual cfg ast query template mapping liveRange (Just $ emit . convert)
-            Nothing ->
-              runEff
-                $ Time.runTime
-                $ runHasqlPool authCtx.hasqlPool
-                $ queryMetricsWithCacheUsing fetch (Just $ emit . convert) actual pid source ast cfg query now liveRange
-          pure $ first (Utils.sanitizeBackendError . toText . displayException) $ convert <$> result
+            result <- tryAny $ case sql of
+              Just template ->
+                runEff
+                  $ runHasqlPool authCtx.hasqlPool
+                  $ runRawQuery authCtx dbSource actual cfg ast query template mapping liveRange (Just $ emit . convert)
+              Nothing ->
+                runEff
+                  $ Time.runTime
+                  $ runHasqlPool authCtx.hasqlPool
+                  $ queryMetricsWithCacheUsing fetch (Just $ emit . convert) actual pid source ast cfg query now liveRange
+            pure $ first (Utils.sanitizeBackendError . toText . displayException) $ convert <$> result
       frame kind value = AE.object ["type" AE..= (kind :: Text), "data" AE..= value]
       body = SourceT \consume -> do
         queue <- STM.newTBQueueIO 2

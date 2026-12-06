@@ -178,6 +178,9 @@ data Variable = Variable
   , options :: Maybe [[Text]]
   , value :: Maybe Text
   , dependsOn :: Maybe Text -- Variable this one depends on
+  , defaultSql :: Maybe SecuredSql
+  -- ^ The value when the URL lacks the variable (a cleared one stays empty): the first column of its first row, run after the variables
+  -- before it have theirs, so a step can default to what follows the step before.
   , sqlSig :: Maybe Text -- runtime: 'Widget.sqlSignature' of sql, so a viewer's option refresh may run it
   }
   deriving stock (Generic, Show, THS.Lift)
@@ -206,6 +209,9 @@ data Tab = Tab
   , icon :: Maybe Text
   , variables :: Maybe [Text]
   , requires :: Maybe Text -- Required variable name for tab to be active
+  , shownWhen :: Maybe Text
+  -- ^ A detail tab (one person, one endpoint): kept out of the strip until this variable is set,
+  -- then titled with the picked value's label instead of its name.
   , widgets :: [Widget.Widget]
   , link :: Maybe Text
   -- ^ A tab that leaves the dashboard for another page of the app (@{{project_id}}@ is filled in), so a
