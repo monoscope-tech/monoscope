@@ -1014,6 +1014,14 @@ spec = do
         >>= (`shouldBe` (["ack-junk", "ack-read"], []))
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
 
+    -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
+    -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
+    it "kafkaKeys_distinctPerBatch_resolveInOneQuery" \tr -> do
+      let keys = [T.justifyLeft 48 '0' ("kafkaDistinct" <> show i) | i <- [1 .. 200 :: Int]]
+          msg i = ("ack-distinct-" <> show i, encodeMessage $ createOtelLogAtTime "" [] frozenTime & LSF.resourceLogs .~ concatMap (\k -> createOtelLogAtTime k ["distinct"] frozenTime ^. LSF.resourceLogs) (take 50 $ drop (50 * i) keys))
+      (_, spans) <- withCapturedSpans \tp -> runTestBg frozenTime tr{trTracerProvider = tp} $ OtlpServer.processList (map msg [0 .. 3 :: Int]) logsAttrs
+      length [() | (_, h) <- spans, "hasql.session" `T.isPrefixOf` hotName h] `shouldSatisfy` (<= 2)
+
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])
       let props =
