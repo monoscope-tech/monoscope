@@ -94,6 +94,7 @@ import Pkg.DeriveUtils (AesonText (..), unAesonTextMaybe, unUUIDId)
 import Pkg.GenAI qualified as GenAI
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics (wireTypeErrorsRef)
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
@@ -117,14 +118,14 @@ import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
-import Servant (NoContent (..), err400, err404)
+import Servant (NoContent (..), ServerError (..), err400, err404, err503)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.IO.Unsafe (unsafePerformIO)
 import System.Logging qualified as Log
 import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
-import UnliftIO.Exception (handleJust, impureThrow, throwIO, tryAny)
+import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -1575,7 +1576,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
 
 runServer :: Logger -> AuthContext -> TracerProvider -> IO ()
 runServer appLogger appCtx tp =
-  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers otlpServerParams ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
+  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers (otlpServerParams appCtx.ingestBudget) ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
   where
     reportErrors = forever do
       threadDelay (60 * 1000000) -- 60 seconds
@@ -1684,18 +1685,21 @@ maxKeysPerRequest = 64
 -- as the gRPC handlers, for SDK exporters that speak http/protobuf
 -- (hs-opentelemetry's does) and self-hosted setups without a collector in
 -- front. The x-api-key HTTP header plays the role of gRPC metadata auth.
-httpTracesExport, httpLogsExport :: Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either Text BS.ByteString)
+httpTracesExport, httpLogsExport :: Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
 httpTracesExport = httpExport "ExportTraceServiceRequest" rejectTraces processTraceRequest (TSF.resourceSpans . traverse . PTF.resource . PRF.attributes)
 httpLogsExport = httpExport "ExportLogsServiceRequest" rejectLogs processLogsRequest (LSF.resourceLogs . traverse . PLF.resource . PRF.attributes)
 
 
 -- | The sender is recorded on every resource as the collector records it ('placeRecords').
-httpExport :: (Message req, Message res) => Text -> (req -> res) -> (Maybe Text -> req -> ATBackgroundCtx ()) -> ASetter' req [PC.KeyValue] -> Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either Text BS.ByteString)
-httpExport reqName reject process resourceAttrs appLogger appCtx tp keyM sender body = case decodeMessage body of
-  Left err -> pure $ Left ("invalid " <> reqName <> " protobuf: " <> toText err)
-  Right req' ->
-    let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
-     in Right . encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runBackground appLogger appCtx tp (process keyM req))
+httpExport :: (Message req, Message res) => Text -> (req -> res) -> (Maybe Text -> req -> ATBackgroundCtx ()) -> ASetter' req [PC.KeyValue] -> Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
+httpExport reqName reject process resourceAttrs appLogger appCtx tp keyM sender body =
+  bracket (IngestBudget.reserveDecode appCtx.ingestBudget (BS.length body)) (`when` IngestBudget.releaseDecode appCtx.ingestBudget (BS.length body)) \case
+    False -> Left err503{errBody = decodeBusy} <$ Metrics.bump Metrics.otlpDecodeBusyRejected [("transport", OA.toAttribute ("http" :: Text))]
+    True -> case decodeMessage body of
+      Left err -> pure $ Left err400{errBody = encodeUtf8 ("invalid " <> reqName <> " protobuf: " <> toText err)}
+      Right req' ->
+        let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
+         in Right . encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runBackground appLogger appCtx tp (process keyM req))
 
 
 -- | Shared body of the metadata-less Export handlers below: dispatch the signal's
@@ -1828,13 +1832,14 @@ maxOtlpBytes = 16 * 1024 * 1024
 
 
 -- | 'def' with every call capped at 'maxOtlpBytes': the bytes read off the stream, and what a
--- compressed message inflates to (lazily, so a decompression bomb stops at the cap). Either
--- cap fails grapesy's inbound side, which can then no longer answer, so the refusal is sent
--- here as a Trailers-Only RESOURCE_EXHAUSTED.
+-- compressed message inflates to (lazily, so a decompression bomb stops at the cap). The bytes
+-- read are also reserved from the decode budget ('IngestBudget.reserveDecode') until the call ends.
+-- Either cap, or a full budget, fails grapesy's inbound side, which can then no longer answer, so
+-- the refusal is sent here as a Trailers-Only RESOURCE_EXHAUSTED.
 
 {- HLINT ignore otlpServerParams "Avoid lambda" -}
-otlpServerParams :: ServerParams
-otlpServerParams =
+otlpServerParams :: IngestBudget.IngestBudget -> ServerParams
+otlpServerParams budget =
   defaults
     { serverCompression = Compr.chooseFirst (capInflate <$> Compr.allSupportedCompression)
     , -- A selector applied in a lambda: neither record dot nor (.) can carry the field's rank-2 type.
@@ -1842,21 +1847,30 @@ otlpServerParams =
     }
   where
     defaults = def @ServerParams
-    oversize = GrpcException{grpcError = GrpcResourceExhausted, grpcErrorMessage = Just "OTLP export exceeds the 16 MiB limit", grpcErrorMetadata = [], grpcErrorDetails = Nothing}
+    exhausted msg = GrpcException{grpcError = GrpcResourceExhausted, grpcErrorMessage = Just msg, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
+    oversize = exhausted "OTLP export exceeds the 16 MiB limit"
     capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
-    isOversize e = any ((== Just GrpcResourceExhausted) . fmap (.grpcError) . fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    refusal e = find ((== GrpcResourceExhausted) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0
+      reserved <- newIORef 0
       let body = do
             chunk@(bytes, _) <- inpObjBody o
             n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
-            chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
-      handleJust (guard . isOversize) (const refuse) $ h unmask (Request o{inpObjBody = body}) respond
+            when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
+            ifM (IngestBudget.reserveDecode budget (BS.length bytes)) (modifyIORef' reserved (+ BS.length bytes)) (throwIO $ exhausted decodeBusy)
+            pure chunk
+      handleJust refusal refuse (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef reserved)
       where
-        refuse = do
-          Metrics.bump Metrics.otlpOversizeRejected [("transport", OA.toAttribute ("grpc" :: Text))]
-          void $ tryAny $ respond $ responseNoBody status200 [("content-type", "application/grpc"), ("grpc-status", "8"), ("grpc-message", "OTLP export exceeds the 16 MiB limit")]
+        refuse e = do
+          let msg = fromMaybe "" e.grpcErrorMessage
+          Metrics.bump (bool Metrics.otlpOversizeRejected Metrics.otlpDecodeBusyRejected (msg == decodeBusy)) [("transport", OA.toAttribute ("grpc" :: Text))]
+          void $ tryAny $ respond $ responseNoBody status200 [("content-type", "application/grpc"), ("grpc-status", "8"), ("grpc-message", encodeUtf8 msg)]
+
+
+decodeBusy :: IsString s => s
+decodeBusy = "OTLP ingest is decoding too many exports at once; retry"
 
 
 -- | Run a background task for gRPC handlers, catching exceptions to prevent server crash.

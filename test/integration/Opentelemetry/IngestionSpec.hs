@@ -70,6 +70,7 @@ import Pages.Telemetry qualified as TelemetryPage
 import Pkg.DeriveUtils (AesonText (..), mkHasqlPool, rawSql)
 import Pkg.Drain qualified as Drain
 import Pkg.ExtractionWorker qualified as ExtractionWorker
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.Queue qualified as Queue
 import Pkg.TestUtils
@@ -87,6 +88,7 @@ import Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as PRF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude.Unsafe qualified as Unsafe
+import Servant (ServerError (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.IO qualified as IO
@@ -277,6 +279,13 @@ spec = do
         -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
         traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
           `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
+        -- otlpDecode_preAuthBytes_areBounded: past the decode budget a call is refused, not decoded, and
+        -- every call hands back what it reserved.
+        let budget = tr.trATCtx.ingestBudget
+            holdingAll :: (Bool -> IO a) -> IO a
+            holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
+        (first (.grpcError) <$> holdingAll \_ -> try @_ @GrpcException (export (Compr.none, logOf 1))) `shouldReturn` Left GrpcResourceExhausted
+        eventually (holdingAll pure) id `shouldReturn` True
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
@@ -298,7 +307,7 @@ spec = do
       otherKey <- createTestAPIKey tr other "header-key"
       let sendBoth header logs traces =
             for_ [OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider header Nothing (encodeMessage logs), OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider header Nothing (encodeMessage traces)] \export ->
-              export `shouldReturn` (Right "" :: Either Text ByteString)
+              export `shouldReturn` (Right "" :: Either ServerError ByteString)
           assertRows project service expected = do
             result <- queryLogs tr project (Just $ "resource.service.name == \"" <> service <> "\"")
             result.error `shouldBe` Nothing
@@ -332,7 +341,7 @@ spec = do
       assertRows other siblingService 0
       let dualService = "dual-auth-log"
           dualRequest = createOtelLogAtTime key ["Dual auth log"] frozenTime & LSF.resourceLogs . traverse . PLF.resource .~ mkResource key [mkAttr "service.name" dualService]
-      OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just otherKey) Nothing (encodeMessage dualRequest) `shouldReturn` (Right "" :: Either Text ByteString)
+      OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just otherKey) Nothing (encodeMessage dualRequest) `shouldReturn` (Right "" :: Either ServerError ByteString)
       assertRows pid dualService 1
       assertRows other dualService 0
 
@@ -628,7 +637,7 @@ spec = do
       export "Pageview geo-otelweb" [] [sender]
       -- A browser exporting straight to /v1/traces is placed by the address it connected from.
       let direct = mkSpanRequest "c0ffee00c0ffee00c0ffee00c0ffee00" "c0ffee00c0ffee01" Nothing "geo-direct" [] Nothing [] (mkResource apiKey [mkAttr "user_agent.original" "Mozilla/5.0"]) frozenTime
-      OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider Nothing (Just "81.2.69.142") (encodeMessage direct) `shouldReturn` (Right "" :: Either Text ByteString)
+      OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider Nothing (Just "81.2.69.142") (encodeMessage direct) `shouldReturn` (Right "" :: Either ServerError ByteString)
       telemetryDbQuery
         tr
         [sql| SELECT name, attributes->'client'->>'address', attributes___geo___country___iso_code, attributes->'geo'->'locality'->>'name', resource -> 'monoscope' IS NOT NULL
@@ -1021,6 +1030,16 @@ spec = do
           msg i = ("ack-distinct-" <> show i, encodeMessage $ createOtelLogAtTime "" [] frozenTime & LSF.resourceLogs .~ concatMap (\k -> createOtelLogAtTime k ["distinct"] frozenTime ^. LSF.resourceLogs) (take 50 $ drop (50 * i) keys))
       (_, spans) <- withCapturedSpans \tp -> runTestBg frozenTime tr{trTracerProvider = tp} $ OtlpServer.processList (map msg [0 .. 3 :: Int]) logsAttrs
       length [() | (_, h) <- spans, "hasql.session" `T.isPrefixOf` hotName h] `shouldSatisfy` (<= 2)
+
+    -- otlpDecode_preAuthBytes_areBounded: direct exports were decoded before their key was checked, with
+    -- no bound on the bytes decoding at once; a body of empty spans decodes to ~100x its size.
+    it "otlpDecode_preAuthBytes_areBounded" \tr -> do
+      key <- createTestAPIKey tr testPid "otlp-decode-budget"
+      let budget = tr.trATCtx.ingestBudget
+          export = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
+      busy <- bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (\ok -> when ok $ IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit) (const export)
+      either (Just . errHTTPCode) (const Nothing) busy `shouldBe` Just 503
+      export >>= (`shouldSatisfy` isRight)
 
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])

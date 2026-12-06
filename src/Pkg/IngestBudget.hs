@@ -1,6 +1,7 @@
-module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, Tally (..), hardCap, room, rates, pace, keeps) where
+module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, reserveDecode, releaseDecode, Tally (..), hardCap, room, rates, pace, keeps) where
 
 import Control.Concurrent.QSemN qualified as Q
+import Control.Concurrent.STM (stateTVar)
 import Data.Default (Default)
 import Data.Digest.XXHash (xxHash)
 import Data.Fixed (mod')
@@ -10,10 +11,12 @@ import UnliftIO (MonadUnliftIO)
 import UnliftIO.Exception (bracket_)
 
 
--- | Shared by all Kafka consumers in an application context. Queue backpressure
--- bounds raw records; this bounds the raw bytes being expanded into decoded
--- telemetry and database parameters at the same time.
-newtype IngestBudget = IngestBudget Q.QSemN
+-- | Shared by every ingest path in an application context: it bounds the raw bytes being expanded
+-- into decoded telemetry at the same time. Kafka consumers wait for their share ('withIngestBytes');
+-- direct OTLP exports, decoded before their key is checked, are refused past a second, separate
+-- 'ingestByteLimit' ('reserveDecode') for the exporter to retry, since protobuf inflates a run of
+-- empty repeated messages ~100x.
+data IngestBudget = IngestBudget Q.QSemN (TVar Int)
 
 
 ingestByteLimit :: Int
@@ -21,16 +24,25 @@ ingestByteLimit = 64 * 1024 * 1024
 
 
 newIngestBudget :: IO IngestBudget
-newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit
+newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit <*> newTVarIO ingestByteLimit
 
 
 -- | QSemN serves waiters in FIFO order. A record larger than the budget reserves
 -- the whole budget and runs alone: rejecting or waiting for impossible capacity
 -- would strand a valid Kafka record. Cancellation releases acquired capacity.
 withIngestBytes :: MonadUnliftIO m => IngestBudget -> Natural -> m a -> m a
-withIngestBytes (IngestBudget sem) bytes =
+withIngestBytes (IngestBudget sem _) bytes =
   let reservation = fromIntegral $ min (fromIntegral ingestByteLimit) (max 1 bytes)
    in bracket_ (liftIO $ Q.waitQSemN sem reservation) (liftIO $ Q.signalQSemN sem reservation)
+
+
+-- | Reserve @n@ more bytes of the direct exports' decode budget, or nothing when they don't fit.
+reserveDecode :: IngestBudget -> Int -> IO Bool
+reserveDecode (IngestBudget _ free) n = atomically $ stateTVar free \f -> if n <= f then (True, f - n) else (False, f)
+
+
+releaseDecode :: IngestBudget -> Int -> IO ()
+releaseDecode (IngestBudget _ free) n = atomically $ modifyTVar' free (+ n)
 
 
 -- Free-tier sampling: spread a capped project's daily event budget across the UTC day
