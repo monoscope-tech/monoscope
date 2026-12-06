@@ -1027,6 +1027,37 @@ spec = do
         >>= (`shouldBe` (["ack-junk", "ack-read"], []))
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
 
+    -- tfInsert_oneTenantsPoisonRow_failsCoTenants: a chunk is one TimeFusion insert, so one row TF rejects
+    -- (JSON nested past its depth limit, a number past a double) sent every tenant's rows to the DLQ.
+    it "tfInsert_oneTenantsPoisonRow_failsCoTenants" \tr -> do
+      (innocent, attacker) <- (,) <$> createTestProject tr "tf-poison-innocent" <*> createTestProject tr "tf-poison-attacker"
+      (goodKey, badKey) <- (,) <$> createTestAPIKey tr innocent "tf-poison-innocent" <*> createTestAPIKey tr attacker "tf-poison-attacker"
+      let deep :: PC.AnyValue
+          deep = foldl' (&) (defMessage & PCF.stringValue .~ "deep") (replicate 130 \v -> defMessage & PCF.arrayValue . PCF.values .~ one v)
+          poison = createOtelLogAtTime badKey ["poison"] frozenTime & (LSF.resourceLogs . traverse . PLF.scopeLogs . traverse . PLF.logRecords . traverse %~ (PLF.body .~ deep) . (PLF.attributes .~ [mkAttr "payload" "{\"x\":1e400}"]))
+      runTestBg frozenTime tr (OtlpServer.processList [validLogMsg goodKey "ack-innocent", ("ack-poison", encodeMessage poison)] logsAttrs)
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . fst)
+        >>= (`shouldBe` ["ack-innocent", "ack-poison"])
+      -- Pub/Sub: an end_time past 2262 overflowed TimeFusion's nanosecond timestamps.
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let request pid edit = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid & edit
+      legacy <- sequence [("legacy-innocent",,Just goodKey) <$> request innocent id, ("legacy-poison",,Just badKey) <$> request attacker (AEL.key "duration" .~ AE.toJSON (9_000_000_000_000_000_000 :: Int64))]
+      runTestBg frozenTime tr (processMessages legacy HM.empty)
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . fst)
+        >>= (`shouldBe` ["legacy-innocent", "legacy-poison"])
+      for_ [innocent, attacker] \pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+      -- A row the store refuses for a reason not sanitised away: the chunk is split so its other messages land.
+      pgTelemetryTable tr
+      let refuseDDL =
+            [ "CREATE FUNCTION test_tf_refuse_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.body::text LIKE '%tf-refused-row%' THEN RAISE EXCEPTION 'refused row' USING ERRCODE = '22023'; END IF; RETURN NEW; END $$"
+            , "CREATE TRIGGER test_tf_refuse_row BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_refuse_row()"
+            ]
+      withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
+      split <-
+        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row"] logsAttrs)
+          `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-kept"], ["tf-refused-row"])
+
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
     it "kafkaKeys_distinctPerBatch_resolveInOneQuery" \tr -> do

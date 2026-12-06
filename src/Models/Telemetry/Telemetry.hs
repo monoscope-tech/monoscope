@@ -141,7 +141,7 @@ import Data.Scientific qualified as Sci
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
-import Data.Time (UTCTime (..))
+import Data.Time (UTCTime (..), fromGregorian)
 import Data.Time.Clock (NominalDiffTime, addUTCTime, diffTimeToPicoseconds, diffUTCTime, nominalDay, picosecondsToDiffTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
@@ -180,7 +180,7 @@ import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, scrubNulValue, tokenFlow)
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, storableJson, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -2040,9 +2040,10 @@ roundUTCToMicros (UTCTime day dt) = UTCTime day (picosecondsToDiffTime us)
 
 -- | Timestamp column: microsecond-quantized then bound as ISO-8601 text (see
 -- 'UnnestElem' / 'roundUTCToMicros') and cast back to timestamptz in the SELECT
--- on both engines.
+-- on both engines. Clamped to the nanosecond range TimeFusion stores, which one
+-- row past it fails the whole batch's insert for every tenant in it.
 tsColumn :: Text -> (r -> Maybe UTCTime) -> BulkCol r
-tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
+tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros . clamp (UTCTime (fromGregorian 1677 9 22) 0, UTCTime (fromGregorian 2262 4 11) 0)) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
 
 
 -- | Text column that PostgreSQL must cast to a native type with no text→T
@@ -2098,7 +2099,7 @@ quantileColumn nm wantQuantiles proj = numArrayColumn nm "double precision" (fma
 -- assignment cast); on TimeFusion the bare text coerces to Variant (the
 -- VariantInsertRewriter fires on the SELECT projection).
 jsonColumn :: Text -> (r -> Maybe AE.Value) -> BulkCol r
-jsonColumn nm proj = castColumn nm "jsonb" (fmap (encodeText . scrubNulValue) . proj)
+jsonColumn nm proj = castColumn nm "jsonb" (fmap (encodeText . storableJson) . proj)
 
 
 -- | Thrown when an OtelLogsAndSpans row reaches the bulk insert path with an

@@ -522,7 +522,14 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap writeReady)
         Log.logTrace "processBatchPipeline: dbInsert complete"
           $ AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)]
-        pure $ result $> (writeAckIds, poison)
+        case result of
+          -- The chunk shares one insert across tenants: a row the store refuses would send every
+          -- co-tenant's message to the DLQ with it, so each message is written alone instead.
+          Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
+            Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
+            alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
+            pure $ Right ([a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
+          _ -> pure $ result $> (writeAckIds, poison)
   where
     cp suffix = fromString $ toString $ "processList:" <> label <> suffix
 
