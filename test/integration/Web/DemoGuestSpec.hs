@@ -111,6 +111,9 @@ spec = around withTestResources $ describe "Shared demo guest" do
     writes guest `shouldReturn` replicate 7 403
     monitors `shouldReturn` before
     httpStatus guest (rename plain) `shouldReturn` 200
+    plainWidget <- (.widget) . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid plain Nothing Nothing def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "P", Widget.query = Just "name == \"x\""})
+    plainWid <- maybe (fail "the plain widget has no id") pure plainWidget.id
+    httpStatus guest (void $ Dashboards.dashboardDuplicateWidgetPostH testPid plain plainWid Nothing) `shouldReturn` 200
     writes tr `shouldReturn` replicate 7 200
 
   -- demoGuest_bindsDiscordGuild: the guest's session id is public, so a scripted callback carrying it and a

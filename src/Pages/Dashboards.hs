@@ -2428,7 +2428,7 @@ dashboardBulkActionPostH pid action DashboardBulkActionForm{..} = do
 -- When source_dashboard_id is provided and differs from target dashboard, this copies the widget to a different dashboard.
 dashboardDuplicateWidgetPostH :: Projects.ProjectId -> Dashboards.DashboardId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (ActionResult EditRefusal WidgetCopied)
 dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
-  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   let sourceDashId = fromMaybe targetDashId sourceDashIdM
       isCrossDashboard = sourceDashId /= targetDashId
 
@@ -2446,6 +2446,8 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
         -- Clone alert if original widget has one
         existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
         newAlertIdM <- forM existingMonitorM \monitor -> do
+          -- Cloning a widget's monitor needs a real member; the demo guest may copy plain widgets.
+          void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
           newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
           let newMonitor =
                 monitor
