@@ -1323,24 +1323,25 @@ export const chartWidget = (raw: WidGetData) => {
         if (viz) params.set('viz_type', viz);
         window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
       };
+      // The server renders the menu only where there is a second action (a sankey needs a funnel tab).
+      const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
+      const otherItem = menu?.querySelector<HTMLElement>('[data-path-action=other]');
       const actions: Record<string, () => void> = {
         events: () => explore([analysisFilters(filled), chartType === 'funnel' ? value : `${field} == ${JSON.stringify(value)}`].filter(Boolean).join(' | ')),
         other: chartType === 'funnel'
           ? () => explore(nextFlowsQuery(filled, value), 'sankey')
           : () => {
-              const url = new URL(window.location.href);
+              // The funnel tab the server named, in the page's time range.
+              const url = new URL(otherItem?.dataset.href ?? '', window.location.href);
+              url.search = window.location.search;
               const path = flowPathFrom(opt.dataset.source, Number(name.split('|')[0]), value);
               // A path shorter than the funnel leaves the rest unset, to be picked, not a stale step.
               [1, 2, 3].forEach((i) => (path[i - 1] ? url.searchParams.set(`var-step${i}`, path[i - 1]) : url.searchParams.delete(`var-step${i}`)));
               window.location.href = url.href;
             },
       };
-      const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
       const click = p.event?.event as MouseEvent | undefined;
-      // "Funnel from here" fills a dashboard's step pickers; without them only the events remain.
-      const otherItem = menu?.querySelector<HTMLElement>('[data-path-action=other]');
-      if (otherItem) otherItem.hidden = chartType === 'sankey' && !document.querySelector('.dash-variable-input[name=step1]');
-      if (!menu || !click || otherItem?.hidden) return actions.events();
+      if (!menu || !click) return actions.events();
       menu.style.cssText = `position:fixed;inset:auto;left:${Math.min(click.clientX, window.innerWidth - 216)}px;top:${click.clientY + 8}px`;
       menu.onclick = (e) => {
         const action = (e.target as Element).closest<HTMLElement>('[data-path-action]')?.dataset.pathAction;

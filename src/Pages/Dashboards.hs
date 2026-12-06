@@ -84,7 +84,6 @@ module Pages.Dashboards (
 ) where
 
 import Control.Lens
-import Control.Monad (foldM)
 import Data.Aeson qualified as AE
 import Data.Char (isAlphaNum)
 import Data.Default
@@ -146,7 +145,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresets, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -2719,24 +2718,9 @@ resolveDashboardParams pid now timeParams allParams dash = do
     _ -> pure []
   -- const-* values are the server's: one the page URL carried would be signed as if it resolved it.
   let paramsWithEndpoint = endpointParams <> filter (not . ("const-" `T.isPrefixOf`) . fst) allParams
-  (constants, paramsWithConstants) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
-  -- A variable absent from the URL takes its @default_sql@'s first value, in order, so a later
-  -- variable's default can read an earlier one's; one the viewer cleared (present, empty) stays
-  -- empty. No row, an error or a blown budget leaves it empty.
-  params <- foldM (fillDefault $ map fst paramsWithEndpoint) paramsWithConstants (fold dash.variables)
+  (constants, params) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
   dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently (processVariable pid now timeParams params)
   pure (dash', params)
-  where
-    (fromD, toD, _) = let (sinceStr, fromDStr, toDStr) = timeParams in TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
-    fillDefault inUrl ps v
-      | Just sql <- v.defaultSql <&> #statement %~ fillQueryTemplate SqlTemplate (variablePresets def pid.toText fromD toD ps now)
-      , k `notElem` inUrl =
-          withRenderBudget ("variable-default:" <> v.key) ps
-            $ LogQueries.executeSecuredQuery pid sql 1
-            <&> either (const ps) (maybe ps (\val -> (k, Just val) : filter ((/= k) . fst) ps) . nonEmptyT . (listToMaybe <=< listToMaybe) . queryRowsToText)
-      | otherwise = pure ps
-      where
-        k = "var-" <> v.key
 
 
 -- | Tag a widget, and each child, with the empty pickers its query uses. Such a query would compare
@@ -2898,7 +2882,7 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
             -- The icon becomes the spinner in place, so the strip doesn't reflow mid-swap.
             whenJust tab.icon \icon -> faSprite_ icon "regular" "w-4 h-4 group-[.htmx-request]/tab:hidden"
             span_ [class_ "hidden group-[.htmx-request]/tab:inline-flex", role_ "status", Aria.label_ "Loading"] reloadSpinner_
-            let title = fromMaybe tab.name $ labelOf =<< tab.shownWhen
+            let title = maybe tab.name ((tab.name <> " · ") <>) $ labelOf =<< tab.shownWhen
             span_ [class_ "max-w-64 truncate", title_ title] $ toHtml title
   where
     tabParams = filter (\(k, _) -> k `notElem` [activeTabSlugKey, "expand"]) params

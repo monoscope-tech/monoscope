@@ -6,56 +6,31 @@ description: Trends, funnels, retention and user flows from the OpenTelemetry sp
 refresh_interval: 300s
 
 # A person is a value of attributes.user.id. Rows without one are left out of person counts; set
-# user.id on spans (OTel semantic conventions) to fill them in. Funnels and flows run TimeFusion's
+# user.id on spans (OTel semantic conventions) to fill them in. Funnels and flows follow browser page
+# views (name == "pageview"), counting a person by user.id, else session.id, through TimeFusion's
 # window_funnel / path_edges aggregates (Pkg.Parser.analysisSQL).
 
 variables:
   - key: step1
     title: Step 1
     type: query
-    sql: &routes
+    sql: &pages
       source: timefusion
       statement: |
         SELECT attributes___url___path FROM otel_logs_and_spans
-        WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___user___id IS NOT NULL {{time_filter}}
+        WHERE project_id='{{project_id}}' AND name = 'pageview' AND attributes___url___path IS NOT NULL {{time_filter}}
         GROUP BY 1 ORDER BY count(*) DESC LIMIT 50
     multi: false
-    # Until picked, the steps follow the commonest path: the page most sessions start on, then the
-    # page that most often comes next, and the one after that.
-    default_sql:
-      source: timefusion
-      statement: |
-        SELECT p FROM (
-          SELECT first_value(attributes___url___path ORDER BY timestamp) AS p FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}}
-          GROUP BY attributes___session___id)
-        GROUP BY p ORDER BY count(*) DESC, p LIMIT 1
   - key: step2
     title: Step 2
     type: query
-    sql: *routes
+    sql: *pages
     multi: false
-    default_sql:
-      source: timefusion
-      statement: |
-        WITH v AS (
-          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
-          FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
-        SELECT n FROM v WHERE p = '{{var-step1}}' AND n IS NOT NULL AND n <> p GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
   - key: step3
     title: Step 3
     type: query
-    sql: *routes
+    sql: *pages
     multi: false
-    default_sql:
-      source: timefusion
-      statement: |
-        WITH v AS (
-          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
-          FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
-        SELECT n FROM v WHERE p = '{{var-step2}}' AND n IS NOT NULL AND n <> p AND n <> '{{var-step1}}' GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
   - key: person
     title: Person
     type: query
@@ -76,7 +51,7 @@ widgets: []
 tabs:
   - name: Overview
     icon: users
-    variables: [step1, step2, step3]
+    variables: []
     widgets:
       - type: group
         title: Users
@@ -111,15 +86,9 @@ tabs:
 
       - type: top_list
         title: Top pages by users
-        query: isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.url.path | sort by users desc
+        query: name == "pageview" and isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.url.path | sort by users desc
         unit: users
         layout: { w: 5, h: 5 }
-
-      - type: funnel
-        title: Funnel
-        description: Pick the steps above. Each bar is the share of users from step 1 who reached it within a day; red bars carry errors.
-        query: funnel by attributes.user.id within 1d steps (attributes.url.path == "{{var-step1}}", attributes.url.path == "{{var-step2}}", attributes.url.path == "{{var-step3}}")
-        layout: { w: 12, h: 6 }
 
       - type: retention
         title: Weekly retention
@@ -129,9 +98,13 @@ tabs:
 
       - type: sankey
         title: User flows
-        description: The pages people move through from their first page view, and where they leave.
-        query: paths by attributes.user.id node attributes.url.path depth 4 top 6
+        description: The pages people move through from their first page view, and where they leave. Click a page to build a funnel from it.
+        query: name == "pageview" | paths node attributes.url.path depth 4 top 6
         layout: { w: 6, h: 6 }
+        # Also where a node's "Funnel from here" goes.
+        cta:
+          title: Build a funnel
+          url: /p/{{project_id}}/dashboards/{{dashboard_id}}/tab/funnel
 
       - type: table
         title: Identity coverage
@@ -150,6 +123,24 @@ tabs:
           - { field: events, title: Events, column_type: number, sortable: true }
           - { field: user_id, title: With user.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
           - { field: session_id, title: With session.id, column_type: number, unit: '%', decimals: 1, progress: value_percent, sortable: true }
+
+  # Reached from a flows node ("Funnel from here") or "Build a funnel"; joins the strip once step 1 is set.
+  - name: Funnel
+    icon: filter
+    variables: [step1, step2, step3]
+    shown_when: step1
+    widgets:
+      - type: funnel
+        title: Funnel
+        description: Each bar is the share of people from step 1 who reached it within a day, by user.id or else session.id. Click a step to see where people went next.
+        query: name == "pageview" | funnel within 1d steps (attributes.url.path == "{{var-step1}}", attributes.url.path == "{{var-step2}}", attributes.url.path == "{{var-step3}}")
+        layout: { w: 12, h: 6 }
+
+      - type: sankey
+        title: After step 1
+        description: Where people went from step 1, to help pick the next steps.
+        query: name == "pageview" | paths node attributes.url.path from (attributes.url.path == "{{var-step1}}") depth 3 top 6
+        layout: { w: 12, h: 6 }
 
   - name: People
     icon: users

@@ -685,6 +685,8 @@ bodyWrapper bcfg child = do
           -- code on every page of the project, for every member and for sudo staff.
           email = scriptJson $ maybe "" (CI.original . (.email)) userM
           name = scriptJson $ maybe "" (\u -> u.firstName <> " " <> u.lastName) userM
+          -- undefined, not "", for a signed-out visitor: the SDK skips it rather than naming everyone "".
+          userId = maybe "undefined" (scriptJson . (.id.toText)) userM
           pidT = foldMap (.id.toText) bcfg.currProject
           pTitle = scriptJson $ foldMap (.title) bcfg.currProject
           telemetryApiKey = bcfg.config.telemetryApiKey
@@ -714,6 +716,7 @@ bodyWrapper bcfg child = do
                       debug: undefined,
                       sessionReplay: ${enableReplay},
                       user: {
+                        id: ${userId},
                         email: ${email},
                         name: ${name}
                       }
