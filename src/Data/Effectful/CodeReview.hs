@@ -544,8 +544,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         (Workspace.Exited 0, _, True) -> Left "Regression patch file exceeds its 256 KiB limit"
                         ((Workspace.Exited{}, _, _); (Workspace.LogLimit, _, _)) -> Left "Regression patch file could not be read"
                     protectWorkspace = for_ (["/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path] | path <- ["/workspace", "/workspace/.git"]] <> ["/bin/chown" :| ["-hR", "0:0", "/workspace"], "/bin/chmod" :| ["-R", "u+rwX,go+rX,go-w", "/workspace"], "/usr/bin/git" :| ["update-index", "--refresh"]] :: [NonEmpty Text]) $ void . ExceptT . execute Supervisor
-                    regression :: Request run -> Workspace.Baseline -> UUID.UUID -> AE.Value -> [(Text, Text)] -> Outbox.Outbox -> IO (Either Text (RegressionWire, [(Workspace.Side, FilePath, Text)]))
-                    regression pinned baseline sessionId artifact revisions outbox = active $ \session -> do
+                    -- @shareLogs@ copies each side's raw log into the agent's VM for it to read.
+                    regression :: Bool -> Request run -> Workspace.Baseline -> UUID.UUID -> AE.Value -> [(Text, Text)] -> Outbox.Outbox -> IO (Either Text (RegressionWire, [(Workspace.Side, FilePath, Text)]))
+                    regression shareLogs pinned baseline sessionId artifact revisions outbox = active $ \session -> do
                       elapsed <- getMonotonicTime
                       let options = (session.verifier (Outbox.checksPath outbox)){Workspace.sideSeconds = max 60 $ min (15 * 60) $ (budget - ceiling (elapsed - started) - 120) `div` 2}
                       headBaseline <- session.headBaseline
@@ -557,7 +558,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             Left failure -> pure $ Left $ maybe "Local check could not run" Workspace.regressionErrorText $ fromException failure
                             Right result -> do
                               let logs = Workspace.regressionLogs options result
-                              for_ logs \(_, hostPath, guestPath) -> session.copyIn hostPath guestPath
+                              when shareLogs $ for_ logs \(_, hostPath, guestPath) -> session.copyIn hostPath guestPath
                               pure $ bimap toText (,logs) $ AET.parseEither AE.parseJSON $ AE.toJSON result
                     capturePatch base = runExceptT do
                       void $ ExceptT $ execute Agent $ "/usr/bin/git" :| ["add", "-A"]
@@ -588,7 +589,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             unless (Native.candidateMatchesPatch captured (Native.candidateIdentity captured) patch) $ reject "Workspace changed; propose and verify a new candidate"
                           comparison artifact revisions = do
                             requireBudget $ length revisions
-                            (result, _) <- io $ regression request.request session.baseline session.id.unUUIDId (AE.toJSON artifact) [(case side of { Base -> "base"; Head -> "head" }, revisionText revision) | (side, revision) <- toList revisions] outbox
+                            (result, _) <- io $ regression True request.request session.baseline session.id.unUUIDId (AE.toJSON artifact) [(case side of { Base -> "base"; Head -> "head" }, revisionText revision) | (side, revision) <- toList revisions] outbox
                             for_ result.receipts \receipt -> do
                               liftIO (Outbox.deliver outbox (Outbox.Check receipt) record) >>= either fatal pure
                               phase $ Observe receipt
@@ -675,7 +676,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             either reject pure $ Native.candidateResult captured receipt summary
                        in FixActions invoke finish
                     runComparison request outbox identifier invocation = active $ \session -> do
-                      verified <- regression request session.baseline identifier invocation.arguments [("base", request.base), ("head", request.head)] outbox
+                      verified <- regression True request session.baseline identifier invocation.arguments [("base", request.base), ("head", request.head)] outbox
                       case verified of
                         Left failure -> pure $ Left failure
                         Right (result, _) -> do
@@ -703,7 +704,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
                           redact text = foldl' (\logged (_, value) -> T.replace value "[redacted]" logged) text (filter ((>= 8) . T.length . snd) hooks.environment)
                        in active \session -> runExceptT do
-                            (result, logs) <- ExceptT $ regression request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            -- With credentials exported, the agent gets only the redacted summary: a raw log can carry a
+                            -- value inside the base64 recording, where no literal redaction reaches.
+                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
                             -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
                             -- run review effects, which only this thread may unlift, so it happens before the sides render.

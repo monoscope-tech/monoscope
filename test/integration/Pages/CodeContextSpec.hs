@@ -909,7 +909,7 @@ spec = do
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing)
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.
@@ -919,7 +919,7 @@ spec = do
         dbExec tr "UPDATE projects.repositories SET private = true WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", True), ("checkout", False)]
         -- A public repository's comments are readable by anyone: links only, even when aggregates were saved.
-        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True)
+        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True mempty)
         dbExec tr "UPDATE projects.repositories SET private = false WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", False), ("checkout", False)]
         for_ (filter ((== "checkout") . (.repo)) mappings) \mapping -> void $ testServant tr $ PageCodeContext.repositorySourceDeleteH testPid repository.id mapping.id

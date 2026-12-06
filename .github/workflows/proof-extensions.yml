@@ -1,9 +1,9 @@
 name: Proof extensions
 
 # TimescaleDB and its toolkit, built against the Postgres binaries proof-service installs, as overlays
-# attached to the proof-extensions release. Rerun when impact-review-worker/proof-kit/extensions changes.
+# attached to a release per master commit. proof-service loads only the release and sha256s pinned in
+# impact-review-worker/proof-kit/service.mjs, so a rebuild reaches guests through a reviewed change to those pins.
 on:
-  workflow_dispatch:
   push:
     branches: [master]
     paths: [impact-review-worker/proof-kit/extensions/**]
@@ -35,5 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          gh release view proof-extensions >/dev/null 2>&1 || gh release create proof-extensions --title "Proof extensions" --notes "Overlays proof-service installs over its Postgres (impact-review-worker/proof-kit/extensions)." --latest=false
-          gh release upload proof-extensions out/*.tar.gz --clobber
+          tag="proof-extensions-${GITHUB_SHA::12}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Proof extensions ${GITHUB_SHA::12}" --notes "Overlays proof-service installs over its Postgres (impact-review-worker/proof-kit/extensions)." --latest=false
+          gh release upload "$tag" out/*.tar.gz
+          (echo "Pin in service.mjs ($tag):"; sha256sum out/*.tar.gz) >> "$GITHUB_STEP_SUMMARY"

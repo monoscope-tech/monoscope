@@ -515,7 +515,7 @@ redrawReview conn ref run = runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
   result <- either (throwError . toText) pure . AET.parseEither AE.parseJSON =<< maybe (throwError @Text "The review has no result to redraw") pure run.result
   cid <- maybe (throwError @Text "The review has no comment to redraw") pure run.commentId
-  includeEvidence <- any (\s -> s.owner == run.owner && s.repo == run.repo && s.includeEvidence) <$> Reviews.repositorySettings run.projectId
+  includeEvidence <- any (.includeEvidence) <$> Reviews.runSettings run
   -- Runs finished before their address was kept link to the repository's review settings instead.
   let runUrl = fromMaybe (hostPath ctx.config.hostUrl (urls.codeMappingsSettings run.projectId Nothing)) run.reviewUrl
   void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.config.apiKeyEncryptionSecretKey run)} result)
@@ -823,7 +823,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           ref = Git.RepoRef run.owner run.repo run.revision
       (mappings, credential, installationId, conn) <- require =<< reviewConnection (runRepository run)
       pr <- require =<< Git.getPullRequest conn ref run.number
-      trigger <- maybe Reviews.ReadyPullRequests (.trigger) . find (\s -> s.owner == run.owner && s.repo == run.repo) <$> Reviews.repositorySettings run.projectId
+      trigger <- maybe Reviews.ReadyPullRequests (.trigger) <$> Reviews.runSettings run
       let event = Reviews.pullRequestEvent run.owner run.repo installationId run.number pr
           -- An automatic run queued before the repository switched to asks only no longer runs.
           eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests))
@@ -868,7 +868,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       headRevision <- require $ first show $ Agent.mkRevision pr.head.revision
       let mapped = any (isJust . (.service)) mappings
           -- Only collaborators can push branches to the base repository, so a fork's head may be an outsider's code,
-          -- text and instructions: it gets no test credentials, and none of it may become project knowledge.
+          -- text and instructions steering a model whose text reaches a public comment: it reads no production
+          -- telemetry, project knowledge or saved setup, gets no test credentials, and none of it becomes knowledge.
           forked = pr.head.repo /= pr.base.repo
       saved <- if mapped then require =<< Agent.readSessionContext (Agent.ReviewSubject run.id) context.rootId else pure Nothing
       -- A chain's first execution has nothing to resume: earlier calls belong to a finished review of this head.
@@ -879,7 +880,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           else
             Reviews.testCredentials (encodeUtf8 cfg.apiKeyEncryptionSecretKey) run.projectId run.owner run.repo
               >>= either (\err -> [] <$ Log.logAttention "Repository test credentials could not be read; proofs run without them" (run.id, Reviews.credentialsErrorText err)) pure
-      initial <- maybe (freshInput cfg baseRevision headRevision (map fst credentials)) (pure . (.input)) saved
+      initial <- maybe (freshInput cfg forked baseRevision headRevision (map fst credentials)) (pure . (.input)) saved
       unless (initial.base == baseRevision && initial.head == headRevision) $ throwError $ ReviewFailure "Review source changed while awaiting continuation"
       let evidence = initial.evidence
           (model, effort) = LLM.modelAndEffort initial.model
@@ -900,7 +901,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                 $ Agent.reviewRepository
                   (Agent.Retained context.rootId $ Agent.ReviewContext initial <$> State.get @ReviewMemory)
                   Agent.Request{projectId = run.projectId, runId = run.id, attemptId, repository = "https://github.com/" <> run.owner <> "/" <> run.repo <> ".git", base = Agent.revisionText initial.base, head = Agent.revisionText initial.head, gitToken = conn.token.reveal, prompt = initial.prompt, provider = initial.provider, model, thinkingLevel, shape}
-                  (requestEvidence run.projectId (requireActive lease execution >> authorizedServices lease mappings) from until)
+                  (if forked then const $ pure $ Left forkRefusal else requestEvidence run.projectId (requireActive lease execution >> authorizedServices lease mappings) from until)
                   ( \request -> do
                       let capability = case request of
                             (Agent.ProjectMemory Memory.List; Agent.ProjectMemory Memory.Search{}) -> Catalog.localPolicy Catalog.ListProjectMemory
@@ -908,8 +909,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             Agent.ProjectMemory Memory.Write{} -> Catalog.localPolicy Catalog.WriteProjectMemory
                             (Agent.Recall{}; Agent.OpenIssues; Agent.ServiceMonitors) -> Catalog.ReadOnly ProjectMembers.PView
                             Agent.Remember{} -> Catalog.ConversationWrite
-                      if forked && capability `elem` [Catalog.ProjectMemoryWrite, Catalog.ConversationWrite]
-                        then pure $ Left "Reviews of pull requests from forks cannot change the project wiki or repository knowledge"
+                      if forked
+                        then pure $ Left forkRefusal
                         else
                           AI.authorizeRunOperation context capability >>= \case
                             Left denial -> pure $ Left $ AI.toolDenialMessage denial
@@ -988,10 +989,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       unless (Reviews.setupOnly run) $ Reviews.saveResult lease reviewed
       pure reviewed
       where
-        freshInput cfg baseRevision headRevision credentialNames = do
+        forkRefusal = "Reviews of pull requests from forks cannot read or change production telemetry or project knowledge"
+        freshInput cfg forked baseRevision headRevision credentialNames = do
           -- A saved setup follows the .monoscope/ guidance it was written for; one GitHub cannot compare is dropped.
           recipe <-
-            fmap join $ Reviews.proofRecipe run >>= traverse \stored -> do
+            fmap join $ (if forked then pure Nothing else Reviews.proofRecipe run) >>= traverse \stored -> do
               changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) stored.revision pr.base.revision
               whenLeft_ changed $ Log.logAttention "Saved proof setup could not be compared" . (run.id,)
               pure $ stored <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
@@ -1005,13 +1007,19 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           for_ (lefts threads) $ Log.logAttention "Pull request discussion could not be read" . (run.id,)
           -- Another proof bot's reports are its findings, not asks; feeding them in would copy its verdicts.
           -- An @monoscope command is this review's request, not a reviewer's ask; its focus already reaches the prompt.
-          -- Only members and the repository's installed bots may steer a run that can write the project wiki.
-          let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || maybe False (("[bot]" `T.isSuffixOf`) . (.login)) c.user)
+          -- Only members and the Apps the repository's settings trust may steer a run that can write the project wiki:
+          -- other Apps relay text from anyone.
+          trusted <- foldMap (.trustedBots) <$> Reviews.runSettings run
+          let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || any ((`elem` trusted) . T.toLower . (.login)) c.user)
               -- Asks arrive late, so the newest of each thread are kept.
               discussion = take 20 [AE.object ["author" AE..= fmap (.login) c.user, "path" AE..= c.path, "comment" AE..= T.take 800 c.body] | c <- concatMap (reverse . filter (not . skipped)) (rights threads)]
           until <- Time.currentTime
           let from = addUTCTime (negate $ nominalDay * 7) until
-          collected <- if Reviews.setupOnly run then pure (Right ([], [], [])) else tryAny $ collectEvidence run mappings from until
+          collected <-
+            if
+              | Reviews.setupOnly run -> pure (Right ([], [], []))
+              | forked -> pure (Right ([], ["Pull requests from forks are reviewed without production telemetry."], []))
+              | otherwise -> tryAny $ collectEvidence run mappings from until
           whenLeft_ collected $ \err -> Log.logAttention "Production impact evidence query failed" (run.id, show @Text err)
           let (evidence, gaps, truncated) = fromRight ([], ["Production evidence could not be queried; review coverage is unknown."], []) collected
               diffGaps = ["Some changed lines cannot be verified against the GitHub diff." | pr.changedFiles /= length files || any (isNothing . (.patch)) files]
@@ -1078,8 +1086,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         Right _ -> do
           cfg <- (.config) <$> ask @AuthContext
           whenM (Reviews.currentRun lease) do
-            settings <- Reviews.repositorySettings run.projectId
-            let includeEvidence = maybe False (.includeEvidence) $ find (\s -> s.owner == run.owner && s.repo == run.repo) settings
+            includeEvidence <- any (.includeEvidence) <$> Reviews.runSettings run
             existing <- reviewComment run conn ref
             whenM (Reviews.currentRun lease) do
               current <- require =<< Git.getPullRequest conn ref run.number

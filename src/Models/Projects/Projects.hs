@@ -63,7 +63,7 @@ module Models.Projects.Projects (
   UserBilling (..),
   userBilling,
   projectBySubId,
-  updateSubItemIdBySubId,
+  updateSubscriptionBySubId,
   projectCacheById,
   samplingTallies,
   recordSampling,
@@ -757,8 +757,9 @@ projectBySubId :: DB es => Text -> Eff es (Maybe Project)
 projectBySubId subId = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where sub_id=#{subId}|]
 
 
-updateSubItemIdBySubId :: DB es => Text -> Text -> Eff es Int64
-updateSubItemIdBySubId newItemId subId = EHasql.interpExecute [HI.sql| update projects.projects set first_sub_item_id=#{newItemId} where sub_id=#{subId}|]
+-- | Mirrors a Stripe subscription's current item and trial end, which the dashboard or portal can change after checkout.
+updateSubscriptionBySubId :: DB es => Text -> Maybe UTCTime -> Text -> Eff es Int64
+updateSubscriptionBySubId newItemId trialEnd subId = EHasql.interpExecute [HI.sql| update projects.projects set first_sub_item_id=#{newItemId}, trial_ends_at=#{trialEnd} where sub_id=#{subId}|]
 
 
 -- | The live project @number@ linked ('linkPhoneNumber') while that project still lists it, else every
@@ -1279,29 +1280,30 @@ meteredAI pid model source estimate usage call =
 
 
 -- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
--- nothing bills the public demo or an unpaid plan, so they are capped.
+-- nothing bills the public demo, an unpaid plan or a Stripe trial (@trialing@), so they are capped.
 --
 -- >>> let other = UUIDId (UUID.fromWords 0 0 0 1)
--- >>> [aiDailyTokenCap pid plan | (pid, plan) <- [(demoProjectId, Paid), (other, Free), (other, Onboarding), (other, Paid)]]
--- [Just 10000000,Just 10000000,Just 10000000,Nothing]
-aiDailyTokenCap :: ProjectId -> Plan -> Maybe Int
-aiDailyTokenCap pid plan = 10_000_000 <$ guard (pid == demoProjectId || not (isPaidPlan plan))
+-- >>> [aiDailyTokenCap pid plan trialing | (pid, plan, trialing) <- [(demoProjectId, Paid, False), (other, Free, False), (other, Onboarding, False), (other, Paid, True), (other, Paid, False)]]
+-- [Just 10000000,Just 10000000,Just 10000000,Just 10000000,Nothing]
+aiDailyTokenCap :: ProjectId -> Plan -> Bool -> Maybe Int
+aiDailyTokenCap pid plan trialing = 10_000_000 <$ guard (pid == demoProjectId || trialing || not (isPaidPlan plan))
 
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
--- other unpaid project its admins administer or did, deleted or not, so creating more does not multiply it.
+-- other unpaid project its admins administer or did, deleted or demoted or not, so creating more does not multiply it.
 withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
 withinAIBudget pid = do
-  since <- addUTCTime (-nominalDay) <$> currentTime
+  now <- currentTime
+  let since = addUTCTime (-nominalDay) now
   projects <-
     EHasql.interp
-      [HI.sql| SELECT p.id, p.payment_plan, (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
+      [HI.sql| SELECT p.id, p.payment_plan, COALESCE(p.trial_ends_at > #{now}, FALSE), (SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0) FROM projects.ai_usage u WHERE u.project_id = p.id AND u.created_at > #{since})::bigint
         FROM projects.projects p
         WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.id IN (
           SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
-          WHERE own.project_id = #{pid} AND own.permission = 'admin' AND sibling.permission = 'admin')) |]
-  let used = sum [spent | (p, plan, spent) <- projects, p == pid || not (isPaidPlan $ parsePlan plan)]
-  pure $ any (\(p, plan, _) -> p == pid && all (used <) (aiDailyTokenCap pid $ parsePlan plan)) projects
+          WHERE own.project_id = #{pid} AND own.administered AND sibling.administered)) |]
+  let used = sum [spent | (p, plan, trialing, spent) <- projects, p == pid || isJust (aiDailyTokenCap p (parsePlan plan) trialing)]
+  pure $ any (\(p, plan, trialing, _) -> p == pid && all (used <) (aiDailyTokenCap pid (parsePlan plan) trialing)) projects
 
 
 getAIUsageTotals :: DB es => ProjectId -> UTCTime -> UTCTime -> Eff es AIUsageTotals
@@ -1818,11 +1820,11 @@ setPlanBySubId plan firstSubItemId sid =
     $ EHasql.queryTx [HI.sql|UPDATE projects.projects p SET payment_plan = #{plan}, first_sub_item_id = #{firstSubItemId} WHERE sub_id = #{sid} AND lower(payment_plan) = lower(#{freePlanName}) RETURNING ^{projectCols}|]
 
 
-updateStripeProjectBilling :: DB es => ProjectId -> PlanName -> SubId -> SubItemId -> CustomerId -> Eff es Int64
-updateStripeProjectBilling pid plan subId firstSubItemId customerId =
+updateStripeProjectBilling :: DB es => ProjectId -> PlanName -> SubId -> SubItemId -> CustomerId -> Maybe UTCTime -> Eff es Int64
+updateStripeProjectBilling pid plan subId firstSubItemId customerId trialEnd =
   -- Clear order_id so a late LemonSqueezy cancel webhook (from a prior LS→Stripe
   -- switch) can't rematch this project by order_id and downgrade to Free.
-  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, sub_id = #{subId}, first_sub_item_id = #{firstSubItemId}, customer_id = #{customerId}, order_id = NULL, billing_provider = #{StripeProvider}, active = TRUE WHERE id = #{pid}|]
+  EHasql.interpExecute [HI.sql|UPDATE projects.projects SET payment_plan = #{plan}, sub_id = #{subId}, first_sub_item_id = #{firstSubItemId}, customer_id = #{customerId}, order_id = NULL, billing_provider = #{StripeProvider}, active = TRUE, trial_ends_at = #{trialEnd} WHERE id = #{pid}|]
 
 
 -- Sessions
