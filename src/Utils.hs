@@ -132,7 +132,7 @@ import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
 import Data.IP qualified as IP
 import Data.List (lookup)
-import Data.Scientific (toBoundedRealFloat)
+import Data.Scientific (toRealFloat)
 import Data.Text qualified as T
 import Data.Text.Lazy.Builder qualified as TLB
 import Data.Time (addUTCTime, defaultTimeLocale, parseTimeM)
@@ -2139,7 +2139,7 @@ storableJson = go (64 :: Int)
   where
     go depth = \case
       AE.String t -> AE.String (scrubNulText t)
-      AE.Number n | isLeft (toBoundedRealFloat @Double n) -> AE.String (show n)
+      AE.Number n | isInfinite (toRealFloat @Double n) -> AE.String (show n)
       v@(AE.Array _) | depth <= 0 -> AE.String (encodeText v)
       v@(AE.Object _) | depth <= 0 -> AE.String (encodeText v)
       AE.Array xs -> AE.Array (fmap (go (depth - 1)) xs)
