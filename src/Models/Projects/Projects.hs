@@ -83,7 +83,6 @@ module Models.Projects.Projects (
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
   setRequireBoundPubsub,
-  markPubsubUnkeyed,
   requireKeyOfQuietPubsub,
   QueryLibItemId,
   QueryLibType (..),
@@ -665,17 +664,9 @@ setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
 
 
--- | Note that these projects just accepted Pub/Sub messages without their key, which holds off
--- 'requireKeyOfQuietPubsub'. Every legacy batch calls it, so a fresh row is neither rewritten nor locked.
-markPubsubUnkeyed :: DB es => [ProjectId] -> Eff es ()
-markPubsubUnkeyed pids =
-  EHasql.interpExecute_
-    [HI.sql| WITH stale AS (UPDATE projects.pubsub_unkeyed SET seen_at = now() WHERE project_id = ANY(#{V.fromList pids}) AND seen_at < now() - interval '1 hour')
-             INSERT INTO projects.pubsub_unkeyed (project_id, seen_at) SELECT p, now() FROM unnest(#{V.fromList pids}) p ON CONFLICT DO NOTHING |]
-
-
--- | Projects that predate the key requirement and sent no unkeyed Pub/Sub message for 30 days now
--- require their key. An admin may opt out again; a project that resumes unkeyed traffic keeps it.
+-- | Projects that predate the key requirement require it 30 days after their window opened. Unkeyed
+-- messages no longer reopen it: anyone holding the shared publisher credential can send them. Only an
+-- admin changing the setting ('setRequireBoundPubsub') takes a project off this schedule.
 requireKeyOfQuietPubsub :: DB es => Eff es Int64
 requireKeyOfQuietPubsub =
   EHasql.interpExecute
@@ -685,7 +676,9 @@ requireKeyOfQuietPubsub =
 
 setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
 setRequireBoundPubsub pid required =
-  EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
+  EHasql.interpExecute_
+    [HI.sql| WITH changed AS (UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} AND require_bound_pubsub <> #{required} RETURNING id)
+             DELETE FROM projects.pubsub_unkeyed WHERE project_id IN (SELECT id FROM changed) |]
 
 
 -- | Who a subscription item pays for, seen from @pid@: a live project other than @pid@ or the signed
