@@ -194,16 +194,15 @@ sampleCapped projectOf isError keyOf stamp caches records
       (judged, total) <- Projects.sampleUnderLock now (V.fromList $ HM.keys capped) \tallies ->
         let pools pid = (HM.findWithDefault def (pid, False) tallies, HM.findWithDefault def (pid, True) tallies)
             -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
-            rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
-            rooms = HM.fromList [(pid, IngestBudget.room budget cache.row.dailyUsage (pools pid)) | (pid, (cache, budget)) <- HM.toList capped]
+            rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid), IngestBudget.room budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
             errorKeys = HashSet.fromList [keyOf r | r <- V.toList records, HM.member (projectOf r) rateOf, isError r]
             judge left r = case HM.lookup (projectOf r) rateOf of
               Nothing -> (left, (Just r, Nothing))
-              Just (pid, (pEvents, pErrors)) ->
+              Just (pid, (pEvents, pErrors), _) ->
                 let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
                     keep = IngestBudget.keeps p (keyOf r) && HM.findWithDefault 0 pid left > 0
                  in (bool left (HM.adjust (subtract 1) pid left) keep, (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep)))))
-            verdicts = snd $ mapAccumL judge rooms records
+            verdicts = snd $ mapAccumL judge (HM.fromList [(pid, room) | (pid, _, room) <- HM.elems rateOf]) records
             counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList verdicts)
          in ((verdicts, fold counts), HM.toList counts)
       Metrics.count Metrics.freeTierSampledOut (getSum $ total.seen - total.kept) []

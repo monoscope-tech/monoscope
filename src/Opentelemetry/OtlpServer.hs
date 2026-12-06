@@ -1861,14 +1861,12 @@ otlpServerParams budget =
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0
-      reserved <- newIORef 0
       let body = do
             chunk@(bytes, _) <- inpObjBody o
+            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (throwIO $ exhausted decodeBusy)
             n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
-            when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
-            ifM (IngestBudget.reserveDecode budget (BS.length bytes)) (modifyIORef' reserved (+ BS.length bytes)) (throwIO $ exhausted decodeBusy)
-            pure chunk
-      handleJust refusal refuse (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef reserved)
+            chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
+      handleJust refusal refuse (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
       where
         refuse e = do
           let msg = fromMaybe "" e.grpcErrorMessage
