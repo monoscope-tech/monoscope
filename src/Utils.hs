@@ -107,7 +107,7 @@ module Utils (
   usageCountableDays,
   usageSettleTime,
   usageWindowStart,
-  -- NUL-byte scrubbing for PG `jsonb` ingest paths.
+  -- Store-safe text and JSON for PG `jsonb` and TimeFusion ingest paths.
   scrubNulText,
   storableJson,
   FormWithOptional (..),
@@ -2140,8 +2140,8 @@ storableJson = go (64 :: Int)
     go depth = \case
       AE.String t -> AE.String (scrubNulText t)
       AE.Number n | isLeft (toBoundedRealFloat @Double n) -> AE.String (show n)
-      v@(AE.Array _) | depth <= 0 -> AE.String (scrubNulText (encodeText v))
-      v@(AE.Object _) | depth <= 0 -> AE.String (scrubNulText (encodeText v))
+      v@(AE.Array _) | depth <= 0 -> AE.String (encodeText v)
+      v@(AE.Object _) | depth <= 0 -> AE.String (encodeText v)
       AE.Array xs -> AE.Array (fmap (go (depth - 1)) xs)
       AE.Object o
         | any (T.any (== '\NUL') . AEK.toText) (AEKM.keys o) ->

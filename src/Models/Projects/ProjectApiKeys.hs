@@ -7,7 +7,6 @@ module Models.Projects.ProjectApiKeys (
   encodeApiKeyB64,
   getProjectIdByApiKey,
   resolveApiKey,
-  resolveApiKeys,
   wellFormedApiKey,
   maxCachedKeys,
   listenKeyInvalidations,
@@ -166,7 +165,6 @@ resolveApiKeys use keys = do
   appCtx <- Effectful.ask @Config.AuthContext
   let (wellFormed, malformed) = L.partition wellFormedApiKey (hashNub keys)
       cache = appCtx.projectKeyCache
-      full = (>= maxCachedKeys) <$> Cache.size cache
   Metrics.count Metrics.apiKeyMalformedRefused (length malformed) []
   cached <- liftIO $ traverse (traverseToSnd (Cache.lookup cache)) wellFormed
   let misses = [k | (k, Nothing) <- cached]
@@ -197,8 +195,12 @@ resolveApiKeys use keys = do
   -- Misses are bounded: only real keys can make a live entry, anyone can make a miss.
   liftIO do
     for_ (HM.toList live) \(k, r) -> Cache.insert' cache (Just $ TimeSpec 30 0) k (Just r)
-    unless (null unknown) $ whenM full $ Cache.purgeExpired cache
-    for_ unknown \k -> ifM full (Metrics.bump Metrics.apiKeyMissNotCached []) (Cache.insert cache k Nothing)
+    unless (null unknown) do
+      -- 'Cache.size' walks the map, so it is read once per batch, not once per unknown key.
+      whenM ((>= maxCachedKeys) <$> Cache.size cache) $ Cache.purgeExpired cache
+      (kept, refused) <- (`splitAt` unknown) . (maxCachedKeys -) <$> Cache.size cache
+      for_ kept \k -> Cache.insert cache k Nothing
+      Metrics.count Metrics.apiKeyMissNotCached (length refused) []
   let resolved = HM.fromList [(k, r) | (k, Just (Just r)) <- cached] <> live
   unstamped <- liftIO $ filterM (fmap isNothing . Cache.lookup appCtx.keyUseStamps . (use,)) (HM.keys resolved)
   unless (null unstamped) do

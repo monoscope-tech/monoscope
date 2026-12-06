@@ -134,9 +134,9 @@ processMessages msgs attrs =
           projects <- HM.fromList . fmapToFst (.id) <$> mapMaybeM Projects.activeProjectById (ordNub $ (\(_, _, _, m) -> UUIDId m.projectId) <$> rMsgs)
           Metrics.count Metrics.inactiveProjectDropped (length [() | (_, _, _, m) <- rMsgs, not $ HM.member (UUIDId m.projectId) projects]) []
           -- ...and only with that project's key when the message carries one, or when the project requires one.
-          keyPids <- HM.fromList <$> traverse (traverseToSnd ProjectApiKeys.getProjectIdByApiKey) (ordNub [k | (_, _, Just k, _) <- rMsgs])
+          keyPids <- HM.fromList . V.toList <$> ProjectApiKeys.projectIdsByProjectApiKeys (V.fromList [k | (_, _, Just k, _) <- rMsgs])
           let live = [(ackId, raw, apiKey, pid, m) | (ackId, raw, apiKey, m) <- rMsgs, let pid = UUIDId m.projectId, HM.member pid projects]
-              keyOf k pid = HM.lookup k keyPids == Just (Just pid)
+              keyOf k pid = HM.lookup k keyPids == Just pid
               requiresKey pid = any (.requireBoundPubsub) (HM.lookup pid projects)
               mismatched = [pid | (_, _, Just k, pid, _) <- live, not (keyOf k pid)]
               (refused, unbound) = L.partition requiresKey [pid | (_, _, Nothing, pid, _) <- live]
@@ -194,15 +194,15 @@ sampleCapped projectOf isError keyOf stamp caches records
       (judged, total) <- Projects.sampleUnderLock now (V.fromList $ HM.keys capped) \tallies ->
         let pools pid = (HM.findWithDefault def (pid, False) tallies, HM.findWithDefault def (pid, True) tallies)
             -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
-            rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid), IngestBudget.room budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
+            rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
             errorKeys = HashSet.fromList [keyOf r | r <- V.toList records, HM.member (projectOf r) rateOf, isError r]
             judge left r = case HM.lookup (projectOf r) rateOf of
               Nothing -> (left, (Just r, Nothing))
-              Just (pid, (pEvents, pErrors), _) ->
+              Just (pid, (pEvents, pErrors)) ->
                 let p = bool pEvents (max pEvents pErrors) (HashSet.member (keyOf r) errorKeys)
                     keep = IngestBudget.keeps p (keyOf r) && HM.findWithDefault 0 pid left > 0
                  in (bool left (HM.adjust (subtract 1) pid left) keep, (bool r (stamp (1 / p) r) (p < 1) <$ guard keep, Just ((pid, isError r), Projects.SampleCounts 1 (Sum (fromEnum keep)))))
-            verdicts = snd $ mapAccumL judge (HM.fromList [(pid, room) | (pid, _, room) <- HM.elems rateOf]) records
+            verdicts = snd $ mapAccumL judge (HM.mapWithKey (\pid (cache, budget) -> IngestBudget.room budget cache.row.dailyUsage (pools pid)) capped) records
             counts = HM.fromListWith (<>) (mapMaybe snd $ V.toList verdicts)
          in ((verdicts, fold counts), HM.toList counts)
       Metrics.count Metrics.freeTierSampledOut (getSum $ total.seen - total.kept) []

@@ -1842,7 +1842,8 @@ maxOtlpBytes = 16 * 1024 * 1024
 -- compressed message inflates to (lazily, so a decompression bomb stops at the cap). The bytes
 -- read are also reserved from the decode budget ('IngestBudget.reserveDecode') until the call ends.
 -- Either cap, or a full budget, fails grapesy's inbound side, which can then no longer answer, so
--- the refusal is sent here as a Trailers-Only RESOURCE_EXHAUSTED.
+-- the refusal is sent here as Trailers-Only: RESOURCE_EXHAUSTED for a cap, UNAVAILABLE for the
+-- budget, the status OTLP exporters retry without a RetryInfo.
 
 {- HLINT ignore otlpServerParams "Avoid lambda" -}
 otlpServerParams :: IngestBudget.IngestBudget -> ServerParams
@@ -1854,24 +1855,24 @@ otlpServerParams budget =
     }
   where
     defaults = def @ServerParams
-    exhausted msg = GrpcException{grpcError = GrpcResourceExhausted, grpcErrorMessage = Just msg, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
-    oversize = exhausted "OTLP export exceeds the 16 MiB limit"
+    refusing code msg = GrpcException{grpcError = code, grpcErrorMessage = Just msg, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
+    oversize = refusing GrpcResourceExhausted "OTLP export exceeds the 16 MiB limit"
     capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
-    refusal e = find ((== GrpcResourceExhausted) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    refusal e = find ((`elem` [GrpcResourceExhausted, GrpcUnavailable]) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0
       let body = do
             chunk@(bytes, _) <- inpObjBody o
-            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (throwIO $ exhausted decodeBusy)
+            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (throwIO $ refusing GrpcUnavailable decodeBusy)
             n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
             chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
       handleJust refusal refuse (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
       where
         refuse e = do
-          let msg = fromMaybe "" e.grpcErrorMessage
-          Metrics.bump (bool Metrics.otlpOversizeRejected Metrics.otlpDecodeBusyRejected (msg == decodeBusy)) [("transport", OA.toAttribute ("grpc" :: Text))]
-          void $ tryAny $ respond $ responseNoBody status200 [("content-type", "application/grpc"), ("grpc-status", "8"), ("grpc-message", encodeUtf8 msg)]
+          let busy = e.grpcError == GrpcUnavailable
+          Metrics.bump (bool Metrics.otlpOversizeRejected Metrics.otlpDecodeBusyRejected busy) [("transport", OA.toAttribute ("grpc" :: Text))]
+          void $ tryAny $ respond $ responseNoBody status200 [("content-type", "application/grpc"), ("grpc-status", bool "8" "14" busy), ("grpc-message", foldMap encodeUtf8 e.grpcErrorMessage)]
 
 
 decodeBusy :: IsString s => s

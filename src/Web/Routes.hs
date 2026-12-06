@@ -148,7 +148,7 @@ instance MimeRender OTLPProto BS.ByteString where
 type OtlpHttpHandler = Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
 
 
--- | Run an OTLP/HTTP export handler; protobuf decode failures surface as 400.
+-- | Run an OTLP/HTTP export handler; its refusal (400 bad protobuf, 503 decode budget full) is the response.
 otlpHttpH :: OtlpHttpHandler -> Maybe Text -> Maybe Text -> BS.ByteString -> ATBaseCtx BS.ByteString
 otlpHttpH export keyM sender body =
   liftIO (export keyM sender body) >>= either Error.throwError pure

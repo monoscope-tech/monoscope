@@ -102,7 +102,7 @@ data CatalogRow = CatalogRow
   deriving anyclass (NFData)
 
 
--- | JSON-encode then strip NULs (PG @jsonb@ rejects @\\u0000@) before wrapping
+-- | JSON-encode then 'storableJson' (PG @jsonb@ rejects @\\u0000@) before wrapping
 -- for a jsonb column. Shared by every jsonb-bearing upsert below.
 asScrubbedJsonb :: AE.ToJSON a => a -> HI.AsJsonb AE.Value
 asScrubbedJsonb = HI.AsJsonb . storableJson . AE.toJSON

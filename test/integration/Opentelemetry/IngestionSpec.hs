@@ -279,13 +279,18 @@ spec = do
         -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
         traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
           `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
-        -- otlpDecode_preAuthBytes_areBounded: past the decode budget a call is refused, not decoded, and
-        -- every call hands back what it reserved.
+        -- otlpDecode_preAuthBytes_areBounded: direct exports were decoded before their key was checked, with no
+        -- bound on the bytes decoding at once. Past the budget a call is refused with a status exporters retry,
+        -- and every call hands back what it reserved.
+        key <- createTestAPIKey tr testPid "otlp-decode-budget"
         let budget = tr.trATCtx.ingestBudget
             holdingAll :: (Bool -> IO a) -> IO a
             holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
-        (first (.grpcError) <$> holdingAll \_ -> try @_ @GrpcException (export (Compr.none, logOf 1))) `shouldReturn` Left GrpcResourceExhausted
+            http = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
+        holdingAll (\_ -> (,) . first (.grpcError) <$> try @_ @GrpcException (export (Compr.none, logOf 1)) <*> (first errHTTPCode <$> http))
+          `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
+        http >>= (`shouldSatisfy` isRight)
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
@@ -1061,20 +1066,14 @@ spec = do
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
     it "kafkaKeys_distinctPerBatch_resolveInOneQuery" \tr -> do
-      let keys = [T.justifyLeft 48 '0' ("kafkaDistinct" <> show i) | i <- [1 .. 200 :: Int]]
-          msg i = ("ack-distinct-" <> show i, encodeMessage $ createOtelLogAtTime "" [] frozenTime & LSF.resourceLogs .~ concatMap (\k -> createOtelLogAtTime k ["distinct"] frozenTime ^. LSF.resourceLogs) (take 50 $ drop (50 * i) keys))
-      (_, spans) <- withCapturedSpans \tp -> runTestBg frozenTime tr{trTracerProvider = tp} $ OtlpServer.processList (map msg [0 .. 3 :: Int]) logsAttrs
-      length [() | (_, h) <- spans, "hasql.session" `T.isPrefixOf` hotName h] `shouldSatisfy` (<= 2)
-
-    -- otlpDecode_preAuthBytes_areBounded: direct exports were decoded before their key was checked, with
-    -- no bound on the bytes decoding at once; a body of empty spans decodes to ~100x its size.
-    it "otlpDecode_preAuthBytes_areBounded" \tr -> do
-      key <- createTestAPIKey tr testPid "otlp-decode-budget"
-      let budget = tr.trATCtx.ingestBudget
-          export = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
-      busy <- bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (\ok -> when ok $ IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit) (const export)
-      either (Just . errHTTPCode) (const Nothing) busy `shouldBe` Just 503
-      export >>= (`shouldSatisfy` isRight)
+      let keys name = [T.justifyLeft 48 '0' (name <> show i) | i <- [1 .. 200 :: Int]]
+          msg i = ("ack-distinct-" <> show i, encodeMessage $ createOtelLogAtTime "" [] frozenTime & LSF.resourceLogs .~ concatMap (\k -> createOtelLogAtTime k ["distinct"] frozenTime ^. LSF.resourceLogs) (take 50 $ drop (50 * i) (keys "kafkaDistinct")))
+          sessions run = length . filter (("hasql.session" `T.isPrefixOf`) . hotName . snd) . snd <$> withCapturedSpans \tp -> run tr{trTracerProvider = tp}
+      sessions (\t -> runTestBg frozenTime t $ OtlpServer.processList (map msg [0 .. 3 :: Int]) logsAttrs) >>= (`shouldSatisfy` (<= 2))
+      -- The legacy Pub/Sub path resolved its keys one query each too.
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      pubsub <- forM (take 100 (keys "pubsubDistinct")) \k -> UUIDV4.nextRandom <&> \mid -> (k, toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON testPid & AEL.atKey "msg_id" ?~ AE.toJSON mid, Just k)
+      sessions (\t -> runTestBg frozenTime t $ processMessages pubsub HM.empty) >>= (`shouldSatisfy` (<= 2))
 
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])
