@@ -1510,8 +1510,17 @@ inlineAggNames named = \case
 -- >>> [(length [() | WhereClause _ <- s], length [() | HavingClause _ <- s]) | let s = secs "| summarize count() by kind | where name == \"a\" and count_ > 5"]
 -- [(1,1)]
 transformAST :: [Section] -> [Section]
-transformAST = reorderSections . combineWheres . markPostSummarizeFilters . foldPostSummarizeExtends
+transformAST = reorderSections . combineWheres . markPostSummarizeFilters . foldPostSummarizeExtends . map uniqueAggNames
   where
+    -- Every countif defaults to `countif_` (and two count()s to `count_`); a
+    -- repeated name projects one column twice, which DataFusion refuses to plan.
+    uniqueAggNames = \case
+      SummarizeCommand aggs by -> SummarizeCommand (snd $ mapAccumL rename S.empty aggs) by
+      s -> s
+    rename taken a =
+      let n = aggName a
+          fresh = fromMaybe n $ find (`S.notMember` taken) (n : [n <> show i | i <- [1 :: Int ..]])
+       in (S.insert fresh taken, if fresh == n then a else set (typed @(Maybe Text)) (Just fresh) a)
     -- An extend after a summarize computes from its aggregates, so it becomes part
     -- of that summarize with the names it reads inlined — first, because a
     -- time-series chart draws the first aggregation. Left as an extend,
@@ -1828,6 +1837,8 @@ unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
 --
 -- >>> definedNames <$> parseQueryToAST "summarize count(), slow = avg(duration) by kind"
 -- Right ["count_","slow"]
+-- >>> definedNames <$> parseQueryToAST "summarize countif(duration > 2000000000), countif(duration > 10000000000), count(), count() by kind"
+-- Right ["countif_","countif_1","count_","count_1"]
 definedNames :: [Section] -> [Text]
 definedNames sections =
   [ n

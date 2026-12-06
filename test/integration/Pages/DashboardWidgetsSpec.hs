@@ -754,9 +754,13 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- Every statement a template ships must still scope.
     templates <- DashboardModel.readDashboardsFromDisk "static/public/dashboards"
     let fill = fillQueryTemplate SqlTemplate (variablePresets def testPid.toText Nothing Nothing [] frozenTime <> Map.fromList [("query_ast_filters", "TRUE"), ("table_sort", "1")])
-        statements = [(fromMaybe "" d.file, s) | d <- templates, s <- mapMaybe (.sql) (DashboardModel.allWidgets d) <> [c.statement | v <- fold d.variables, Just c <- [v.sql]] <> [c.statement | k <- fold d.constants, Just c <- [k.sql]]]
+        statements = [(fromMaybe "" d.file, s, src) | d <- templates, (s, src) <- [(s, w.dbSource) | w <- DashboardModel.allWidgets d, Just s <- [w.sql]] <> [(c.statement, Just c.source) | v <- fold d.variables, Just c <- [v.sql]] <> [(c.statement, Just c.source) | k <- fold d.constants, Just c <- [k.sql]]]
     statements `shouldSatisfy` (not . null)
-    [(file, s, postgres) | (file, s) <- statements, postgres <- [True, False], isLeft (LogQueries.scopeUserSql postgres testPid (fill s))] `shouldBe` []
+    -- Scoped for the backend each runs on: endpoint-stats widgets pinned to Postgres read telemetry dropped there by 0313 (42P01).
+    [(file, s) | (file, s, src) <- statements, isLeft (LogQueries.scopeUserSql (src == Just Hasql.SqlPostgres) testPid (fill s))] `shouldBe` []
+    let sessionWidgets = [s | (file, s, Nothing) <- statements, "endpoint-stats" `T.isInfixOf` file, "attributes___session___id" `T.isInfixOf` s]
+    length sessionWidgets `shouldBe` 3
+    for_ sessionWidgets \s -> run telemetry (fill s) >>= (`shouldSatisfy` isRight)
 
     -- /chart_data ran whatever SQL the browser sent; a viewer may run only server-signed SQL.
     let clientSql = "SELECT 'x'::text FROM otel_logs_and_spans WHERE project_id='" <> testPid.toText <> "' LIMIT 1"

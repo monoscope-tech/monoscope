@@ -218,6 +218,12 @@ spec = around withCliResources $ describe "CLI" do
     cliJson tr ["project", "get"] >>= (`shouldHaveKeys` ["summary"])
     cliJson tr ["incidents", "list"] >>= (`shouldHaveKeys` ["data", "pagination"])
 
+  -- An expired login printed {"events":0,"errors":0,...} and exited 0: indistinguishable from a quiet project.
+  it "status_rejectedCredential_exitsWithTheAuthError" \tr -> do
+    pid <- createTestProject tr "status-auth"
+    (ec, out) <- withLiveServer tr \port -> withEnv [("MONOSCOPE_TEST_API_KEY", "not-a-key"), ("MONOSCOPE_API_URL", "http://127.0.0.1:" <> show port)] $ runCLILifecycleLive ["--json", "-p", toString pid.toText, "status"]
+    (ec, out) `shouldBe` (ExitFailure 1, "")
+
   it "issues: status totals beyond the first page, latest-event recency in list and get, picker, bulk acknowledge" \tr -> do
     dbExec
       tr
@@ -424,6 +430,8 @@ spec = around withCliResources $ describe "CLI" do
     let count = ["metrics", "query", "body has \"metricsevt\" | summarize count()", "--since", "1h"]
     cliJson tr count >>= (`shouldHaveKeys` ["dataset"])
     cliJson tr ["metrics", "query", "summarize count() by bin_auto(timestamp) | where resource.service.name == 'nonexistent_xyzzy'", "--since", "1h"] >>= \v -> v ^? key "rows_count" . _Number `shouldBe` Just 0
+    -- summarizeTwoCountifs_distinctColumns: both were aliased countif_, which DataFusion refuses to plan.
+    cliJson tr ["metrics", "query", "summarize countif(duration > 2000000000), countif(duration > 10000000000) by kind", "--since", "1h"] >>= \v -> v ^? key "error" . _String `shouldBe` Nothing
     forM_ [("> 0", ExitSuccess), ("< 0", ExitFailure 1)] \(assertion, code) -> fst <$> runCLILifecycle tr ("--json" : count <> ["--assert", assertion]) `shouldReturn` code
     (nonScalarEc, nonScalar) <- runCLILifecycle tr ["--json", "metrics", "query", "summarize count() by resource.service.name", "--assert", "< 100"]
     nonScalarEc `shouldBe` ExitFailure 1
