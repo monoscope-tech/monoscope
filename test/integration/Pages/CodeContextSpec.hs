@@ -641,7 +641,7 @@ spec = do
             legacy = extractBase64 $ B64.encodeBase64 $ Keys.encryptAPIKey encKey $ encodeUtf8 token
         for_ [(corrupt, alpha.id), (legacy, beta.id)] $ dbExec tr "UPDATE projects.git_credentials SET access_token = ? WHERE id = ?"
         for_ [alpha.id, beta.id] \cid -> credential cid >>= (`shouldSatisfy` isNothing)
-        runQueryEffect tr (Keys.retireLegacyCtr encKey) `shouldReturn` (0, 1)
+        runQueryEffect tr (Keys.retireLegacyCtr encKey) `shouldReturn` (0, 1, 0)
         fmap (.accessToken) <$> credential beta.id `shouldReturn` Just (Just token)
         dbOne @_ @Bool tr "SELECT access_token LIKE 'v1:%' FROM projects.git_credentials WHERE id = ?" (Only beta.id) `shouldReturn` True
         runQueryEffect tr (GitSync.saveTokenCredential encKey testPid Git.GitHub Nothing "empty" "" Nothing) `shouldThrow` (== Keys.EmptySecret)

@@ -457,11 +457,11 @@ spec = around withTestResources do
     let token = legacyFormat legacyId
         listedId = dbOne @_ @UUID.UUID tr [sql| SELECT id FROM projects.project_api_keys WHERE key_prefix = ? |] (Only token)
     dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyId, testPid, token)
-    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (1, 0)
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (1, 0, 0)
     rekeyed <- listedId
     legacyFormat rekeyed `shouldNotBe` token
     (.projectId) <$> toBaseServantResponse tr (Auth.clientMetadataH (Just token)) `shouldReturn` testPid
-    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (0, 0)
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (0, 0, 0)
     listedId `shouldReturn` rekeyed
 
   it "ad attribution: a consenting landing becomes one signup conversion, tags wait for consent, a first ingest is reported once" \tr -> do
