@@ -424,6 +424,46 @@ spec = around withTestResources do
         `shouldThrow` \(e :: SomeException) -> "auth0_callback_failure" `T.isInfixOf` show e
     sessions `shouldReturn` before
 
+  -- authCallback_basicAuthEnabled_refusesSession: on a basic-auth deployment the Auth0 callback still minted
+  -- a session, and any live cookie session got past the wall without credentials.
+  -- basicAuth_passwordRotated_oldSessionRefused: so a session minted under a leaked password (or the public
+  -- demo guest's) kept working after the operator rotated it.
+  it "basicAuth_currentCredentialsOnEveryRequest" \tr -> do
+    let basicCtx pw = tr.trATCtx{Config.config = tr.trATCtx.config{Config.basicAuthEnabled = True, Config.basicAuthUsername = "tester", Config.basicAuthPassword = pw, Config.auth0Domain = "https://auth0.test"}}
+        creds pw = (hAuthorization, "Basic " <> encodeUtf8 (B64T.extractBase64 $ B64.encodeBase64 ("tester:" <> pw)))
+        cookie sid = (hCookie, "monoscope_session=" <> UUID.toASCIIBytes sid)
+        basic pw hdrs = Servant.runHandler $ unAuthHandler (Auth.authHandler tr.trLogger (basicCtx pw)) Wai.defaultRequest{Wai.requestHeaders = hdrs}
+        user = (getResponse tr.trSessAndHeader).user
+        sessions = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions WHERE user_id = ? |] (Only user.id)
+        idp _ _ = pure $ Just $ AE.encode $ AE.object ["access_token" AE..= ("t" :: Text), "email" AE..= user.email, "email_verified" AE..= True]
+    before <- sessions
+    callback <- Servant.runHandler $ effToServantHandlerTest tr.trTestClock tr.trUUIDRef (basicCtx "p1") tr.trLogger tr.trTracerProvider $ withHTTPResponses idp $ Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing
+    errHTTPCode <$> leftToMaybe callback `shouldBe` Just 401
+    sessions `shouldReturn` before
+    Right minted <- basic "p1" [creds "p1"]
+    void $ runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "r" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    let old = (getResponse minted).sessionId.getPersistentSessionId
+        member = (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+    traverse (fmap (leftToMaybe . first errHTTPCode) . basic "p2") [[cookie old], [cookie old, creds "p1"], [cookie Auth.demoGuestSessionId.getPersistentSessionId], [cookie member]]
+      `shouldReturn` replicate 4 (Just 401)
+    isRight <$> basic "p2" [cookie old, creds "p2"] `shouldReturn` True
+
+  -- legacyCtr_keyIdYieldsToken: a legacy token is one deployment-wide keystream XOR its key's id, and ids
+  -- are in URLs and markup, so one legacy token plus any listed id forged that key's bearer.
+  it "legacyCtr_keyIdYieldsToken_isRekeyed" \tr -> do
+    let secret = encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey
+        legacyFormat u = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey secret (encodeUtf8 $ UUID.toText u)
+    legacyId <- UUIDV4.nextRandom
+    let token = legacyFormat legacyId
+        listedId = dbOne @_ @UUID.UUID tr [sql| SELECT id FROM projects.project_api_keys WHERE key_prefix = ? |] (Only token)
+    dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyId, testPid, token)
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (1, 0)
+    rekeyed <- listedId
+    legacyFormat rekeyed `shouldNotBe` token
+    (.projectId) <$> toBaseServantResponse tr (Auth.clientMetadataH (Just token)) `shouldReturn` testPid
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (0, 0)
+    listedId `shouldReturn` rekeyed
+
   it "ad attribution: a consenting landing becomes one signup conversion, tags wait for consent, a first ingest is reported once" \tr -> do
     let adCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0.test", Config.metaCapiAccessToken = Just "capi-token", Config.metaCapiPixelId = Just "123", Config.redditConversionsToken = Just "rdt-token", Config.redditPixelId = Just "t2_px"}}
         -- Dequeue the ad conversion jobs and run them as the worker would, recording what they send.

@@ -75,7 +75,6 @@ import Models.Apis.Uptime qualified as Uptime
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
-import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (OnboardingStep (..))
 import Models.Projects.Projects qualified as Projects
@@ -110,8 +109,8 @@ onboardingGetH pid stepM = do
       q = fromMaybe "" . lookupValueText questions
       host = T.dropWhileEnd (== '/') appCtx.config.hostUrl
       activeKey = do
-        (perms, keys) <- concurrently (ProjectMembers.getSessionPermission pid sess.user.id) (ProjectApiKeys.projectApiKeysByProjectId pid)
-        pure $ if not (Projects.isDemoGuest sess.user) && any (>= ProjectMembers.PEdit) perms then maybe "<API_KEY>" (.keyPrefix) (find (.active) keys) else "<API_KEY>"
+        perms <- ProjectMembers.getSessionPermission pid sess.user.id
+        if not (Projects.isDemoGuest sess.user) && any (>= ProjectMembers.PEdit) perms then Instrument.ensureActiveApiKey appCtx.config.apiKeyEncryptionSecretKey pid else pure "<API_KEY>"
       loadInstrumentData initialTab = do
         ((creds, repos), (latestRun, apiKey)) <-
           concurrently
@@ -199,7 +198,7 @@ suggestProjectName currentTitle email
 
 onboardingQuickStartPostH :: Projects.ProjectId -> QuickStartForm -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
 onboardingQuickStartPostH pid form = do
-  (_, project) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let cleanTitle = let t = T.strip form.projectName in if T.null t then project.title else t
       cleanLoc = let l = T.strip form.location in if l `elem` ["usa", "eu", "asia"] then l else "usa"
       answers = HI.AsJsonb $ AE.object ["location" AE..= cleanLoc, "companyName" AE..= cleanTitle]
@@ -726,7 +725,7 @@ checkIntegrationGet pid languageM = act do
 
 onboardingInfoPostH :: Projects.ProjectId -> OnboardingInfoForm -> ATAuthCtx (RespHeaders (Done OnboardingStepPost))
 onboardingInfoPostH pid form = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let answers = HI.AsJsonb $ AE.object ["companyName" AE..= form.companyName, "companySize" AE..= form.companySize, "foundUsFrom" AE..= form.whereDidYouHearAboutUs]
   Hasql.interpExecute_ [HI.sql| update projects.projects set title=#{form.companyName}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} where id=#{pid} |]
   markStepCompleted pid $ show Info

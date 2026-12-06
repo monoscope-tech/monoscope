@@ -171,8 +171,10 @@ module Models.Projects.Projects (
   AuditEvent (..),
   AuditTarget (..),
   AuditTargetKind (..),
+  AuditActor (..),
   logAuditS,
   logAudit,
+  logAuditAs,
   ActivitySource (..),
   ActorKind (..),
   ActivityEntry (..),
@@ -2080,10 +2082,18 @@ logAuditS pid event sess = logAudit pid event sess Nothing
 
 
 logAudit :: DB es => ProjectId -> AuditEvent -> Session -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
-logAudit pid event sess target metadataM =
+logAudit pid event sess = logAuditAs (AuditActor AKUser (Just sess.user.id) (Just $ CI.original sess.user.email)) pid event
+
+
+-- | Who made an audited change; without a @label@ the user's email names them.
+data AuditActor = AuditActor {kind :: ActorKind, userId :: Maybe UserId, label :: Maybe Text}
+
+
+logAuditAs :: DB es => AuditActor -> ProjectId -> AuditEvent -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
+logAuditAs actor pid event target metadataM =
   EHasql.interpExecute_
-    [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_id, actor_email, metadata, target_kind, target_id, target_title)
-             VALUES (#{pid}, #{event}, #{sess.user.id}, #{CI.original sess.user.email}, #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+    [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_kind, actor_id, actor_email, metadata, target_kind, target_id, target_title)
+             VALUES (#{pid}, #{event}, #{actor.kind}, #{actor.userId}, COALESCE(#{actor.label}, (SELECT email::text FROM users.users WHERE id = #{actor.userId})), #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
 
 
 -- | Which ledger an activity entry comes from: people's changes, issue lifecycle, or AI agent operations.
@@ -2092,9 +2102,10 @@ data ActivitySource = ASAudit | ASIssue | ASAgent
   deriving (AE.ToJSON, Display, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData, ToParamSchema, ToSchema) via WrappedEnumSC 'Nothing "AS" ActivitySource
 
 
-data ActorKind = AKUser | AKAgent | AKSystem
+-- | 'AKApi' is a caller of @/api/v1@ or MCP: an API key, or a session bearer the principal cannot name.
+data ActorKind = AKUser | AKAgent | AKSystem | AKApi
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (AE.ToJSON, Display, HI.DecodeValue, ToSchema) via WrappedEnumSC 'Nothing "AK" ActorKind
+  deriving (AE.ToJSON, Display, HI.DecodeValue, HI.EncodeValue, ToSchema) via WrappedEnumSC 'Nothing "AK" ActorKind
 
 
 -- | One project's activity from every ledger. Newest first; @before@ pages, the filters narrow.

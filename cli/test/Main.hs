@@ -7,6 +7,8 @@ module Main (main) where
 import Brick qualified as B
 import Brick.Widgets.List qualified as BL
 import CLI.Chart
+import CLI.Commands (cliExporterConfig)
+import CLI.Config (CLIConfig (..))
 import CLI.Core (APIError (..), renderAPIError)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView
@@ -20,12 +22,27 @@ import Data.Text qualified as T
 import Data.Vector qualified as V
 import Graphics.Vty.Output qualified as VO
 import Graphics.Vty.Output.Mock (mockTerminal)
+import OpenTelemetry.Exporter.OTLP.Span qualified as OTLP
 import Relude
+import System.Environment (setEnv, unsetEnv)
 import Test.Hspec
 
 
 main :: IO ()
 main = hspec do
+  -- cliOtlpEnvHeaders_toRepoChosenEndpoint: send-event and telemetrygen sent OTEL_EXPORTER_OTLP_HEADERS (often
+  -- another vendor's token) to the api_url a cloned repository's .monoscope.yaml chose.
+  describe "CLI.Commands.cliExporterConfig" do
+    it "keeps the user's OTLP headers away from an api_url a repository chose" do
+      setEnv "OTEL_EXPORTER_OTLP_HEADERS" "authorization=dummy-secret"
+      traverse_ unsetEnv ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"]
+      conf <- OTLP.loadExporterEnvironmentVariables
+      let repo = CLIConfig{apiUrl = "http://127.0.0.1:9", credential = Nothing, projectId = Nothing, untrustedBy = Just ".monoscope.yaml"}
+          headers c = (OTLP.otlpHeaders c, OTLP.otlpTracesHeaders c)
+      headers (cliExporterConfig repo "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k")])
+      headers (cliExporterConfig repo{untrustedBy = Nothing} "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])
+      headers (cliExporterConfig repo "k" conf{OTLP.otlpEndpoint = Just "https://collector.example"}) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])
+
   describe "CLI.Chart" do
     it "sizes the plot to the requested rows and columns" do
       let out = renderTimeseries opts{width = 40, height = 6} [Series "a" [(fromIntegral i, Just (fromIntegral (i * i))) | i <- [0 :: Int .. 9]]]

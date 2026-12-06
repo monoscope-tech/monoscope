@@ -130,7 +130,7 @@ import Jose.Jwt (Jwt (..))
 import Models.Projects.DashboardTemplates (Editable, askTemplates, editableIn)
 import Models.Projects.Dashboards (Dashboard, DashboardId)
 import Models.Projects.Dashboards qualified as Dashboards
-import Models.Projects.ProjectApiKeys (decryptAPIKey, decryptSecret, encryptSecret)
+import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Models.Projects.Projects (PersistentSessionId, ProjectId)
 import Network.HTTP.Client (Manager)
 import Network.Wreq qualified as Wreq
@@ -360,13 +360,10 @@ encryptToken encKey token = encryptSecret encKey (encodeUtf8 token) >>= either t
 
 
 -- | Decrypt an access token. Returns Left with error description if decryption fails.
--- SECURITY: Never falls back to plaintext - callers must handle Left appropriately.
+-- SECURITY: Never falls back to plaintext - callers must handle Left appropriately. Pre-v1
+-- ciphertexts are re-sealed at startup ('Models.Projects.ProjectApiKeys.retireLegacyCtr').
 decryptToken :: ByteString -> Text -> Either Text Text
-decryptToken encKey encryptedB64
-  | ":" `T.isInfixOf` encryptedB64 = decodeUtf8 <$> first show (decryptSecret encKey encryptedB64)
-  | otherwise =
-      bimap ("Base64 decode failed: " <>) (decodeUtf8 . decryptAPIKey encKey)
-        $ B64.decodeBase64Untyped (encodeUtf8 encryptedB64)
+decryptToken encKey = bimap show decodeUtf8 . decryptSecret encKey
 
 
 -- | Decrypt a row's stored PAT in place. A row with no token is a GitHub App installation

@@ -688,10 +688,12 @@ auditLogPage_ pid sourceM actorM entries = settingsSection_ do
       Projects.AKUser -> "user"
       Projects.AKAgent -> "sparkles"
       Projects.AKSystem -> "gear"
+      Projects.AKApi -> "key"
     actorLabel = \case
       Projects.AKUser -> "Unknown user"
       Projects.AKAgent -> "AI agent"
       Projects.AKSystem -> "Monoscope"
+      Projects.AKApi -> "API"
 
 
 requireSettingsWrite :: Projects.ProjectId -> ATAuthCtx Projects.Session

@@ -29,6 +29,7 @@ module Models.Apis.Monitors (
   monitorLimitMessage,
   monitorToggleActiveById,
   MonitorBulkAction (..),
+  monitorAuditEvent,
   monitorsBulkUpdate,
   QueryMonitor (..),
   MonitorAlertConfig (..),
@@ -77,7 +78,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins, planLimits)
+import Models.Projects.Projects (AuditEvent (..), PlanLimits (..), maxMonitorWindowMins, planLimits)
 import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -352,6 +353,16 @@ monitorToggleActiveById pid mid = do
 data MonitorBulkAction = BADeactivate | BAReactivate | BAMute | BAUnmute | BAResolve | BADelete
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "BA" MonitorBulkAction
+
+
+monitorAuditEvent :: MonitorBulkAction -> AuditEvent
+monitorAuditEvent = \case
+  BADelete -> AEMonitorDeleted
+  BAMute -> AEMonitorMuted
+  BAResolve -> AEMonitorResolved
+  BADeactivate -> AEMonitorDeactivated
+  BAReactivate -> AEMonitorReactivated
+  BAUnmute -> AEMonitorUnmuted
 
 
 -- | Apply @action@ to monitors; @durationMinsM@ only matters for 'BAMute'

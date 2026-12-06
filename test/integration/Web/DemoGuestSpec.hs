@@ -3,6 +3,7 @@ module Web.DemoGuestSpec (spec) where
 import BackgroundJobs qualified as Jobs
 import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
+import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
 import Data.Text.Display (display)
@@ -12,6 +13,7 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Effectful.Concurrent (runConcurrent)
 import Effectful.Error.Static (catchError)
+import Models.Apis.Monitors qualified as MonitorsM
 import Models.Apis.Uptime qualified as UptimeM
 import Models.Projects.Dashboards qualified as DashboardsM
 import Models.Projects.Projects qualified as Projects
@@ -21,12 +23,14 @@ import Network.Wai qualified as Wai
 import Network.Wai.Test qualified as WT
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.AIThreads qualified as AIThreads
+import Pages.Bots.Discord qualified as Discord
 import Pages.Charts.Charts qualified as Charts
 import Pages.Dashboards qualified as Dashboards
 import Pages.Home qualified as Home
 import Pages.LogExplorer.Log qualified as Log
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
+import Pages.Projects (TBulkActionForm (..))
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
@@ -77,6 +81,58 @@ spec = around withTestResources $ describe "Shared demo guest" do
     writes guest "guest-acme" `shouldReturn` replicate 8 403
     writes tr "member-acme" `shouldReturn` replicate 8 200
     httpStatus guest (Home.slackConnectPostH testPid) `shouldReturn` 403
+
+  -- demoGuest_monitorRedefiners_needARealMember: #1231 moved monitor creation to members, but the handlers
+  -- that clone, redefine, retitle or reactivate a query monitor still took the guest's demo edit role.
+  it "demoGuest_monitorRedefiners_needARealMember" \tr -> do
+    guest <- asDemoGuest tr
+    let dashForm t = Dashboards.DashboardForm{Dashboards.title = t, Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
+        newDash t = testServant tr (Dashboards.dashboardsPostH testPid (dashForm t)) >> dbOne tr [sql|SELECT id FROM projects.dashboards WHERE project_id = ? AND title = ?|] (testPid, t)
+        rename d = Dashboards.dashboardRenamePatchH testPid d Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing}
+    did <- newDash "Monitored"
+    plain <- newDash "Plain"
+    saved <- (.widget) . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid did Nothing Nothing def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "W", Widget.query = Just "name == \"x\""})
+    wid <- maybe (fail "the saved widget has no id") pure saved.id
+    void $ call tr $ Dashboards.widgetAlertUpsertH testPid wid (Just did) (formOf $ "widgetId=" <> wid <> "&query=name%20%3D%3D%20%22x%22&alertThreshold=1&direction=above")
+    mid <- dbOne tr [sql|SELECT id FROM monitors.query_monitors WHERE project_id = ? AND widget_id = ?|] (testPid, wid)
+    let monitors = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND deleted_at IS NULL|] (Only testPid)
+        writes who =
+          traverse
+            (httpStatus who)
+            [ void $ Dashboards.dashboardWidgetPutH testPid did (Just wid) Nothing saved{Widget.query = Just "name != null", Widget.alertThreshold = Just 0}
+            , void $ Dashboards.dashboardDuplicateWidgetPostH testPid did wid Nothing
+            , void $ rename did
+            , void $ Dashboards.widgetAlertToggleH testPid wid (Just did)
+            , void $ Monitors.alertSingleToggleActiveH testPid (MonitorsM.QueryMonitorId mid)
+            , void $ Monitors.alertMuteH testPid (MonitorsM.QueryMonitorId mid) Nothing
+            , void $ Monitors.alertBulkActionH testPid MonitorsM.BAReactivate (TBulkActionForm [mid])
+            ]
+    before <- monitors
+    writes guest `shouldReturn` replicate 7 403
+    monitors `shouldReturn` before
+    httpStatus guest (rename plain) `shouldReturn` 200
+    writes tr `shouldReturn` replicate 7 200
+
+  -- demoGuest_bindsDiscordGuild: the guest's session id is public, so a scripted callback carrying it and a
+  -- state cookie of its own rebound the demo to the visitor's guild. demoGuest_renamesDemoProject: the
+  -- onboarding forms wrote the demo's title (and the shared guest's name) on edit rights alone.
+  it "demoGuest_cannotRebindOrRetitleTheDemo" \tr -> do
+    guest <- asDemoGuest tr
+    httpStatus guest (Discord.startInstallGetH testPid False) `shouldReturn` 403
+    setupDiscordData tr testPid "operator-guild"
+    let st = testPid.toText <> "__n1"
+        granted _ url = pure $ AE.encode (AE.object ["guild" AE..= AE.object ["id" AE..= ("attacker-guild" :: Text)]]) <$ guard ("oauth2/token" `T.isInfixOf` toText url)
+    void $ runAsBaseRecordingHTTP tr $ withHTTPResponses granted $ Discord.linkDiscordGetH (Just st) (Just "code") (Just "attacker-guild") (Just $ encodeUtf8 $ "monoscope_session=" <> UUID.toText Auth.demoGuestSessionId.getPersistentSessionId <> "; monoscope_discord_state=" <> st)
+    dbOne tr [sql|SELECT guild_id FROM apis.discord WHERE project_id = ?|] (Only testPid) `shouldReturn` ("operator-guild" :: Text)
+    let title = dbOne @_ @Text tr [sql|SELECT title FROM projects.projects WHERE id = ?|] (Only testPid)
+    before <- title
+    traverse
+      (httpStatus guest)
+      [ void $ Onboarding.onboardingQuickStartPostH testPid Onboarding.QuickStartForm{projectName = "Defaced", location = "eu", next = "url"}
+      , void $ Onboarding.onboardingInfoPostH testPid Onboarding.OnboardingInfoForm{firstName = "x", lastName = "y", companyName = "Defaced", companySize = "1", whereDidYouHearAboutUs = "z"}
+      ]
+      `shouldReturn` [403, 403]
+    title `shouldReturn` before
 
   it "demoCleanup_removesMonitoringLeftOnTheDemo" \tr -> do
     other <- createTestProject tr "Not the demo"

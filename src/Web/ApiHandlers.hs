@@ -11,6 +11,7 @@ module Web.ApiHandlers (
   ApiV1Routes (..),
   apiV1OpenApiSpec,
   apiV1Server,
+  apiAuditActor,
   -- Monitors
   apiMonitorsList,
   apiMonitorGet,
@@ -102,6 +103,7 @@ import Control.Lens ((%~), (.~), (?~))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
+import Data.Aeson.Types qualified as AET
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
@@ -413,12 +415,12 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , monitorYaml = apiMonitorYaml pid
     , monitorUpdate = apiMonitorUpdate pid
     , monitorPatch = apiMonitorPatch pid
-    , monitorDelete = apiMonitorDelete pid
+    , monitorDelete = apiMonitorDelete who pid
     , monitorToggleActive = apiMonitorToggleActive pid
     , monitorMute = apiMonitorMute pid
     , monitorUnmute = apiMonitorUnmute pid
     , monitorResolve = apiMonitorResolve pid
-    , monitorBulk = apiMonitorBulk pid
+    , monitorBulk = apiMonitorBulk who pid
     , eventsQuery = apiEventsQuery queryEvents pid
     , shareLinkCreate = apiShareLinkCreate pid
     , -- Dashboards
@@ -429,7 +431,7 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , dashboardApply = apiDashboardApply actor pid
     , dashboardUpdate = apiDashboardUpdate pid
     , dashboardPatch = apiDashboardPatch pid
-    , dashboardDelete = apiDashboardDelete pid
+    , dashboardDelete = apiDashboardDelete who pid
     , dashboardDuplicate = apiDashboardDuplicate actor pid
     , dashboardStar = apiDashboardStar pid
     , dashboardUnstar = apiDashboardUnstar pid
@@ -437,18 +439,18 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , dashboardWidgetUpsert = apiDashboardWidgetUpsert pid
     , dashboardWidgetDelete = apiDashboardWidgetDelete pid
     , dashboardWidgetsReorder = apiDashboardWidgetsReorder pid
-    , dashboardBulk = apiDashboardBulk pid
+    , dashboardBulk = apiDashboardBulk who pid
     , -- API keys
       apiKeysList = apiKeysList pid
     , apiKeyGet = apiKeyGet pid
-    , apiKeyCreate = apiKeyCreate pid
-    , apiKeyActivate = apiKeyActivate pid
-    , apiKeyDeactivate = apiKeyDeactivate pid
-    , apiKeyDelete = apiKeyDelete pid
+    , apiKeyCreate = apiKeyCreate who pid
+    , apiKeyActivate = apiKeyActivate who pid
+    , apiKeyDeactivate = apiKeyDeactivate who pid
+    , apiKeyDelete = apiKeyDelete who pid
     , -- Project, endpoints, log patterns
       meGet = apiMe pid
     , projectGet = apiProjectGet pid
-    , projectPatch = apiProjectPatch pid
+    , projectPatch = apiProjectPatch who pid
     , endpointsList = apiEndpointsList pid
     , endpointGet = apiEndpointGet pid
     , logPatternsList = apiLogPatternsList pid
@@ -479,13 +481,27 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , teamsBulk = apiTeamsBulk pid
     , membersList = apiMembersList pid
     , memberGet = apiMemberGet pid
-    , memberAdd = apiMemberAdd pid
-    , memberPatch = apiMemberPatch pid
-    , memberRemove = apiMemberRemove pid
+    , memberAdd = apiMemberAdd who pid
+    , memberPatch = apiMemberPatch who pid
+    , memberRemove = apiMemberRemove who pid
     , mcp = mcpHandler
     }
   where
     pid = principal.projectId
+    who = apiAuditActor actor principal
+
+
+-- | The audit log's actor for an @/api/v1@ or MCP write. A session bearer reaches here as
+-- 'ApiKeyPrincipal' with only its role, so it is named by that role.
+apiAuditActor :: ApiActor -> ApiPrincipal -> Projects.AuditActor
+apiAuditActor actor principal = case actor of
+  MemberPrincipal uid -> Projects.AuditActor Projects.AKUser (Just uid) Nothing
+  ApiKeyPrincipal -> Projects.AuditActor Projects.AKApi Nothing $ Just case principal of
+    APIKey _ scope -> "API key (" <> display scope <> ")"
+    Authenticated _ -> "API session (admin)"
+    Editor _ -> "API session (editor)"
+    Viewer _ -> "API session (viewer)"
+    DemoReader _ -> "Demo visitor"
 
 
 -- | Return the value or refuse with a 404 for @r@.
@@ -623,8 +639,10 @@ apiMonitorPatch pid mid patch = do
       }
 
 
-apiMonitorDelete :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx NoContent
-apiMonitorDelete pid mid = withRefetchNoContent (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BADelete Nothing [mid])
+apiMonitorDelete :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx NoContent
+apiMonitorDelete who pid mid = do
+  m <- apiMonitorGet pid mid
+  NoContent <$ Monitors.monitorsBulkUpdate pid Monitors.BADelete Nothing [mid] <* Projects.logAuditAs who pid Projects.AEMonitorDeleted (Just $ Projects.AuditTarget Projects.ATMonitor mid.toText m.alertConfig.title) Nothing
 
 
 -- | Verify a resource belongs to the project via @fetch@, run a mutation,
@@ -656,11 +674,11 @@ apiMonitorResolve :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx 
 apiMonitorResolve pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAResolve Nothing [mid])
 
 
-apiMonitorBulk :: Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
-apiMonitorBulk pid ba =
+apiMonitorBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
+apiMonitorBulk who pid ba =
   bulkExec
     ba
-    [ (slug, count $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
+    [ (slug, count $ auditedBulk who pid (Monitors.monitorAuditEvent act) ba $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
     | (slug, act) <- [("delete", Monitors.BADelete), ("activate", Monitors.BAReactivate), ("deactivate", Monitors.BADeactivate), ("mute", Monitors.BAMute), ("unmute", Monitors.BAUnmute), ("resolve", Monitors.BAResolve)]
     ]
   where
@@ -759,8 +777,10 @@ apiDashboardPatch pid did patch = do
   apiDashboardGet pid did
 
 
-apiDashboardDelete :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx NoContent
-apiDashboardDelete pid did = withRefetchNoContent (apiDashboardGet pid did) (Dashboards.deleteDashboardsByIds pid (V.singleton did))
+apiDashboardDelete :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx NoContent
+apiDashboardDelete who pid did = do
+  d <- apiDashboardGet pid did
+  NoContent <$ Dashboards.deleteDashboardsByIds pid (V.singleton did) <* Projects.logAuditAs who pid Projects.AEDashboardDeleted (Just $ Projects.AuditTarget Projects.ATDashboard did.toText d.summary.title) Nothing
 
 
 apiDashboardDuplicate :: ApiActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
@@ -844,30 +864,35 @@ apiKeyGet :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx A
 apiKeyGet pid kid = toApiKeySummary <$> (ownedOr RApiKey pid =<< ProjectApiKeys.getProjectApiKey kid)
 
 
-apiKeyCreate :: Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
-apiKeyCreate pid inp = do
+apiKeyCreate :: Projects.AuditActor -> Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
+apiKeyCreate who pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
   encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
   k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
+  Projects.logAuditAs who pid Projects.AEApiKeyCreated Nothing (Just $ AE.object ["title" AE..= inp.title, "scope" AE..= k.keyScope])
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
 
-apiKeyActivate :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
-apiKeyActivate pid kid = withRefetch (apiKeyGet pid kid) (ProjectApiKeys.activateApiKey kid)
+apiKeyActivate :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
+apiKeyActivate who pid kid = withRefetch (apiKeyGet pid kid) (ProjectApiKeys.activateApiKey kid <* auditKey who pid Projects.AEApiKeyActivated kid)
 
 
-apiKeyDeactivate :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
-apiKeyDeactivate pid kid = do
+apiKeyDeactivate :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
+apiKeyDeactivate who pid kid = do
   s <- apiKeyGet pid kid
-  _ <- revokeKey kid
+  _ <- revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid
   -- getProjectApiKey filters to active keys, so return pre-fetched summary with active=False
   pure $ s & #active .~ False
 
 
-apiKeyDelete :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx NoContent
-apiKeyDelete pid kid = withRefetchNoContent (apiKeyGet pid kid) (revokeKey kid)
+apiKeyDelete :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx NoContent
+apiKeyDelete who pid kid = withRefetchNoContent (apiKeyGet pid kid) (revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid)
+
+
+auditKey :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ()
+auditKey who pid event kid = Projects.logAuditAs who pid event Nothing (Just $ AE.object ["key_id" AE..= kid])
 
 
 -- | Revoking in the database alone left the key authenticating from 'projectKeyCache' for up
@@ -884,9 +909,14 @@ apiEventsQuery queryEvents pid q = queryEvents pid q.query q.since q.from q.to q
 
 
 -- | Bulk action: currently supports "delete".
-apiDashboardBulk :: Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
-apiDashboardBulk pid ba =
-  bulkExec ba [("delete", count $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
+apiDashboardBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
+apiDashboardBulk who pid ba =
+  bulkExec ba [("delete", count $ auditedBulk who pid Projects.AEDashboardDeleted ba $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
+
+
+-- | A bulk write, audited once with the ids it was asked for when it changed anything.
+auditedBulk :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> BulkAction UUID.UUID -> ATBaseCtx Int64 -> ATBaseCtx Int64
+auditedBulk who pid event ba act = act >>= \n -> n <$ when (n > 0) (Projects.logAuditAs who pid event Nothing (Just $ AE.object ["ids" AE..= ba.ids]))
 
 
 -- | Payload for POST /share. event_type defaults to "request" (log/span also accepted).
@@ -967,11 +997,12 @@ apiProjectGet pid = do
 
 
 -- | Partial update: only provided fields change. 0 rows affected ⇒ 404.
-apiProjectPatch :: Projects.ProjectId -> Projects.ProjectPatch -> ATBaseCtx ProjectFull
-apiProjectPatch pid patch = do
+apiProjectPatch :: Projects.AuditActor -> Projects.ProjectId -> Projects.ProjectPatch -> ATBaseCtx ProjectFull
+apiProjectPatch who pid patch = do
   now <- Time.currentTime
   n <- Projects.patchProjectSettings pid patch now
   when (n == 0) $ refuse $ NotFound RProject
+  Projects.logAuditAs who pid Projects.AEProjectUpdated Nothing Nothing
   apiProjectGet pid
 
 
@@ -1418,8 +1449,8 @@ apiMemberGet pid uid = toMemberSummary <$> fetchMemberByUserId pid uid
 
 -- | Add a member by email or user_id. Email lookup creates a stub user if no
 -- matching row exists (mirrors the HTML manage-members flow).
-apiMemberAdd :: Projects.ProjectId -> MemberAdd -> ATBaseCtx MemberSummary
-apiMemberAdd pid req = do
+apiMemberAdd :: Projects.AuditActor -> Projects.ProjectId -> MemberAdd -> ATBaseCtx MemberSummary
+apiMemberAdd who pid req = do
   uid <- case (req.userId, req.email) of
     (Just u, _) -> u <$ (notFoundOr RUser =<< Projects.userById u)
     (Nothing, Just e) ->
@@ -1428,20 +1459,26 @@ apiMemberAdd pid req = do
       refuse MemberIdentityMissing
   _ <- PM.insertProjectMembers [PM.CreateProjectMembers{projectId = pid, userId = uid, permission = fromMaybe PM.PView req.permission}]
   Jobs.insertJob $ Jobs.SlackConnectSync pid False
+  auditMember who pid Projects.AEMemberAdded uid ["permission" AE..= fromMaybe PM.PView req.permission]
   apiMemberGet pid uid
 
 
-apiMemberPatch :: Projects.ProjectId -> Projects.UserId -> MemberPatch -> ATBaseCtx MemberSummary
-apiMemberPatch pid uid p = do
+apiMemberPatch :: Projects.AuditActor -> Projects.ProjectId -> Projects.UserId -> MemberPatch -> ATBaseCtx MemberSummary
+apiMemberPatch who pid uid p = do
   m <- fetchMemberByUserId pid uid
   PM.updateProjectMembersPermissons [(m.id, p.permission)]
+  auditMember who pid Projects.AEMemberPermissionChanged uid ["permission" AE..= p.permission]
   apiMemberGet pid uid
 
 
-apiMemberRemove :: Projects.ProjectId -> Projects.UserId -> ATBaseCtx NoContent
-apiMemberRemove pid uid = do
+apiMemberRemove :: Projects.AuditActor -> Projects.ProjectId -> Projects.UserId -> ATBaseCtx NoContent
+apiMemberRemove who pid uid = do
   m <- fetchMemberByUserId pid uid
-  NoContent <$ PM.softDeleteProjectMembers (m.id :| [])
+  NoContent <$ PM.softDeleteProjectMembers (m.id :| []) <* auditMember who pid Projects.AEMemberRemoved uid []
+
+
+auditMember :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> Projects.UserId -> [AET.Pair] -> ATBaseCtx ()
+auditMember who pid event uid = Projects.logAuditAs who pid event Nothing . Just . AE.object . (("user_id" AE..= uid) :)
 
 
 -- | GET /api/v1/facets — return the precomputed facet summary for a project.

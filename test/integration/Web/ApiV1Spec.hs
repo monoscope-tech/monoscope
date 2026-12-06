@@ -297,6 +297,7 @@ spec = describe "API v1" do
     it "monitors: CRUD, persisted active/scope/compiled SQL, notification fields, bulk results and 404" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
+          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
           stored mid = runQueryEffect tr (Monitors.queryMonitorById mid) >>= maybe (fail "monitor not stored") pure
           input t q = (def :: ApiT.MonitorInput){ApiT.title = t, ApiT.query = q, ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
       created <- runB $ ApiH.apiMonitorCreate testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
@@ -350,17 +351,18 @@ spec = describe "API v1" do
       inactive.deactivatedAt `shouldSatisfy` isJust
       (.deactivatedAt) <$> stored inactive.id >>= (`shouldSatisfy` isJust)
       spare <- runB $ ApiH.apiMonitorCreate testPid (input "bulk-b" "summarize count()")
-      deleted <- runB $ ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [inactive.id.unwrap, spare.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      deleted <- runB $ ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [inactive.id.unwrap, spare.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       (length deleted.succeeded, deleted.failed) `shouldBe` (2, [])
       bogus <- replicateM 2 UUIDV4.nextRandom
-      missing <- runB $ ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = bogus, ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      missing <- runB $ ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = bogus, ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       -- SDK wire shape: each failure is {id, error}, not a tuple.
       missing.succeeded `shouldBe` []
       map (\f -> (f.id, f.error)) missing.failed `shouldMatchList` map (,"not applied") bogus
-      runB (ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "nuke", ApiT.ids = [], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldThrow` anyException
+      runB (ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "nuke", ApiT.ids = [], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldThrow` anyException
       runB (ApiH.apiMonitorGet testPid (Monitors.QueryMonitorId UUID.nil)) `shouldThrow` anyException
-      NoContent <- runB $ ApiH.apiMonitorDelete testPid created.id
-      pass
+      NoContent <- runB $ ApiH.apiMonitorDelete keyActor testPid created.id
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event LIKE 'monitor%' ORDER BY id|] (Only testPid)
+        `shouldReturn` [("monitor_deleted", Nothing), ("monitor_deleted", Just "toggle")]
 
     -- monitors_queryMonitorLoop_unboundedCountIntervalWindow: one project's monitors (any count, due
     -- every tick, any window) held up every other project's evaluation in the one fleet-wide loop.
@@ -395,6 +397,7 @@ spec = describe "API v1" do
     it "dashboards: create into everyone, star, apply idempotently without taking over repository-owned paths, bulk and single delete" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
+          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
           input t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Just ["a"], ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
           doc p t = ApiT.DashboardYAMLDoc{ApiT.filePath = p, ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
       created <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid (input "d1")
@@ -412,14 +415,16 @@ spec = describe "API v1" do
       localDash <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "overview.yaml" "Local overview")
       localDash.summary.id `shouldNotBe` remote.summary.id
       fmap (.title) <$> runQueryEffect tr (Dashboards.getDashboardByProjectId testPid remote.summary.id) `shouldReturn` Just "Repository overview"
-      bulk <- runB $ ApiH.apiDashboardBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [applied.summary.id.unwrap, localDash.summary.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      bulk <- runB $ ApiH.apiDashboardBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [applied.summary.id.unwrap, localDash.summary.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       length bulk.succeeded `shouldBe` 2
-      NoContent <- runB $ ApiH.apiDashboardDelete testPid created.summary.id
-      pass
+      NoContent <- runB $ ApiH.apiDashboardDelete keyActor testPid created.summary.id
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event LIKE 'dashboard%' ORDER BY id|] (Only testPid)
+        `shouldReturn` [("dashboard_deleted", Nothing), ("dashboard_deleted", Just "d1")]
 
     it "teams, members, API keys, project and /me round-trip" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr
+          keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
       created <- runB $ ApiH.apiTeamCreate testPid $ ApiT.TeamInput "ops" "ops-team" (Just "Ops oncall") Nothing (Just ["ops@example.com"]) Nothing Nothing Nothing Nothing
       (created.summary.name, created.summary.handle, created.summary.isEveryone) `shouldBe` ("ops", "ops-team", False)
       (.summary.id) <$> runB (ApiH.apiTeamGet testPid created.summary.id) `shouldReturn` created.summary.id
@@ -434,23 +439,28 @@ spec = describe "API v1" do
       t2 <- runB $ ApiH.apiTeamCreate testPid (team "t-b" "t-b")
       (length . (.succeeded)) <$> runB (ApiH.apiTeamsBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [t1.summary.id, t2.summary.id], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldReturn` 2
 
-      added <- runB $ ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Just "member@example.com", ApiT.userId = Nothing, ApiT.permission = Just PM.PView}
+      added <- runB $ ApiH.apiMemberAdd keyActor testPid ApiT.MemberAdd{ApiT.email = Just "member@example.com", ApiT.userId = Nothing, ApiT.permission = Just PM.PView}
       (added.email, added.permission) `shouldBe` ("member@example.com", PM.PView)
-      (.permission) <$> runB (ApiH.apiMemberPatch testPid added.userId (ApiT.MemberPatch PM.PAdmin)) `shouldReturn` PM.PAdmin
-      NoContent <- runB $ ApiH.apiMemberRemove testPid added.userId
-      (runB (ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
+      (.permission) <$> runB (ApiH.apiMemberPatch keyActor testPid added.userId (ApiT.MemberPatch PM.PAdmin)) `shouldReturn` PM.PAdmin
+      NoContent <- runB $ ApiH.apiMemberRemove keyActor testPid added.userId
+      (runB (ApiH.apiMemberAdd keyActor testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
 
-      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
+      key' <- runB $ ApiH.apiKeyCreate keyActor testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
       (key'.summary.title, T.null key'.key) `shouldBe` ("k1", False)
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
-      (.active) <$> runB (ApiH.apiKeyDeactivate testPid key'.summary.id) `shouldReturn` False
+      (.active) <$> runB (ApiH.apiKeyDeactivate keyActor testPid key'.summary.id) `shouldReturn` False
 
       me <- runB $ ApiH.apiMe testPid
       (me.projectId, me.project.id) `shouldBe` (testPid, testPid)
       let emptyPatch = Projects.ProjectPatch Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-      (.summary.title) <$> runB (ApiH.apiProjectPatch testPid emptyPatch{Projects.title = Just "Plan B Patched"}) `shouldReturn` "Plan B Patched"
+      (.summary.title) <$> runB (ApiH.apiProjectPatch keyActor testPid emptyPatch{Projects.title = Just "Plan B Patched"}) `shouldReturn` "Plan B Patched"
       (.summary.title) <$> runB (ApiH.apiProjectGet testPid) `shouldReturn` "Plan B Patched"
+      -- apiv1Writes_skipAuditLog: /api/v1 and MCP writes to members, keys, the project, monitors and dashboards
+      -- left no audit entry, so a leaked key or an unexpected admin showed nothing on the audit page.
+      map (\e -> (e.event, e.actorKind, e.actor))
+        <$> runQueryEffect tr (Projects.projectActivity testPid [] (Just Projects.ASAudit) Nothing Nothing 100)
+        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
 
     it "tenant scoping: another project's resources are 404 by id and absent from listings" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -461,7 +471,7 @@ spec = describe "API v1" do
       monitor <- runB $ ApiH.apiMonitorCreate otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
       dash <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       foreignTeam <- runB $ ApiH.apiTeamCreate otherPid (team "foreign" "foreign")
-      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
+      foreignKey <- runB $ ApiH.apiKeyCreate (ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey otherPid ScopeFull)) otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
       [ownId, foreignId] <- replicateM 2 (UUIDId <$> UUIDV4.nextRandom)
       sourceId <- UUIDV4.nextRandom
       runB
