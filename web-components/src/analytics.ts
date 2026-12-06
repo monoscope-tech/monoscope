@@ -124,6 +124,29 @@ export const sankeyOptions = (opt: any, source: Source, styles: AnalyticsStyles,
 };
 
 // The filters before a query's analysis, so a click can open the events behind a step, cell or node.
-export const analysisFilters = (query: string) => query.split(/\|\s*(?=(funnel|retention|paths)\b)/)[0].trim();
+export const analysisFilters = (query: string) => (/^\s*(funnel|retention|paths)\b/.test(query) ? '' : query.split(/\|\s*(?=(funnel|retention|paths)\b)/)[0].trim());
+
+// A flow node's busiest onward path, as funnel steps: the node, then the commonest next page while one
+// exists that the path hasn't visited. `level` is the node's column (0 for the first page).
+export const flowPathFrom = (source: Source, level: number, node: string, steps = 3): string[] => {
+  const { rows } = columns(source);
+  const path = [node];
+  for (let depth = level + 1; path.length < steps; depth++) {
+    const from = path[path.length - 1];
+    const next = rows
+      .filter((r) => Number(r[0]) === depth && String(r[1]) === from && String(r[2]) !== '$exit' && !path.includes(String(r[2])))
+      .sort((a, b) => Number(b[3]) - Number(a[3]))[0];
+    if (!next) break;
+    path.push(String(next[2]));
+  }
+  return path;
+};
+
+// Where people went after a funnel step: flows from it, counted by the funnel's person, over the field the step names.
+export const nextFlowsQuery = (query: string, step: string) => {
+  const by = /\bfunnel\b.*?\bby\s+([\w.]+)/.exec(query)?.[1];
+  const field = /^([\w.]+)\s*==/.exec(step)?.[1] ?? 'attributes.url.path';
+  return [analysisFilters(query), `paths${by ? ` by ${by}` : ''} node ${field} from (${step}) depth 3`].filter(Boolean).join(' | ');
+};
 export const analysisNodeField = (query: string) => /\bpaths\b.*?\bnode\s+([\w.]+)/.exec(query)?.[1];
 export const analysisTop = (query: string) => Number(/\bpaths\b.*?\btop\s+(\d+)/.exec(query)?.[1] ?? 10);

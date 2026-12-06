@@ -1357,7 +1357,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (galleryVm.baseTemplate, gallery.file, gallery.readOnly) `shouldBe` (Nothing, Just "endpoint-stats.yaml", Nothing)
 
   it "dashboard page and templates: variables, tabs, settle probe, URL precedence; template SQL runs; KQL widgets filter, fail and recover" \tr -> do
-    let var k m v = DashboardModel.Variable{key = k, title = Nothing, multi = m, required = Nothing, reloadOnChange = Nothing, helpText = Nothing, _vType = DashboardModel.VTValues, sql = Nothing, facetField = Nothing, query = Nothing, options = Nothing, value = v, dependsOn = Nothing, sqlSig = Nothing}
+    let var k m v = DashboardModel.Variable{key = k, title = Nothing, multi = m, required = Nothing, reloadOnChange = Nothing, helpText = Nothing, _vType = DashboardModel.VTValues, sql = Nothing, facetField = Nothing, query = Nothing, options = Nothing, value = v, dependsOn = Nothing, defaultSql = Nothing, sqlSig = Nothing}
         render dash = renderT $ Dashboards.DashboardGet testPid (UUIDId UUID.nil) dash (DashboardModel.mkDashboardVM (UUIDId UUID.nil) testPid frozenTime (Projects.UserId UUID.nil)){DashboardModel.schema = Just dash, DashboardModel.title = "t"} []
         tab n = (def :: DashboardModel.Tab){DashboardModel.name = n}
     -- Lucid merged a duplicated data-tagify-mode, silently making multi-select variables single-select.

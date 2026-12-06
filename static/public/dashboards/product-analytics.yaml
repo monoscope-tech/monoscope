@@ -20,16 +20,42 @@ variables:
         WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___user___id IS NOT NULL {{time_filter}}
         GROUP BY 1 ORDER BY count(*) DESC LIMIT 50
     multi: false
+    # Until picked, the steps follow the commonest path: the page most sessions start on, then the
+    # page that most often comes next, and the one after that.
+    default_sql:
+      source: timefusion
+      statement: |
+        SELECT p FROM (
+          SELECT first_value(attributes___url___path ORDER BY timestamp) AS p FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}}
+          GROUP BY attributes___session___id)
+        GROUP BY p ORDER BY count(*) DESC, p LIMIT 1
   - key: step2
     title: Step 2
     type: query
     sql: *routes
     multi: false
+    default_sql:
+      source: timefusion
+      statement: |
+        WITH v AS (
+          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
+        SELECT n FROM v WHERE p = '{{var-step1}}' AND n IS NOT NULL AND n <> p GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
   - key: step3
     title: Step 3
     type: query
     sql: *routes
     multi: false
+    default_sql:
+      source: timefusion
+      statement: |
+        WITH v AS (
+          SELECT attributes___url___path AS p, lead(attributes___url___path) OVER (PARTITION BY attributes___session___id ORDER BY timestamp) AS n
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND attributes___url___path IS NOT NULL AND attributes___session___id IS NOT NULL {{time_filter}})
+        SELECT n FROM v WHERE p = '{{var-step2}}' AND n IS NOT NULL AND n <> p AND n <> '{{var-step1}}' GROUP BY n ORDER BY count(*) DESC, n LIMIT 1
   - key: person
     title: Person
     type: query

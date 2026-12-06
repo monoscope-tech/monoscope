@@ -4,7 +4,7 @@ import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List (elemIndex)
 import Data.Text qualified as T
-import Data.Time (UTCTime (..), addDays, addUTCTime)
+import Data.Time (NominalDiffTime, UTCTime (..), addDays, addUTCTime)
 import Data.Vector qualified as V
 import Models.Apis.LogQueries qualified as LogQueries
 import Pages.Bots.Utils qualified as Bots
@@ -118,3 +118,17 @@ spec = around withTestResources $ describe "Product analytics" do
         widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)
     widgetFor [] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 1")
     widgetFor [("var-step1", Just "/")] >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1")
+    -- With sessions to read, the steps default to the commonest path: the first page, then what follows.
+    key <- createTestAPIKey tr pid "pickers"
+    now <- getTestTime tr.trTestClock
+    let view user sid (path, mins) = do
+          (trId, spanId) <- (,) <$> hexId <*> (T.take 16 <$> hexId)
+          ingestSpanReq tr $ mkSpanRequest trId spanId Nothing ("GET " <> path) [] Nothing [mkAttr "user.id" user, mkAttr "session.id" sid, mkAttr "url.path" path] (mkResource key []) (addUTCTime (negate $ 3600 - mins * 60) now)
+    mapM_ (view "a" "sa") ([("/", 0), ("/pricing", 1), ("/signup", 2)] :: [(Text, NominalDiffTime)])
+    mapM_ (view "b" "sb") ([("/", 0), ("/pricing", 1)] :: [(Text, NominalDiffTime)])
+    defaulted <- overview []
+    defaulted `shouldNotSatisfy` T.isInfixOf prompt
+    -- The page carries the values it ran with, so the browser writes them into the URL its refetches read.
+    defaulted `shouldContainAll` ["var-step1&quot;:&quot;/&quot;", "var-step2&quot;:&quot;/pricing&quot;", "var-step3&quot;:&quot;/signup&quot;"]
+    -- A step the viewer cleared stays cleared rather than snapping back to its default.
+    overview [("var-step3", Just "")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")

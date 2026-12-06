@@ -84,6 +84,7 @@ module Pages.Dashboards (
 ) where
 
 import Control.Lens
+import Control.Monad (foldM)
 import Data.Aeson qualified as AE
 import Data.Default
 import Data.Effectful.Hasql qualified
@@ -144,7 +145,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -494,7 +495,7 @@ dashboardPage_ pid dashId dash dashVM allParams = do
       constants = constantsJson allParams
 
   let visibleWidgetCount = maybe (length dash.widgets) (maybe 0 (length . (.widgets)) . (!!? activeTabIdx)) dash.tabs
-  section_ [class_ "h-full"] $ div_ ([class_ "mx-auto mb-20 pt-2 pb-6 max-md:pb-20 max-md:px-2 px-4 gap-3.5 w-full flex flex-col group/pg", id_ "dashboardPage", data_ "constants" constants, data_ "dashboard-id" dashIdText, data_ "widget-count" (show visibleWidgetCount), data_ "settled-url" (urls.dashboardSettledPost pid dashId)] <> [data_ "read-only" "" | readOnly]) do
+  section_ [class_ "h-full"] $ div_ ([class_ "mx-auto mb-20 pt-2 pb-6 max-md:pb-20 max-md:px-2 px-4 gap-3.5 w-full flex flex-col group/pg", id_ "dashboardPage", data_ "constants" constants, data_ "var-values" (varValuesJson allParams), data_ "dashboard-id" dashIdText, data_ "widget-count" (show visibleWidgetCount), data_ "settled-url" (urls.dashboardSettledPost pid dashId)] <> [data_ "read-only" "" | readOnly]) do
     -- Only warn when a constant actually ran and returned zero rows (Just []).
     -- result == Nothing means the query was skipped (nothing references it) or
     -- failed (logged separately) — neither is a "no data" condition.
@@ -1211,6 +1212,12 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
 -- | The resolved @const-*@ params a swapped panel's widgets substitute into their queries.
 constantsJson :: [(Text, Maybe Text)] -> Text
 constantsJson params = encodeText $ HM.fromList [(k, fromMaybe "" v) | (k, v) <- params, "const-" `T.isPrefixOf` k]
+
+
+-- | The variable values a render ran with, defaults included. The browser adds any the URL lacks,
+-- because every refetch, picker and shared link reads the URL.
+varValuesJson :: [(Text, Maybe Text)] -> Text
+varValuesJson params = encodeText $ HM.fromList [(k, v) | (k, Just v) <- params, "var-" `T.isPrefixOf` k, not (T.null v)]
 
 
 widgetMonitorTitle :: Text -> Maybe Text -> Text
@@ -2695,9 +2702,24 @@ resolveDashboardParams pid now timeParams allParams dash = do
       pure [("const-endpointFilter", Just sqlFilter), ("const-endpointFilter-kql", Just kqlFilter)]
     _ -> pure []
   let paramsWithEndpoint = endpointParams <> filter (\(key, _) -> key `notElem` map fst endpointParams) allParams
-  (constants, params) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
+  (constants, paramsWithConstants) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
+  -- A variable absent from the URL takes its @default_sql@'s first value, in order, so a later
+  -- variable's default can read an earlier one's; one the viewer cleared (present, empty) stays
+  -- empty. No row, an error or a blown budget leaves it empty.
+  params <- foldM (fillDefault $ map fst paramsWithEndpoint) paramsWithConstants (fold dash.variables)
   dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently (processVariable pid now timeParams params)
   pure (dash', params)
+  where
+    (fromD, toD, _) = let (sinceStr, fromDStr, toDStr) = timeParams in TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
+    fillDefault inUrl ps v
+      | Just sql <- v.defaultSql <&> #statement %~ fillQueryTemplate SqlTemplate (variablePresets def pid.toText fromD toD ps now)
+      , k `notElem` inUrl =
+          withRenderBudget ("variable-default:" <> v.key) ps
+            $ LogQueries.executeSecuredQuery pid sql 1
+            <&> either (const ps) (maybe ps (\val -> (k, Just val) : filter ((/= k) . fst) ps) . nonEmptyT . (listToMaybe <=< listToMaybe) . queryRowsToText)
+      | otherwise = pure ps
+      where
+        k = "var-" <> v.key
 
 
 -- | Tag a widget, and each child, with the empty pickers its query uses. Such a query would compare
@@ -2810,7 +2832,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
             dashboardTabStrip_ pid dashId activeTabIdx (fold dash''.variables) (fold dash''.tabs) paramsWithTab [hxSwapOob_ "outerMorph"]
             whenJust dash''.variables \_ -> dashboardVariables_ pid dashId (Dashboards.variablesForTab dash'' (snd <$> activeTabInfo)) [hxSwapOob_ "true"]
             unless (null $ fold dash''.variables) $ dashboardViews_ pid dashId dash'' dashVM paramsWithTab [hxSwapOob_ "true"]
-            div_ [class_ "dashboard-tabs-container", id_ "dashboard-tabs-content", data_ "constants" $ constantsJson paramsWithTab]
+            div_ [class_ "dashboard-tabs-container", id_ "dashboard-tabs-content", data_ "constants" $ constantsJson paramsWithTab, data_ "var-values" $ varValuesJson paramsWithTab]
               $ case promptM of
                 Just v -> variablePickerModal_ pid dashId (Just tabSlug) paramsWithTab v
                 Nothing -> whenJust (dash''.tabs >>= (!!? activeTabIdx)) \activeTab ->

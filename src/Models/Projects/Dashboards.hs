@@ -178,6 +178,9 @@ data Variable = Variable
   , options :: Maybe [[Text]]
   , value :: Maybe Text
   , dependsOn :: Maybe Text -- Variable this one depends on
+  , defaultSql :: Maybe SecuredSql
+  -- ^ The value when the URL lacks the variable (a cleared one stays empty): the first column of its first row, run after the variables
+  -- before it have theirs, so a step can default to what follows the step before.
   , sqlSig :: Maybe Text -- runtime: 'Widget.sqlSignature' of sql, so a viewer's option refresh may run it
   }
   deriving stock (Generic, Show, THS.Lift)

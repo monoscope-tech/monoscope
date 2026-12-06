@@ -1774,6 +1774,11 @@ renderChart actions widget = do
                       span_ [data_ countAttr "", class_ "tabular-nums text-textWeak"] ""
               item "all" "All requests" "cell-count" ""
               item "errors" "Errors only" "cell-errors" "text-textError"
+            -- A funnel step or flow node offers its events and the same path in the other view.
+            whenJust (lookup widget.wType ([(WTFunnel, "Where people went next"), (WTSankey, "Funnel from here")] :: [(WidgetType, Text)])) \other ->
+              div_ [id_ $ chartId <> "_path_menu", term "popover" "auto", role_ "menu", Aria.label_ "Explore this step", class_ "m-0 w-52 origin-top-left rounded-lg border border-strokeWeak bg-bgRaised p-1 text-xs text-textStrong shadow-lg transition-[opacity,scale,display,overlay] transition-discrete duration-150 ease-(--ease-out-quint) starting:open:scale-95 starting:open:opacity-0"]
+                $ forM_ ([("events", "Open events"), ("other", other)] :: [(Text, Text)]) \(action, label) ->
+                  button_ [type_ "button", role_ "menuitem", data_ "path-action" action, class_ "flex w-full cursor-pointer items-center rounded px-2 py-1.5 text-left hover:bg-fillWeak active:bg-fillHover focus-visible:bg-fillWeak"] $ toHtml label
             -- A stat tile's value already says "0"; the two-line overlay only clips inside it.
             unless isStat
               $ div_

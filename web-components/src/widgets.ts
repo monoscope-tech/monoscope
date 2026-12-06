@@ -11,7 +11,7 @@ import { legendLayout } from './chart-legend';
 import { dayBarsOptions } from './day-bars';
 import { reviveFunctions } from './chart-functions';
 import { geomapOptions, registerWorld } from './geomap';
-import { analysisFilters, analysisNodeField, analysisTop, funnelOptions, retentionOptions, sankeyOptions } from './analytics';
+import { analysisFilters, analysisNodeField, analysisTop, flowPathFrom, funnelOptions, nextFlowsQuery, retentionOptions, sankeyOptions } from './analytics';
 import debounce from 'lodash/debounce';
 const INITIAL_FETCH_INTERVAL = 5000;
 const $ = (id: string) => document.getElementById(id);
@@ -1304,17 +1304,53 @@ export const chartWidget = (raw: WidGetData) => {
       editor.handleAddQuery(filter);
       }
     });
-  // A funnel step or flow node opens the events behind it in the explorer, over the same window.
+  // A funnel step or flow node offers the events behind it, and the same path in the other view:
+  // where a step's people went next, or a funnel along a node's busiest onward path.
   if (chartType === 'funnel' || chartType === 'sankey')
     chart.on('click', (p: any) => {
-      const field = analysisNodeField(widgetData.query ?? '');
-      const value = chartType === 'funnel' ? p.data?.label : p.dataType === 'node' && field ? String(p.name).slice(String(p.name).indexOf('|') + 1) : undefined;
+      const query = widgetData.query ?? '';
+      const field = analysisNodeField(query);
+      const name = String(p.name ?? '');
+      const value = chartType === 'funnel' ? p.data?.label : p.dataType === 'node' && field ? name.slice(name.indexOf('|') + 1) : undefined;
       if (!value || value === '$exit' || value === 'Other') return;
-      const filter = chartType === 'funnel' ? value : `${field} == ${JSON.stringify(value)}`;
-      const params = new URLSearchParams();
-      copyParams(new URLSearchParams(window.location.search), params);
-      params.set('query', [analysisFilters(widgetData.query ?? ''), filter].filter(Boolean).join(' | '));
-      window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
+      // A dashboard query still carries its variables; the page URL holds their values.
+      const vars = new URLSearchParams(window.location.search);
+      const filled = query.replace(/\{\{var-([\w-]+)\}\}/g, (_, k) => vars.get(`var-${k}`) ?? '');
+      const explore = (q: string, viz?: string) => {
+        const params = new URLSearchParams();
+        copyParams(vars, params);
+        params.set('query', q);
+        if (viz) params.set('viz_type', viz);
+        window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
+      };
+      const actions: Record<string, () => void> = {
+        events: () => explore([analysisFilters(filled), chartType === 'funnel' ? value : `${field} == ${JSON.stringify(value)}`].filter(Boolean).join(' | ')),
+        other: chartType === 'funnel'
+          ? () => explore(nextFlowsQuery(filled, value), 'sankey')
+          : () => {
+              const url = new URL(window.location.href);
+              const path = flowPathFrom(opt.dataset.source, Number(name.split('|')[0]), value);
+              // A path shorter than the funnel leaves the rest unset, to be picked, not a stale step.
+              [1, 2, 3].forEach((i) => (path[i - 1] ? url.searchParams.set(`var-step${i}`, path[i - 1]) : url.searchParams.delete(`var-step${i}`)));
+              window.location.href = url.href;
+            },
+      };
+      const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
+      const click = p.event?.event as MouseEvent | undefined;
+      // "Funnel from here" fills a dashboard's step pickers; without them only the events remain.
+      const otherItem = menu?.querySelector<HTMLElement>('[data-path-action=other]');
+      if (otherItem) otherItem.hidden = chartType === 'sankey' && !document.querySelector('.dash-variable-input[name=step1]');
+      if (!menu || !click || otherItem?.hidden) return actions.events();
+      menu.style.cssText = `position:fixed;inset:auto;left:${Math.min(click.clientX, window.innerWidth - 216)}px;top:${click.clientY + 8}px`;
+      menu.onclick = (e) => {
+        const action = (e.target as Element).closest<HTMLElement>('[data-path-action]')?.dataset.pathAction;
+        if (!action) return;
+        menu.hidePopover();
+        actions[action]?.();
+      };
+      chart.dispatchAction({ type: 'hideTip' });
+      menu.showPopover();
+      menu.querySelector<HTMLElement>('[data-path-action]')?.focus();
     });
   chart.on('legendselectchanged', ({ name, selected }: { name: string; selected: Record<string, boolean> }) => {
     if (shiftClick) {
