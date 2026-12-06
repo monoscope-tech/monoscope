@@ -405,7 +405,8 @@ spec = around withTestResources do
     renderT <$> call tr (Settings.bringS3GetH pid) >>= (`shouldNotSatisfy` T.isInfixOf "fixture-secret")
     -- byoS3EndpointUnvetted: a custom endpoint was probed (and stored) wherever it pointed.
     let prod = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.environment = Config.Prod}}}
-    connectsTo (\port -> call prod $ Settings.brings3PostH pid saved{Projects.endpointUrl = "http://127.0.0.1:" <> show port}) `shouldReturn` False
+    -- s3Endpoint_devEnvironment_internalEndpointIsRefused: ENVIRONMENT=DEV, the compose default, skipped that vetting.
+    for_ @[] [prod, tr] \env -> connectsTo (\port -> call env $ Settings.brings3PostH pid saved{Projects.endpointUrl = "http://127.0.0.1:" <> show port}) `shouldReturn` False
     fmap (.endpointUrl) . (.s3Bucket) <$> projectOf tr pid `shouldReturn` Just ""
     -- The anonymous demo guest edits the demo project, but never sees its storage settings.
     Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect

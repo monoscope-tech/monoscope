@@ -200,7 +200,8 @@ brings3PostH pid submitted = do
           $ bool (fromString $ toString endpoint) Minio.awsCI (T.null endpoint)
       validationFailed msg = addRespHeaders page.content{rejected = Just (s3Form, msg)}
   res <-
-    if T.null endpoint || ctx.config.environment == Dev || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
+    -- In Dev only the server's own storage endpoint (a local MinIO) skips the public-https rule.
+    if T.null endpoint || (ctx.config.environment == Dev && endpoint == ctx.config.s3Endpoint) || ("https://" `T.isPrefixOf` T.toLower endpoint && safeScrapeUrl endpoint)
       then first humanizeMinioErr <$> liftIO (Storage.runMinio ctx.tenantManager connectInfo $ Minio.bucketExists s3Form.bucket)
       else pure $ Left "The custom endpoint must be a public https:// URL."
   case res of
