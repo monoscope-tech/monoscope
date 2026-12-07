@@ -221,13 +221,13 @@ maxCachedKeys = 10_000
 
 
 -- | Whether @key@ has the shape of a token 'encodeApiKeyB64' mints (@v1:@ and 92 base64 characters)
--- or minted before it (48). Anything else cannot match a @key_prefix@, so it is refused before it
--- costs a lookup or a cache entry.
+-- or minted before it (48, standard or URL-safe base64).
+-- Anything else cannot match a @key_prefix@, so it is refused before it costs a lookup or a cache entry.
 --
--- >>> map wellFormedApiKey ["z6YeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu+7ugOpZ9jtR94qV", "", "invalid-key", "v1:AAAA", T.replicate 47 "a", T.replicate 49 "a", "00000000-0000-0000-0000-000000000000", "v1:" <> T.replicate 48 "a", T.replicate 48 "-"]
--- [True,False,False,False,False,False,False,False,False]
+-- >>> map wellFormedApiKey ["z6YeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu+7ugOpZ9jtR94qV", "l_VeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu-7ugOpZ9jtR94qV", "", "invalid-key", "v1:AAAA", T.replicate 47 "a", T.replicate 49 "a", "00000000-0000-0000-0000-000000000000", "v1:" <> T.replicate 48 "a", T.replicate 48 "."]
+-- [True,True,False,False,False,False,False,False,False,False]
 wellFormedApiKey :: Text -> Bool
-wellFormedApiKey key = T.length b64 == (if versioned then 92 else 48) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['+', '/', '='])) b64
+wellFormedApiKey key = T.length b64 == (if versioned then 92 else 48) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['+', '/', '=', '-', '_'])) b64
   where
     (versioned, b64) = maybe (False, key) (True,) $ T.stripPrefix secretVersion key
 

@@ -33,6 +33,7 @@ module System.Tracing (
 import Data.Aeson qualified as AE
 import Data.Char (isAsciiLower)
 import Data.HashMap.Strict qualified as HM
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Effectful
 import Effectful.Concurrent (Concurrent, forkIO)
@@ -184,6 +185,16 @@ backgroundTaskTimeoutMicros = 30_000_000 -- 30s
 -- tracer is captured when the manager is built, so build it after the global provider is set.
 -- URLs carry credentials (webhook tokens, signed ids), so the URL attributes the
 -- instrumentation recorded are overwritten, in both semconv spellings, with 'redactUrl'ed copies.
+-- Every header is redacted from a failed request's 'show' (http-client hides only @Authorization@):
+-- a logged exception printed Postmark's @X-Postmark-Server-Token@ and would print a scrape target's own.
+--
+-- >>> import Control.Exception (try)
+-- >>> import Data.List (isInfixOf)
+-- >>> m <- newTracedManager HC.defaultManagerSettings
+-- >>> req <- HC.parseRequest "http://127.0.0.1:1/"
+-- >>> Left e <- try @HC.HttpException (HC.httpLbs req{HC.requestHeaders = [("X-Postmark-Server-Token", "s3cret")]} m)
+-- >>> ("s3cret" `isInfixOf` displayException e, "<REDACTED>" `isInfixOf` displayException e)
+-- (False,True)
 newTracedManager :: HC.ManagerSettings -> IO HC.Manager
 newTracedManager settings = do
   traced <- OHC.instrumentManagerSettings OHC.httpClientInstrumentationConfig settings
@@ -197,7 +208,7 @@ newTracedManager settings = do
               attrs :: [(Text, Text)]
               attrs = [("url.full", full), ("http.url", full), ("http.target", target), ("url.path", T.takeWhile (/= '?') target), ("url.query", T.dropWhile (/= '?') target)]
           whenJustM (Context.lookupSpan <$> Context.getContext) \sp -> traverse_ (uncurry (Trace.addAttribute sp)) attrs
-          pure r'
+          pure r'{HC.redactHeaders = S.fromList (fst <$> HC.requestHeaders r')}
       }
 
 
