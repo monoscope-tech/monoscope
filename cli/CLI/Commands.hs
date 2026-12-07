@@ -42,6 +42,7 @@ module CLI.Commands (
   StatusOpts (..),
   -- Telemetry generation
   runTelemetryGen,
+  cliExporterConfig,
   TelemetryGenOpts (..),
   -- Send event
   runSendEvent,
@@ -1470,17 +1471,25 @@ tryOpenBrowser u = whenJust (toString <$> openableUrl u) \url ->
 
 -- | Point the OTel SDK at the configured endpoint/service/resources and run @act@
 -- with a tracer and a synchronous @send@ that exits nonzero unless the span was exported.
+-- | The exporter sends both header lists, so ours carries the env's and the general one is cleared.
+-- They go only where the user pointed: an OTEL endpoint, or an api_url no repository's
+-- @.monoscope.yaml@ chose ('resolveConfig' keeps the user's credentials from it the same way).
+cliExporterConfig :: CLIConfig -> Text -> OTLP.OTLPExporterConfig -> OTLP.OTLPExporterConfig
+cliExporterConfig cfg key conf =
+  conf
+    { OTLP.otlpEndpoint = conf.otlpEndpoint <|> Just (toString $ T.dropWhileEnd (== '/') cfg.apiUrl)
+    , OTLP.otlpHeaders = Nothing
+    , OTLP.otlpTracesHeaders = Just $ ("x-api-key", encodeUtf8 key) : filter ((/= "x-api-key") . fst) (fold $ guard userChosen *> (conf.otlpTracesHeaders <|> conf.otlpHeaders))
+    }
+  where
+    userChosen = isNothing cfg.untrustedBy || isJust (conf.otlpTracesEndpoint <|> conf.otlpEndpoint)
+
+
 withCliTracer :: (IOE :> es, Ingestion :> es) => CLIConfig -> Text -> [(Text, Text)] -> (Tracer -> (Trace.Span -> IO ()) -> IO a) -> Eff es a
 withCliTracer cfg service resources act = do
   key <- ingestionKey cfg >>= validateOrDie
   liftIO $ do
-    conf <- OTLP.loadExporterEnvironmentVariables
-    exporter <-
-      OTLP.otlpExporter
-        conf
-          { OTLP.otlpEndpoint = conf.otlpEndpoint <|> Just (toString $ T.dropWhileEnd (== '/') cfg.apiUrl)
-          , OTLP.otlpTracesHeaders = Just $ ("x-api-key", encodeUtf8 key) : filter ((/= "x-api-key") . fst) (fold $ conf.otlpTracesHeaders <|> conf.otlpHeaders)
-          }
+    exporter <- OTLP.otlpExporter . cliExporterConfig cfg key =<< OTLP.loadExporterEnvironmentVariables
     builtIn <- Trace.detectBuiltInResources
     envAttributes <- ResourceDetect.detectResourceAttributes
     (processor, spanBuffer) <- inMemoryListExporter

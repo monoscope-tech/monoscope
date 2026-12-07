@@ -183,9 +183,9 @@ authHandler logger env =
                 Just ps | ps.user.getUser.email == CI.mk basicEmail -> pure ps.id
                 _ -> fst <$> authorizeUserAndPersist Nothing True "Basic" "Auth" "" basicEmail
             session (Just sessId) Nothing
-          -- Without credentials only a live cookie session gets in; anything else is
-          -- challenged for basic auth instead of being redirected to Auth0.
-          Nothing -> cookieSession >>= maybe (throwError basicAuthChallenge) (const cookieAuth)
+          -- Browsers resend the credentials on every request, so a cookie alone never gets in:
+          -- one minted under a rotated password, by an IdP, or the public demo guest's would.
+          Nothing -> throwError basicAuthChallenge
 
 
 -- | An unsafe-method request a browser marks as coming from another site.
@@ -607,6 +607,7 @@ authCallbackH
   -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] (Html ()))
 authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
   envCfg <- ask @AuthContext
+  when envCfg.config.basicAuthEnabled $ throwError basicAuthChallenge
   pool <- asks pool
   resp <- runExceptT do
     code <- hoistEither $ note "invalid code " codeM

@@ -51,8 +51,7 @@ import "cryptonite" Crypto.PubKey.Ed25519 qualified as Ed25519
 -- on this browser, which 'linkDiscordGetH' requires back.
 startInstallGetH :: Projects.ProjectId -> Bool -> ATAuthCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] Servant.NoContent)
 startInstallGetH pid onboarding = do
-  sess <- Projects.getSession
-  unlessM (any (>= ProjectMembers.PEdit) <$> ProjectMembers.getSessionPermission pid sess.user.id) $ throwError err403
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   nonce <- UUID.toText <$> UUID.genUUID
   envCfg <- asks @AuthContext (.config)
   let oauthState = T.intercalate "__" $ [pid.toText] <> ["onboarding" | onboarding] <> [nonce]
@@ -79,6 +78,8 @@ linkDiscordGetH pidM' codeM guildIdM cookieM = do
   installer <- runMaybeT do
     guard $ or $ liftA2 constEqText pidM' (decodeUtf8 <$> L.lookup discordStateCookie cookies)
     sess <- MaybeT . Projects.getPersistentSession =<< hoistMaybe (Projects.sessionIdFromCookies cookies)
+    -- The demo guest's session id is public, so a scripted request could carry it.
+    guard $ not $ Projects.isDemoGuest sess.user.getUser
     pid <- hoistMaybe pidM
     guard . any (>= ProjectMembers.PEdit) =<< lift (ProjectMembers.getSessionPermission pid sess.userId)
   case (pidM, codeM, guildIdM, installer) of

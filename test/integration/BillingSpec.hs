@@ -228,9 +228,11 @@ spec = around withTestResources do
     scoped <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Just " /services/api/ "}
     (.rootPath) <$> scoped.statusRun `shouldBe` Just "services/api"
     renderT <$> call tr (Onboarding.onboardingServiceRootsGetH pid (Just "acme/api")) >>= (`shouldSatisfy` T.isInfixOf "will start from its root")
-    -- Instrument hub exposes active API key for editors
+    -- onboardingSnippet_fullKey_isNeverShown: the hub's browser snippet ships its key in a public bundle,
+    -- and it showed whichever active key came first, a full-access one included.
+    dbExec tr [sql|UPDATE projects.project_api_keys SET key_scope = 'full' WHERE project_id = ?|] (Only pid)
     step (Just Onboarding.Instrument) >>= \case
-      Onboarding.InstrumentHubStep{apiKey = k} -> k `shouldNotBe` "<API_KEY>"
+      Onboarding.InstrumentHubStep{apiKey = k} -> dbOne @_ @Text tr [sql|SELECT key_scope FROM projects.project_api_keys WHERE key_prefix = ?|] (Only k) `shouldReturn` "ingest"
       other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
 
   it "onboardingInstrument_concurrentStartsAdmitOneRun" \tr0 -> do

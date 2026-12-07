@@ -624,7 +624,9 @@ spec = do
           html `shouldNotSatisfy` T.isInfixOf "name=\"credentialId\""
           for_ ["Unlink", "Link repository", "Save review settings", "Install GitHub App", "Connect with token"] \control -> html `shouldNotSatisfy` T.isInfixOf control
 
-      it "credentialEncryption_usesFreshNoncesAuthenticatesCiphertextAndReadsLegacyTokens" \tr -> do
+      -- legacyCtrPat_keystreamFromAnyLegacyKey: PATs sealed before the v1 envelope were AES-CTR under the
+      -- null IV, so one legacy key's (id, token) pair decrypted them; they are re-sealed, never read as is.
+      it "credentialEncryption_usesFreshNoncesAuthenticatesCiphertextAndReencryptsLegacyTokens" \tr -> do
         let encKey = BS.replicate 32 7
             token = "same-provider-token"
             credential cid = runQueryEffect tr $ GitSync.getGitHubCredential encKey testPid cid
@@ -638,8 +640,10 @@ spec = do
         let corrupt = "v1:" <> extractBase64 (B64.encodeBase64 $ BS.map (`xor` 1) bytes)
             legacy = extractBase64 $ B64.encodeBase64 $ Keys.encryptAPIKey encKey $ encodeUtf8 token
         for_ [(corrupt, alpha.id), (legacy, beta.id)] $ dbExec tr "UPDATE projects.git_credentials SET access_token = ? WHERE id = ?"
-        credential alpha.id >>= (`shouldSatisfy` isNothing)
+        for_ [alpha.id, beta.id] \cid -> credential cid >>= (`shouldSatisfy` isNothing)
+        runQueryEffect tr (Keys.retireLegacyCtr encKey) `shouldReturn` (0, 1, 0)
         fmap (.accessToken) <$> credential beta.id `shouldReturn` Just (Just token)
+        dbOne @_ @Bool tr "SELECT access_token LIKE 'v1:%' FROM projects.git_credentials WHERE id = ?" (Only beta.id) `shouldReturn` True
         runQueryEffect tr (GitSync.saveTokenCredential encKey testPid Git.GitHub Nothing "empty" "" Nothing) `shouldThrow` (== Keys.EmptySecret)
 
       it "repositoryConnections_foldGithubCasingAndKeepNestedNamespaces" \tr -> do

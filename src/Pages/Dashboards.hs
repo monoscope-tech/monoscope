@@ -964,6 +964,8 @@ dashboardWidgetPutH pid dashId widgetIdM tabSlugM widget = act do
                 }
         pure $ updated <$ guard (synced updated /= synced monitor)
     pure do
+      -- A monitor runs and notifies through operator accounts, which the demo guest never drives.
+      when (isJust monitorUpdateM) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
       -- The render-time tab slug comes back in the posted JSON; it must not be persisted.
       _ <- updateSchema ed (updateDashboardWidgets dash tabSlugM' normalizedWidgetIdM widgetUpdated{Widget._tabSlug = Nothing}) Nothing
       syncDashboardAndQueuePush pid dashId
@@ -1750,7 +1752,7 @@ instance Outcome WidgetMonitorStatus where
 
 widgetAlertToggleH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done WidgetMonitorStatus))
 widgetAlertToggleH pid widgetId dashboardIdM = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   monitor <- Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId `whenNothingM` throwError err404{errBody = "Widget monitor not found"}
   void $ Monitors.monitorToggleActiveById pid monitor.id
   done . WidgetMonitorStatus pid widgetId dashboardIdM =<< Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId
@@ -2301,17 +2303,16 @@ data DashboardRenameForm = DashboardRenameForm
 dashboardRenamePatchH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardRenameForm -> ATAuthCtx (ActionResult EditRefusal DashboardRenamed)
 dashboardRenamePatchH pid dashId form = act do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  monitors <- filter ((== Just dashId) . (.dashboardId)) <$> Monitors.queryMonitorsAll pid
+  unless (null monitors) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   withEditableDash pid dashId \ed dashVM _ ->
     Right <$> do
       _ <- updateTitle ed form.title
       when (form.title /= dashVM.title) $ Projects.logAudit pid Projects.AEDashboardRenamed sess (Just $ Projects.AuditTarget Projects.ATDashboard dashId.toText form.title) (Just $ AE.object ["from" AE..= dashVM.title])
       whenJust dashVM.schema \schema -> void $ updateSchema ed (schema & #title ?~ form.title) Nothing
-      when (form.title /= dashVM.title) do
-        monitors <- Monitors.queryMonitorsAll pid
-        forM_ monitors \monitor ->
-          when (monitor.dashboardId == Just dashId)
-            $ whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
-              void $ Monitors.queryMonitorUpsert monitor{Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle form.title widget.title}}
+      when (form.title /= dashVM.title) $ forM_ monitors \monitor ->
+        whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
+          void $ Monitors.queryMonitorUpsert monitor{Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle form.title widget.title}}
       let newPath = dashFilePath (fromMaybe "" form.fileDir) form.title
       when (isNothing dashVM.gitSyncId && Just newPath /= dashVM.filePath) $ void $ GitSync.updateDashboardGitInfo [(dashId, newPath, "")]
       syncDashboardAndQueuePush pid dashId
@@ -2445,6 +2446,8 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
         -- Clone alert if original widget has one
         existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
         newAlertIdM <- forM existingMonitorM \monitor -> do
+          -- Cloning a widget's monitor needs a real member; the demo guest may copy plain widgets.
+          void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
           newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
           let newMonitor =
                 monitor

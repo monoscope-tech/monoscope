@@ -95,6 +95,11 @@ runMonoscope tp =
           $ "Refusing to start outside ENVIRONMENT=DEV with the published default "
           <> T.intercalate ", " published
           <> "; set your own values."
+        -- Before serving: a pre-v1 git PAT no longer decrypts until it is re-sealed.
+        retired <- liftIO (Safe.tryAny $ runBackground l env tp $ ProjectApiKeys.retireLegacyCtr $ encodeUtf8 env.config.apiKeyEncryptionSecretKey)
+        runLogT "startup" l LogInfo case retired of
+          Left e -> LogBase.logAttention "Legacy AES-CTR ciphertexts were not retired" (AE.object ["error" AE..= show @Text e])
+          Right (keys, pats, left) -> (if left > 0 then LogBase.logAttention else LogBase.logInfo) "Legacy AES-CTR ciphertexts retired" (AE.object ["api_keys" AE..= keys, "git_pats" AE..= pats, "git_pats_unreadable" AE..= left])
         runServer l envWithLiveTail{backgroundScope = Just backgroundScope} tp
 
 

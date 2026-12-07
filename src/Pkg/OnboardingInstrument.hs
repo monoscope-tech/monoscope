@@ -15,6 +15,7 @@ module Pkg.OnboardingInstrument (
   listServiceRoots,
   buildDiffPreview,
   safeRepoPath,
+  ensureActiveApiKey,
 ) where
 
 import Control.Lens ((.~), (?~), (^.))
@@ -377,10 +378,11 @@ fallbackPlan detected repoName
         ]
 
 
+-- | The key setup instructions embed, browser bundles included: ingest-only, minted when the project has none.
 ensureActiveApiKey :: (DB es, Time :> es, UUIDEff.UUIDEff :> es) => Text -> Projects.ProjectId -> Eff es Text
 ensureActiveApiKey encKey pid = do
   keys <- ProjectApiKeys.projectApiKeysByProjectId pid
-  case find (.active) keys of
+  case find (\k -> k.active && isNothing k.deletedAt && k.keyScope == ProjectApiKeys.ScopeIngest) keys of
     Just k -> pure k.keyPrefix
     Nothing -> do
       keyUuid <- UUIDEff.genUUID

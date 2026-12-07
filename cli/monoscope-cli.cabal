@@ -152,6 +152,7 @@ test-suite cli-tests
     , base
     , brick
     , bytestring
+    , hs-opentelemetry-exporter-otlp
     , hspec
     , monoscope-cli
     , relude  >=1.2.0.0

@@ -13,6 +13,7 @@ module Models.Projects.ProjectApiKeys (
   activateApiKey,
   restrictToIngest,
   decryptAPIKey,
+  retireLegacyCtr,
   SecretError (..),
   encryptSecret,
   decryptSecret,
@@ -281,6 +282,25 @@ encryptAPIKey key = Cipher.ctrCombine ctx Cipher.nullIV
 -- | @decryptAPIKey secretKey ciphertext@ — inverse of 'encryptAPIKey'.
 decryptAPIKey :: ByteString -> ByteString -> ByteString
 decryptAPIKey = encryptAPIKey
+
+
+-- | Retire the pre-v1 AES-256-CTR null-IV ciphertexts. They all shared one keystream, which any
+-- legacy key's (id, token) pair gave away. A key whose token is still its id's encryption gets a
+-- fresh id (the token its holders use keeps matching @key_prefix@), and each git PAT is re-sealed
+-- with 'encryptSecret'. Idempotent; yields (keys re-identified, PATs re-sealed, PATs left unreadable).
+retireLegacyCtr :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> Eff es (Int, Int, Int)
+retireLegacyCtr secret = do
+  keys :: [(UUID.UUID, Text)] <- Hasql.interp [HI.sql| SELECT id, key_prefix FROM projects.project_api_keys WHERE key_prefix NOT LIKE 'v1:%' |]
+  let derived = V.fromList [kid | (kid, tok) <- keys, legacyPlain tok == Just (UUID.toASCIIBytes kid)]
+  unless (V.null derived) $ Hasql.interpExecute_ [HI.sql| UPDATE projects.project_api_keys SET id = gen_random_uuid() WHERE id = ANY(#{derived}) |]
+  pats <- forM [[HI.sql|projects.git_credentials|], [HI.sql|projects.git_sync|]] \table -> do
+    rows :: [(UUID.UUID, Text)] <- Hasql.interp [HI.sql| SELECT id, access_token FROM ^{table} WHERE access_token NOT LIKE 'v1:%' |]
+    (,length rows) . sum <$> forM rows \(rid, old) -> flip (maybe $ pure 0) (legacyPlain old) \plain ->
+      whenRightM 0 (encryptSecret secret plain) \sealed -> Hasql.interpExecute [HI.sql| UPDATE ^{table} SET access_token = #{sealed} WHERE id = #{rid} AND access_token = #{old} |]
+  let sealed = fromIntegral $ sum (map fst pats)
+  pure (V.length derived, sealed, sum (map snd pats) - sealed)
+  where
+    legacyPlain = fmap (decryptAPIKey secret) . rightToMaybe . B64.decodeBase64Untyped . encodeUtf8
 
 
 data SecretError = EmptySecret | InvalidSecretKey | InvalidSecretEnvelope | SecretAuthenticationFailed

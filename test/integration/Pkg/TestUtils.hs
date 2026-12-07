@@ -287,7 +287,7 @@ import System.Logging qualified as Logging
 import System.Server qualified as Server
 import System.Tracing (Tracing)
 import System.Tracing qualified as Tracing
-import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ActionResult, Done (..), Refused (..), RespHeaders, atAuthToBase, atAuthToBaseTest, effToServantHandlerTest, effToServantHandlerTestHTTP)
+import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ActionResult, ApiPrincipal (..), Done (..), Refused (..), RespHeaders, atAuthToBase, atAuthToBaseTest, effToServantHandlerTest, effToServantHandlerTestHTTP)
 import Test.Hspec (Expectation, Spec, SpecWith, anyException, around, aroundAll, beforeWith, describe, expectationFailure, it, pendingWith, runIO, sequential, shouldBe, shouldContain, shouldMatchList, shouldNotBe, shouldNotContain, shouldNotSatisfy, shouldReturn, shouldSatisfy, shouldThrow)
 import Text.RE.TDFA.Text (ed, (*=~/))
 import Unsafe.Coerce (unsafeCoerce)
@@ -2054,11 +2054,13 @@ parseISOTime t = fromMaybe (error $ "invalid ISO-8601 timestamp in CLI test path
 routeDeleteRequest :: TestResources -> Text -> IO (Response LBS.ByteString)
 routeDeleteRequest tr path
   | "/api/v1/" `T.isPrefixOf` path = case T.splitOn "/" (T.drop 8 path) of
-      ["monitors", mid] -> jsonRoute tr (AE.Null <$ ApiH.apiMonitorDelete testPid (monitorId mid))
-      ["dashboards", did] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardDelete testPid (parseUUIDId did))
+      ["monitors", mid] -> jsonRoute tr (AE.Null <$ ApiH.apiMonitorDelete cliKey testPid (monitorId mid))
+      ["dashboards", did] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardDelete cliKey testPid (parseUUIDId did))
       ["dashboards", did, "star"] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardUnstar testPid (parseUUIDId did))
       other -> error $ "runHTTPtoServant: unhandled DELETE api/v1/" <> T.intercalate "/" other
   | otherwise = error $ "runHTTPtoServant: unhandled DELETE path: " <> path
+  where
+    cliKey = ApiH.apiAuditActor ApiKeyPrincipal (APIKey testPid ScopeFull)
 
 
 ----------------------------------------------------------------------
