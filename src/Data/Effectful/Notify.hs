@@ -480,7 +480,7 @@ runNotifyProduction = interpret $ \_ -> \case
         case result of
           SlackSent _ -> pass
           SlackAccepted -> pass
-          SlackRateLimited seconds -> Log.logAttention "Slack delivery rate limited" (context, seconds)
+          SlackRateLimited seconds -> Log.logWarn "Slack delivery rate limited" (context, seconds)
           SlackRejected reason -> Log.logAttention "Slack rejected the message" (context, reason)
           SlackAmbiguous -> Log.logAttention "Slack delivery outcome is unknown; reconciliation required" context
         pure result
