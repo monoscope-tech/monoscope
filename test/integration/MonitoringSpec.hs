@@ -482,8 +482,8 @@ spec = describe "Monitoring" do
       -- last_evaluated NULL failed the decoder for the whole row set: one never-evaluated monitor
       -- stopped every monitor from being checked (10,384 failed QueryMonitorsCheck jobs from 2026-08-07).
       dbExec tr [sql|UPDATE monitors.query_monitors SET last_evaluated = NULL WHERE id = ?|] (Only never)
-      actives <- runTestBg t0 tr Monitors.getActiveQueryMonitors
-      [i | i <- [skip, broken, healthy, never], i `notElem` map (.id) actives] `shouldBe` []
+      actives <- runTestBg t0 tr $ Monitors.getActiveQueryMonitors t0
+      [i | i <- [skip, broken, healthy, never], i `elem` map (.id) actives] `shouldBe` [broken, healthy, never]
       (find ((== never) . (.id)) actives >>= (.lastEvaluated)) `shouldBe` Nothing
       evalMonitorsAt t0 tr
       (.currentStatus) <$> fetchMonitor tr skip `shouldReturn` Monitors.MSNormal

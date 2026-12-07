@@ -86,6 +86,7 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (MonitorInput (..))
+import Models.Apis.Monitors qualified as Monitors
 import Models.Ids qualified as Projects
 import Models.Projects.ApiKeyScope (ApiKeyScope)
 import Models.Projects.Dashboards qualified as Dashboards
@@ -128,6 +129,7 @@ data ApiError
   | UserNotCreated
   | UnknownBulkAction Text
   | NonPositiveTimeWindow
+  | MonitorOverLimit Monitors.MonitorLimit
   | InvalidMonitorQuery Text
   | Required Text
   | EveryoneTeamNotUpdatable
@@ -160,6 +162,7 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       UnknownBulkAction a -> (err400, PUnknownBulkAction, "Unknown bulk action: " <> a, Just "action")
       NonPositiveTimeWindow -> (err400, PNonPositiveTimeWindow, "time_window_mins must be positive", Just "time_window_mins")
       InvalidMonitorQuery m -> (err400, PInvalidQuery, m, Just "query")
+      MonitorOverLimit l -> (err400, PInvalidValue, Monitors.monitorLimitMessage l, case l of Monitors.IntervalBelowPlan _ -> Just "check_interval_mins"; Monitors.WindowTooLong -> Just "time_window_mins"; Monitors.MonitorCapReached _ -> Nothing)
       Required f -> (err400, PRequired, f <> " is required", Just f)
       EveryoneTeamNotUpdatable -> (err400, PEveryoneTeamNotUpdatable, "The everyone team cannot be updated via this endpoint", Nothing)
       EveryoneTeamNotDeletable -> (err400, PEveryoneTeamNotDeletable, "The everyone team cannot be deleted", Nothing)

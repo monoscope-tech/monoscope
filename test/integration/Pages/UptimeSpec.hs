@@ -105,6 +105,30 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     claimed "us-east" `shouldReturn` [shop.id]
     renderT <$> call tr (Uptime.uptimeCheckGetH pid shop.id (Just "7D")) >>= (`shouldContainAll` ["Virginia · us-east · no worker"])
 
+  -- uptime_unboundedChecks_shareProbeClaimAndJobQueue: one project's checks had no count, took the
+  -- fleet-wide claim oldest-first, and re-queued faster than workers drained them.
+  it "uptime_checksCapped_claimFair_queueBounded" \tr -> do
+    let checks pid n = dbExec tr [sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url, scrape_interval_seconds, extra_labels) SELECT ?, 'uptime', 'c' || g, 'https://example.com/' || g, 60, '{}' FROM generate_series(1, ?) g|] (pid, n :: Int)
+        tick = runTestBg frozenTime tr $ Jobs.processBackgroundJob tr.trATCtx (Jobs.PrometheusScrapeTick frozenTime)
+        queued = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'PrometheusScrapeOne' AND status = 'queued'|] ()
+    free <- createTestProject tr "uptime-free"
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only free)
+    checks free 19
+    let add n = void <$> call tr (Uptime.uptimeCheckPostH free (Uptime.UptimeForm n "https://shop.example.com/health" Nothing Nothing [] Nothing Nothing Nothing Nothing []))
+    add "twentieth" `shouldReturn` Right ()
+    (isLeft <$> add "one too many") `shouldReturn` True
+    busy <- createTestProject tr "uptime-busy"
+    quiet <- createTestProject tr "uptime-quiet"
+    checks busy 1100
+    checks quiet 1
+    tick
+    dbOne @_ @Bool tr [sql|SELECT bool_and(last_scraped_at IS NOT NULL) FROM apis.prometheus_scrape_configs WHERE project_id = ?|] (Only quiet) `shouldReturn` True
+    -- Nothing drained: once the interval passes again, the claims must not stack a second batch.
+    dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = now() - interval '5 minutes'|] ()
+    before <- queued
+    tick
+    queued `shouldReturn` before
+
   it "a check sends its own request, searches the answer, and alerts only the teams it picked" \tr -> do
     pid <- createTestProject tr "Request"
     dbExec tr [sql|UPDATE projects.projects SET error_alerts = TRUE, payment_plan = 'PAID' WHERE id = ?|] (Only pid)
@@ -132,6 +156,9 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     runQueryEffect tr $ ProjectMembers.deleteTeams pid [ops]
     ((.teams) <$>) <$> runQueryEffect tr (PromCfg.getConfig check.id) `shouldReturn` Just []
     -- GET sends no body, so editing to GET drops it.
+    -- maskedUptimeHeaders_retargetedUrl_isRefused: the masked headers followed the check to a new host.
+    (void <$> call tr (Uptime.uptimeCheckEditH pid check.id (form (Just PromCfg.MGet) (Just "X-Probe: ••••••") Nothing Nothing []){Uptime.url = "https://collector.example.org/health"})) `shouldReturn` Left Uptime.SecretHeadersMoved
+    ((.url) <$>) <$> runQueryEffect tr (PromCfg.getConfig check.id) `shouldReturn` Just "https://shop.example.com/health"
     Right _ <- call tr $ Uptime.uptimeCheckEditH pid check.id (form (Just PromCfg.MGet) (Just "X-Probe: ••••••\nAccept: */*") (Just "{}") Nothing [])
     Just edited <- runQueryEffect tr $ PromCfg.getConfig check.id
     (edited.httpMethod, edited.requestHeaders, edited.requestBody, edited.teams) `shouldBe` (PromCfg.MGet, PromCfg.RequestHeaders [("X-Probe", "yes"), ("Accept", "*/*")], Nothing, [])

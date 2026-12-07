@@ -69,6 +69,9 @@ module Models.Projects.Projects (
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
+  PlanLimits (..),
+  planLimits,
+  maxMonitorWindowMins,
   freeTierExceededMessage,
   freeTierDailyReplayBytes,
   freeTierReplayExceededMessage,
@@ -575,6 +578,24 @@ samplingToday pid now =
 
 freeTierDailyMaxEvents :: Int
 freeTierDailyMaxEvents = 10000
+
+
+-- | What a project may schedule on the workers every tenant shares, checked when a monitor or
+-- uptime check is saved; rows saved before a limit existed keep running.
+data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int, uptimeChecks :: Int}
+  deriving stock (Eq, Show)
+
+
+planLimits :: Text -> PlanLimits
+planLimits plan = case parsePlan plan of
+  Paid -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
+  Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, uptimeChecks = 20}
+  Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, uptimeChecks = 20}
+
+
+-- | The longest lookback a monitor's query may scan each evaluation.
+maxMonitorWindowMins :: Int
+maxMonitorWindowMins = 30 * 1440
 
 
 -- | What an ingest endpoint answers a project past its free-tier hard cap.

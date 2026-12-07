@@ -362,6 +362,36 @@ spec = describe "API v1" do
       NoContent <- runB $ ApiH.apiMonitorDelete testPid created.id
       pass
 
+    -- monitors_queryMonitorLoop_unboundedCountIntervalWindow: one project's monitors (any count, due
+    -- every tick, any window) held up every other project's evaluation in the one fleet-wide loop.
+    it "monitors_planLimits_andFairEvaluation" \tr -> do
+      free <- createTestProject tr "monitors-free"
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only free)
+      let runB :: ATBaseCtx a -> IO a
+          runB = toBaseServantResponse tr
+          input i w = (def :: ApiT.MonitorInput){ApiT.title = "m", ApiT.query = "summarize count()", ApiT.alertThreshold = 5, ApiT.checkIntervalMins = i, ApiT.timeWindowMins = w}
+          count pid = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ?|] (Only pid)
+          clone pid n mid = dbExec tr [sql|INSERT INTO monitors.query_monitors SELECT (jsonb_populate_record(NULL::monitors.query_monitors, to_jsonb(m) || jsonb_build_object('id', gen_random_uuid(), 'project_id', ?::uuid))).* FROM monitors.query_monitors m, generate_series(1, ?) WHERE m.id = ?|] (pid, n :: Int, mid)
+      for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate free i) `shouldThrow` anyException
+      count free `shouldReturn` 0
+      hourly <- runB $ ApiH.apiMonitorCreate free (input 60 15)
+      clone free (Projects.planLimits "Free").queryMonitors hourly.id
+      runB (ApiH.apiMonitorCreate free (input 60 15)) `shouldThrow` anyException
+      -- Past the cap, existing monitors still save.
+      void $ runB $ ApiH.apiMonitorUpdate free hourly.id (input 120 15)
+      -- 40 due monitors in one project don't push another project's one due monitor behind them.
+      busy <- createTestProject tr "monitors-busy"
+      quiet <- createTestProject tr "monitors-quiet"
+      noisy <- runB $ ApiH.apiMonitorCreate busy (input 1 15)
+      clone busy 40 noisy.id
+      lone <- runB $ ApiH.apiMonitorCreate quiet (input 1 15)
+      now <- getTestTime tr.trTestClock
+      -- A row written below its plan's minimum (before the limit, or by another writer) waits it out.
+      dbExec tr [sql|UPDATE monitors.query_monitors SET check_interval_mins = 1, last_evaluated = ? WHERE id = ?|] (addUTCTime (-600) now, hourly.id)
+      due <- map (.id) <$> runTestBg now tr (Monitors.getActiveQueryMonitors now)
+      take 3 due `shouldContain` [lone.id]
+      due `shouldNotContain` [hourly.id]
+
     it "dashboards: create into everyone, star, apply idempotently without taking over repository-owned paths, bulk and single delete" \tr -> do
       let runB :: ATBaseCtx a -> IO a
           runB = toBaseServantResponse tr

@@ -83,6 +83,7 @@ import NeatInterpolation (text)
 import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), loadDeps, mkAIPageCtx, stepUrl)
 import Pages.Components
+import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as UptimePage
 import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
@@ -179,7 +180,7 @@ onboardingGetH pid stepM = do
     Integration -> IntegrationStep pid <$> activeKey
     Pricing -> do
       billing <- Projects.userBilling sess.user.id
-      let checkout u = u <> "&checkout[custom][project_id]=" <> pid.toText
+      let checkout u = Settings.lsCheckoutUrl appCtx.config u pid
       pure $ PricingStep pid (checkout appCtx.config.lemonSqueezyUrl) (checkout appCtx.config.lemonSqueezyCriticalUrl) project.paymentPlan appCtx.config.enableFreetier appCtx.config.basicAuthEnabled (not billing.hasSubscribedBefore)
     Info -> pure $ InfoStep pid sess.user.firstName sess.user.lastName (q "companyName") (q "companySize") (q "foundUsFrom")
   addRespHeaders $ OnboardingGet $ PageCtx bw{currProject = Nothing, hideNavbar = True} stepData
@@ -283,7 +284,7 @@ onboardingCreateUptimesPostH pid form = do
             , contains = Nothing
             , teams = []
             }
-    void $ PromCfg.insertUptime pid spec
+    void $ PromCfg.insertUptime (Projects.planLimits project.paymentPlan).uptimeChecks pid spec
     configs <- PromCfg.configsByProjectId pid PromCfg.CKUptime
     let cfgM = find ((== u) . (.url)) configs
     whenJust cfgM \cfg ->

@@ -790,6 +790,12 @@ spec = do
       dup <- maybe (fail "dup missing") pure . find ((== "dup") . (.name)) =<< configs testPid
       let saveAuth auth = void (testServant tr $ Settings.prometheusUpdateH testPid dup.id form{authHeader = auth}) >> ((.authHeader) <=< find ((== dup.id) . (.id))) <$> configs testPid
       traverse saveAuth [Just "Bearer kept", Just PromCfg.mask, Nothing] `shouldReturn` [Just "Bearer kept", Just "Bearer kept", Nothing]
+      -- maskedScrapeCredential_retargetedUrl_isRefused: an editor moved a target to their own host
+      -- keeping the mask, and the next scrape sent another member's token there.
+      _ <- saveAuth (Just "Bearer kept")
+      (reswapOf . fst <$> testServant tr (Settings.prometheusUpdateH testPid dup.id form{url = "https://collector.example.org/metrics", authHeader = Just PromCfg.mask})) `shouldReturn` Just "none"
+      (((.url) &&& (.authHeader)) <$>) . find ((== dup.id) . (.id)) <$> configs testPid `shouldReturn` Just (form.url, Just "Bearer kept")
+      saveAuth (Just PromCfg.mask) `shouldReturn` Just "Bearer kept"
 
       -- A viewer can neither change targets nor make the server probe an endpoint, and never sees the auth header.
       viewer <- createTestProject tr "prometheus-viewer"

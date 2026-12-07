@@ -24,6 +24,9 @@ module Models.Apis.Monitors (
   queryMonitorByProjectId,
   queryMonitorUpsert,
   queryMonitorUpsertSql,
+  monitorLimitBreach,
+  MonitorLimit (..),
+  monitorLimitMessage,
   monitorToggleActiveById,
   MonitorBulkAction (..),
   monitorsBulkUpdate,
@@ -74,6 +77,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins, planLimits)
 import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -241,6 +245,29 @@ queryMonitorUpsert qm = do
   pure updated
 
 
+-- | Why a project's plan refuses a monitor save.
+data MonitorLimit = IntervalBelowPlan Int | WindowTooLong | MonitorCapReached Int
+  deriving stock (Eq, Show)
+
+
+monitorLimitMessage :: MonitorLimit -> Text
+monitorLimitMessage = \case
+  IntervalBelowPlan m -> "This plan checks a monitor at most every " <> show m <> " minutes"
+  WindowTooLong -> "A monitor's time window is at most " <> show maxMonitorWindowMins <> " minutes"
+  MonitorCapReached n -> "This plan allows " <> show n <> " monitors per project"
+
+
+-- | The schedule is checked on every save, the count only for a new monitor.
+monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe MonitorLimit)
+monitorLimitBreach limits isNew qm
+  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
+  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just WindowTooLong
+  | not isNew = pure Nothing
+  | otherwise = do
+      n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
+      pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
+
+
 resetEvaluationSql :: HI.Sql
 resetEvaluationSql = [HI.sql|sustained_state=#{def @SustainedState}, evaluation_generation=gen_random_uuid()|]
 
@@ -368,21 +395,22 @@ monitorRemoveTeam pid monitorId teamId =
     |]
 
 
-getActiveQueryMonitors :: DB es => Eff es [QueryMonitor]
-getActiveQueryMonitors =
+-- | The monitors due at @now@, every project's longest-waiting first, so one project's many monitors
+-- can't hold every other project's behind them. A plan's minimum interval holds whoever wrote the row.
+getActiveQueryMonitors :: DB es => UTCTime -> Eff es [QueryMonitor]
+getActiveQueryMonitors now =
   Hasql.interp
     ( selectFrom @QueryMonitor
         <> [HI.sql|
-          WHERE deactivated_at IS NULL
-            AND deleted_at IS NULL
-            AND EXISTS (
-              SELECT 1 FROM projects.projects
-              WHERE id = query_monitors.project_id
-                AND active = TRUE
-                AND deleted_at IS NULL
-            )
+          JOIN projects.projects p ON p.id = query_monitors.project_id AND p.active AND p.deleted_at IS NULL
+          WHERE query_monitors.deactivated_at IS NULL AND query_monitors.deleted_at IS NULL
+            AND (query_monitors.last_evaluated IS NULL OR query_monitors.last_evaluated <= #{now}::timestamptz - interval '1 minute'
+                  * GREATEST(query_monitors.check_interval_mins, CASE lower(p.payment_plan) WHEN 'free' THEN #{minOf "Free"} WHEN 'onboarding' THEN #{minOf "ONBOARDING"} ELSE #{minOf ""} END))
+          ORDER BY row_number() OVER (PARTITION BY query_monitors.project_id ORDER BY query_monitors.last_evaluated NULLS FIRST, query_monitors.id), query_monitors.last_evaluated NULLS FIRST
         |]
     )
+  where
+    minOf = (.minCheckIntervalMins) . planLimits
 
 
 queryMonitorByWidgetId :: DB es => Projects.ProjectId -> Maybe (UUIDId "dashboard") -> Text -> Eff es (Maybe QueryMonitor)

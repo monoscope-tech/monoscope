@@ -15,6 +15,7 @@ module Models.Apis.PrometheusScrapeConfigs (
   unmask,
   maskHeaders,
   unmaskHeaders,
+  movesMaskedSecret,
   configsByProjectId,
   CheckKind (..),
   recordUptime,
@@ -64,7 +65,7 @@ import Relude
 import System.Config (AuthContext (..))
 import System.Logging qualified as Log
 import System.Types (DB)
-import Utils (safeScrapeUrl)
+import Utils (safeScrapeUrl, sameOrigin)
 import Web.HttpApiData (FromHttpApiData, ToHttpApiData, toUrlPiece)
 
 
@@ -177,6 +178,12 @@ unmask :: Maybe Text -> Text -> Maybe Text
 unmask stored v = if v == mask then stored else Just v
 
 
+-- | Sending back a 'mask' keeps a secret the editor never saw, so only for the origin it was saved
+-- for: retargeted, it would carry another member's credential to a host of the editor's choosing.
+movesMaskedSecret :: PrometheusScrapeConfig -> Text -> [Text] -> Bool
+movesMaskedSecret stored url submitted = mask `elem` submitted && not (sameOrigin stored.url url)
+
+
 -- | A validated uptime check: what to request, and what counts as up.
 data UptimeSpec = UptimeSpec
   { name :: Text
@@ -216,8 +223,16 @@ updateConfig pid cid name url interval authHeader extraLabels =
             WHERE id = #{cid} AND project_id = #{pid}|]
 
 
-insertUptime :: DB es => Projects.ProjectId -> UptimeSpec -> Eff es Int64
-insertUptime pid u = Hasql.interpExecute ([HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |] <> uptimeCols <> [HI.sql|) VALUES (#{pid}, 'uptime', '{}', |] <> uptimeVals u <> ")")
+-- | Inserts nothing (0 rows) once the project holds @cap@ checks.
+insertUptime :: DB es => Int -> Projects.ProjectId -> UptimeSpec -> Eff es Int64
+insertUptime cap pid u =
+  Hasql.interpExecute
+    ( [HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |]
+        <> uptimeCols
+        <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
+        <> uptimeVals u
+        <> [HI.sql| WHERE (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime') < #{cap}|]
+    )
 
 
 -- | Edit an uptime check in place; history is keyed by id, so it carries over.
@@ -282,7 +297,8 @@ toggleEnabled pid cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrap
 -- nodes/pods concurrently: each due row is handed to exactly one caller, and the lease
 -- (the @last_scraped_at@ bump) keeps the next dispatcher tick from re-picking it before
 -- its interval elapses — so a crashed worker just retries on the next interval rather than
--- being hammered. Oldest-scraped first so a backlog drains fairly. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
+-- being hammered. Round-robin across projects, each project's oldest-scraped first, so one project's
+-- backlog can't take the batch from everyone else's. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
 -- a check naming regions only where one of them runs. The lease is still one per target.
 claimDueConfigs :: DB es => Text -> Int -> Eff es [PrometheusScrapeConfig]
 claimDueConfigs region limit =
@@ -290,15 +306,22 @@ claimDueConfigs region limit =
     ( [HI.sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = now()
               WHERE id IN (
                 SELECT id FROM apis.prometheus_scrape_configs psc
-                -- A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
-                WHERE enabled AND ^{liveProjectSql "psc.project_id"} AND (regions = '{}' OR #{region} = ANY(regions)) AND (last_scraped_at IS NULL
-                      OR last_scraped_at < now() - make_interval(secs => scrape_interval_seconds))
-                ORDER BY last_scraped_at ASC NULLS FIRST
-                FOR UPDATE SKIP LOCKED
-                LIMIT #{limit})
+                WHERE ^{due} AND id IN (
+                  SELECT id FROM (
+                    SELECT id, last_scraped_at, row_number() OVER (PARTITION BY project_id ORDER BY last_scraped_at NULLS FIRST) AS turn
+                    FROM apis.prometheus_scrape_configs psc WHERE ^{due}) ranked
+                  ORDER BY turn, last_scraped_at NULLS FIRST
+                  LIMIT #{limit})
+                -- Rechecked under the lock: a concurrent claim may have just leased the row.
+                FOR UPDATE SKIP LOCKED)
               RETURNING |]
         <> selectCols
     )
+  where
+    -- A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
+    due =
+      [HI.sql|psc.enabled AND ^{liveProjectSql "psc.project_id"} AND (psc.regions = '{}' OR #{region} = ANY(psc.regions))
+              AND (psc.last_scraped_at IS NULL OR psc.last_scraped_at < now() - make_interval(secs => psc.scrape_interval_seconds))|]
 
 
 -- | Record a scrape outcome. Uses the DB clock for @last_scraped_at@ (not a host

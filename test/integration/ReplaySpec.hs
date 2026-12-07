@@ -4,6 +4,8 @@
 module ReplaySpec (spec) where
 
 import Codec.Compression.GZip qualified as GZip
+import Control.Concurrent (threadDelay)
+import Control.Exception (bracket)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteString qualified as BS
@@ -18,7 +20,10 @@ import Data.Vector qualified as V
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (status200)
+import Ki qualified
 import Network.Minio qualified as Minio
+import Network.Socket qualified as NS
+import Network.Socket.ByteString qualified as NSB
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Pages.Replay (RawJson (..), ReplayManifest (..), ReplayPayload (..), ReplayPost (..), ReplaySegment (..), ReplaySessionResp (..), buildReplayManifest, claimMergeLease, compressAndMergeReplaySessions, concatRawJsonArrays, fetchReplaySession, fetchReplayShard, firstEventTimestampRaw, mergeReplaySession, migratedReplayKey, processReplayEvents, projectMinioConn, releaseMergeLease, replayObjectPrefix, replayPostH, replaySessionGetH, sessionFileKeys, splitReplayPayload)
@@ -27,6 +32,7 @@ import Pkg.Minio qualified as Storage
 import Pkg.TestUtils
 import System.Config (AuthContext (..))
 import System.Mem (performGC)
+import System.Timeout (timeout)
 
 
 spec :: Spec
@@ -216,12 +222,41 @@ spec = around withTestResources do
       tenant <- projectOf tr pid
       let shard name = runTestBg frozenTime tr (fetchReplayShard tenant sid (Just $ key name)) <&> \(RawJson raw) -> raw
       shard "small.json" `shouldReturn` "[]"
+      -- replayShard_dotSegmentKey_isRefused: the prefix check passed `..` segments, which a store that
+      -- resolves them would serve from another project of the shared bucket.
+      writeIORef getCount 0
+      traverse shard ["../../../" <> UUID.toText sid <> "/small.json", "./small.json", "/small.json"] `shouldReturn` ["[]", "[]", "[]"]
+      readIORef getCount `shouldReturn` 0
       for_ @[] ["shard-000000-1.json.gz", "events.json"] \name -> shard name `shouldThrow` anyException
       dbExec tr [sql| INSERT INTO projects.replay_sessions (session_id, project_id, last_event_at, file_keys) VALUES (?, ?, now(), ?) |] (sid, pid, V.fromList [key ("big-" <> show i <> ".json") | i <- [1 .. 6 :: Int]])
       writeIORef getCount 0
       ReplaySessionResp{errorMsg, events = RawJson events} <- runTestBg frozenTime tr $ fetchReplaySession tenant sid
       (isJust errorMsg, BL.length events) `shouldBe` (True, 2)
       readIORef getCount `shouldReturn` 4
+
+  -- replay_tenantS3UntimedPut: http-client times out only the wait for response headers, so a
+  -- tenant endpoint that stopped reading the body held a shared kafka worker and its ingest budget.
+  it "replay_tenantS3StalledPut_givesUpWithinDeadline" \tr -> do
+    seen <- newIORef []
+    bracket (NS.socket NS.AF_INET NS.Stream 0) NS.close \listener -> Ki.scoped \scope -> do
+      NS.bind listener (NS.SockAddrInet 0 (NS.tupleToHostAddress (127, 0, 0, 1)))
+      NS.listen listener 8
+      port <- NS.socketPort listener
+      -- Answers anything but the upload, then never reads again.
+      Ki.fork_ scope $ forever do
+        (c, _) <- NS.accept listener
+        Ki.fork_ scope do
+          request <- NSB.recv c 4096
+          modifyIORef' seen (BS.takeWhile (/= 32) request :)
+          unless ("PUT" `BS.isPrefixOf` request) $ NSB.sendAll c "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+          forever $ threadDelay maxBound
+      pid <- createTestProject tr "replay-stalled-tenant"
+      _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
+      (manager, conn, bucket) <- projectMinioConn tr.trATCtx <$> projectOf tr pid
+      let body = BL.replicate (64 * 1024 * 1024) 0
+      upload <- timeout 90_000_000 $ Storage.runMinio manager conn $ Minio.putObject bucket "rrweb/stalled.json" (CC.sourceLazy body) (Just $ BL.length body) Minio.defaultPutObjectOptions
+      isLeft <$> upload `shouldBe` Just True
+      readIORef seen >>= (`shouldContain` ["PUT"])
 
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid
@@ -236,4 +271,7 @@ spec = around withTestResources do
     let shard p = runTestBg frozen tr (fetchReplayShard p sid (Just legacyKey)) <&> \(RawJson raw) -> raw
         events p = runTestBg frozen tr (fetchReplaySession p sid) <&> \resp -> AE.decode @AE.Object (AE.encode resp) >>= AEKM.lookup "events"
     (,) <$> shard owner <*> shard other `shouldReturn` (blob, "[]")
+    -- A legacy key may not climb out of its session's prefix either.
+    RawJson climbed <- runTestBg frozen tr $ fetchReplayShard owner sid (Just $ UUID.toText sid <> "/../" <> legacyKey)
+    climbed `shouldBe` "[]"
     (,) <$> events owner <*> events other `shouldReturn` (AE.decode blob, Just (AE.Array V.empty))

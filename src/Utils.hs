@@ -1,6 +1,7 @@
 module Utils (
   shellQuote,
   safeScrapeUrl,
+  sameOrigin,
   internalAddress,
   addressIn,
   scriptJson,
@@ -153,7 +154,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import Network.HTTP.Types.URI qualified as URI
-import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriRegName)
+import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriAuthority, uriPort, uriRegName, uriScheme)
 import Numeric (showFFloat, showHex)
 import Pkg.CLIFormat (parseSummaryEl)
 import Pkg.DeriveUtils (embedIconEntries)
@@ -2270,6 +2271,16 @@ addressIn ranges ip = any inRange ranges || any (addressIn ranges . IP.IPv4) emb
         (0, 0, 0, w) | w > 1 -> Just (IP.toIPv4w w)
         _ -> Nothing
       IP.IPv4 _ -> Nothing
+
+
+-- | Same scheme, host and port.
+--
+-- >>> map (sameOrigin "https://a.example.com/metrics") ["https://A.example.com/other?x=1", "http://a.example.com/metrics", "https://a.example.com.evil.io/metrics", "https://a.example.com:8443/metrics", "nonsense"]
+-- [True,False,False,False,False]
+sameOrigin :: Text -> Text -> Bool
+sameOrigin a b = maybe False ((== origin b) . Just) (origin a)
+  where
+    origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
 
 
 -- | Reject non-http(s) schemes and hosts that resolve to the internal network

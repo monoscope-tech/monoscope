@@ -4864,7 +4864,10 @@ serviceMapEdgeLimit = 20000
 -- the work scales horizontally with the worker fleet rather than a single sequential loop.
 dispatchPrometheusScrapes :: Config.AuthContext -> ATBackgroundCtx ()
 dispatchPrometheusScrapes authCtx = do
-  due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion prometheusScrapeBatchLimit
+  -- A lease lasts one interval, so jobs still queued past it would be leased and queued again.
+  backlog <- Hasql.interpScalar [HI.sql|SELECT count(*)::int8 FROM (SELECT 1 FROM background_jobs WHERE status IN ('queued', 'retry') AND payload->>'tag' = 'PrometheusScrapeOne' LIMIT #{prometheusScrapeBatchLimit}) q|]
+  when (backlog >= fromIntegral prometheusScrapeBatchLimit) $ Log.logAttention "Prometheus scrape backlog at the batch limit; claiming nothing this tick" backlog
+  due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion (max 0 $ prometheusScrapeBatchLimit - fromIntegral @Int64 backlog)
   unless (null due) do
     Log.logInfo "Dispatching Prometheus scrapes" (length due)
     -- Each enqueue is guarded: the targets were already leased (last_scraped_at bumped) by the
@@ -5074,25 +5077,22 @@ scrapeMetrics cfg = do
 checkTriggeredQueryMonitors :: ATBackgroundCtx ()
 checkTriggeredQueryMonitors = do
   Log.logTrace "Checking query monitors" ()
-  monitors <- Monitors.getActiveQueryMonitors
+  monitors <- Monitors.getActiveQueryMonitors =<< Time.currentTime
   forM_ monitors \monitor -> do
     startWall <- Time.currentTime
-    -- Never evaluated means due now, not "wait one interval".
-    let due = maybe True (\t -> startWall `diffUTCTime` t >= fromIntegral monitor.checkIntervalMins * 60) monitor.lastEvaluated
-    when due $ do
-      Log.logInfo "Evaluating query monitor" (monitor.id, monitor.alertConfig.title)
-      -- Record failed attempts with their incident update so retry cadence does
-      -- not consume a notification whose outbox write failed.
-      tryAny (evaluateQueryMonitor monitor startWall) >>= \case
-        Right _ -> pass
-        -- A TimeFusion deploy drain or dropped connection clears within a tick (18–110s): the
-        -- monitor stays due and re-evaluates next run instead of telling its incident thread
-        -- the data is gone, which every TF deploy did to every monitor with an open incident.
-        Left err
-          | Hasql.isTransientException err -> Log.logWarn "Query monitor evaluation deferred: store unavailable" (monitor.id, show err)
-          | otherwise -> do
-              Log.logAttention "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
-              tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
+    Log.logInfo "Evaluating query monitor" (monitor.id, monitor.alertConfig.title)
+    -- Record failed attempts with their incident update so retry cadence does
+    -- not consume a notification whose outbox write failed.
+    tryAny (evaluateQueryMonitor monitor startWall) >>= \case
+      Right _ -> pass
+      -- A TimeFusion deploy drain or dropped connection clears within a tick (18–110s): the
+      -- monitor stays due and re-evaluates next run instead of telling its incident thread
+      -- the data is gone, which every TF deploy did to every monitor with an open incident.
+      Left err
+        | Hasql.isTransientException err -> Log.logWarn "Query monitor evaluation deferred: store unavailable" (monitor.id, show err)
+        | otherwise -> do
+            Log.logAttention "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
+            tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
   tryStep "slack-incident-delivery" runSlackIncidentDeliveries
 
 

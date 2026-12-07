@@ -1,12 +1,22 @@
 # srv-captain--internal-otelcol's config, loaded at start from https://app.monoscope.tech/public/internal-otelcol.yml
 # (it used to load a pinned gist, which drifted from this file). Edit here; the service reads it on restart.
+# Senders authenticate with `Authorization: Bearer $INTERNAL_OTLP_TOKEN` (OTEL_EXPORTER_OTLP_HEADERS): records
+# from anyone else would be stamped with the operator's project key below.
+extensions:
+  bearertokenauth:
+    token: ${env:INTERNAL_OTLP_TOKEN}
+
 receivers:
   otlp:
     protocols:
       http:
         endpoint: 0.0.0.0:4318
+        auth:
+          authenticator: bearertokenauth
       grpc:
         endpoint: 0.0.0.0:4317
+        auth:
+          authenticator: bearertokenauth
 
   host_metrics:
     root_path: /hostfs
@@ -232,6 +242,7 @@ exporters:
       Authorization: ${env:OTLP_AUTH_HEADER}
 
 service:
+  extensions: [bearertokenauth]
   pipelines:
     metrics:
       receivers: [host_metrics, prometheus, otlp, docker_stats, postgresql, sqlquery/reviews]
