@@ -363,9 +363,9 @@ runNotifyProduction = interpret $ \_ -> \case
               let apiKey = encodeUtf8 cfg.postmarkToken
                   fromAddress = cfg.postmarkFromEmail
                   reqPayload = [aesonQQ|{ "From": #{fromAddress}, "Subject": #{subject}, "To": #{receiver}, "HtmlBody": #{htmlBody}, "MessageStream": "outbound" }|]
-                  opts = defaults & header "Content-Type" .~ ["application/json"] & header "Accept" .~ ["application/json"] & header "X-Postmark-Server-Token" .~ [apiKey]
+                  opts = defaults & header "Content-Type" .~ ["application/json"] & header "Accept" .~ ["application/json"] & header "X-Postmark-Server-Token" .~ [apiKey] & checkResponse ?~ (\_ _ -> pass)
               re <- postWith opts "https://api.postmarkapp.com/email" reqPayload
-              unless (statusIsSuccessful (re ^. responseStatus)) $ throwIO $ userError $ "Postmark returned " <> show (re ^. responseStatus)
+              unless (statusIsSuccessful (re ^. responseStatus)) $ throwIO $ userError $ "Postmark returned " <> show (statusCode (re ^. responseStatus)) <> ": " <> toString (T.take 500 $ decodeUtf8 @Text (re ^. responseBody))
             else do
               let from = Address Nothing cfg.smtpSender
                   to = Address Nothing receiver
