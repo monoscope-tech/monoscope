@@ -8,6 +8,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
+import Data.IP qualified as IP
 import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian, getCurrentTime, nominalDay)
@@ -392,6 +393,16 @@ spec = around withTestResources do
     traverse (send "POST" True) ["/monitors/alerts/bulk_action/delete", "/settings/integrations/pagerduty", "/settings/integrations/pagerduty/disconnect", "/ai/operations/" <> anyId <> "/review", "/ai/" <> anyId <> "/routine/policy"]
       `shouldReturn` [403, 403, 403, 403, 403]
     sequence [send "GET" True "/settings", send "POST" False "/settings/integrations/pagerduty/disconnect"] `shouldReturn` [200, 200]
+
+  -- GHSA-hh3g-7gg6-hpc4: with ENVIRONMENT=DEV (the compose default) anyone could run the report agent on
+  -- the operator's LLM key; the fence trusted HOST_URL and waved the demo project through. Only the TCP peer counts.
+  it "devRoutes_nonLoopbackPeer_isRefused" \tr -> do
+    let fetch ctx peer path = statusCode . (.simpleStatus) <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.remoteHost = IP.toSockAddr (peer, 0), Wai.requestHeaders = [("X-Real-IP", "127.0.0.1")]} path)) (Server.mkServer tr.trLogger ctx tr.trTracerProvider)
+        paths = ["/dev/emails", "/dev/emails/project-invite", "/dev/reports/" <> encodeUtf8 Projects.demoProjectId.toText, "/dev/reports/" <> encodeUtf8 testPid.toText]
+        prod = tr.trATCtx{Config.config = tr.trATCtx.config{Config.environment = Config.Prod}}
+    for_ ((prod, "127.0.0.1") : map (tr.trATCtx,) ["172.18.0.1", "203.0.113.9", "::ffff:203.0.113.9"]) \(ctx, peer) ->
+      traverse (fetch ctx peer) paths `shouldReturn` (404 <$ paths)
+    traverse (\peer -> fetch tr.trATCtx peer "/dev/emails/project-invite") ["127.0.0.1", "::1", "::ffff:127.0.0.1"] `shouldReturn` [200, 200, 200]
 
   it "auth0 callback: a refused code exchange sends the user back to login, not a 500 page" \tr -> do
     -- Prod 2026-11-20 (24c4fdfc): Auth0 answered 403 invalid_grant and wreq's exception escaped the handler.

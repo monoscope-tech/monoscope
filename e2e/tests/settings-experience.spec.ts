@@ -126,7 +126,7 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
     await page.locator('#accessKey').fill('replacement-access');
     await page.locator('#secretKey').fill('replacement-secret');
     await page.locator('#bucket').fill('INVALID_bucket');
-    await page.locator('#endpointUrl').fill('http://127.0.0.1:1');
+    await page.locator('#endpointUrl').fill('https://s3.example.invalid');
     await Promise.all([
       page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith(`/p/${pid}/byob_s3`)),
       page.getByRole('button', { name: 'Validate & Save', exact: true }).click(),

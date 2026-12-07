@@ -925,6 +925,7 @@ test-suite integration-tests
     , http-client-tls
     , http-types
     , hw-kafka-client
+    , iproute
     , kafka-effectful
     , ki
     , ki-effectful

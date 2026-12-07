@@ -226,6 +226,8 @@ tests:
       - ki
       # IngestionSpec connects to each OTLP/gRPC listener over IPv4 and IPv6.
       - network
+      # AuthSpec sends /dev requests from loopback and non-loopback peers.
+      - iproute
       - safe-exceptions
       # DashboardWidgetsSpec slugifies widget titles the way the page does.
       - slugify
