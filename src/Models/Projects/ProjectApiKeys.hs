@@ -35,6 +35,8 @@ import Data.Cache qualified as Cache
 import Data.Char (isAlphaNum, isAscii)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
+import Data.HashMap.Strict qualified as HM
+import Data.List qualified as L
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
@@ -58,6 +60,7 @@ import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pkg.DeriveUtils (UUIDId (..), selectFrom)
 import Pkg.Metrics qualified as Metrics
 import Relude hiding (ask, id)
+import Relude.Extra.Tuple (traverseToSnd)
 import System.Clock (TimeSpec (..))
 import System.Config qualified as Config
 import System.Logging qualified as Log
@@ -152,53 +155,63 @@ getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE
 -- A resolved key's use is stamped at most hourly per process ('Config.keyUseStamps'), so ingest
 -- pays one in-memory lookup per request; a failed stamp is logged and never fails the request.
 resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
-resolveApiKey use projectKey = do
+resolveApiKey use key = HM.lookup key <$> resolveApiKeys use [key]
+
+
+-- | 'resolveApiKey' for many keys at once: every cache miss is read in one query, so a batch naming
+-- thousands of distinct keys costs one round trip, not one per key.
+resolveApiKeys :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> [Text] -> Eff es (HM.HashMap Text (Projects.ProjectId, ApiKeyScope))
+resolveApiKeys use keys = do
   appCtx <- Effectful.ask @Config.AuthContext
-  resolved <- if wellFormedApiKey projectKey then lookupKey appCtx else Nothing <$ Metrics.bump Metrics.apiKeyMalformedRefused []
-  when (isJust resolved) $ whenNothingM_ (liftIO $ Cache.lookup appCtx.keyUseStamps (use, projectKey)) do
-    liftIO $ Cache.insert appCtx.keyUseStamps (use, projectKey) ()
-    let stamp = case use of
-          UsedToIngest -> [HI.sql| UPDATE projects.project_api_keys SET last_ingest_at = app_now() WHERE key_prefix = #{projectKey} |]
-          UsedForApi -> [HI.sql| UPDATE projects.project_api_keys SET last_api_at = app_now() WHERE key_prefix = #{projectKey} |]
+  let (wellFormed, malformed) = L.partition wellFormedApiKey (hashNub keys)
+      cache = appCtx.projectKeyCache
+  Metrics.count Metrics.apiKeyMalformedRefused (length malformed) []
+  cached <- liftIO $ traverse (traverseToSnd (Cache.lookup cache)) wellFormed
+  let misses = [k | (k, Nothing) <- cached]
+  rows :: [(Text, Projects.ProjectId, ApiKeyScope, Bool)] <-
+    if null misses
+      then pure []
+      else
+        liftIO
+          $ OHasql.use
+            appCtx.hasqlPool
+            ( Session.statement
+                ()
+                ( HI.interp
+                    True
+                    [HI.sql|
+      SELECT k.key_prefix, k.project_id, k.key_scope, (p.active AND p.deleted_at IS NULL)
+        FROM projects.project_api_keys k
+        JOIN projects.projects p ON p.id = k.project_id
+       WHERE k.key_prefix = ANY(#{V.fromList misses}) AND k.active = TRUE AND k.deleted_at IS NULL
+    |]
+                )
+            )
+          >>= either (throwIO . Hasql.HasqlException) pure
+  for_ [pid | (_, pid, _, False) <- rows] \pid -> Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
+  let live = HM.fromList [(k, (pid, scope)) | (k, pid, scope, True) <- rows]
+      unknown = filter (not . (`HM.member` live)) misses
+  -- Other processes' changes arrive via 'listenKeyInvalidations'; the TTL covers a lost listener.
+  -- Misses are bounded: only real keys can make a live entry, anyone can make a miss.
+  liftIO do
+    for_ (HM.toList live) \(k, r) -> Cache.insert' cache (Just $ TimeSpec 30 0) k (Just r)
+    unless (null unknown) do
+      -- 'Cache.size' walks the map, so it is read once per batch, not once per unknown key.
+      whenM ((>= maxCachedKeys) <$> Cache.size cache) $ Cache.purgeExpired cache
+      (kept, refused) <- (`splitAt` unknown) . (maxCachedKeys -) <$> Cache.size cache
+      for_ kept \k -> Cache.insert cache k Nothing
+      Metrics.count Metrics.apiKeyMissNotCached (length refused) []
+  let resolved = HM.fromList [(k, r) | (k, Just (Just r)) <- cached] <> live
+  unstamped <- liftIO $ filterM (fmap isNothing . Cache.lookup appCtx.keyUseStamps . (use,)) (HM.keys resolved)
+  unless (null unstamped) do
+    liftIO $ for_ unstamped \k -> Cache.insert appCtx.keyUseStamps (use, k) ()
+    let ks = V.fromList unstamped
+        stamp = case use of
+          UsedToIngest -> [HI.sql| UPDATE projects.project_api_keys SET last_ingest_at = app_now() WHERE key_prefix = ANY(#{ks}) |]
+          UsedForApi -> [HI.sql| UPDATE projects.project_api_keys SET last_api_at = app_now() WHERE key_prefix = ANY(#{ks}) |]
     stamped <- liftIO $ OHasql.use appCtx.hasqlPool (Session.statement () (HI.interp True stamp :: Statement () HI.RowsAffected))
     whenLeft_ stamped $ Log.logAttention "api key use was not recorded" . show @Text
   pure resolved
-  where
-    lookupKey appCtx =
-      liftIO (Cache.lookup appCtx.projectKeyCache projectKey) >>= \case
-        Just cached -> pure cached
-        Nothing -> do
-          row :: Maybe (Projects.ProjectId, ApiKeyScope, Bool) <-
-            liftIO
-              $ OHasql.use
-                appCtx.hasqlPool
-                ( Session.statement
-                    ()
-                    ( HI.interp
-                        True
-                        [HI.sql|
-      SELECT k.project_id, k.key_scope, (p.active AND p.deleted_at IS NULL)
-        FROM projects.project_api_keys k
-        JOIN projects.projects p ON p.id = k.project_id
-       WHERE k.key_prefix = #{projectKey} AND k.active = TRUE AND k.deleted_at IS NULL
-    |]
-                    )
-                )
-              >>= either (throwIO . Hasql.HasqlException) pure
-          whenJust (mfilter (\(_, _, ok) -> not ok) row) \(pid, _, _) ->
-            Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
-          let resolved = (\(pid, scope, _) -> (pid, scope)) <$> mfilter (\(_, _, ok) -> ok) row
-          -- Other processes' changes arrive via 'listenKeyInvalidations'; the TTL covers a lost listener.
-          -- Misses are bounded: only real keys can make a live entry, anyone can make a miss.
-          let cache = appCtx.projectKeyCache
-              full = (>= maxCachedKeys) <$> Cache.size cache
-          liftIO
-            $ if isJust resolved
-              then Cache.insert' cache (Just $ TimeSpec 30 0) projectKey resolved
-              else do
-                whenM full $ Cache.purgeExpired cache
-                ifM full (Metrics.bump Metrics.apiKeyMissNotCached []) (Cache.insert cache projectKey Nothing)
-          pure resolved
 
 
 -- | An unknown key is cached only while 'Config.projectKeyCache' holds fewer entries than this.
@@ -238,8 +251,9 @@ getProjectIdByApiKey = fmap (fmap fst . mfilter ((/= ScopeRead) . snd)) . resolv
 
 
 projectIdsByProjectApiKeys :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => V.Vector Text -> Eff es (V.Vector (Text, Projects.ProjectId))
-projectIdsByProjectApiKeys projectKeys =
-  V.catMaybes <$> forM projectKeys \key -> fmap (key,) <$> getProjectIdByApiKey key
+projectIdsByProjectApiKeys projectKeys = do
+  resolved <- resolveApiKeys UsedToIngest (V.toList projectKeys)
+  pure $ V.mapMaybe (\k -> (k,) . fst <$> mfilter ((/= ScopeRead) . snd) (HM.lookup k resolved)) projectKeys
 
 
 -- | The keys that can never ingest: absent, revoked, read-only, or on a deleted or inactive

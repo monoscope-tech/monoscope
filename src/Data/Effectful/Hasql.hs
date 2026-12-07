@@ -9,6 +9,7 @@ module Data.Effectful.Hasql (
   isTransientHasqlError,
   isTransientException,
   isQueryCanceledException,
+  isStatementRefusal,
   transientBackoffMicros,
   retryTransientLoop,
   retryTransientEff,
@@ -254,6 +255,12 @@ isTransientHasqlError (HasqlException ue) = isTransientUsageError ue
 -- True
 isTransientException :: SomeException -> Bool
 isTransientException = maybe False (isTransientHasqlError . Ann.exception) . fromException @(Ann.AnnotatedException HasqlException)
+
+
+-- | The server refused the statement with an error code that is not transient: rerunning the same
+-- rows fails the same way, so a batch is worth splitting to find them. A lost connection is not one.
+isStatementRefusal :: SomeException -> Bool
+isStatementRefusal e = not (isTransientException e) && any (isJust . serverErrorCode . Ann.exception) (fromException @(Ann.AnnotatedException HasqlException) e)
 
 
 -- | PostgreSQL query cancellation (SQLSTATE 57014). The bounded TimeFusion

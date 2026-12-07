@@ -70,6 +70,7 @@ import Pages.Telemetry qualified as TelemetryPage
 import Pkg.DeriveUtils (AesonText (..), mkHasqlPool, rawSql)
 import Pkg.Drain qualified as Drain
 import Pkg.ExtractionWorker qualified as ExtractionWorker
+import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.Queue qualified as Queue
 import Pkg.TestUtils
@@ -87,6 +88,7 @@ import Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as PRF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude.Unsafe qualified as Unsafe
+import Servant (ServerError (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.IO qualified as IO
@@ -277,6 +279,18 @@ spec = do
         -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
         traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
           `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
+        -- otlpDecode_preAuthBytes_areBounded: direct exports were decoded before their key was checked, with no
+        -- bound on the bytes decoding at once. Past the budget a call is refused with a status exporters retry,
+        -- and every call hands back what it reserved.
+        key <- createTestAPIKey tr testPid "otlp-decode-budget"
+        let budget = tr.trATCtx.ingestBudget
+            holdingAll :: (Bool -> IO a) -> IO a
+            holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
+            http = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
+        holdingAll (\_ -> (,) . first (.grpcError) <$> try @_ @GrpcException (export (Compr.none, logOf 1)) <*> (first errHTTPCode <$> http))
+          `shouldReturn` (Left GrpcUnavailable, Left 503)
+        eventually (holdingAll pure) id `shouldReturn` True
+        http >>= (`shouldSatisfy` isRight)
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
@@ -298,7 +312,7 @@ spec = do
       otherKey <- createTestAPIKey tr other "header-key"
       let sendBoth header logs traces =
             for_ [OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider header Nothing (encodeMessage logs), OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider header Nothing (encodeMessage traces)] \export ->
-              export `shouldReturn` (Right "" :: Either Text ByteString)
+              export `shouldReturn` (Right "" :: Either ServerError ByteString)
           assertRows project service expected = do
             result <- queryLogs tr project (Just $ "resource.service.name == \"" <> service <> "\"")
             result.error `shouldBe` Nothing
@@ -332,7 +346,7 @@ spec = do
       assertRows other siblingService 0
       let dualService = "dual-auth-log"
           dualRequest = createOtelLogAtTime key ["Dual auth log"] frozenTime & LSF.resourceLogs . traverse . PLF.resource .~ mkResource key [mkAttr "service.name" dualService]
-      OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just otherKey) Nothing (encodeMessage dualRequest) `shouldReturn` (Right "" :: Either Text ByteString)
+      OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just otherKey) Nothing (encodeMessage dualRequest) `shouldReturn` (Right "" :: Either ServerError ByteString)
       assertRows pid dualService 1
       assertRows other dualService 0
 
@@ -628,7 +642,7 @@ spec = do
       export "Pageview geo-otelweb" [] [sender]
       -- A browser exporting straight to /v1/traces is placed by the address it connected from.
       let direct = mkSpanRequest "c0ffee00c0ffee00c0ffee00c0ffee00" "c0ffee00c0ffee01" Nothing "geo-direct" [] Nothing [] (mkResource apiKey [mkAttr "user_agent.original" "Mozilla/5.0"]) frozenTime
-      OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider Nothing (Just "81.2.69.142") (encodeMessage direct) `shouldReturn` (Right "" :: Either Text ByteString)
+      OtlpServer.httpTracesExport tr.trLogger tr.trATCtx tr.trTracerProvider Nothing (Just "81.2.69.142") (encodeMessage direct) `shouldReturn` (Right "" :: Either ServerError ByteString)
       telemetryDbQuery
         tr
         [sql| SELECT name, attributes->'client'->>'address', attributes___geo___country___iso_code, attributes->'geo'->'locality'->>'name', resource -> 'monoscope' IS NOT NULL
@@ -802,13 +816,17 @@ spec = do
       process [("own-b", b, Just (apiKeyOf "pubsubB"))] `shouldReturn` ["own-b"]
       rows b `shouldReturn` 1
       -- pubsub_legacyProjectIdUnboundToCredential_quietLegacyProjectIsBound: 0327 left every older project
-      -- taking unkeyed messages. One that has sent none for 30 days now requires its key; one still
-      -- sending them (a, last stamped 31 days ago, then by the batch above) keeps taking them.
+      -- taking unkeyed messages. 30 days after 0330 started its window it requires its key. Unkeyed
+      -- messages used to restart the window, and anyone holding the shared publisher credential can send
+      -- them, so a still-sending project (a, then by the batch above) stayed open; now only an admin
+      -- turning the requirement off (d) keeps unkeyed messages coming.
       c <- createTestProject tr "pubsub-legacy-quiet"
-      legacy c
+      d <- createTestProject tr "pubsub-legacy-opted-out"
+      legacy c >> legacy d
+      runTestBg frozenTime tr $ traverse_ (Projects.setRequireBoundPubsub d) [True, False]
       runTestBg frozenTime tr $ BackgroundJobs.runHourlyJob frozenTime 0
-      process [("unbound-a2", a, Nothing), ("unbound-c", c, Nothing)] `shouldReturn` ["unbound-a2", "unbound-c"]
-      (,) <$> rows a <*> rows c `shouldReturn` (3, 0)
+      process [("unbound-a2", a, Nothing), ("unbound-c", c, Nothing), ("unbound-d", d, Nothing)] `shouldReturn` ["unbound-a2", "unbound-c", "unbound-d"]
+      (,,) <$> rows a <*> rows c <*> rows d `shouldReturn` (2, 0, 1)
 
     it "extraction worker: flushed patterns tag every event, eager batches derive endpoints and hashes" \tr -> do
       -- Its own project: TimeFusion is shared, so a testPid read could see an earlier run's rows.
@@ -837,6 +855,14 @@ spec = do
       dbOne tr [sql| SELECT count(*)::int FROM apis.endpoints WHERE project_id = ? AND url_path LIKE '/api/parity/%' |] (Only pid) `shouldReturn` (2 :: Int)
       tfHashes <- tf tr [HI.sql| SELECT array_to_string(hashes, chr(31)) FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND name = 'GET /api/parity/check' |]
       V.toList (tfHashes :: V.Vector Text) `shouldSatisfy` \hs -> not (null hs) && all (T.isInfixOf "pat:") hs
+
+    -- extractionShard_noisyProject_leavesRoomForCoTenants: one project filling its shard's queue
+    -- made every co-sharded project's batches be refused, so they were stored but never enriched.
+    it "extractionShard_noisyProject_leavesRoomForCoTenants" \_ -> do
+      worker <- ExtractionWorker.initWorkerState 1 4
+      atomically $ writeTVar worker.lifecycle ExtractionWorker.Accepting
+      let submit pid = atomically $ ExtractionWorker.submitBatch worker ExtractionWorker.ExtractionBatch{projectId = pid, projectCache = Projects.defaultProjectCache, spans = V.empty @(), spanIds = V.empty, traceIds = V.empty, batchMinTs = frozenTime, batchMaxTs = frozenTime}
+      (,) <$> replicateM 4 (submit testPid) <*> submit (UUIDId $ UUID.fromWords 1 2 3 4) `shouldReturn` ([True, True, False, False], True)
 
     -- processList surfaces dual-write outcomes as 'Either WriteFailure', never a swallowed
     -- exception or a silent ack: Pkg.Queue routes Left to the DLQ with side-tracking headers so
@@ -1005,6 +1031,49 @@ spec = do
         >>= either (const $ fail "processList returned Left WriteFailure") (pure . second (map (\(a, _, r) -> (a, r))))
         >>= (`shouldBe` (["ack-junk", "ack-read"], []))
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+
+    -- tfInsert_oneTenantsPoisonRow_failsCoTenants: a chunk is one TimeFusion insert, so one row TF rejects
+    -- (JSON nested past its depth limit, a number past a double) sent every tenant's rows to the DLQ.
+    it "tfInsert_oneTenantsPoisonRow_failsCoTenants" \tr -> do
+      (innocent, attacker) <- (,) <$> createTestProject tr "tf-poison-innocent" <*> createTestProject tr "tf-poison-attacker"
+      (goodKey, badKey) <- (,) <$> createTestAPIKey tr innocent "tf-poison-innocent" <*> createTestAPIKey tr attacker "tf-poison-attacker"
+      let deep :: PC.AnyValue
+          deep = foldl' (&) (defMessage & PCF.stringValue .~ "deep") (replicate 130 \v -> defMessage & PCF.arrayValue . PCF.values .~ one v)
+          poison = createOtelLogAtTime badKey ["poison"] frozenTime & (LSF.resourceLogs . traverse . PLF.scopeLogs . traverse . PLF.logRecords . traverse %~ (PLF.body .~ deep) . (PLF.attributes .~ [mkAttr "payload" "{\"x\":1e400}"]))
+      runTestBg frozenTime tr (OtlpServer.processList [validLogMsg goodKey "ack-innocent", ("ack-poison", encodeMessage poison)] logsAttrs)
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . fst)
+        >>= (`shouldBe` ["ack-innocent", "ack-poison"])
+      -- Pub/Sub: an end_time past 2262 overflowed TimeFusion's nanosecond timestamps.
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      let request pid edit = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid & edit
+      legacy <- sequence [("legacy-innocent",,Just goodKey) <$> request innocent id, ("legacy-poison",,Just badKey) <$> request attacker (AEL.key "duration" .~ AE.toJSON (9_000_000_000_000_000_000 :: Int64))]
+      runTestBg frozenTime tr (processMessages legacy HM.empty)
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . fst)
+        >>= (`shouldBe` ["legacy-innocent", "legacy-poison"])
+      for_ [innocent, attacker] \pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+      -- A row the store refuses for a reason not sanitised away: the chunk is split so its other messages land.
+      pgTelemetryTable tr
+      let refuseDDL =
+            [ "CREATE FUNCTION test_tf_refuse_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.body::text LIKE '%tf-refused-row%' THEN RAISE EXCEPTION 'refused row' USING ERRCODE = '22023'; END IF; RETURN NEW; END $$"
+            , "CREATE TRIGGER test_tf_refuse_row BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_refuse_row()"
+            ]
+      withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
+      split <-
+        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row"] logsAttrs)
+          `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-kept"], ["tf-refused-row"])
+
+    -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
+    -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
+    it "kafkaKeys_distinctPerBatch_resolveInOneQuery" \tr -> do
+      let keys name = [T.justifyLeft 48 '0' (name <> show i) | i <- [1 .. 200 :: Int]]
+          msg i = ("ack-distinct-" <> show i, encodeMessage $ createOtelLogAtTime "" [] frozenTime & LSF.resourceLogs .~ concatMap (\k -> createOtelLogAtTime k ["distinct"] frozenTime ^. LSF.resourceLogs) (take 50 $ drop (50 * i) (keys "kafkaDistinct")))
+          sessions run = length . filter (("hasql.session" `T.isPrefixOf`) . hotName . snd) . snd <$> withCapturedSpans \tp -> run tr{trTracerProvider = tp}
+      sessions (\t -> runTestBg frozenTime t $ OtlpServer.processList (map msg [0 .. 3 :: Int]) logsAttrs) >>= (`shouldSatisfy` (<= 2))
+      -- The legacy Pub/Sub path resolved its keys one query each too.
+      nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
+      pubsub <- forM (take 100 (keys "pubsubDistinct")) \k -> UUIDV4.nextRandom <&> \mid -> (k, toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON testPid & AEL.atKey "msg_id" ?~ AE.toJSON mid, Just k)
+      sessions (\t -> runTestBg frozenTime t $ processMessages pubsub HM.empty) >>= (`shouldSatisfy` (<= 2))
 
     it "native Kafka delivery: a broker timeout cannot become a successful producer flush" \tr -> do
       reports <- newTVarIO ([] :: [KP.DeliveryReport])

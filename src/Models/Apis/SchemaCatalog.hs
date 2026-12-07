@@ -66,7 +66,7 @@ import Pkg.SchemaLearning (CatalogEntry, SchemaKey, SchemaShardState, SummaryDoc
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude
 import System.Tracing (NotInstrumented)
-import Utils (scrubNulValue, toXXHash)
+import Utils (storableJson, toXXHash)
 
 
 -- ---------------------------------------------------------------------------
@@ -102,10 +102,10 @@ data CatalogRow = CatalogRow
   deriving anyclass (NFData)
 
 
--- | JSON-encode then strip NULs (PG @jsonb@ rejects @\\u0000@) before wrapping
+-- | JSON-encode then 'storableJson' (PG @jsonb@ rejects @\\u0000@) before wrapping
 -- for a jsonb column. Shared by every jsonb-bearing upsert below.
 asScrubbedJsonb :: AE.ToJSON a => a -> HI.AsJsonb AE.Value
-asScrubbedJsonb = HI.AsJsonb . scrubNulValue . AE.toJSON
+asScrubbedJsonb = HI.AsJsonb . storableJson . AE.toJSON
 
 
 -- ---------------------------------------------------------------------------
@@ -302,7 +302,7 @@ getSummary keysM pid =
 -- which PG @jsonb@ rejects with @22P05@, poisoning the entire @unnest@ batch;
 -- (b) one rogue project then blocks every other project's summary write until
 -- the bad value ages out (it never does — the in-memory shard keeps it
--- forever). 'scrubNulValue' strips NULs throughout the doc; if the sanitised
+-- forever). 'storableJson' strips NULs throughout the doc; if the sanitised
 -- batch still fails, we fall back to per-row inserts so a single hostile
 -- project can't block the rest.
 upsertSummary :: DB es => V.Vector (Projects.ProjectId, SchemaLearning.SummaryDoc) -> Eff es ()

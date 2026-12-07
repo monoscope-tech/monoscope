@@ -57,7 +57,7 @@ import Pages.Dashboards qualified as DashboardPage
 import Pages.GitSync qualified as GitSyncPage
 import Pkg.Git qualified as Git
 import Pkg.TestUtils
-import Servant (ServerError (..), getHeaders, getResponse)
+import Servant (ServerError (..), err404, getHeaders, getResponse)
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
@@ -232,7 +232,7 @@ wikiApp :: TestResources -> Wai.Application
 wikiApp tr =
   genericServeTWithContext
     (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider)
-    (Routes.server [] (\_ _ _ -> pure $ Left "unused") (\_ _ _ -> pure $ Left "unused") OtlpServer.collectUsageReport \_ _ -> pass)
+    (Routes.server [] (\_ _ _ -> pure $ Left err404) (\_ _ _ -> pure $ Left err404) OtlpServer.collectUsageReport \_ _ -> pass)
     (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
 
 

@@ -923,12 +923,11 @@ spec = around withTestResources do
 
   -- One batch can name a project that has since been deleted: its row is gone, so the FK used
   -- to abort the whole counter write and every other project in the batch kept pacing on stale
-  -- history. Counters only steer pacing, so a failure is logged, not fatal — which is exactly
-  -- why losing them silently is worth a regression test.
+  -- history. Now a failed counter write also fails the batch it would have judged.
   it "an unknown project in a batch keeps the other projects' sampling counters" \tr -> do
     real <- createTestProject tr "sampling-batch"
     let ghost = UUIDId (fromMaybe UUID.nil $ UUID.fromString "00000000-0000-4000-8000-00000000dead")
-    runQueryEffect tr $ Projects.recordSampling frozenTime [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]
+    runQueryEffect tr $ Projects.sampleUnderLock frozenTime [] (const ((), [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]))
     dbQuery tr [sql|SELECT SUM(seen)::INT, SUM(kept)::INT FROM projects.ingest_sampling WHERE project_id = ?|] (Only real) `shouldReturn` [(1 :: Int, 1)]
 
   -- Past its budget a capped project keeps a share paced across the day, each kept record
@@ -959,6 +958,16 @@ spec = around withTestResources do
     perSeries :: [(Text, Int)] <- telemetryDbQuery trM [sql|SELECT metric_name, COUNT(*)::INT FROM otel_metrics WHERE project_id = ? GROUP BY 1|] (Only metricPid.toText)
     L.nub (map snd perSeries) `shouldBe` [2]
     length perSeries `shouldSatisfy` \k -> k > 60 && k < 140
+
+  -- freeTierSampling_wholeBatchOneRate_capsAtHardCap: one keep rate, read before the batch, applied to
+  -- all of it, so one large export, or several at once, stored past the hard cap.
+  it "freeTierSampling_wholeBatchOneRate_capsAtHardCap" \tr0 -> do
+    (tr, pid, key) <- cappedExpecting tr0 0
+    let nearCap = IngestBudget.hardCap Projects.freeTierDailyMaxEvents - 100
+        errSpans n = defMessage & TSF.resourceSpans .~ concat [mkSpanRequest (T.justifyRight 32 '0' (show (n * 1000 + i))) (T.justifyRight 16 '0' (show i)) Nothing "op" [] (Just (defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR)) [] (mkResource key []) frozenTime ^. TSF.resourceSpans | i <- [1 .. 150 :: Int]]
+    dbExec tr [sql|INSERT INTO projects.ingest_sampling (project_id, hour, is_error, seen, kept) VALUES (?, date_trunc('hour', ?::timestamptz, 'UTC'), false, ?, ?)|] (pid, frozenTime, nearCap, nearCap)
+    void $ concurrently (runTestBg frozenTime tr $ OtlpServer.processTraceRequest Nothing (errSpans 1)) (runTestBg frozenTime tr $ OtlpServer.processTraceRequest Nothing (errSpans 2))
+    logCount tr pid `shouldReturn` 100
 
 
 -- | A project created through the onboarding handler, with the session refreshed to see it.

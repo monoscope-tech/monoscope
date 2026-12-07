@@ -145,13 +145,13 @@ instance MimeRender OTLPProto BS.ByteString where
 -- importing Opentelemetry.OtlpServer would drag proto-lens's orphan IsLabel
 -- instances into scope and break the generic-lens #labels used by widget code.
 -- Its second argument is the sender's address: a browser exporting directly is the visitor.
-type OtlpHttpHandler = Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either Text BS.ByteString)
+type OtlpHttpHandler = Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
 
 
--- | Run an OTLP/HTTP export handler; protobuf decode failures surface as 400.
+-- | Run an OTLP/HTTP export handler; its refusal (400 bad protobuf, 503 decode budget full) is the response.
 otlpHttpH :: OtlpHttpHandler -> Maybe Text -> Maybe Text -> BS.ByteString -> ATBaseCtx BS.ByteString
 otlpHttpH export keyM sender body =
-  liftIO (export keyM sender body) >>= either (\e -> Error.throwError err400{errBody = fromStrict (encodeUtf8 e)}) pure
+  liftIO (export keyM sender body) >>= either Error.throwError pure
 
 
 instance Servant.MimeRender JSON ByteString where

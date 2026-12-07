@@ -86,7 +86,7 @@ import Pkg.Minio qualified as Storage
 import Pkg.Parser.Stats qualified as KQL
 import Pkg.TestUtils hiding (call)
 import Pkg.TestUtils qualified as Test
-import Servant (ServerError (..), getResponse)
+import Servant (ServerError (..), err404, getResponse)
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Directory (canonicalizePath, copyFile, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, findExecutable, listDirectory, removeFile, removePathForcibly, renameDirectory, renameFile)
@@ -125,7 +125,7 @@ revision = T.replicate 40 "a"
 
 
 routesApp :: TestResources -> Wai.Application
-routesApp tr = genericServeTWithContext (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider) (Routes.server [] (\_ _ _ -> pure $ Left "unused") (\_ _ _ -> pure $ Left "unused") OtlpServer.collectUsageReport \_ _ -> pass) (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
+routesApp tr = genericServeTWithContext (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider) (Routes.server [] (\_ _ _ -> pure $ Left err404) (\_ _ _ -> pure $ Left err404) OtlpServer.collectUsageReport \_ _ -> pass) (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
 
 
 setup :: TestResources -> IO ()
@@ -5507,7 +5507,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             app mode =
               genericServeTWithContext
                 (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider . withMedia mode)
-                (Routes.server [] (\_ _ _ -> pure $ Left "unused") (\_ _ _ -> pure $ Left "unused") OtlpServer.collectUsageReport \_ _ -> pass)
+                (Routes.server [] (\_ _ _ -> pure $ Left err404) (\_ _ _ -> pure $ Left err404) OtlpServer.collectUsageReport \_ _ -> pass)
                 (Routes.genAuthServerContext tr.trLogger tr.trATCtx)
             path = "/p/" <> testPid.toText <> "/issue-fixes/" <> fid.toText
             authorization = ("Authorization", "Bearer " <> UUID.toASCIIBytes (getResponse tr.trSessAndHeader).persistentSession.id.getPersistentSessionId)

@@ -38,6 +38,7 @@ module Pkg.Metrics (
   extractionBatchesDropped,
   freeTierBatchesDropped,
   otlpOversizeRejected,
+  otlpDecodeBusyRejected,
   freeTierSampledOut,
   unkeyedProjectRefused,
   inactiveProjectDropped,
@@ -351,6 +352,12 @@ freeTierBatchesDropped = mkCounter "monoscope.ingest.free_tier.batches_dropped" 
 otlpOversizeRejected :: Counter Int64
 otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothing
 {-# NOINLINE otlpOversizeRejected #-}
+
+
+-- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit'.
+otlpDecodeBusyRejected :: Counter Int64
+otlpDecodeBusyRejected = mkCounter "monoscope.ingest.otlp.decode_busy_rejected" Nothing
+{-# NOINLINE otlpDecodeBusyRejected #-}
 
 
 -- | Records dropped by free-tier sampling ("Pkg.IngestBudget").

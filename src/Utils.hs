@@ -107,9 +107,9 @@ module Utils (
   usageCountableDays,
   usageSettleTime,
   usageWindowStart,
-  -- NUL-byte scrubbing for PG `jsonb` ingest paths.
+  -- Store-safe text and JSON for PG `jsonb` and TimeFusion ingest paths.
   scrubNulText,
-  scrubNulValue,
+  storableJson,
   FormWithOptional (..),
 )
 where
@@ -132,6 +132,7 @@ import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
 import Data.IP qualified as IP
 import Data.List (lookup)
+import Data.Scientific (toRealFloat)
 import Data.Text qualified as T
 import Data.Text.Lazy.Builder qualified as TLB
 import Data.Time (addUTCTime, defaultTimeLocale, parseTimeM)
@@ -2123,19 +2124,32 @@ scrubNulText :: Text -> Text
 scrubNulText t = if T.any (== '\NUL') t then T.filter (/= '\NUL') t else t
 
 
--- | Recursive 'scrubNulText' over an 'AE.Value' — strings, array elements,
--- and object keys+values. Untouched objects keep their underlying 'KeyMap'.
-scrubNulValue :: AE.Value -> AE.Value
-scrubNulValue = \case
-  AE.String t -> AE.String (scrubNulText t)
-  AE.Array xs -> AE.Array (fmap scrubNulValue xs)
-  AE.Object o
-    | any (T.any (== '\NUL') . AEK.toText) (AEKM.keys o) ->
-        AE.Object
-          $ AEKM.fromList
-            [(AEK.fromText (scrubNulText (AEK.toText k)), scrubNulValue v) | (k, v) <- AEKM.toList o]
-    | otherwise -> AE.Object (fmap scrubNulValue o)
-  v -> v
+-- | A JSON value every store takes, so one row can't fail the batch insert it shares with other
+-- tenants: 'scrubNulText' over strings and object keys, a number a double can't hold as its text,
+-- and anything nested past 64 levels as its encoded text (TimeFusion refuses 128). Untouched
+-- objects keep their underlying 'KeyMap'.
+--
+-- >>> storableJson (AE.object ["n" AE..= AE.Number 1e400, "ok" AE..= AE.Number 1.5])
+-- Object (fromList [("n",String "1.0e400"),("ok",Number 1.5)])
+-- >>> let nest n v = foldr ($) v (replicate n (AE.Array . pure))
+-- >>> (storableJson (nest 66 "x") == nest 64 (AE.String "[[\"x\"]]"), storableJson (nest 64 "x") == nest 64 "x")
+-- (True,True)
+storableJson :: AE.Value -> AE.Value
+storableJson = go (64 :: Int)
+  where
+    go depth = \case
+      AE.String t -> AE.String (scrubNulText t)
+      AE.Number n | isInfinite (toRealFloat @Double n) -> AE.String (show n)
+      v@(AE.Array _) | depth <= 0 -> AE.String (encodeText v)
+      v@(AE.Object _) | depth <= 0 -> AE.String (encodeText v)
+      AE.Array xs -> AE.Array (fmap (go (depth - 1)) xs)
+      AE.Object o
+        | any (T.any (== '\NUL') . AEK.toText) (AEKM.keys o) ->
+            AE.Object
+              $ AEKM.fromList
+                [(AEK.fromText (scrubNulText (AEK.toText k)), go (depth - 1) v) | (k, v) <- AEKM.toList o]
+        | otherwise -> AE.Object (fmap (go (depth - 1)) o)
+      v -> v
 
 
 -- | Browser, operating system and device class of a user agent string. Deliberately a

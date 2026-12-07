@@ -65,8 +65,7 @@ module Models.Projects.Projects (
   projectBySubId,
   updateSubscriptionBySubId,
   projectCacheById,
-  samplingTallies,
-  recordSampling,
+  sampleUnderLock,
   SampleCounts (..),
   samplingToday,
   freeTierDailyMaxEvents,
@@ -84,7 +83,6 @@ module Models.Projects.Projects (
   includeAlertUserIdentity,
   setIncludeAlertUserIdentity,
   setRequireBoundPubsub,
-  markPubsubUnkeyed,
   requireKeyOfQuietPubsub,
   QueryLibItemId,
   QueryLibType (..),
@@ -527,12 +525,18 @@ data SamplingTally = SamplingTally {projectId :: ProjectId, isError :: Bool, kep
   deriving anyclass (HI.DecodeRow)
 
 
-samplingTallies :: DB es => UTCTime -> V.Vector ProjectId -> Eff es (HM.HashMap (ProjectId, Bool) IngestBudget.Tally)
-samplingTallies now pids =
-  HM.fromList
-    . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
-    <$> EHasql.interp
-      [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
+-- | Run @decide@ on capped projects' tallies and add the counts it returns to the hour containing
+-- @now@, under each project's lock: concurrent batches of one project are judged one after another,
+-- each seeing what the last kept, so none can spend the same room ('IngestBudget.room').
+sampleUnderLock :: DB es => UTCTime -> V.Vector ProjectId -> (HM.HashMap (ProjectId, Bool) IngestBudget.Tally -> (a, [((ProjectId, Bool), SampleCounts)])) -> Eff es a
+sampleUnderLock now pids decide = EHasql.transaction TxS.ReadCommitted TxS.Write do
+  void $ EHasql.queryTx @[Text] [HI.sql| SELECT pg_advisory_xact_lock(k)::text FROM (SELECT hashtextextended('ingest_sampling:' || p::text, 0) k FROM unnest(#{pids}) p ORDER BY 1) l |]
+  (result, counts) <-
+    decide
+      . HM.fromList
+      . map (\(t :: SamplingTally) -> ((t.projectId, t.isError), IngestBudget.Tally t.keptToday t.seenYesterdayAhead t.seenLastHour t.seenThisHour))
+      <$> EHasql.queryTx
+        [HI.sql| WITH b AS (SELECT date_trunc('hour', #{now}::timestamptz, 'UTC') AS h, date_trunc('day', #{now}::timestamptz, 'UTC') AS d)
                SELECT s.project_id, s.is_error,
                  COALESCE(SUM(s.kept) FILTER (WHERE s.hour >= b.d), 0)::bigint,
                  COALESCE(SUM(s.seen) FILTER (WHERE s.hour >= b.h - interval '1 day' AND s.hour < b.d), 0)::bigint,
@@ -541,28 +545,23 @@ samplingTallies now pids =
                FROM projects.ingest_sampling s, b
                WHERE s.project_id = ANY(#{pids}) AND s.hour >= b.d - interval '1 day'
                GROUP BY s.project_id, s.is_error |]
+  let (cpids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]
+  unless (null counts)
+    $ EHasql.executeTx
+      [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
+             SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
+             FROM unnest(#{V.fromList cpids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
+             -- A batch can still name a project deleted since it was cached; the FK would abort
+             -- every other project's counter in that statement, so skip the orphan row instead.
+             JOIN projects.projects pr ON pr.id = u.p
+             ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
+  pure result
 
 
 -- | One batch's sampling outcome for one pool of a project.
 data SampleCounts = SampleCounts {seen, kept :: Sum Int}
   deriving stock (Generic)
   deriving (Monoid, Semigroup) via Generically SampleCounts
-
-
--- | Add one batch's counts per (project, is_error) pool to the hour containing @now@.
-recordSampling :: DB es => UTCTime -> [((ProjectId, Bool), SampleCounts)] -> Eff es ()
-recordSampling _ [] = pass
-recordSampling now counts =
-  EHasql.interpExecute_
-    [HI.sql| INSERT INTO projects.ingest_sampling AS s (project_id, hour, is_error, seen, kept)
-             SELECT p, date_trunc('hour', #{now}::timestamptz, 'UTC'), e, a, k
-             FROM unnest(#{V.fromList pids}::uuid[], #{V.fromList errs}::bool[], #{V.fromList seen}::bigint[], #{V.fromList kept}::bigint[]) u(p, e, a, k)
-             -- A batch can still name a project deleted since it was cached; the FK would abort
-             -- every other project's counter in that statement, so skip the orphan row instead.
-             JOIN projects.projects pr ON pr.id = u.p
-             ON CONFLICT (project_id, hour, is_error) DO UPDATE SET seen = s.seen + EXCLUDED.seen, kept = s.kept + EXCLUDED.kept |]
-  where
-    (pids, errs, seen, kept) = unzip4 [(pid, err, getSum c.seen, getSum c.kept) | ((pid, err), c) <- counts]
 
 
 -- | (seen, kept) today for one project: what its sampling looks like to the people reading it.
@@ -667,17 +666,9 @@ setIncludeAlertUserIdentity pid includeIdentity =
   EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET include_user_identity_in_alerts = #{includeIdentity} WHERE id = #{pid} |]
 
 
--- | Note that these projects just accepted Pub/Sub messages without their key, which holds off
--- 'requireKeyOfQuietPubsub'. Every legacy batch calls it, so a fresh row is neither rewritten nor locked.
-markPubsubUnkeyed :: DB es => [ProjectId] -> Eff es ()
-markPubsubUnkeyed pids =
-  EHasql.interpExecute_
-    [HI.sql| WITH stale AS (UPDATE projects.pubsub_unkeyed SET seen_at = now() WHERE project_id = ANY(#{V.fromList pids}) AND seen_at < now() - interval '1 hour')
-             INSERT INTO projects.pubsub_unkeyed (project_id, seen_at) SELECT p, now() FROM unnest(#{V.fromList pids}) p ON CONFLICT DO NOTHING |]
-
-
--- | Projects that predate the key requirement and sent no unkeyed Pub/Sub message for 30 days now
--- require their key. An admin may opt out again; a project that resumes unkeyed traffic keeps it.
+-- | Projects that predate the key requirement require it 30 days after their window opened. Unkeyed
+-- messages no longer reopen it: anyone holding the shared publisher credential can send them. Only an
+-- admin changing the setting ('setRequireBoundPubsub') takes a project off this schedule.
 requireKeyOfQuietPubsub :: DB es => Eff es Int64
 requireKeyOfQuietPubsub =
   EHasql.interpExecute
@@ -687,7 +678,9 @@ requireKeyOfQuietPubsub =
 
 setRequireBoundPubsub :: DB es => ProjectId -> Bool -> Eff es ()
 setRequireBoundPubsub pid required =
-  EHasql.interpExecute_ [HI.sql| UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} |]
+  EHasql.interpExecute_
+    [HI.sql| WITH changed AS (UPDATE projects.projects SET require_bound_pubsub = #{required} WHERE id = #{pid} AND require_bound_pubsub <> #{required} RETURNING id)
+             DELETE FROM projects.pubsub_unkeyed WHERE project_id IN (SELECT id FROM changed) |]
 
 
 -- | Who a subscription item pays for, seen from @pid@: a live project other than @pid@ or the signed
