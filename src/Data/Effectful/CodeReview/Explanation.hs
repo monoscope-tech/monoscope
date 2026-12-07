@@ -31,7 +31,7 @@ import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import System.Posix.Files qualified as Posix
 import System.Posix.IO qualified as Posix
 import System.Posix.Unistd (fileSynchronise)
-import System.Process.Typed (ExitCode (..), createPipe, getStderr, getStdout, nullStream, proc, readProcessStderr, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, waitExitCode, withProcessTerm)
+import System.Process.Typed (ExitCode (..), createPipe, getStderr, getStdout, nullStream, proc, readProcessStderr, readProcessStdout, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, waitExitCode, withProcessTerm)
 import UnliftIO.Async (concurrently)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
@@ -497,6 +497,13 @@ videoDemuxer bytes
 renderVideo :: Maybe (Text, Text) -> [(Double, Text)] -> ByteString -> IO (Either Text (ByteString, ByteString, Maybe ByteString))
 renderVideo page chapters video = renderMedia video \directory run -> do
   demuxer <- maybe (throwIO $ userError "proof video is neither WebM nor MP4") pure (videoDemuxer video)
+  -- Guest bytes declare their frame size, and a decoder (ffprobe's too) allocates each frame at it before any
+  -- scaling, so every decode is capped like the stills and a larger stream is refused before rendering.
+  let decoding = ["-max_pixels", show maxPixels, "-threads", "2", "-f", demuxer]
+  (_, frame) <- readProcessStdout (proc "ffprobe" (["-v", "quiet"] <> decoding <> ["-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", directory </> "proof.input"]))
+  case map (readMaybe @Int . toString) (T.splitOn "," $ T.strip $ decodeUtf8 frame) of
+    [Just w, Just h] | w > 0, h > 0, w * h <= maxPixels -> pass
+    _ -> throwIO $ userError "proof video frames exceed 16 megapixels or could not be read"
   -- Text goes to drawtext as UTF-8 files the worker's locale need not encode; expansion=none keeps a URL's % literal.
   for_ ([("proof.title", maybe "" fst page), ("proof.url", maybe "" snd page), ("proof.nav", "←    →    ↻"), ("proof.dot", "●")] <> [("caption." <> show n, label) | (n, (_, label)) <- zip [0 :: Int ..] chapters]) \(name, text) -> writeFileBS (directory </> name) (encodeUtf8 text)
   let text = ("drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:expansion=none:" <>)
@@ -516,7 +523,7 @@ renderVideo page chapters video = renderMedia video \directory run -> do
           , text "textfile=proof.url:fontcolor=white@0.85:fontsize=14:x=150:y=75"
           ]
       framed = "[0:v]scale=1280:800:force_original_aspect_ratio=decrease,pad=1280:800:(ow-iw)/2:(oh-ih)/2[page];[1:v]" <> window <> "[frame];[frame][page]overlay=24:102:shortest=1" <> foldMap ("," <>) captions
-  run "ffmpeg" (quiet <> ["-t", "120", "-f", demuxer, "-i", "proof.input", "-f", "lavfi", "-i", "color=c=0xDCE1EA:s=1328x926", "-filter_complex", framed, "-an", "-movflags", "+faststart", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "24", "-fs", show mediaLimit, "proof.mp4"])
+  run "ffmpeg" (quiet <> ["-t", "120"] <> decoding <> ["-i", "proof.input", "-f", "lavfi", "-i", "color=c=0xDCE1EA:s=1328x926", "-filter_complex", framed, "-an", "-movflags", "+faststart", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "24", "-fs", show mediaLimit, "proof.mp4"])
   probed <- readProcessStdout_ (proc "ffprobe" ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", directory </> "proof.mp4"])
   let total = max 1 $ fromMaybe 30 $ readMaybe @Double $ toString $ T.strip $ decodeUtf8 probed
       shown = previewWindow total chapters
@@ -584,6 +591,11 @@ mediaLimit :: Int
 mediaLimit = 8 * 1048576
 
 
+-- | The most pixels a guest's still or video frame may declare before the host decodes it.
+maxPixels :: Int
+maxPixels = 16777216
+
+
 -- | What a UI proof wrote to @$PROOF_MEDIA@: its browser recording, PNG screenshots in the order
 -- taken, chapters (seconds and label) that link into the video, and the page's title and URL for
 -- the browser frame drawn around it.
@@ -615,7 +627,7 @@ browserMedia logBytes =
     -- and inflates all image data before checking either, so both are bounded first, the data lazily.
     decodable png =
       BS.length png <= 2097152 && case pngSize png of
-        Just (w, h) | w <= 32768, h <= 32768, w * h <= 16777216 -> Zlib.foldDecompressStreamWithInput (\chunk k n -> let m = n + BS.length chunk in m <= h * (8 * w + 16) && k m) (\_ _ -> True) (\_ _ -> False) (Zlib.decompressST Zlib.zlibFormat Zlib.defaultDecompressParams) (toLazy $ BS.concat $ imageData $ BS.drop 8 png) 0
+        Just (w, h) | w <= 32768, h <= 32768, w * h <= maxPixels -> Zlib.foldDecompressStreamWithInput (\chunk k n -> let m = n + BS.length chunk in m <= h * (8 * w + 16) && k m) (\_ _ -> True) (\_ _ -> False) (Zlib.decompressST Zlib.zlibFormat Zlib.defaultDecompressParams) (toLazy $ BS.concat $ imageData $ BS.drop 8 png) 0
         _ -> False
     imageData chunks
       | BS.length chunks < 8 = []

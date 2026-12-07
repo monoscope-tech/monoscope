@@ -11,15 +11,25 @@ import { fileURLToPath } from 'node:url';
 
 const host = '127.0.0.1';
 const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-// Prebuilt overlays of a service's own install (monoscope-tech/monoscope, impact-review-worker/proof-kit/extensions).
+// Prebuilt overlays of a service's own install (monoscope-tech/monoscope, impact-review-worker/proof-kit/extensions),
+// pinned by sha256 to what a master run of proof-extensions.yml published (6234ab5); later runs print their release
+// tag and sums to pin. Anyone with contents:write can replace a release asset, so a replaced one fails closed.
 const overlays = 'https://github.com/monoscope-tech/monoscope/releases/download/proof-extensions';
+export const overlayDigests = {
+  'postgresql-16-timescaledb-aarch64-unknown-linux-gnu.tar.gz': '1195328e954ee7644f97c12109e97040dd2aad6756f7b1704cffbce5f43ac938',
+  'postgresql-16-timescaledb-x86_64-unknown-linux-gnu.tar.gz': '93de9cbcd6331970ff2a42f78d7a6421ee9c0333a4f3a507fe98fb295382a2d8',
+};
 
 // Unpacks a release tarball over a service's install once; mise owns the prefix, so it stays cached with it.
-async function overlay(prefix, asset, marker) {
+export async function overlay(prefix, asset, marker) {
   if (existsSync(join(prefix, marker))) return;
+  const pinned = overlayDigests[asset];
+  if (!pinned) throw new Error(`${asset}: not pinned in overlayDigests`);
   const response = await fetch(`${overlays}/${asset}`);
   if (!response.ok) throw new Error(`${asset}: HTTP ${response.status}`);
-  execFileSync('tar', ['-xz', '-C', prefix], { input: Buffer.from(await response.arrayBuffer()) });
+  const bytes = Buffer.from(await response.arrayBuffer()), digest = createHash('sha256').update(bytes).digest('hex');
+  if (digest !== pinned) throw new Error(`${asset}: sha256 ${digest} is not the pinned ${pinned}`);
+  execFileSync('tar', ['-xz', '-C', prefix], { input: bytes });
 }
 
 // S3 CreateBucket, SigV4-signed: TimeFusion needs its bucket to exist and MinIO ships no client here.

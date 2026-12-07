@@ -1873,7 +1873,7 @@ handleStripeCheckout envConfig obj = do
             subDetails <- BJ.getStripeSubDetails envConfig.stripeSecretKey subId
             when (isNothing subDetails) $ Log.logAttention "Stripe sub fetch failed after checkout" (pid.toText, subId)
             let subItemId = maybe "" (.subItemId) subDetails
-            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId)
+            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) (posixSecondsToUTCTime . fromIntegral <$> (subDetails >>= (.trialEnd)))
             void $ ProjectMembers.activateAllMembers pid
             case subDetails of
               Just BJ.StripeSubDetails{trialEnd = Just epoch} -> BJ.scheduleTrialReminders pid epoch
@@ -1922,7 +1922,7 @@ handleStripeSubUpdated envConfig obj = do
       itemIdM = item0 >>= jsonField "id" :: Maybe Text
   case (jsonField "id" obj :: Maybe Text, itemIdM) of
     (Just subId, Just itemId) -> do
-      void $ Projects.updateSubItemIdBySubId itemId subId
+      void $ Projects.updateSubscriptionBySubId itemId (posixSecondsToUTCTime . fromIntegral <$> jsonField @Int "trial_end" obj) subId
       case jsonField "status" obj :: Maybe Text of
         Just "unpaid" -> void $ handleStripeDowngrade "subscription.unpaid" Projects.SubscriptionUnpaid obj
         Just "paused" -> void $ handleStripeDowngrade "subscription.paused" Projects.SubscriptionPaused obj

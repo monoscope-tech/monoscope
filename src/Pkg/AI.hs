@@ -1377,6 +1377,14 @@ runAgenticChatWithHistory suppliedConfig requestedInput model apiKey = do
             (Issues.InteractiveRun{}; Issues.ConversationRun{}) -> retained
     InteractiveReadOnly -> pure (requestedInput, Nothing)
   let config = initialConfig{customContext = instructions <> initialConfig.customContext}
+      -- A run that may act on a routine owner's authority, with no one asking, reads only its stored task: any role
+      -- (or a Slack thread) can post into its conversation, and those turns must not steer that authority.
+      replaysTurns = case config.invocationMode of
+        DurableRun context ->
+          not (Issues.permitsActions context.policy) || case context.source of
+            (Issues.ScheduledRun; Issues.TriggeredRun (Issues.IncidentEvent{}; Issues.IssueEnrichment{}; Issues.PullRequestReview{})) -> False
+            (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}; Issues.TriggeredRun (Issues.SlackMessage{}; Issues.SlackCommand{})) -> True
+        InteractiveReadOnly -> True
   void $ requireConfigAccess config
   (systemMsg, userMsg, params) <- agenticSetup config userQuery model
   case config.access of
@@ -1389,7 +1397,7 @@ runAgenticChatWithHistory suppliedConfig requestedInput model apiKey = do
       initialize target turn adoption = do
         history <- case (turn, config.conversationId) of
           (Just slack, _) -> Issues.prepareSlackTurn slack.projectId slack.conversationId slack.messageTs userQuery
-          (_, Just convId) -> Issues.selectChatHistory config.projectId convId
+          (_, Just convId) -> if replaysTurns then Issues.selectChatHistory config.projectId convId else pure []
           (_, Nothing) -> throwIO AgentAccessDenied
         adopted <- adoption
         maybe (Investigations.startCheckpointFor target $ initial history) pure adopted

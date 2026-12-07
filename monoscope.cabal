@@ -337,6 +337,7 @@ extra-source-files:
     static/migrations/0328_ai_usage_background_source.sql
     static/migrations/0330_pubsub_quiet_binding_whatsapp_links.sql
     static/migrations/0331_cohorts.sql
+    static/migrations/0333_ai_caps_and_review_trust.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

@@ -1864,10 +1864,16 @@ permitsActions = \case
   (Autonomous; ReviewSelected{}) -> True
 
 
+-- | Member, role and API key changes always wait for an administrator: a run that may act also reads
+-- telemetry anyone can write, so no policy lets it grant access unreviewed.
 reviewApprover :: ExecutionPolicy -> Catalog.AgentPolicy -> Maybe Catalog.ReviewApprover
-reviewApprover policy capability = case policy of
-  (Observe; Autonomous) -> Nothing
-  ReviewSelected selection -> selection.approver <$ (Catalog.reviewClass capability >>= guarded (`elem` selection.classes))
+reviewApprover policy capability
+  | reviewed == Just Catalog.AdministrativeChanges = Just Catalog.ReviewAdministrators
+  | otherwise = case policy of
+      (Observe; Autonomous) -> Nothing
+      ReviewSelected selection -> selection.approver <$ (reviewed >>= guarded (`elem` selection.classes))
+  where
+    reviewed = Catalog.reviewClass capability
 
 
 data RunClaim

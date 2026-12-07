@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accepts, createBucket, freePort, parse, start, waitFor } from '../service.mjs';
+import { accepts, createBucket, freePort, overlay, overlayDigests, parse, start, waitFor } from '../service.mjs';
 
 test('parse takes add-ons, keyed apart from the plain service', () => {
   assert.deepEqual([parse('postgres@16+timescaledb').key, parse('postgres@16+timescaledb').version, parse('postgres@16+timescaledb').addons.length], ['postgres+timescaledb', '16', 1]);
@@ -62,4 +63,26 @@ exit 0`);
 
 test('the CLI prints usage for a bad command', () => {
   assert.throws(() => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, 'stop'], { stdio: 'pipe' }), /usage: proof-service start/);
+});
+
+// A release asset can be replaced by anyone with contents:write; its bytes are native code postgres preloads.
+test('overlay extracts only the bytes pinned for its asset', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'proof-overlay-')), source = join(root, 'source'), prefix = join(root, 'prefix'), marker = 'share/extension/timescaledb.control';
+  mkdirSync(join(source, 'share', 'extension'), { recursive: true });
+  mkdirSync(prefix);
+  writeFileSync(join(source, marker), 'replaced');
+  const tarball = execFileSync('tar', ['-cz', '-C', source, '.']), realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(tarball);
+  try {
+    await assert.rejects(overlay(prefix, 'postgresql-16-timescaledb-x86_64-unknown-linux-gnu.tar.gz', marker), /sha256/);
+    await assert.rejects(overlay(prefix, 'unpinned.tar.gz', marker), /not pinned/);
+    assert.equal(existsSync(join(prefix, marker)), false);
+    overlayDigests['pinned.tar.gz'] = createHash('sha256').update(tarball).digest('hex');
+    await overlay(prefix, 'pinned.tar.gz', marker);
+    assert.equal(readFileSync(join(prefix, marker), 'utf8'), 'replaced');
+  } finally {
+    globalThis.fetch = realFetch;
+    delete overlayDigests['pinned.tar.gz'];
+    rmSync(root, { recursive: true, force: true });
+  }
 });

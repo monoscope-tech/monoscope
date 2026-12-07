@@ -525,7 +525,7 @@ spec = around withTestResources do
         project = projectOf tr pid
         plan = (.paymentPlan) <$> project
         billing = fresh tr >>= \t -> call t (Settings.manageBillingGetH pid) <&> \(Settings.BillingGet (PageCtx _ d)) -> d
-        stripeAs pl subId = void $ runQueryEffect tr $ Projects.updateStripeProjectBilling pid (Projects.PlanName pl) (Projects.SubId subId) (Projects.SubItemId "si_test") (Projects.CustomerId "cus_test")
+        stripeAs pl subId = void $ runQueryEffect tr $ Projects.updateStripeProjectBilling pid (Projects.PlanName pl) (Projects.SubId subId) (Projects.SubItemId "si_test") (Projects.CustomerId "cus_test") Nothing
         checkoutWith fixture = do
           t <- fresh tr
           runAsBaseRecordingHTTP tr $ catchError @ServantS.ServerError (withHTTPResponses fixture (atAuthToBase t.trSessAndHeader $ CreateProject.stripeCheckoutInitH pid (CreateProject.StripeCheckoutForm "GraduatedPricing")) $> 200) (\_ err -> pure err.errHTTPCode)
@@ -646,6 +646,22 @@ spec = around withTestResources do
     (deleteReqs, _) <- runAsBaseRecordingHTTP tr $ atAuthToBase tr.trSessAndHeader $ CreateProject.deleteProjectGetH pid
     map fst deleteReqs `shouldContain` [stripeApi "subscriptions/sub_test123"]
     runQueryEffect tr (Projects.userBilling uid) `shouldReturn` Projects.UserBilling{stripeCustomerId = Just "cus_test", hasSubscribedBefore = True}
+
+  -- A Stripe trial bills nothing yet, so it keeps the unpaid operator-key AI cap; a billed plan is uncapped.
+  it "aiBudget_stripeTrial_keepsTheUnpaidCap" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    now <- getTestTime tr.trTestClock
+    let subscription subId trialEnd _ url = pure $ guard (toText url == stripeApi ("subscriptions/" <> subId)) $> AE.encode (AE.object ["status" AE..= ("trialing" :: Text), "trial_end" AE..= trialEnd, "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]])
+        checkout subId trialEnd = snd <$> stripeWebhook tr (subscription subId trialEnd) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= subId, "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text)])
+    checkout "sub_trial" (Just (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int)) `shouldReturn` 200
+    dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 20000000, 0, 0, ?)|] (pid, now)
+    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
+    checkout "sub_billed" Nothing `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` True
+    -- A trial granted later, from Stripe's dashboard or portal, caps it again.
+    let extended = AE.object ["id" AE..= ("sub_billed" :: Text), "status" AE..= ("trialing" :: Text), "trial_end" AE..= (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
+    snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" extended `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
 
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0
@@ -1012,7 +1028,7 @@ billingTransitionFixture :: TestResources -> BillingFixture -> IO (TestResources
 billingTransitionFixture tr0 provider = do
   (tr, pid) <- onboarded tr0
   void $ runQueryEffect tr $ case provider of
-    StripeFixture -> Projects.updateStripeProjectBilling pid (Projects.PlanName "Startup") (Projects.SubId "sub_notice") (Projects.SubItemId "si_notice") (Projects.CustomerId "cus_notice")
+    StripeFixture -> Projects.updateStripeProjectBilling pid (Projects.PlanName "Startup") (Projects.SubId "sub_notice") (Projects.SubItemId "si_notice") (Projects.CustomerId "cus_notice") Nothing
     LemonFixture -> Projects.updateProjectPricing pid (Projects.PlanName "Startup") (Projects.SubId "12345") (Projects.SubItemId "111") (Projects.OrderId "67890")
   let app = tr.trATCtx
       cfg = app.config{Config.smtpHost = "", Config.postmarkToken = "fixture-token", Config.stripeWebhookSecret = "fixture-stripe-signing", Config.lemonSqueezyWebhookSecret = "fixture-lemon-signing", Config.lsWebhookSigEnforce = True}
