@@ -1079,7 +1079,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           pure [service | mapping <- currentMappings, mapping.credentialId `elem` credentialIds, any (\original -> original.id == mapping.id && original.credentialId == mapping.credentialId && original.service == mapping.service && T.toLower mapping.owner == reviewRun.owner && T.toLower mapping.repo == reviewRun.repo) reviewMappings, Just service <- [mapping.service]]
 
     publish :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> Git.RepoRef -> Git.PullRequest -> ReviewResult -> ReviewCtx ()
-    publish lease@(Reviews.leasedRun -> run) execution context conn ref pr result =
+    publish lease@(Reviews.leasedRun -> run) execution context conn ref pr result = do
+      -- The run still completes, so without this a repository whose proof environment broke looks green (Talstack, 2026-12-08).
+      whenJust (result.claims >>= nonEmpty) \claims ->
+        when (all ((== Blocked) . (.status)) claims)
+          $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
       AI.authorizeRunOperation context Catalog.ExternalPublication >>= \case
         Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> Reviews.finishRun lease Nothing
         Left denial -> throwError $ ReviewStopped $ AI.toolDenialMessage denial

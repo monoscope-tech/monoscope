@@ -100,7 +100,7 @@ import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files qualified as Posix
 import System.Posix.Signals qualified as Signal
-import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, stopProcess, waitExitCode, withProcessTerm)
+import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, stopProcess, waitExitCode, withProcessTerm)
 import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..))
 import UnliftIO.Async (cancel, concurrently, waitCatch, withAsync)
 import UnliftIO.Concurrent (threadDelay)
@@ -3574,6 +3574,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
   -- Code the setup starts can write to proof.sh's stdout before proof.sh reports how far the setup got.
   it "setupReach_forgedEarlyMarker_isIgnored" \_ ->
     (.stage) <$> Media.setupReach "monoscope-setup-reached: 4 1 admin\nmonoscope-setup-reached: 1 0\n" `shouldBe` Just Agent.SetupRan
+
+  -- Talstack, 2026-12-08: the app died during setup and said why only in /tmp/proof/app.log, which the discarded VM
+  -- took with it, so the agent repairing the setup saw one curl line.
+  it "proofSetupFailure_returnsTheSetupsOwnLogs" \_ -> withTemp "proof-setup" \bin -> do
+    whenJustM (findExecutable "true") \true -> createFileLink true (bin </> "asciinema")
+    let dying = "mkdir -p /tmp/proof && echo 'Variable not found for: POSTMARKAPP_API_TOKEN' > /tmp/proof/app.log && echo 'app did not answer' && exit 1"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just dying) "true"]
+    (Media.setupReach (decodeUtf8 out) >>= (.failure)) `shouldSatisfy` any ("POSTMARKAPP_API_TOKEN" `T.isInfixOf`)
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,

@@ -15,7 +15,9 @@ if [ -n "${2:-}" ]; then
   before=$(source_state)
   SECONDS=0
   if ! bash /tmp/monoscope-setup.sh > /tmp/monoscope-setup.log 2>&1; then
-    tail -c 4000 /tmp/monoscope-setup.log
+    tail -c 1500 /tmp/monoscope-setup.log
+    # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
+    for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done
     echo "monoscope-setup-reached: 0 $SECONDS"
     echo "monoscope-proof-failed: setup exited nonzero"
     exit 1
