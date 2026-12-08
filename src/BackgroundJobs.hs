@@ -347,6 +347,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     ReviewPullRequest rid -> ImpactReview.reviewPullRequest rid
     PrepareReviewWorkspace rid -> ImpactReview.prepareReviewWorkspace rid
     PrepareBaseWorkspace pid owner repo revision -> ImpactReview.prepareBaseWorkspace pid owner repo revision
+    RevalidateProofSetups worker -> ImpactReview.revalidateProofSetups worker
     FixIssue pid fid -> ImpactReview.fixIssue pid fid
     AutofixIssues pid -> ImpactReview.autofixIssues pid
     PrepareFixWorkspace pid fid -> ImpactReview.prepareFixWorkspace pid fid
@@ -3210,9 +3211,11 @@ jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enabl
     -- VM slots bound them: one build at a time per node, and claimRun admits reviews by agent slots. A
     -- node without agent slots (web replicas, no KVM) would hold these jobs it cannot run, so it skips them.
     $ Workspace.hostSlots
-    >>= \slots -> when (slots.agents > 0) $ releaseLocks slots.node >> startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)}
+    >>= \slots -> when (slots.agents > 0) $ releaseLocks slots.node >> revalidateSetups >> startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)}
   where
     config = jobsWorkerConfig logger appCtx tp projectTools
+    -- A dev build's hash says nothing about the setups it verified, and a dev server may point at production.
+    revalidateSetups = unless (appCtx.config.gitHash == "dev") $ getCurrentTime >>= \now -> enqueueAt appCtx now [Jobs.RevalidateProofSetups appCtx.config.gitHash]
     releaseLocks node = tryStepIO logger appCtx "Releasing this worker's stale job locks failed" do
       released <- releaseStaleLocks appCtx.jobsPool node
       when (released > 0) $ runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo "Requeued long jobs this worker held before restarting" released

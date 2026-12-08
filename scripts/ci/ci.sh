@@ -1157,6 +1157,8 @@ cmd_deploy_worker() { # [sha]
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || { note "IMPACT_WORKER_HOST unset — proof worker not redeployed"; return 0; }
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh worker "$sha"
+  # The host's copy follows this checkout's, so a change to how workers are gated reaches the next deploy.
+  git show "$sha:scripts/ci/worker-follow.sh" | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'"
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow
   refresh_guest "$sha"
 }
@@ -1186,6 +1188,12 @@ docker pull -q "$IMPACT_REVIEW_DEPS_IMAGE"
 rm -rf /srv/monoscope/guest.next
 IMPACT_REVIEW_CONTAINER_ENGINE=docker nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
 chown -R root:root /srv/monoscope/guest.next && chmod 755 /srv/monoscope/guest.next && chmod 644 /srv/monoscope/guest.next/*
+# A new guest replaces the running one only after the canaries prove it with the running worker.
+mkdir -p /var/lib/monoscope
+if ! /usr/local/bin/monoscope-worker-follow canaries ghcr.io/monoscope-tech/monoscope-impact-worker:current /srv/monoscope/guest.next > /var/lib/monoscope/guest-canaries.log 2>&1; then
+  /usr/local/bin/monoscope-worker-follow report "Proof guest canaries failed: the worker keeps its current guest" /var/lib/monoscope/guest-canaries.log
+  echo "guest canaries failed; keeping the current guest (/var/lib/monoscope/guest-canaries.log)"; exit 1
+fi
 rm -rf /srv/monoscope/guest.prev && mv /srv/monoscope/guest /srv/monoscope/guest.prev && mv /srv/monoscope/guest.next /srv/monoscope/guest
 echo "$INPUTS" > /srv/monoscope/guest.inputs
 # The worker bind-mounts the old directory until it restarts.

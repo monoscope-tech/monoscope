@@ -52,7 +52,9 @@ async function signIn(page, url, role) {
     } else await context.route(target => target.origin === origin, route => route.continue({ headers: { ...route.request().headers(), authorization: value } }));
   }
   const response = await page.goto(url);
-  if (response?.status() === 401 || loginPath.test(new URL(page.url()).pathname)) throw new Fatal(12, `${role}'s session was rejected: landed on ${page.url()} (${response?.status()})`);
+  // An app that answers a signed-out visitor with an error page instead of a login redirect (Talstack's 404) shows the
+  // same thing: the session was not accepted.
+  if ((response?.status() ?? 0) >= 400 || loginPath.test(new URL(page.url()).pathname)) throw new Fatal(12, `${role}'s session was rejected: landed on ${page.url()} (${response?.status()})`);
 }
 
 // Fatal codes win; otherwise 1 when any check failed. Every still and the video are saved first.

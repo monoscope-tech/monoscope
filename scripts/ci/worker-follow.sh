@@ -4,11 +4,42 @@
 # CI, `make ship` or a rollback. Pull-based, so CI needs no way into this host. A restart happens only
 # when the worker's own inputs changed (release.sh worker_inputs), and only once no review is running.
 set -euo pipefail
+W=ghcr.io/monoscope-tech/monoscope-impact-worker
+say() { echo "worker-follow: $*"; }
+
+# canaries <worker image> <guest dir>: every canary repository (impact-review-worker/canaries) proves its base
+# and head under that worker and guest, as a review would. Three changes in Dec 2026 (a worker image, a setup
+# rule, the session format) broke customers' proofs, and customers' pull requests found out first.
+canaries() {
+  mkdir -p /var/lib/monoscope/canary-cache
+  docker run --rm --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" --memory 32g --cpus 16 \
+    --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src=/var/lib/monoscope/canary-cache,dst=/canary-cache \
+    -e CANARY_CACHE=/canary-cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest
+}
+
+# report <message> <detail file>: an attention log in Monoscope's own project, sent with the worker's OTLP
+# endpoint and project key, where the "Proof worker canaries failed" monitor watches. The collector is only on
+# the overlay network, so the worker image's Node posts it.
+report() {
+  local env=/etc/monoscope/impact-worker.env endpoint key
+  endpoint=$(sed -n 's/^OTEL_EXPORTER_OTLP_ENDPOINT=//p' "$env")
+  key=$(sed -n 's/^OTEL_RESOURCE_ATTRIBUTES=.*at-project-key=\([^,]*\).*/\1/p' "$env")
+  jq -n --arg m "$1" --rawfile d "$2" --arg k "$key" --arg h "$(hostname)" '{resourceLogs: [{resource: {attributes: [
+      {key: "service.name", value: {stringValue: "monoscope-impact-worker"}}, {key: "host.name", value: {stringValue: $h}}, {key: "at-project-key", value: {stringValue: $k}}]},
+    scopeLogs: [{logRecords: [{severityNumber: 17, severityText: "ERROR", body: {stringValue: $m}, attributes: [{key: "detail", value: {stringValue: ($d | .[-3000:])}}]}]}]}]}' |
+    docker run --rm -i --network captain-overlay-network --entrypoint node "$W:current" -e \
+      'fetch(process.argv[1], {method: "POST", headers: {"content-type": "application/json"}, body: require("fs").readFileSync(0)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))' "${endpoint%/}/v1/logs" ||
+    say "could not report to Monoscope: $1"
+}
+
+case "${1:-}" in
+  canaries) canaries "$2" "$3"; exit ;;
+  report) report "$2" "$3"; exit ;;
+esac
+
 # The timer and `make deploy-worker` may run it at once; the second has nothing to add.
 exec 9>/run/monoscope-worker-follow.lock
 flock -n 9 || exit 0
-W=ghcr.io/monoscope-tech/monoscope-impact-worker
-say() { echo "worker-follow: $*"; }
 label() { docker image inspect --format "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null | sed 's/^<no value>$//'; }
 
 image=$(docker service inspect srv-captain--monoscope --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')
@@ -31,6 +62,19 @@ new=$(label "$want" io.monoscope.worker-inputs || true)
 running=$(docker inspect --format '{{.Image}}' monoscope-impact-worker 2>/dev/null || true)
 [ -z "$running" ] || [ "$new" != "$(label "$running" io.monoscope.worker-inputs || true)" ] || exit 0
 
+# A new worker image serves reviews only after the canaries prove it on the host's guest. A failure is kept per
+# image, so the timer does not rerun a known-bad build every two minutes; a fixed build has a new digest.
+failed=/var/lib/monoscope/canaries-failed-${want##*@sha256:}
+[ ! -f "$failed" ] || { say "keeping the current worker: $want failed its canaries ($failed)"; exit 0; }
+say "proving the canaries on $want before it serves reviews"
+mkdir -p /var/lib/monoscope
+if ! canaries "$want" /srv/monoscope/guest > "$failed.log" 2>&1; then
+  mv "$failed.log" "$failed"
+  report "Proof worker canaries failed: the worker stays on its current image" "$failed"
+  say "canaries failed; keeping the current worker ($failed)"
+  exit 1
+fi
+rm -f "$failed.log"
 docker tag "$want" "$W:current"
 # A restart kills the reviews it interrupts, so wait at most a review's budget. A waiter already
 # queued restarts onto the new :current, so it is neither started nor announced twice.

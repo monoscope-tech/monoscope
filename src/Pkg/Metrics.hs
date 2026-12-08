@@ -12,6 +12,7 @@ module Pkg.Metrics (
   gitWebhookRejections,
   reviewFailures,
   proofOutcomes,
+  reviewClaims,
   gitSyncHist,
   workspacePrepareHist,
   bump,
@@ -181,6 +182,15 @@ proofOutcomes =
   unsafePerformIO
     $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.proof.outcome" Nothing (Just "Recorded impact-review proofs, by who owns the outcome") defaultAdvisoryParameters
 {-# NOINLINE proofOutcomes #-}
+
+
+-- | Claims in finished impact reviews, by @status@ (matches, differs, blocked, skipped, unverified) and
+-- @project_id@: proven (matches and differs) against blocked is a repository's proof health.
+reviewClaims :: Counter Int64
+reviewClaims =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.claims" Nothing (Just "Claims in finished impact reviews, by status and project") defaultAdvisoryParameters
+{-# NOINLINE reviewClaims #-}
 
 
 -- | Wall-time of one dashboard sync pull, by @host@.

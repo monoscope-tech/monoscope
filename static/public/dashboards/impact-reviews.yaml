@@ -160,3 +160,80 @@ tabs:
           WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"PR review ask received"' {{time_filter}}
           GROUP BY 1, 2
           ORDER BY asks DESC
+
+  - name: Proof health
+    icon: flask
+    widgets:
+      - type: timeseries
+        title: Claims by outcome
+        description: Claims in finished reviews (monoscope.impact_review.claims). Matches and differs were proven; blocked means Monoscope's proof environment could not run them, which is ours to fix.
+        query: metrics | where metric_name == "monoscope.impact_review.claims" | summarize increase(value) by bin_auto(timestamp), attributes.status
+        layout: { w: 12, h: 3 }
+
+      - type: table
+        title: Repositories by proof health
+        description: Every repository reviewed in the window, from each review's "Impact review finished" line. Proven is matches and differs; blocked is ours. Stage is the learned setup's (4 means browser proofs ready); a setup failure is its last error. Days since proof counts from the latest review that proved something.
+        layout: { w: 12, h: 5 }
+        columns:
+          - field: repository
+            title: Repository
+          - field: reviews
+            title: Reviews
+            column_type: number
+          - field: proven_pct
+            title: Proven
+            column_type: number
+            unit: '%'
+            progress: value_percent
+          - field: blocked_pct
+            title: Blocked (ours)
+            column_type: number
+            unit: '%'
+            progress: value_percent
+            progress_variant: error
+          - field: setup_stage
+            title: Setup stage
+          - field: days_since_proof
+            title: Days since proof
+            column_type: number
+          - field: setup_failure
+            title: Last setup failure
+          - field: project_id
+            title: Project
+        sql: |
+          SELECT (attributes->'data'->>'owner') || '/' || (attributes->'data'->>'repo') AS repository, COUNT(*) AS reviews,
+            ROUND(100.0 * SUM(CAST(attributes->'data'->>'proven' AS BIGINT)) / NULLIF(SUM(CAST(attributes->'data'->>'claims' AS BIGINT)), 0), 1) AS proven_pct,
+            ROUND(100.0 * SUM(CAST(attributes->'data'->>'blocked' AS BIGINT)) / NULLIF(SUM(CAST(attributes->'data'->>'claims' AS BIGINT)), 0), 1) AS blocked_pct,
+            last_value(attributes->'data'->>'setup_stage' ORDER BY timestamp) AS setup_stage,
+            ROUND(EXTRACT(EPOCH FROM (now() - MAX(CASE WHEN CAST(attributes->'data'->>'proven' AS BIGINT) > 0 THEN timestamp END))) / 86400, 1) AS days_since_proof,
+            last_value(attributes->'data'->>'setup_failure' ORDER BY timestamp) AS setup_failure,
+            last_value(attributes->'data'->>'project_id' ORDER BY timestamp) AS project_id
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"Impact review finished"' {{time_filter}}
+          GROUP BY 1
+          ORDER BY blocked_pct DESC NULLS LAST, proven_pct ASC NULLS FIRST
+          LIMIT 200
+
+      - type: table
+        title: Proof regressions and setup failures
+        description: Repositories that stopped proving (two reviews in a row proved nothing after one that did), setup runs that ended without a working setup (repairs and post-deploy re-checks), and reviews whose every claim was blocked.
+        layout: { w: 12, h: 4 }
+        columns:
+          - field: signal
+            title: Signal
+          - field: repository
+            title: Repository
+          - field: occurrences
+            title: Times
+            column_type: number
+          - field: last_seen
+            title: Last seen
+        sql: |
+          SELECT body::text AS signal, (attributes->'data'->'data'->>0) || '/' || (attributes->'data'->'data'->>1) AS repository,
+            COUNT(*) AS occurrences, MAX(timestamp) AS last_seen
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND kind = 'log' {{time_filter}}
+            AND body::text IN ('"Impact review proofs regressed: the repository proved nothing in two reviews after proving"', '"Proof setup run failed: the repository has no working proof setup"', '"Impact review proved nothing: every claim was blocked by its proof environment"')
+          GROUP BY 1, 2
+          ORDER BY last_seen DESC
+          LIMIT 100

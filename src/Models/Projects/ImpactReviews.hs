@@ -80,6 +80,8 @@ module Models.Projects.ImpactReviews (
   ProofRecipe (..),
   SetupReuse (..),
   proofRecipe,
+  provenBefore,
+  setupsToRecheck,
   recordSetupFailure,
   PriorReview (..),
   priorReview,
@@ -931,16 +933,16 @@ data SetupReuse = NoSetup | Reused | Changed
 -- | Stores one proof's recordings, all sides or none, under the run's next unused key. Only the run
 -- holding the review lease can record, so a superseded attempt cannot add media. When @learns@, the setup
 -- behind a successful head recording becomes the repository's saved recipe.
-saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Bool -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
-saveProofs lease@(Lease run _) attempt learns script fault sides =
+saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Bool -> Text -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
+saveProofs lease@(Lease run _) attempt learns worker script fault sides =
   fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
     (used :: Int64, charged :: Int64, free :: Int64) <-
       Hasql.oneTx
         [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault IS DISTINCT FROM 'ours'),
           count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault = 'ours') FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
     let key = "proof-" <> show (used + 1)
-        -- One proof per attempt that Monoscope's environment could not run is not charged.
-        full = charged >= fromIntegral Agent.proofBudget && (fault /= Agent.Ours || free >= 1)
+        -- Proofs Monoscope's environment could not run are not charged, up to setupRepairs per attempt.
+        full = charged >= fromIntegral Agent.proofBudget && (fault /= Agent.Ours || free >= fromIntegral Agent.setupRepairs)
     stored <-
       if full
         then pure []
@@ -961,6 +963,8 @@ saveProofs lease@(Lease run _) attempt learns script fault sides =
         -- The base runs on the prepared build, so its time is the setup's own cost rather than the PR's rebuild.
         seconds = (\h -> maybe h.seconds (.seconds) (mfilter ((== h.stage) . (.stage)) (reachOf Agent.Base))) <$> reachOf Agent.Head
         stage = fromIntegral @Int @Int16 $ fromEnum headStage
+        -- A setup that reached the browser is the repository's last known good, with the worker build that verified it.
+        verified = headStage == Agent.BrowserReady
     if
       | full -> Left "Proof budget exhausted; cite the proofs already recorded" <$ Tx.condemn
       | all isJust stored ->
@@ -971,10 +975,12 @@ saveProofs lease@(Lease run _) attempt learns script fault sides =
               [HI.sql|WITH prior AS (
           SELECT setup FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
         ), saved AS (
-          INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, setup_seconds)
-          SELECT #{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, #{stage}, #{fromIntegral @Int @Int32 <$> seconds}
+          INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, setup_seconds, good_setup, good_worker, good_at)
+          SELECT #{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, #{stage}, #{fromIntegral @Int @Int32 <$> seconds},
+            CASE WHEN #{verified} THEN #{setup} END, CASE WHEN #{verified} THEN #{worker} END, CASE WHEN #{verified} THEN now() END
           WHERE #{setup}::text IS NOT NULL AND #{headStage > Agent.SetupFailed}
-          ON CONFLICT (project_id, owner, repo) DO UPDATE SET setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, stage = EXCLUDED.stage, setup_seconds = EXCLUDED.setup_seconds, failure = NULL, updated_at = now()
+          ON CONFLICT (project_id, owner, repo) DO UPDATE SET setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, stage = EXCLUDED.stage, setup_seconds = EXCLUDED.setup_seconds, failure = NULL, updated_at = now(),
+            good_setup = coalesce(EXCLUDED.good_setup, projects.pr_review_proof_recipes.good_setup), good_worker = coalesce(EXCLUDED.good_worker, projects.pr_review_proof_recipes.good_worker), good_at = coalesce(EXCLUDED.good_at, projects.pr_review_proof_recipes.good_at)
           -- A setup that got further wins; once both start the app, the faster one does. Below that, a trivial
           -- terminal setup must not displace a full app recipe, and a browser proof's setup carries the app.
           -- A saved setup that last failed yields to any that works: it may reach further on paper (Monoscope's
@@ -987,7 +993,8 @@ saveProofs lease@(Lease run _) attempt learns script fault sides =
           RETURNING 1
         ), healed AS (
           -- The saved setup working again clears the error kept for its repair.
-          UPDATE projects.pr_review_proof_recipes SET failure = NULL
+          UPDATE projects.pr_review_proof_recipes SET failure = NULL,
+            good_setup = CASE WHEN #{verified} THEN setup ELSE good_setup END, good_worker = CASE WHEN #{verified} THEN #{worker} ELSE good_worker END, good_at = CASE WHEN #{verified} THEN now() ELSE good_at END
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo} AND setup = #{setup}
             AND #{headStage > Agent.SetupFailed} AND NOT EXISTS (SELECT 1 FROM saved)
         ) SELECT CASE WHEN #{setup}::text IS NULL THEN #{NoSetup} WHEN (SELECT setup FROM prior) = #{setup} THEN #{Reused} ELSE #{Changed} END|]
@@ -1019,21 +1026,50 @@ priorReview run =
     ORDER BY p.created_at DESC LIMIT 1|]
 
 
+-- | Repositories whose setup reached logins or the browser under a worker build other than @worker@, each
+-- returned once per build: they are stamped as re-checked as they are taken.
+setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
+setupsToRecheck worker =
+  Hasql.interp
+    [HI.sql|UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker}
+      WHERE stage >= 3 AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}
+      RETURNING project_id, owner, repo|]
+
+
+-- | Proven claims (matches and differs) in this repository's two latest earlier finished reviews that made
+-- claims, newest first. A repository that proved something and then nothing twice has regressed.
+provenBefore :: DB es => ReviewRun -> Eff es [Int64]
+provenBefore run =
+  map HI.getOneColumn
+    <$> Hasql.interp
+      [HI.sql|SELECT (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' IN ('matches', 'differs'))
+        FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+        WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.id <> #{run.id} AND r.state = #{Completed}
+          AND r.request->>'command' IS DISTINCT FROM 'setup' AND jsonb_typeof(r.result->'claims') = 'array' AND jsonb_array_length(r.result->'claims') > 0
+        ORDER BY r.finished_at DESC NULLS LAST LIMIT 2|]
+
+
 proofRecipe :: DB es => ReviewRun -> Eff es (Maybe ProofRecipe)
 proofRecipe run = Hasql.interpOne [HI.sql|SELECT setup, revision, stage, setup_seconds, failure FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}|]
 
 
 -- | Keeps a failed setup's error for the next attempt to repair: on the saved setup itself, or, before any
--- setup has worked, as the starting point the next review fixes rather than rewrites.
+-- setup has worked, as the starting point the next review fixes rather than rewrites. A saved setup that fails
+-- while a different one last reached the browser falls back to that one, at stage 3 so its next browser proof
+-- re-checks it; if that one fails too, its error is kept.
 recordSetupFailure :: DB es => Lease -> Text -> Text -> Eff es ()
 recordSetupFailure lease@(Lease run _) setup failure =
   void
     $ withCurrentRun lease
     $ Hasql.executeTx
-      [HI.sql|INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, failure)
+      [HI.sql|INSERT INTO projects.pr_review_proof_recipes AS r (project_id, owner, repo, setup, revision, run_id, stage, failure)
     VALUES (#{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, 0, #{T.takeEnd 4000 failure})
-    ON CONFLICT (project_id, owner, repo) DO UPDATE SET failure = EXCLUDED.failure, setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, updated_at = now()
-    WHERE projects.pr_review_proof_recipes.setup = EXCLUDED.setup OR projects.pr_review_proof_recipes.stage = 0|]
+    ON CONFLICT (project_id, owner, repo) DO UPDATE SET
+      failure = CASE WHEN r.good_setup IS NOT NULL AND r.good_setup <> EXCLUDED.setup AND r.setup = EXCLUDED.setup THEN NULL ELSE EXCLUDED.failure END,
+      stage = CASE WHEN r.good_setup IS NOT NULL AND r.good_setup <> EXCLUDED.setup AND r.setup = EXCLUDED.setup THEN 3 ELSE r.stage END,
+      setup = CASE WHEN r.good_setup IS NOT NULL AND r.good_setup <> EXCLUDED.setup AND r.setup = EXCLUDED.setup THEN r.good_setup ELSE EXCLUDED.setup END,
+      revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, updated_at = now()
+    WHERE r.setup = EXCLUDED.setup OR r.stage = 0|]
 
 
 proofSides :: DB es => ReviewRun -> UUIDId "agent_attempt" -> Eff es [ProofSide]

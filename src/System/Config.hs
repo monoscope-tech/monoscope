@@ -179,6 +179,8 @@ data EnvConfig = EnvConfig
   , impactReviewDependencyArchive :: Maybe FilePath
   , impactReviewSkills :: [Text]
   , impactReviewProvider :: Text
+  , gitHash :: Text
+  -- ^ The build this process runs (the image's GIT_HASH): a learned proof setup records the worker build that verified it.
   , impactReviewArtifactBucket :: Maybe Text
   , -- Kill switch for the LLM review of endpoint groups the classifier could
     -- not decide. Report-only regardless; this turns off the spend.
@@ -382,6 +384,7 @@ instance DefConfig EnvConfig where
       , postmarkFromEmail = "hello@monoscope.tech"
       , openaiModel = "gpt-5.6-luna#high"
       , impactReviewProvider = "openai"
+      , gitHash = "dev"
       , -- "minimal" is not a reasoning effort gpt-5.6-luna accepts; the API 400s
         -- on it, which silently killed every judge call (log- and error-pattern
         -- merge) with "LLM judge failed". "low" is the cheapest one it takes.

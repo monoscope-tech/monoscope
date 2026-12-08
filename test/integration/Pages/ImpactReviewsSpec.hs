@@ -3019,7 +3019,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
     runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True (Agent.ProofScript "obsolete" "true" Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
     runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
     dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
@@ -3208,7 +3208,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let next = T.replicate 40 "b"
         media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         script = Agent.ProofScript "Shows the retry count" "node proof.mjs" (Just "monoscope-app")
-        record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) True script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
+        record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) True "test-worker" script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
     record "node proof.mjs" 0
     record "node broken-proof.mjs" 1
@@ -3451,27 +3451,27 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late)) `shouldReturn` False
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late)) `shouldReturn` True
     -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores five charged proofs,
-    -- plus one Monoscope's environment could not run.
+    -- plus those Monoscope's environment could not run, which repairing the setup does not spend (up to setupRepairs).
     let attempt = UUIDId UUID.nil
-        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
         exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
-    traverse saveProof (replicate 6 Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [exhausted, Right ("proof-6", Reviews.Reused), exhausted] :: [Either Text (Text, Reviews.SetupReuse)])
+    traverse saveProof (replicate 6 Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [exhausted, Right ("proof-6", Reviews.Reused), Right ("proof-7", Reviews.Reused)] :: [Either Text (Text, Reviews.SetupReuse)])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
     let other = UUIDId (UUID.fromWords 0 0 0 1)
         script = Agent.ProofScript "Checks a page" "node proof.mjs" . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
-    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True "test-worker" (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
-    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True (script "app") Agent.PullRequest (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
+    void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True "test-worker" (script "app") Agent.PullRequest (browserSide Agent.Base 1 :| [browserSide Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "app"
     -- setupProgress_keepsTheFurthestThenFastest: a setup that starts the app beats one that only ran, even when
     -- the proof's command failed; between two that start it, the faster on the base (the prepared build) wins;
     -- a failed run of the saved setup keeps its error for repair until that setup works again.
     let reached stage took side = (sideProof side 1){Proof.setup = Just Agent.SetupReach{stage, seconds = took, roles = [], failure = Nothing}}
-        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middleLease (UUIDId $ UUID.fromWords 0 0 1 n) True (script candidate) Agent.PullRequest (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
+        saveReached n candidate stage baseSeconds headSeconds = void $ runQueryEffect tr $ Reviews.saveProofs middleLease (UUIDId $ UUID.fromWords 0 0 1 n) True "test-worker" (script candidate) Agent.PullRequest (reached stage baseSeconds Agent.Base :| [reached stage headSeconds Agent.Head])
         progress = fmap (\r -> (r.setup, r.stage, r.setupSeconds, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)
     saveReached 1 "slow app" Agent.AppAnswers 90 300
     progress `shouldReturn` Just ("slow app", 2, Just 90, Nothing)
@@ -3501,6 +3501,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "prebuilt server" "monoscope-app: not found"
     saveReached 8 "built from source" Agent.AppAnswers 90 90
     progress `shouldReturn` Just ("built from source", 2, Just 90, Nothing)
+    -- recipe_fallsBackToLastKnownGood (Talstack, 2026-12-08): the setup that reached the browser is kept with the worker
+    -- build that verified it. A later setup that fails puts that one back, at stage 3 so its next browser proof checks it
+    -- again; a worker build that did not verify it gets it re-checked, once.
+    let lastGood = dbOne tr "SELECT good_setup || ' @ ' || good_worker FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
+    saveReached 9 "browser app" Agent.BrowserReady 30 30
+    lastGood `shouldReturn` Just ("browser app @ test-worker" :: Text)
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
+    saveReached 10 "patched app" Agent.AppAnswers 20 20
+    progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)
+    runQueryEffect tr $ Reviews.recordSetupFailure middleLease "patched app" "patched app died too"
+    (fmap (\r -> (r.setup, r.stage, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)) `shouldReturn` Just ("browser app", 3, Nothing)
+    runQueryEffect tr (Reviews.setupsToRecheck "test-worker") `shouldReturn` []
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` []
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.
     -- setupSession_healsPartialSetup: a setup short of a passing browser proof is retried once per version of it.

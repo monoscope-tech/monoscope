@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -71,6 +71,12 @@ type ProofBudget = 5
 
 proofBudget :: Int
 proofBudget = natInt @ProofBudget
+
+
+-- | Proof attempts whose setup or environment failed, refunded so repairing the setup cannot spend the
+-- proofs (Talstack #711 and #721 ran out rebuilding their setup mid-review).
+setupRepairs :: Int
+setupRepairs = 6
 
 
 -- The report is opaque presentation data; decisions use the typed receipts.
@@ -441,7 +447,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
       (Right host, Just command) -> do
         verifierSession <- UUID4.nextRandom
         proofCount <- newIORef (0 :: Int)
-        freeRetry <- newIORef True
+        repairs <- newIORef setupRepairs
         started <- getMonotonicTime
         -- A review's or fix's agent stops a minute before its job; both run on the long queue. At eight
         -- minutes a fix was killed before its first checkpoint, and its retry could only report the session lost.
@@ -685,7 +691,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
 
                     -- The model's command is never trusted to report its own result: the host
                     -- replays it on both revisions and keeps only what asciinema recorded.
-                    recordProof request outbox identifier invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
+                    recordProof request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
                       Left _ -> pure $ Left "Tool arguments do not match the host contract"
                       Right proof -> do
                         taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
@@ -694,11 +700,11 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                           else do
                             let covered = proof.claim :| fold proof.covers
                             hooks.progress $ Started covered
-                            recorded <- recordSides request outbox identifier proof hooks
-                            -- One proof that Monoscope's environment could not run is free, so a broken setup cannot spend the budget.
-                            whenRight_ recorded \(fault, _) -> when (fault == Ours) $ whenM (atomicModifyIORef' freeRetry (False,)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
+                            recorded <- recordSides request outbox proof hooks
+                            -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
+                            when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
                             snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
-                    recordSides request outbox identifier proof hooks =
+                    recordSides request outbox proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
@@ -706,7 +712,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                        in active \session -> runExceptT do
                             -- With credentials exported, the agent gets only the redacted summary: a raw log can carry a
                             -- value inside the base64 recording, where no literal redaction reaches.
-                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline identifier (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            -- Each proof is its own comparison session, so proofs never spend the checks' verdict budget.
+                            proofSession <- lift UUID4.nextRandom
+                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline proofSession (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
                             -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
                             -- run review effects, which only this thread may unlift, so it happens before the sides render.
@@ -732,9 +740,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 -- Screenshots are the stills; without them, a plain terminal recording is one card.
                                 let shots = if null browser.shots then [(T.take 80 proof.claim, png) | Just png <- [card]] else browser.shots
                                 let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
-                                pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, environmentFailed), summary)
+                                pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, (environmentFailed, output)), summary)
                             let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
-                                fault = proofFault [(receipt.status, environmentFailed) | (receipt, ((_, environmentFailed), _)) <- zip result.receipts recorded]
+                                fault = proofFault [(receipt.status, environmentFailed, output) | (receipt, ((_, (environmentFailed, output)), _)) <- zip result.receipts recorded]
                             sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
                             key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
@@ -749,7 +757,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   , "note" AE..= case fault of
                                       PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
                                       AgentError -> "The setup or command was wrong on a side (see its status); fix it and record again."
-                                      Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. One such attempt per review is not charged."
+                                      Ours -> "Monoscope's environment could not run this, or both sides failed the same way (see setup, exit codes and output), so the recording cannot show the pull request's effect and the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
                                   ]
                               )
 
@@ -854,7 +862,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                           | invocation.name == Policy.RecordProof && validTool invocation && remaining > 0 -> do
                               -- Each attempt also spends the persisted query budget, which a resumed session keeps.
                               response <- case (task, journal, callbacks.proofs) of
-                                (AdvisoryTask _ request, Just outbox, Just hooks) -> recordProof request outbox verifierSession invocation hooks
+                                (AdvisoryTask _ request, Just outbox, Just hooks) -> recordProof request outbox invocation hooks
                                 ((AdvisoryTask{}, _, _); (SourceTask{}, _, _); (FixTask{}, _, _); (AdmissionTask{}, _, _); (PeerTask{}, _, _)) -> pure $ Left "Proof requires an authorized pull request review"
                                 ((PatchTask{}, _, _); (SourcePatchTask{}, _, _)) -> pure $ Left "Proof requires an authorized pull request review"
                               writeMessage response

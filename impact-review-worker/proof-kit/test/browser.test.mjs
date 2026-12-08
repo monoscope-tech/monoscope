@@ -13,6 +13,7 @@ const app = createServer((req, res) => {
   const signedIn = /sid=good/.test(req.headers.cookie ?? '') || req.headers.authorization === 'Bearer good';
   if (req.url === '/login') return res.end('<title>Login</title><form>Sign in</form>');
   if (!signedIn && req.url === '/') return res.writeHead(302, { location: '/login' }).end();
+  if (!signedIn && req.url === '/gated') return res.writeHead(404, { 'content-type': 'text/html' }).end('<title>Not found</title><p>Looks like this page took a wrong turn.</p>');
   res.setHeader('content-type', 'text/html').end(page);
 });
 let url;
@@ -95,6 +96,15 @@ test('a storageState session signs in, and an unreadable one exits 12', async ()
   assert.equal(bad.code, 12, bad.stdout);
   assert.match(bad.stdout, /^monoscope-environment-failed: 12 .*admin/m);
   bad.cleanup();
+});
+
+// Talstack's app answers a signed-out visitor with a 404 page, not a redirect: a session it does not accept
+// must still read as a rejected login, never as the app rendering a page.
+test('a session that lands on an error page exits 12', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { appUrl: `${url}gated`, sessions: { admin: 'Cookie: sid=expired' }, script: 'export default async () => {};' });
+  assert.equal(r.code, 12, r.stdout);
+  assert.match(r.stdout, /^monoscope-environment-failed: 12 .*\(404\)/m);
+  r.cleanup();
 });
 
 test('smoke saves a still per role and reports the first rejected login', async () => {
