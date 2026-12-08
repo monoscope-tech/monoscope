@@ -203,7 +203,7 @@ castLimit = 524288
 -- Right ""
 proofCast :: ByteString -> Either Text (ByteString, Text)
 proofCast logBytes = do
-  encoded <- maybeToRight ("The proof produced no recording. Log tail: " <> decodeUtf8 (BS.takeEnd 600 logBytes)) $ find (not . BS.null) $ map snd $ logSections "cast" logBytes
+  encoded <- maybeToRight ("The proof produced no recording. Log tail: " <> decodeUtf8 (BS.takeEnd 4000 logBytes)) $ find (not . BS.null) $ map snd $ logSections "cast" logBytes
   when (BS.length encoded > castLimit * 4 `div` 3 + 4) $ Left "The proof recording exceeds its size limit"
   cast <- first ("The proof recording is not valid base64: " <>) $ Base64.decodeBase64Untyped encoded
   case BS8.lines cast of
@@ -398,7 +398,7 @@ setupReach output = case T.breakOnEnd marker output of
     level : took : more
       | Just stage <- find ((== readMaybe (toString level)) . Just . fromEnum) [minBound .. maxBound]
       , Just seconds <- readMaybe (toString took) ->
-          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 2000 $ T.dropEnd (T.length marker) through)}
+          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 4000 $ T.dropEnd (T.length marker) through)}
     _ -> Nothing
   where
     marker = "monoscope-setup-reached: "
