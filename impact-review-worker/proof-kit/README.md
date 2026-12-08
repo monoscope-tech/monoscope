@@ -28,7 +28,9 @@ export default async ({ page, as, shot, chapter, check }) => {
   `baseURL` from `/tmp/proof/app-url`, 5 s action timeout, a dot that follows the pointer, and always
   a video.
 - `as(role)` reads `/tmp/proof/sessions/<role>`: one `Cookie: a=1; b=2` or `Authorization: Bearer …`
-  line, or a bare `name=value` cookie. It applies it to the app's origin only and opens the app URL.
+  line, a bare `name=value` cookie, or the storageState JSON `page.context().storageState({ path })` saves
+  after signing in through the app. Header lines apply to the app's origin only; it then opens the app URL.
+  An unreadable file exits 12, so a broken login never renders the app signed out as the PR's fault.
 - `shot(name, locator)` writes `<name>.png` (`locator.screenshot()`); a frame under 240 CSS px wide
   is not written and counts as a failed check.
 - `chapter(text)` marks a step at the current second of the video.
