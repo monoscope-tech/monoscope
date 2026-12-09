@@ -493,7 +493,7 @@ videoDemuxer bytes
 -- URL. The preview is the deciding few seconds ('previewWindow') as an animated WebP (a GIF of a
 -- scrolling UI runs to several megabytes), at the sharpest setting that fits under GitHub's image
 -- proxy limit. Like a player, it shows the time in the whole video, its track with the preview's
--- part in yellow, filling as it plays, and the full length to watch.
+-- part in blue, filling as it plays, and the full length to watch.
 renderVideo :: Maybe (Text, Text) -> [(Double, Text)] -> ByteString -> IO (Either Text (ByteString, ByteString, Maybe ByteString))
 renderVideo page chapters video = renderMedia video \directory run -> do
   demuxer <- maybe (throwIO $ userError "proof video is neither WebM nor MP4") pure (videoDemuxer video)
@@ -531,8 +531,8 @@ renderVideo page chapters video = renderMedia video \directory run -> do
   writeFileBS (directory </> "proof.clock") $ encodeUtf8 $ "%{eif:floor((t+" <> fixed shown.start <> ")/60):d}:%{eif:mod(floor(t+" <> fixed shown.start <> ")\\,60):d:2}"
   for_ [("proof.end", clock (fromIntegral (round total :: Int))), ("proof.label", "▶  Watch full video")] \(name, label) -> writeFileBS (directory </> name) (encodeUtf8 label)
   let preview (fps, width, quality) = do
-        -- A player bar: the whole video's track with the preview's part bracketed in yellow; a bright
-        -- yellow bar slides across a dim one to fill that part as the preview plays.
+        -- A player bar: the whole video's track with the preview's part bracketed in blue; a bright
+        -- blue bar slides across a dim one to fill that part as the preview plays.
         let track = fromIntegral (width - 420) :: Double
             span' = max 2 (round (track * (shown.end - shown.start) / total)) :: Int
             from = 72 + round (track * shown.start / total) :: Int
@@ -542,14 +542,14 @@ renderVideo page chapters video = renderMedia video \directory run -> do
                 [ "drawbox=x=0:y=ih-46:w=iw:h=46:color=0x0B0B0B@0.82:t=fill"
                 , "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:textfile=proof.clock:fontcolor=white:fontsize=18:x=16:y=h-33"
                 , "drawbox=x=72:y=ih-27:w=iw-420:h=8:color=black:t=fill"
-                , "drawbox=x=" <> show (from - 3) <> ":y=ih-33:w=3:h=20:color=0xF5F56A:t=fill"
-                , "drawbox=x=" <> show (from + span') <> ":y=ih-33:w=3:h=20:color=0xF5F56A:t=fill"
+                , "drawbox=x=" <> show (from - 3) <> ":y=ih-33:w=3:h=20:color=0x3B82F6:t=fill"
+                , "drawbox=x=" <> show (from + span') <> ":y=ih-33:w=3:h=20:color=0x3B82F6:t=fill"
                 , text "textfile=proof.end:fontcolor=white:fontsize=18:x=w-334:y=h-33"
                 , text "textfile=proof.label:fontcolor=0x111111:fontsize=17:box=1:boxcolor=white:boxborderw=8:x=w-tw-18:y=h-32"
                 ]
             bar colour = ["-f", "lavfi", "-i", "color=c=" <> colour <> ":s=" <> show span' <> "x8:r=" <> show fps]
             duration = fixed (shown.end - shown.start)
-        run "ffmpeg" (quiet <> ["-ss", fixed shown.start, "-t", duration, "-i", "proof.mp4"] <> bar "0x77772E" <> bar "0xF5F56A" <> ["-filter_complex", "[0:v]fps=" <> show fps <> ",scale=" <> show width <> ":-2:flags=lanczos," <> timeline <> "[v];[1:v][2:v]overlay=x=-W+W*t/" <> duration <> ":shortest=1[fill];[v][fill]overlay=x=" <> show from <> ":y=H-27:shortest=1", "-c:v", "libwebp_anim", "-quality", show quality, "-loop", "0", "-f", "webp", "proof.gif"])
+        run "ffmpeg" (quiet <> ["-ss", fixed shown.start, "-t", duration, "-i", "proof.mp4"] <> bar "0x1E3A8A" <> bar "0x3B82F6" <> ["-filter_complex", "[0:v]fps=" <> show fps <> ",scale=" <> show width <> ":-2:flags=lanczos," <> timeline <> "[v];[1:v][2:v]overlay=x=-W+W*t/" <> duration <> ":shortest=1[fill];[v][fill]overlay=x=" <> show from <> ":y=H-27:shortest=1", "-c:v", "libwebp_anim", "-quality", show quality, "-loop", "0", "-f", "webp", "proof.gif"])
         (<= 4718592) <$> getFileSize (directory </> "proof.gif")
   unlessM (anyM preview ([(15, 1200, 70), (10, 1200, 60), (8, 960, 50)] :: [(Int, Int, Int)])) $ throwIO $ userError "the preview exceeds GitHub's image size limit"
 
