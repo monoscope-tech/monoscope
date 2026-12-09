@@ -7,6 +7,7 @@ import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.Cache qualified as Cache
+import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.IP qualified as IP
 import Data.List qualified as L
@@ -312,6 +313,12 @@ spec = around withTestResources do
       `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
     refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
       `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
+    -- The browser SDK key is on every page, /login included: only the ingest key may reach it.
+    fullK <- mint ProjectApiKeys.ScopeFull "full"
+    for_ [(ingestK, True), (readK, False), (fullK, False), ("not-a-key", False)] \(k, served) -> do
+      key <- runQueryEffect tr $ ProjectApiKeys.browserTelemetryKey k
+      let html = toStrict $ Lucid.renderText $ BodyWrapper.bodyWrapper (def :: BodyWrapper.BWConfig){BodyWrapper.config = (def :: Config.EnvConfig){Config.environment = Config.Prod, Config.enableBrowserMonitoring = True, Config.telemetryApiKey = key}} mempty
+      (T.isInfixOf k html, T.isInfixOf "new Monoscope(" html) `shouldBe` (served, served)
 
   -- apiKeyAuth_sessionDeletedMidRequest_isNotFullKey: a session bearer resolved as a full-key placeholder,
   -- and the role was read again; a session deleted between the reads made a viewer a full API key.

@@ -100,7 +100,8 @@ runMonoscope tp =
         runLogT "startup" l LogInfo case retired of
           Left e -> LogBase.logAttention "Legacy AES-CTR ciphertexts were not retired" (AE.object ["error" AE..= show @Text e])
           Right (keys, pats, left) -> (if left > 0 then LogBase.logAttention else LogBase.logInfo) "Legacy AES-CTR ciphertexts retired" (AE.object ["api_keys" AE..= keys, "git_pats" AE..= pats, "git_pats_unreadable" AE..= left])
-        runServer l envWithLiveTail{backgroundScope = Just backgroundScope} tp
+        browserKey <- liftIO $ runBackground l env tp $ ProjectApiKeys.browserTelemetryKey env.config.telemetryApiKey
+        runServer l envWithLiveTail{backgroundScope = Just backgroundScope, config = env.config{telemetryApiKey = browserKey}} tp
 
 
 -- | Settings still on the values the quick-start compose publishes: with them anyone can forge
