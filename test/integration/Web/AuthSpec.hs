@@ -23,7 +23,7 @@ import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
+import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hContentType, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
 import Network.Socket (SockAddr (..), tupleToHostAddress)
 import Network.Wai qualified as Wai
@@ -202,11 +202,6 @@ spec = around withTestResources do
         basic m site = fmap (leftToMaybe . first errHTTPCode) . Servant.runHandler $ unAuthHandler (Auth.authHandler tr.trLogger basicCtx) Wai.defaultRequest{Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Basic dGVzdGVyOnMzY3JldA=="), ("Sec-Fetch-Site", site)]}
     traverse (uncurry basic) ([("POST", "cross-site"), ("GET", "cross-site"), ("POST", "same-origin")] :: [(ByteString, ByteString)]) `shouldReturn` [Just 403, Nothing, Nothing]
 
-    -- Logout only cleared the cookie: the session row, and so a copied cookie or CLI token, lived on.
-    let alive = dbOne @_ @Bool tr [sql| SELECT EXISTS (SELECT 1 FROM users.persistent_sessions WHERE id = ?::uuid) |] (Only $ decodeUtf8 @Text sid)
-    alive `shouldReturn` True
-    void $ toBaseServantResponse tr $ Auth.logoutH (Just $ "monoscope_session=" <> sid)
-    alive `shouldReturn` False
     -- cliLogout_bearerSession_isRevoked: the CLI holds no cookie, so its logout deleted only a local file.
     cliSid <- UUIDV4.nextRandom
     runQueryEffect tr $ Projects.insertSession (Projects.PersistentSessionId cliSid) (getResponse tr.trSessAndHeader).user.id (Projects.SessionData mempty)
@@ -388,6 +383,31 @@ spec = around withTestResources do
     let framing r = (L.lookup "Content-Security-Policy" r.simpleHeaders, L.lookup "X-Frame-Options" r.simpleHeaders)
     framing <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/settings") `shouldReturn` (Just "frame-ancestors 'self'", Just "SAMEORIGIN")
     framing <$> fetch "/status/no-such-page" `shouldReturn` (Nothing, Nothing)
+
+  -- 2026-12-09 pentest finding 5: the log explorer's rows GET wrote query history and the onboarding
+  -- step, and GET /logout signed out, so a link on any site could do both through the Lax cookie.
+  -- Writes from another site passed too unless Basic auth was on.
+  it "crossSiteRequests_cannotChangeState_getWritesNothing_logoutNeedsSameOriginPost" \tr -> do
+    let sid = UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+        send method path hs = statusCode . (.simpleStatus) <$> WT.runSession (WT.srequest (WT.SRequest (WT.setPath Wai.defaultRequest{Wai.requestMethod = method, Wai.requestHeaders = (hCookie, "monoscope_session=" <> sid) : ("Host", "app.test") : hs} path) "query=method%3D%3D%22csrf-probe%22")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+        explorer = "/p/" <> encodeUtf8 testPid.toText <> "/log_explorer/"
+        recorded = dbQuery @_ @(Int, Bool) tr [sql| SELECT (SELECT count(*)::int FROM projects.query_library WHERE project_id = p.id AND query_type = 'history' AND query_text LIKE '%csrf-probe%'), 'explored_logs' = ANY(p.onboarding_steps_completed) FROM projects.projects p WHERE p.id = ? |] (Only testPid)
+        record hs = send "POST" (explorer <> "history") ((hContentType, "application/x-www-form-urlencoded") : hs)
+        alive = dbOne @_ @Bool tr [sql| SELECT EXISTS (SELECT 1 FROM users.persistent_sessions WHERE id = ?::uuid) |] (Only $ decodeUtf8 @Text sid)
+    dbExec tr [sql| UPDATE projects.projects SET onboarding_steps_completed = array_remove(onboarding_steps_completed, 'explored_logs') WHERE id = ? |] (Only testPid)
+    void $ send "GET" (explorer <> "data?query=method%3D%3D%22csrf-probe%22&since=1H") [("Sec-Fetch-Site", "cross-site")]
+    recorded `shouldReturn` [(0, False)]
+    -- Refused by Sec-Fetch-Site, or by Origin from a browser too old to send it.
+    traverse @[] record [[("Sec-Fetch-Site", "cross-site")], [("Origin", "https://evil.test")], [("Origin", "null")]] `shouldReturn` [403, 403, 403]
+    recorded `shouldReturn` [(0, False)]
+    -- What the log list posts once its rows arrive; a bearer is never attached ambiently.
+    traverse @[] record [[("Sec-Fetch-Site", "same-origin")], [("Origin", "https://app.test")], [("Sec-Fetch-Site", "cross-site"), (hAuthorization, "Bearer " <> sid)]] `shouldReturn` [204, 204, 204]
+    recorded `shouldReturn` [(1, True)]
+    -- Logout only cleared the cookie: the session row, and so a copied cookie or CLI token, lived on.
+    sequence [send "GET" "/logout" [], send "POST" "/logout" [("Sec-Fetch-Site", "cross-site")]] `shouldReturn` [200, 403]
+    alive `shouldReturn` True
+    send "POST" "/logout" [("Sec-Fetch-Site", "same-origin")] `shouldReturn` 303
+    alive `shouldReturn` False
 
   -- clickFillReadonlyPolicy_reachesUncataloguedUiMutations / humanReviewGateControls_lackHumanOnlyMarker:
   -- the dock's click and fill reached unconfirmed hx-post changes (monitor bulk delete, PagerDuty, the

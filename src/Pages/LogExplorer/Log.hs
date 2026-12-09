@@ -1,6 +1,7 @@
 module Pages.LogExplorer.Log (
   apiLogH,
   logExplorerDataH,
+  logExplorerHistoryPostH,
   LogQueries.LogDataQuery (..),
   logExplorerSchemaH,
   logExplorerValidateH,
@@ -76,6 +77,7 @@ import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, mkPageCtx, pageActions, pageTitle)
 import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, mergedAttrs, resetFormOnSuccessAttr_, resizer_)
 import Pages.LogExplorer.LogItem qualified as LogItem
+import Pages.LogExplorer.QueryLibrary (SaveQueryForm (..))
 import Pages.Monitors qualified as AlertUI
 import Pkg.Components.LogQueryBox (LogQueryBoxConfig (..), enrichSchemaWithFacets, logQueryBox_)
 import Pkg.Components.Table (FacetChoice (..), FacetContent (..), FacetLayout (..), FacetNode (..), FacetOverflow (..), FacetsConfig (..), facetHeadCount, facetNode_, facetTail_, sidebar_)
@@ -889,14 +891,6 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         $> (Just err, emptyTable)
     Right ast -> do
       let queryAST = withSortSection q.sort ast
-      -- Onboarding and query history are recorded by the rows request, not the page shell:
-      -- the body preloads links on hover, so the shell GET runs for pages nobody opened.
-      when (isNothing q.cursor) do
-        (sess, project) <- Projects.sessionAndProject pid
-        unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
-        -- History keeps what was typed, not the cohort members it expanded to.
-        -- Every anonymous demo visitor shares one guest user, so its history would be everyone's.
-        unless (Projects.isDemoGuest sess.user) $ forM_ (rightToMaybe typed) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
       resultE <-
         withDemoSlotEff pid $ LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
@@ -915,6 +909,19 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       , resetLogsUrl = explorerUrl pid LogQueries.Data page{since = Nothing, from = Nothing, to = Nothing, layout = Nothing}
       , recentUrl = explorerUrl pid LogQueries.Data page{recent = True}
       }
+
+
+-- | What loading rows records: the onboarding step and the query history. The log list posts this
+-- once its rows arrive, because 'logExplorerDataH' is a GET and any site can make a browser send one.
+-- Not the page shell either: the body preloads links on hover, so it runs for pages nobody opened.
+-- Every anonymous demo visitor shares one guest user, so its history would be everyone's: it records nothing.
+logExplorerHistoryPostH :: Projects.ProjectId -> SaveQueryForm -> ATAuthCtx Servant.NoContent
+logExplorerHistoryPostH pid form =
+  Servant.NoContent <$ do
+    (sess, project) <- Projects.sessionAndProject pid
+    unless (Projects.isDemoGuest sess.user) do
+      unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
+      forM_ (rightToMaybe $ parseBoundedKql $ maybeToMonoid form.query) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
 
 
 -- | Lazy facet fragments for collapsed groups and per-field overflow values.

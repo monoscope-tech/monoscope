@@ -169,7 +169,7 @@ data Routes mode = Routes
   , login :: mode :- "login" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QueryFlag "auth0_callback_failure" :> Header "Cookie" ByteString :> Get '[HTML] (PageCtx Auth.AuthPage)
   , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
   , toLogin :: mode :- "to_login" :> QPT "redirect_to" :> SessionRedirect NoContent
-  , logout :: mode :- "logout" :> Header "Cookie" ByteString :> SessionRedirect NoContent
+  , logout :: mode :- "logout" :> Get '[HTML] (Html ())
   , setLanguage :: mode :- "set_language" :> Capture "lang" Text :> QPT "redirect_to" :> SessionRedirect NoContent
   , authCallback :: mode :- "auth_callback" :> QPT "code" :> QPT "state" :> QPT "redirect_to" :> Header "Cookie" ByteString :> Header "User-Agent" ByteString :> Header "CF-IPCountry" ByteString :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] (Html ()))
   , -- OTLP/HTTP ingestion (protobuf) — collector-less SDK exporters
@@ -246,7 +246,7 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , login = Auth.loginPageH
         , loginStart = Auth.loginH
         , toLogin = Auth.loginRedirectH
-        , logout = Auth.logoutH
+        , logout = pure Auth.logoutConfirmPage
         , setLanguage = Auth.setLanguageH
         , authCallback = Auth.authCallbackH
         , otlpTracesPost = \key realIp -> otlpHttpH otlpTraces key . sender realIp
@@ -515,6 +515,7 @@ cookieProtectedServer projectTools runNow =
     , aiRoutinePolicyPost = AIThreads.routinePolicyPostH
     , aiRoutineDestinationPost = AIThreads.routineDestinationPostH
     , aiRoutineDelete = AIThreads.routineDeleteH
+    , logoutPost = Auth.logoutH
     , -- Device auth
       deviceApprove = Auth.deviceApproveH Nothing
     , deviceApprovePost = Auth.deviceApproveH . Just
@@ -537,6 +538,7 @@ logExplorerServer pid =
     { logExplorerGet = Log.apiLogH pid
     , -- 'LogQueries.BrowserParams' is only echoed back to the browser; the handlers read scope from the session.
       logExplorerDataGet = const $ Log.logExplorerDataH pid
+    , logExplorerHistoryPost = Log.logExplorerHistoryPostH pid
     , logExplorerPatternsGet = const $ Log.logPatternsH pid
     , logExplorerSessionsGet = const $ Log.logSessionsH pid
     , logExplorerSchemaGet = Log.logExplorerSchemaH pid

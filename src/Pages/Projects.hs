@@ -105,7 +105,7 @@ import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsConten
 import Pages.Bots.Discord qualified as Discord
 import Pages.Bots.Slack qualified as SlackP
 import Pages.Bots.Utils qualified as BotUtils
-import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, swapTarget_, tagInput_, toggleRow_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, signOutButton_, swapTarget_, tagInput_, toggleRow_, tonePill_)
 import Pages.Settings qualified as Settings
 import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
@@ -179,7 +179,7 @@ listProjectsBody sessM projects demoProject showDemoProject restrictedProjectTit
           span_ [class_ "swap-off"] $ faSprite_ "sun-bright" "regular" "h-5 w-5"
           span_ [class_ "swap-on"] $ faSprite_ "moon-stars" "regular" "h-5 w-5"
         a_ [class_ "btn btn-ghost btn-sm", href_ "https://monoscopehq.com/docs/", target_ "_blank"] "Docs"
-        a_ [class_ "btn btn-ghost btn-sm text-textError", href_ "/logout"] "Logout"
+        signOutButton_ [class_ "btn btn-ghost btn-sm text-textError"] "Logout"
 
   section_ [id_ "main-content", class_ "mx-auto max-md:px-2 px-4 py-6 pb-36 pt-20 overflow-y-auto h-full"] do
     headerRow_ [class_ "mb-8"] do
