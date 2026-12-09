@@ -65,18 +65,22 @@ running=$(docker inspect --format '{{.Image}}' monoscope-impact-worker 2>/dev/nu
 
 # A new worker image serves reviews only after the canaries prove it on the host's guest. A failure is kept per
 # image, so the timer does not rerun a known-bad build every two minutes; a fixed build has a new digest.
-failed=/var/lib/monoscope/canaries-failed-${want##*@sha256:}
-[ ! -f "$failed" ] || { say "keeping the current worker: $want failed its canaries ($failed)"; exit 0; }
-say "proving the canaries on $want before it serves reviews"
-mkdir -p /var/lib/monoscope
-if ! canaries "$want" /srv/monoscope/guest > "$failed.log" 2>&1; then
-  mv "$failed.log" "$failed"
-  report "Proof worker canaries failed: the worker stays on its current image" "$failed"
-  say "canaries failed; keeping the current worker ($failed)"
-  exit 1
+# :current already on $want means it passed and only the restart is pending, so later runs do not prove it again.
+image_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+if [ "$(image_id "$W:current")" != "$(image_id "$want")" ]; then
+  failed=/var/lib/monoscope/canaries-failed-${want##*@sha256:}
+  [ ! -f "$failed" ] || { say "keeping the current worker: $want failed its canaries ($failed)"; exit 0; }
+  say "proving the canaries on $want before it serves reviews"
+  mkdir -p /var/lib/monoscope
+  if ! canaries "$want" /srv/monoscope/guest > "$failed.log" 2>&1; then
+    mv "$failed.log" "$failed"
+    report "Proof worker canaries failed: the worker stays on its current image" "$failed"
+    say "canaries failed; keeping the current worker ($failed)"
+    exit 1
+  fi
+  rm -f "$failed.log"
+  docker tag "$want" "$W:current"
 fi
-rm -f "$failed.log"
-docker tag "$want" "$W:current"
 # A restart kills the reviews it interrupts, so wait at most a review's budget. A waiter already
 # queued restarts onto the new :current, so it is neither started nor announced twice.
 systemctl is-active -q monoscope-impact-worker-restart && exit 0
