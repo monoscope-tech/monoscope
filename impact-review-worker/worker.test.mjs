@@ -392,12 +392,15 @@ for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel 
   }
 });
 
-test('the egress keeps small text documents and serves them when the upstream fails, never archives', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'egress-')), hook = staleOnError(dir, 16);
+test('the egress retries a failing upstream, then serves its last good text copy, never an archive', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [];
+  const hook = staleOnError(dir, { limit: 16, retries: [0, 0], fetcher: async () => upstream.shift() ?? new Response('', { status: 502 }) });
   const get = (path) => new Request(`https://www.stackage.org/${path}`);
-  const ok = (body, type) => new Response(body, { headers: { 'content-type': type } });
+  const ok = (body, type, headers = {}) => new Response(body, { headers: { 'content-type': type, ...headers } });
   const settled = async (n) => { while ((await readdir(dir).catch(() => [])).filter((f) => !f.endsWith('.type')).length < n) await new Promise((r) => setTimeout(r, 5)); };
-  assert.equal(await hook(ok('constraints: a', 'text/plain'), get('cabal.config')), undefined);
+  upstream.push(ok('constraints: a', 'text/plain', { 'content-encoding': 'gzip' }));
+  const retried = await hook(new Response('', { status: 502 }), get('cabal.config'));
+  assert.deepEqual([retried.status, retried.headers.get('content-encoding'), await retried.text()], [200, null, 'constraints: a']);
   await settled(1);
   for (const [path, body, type] of [['big.config', 'x'.repeat(17), 'text/plain'], ['pkg.tar.gz', 'tar', 'application/gzip']]) await hook(ok(body, type), get(path));
   const stale = await hook(new Response('bad gateway', { status: 502 }), get('cabal.config'));
