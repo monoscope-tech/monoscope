@@ -11,7 +11,7 @@ say() { echo "worker-follow: $*"; }
 # and head under that worker and guest, as a review would. Three changes in Dec 2026 (a worker image, a setup
 # rule, the session format) broke customers' proofs, and customers' pull requests found out first.
 canaries() {
-  mkdir -p /var/lib/monoscope/canary-cache
+  install -d -o 1000 -g 1000 /var/lib/monoscope/canary-cache # the worker image runs as uid 1000
   docker run --rm --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" --memory 32g --cpus 16 \
     --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src=/var/lib/monoscope/canary-cache,dst=/canary-cache \
     -e CANARY_CACHE=/canary-cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest
