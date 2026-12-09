@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
+import { staleOnError } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -389,4 +390,23 @@ for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel 
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('the egress retries a failing upstream, then serves its last good text copy, never an archive', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [];
+  const hook = staleOnError(dir, { limit: 16, retries: [0, 0], fetcher: async () => upstream.shift() ?? new Response('', { status: 502 }) });
+  const get = (path) => new Request(`https://www.stackage.org/${path}`);
+  const ok = (body, type, headers = {}) => new Response(body, { headers: { 'content-type': type, ...headers } });
+  const settled = async (n) => { while ((await readdir(dir).catch(() => [])).filter((f) => !f.endsWith('.type')).length < n) await new Promise((r) => setTimeout(r, 5)); };
+  upstream.push(ok('constraints: a', 'text/plain', { 'content-encoding': 'gzip' }));
+  const retried = await hook(new Response('', { status: 502 }), get('cabal.config'));
+  assert.deepEqual([retried.status, retried.headers.get('content-encoding'), await retried.text()], [200, null, 'constraints: a']);
+  await settled(1);
+  for (const [path, body, type] of [['big.config', 'x'.repeat(17), 'text/plain'], ['pkg.tar.gz', 'tar', 'application/gzip']]) await hook(ok(body, type), get(path));
+  const stale = await hook(new Response('bad gateway', { status: 502 }), get('cabal.config'));
+  assert.deepEqual([stale.status, stale.headers.get('content-type'), await stale.text()], [200, 'text/plain', 'constraints: a']);
+  for (const path of ['big.config', 'pkg.tar.gz', 'never-fetched']) assert.equal(await hook(new Response('', { status: 503 }), get(path)), undefined);
+  assert.equal(await hook(new Response('', { status: 404 }), get('cabal.config')), undefined);
+  assert.equal(await hook(new Response('x', { status: 502 }), new Request(get('cabal.config'), { method: 'HEAD' })), undefined);
+  await rm(dir, { recursive: true, force: true });
 });
