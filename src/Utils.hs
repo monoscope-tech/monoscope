@@ -2,6 +2,7 @@ module Utils (
   shellQuote,
   safeScrapeUrl,
   sameOrigin,
+  safeRedirect,
   internalAddress,
   addressIn,
   scriptJson,
@@ -2281,6 +2282,20 @@ sameOrigin :: Text -> Text -> Bool
 sameOrigin a b = maybe False ((== origin b) . Just) (origin a)
   where
     origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
+
+
+-- | A same-site destination (post-login, post-switch, a palette recent): a path, never a scheme,
+-- @//host@ or @/\\host@ (browsers treat both as another origin). Browsers also drop tab, CR and
+-- LF from a URL, so @/\t/host@ was @//host@: no control character, space or backslash passes.
+--
+-- >>> map (safeRedirect . Just) ["/p/x/log_explorer?since=1H", "https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", ""]
+-- ["/p/x/log_explorer?since=1H","/","/","/","/","/"]
+-- >>> map (safeRedirect . Just) ["data:text/html,x", "/\t/evil.example", "/\t\\evil.example", "/\n/evil.example", "/\r/evil.example", "/ /evil.example", "/p/x\\y"]
+-- ["/","/","/","/","/","/","/"]
+safeRedirect :: Maybe Text -> Text
+safeRedirect = \case
+  Just p | Just rest <- T.stripPrefix "/" p, not ("/" `T.isPrefixOf` rest), T.all (\c -> c > ' ' && c /= '\\' && c /= '\DEL') p -> p
+  _ -> "/"
 
 
 -- | Reject non-http(s) schemes and hosts that resolve to the internal network

@@ -5,18 +5,20 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.List (lookup)
 import Data.Text qualified as T
 import Data.UUID (UUID)
+import Effectful.Error.Static (throwError)
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.Components (PickerCfg (..), PickerItem (..), PickerList (..), dialogBackdrop_, logExplorerUrl, pickerBadge_, pickerCard_, pickerEmpty_, pickerIcon_, pickerItem_, pickerOption_)
 import Pkg.DeriveUtils (UUIDId (..))
 import Relude
-import Servant (NoContent (..))
+import Servant (NoContent (..), err400)
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (faSprite_, fmtInt)
+import Utils (faSprite_, fmtInt, safeRedirect)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -65,7 +67,9 @@ commandPaletteItemsH pid = do
 
 commandPaletteRecentPostH :: Projects.ProjectId -> RecentForm -> ATAuthCtx (RespHeaders NoContent)
 commandPaletteRecentPostH pid form = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  -- Rendered as an href for this user later, so only a same-site path is stored.
+  when (safeRedirect (Just form.url) /= form.url) $ throwError err400
   void
     $ Hasql.interpExecute
       [HI.sql|
@@ -203,9 +207,11 @@ renderDynamicItems pid recents issues monitors dashboards =
     , [__|init send input to #cmd-palette-input|]
     ]
     do
-      unless (null recents)
+      -- Rows stored before the write check could hold a javascript: or off-site URL.
+      let sameSite = filter (\r -> safeRedirect (Just r.url) == r.url) recents
+      unless (null sameSite)
         $ div_ [class_ "cmd-palette-recents"]
-        $ forM_ recents recentItem
+        $ forM_ sameSite recentItem
       section
         "dashboards"
         "dashboard"

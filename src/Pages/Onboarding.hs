@@ -674,14 +674,14 @@ instance ToHtml OnboardingPhoneEmailsPost where
 
 onboardingStepSkipped :: Projects.ProjectId -> Maybe OnboardingStep -> ATAuthCtx (RespHeaders (Done OnboardingStepPost))
 onboardingStepSkipped pid stepM = do
-  void $ Projects.sessionAndProject pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   whenJust stepM $ markStepCompleted pid . show
   done $ OnboardingStepPost pid $ bool Info Pricing (stepM == Just Integration)
 
 
 dismissChecklistH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done ChecklistDismissed))
 dismissChecklistH pid = do
-  void $ Projects.sessionAndProject pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   markStepCompleted pid "checklist_dismissed"
   done ChecklistDismissed
 

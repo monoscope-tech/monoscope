@@ -398,7 +398,6 @@ instance ToHtml SavedViews where
 
 dashboardViewPostH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardViewForm -> ATAuthCtx (ActionResult InvalidViewName SavedViews)
 dashboardViewPostH pid did form = act do
-  _ <- Projects.sessionAndProject pid
   let name = T.strip form.name
   if T.null name || T.length name > 100
     then pure $ Left InvalidViewName
@@ -415,7 +414,7 @@ dashboardViewsGetH pid did params = addRespHeaders =<< savedViewH pid did params
 
 savedViewH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> (Dashboards.DashboardVM -> Dashboards.Dashboard -> ATAuthCtx (Maybe (V.Vector Dashboards.DashboardView))) -> ATAuthCtx SavedViews
 savedViewH pid did params change = do
-  _ <- Projects.sessionAndProject pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   (vm, dash) <- getDashAndVM pid did Nothing
   savedViews <- change vm dash `whenNothingM` throwError err404{errBody = "Dashboard with ID not found. ID:" <> encodeUtf8 did.toText}
   pure $ SavedViews pid did dash vm{Dashboards.savedViews = savedViews} params
@@ -2365,7 +2364,7 @@ instance Outcome StarButton where
 
 dashboardStarPostH :: Projects.ProjectId -> Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done StarButton))
 dashboardStarPostH pid dashId = do
-  _ <- Projects.sessionAndProject pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   now <- Time.currentTime
   dashVM <- Dashboards.getDashboardByProjectId pid dashId `whenNothingM` throwError err404{errBody = "Dashboard not found"}
   let newStarredSince = if isJust dashVM.starredSince then Nothing else Just now

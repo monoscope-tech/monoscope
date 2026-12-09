@@ -895,7 +895,8 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         (sess, project) <- Projects.sessionAndProject pid
         unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
         -- History keeps what was typed, not the cohort members it expanded to.
-        forM_ (rightToMaybe typed) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
+        -- Every anonymous demo visitor shares one guest user, so its history would be everyone's.
+        unless (Projects.isDemoGuest sess.user) $ forM_ (rightToMaybe typed) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
       resultE <-
         withDemoSlotEff pid $ LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
