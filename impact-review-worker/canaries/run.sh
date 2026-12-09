@@ -25,8 +25,13 @@ for canary in "$@"; do
   heading() { printf "cat > /tmp/canary-heading.mjs <<'JS'\nexport default async ({ page, check }) => { check('heading reads %s', (await page.locator('h1').textContent()).trim() === '%s'); };\nJS\nproof-browser run /tmp/canary-heading.mjs --as admin\n" "$1" "$1"; }
   { echo '('; cat "$here/../prepare.sh"; echo ')'; echo '('; cat "$here/lib.sh" "$here/$canary/setup.sh"; echo 'proof-browser smoke'; heading Orders; echo ') || exit 1'
     echo 'git apply .canary-pr.patch'; echo 'export PORT=$(( ${PORT:-3000} + 5 ))'
-    echo '('; cat "$here/lib.sh" "$here/$canary/setup.sh"; echo 'proof-browser smoke'; heading 'Recent orders'; echo ') || exit 1'; } > "$work/$canary.sh"
+    echo '('; cat "$here/lib.sh" "$here/$canary/setup.sh"; echo 'proof-browser smoke'; heading 'Recent orders'; echo ') || exit 1'
+    # Workspace prepare refuses a script that leaves tracked files changed.
+    echo 'git apply -R .canary-pr.patch'; } > "$work/$canary.sh"
   started=$SECONDS
+  # A second attempt: cold guests failed one node canary in 2 of 3 runs on 2026-12-09 (prepare output is discarded, so
+  # the cause is unknown); the breaks this gate exists for fail every time.
+  for attempt in 1 2; do
   if [ -z "$guest" ]; then
     # Each canary gets its own services, as each gets its own VM.
     (cd "$repo" && PORT=$port PROOF_SERVICES=$work/$canary-services bash "$work/$canary.sh") > "$work/$canary.log" 2>&1 && ok=1 || ok=
@@ -35,6 +40,8 @@ for canary in "$@"; do
     "${IMPACT_REVIEW_NATIVE_CLI:-monoscope}" workspace prepare --request "$work/$canary.json" --checkout "$repo" --script "$work/$canary.sh" \
       --image "$guest" --cache "${CANARY_CACHE:-$work/cache}" --bridge "$here/../sandbox.mjs" > "$work/$canary.log" 2>&1 && ok=1 || ok=
   fi
+  [ -z "$ok" ] || break
+  done
   if [ -n "$ok" ]; then echo "ok     $canary ($((SECONDS - started)) s): $(grep -h '^proof-browser-smoke:' "$work/$canary.log" | tail -n 1)"
   else echo "FAILED $canary ($((SECONDS - started)) s), log $work/$canary.log:"; tail -n 25 "$work/$canary.log" | sed 's/^/  /'; failed=1; fi
   port=$((port + 10))
