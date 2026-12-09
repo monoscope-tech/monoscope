@@ -28,20 +28,29 @@ async function launch() {
   catch (error) { throw new Fatal(10, `Chromium did not launch: ${error.message.split('\n')[0]}`); }
 }
 
-// A session file holds one `Cookie: …` or `Authorization: …` line, or a bare `name=value` cookie.
+// A session file holds one `Cookie: …` or `Authorization: …` line, a bare `name=value` cookie, or the
+// storageState JSON a Playwright sign-in saves. Anything else is refused, never sent as a cookie.
 async function signIn(page, url, role) {
-  let line;
-  try { line = readFileSync(join(proofDir, 'sessions', role), 'utf8').split('\n')[0].trim(); } catch {}
-  if (!line) throw new Fatal(12, `no session for ${role} in ${proofDir}/sessions`);
-  const [, name, value] = /^(cookie|authorization):\s*(.*)$/i.exec(line) ?? [, 'cookie', line];
+  let text;
+  try { text = readFileSync(join(proofDir, 'sessions', role), 'utf8').trim(); } catch {}
+  if (!text) throw new Fatal(12, `no session for ${role} in ${proofDir}/sessions`);
+  const unreadable = () => new Fatal(12, `${role}'s session file is not a Cookie or Authorization line, name=value cookies, or a storageState with cookies`);
   const context = page.context(), origin = new URL(url).origin;
   await context.clearCookies();
   await context.unrouteAll();
-  if (name.toLowerCase() === 'cookie') await context.addCookies(value.split(';').map(pair => pair.trim()).filter(Boolean).map(pair => {
-    const at = pair.indexOf('=');
-    return { name: pair.slice(0, at), value: pair.slice(at + 1), url: origin };
-  }));
-  else await context.route(target => target.origin === origin, route => route.continue({ headers: { ...route.request().headers(), authorization: value } }));
+  if (text.startsWith('{')) {
+    let state;
+    try { state = JSON.parse(text); } catch { throw unreadable(); }
+    if (!state.cookies?.length) throw unreadable();
+    await context.addCookies(state.cookies);
+  } else {
+    const [, name, value] = /^(cookie|authorization):\s*(.*)$/i.exec(text.split('\n')[0]) ?? [, 'cookie', text.split('\n')[0]];
+    if (name.toLowerCase() === 'cookie') {
+      const pairs = value.split(';').map(pair => pair.trim()).filter(Boolean);
+      if (!pairs.length || pairs.some(pair => pair.indexOf('=') < 1)) throw unreadable();
+      await context.addCookies(pairs.map(pair => ({ name: pair.slice(0, pair.indexOf('=')), value: pair.slice(pair.indexOf('=') + 1), url: origin })));
+    } else await context.route(target => target.origin === origin, route => route.continue({ headers: { ...route.request().headers(), authorization: value } }));
+  }
   const response = await page.goto(url);
   if (response?.status() === 401 || loginPath.test(new URL(page.url()).pathname)) throw new Fatal(12, `${role}'s session was rejected: landed on ${page.url()} (${response?.status()})`);
 }

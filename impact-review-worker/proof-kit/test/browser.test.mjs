@@ -84,6 +84,19 @@ test('a missing or rejected session exits 12', async () => {
   }
 });
 
+// Talstack, 2026-12-08: a setup that signed in through the app saved Playwright's storageState, which was
+// sent as one garbage cookie, so every page rendered signed out and the proof blamed the pull request.
+test('a storageState session signs in, and an unreadable one exits 12', async () => {
+  const state = JSON.stringify({ cookies: [{ name: 'sid', value: 'good', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Lax' }], origins: [] }, null, 2);
+  const ok = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: state }, script: `export default async ({ page, check }) => { check('signed in', await page.title() === 'Board'); };` });
+  assert.equal(ok.code, 0, ok.stdout);
+  ok.cleanup();
+  const bad = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: '{"origins": []}' }, script: 'export default async () => {};' });
+  assert.equal(bad.code, 12, bad.stdout);
+  assert.match(bad.stdout, /^monoscope-environment-failed: 12 .*admin/m);
+  bad.cleanup();
+});
+
 test('smoke saves a still per role and reports the first rejected login', async () => {
   const ok = await proof(['smoke'], { sessions: { admin: 'Cookie: sid=good', member: 'Authorization: Bearer good' } });
   assert.equal(ok.code, 0, ok.stdout);
