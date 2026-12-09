@@ -438,6 +438,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , aiRoutinePolicyPost :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> "policy" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.RoutinePolicyForm") :> Action 'POST (Opaque "AIThreads.NoReviewClasses") (Opaque "AIThreads.PolicySaved")
   , aiRoutineDestinationPost :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> "destination" :> ReqBody '[FormUrlEncoded] (Opaque "AIThreads.RoutineDestinationForm") :> Action 'POST (Opaque "AIThreads.EmailOnlyForReports") (Opaque "AIThreads.AIPage")
   , aiRoutineDelete :: mode :- "p" :> ProjectId :> "ai" :> Capture "conversation_id" (UUIDId "conversation") :> "routine" :> Unrefusable 'DELETE (Opaque "AIThreads.AIPage")
+  , logoutPost :: mode :- "logout" :> Verb 'POST 303 '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
   , -- Device auth
     deviceApprove :: mode :- "device" :> Get '[HTML] (RespHeaders (Html ()))
   , deviceApprovePost :: mode :- "device" :> ReqBody '[FormUrlEncoded] (Opaque "Auth.DeviceCodeForm") :> Post '[HTML] (RespHeaders (Html ()))
@@ -467,6 +468,7 @@ data LogExplorerRoutes' mode = LogExplorerRoutes'
     logExplorerValidateGet :: mode :- "log_explorer" :> "validate" :> QPT "query" :> QPT "source" :> Get '[JSON] (RespHeaders (Opaque "Log.QueryValidation"))
   , logExplorerFacetsGet :: mode :- "log_explorer" :> "facets" :> QPT "field" :> QPT "group" :> Get '[HTML] (RespHeaders (Opaque "Log.FacetsView"))
   , queryLibraryGet :: mode :- "log_explorer" :> "queries" :> Get '[HTML] (RespHeaders (Opaque "QueryLibrary.QueryLibraryView"))
+  , logExplorerHistoryPost :: mode :- "log_explorer" :> "history" :> ReqBody '[FormUrlEncoded] (Opaque "QueryLibrary.SaveQueryForm") :> PostNoContent
   , saveQueryPost :: mode :- "log_explorer" :> "queries" :> ReqBody '[FormUrlEncoded] (Opaque "QueryLibrary.SaveQueryForm") :> Post '[HTML] (RespHeaders (Opaque "QueryLibrary.QueryLibraryView"))
   , deleteQueryPost :: mode :- "log_explorer" :> "queries" :> Capture "id" Text :> Delete '[HTML] (RespHeaders (Opaque "QueryLibrary.QueryLibraryView"))
   , alertFormGet :: mode :- "log_explorer" :> "alert_form" :> QPT "alert" :> Get '[HTML] (RespHeaders (Opaque "Log.AlertForm"))

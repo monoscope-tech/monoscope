@@ -1183,7 +1183,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
         langLink "en" I18n.En "nav.language.english"
         langLink "es" I18n.Es "nav.language.spanish"
         div_ [class_ "divider my-0"] ""
-        li_ [] $ a_ [href_ "/logout", class_ "flex items-center gap-2 text-textError", [__| on click js posthog.reset(); end |]] do
+        li_ [] $ Components.signOutButton_ [class_ "flex items-center gap-2 text-textError"] do
           faSprite_ "arrow-right-from-bracket" "regular" "w-4 h-4"
           toHtml $ I18n.t sess.lang "nav.logout"
   where

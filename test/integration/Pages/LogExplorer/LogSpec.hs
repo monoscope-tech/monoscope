@@ -246,7 +246,7 @@ spec = do
     (first length <$> LT.takeRelayBuffer overflow) `shouldReturn` (fromIntegral LT.relayBufferDepth, 5)
 
   around withTestResources do
-    it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the rows request only" \tr -> do
+    it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the log list's POST only" \tr -> do
       pid <- createTestProject tr "explorer-rows"
       key <- createTestAPIKey tr pid "explorer-rows-key"
       let fetch = explorerRows tr pid
@@ -255,13 +255,13 @@ spec = do
             bimap (show @Text) (length . fst) <$> runTestBackground frozenTime tr.trATCtx (processMessages msgs HM.empty)
           msgAt f s = f testRequestMsgs (stampAt s)
           recorded = (,) <$> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM projects.query_library WHERE project_id = ? AND query_type = 'history' |] (Only pid) <*> dbOne @_ @Bool tr [sql| SELECT 'explored_logs' = ANY(onboarding_steps_completed) FROM projects.projects WHERE id = ? |] (Only pid)
-      -- The body preloads links on hover, so the page shell GET runs for pages nobody opened:
-      -- only the rows request records history and onboarding, once per query, not per page.
+      -- Neither GET records history or onboarding (any site can make a browser send one); the log
+      -- list posts the query once its rows arrive, and a repeat is one history row.
       let q = Just "status_code == \"500\""
       _ <- explorerPage tr pid q Nothing Nothing
+      _ <- fetch def{Log.query = q}
       recorded `shouldReturn` (0, False)
-      replicateM_ 2 $ fetch def{Log.query = q}
-      _ <- fetch def{Log.query = q, Log.cursor = Just frozenTime}
+      replicateM_ 2 $ runAuthHandler tr (Log.logExplorerHistoryPostH pid (QueryLibrary.SaveQueryForm q Nothing Nothing))
       recorded `shouldReturn` (1, True)
       blank <- fetch def
       (V.length blank.logsData, blank.count, blank.cols) `shouldBe` (0, 0, defaultCols)

@@ -1,5 +1,6 @@
 module Web.Auth (
   logoutH,
+  logoutConfirmPage,
   loginRedirectH,
   loginH,
   loginPageH,
@@ -84,7 +85,7 @@ import Network.HTTP.Types (RequestHeaders, decodePathSegments, hAuthorization, h
 import Network.Wai (Request (queryString, rawPathInfo, rawQueryString, requestHeaders, requestMethod))
 import Network.Wreq (FormParam ((:=)), defaults, header, responseBody)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper)
-import Pages.Components (brandLogo_)
+import Pages.Components (brandLogo_, signOutButton_)
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.DeriveUtils (assetUrl)
 import Pkg.Git (tryHttp)
@@ -163,14 +164,13 @@ authHandler logger env =
           -- A Bearer session token (CLI device auth flow) takes precedence over the cookie.
           bearerSessId = Projects.PersistentSessionId <$> (L.lookup hAuthorization headers >>= T.stripPrefix "Bearer " . decodeUtf8 >>= UUID.fromText)
           cookieAuth = session (bearerSessId <|> cookieSessId) (Just $ rawPathInfo req <> rawQueryString req)
+      -- Ambient credentials (the cookie, cached Basic auth) ride requests other sites make, so a
+      -- page elsewhere could act as this user. A bearer is attached by its holder, never ambiently.
+      when (isNothing bearerSessId && crossSiteWrite req) $ throwError Servant.err403{errBody = "Cross-site requests may not change state"}
       if not env.config.basicAuthEnabled
         then cookieAuth
         else case L.lookup hAuthorization headers >>= validateBasicAuth env.config of
           Just username -> do
-            -- Browsers attach cached Basic credentials to cross-site form posts, and SameSite
-            -- does not cover them, so a page elsewhere could act as this sudo user (approve its
-            -- own CLI device code, add members). Refuse state changes from other sites.
-            when (crossSiteWrite req) $ throwError Servant.err403{errBody = "Cross-site requests may not change state"}
             let basicEmail = username <> "@basic-auth.local"
             -- Browsers resend `Authorization: Basic` on every request, so minting a
             -- session here unconditionally wrote one users.persistent_sessions row per
@@ -188,9 +188,24 @@ authHandler logger env =
           Nothing -> throwError basicAuthChallenge
 
 
--- | An unsafe-method request a browser marks as coming from another site.
+-- | An unsafe-method request from another site. @Sec-Fetch-Site@ decides when present; a browser
+-- too old to send it still sends @Origin@ on writes, which must then name this host. A client
+-- sending neither (curl, the CLI) is not a browser carrying someone else's credentials.
+--
+-- >>> import Network.Wai (defaultRequest)
+-- >>> let req m hs = defaultRequest{requestMethod = m, requestHeaders = ("Host", "app.test") : hs}
+-- >>> map crossSiteWrite [req "POST" [("Sec-Fetch-Site", "cross-site")], req "GET" [("Sec-Fetch-Site", "cross-site")], req "OPTIONS" [("Sec-Fetch-Site", "cross-site")], req "POST" [("Sec-Fetch-Site", "same-origin"), ("Origin", "https://evil.test")]]
+-- [True,False,False,False]
+-- >>> map crossSiteWrite [req "POST" [("Origin", "https://evil.test")], req "POST" [("Origin", "null")], req "POST" [("Origin", "https://app.test")], req "POST" []]
+-- [True,True,False,False]
 crossSiteWrite :: Request -> Bool
-crossSiteWrite req = requestMethod req `notElem` [methodGet, methodHead, "OPTIONS"] && L.lookup "Sec-Fetch-Site" (requestHeaders req) == Just "cross-site"
+crossSiteWrite req =
+  requestMethod req `notElem` [methodGet, methodHead, "OPTIONS"] && case (hdr "Sec-Fetch-Site", hdr "Origin") of
+    (Just site, _) -> site == "cross-site"
+    (Nothing, Just origin) -> Just (BS.drop 2 $ snd $ BS.breakSubstring "//" origin) /= hdr "Host"
+    (Nothing, Nothing) -> False
+  where
+    hdr k = L.lookup k (requestHeaders req)
 
 
 -- | How to tell an unauthenticated request to authenticate.
@@ -414,14 +429,33 @@ principalRefusal principal req = case principal of
     unprefixed = case decodePathSegments (rawPathInfo req) of "api" : "v1" : rest -> rest; ps -> ps
 
 
--- | Clearing the cookie alone left the session row valid forever: a copied cookie or a CLI
+-- | A POST behind 'authHandler', whose cross-site check means no other site can sign a visitor
+-- out. Clearing the cookie alone left the session row valid forever: a copied cookie or a CLI
 -- token kept working after logout. The shared demo guest session is never deleted.
-logoutH :: Maybe ByteString -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
-logoutH cookieM = do
-  whenJust (Projects.sessionIdFromCookies $ maybe [] parseCookies cookieM) deleteSession
+logoutH :: ATAuthCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie] NoContent)
+logoutH = do
+  deleteSession . (.sessionId) =<< Projects.getSession
   envCfg <- asks @AuthContext (.config)
   let redirectTo = envCfg.auth0Domain <> "/v2/logout?client_id=" <> envCfg.auth0ClientId <> "&returnTo=" <> envCfg.auth0LogoutRedirect
   pure $ addHeader redirectTo $ addHeader Projects.emptySessionCookie NoContent
+
+
+-- | What @GET /logout@ (old links, bookmarks) shows: a GET must not sign anyone out, since any site can make a browser send one.
+logoutConfirmPage :: Html ()
+logoutConfirmPage = plainPage_ "Sign out" do
+  p_ [style_ "font-size:1.2rem"] "Sign out of Monoscope?"
+  signOutButton_ [style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Sign out"
+  a_ [href_ "/", style_ "display:block;margin-top:12px"] "Cancel"
+
+
+-- | The bare centred page the auth flows show outside the app shell.
+plainPage_ :: Text -> Html () -> Html ()
+plainPage_ title body = html_ do
+  head_ do
+    title_ $ toHtml $ "Monoscope - " <> title
+    meta_ [charset_ "utf-8"]
+    meta_ [name_ "viewport", content_ "width=device-width, initial-scale=1"]
+  body_ [style_ "font-family:system-ui;max-width:480px;margin:60px auto;padding:0 20px;text-align:center"] body
 
 
 -- | The CLI's logout: it holds its session as a bearer, not a cookie, so 'logoutH' never saw it.
@@ -835,37 +869,32 @@ deviceApproveH formM = do
               [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
                 WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
         Nothing <$ when (updated == 0) gone
-  addRespHeaders $ html_ do
-    head_ do
-      title_ "Monoscope - Device Authorization"
-      meta_ [charset_ "utf-8"]
-      meta_ [name_ "viewport", content_ "width=device-width, initial-scale=1"]
-    body_ [style_ "font-family:system-ui;max-width:480px;margin:60px auto;padding:0 20px;text-align:center"] do
-      h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
-      case result of
-        Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
-        Right (Just Nothing) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
-        Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
-          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "?"
-          dl_ [style_ "display:grid;grid-template-columns:auto 1fr;gap:4px 12px;text-align:left;margin:16px 0"] do
-            let row k v = dt_ [style_ "color:#6b7280"] k >> dd_ [style_ "margin:0;word-break:break-all"] (toHtml $ fromMaybe "unknown" v)
-            row "Requested from" ip
-            row "Program" agent
-            row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
-          p_ [style_ "color:#b45309"] do
-            "Approve only if you just ran "
-            code_ "monoscope auth login"
-            " from this device and location. Anyone you approve gets access to your account."
-          form_ [method_ "POST", action_ "/device"] do
-            input_ [type_ "hidden", name_ "code", value_ userCode]
-            input_ [type_ "hidden", name_ "confirm", value_ "true"]
-            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
-          a_ [href_ "/", style_ "display:inline-block;margin-top:12px"] "Cancel"
-        Right Nothing -> do
-          p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
-          p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
-          form_ [method_ "POST", action_ "/device"] do
-            label_ [style_ "display:block;margin:16px 0"] do
-              "Code shown in your terminal"
-              input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
-            button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Continue"
+  addRespHeaders $ plainPage_ "Device Authorization" do
+    h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
+    case result of
+      Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
+      Right (Just Nothing) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+      Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
+        p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "?"
+        dl_ [style_ "display:grid;grid-template-columns:auto 1fr;gap:4px 12px;text-align:left;margin:16px 0"] do
+          let row k v = dt_ [style_ "color:#6b7280"] k >> dd_ [style_ "margin:0;word-break:break-all"] (toHtml $ fromMaybe "unknown" v)
+          row "Requested from" ip
+          row "Program" agent
+          row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
+        p_ [style_ "color:#b45309"] do
+          "Approve only if you just ran "
+          code_ "monoscope auth login"
+          " from this device and location. Anyone you approve gets access to your account."
+        form_ [method_ "POST", action_ "/device"] do
+          input_ [type_ "hidden", name_ "code", value_ userCode]
+          input_ [type_ "hidden", name_ "confirm", value_ "true"]
+          button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
+        a_ [href_ "/", style_ "display:inline-block;margin-top:12px"] "Cancel"
+      Right Nothing -> do
+        p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
+        p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
+        form_ [method_ "POST", action_ "/device"] do
+          label_ [style_ "display:block;margin:16px 0"] do
+            "Code shown in your terminal"
+            input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
+          button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Continue"

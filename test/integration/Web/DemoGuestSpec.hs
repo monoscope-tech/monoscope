@@ -193,6 +193,20 @@ spec = around withTestResources $ describe "Shared demo guest" do
     palette <- renderT . snd <$> testServant tr (CommandPalette.commandPaletteItemsH testPid)
     (T.isInfixOf "javascript:" palette, T.isInfixOf "/p/x/log_explorer" palette) `shouldBe` (False, True)
 
+  -- Every anonymous visitor is the one guest, so its query history would be everyone's. Recording
+  -- moved from the rows GET to the log list's POST, and the skip had to move with it.
+  it "demoGuest_historyPost_recordsNothing_viewerRecordsOwn" \tr -> do
+    guest <- asDemoGuest tr
+    other <- createTestProject tr "Viewer history"
+    setRole tr other ProjectMembers.PView
+    let post who pid = httpStatus who $ Log.logExplorerHistoryPostH pid (QueryLibrary.SaveQueryForm (Just "status_code == 500") Nothing Nothing)
+        recorded pid = dbQuery @_ @(Int, Bool) tr [sql|SELECT (SELECT count(*)::int FROM projects.query_library WHERE project_id = p.id AND query_type = 'history'), 'explored_logs' = ANY(p.onboarding_steps_completed) FROM projects.projects p WHERE p.id = ?|] (Only pid)
+    before <- recorded testPid
+    post guest testPid `shouldReturn` 200
+    recorded testPid `shouldReturn` before
+    post tr other `shouldReturn` 200
+    recorded other `shouldReturn` [(1, True)]
+
   it "demoCleanup_removesMonitoringLeftOnTheDemo" \tr -> do
     other <- createTestProject tr "Not the demo"
     for_ [testPid, other] \pid -> do
