@@ -4,10 +4,12 @@
 -- as an MCP tool. The registry mixes OpenAPI-derived REST tools with hand-written
 -- composite (workflow) tools that bundle several internal calls into one
 -- agent-friendly verb. REST calls forward into a re-served inner @ApiV1Routes@
--- 'Servant.Application'; composite calls run directly in 'ATBaseCtx'.
+-- 'Servant.Application'; composite calls run directly in 'ATBaseCtx'. Both pass the caller's
+-- refusal first ('runTool').
 module Web.MCP (
   Tool (..),
   Dispatch (..),
+  ToolHost (..),
   OpenApiBinding (..),
   AgentPolicy (..),
   minimumPermission,
@@ -86,8 +88,14 @@ data Dispatch
   = ViaOpenApi !OpenApiBinding
   | -- | Composite handler runs directly in 'ATBaseCtx' and returns the body of
     -- an MCP tool result envelope. ServerErrors thrown inside are caught by
-    -- the dispatcher and surfaced as @isError: true@ tool results.
-    ViaComposite !(Projects.ProjectId -> AE.Object -> ATBaseCtx AE.Value)
+    -- the dispatcher and surfaced as @isError: true@ tool results. The method and
+    -- path are the @/api/v1@ request it stands for when the caller's refusal is checked.
+    ViaComposite !H.StdMethod !Text !(Projects.ProjectId -> AE.Object -> ATBaseCtx AE.Value)
+
+
+-- | Where tools run: the REST app, behind the caller's refusal, which 'runTool' applies to
+-- every tool so that no dispatch arm can skip it.
+data ToolHost = ToolHost {refusal :: Wai.Request -> Maybe Servant.ServerError, restApp :: Servant.Application}
 
 
 -- | Everything we need to forward an MCP @tools/call@ into the inner sub-app.
@@ -114,8 +122,15 @@ agentExclusions = one ("submit_rrweb_event", "Browser session telemetry ingestio
 -- always wins on a name collision (none expected today, but cheap to enforce).
 allTools :: OpenApi -> (Projects.ProjectId -> Maybe Text -> Text -> ATBaseCtx (Either Text AE.Value)) -> Map Text (Tool Dispatch)
 allTools spec nlSearch =
-  Map.fromList [(tool.name, fmap (ViaComposite . interpretComposite) tool) | tool <- Catalog.compositeTools] <> mkToolsFromOpenApi
+  Map.fromList [(tool.name, fmap (\op -> uncurry ViaComposite (compositeRoute op) (interpretComposite op)) tool) | tool <- Catalog.compositeTools] <> mkToolsFromOpenApi
   where
+    -- The LLM tools spend the project's metered AI allowance, so they are writes, refused
+    -- to the demo, viewers and read-only keys as any POST but a query is.
+    compositeRoute = \case
+      Catalog.FindErrorPatterns -> (H.GET, "/log_patterns")
+      Catalog.SearchEventsNL -> (H.POST, "/events/translate")
+      Catalog.AnalyzeIssue -> (H.POST, "/issues/analyze")
+
     mkToolsFromOpenApi :: Map Text (Tool Dispatch)
     mkToolsFromOpenApi =
       Map.fromList
@@ -243,8 +258,8 @@ openApiTool spec p m op =
 
 -- | Top-level dispatcher. Handles JSON-RPC requests for the MCP protocol:
 -- @initialize@, @notifications/*@, @tools/list@, @tools/call@.
-handleJsonRpc :: Map Text (Tool Dispatch) -> Servant.Application -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
-handleJsonRpc reg app pid req = case parseRpcReq req of
+handleJsonRpc :: Map Text (Tool Dispatch) -> ToolHost -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
+handleJsonRpc reg host pid req = case parseRpcReq req of
   Nothing -> pure $ rpcError AE.Null (-32600) "Invalid Request"
   Just (mid, m, params)
     -- MCP spec says notifications expect no response body. On a request/response
@@ -257,7 +272,7 @@ handleJsonRpc reg app pid req = case parseRpcReq req of
         Nothing -> pure $ rpcError mid (-32602) "Invalid params"
         Just (toolName, args) -> case Map.lookup toolName reg of
           Nothing -> pure $ rpcOk mid (toolError ("Unknown tool: " <> toolName))
-          Just t -> rpcOk mid <$> runTool app pid t args
+          Just t -> rpcOk mid <$> runTool host pid t args
     | otherwise -> pure $ rpcError mid (-32601) ("Method not found: " <> m)
   where
     describeTool t =
@@ -281,17 +296,35 @@ handleJsonRpc reg app pid req = case parseRpcReq req of
         ]
 
 
-runTool :: Servant.Application -> Projects.ProjectId -> Tool Dispatch -> AE.Object -> ATBaseCtx AE.Value
-runTool app pid t args = do
-  let action = case t.dispatch of
-        ViaOpenApi b -> liftIO $ callOpenApi app b args
-        ViaComposite run -> run pid args
+runTool :: ToolHost -> Projects.ProjectId -> Tool Dispatch -> AE.Object -> ATBaseCtx AE.Value
+runTool host pid t args = do
+  let action = do
+        traverse_ Error.throwError (host.refusal req)
+        case t.dispatch of
+          ViaOpenApi _ -> liftIO $ callOpenApi host.restApp req args
+          ViaComposite _ _ run -> run pid args
       caught =
         action
           `Error.catchError` (\_cs (e :: Servant.ServerError) -> pure $ toolError $ problemText $ Servant.errBody e)
           `UnliftIO.catchAny` (\e -> pure $ toolError $ "Internal error: " <> show e)
   fromMaybe (toolError $ "Timed out after " <> show (toolCallTimeoutMicros `div` 1_000_000) <> "s")
     <$> UnliftIO.timeout toolCallTimeoutMicros caught
+  where
+    -- The @/api/v1@ request the call stands for: the one a REST tool forwards, and what a
+    -- composite is refused as.
+    req = WT.setPath Wai.defaultRequest{Wai.requestMethod = method, Wai.requestHeaders = [(H.hContentType, "application/json")]} (encodeUtf8 url)
+    (method, url) = case t.dispatch of
+      ViaComposite m p _ -> (H.renderStdMethod m, p)
+      ViaOpenApi b ->
+        let look k = KM.lookup (AK.fromText k) args
+            p = foldl' (\acc k -> maybe acc (\v -> T.replace ("{" <> k <> "}") (toUriStr (jsonToText v)) acc) (look k)) b.path b.pathParams
+            query = T.intercalate "&" [k <> "=" <> toUriStr (jsonToText v) | k <- b.queryParams, Just v <- [look k], v /= AE.Null]
+         in (b.method, p <> if T.null query then "" else "?" <> query)
+    jsonToText = \case
+      AE.String s -> s
+      AE.Null -> ""
+      AE.Bool x -> bool "false" "true" x
+      v -> encodeText v
 
 
 -- | MCP tool-result envelope: text content + isError, with optional structuredContent.
@@ -315,9 +348,9 @@ okResult :: AE.Value -> AE.Value
 okResult v = toolResult False (encodeText v) (Just v)
 
 
-callOpenApi :: Servant.Application -> OpenApiBinding -> AE.Object -> IO AE.Value
-callOpenApi _ b _
-  | b.path == "/mcp" =
+callOpenApi :: Servant.Application -> Wai.Request -> AE.Object -> IO AE.Value
+callOpenApi _ req _
+  | Wai.rawPathInfo req == "/mcp" =
       -- Defensive: the registry filters /mcp out, but if a future change accidentally
       -- adds an OpenApiBinding pointing at it, fail fast instead of recursing.
       pure $ toolError "MCP endpoint cannot be invoked as a tool"
@@ -326,14 +359,8 @@ callOpenApi _ _ args
   | Just (AE.String q) <- KM.lookup "query" args
   , T.length q > maxQueryLength =
       pure $ toolError $ registerErrorMessage (QueryTooLong (T.length q))
-callOpenApi app b args = do
-  let look k = KM.lookup (AK.fromText k) args
-      p = foldl' (\acc k -> maybe acc (\v -> T.replace ("{" <> k <> "}") (toUriStr (jsonToText v)) acc) (look k)) b.path b.pathParams
-      query = T.intercalate "&" [k <> "=" <> toUriStr (jsonToText v) | k <- b.queryParams, Just v <- [look k], v /= AE.Null]
-      url = p <> if T.null query then "" else "?" <> query
-      body = fromMaybe AE.Null (look "body")
-      baseReq = Wai.defaultRequest{Wai.requestMethod = b.method, Wai.requestHeaders = [(H.hContentType, "application/json")]}
-  resp <- WT.runSession (WT.srequest (WT.SRequest (WT.setPath baseReq (encodeUtf8 url)) (AE.encode body))) app
+callOpenApi app req args = do
+  resp <- WT.runSession (WT.srequest (WT.SRequest req (AE.encode (fromMaybe AE.Null (KM.lookup "body" args))))) app
   let bodyLBS = WT.simpleBody resp
       bodyT = decodeUtf8 bodyLBS
       -- Deliberately not valid JSON once truncated: this is the human-readable
@@ -341,12 +368,6 @@ callOpenApi app b args = do
       truncated = if T.length bodyT <= maxToolBodyChars then bodyT else T.take maxToolBodyChars bodyT <> "\n…[truncated, full payload in structuredContent]"
       refused = H.statusCode (WT.simpleStatus resp) >= 400
   pure $ toolResult refused (if refused then problemText bodyLBS else truncated) (AE.decode bodyLBS)
-  where
-    jsonToText = \case
-      AE.String s -> s
-      AE.Null -> ""
-      AE.Bool x -> bool "false" "true" x
-      v -> encodeText v
 
 
 textArg :: Text -> AE.Object -> Maybe Text

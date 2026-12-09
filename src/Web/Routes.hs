@@ -88,7 +88,6 @@ import Servant
 import Servant.HTML.Lucid (HTML)
 import Servant.QueryParam.Server.Record ()
 import Servant.Server.Generic (AsServerT, genericServeTWithContext)
-import Servant.Server.Internal.ServerError (responseServerError)
 import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..), withDemoSlotEff)
 import System.Exit (ExitCode (..))
 import System.Logging qualified as Log
@@ -315,18 +314,17 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1ServerAs actor principal =
   hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
-    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
+    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId request
 
 
-apiV1App :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> Servant.Application
--- MCP tool calls reach handlers through here, not through the auth handler.
-apiV1App run actor principal req reply = maybe (app req reply) (reply . responseServerError . ApiT.refusal) (Auth.principalRefusal principal req)
-  where
-    app =
-      genericServeTWithContext
-        (Handler . ExceptT . run . Error.runErrorNoCallStack @ServerError . Eff.inject)
-        (apiV1ServerAs actor principal)
-        Servant.EmptyContext
+-- | MCP tool calls skip the auth handler, so 'MCP.runTool' applies its refusal to each of them.
+apiV1ToolHost :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> MCP.ToolHost
+apiV1ToolHost run actor principal =
+  MCP.ToolHost (fmap ApiT.refusal . Auth.principalRefusal principal)
+    $ genericServeTWithContext
+      (Handler . ExceptT . run . Error.runErrorNoCallStack @ServerError . Eff.inject)
+      (apiV1ServerAs actor principal)
+      Servant.EmptyContext
 
 
 -- | MCP tool registry — REST tools (from OpenAPI) + composite workflow tools,
@@ -347,7 +345,7 @@ mcpProjectTools =
           Nothing -> pure $ MCP.toolError $ "Unknown tool: " <> name
           Just tool -> withRunInIO \run ->
             run
-              $ Error.runErrorNoCallStack @ServerError (Eff.inject $ MCP.runTool (apiV1App run principal (Authenticated pid)) pid tool $ KM.fromMapText args)
+              $ Error.runErrorNoCallStack @ServerError (Eff.inject $ MCP.runTool (apiV1ToolHost run principal (Authenticated pid)) pid tool $ KM.fromMapText args)
               <&> either (MCP.toolError . MCP.problemText . errBody) id
     }
 
