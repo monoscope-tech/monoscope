@@ -29,8 +29,8 @@ for canary in "$@"; do
     # Workspace prepare refuses a script that leaves tracked files changed.
     echo 'git apply -R .canary-pr.patch'; } > "$work/$canary.sh"
   started=$SECONDS
-  # A second attempt: cold guests failed one node canary in 2 of 3 runs on 2026-12-09 (prepare output is discarded, so
-  # the cause is unknown); the breaks this gate exists for fail every time.
+  # A second attempt: node-next-pnpm once failed cold for a reason prepare's discarded output hid; the breaks this
+  # gate exists for (registry.yarnpkg.com blocked in guests, 2026-12-09) fail every time.
   for attempt in 1 2; do
   if [ -z "$guest" ]; then
     # Each canary gets its own services, as each gets its own VM.
