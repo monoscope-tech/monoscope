@@ -69,7 +69,7 @@
   },
   "overrides": {
     "micromark-extension-math": { "katex": "^0.19.1" },
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "underscore": "^1.13.8"
   }
 }
