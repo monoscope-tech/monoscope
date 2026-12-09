@@ -16,6 +16,7 @@ import Effectful.Error.Static (catchError)
 import Models.Apis.Monitors qualified as MonitorsM
 import Models.Apis.Uptime qualified as UptimeM
 import Models.Projects.Dashboards qualified as DashboardsM
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (hCookie)
 import Network.HTTP.Types qualified as H
@@ -25,14 +26,18 @@ import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.AIThreads qualified as AIThreads
 import Pages.Bots.Discord qualified as Discord
 import Pages.Charts.Charts qualified as Charts
+import Pages.CommandPalette qualified as CommandPalette
 import Pages.Dashboards qualified as Dashboards
+import Pages.Endpoints qualified as ApiCatalog
 import Pages.Home qualified as Home
 import Pages.LogExplorer.Log qualified as Log
+import Pages.LogExplorer.QueryLibrary qualified as QueryLibrary
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
 import Pages.Projects (TBulkActionForm (..))
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
+import Pages.Share qualified as Share
 import Pages.Uptime qualified as Uptime
 import Pkg.Components.Widget qualified as Widget
 import Pkg.Parser.Expr (Expr (And, FreeText), Subject (..), ToQueryText (toQText), pExpr)
@@ -136,6 +141,57 @@ spec = around withTestResources $ describe "Shared demo guest" do
       ]
       `shouldReturn` [403, 403]
     title `shouldReturn` before
+
+  -- membershipOnlyWrites_needTheEditorRole: these writes resolved the project but never the role, so
+  -- every anonymous visitor (one shared guest) rewrote the others' query library, saved views, stars and
+  -- palette recents, a viewer wrote too, and the guest's public cookie wrote to projects it only views.
+  it "membershipOnlyWrites_needTheEditorRole" \tr -> do
+    other <- createTestProject tr "Viewer project"
+    guestId <- (.user.id) . Servant.getResponse . (.trSessAndHeader) <$> asDemoGuest tr
+    dbExec tr [sql|INSERT INTO projects.project_members (project_id, user_id, permission) VALUES (?, ?, 'admin')|] (other, guestId)
+    guest <- asDemoGuest tr
+    let newDash pid = dbOne tr [sql|INSERT INTO projects.dashboards (project_id, created_by, title) VALUES (?, '00000000-0000-0000-0000-000000000001', 'Shared') RETURNING id|] (Only pid)
+        seedQuery pid = dbOne @_ @Text tr [sql|INSERT INTO projects.query_library (project_id, user_id, query_type, query_text, query_ast) VALUES (?, ?, 'saved', gen_random_uuid()::text, '[]') RETURNING id::text|] (pid, guestId)
+        shared pid = dbQuery @_ @(Int, Int, Int, Int, Int, Int) tr [sql|SELECT (SELECT count(*)::int FROM projects.query_library WHERE project_id = ?), (SELECT count(*)::int FROM apis.command_palette_recents WHERE project_id = ?), (SELECT count(*)::int FROM apis.share_events WHERE project_id = ?), (SELECT coalesce(sum(cardinality(saved_views)), 0)::int FROM projects.dashboards WHERE project_id = ?), (SELECT count(starred_since)::int FROM projects.dashboards WHERE project_id = ?), (SELECT coalesce(cardinality(onboarding_steps_completed), 0)::int FROM projects.projects WHERE id = ?)|] (pid, pid, pid, pid, pid, pid)
+        writes who pid did qid =
+          traverse
+            (httpStatus who)
+            [ void $ QueryLibrary.saveQueryH pid (QueryLibrary.SaveQueryForm (Just "status_code == 500") Nothing (Just "Errors"))
+            , void $ QueryLibrary.deleteQueryH pid qid
+            , void $ CommandPalette.commandPaletteRecentPostH pid (CommandPalette.RecentForm "Logs" ("/p/" <> pid.toText <> "/log_explorer") "page")
+            , void $ Dashboards.dashboardViewPostH pid did (Dashboards.DashboardViewForm "Mine" [])
+            , void $ Dashboards.dashboardViewDeleteH pid did "Mine" []
+            , void $ Dashboards.dashboardStarPostH pid did
+            , void $ Share.shareLinkPostH pid UUID.nil frozenTime Nothing
+            , void $ ApiCatalog.apiCatalogBulkActionH pid ApiCatalog.BAArchive Nothing ApiCatalog.HostBulk{itemId = ["api.example.com"]}
+            , void $ Onboarding.dismissChecklistH pid
+            , void $ Onboarding.onboardingStepSkipped pid (Just Onboarding.Info)
+            ]
+        refused = replicate 10 403
+    for_ [(guest, testPid), (guest, other)] \(who, pid) -> do
+      (did, qid) <- (,) <$> newDash pid <*> seedQuery pid
+      before <- shared pid
+      writes who pid did qid `shouldReturn` refused
+      shared pid `shouldReturn` before
+    did <- newDash other
+    qid <- seedQuery other
+    setRole tr other ProjectMembers.PView
+    writes tr other did qid `shouldReturn` refused
+    setRole tr other ProjectMembers.PEdit
+    -- 404: the share guard passed and the event lookup ran.
+    writes tr other did qid `shouldReturn` [200, 200, 200, 200, 200, 200, 404, 200, 200, 200]
+
+  -- commandPaletteRecents_storedXss: the recent's URL was stored verbatim and rendered as an href, so a
+  -- javascript: recent written by the shared demo guest ran in every visitor's session on click.
+  it "commandPaletteRecents_keepOnlySameSitePaths" \tr -> do
+    let recents = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.command_palette_recents WHERE project_id = ?|] (Only testPid)
+        record url = httpStatus tr $ CommandPalette.commandPaletteRecentPostH testPid (CommandPalette.RecentForm "x" url "page")
+    traverse record ["javascript:alert(document.cookie)", "data:text/html,<script>alert(1)</script>", "https://evil.example/p", "//evil.example/p", "/\\evil.example"] `shouldReturn` replicate 5 400
+    recents `shouldReturn` 0
+    record "/p/x/log_explorer" `shouldReturn` 200
+    dbExec tr [sql|INSERT INTO apis.command_palette_recents (project_id, user_id, item_type, label, url) VALUES (?, ?, 'page', 'Planted', 'javascript:alert(1)')|] (testPid, (Servant.getResponse tr.trSessAndHeader).user.id)
+    palette <- renderT . snd <$> testServant tr (CommandPalette.commandPaletteItemsH testPid)
+    (T.isInfixOf "javascript:" palette, T.isInfixOf "/p/x/log_explorer" palette) `shouldBe` (False, True)
 
   it "demoCleanup_removesMonitoringLeftOnTheDemo" \tr -> do
     other <- createTestProject tr "Not the demo"

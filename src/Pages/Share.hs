@@ -13,6 +13,7 @@ import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Hyperscript (__)
 import Models.Apis.ShareEvents qualified as ShareEvents
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
@@ -42,7 +43,7 @@ data ShareView
 
 shareLinkPostH :: Projects.ProjectId -> UUID.UUID -> UTCTime -> Maybe ShareEvents.ShareKind -> ATAuthCtx (RespHeaders ShareLinkPost)
 shareLinkPostH pid eventId createdAt reqTypeM = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   _ <- Telemetry.otelRecordByProjectAndId pid createdAt eventId `whenNothingM` throwError err404
   -- Random on purpose, not genUUID: the test interpreter restarts its static sequence per
   -- effect run, and ShareSpec creates a second link via apiShareLinkCreate — the same

@@ -14,6 +14,7 @@ import Lucid
 import Models.Apis.Endpoints (HostBulkAction (..))
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), checkFreeTierStatus, loadDeps, mkPageCtx, navTabAttrs)
 import Pages.Components (RowAction (..), copyButton_, detailTab_, eventsCountCell_, lastSeenCell_, periodToggle_, rowActions_, sparkline_, tabPanel_)
@@ -593,7 +594,7 @@ apiCatalogBulkActionH pid action currentTabM items = act do
   -- TODO: emit a host-activity log entry per item once the activity feed
   -- accepts non-issue events (mirrors issueBulkActionsPostH's per-item
   -- Issues.logIssueActivity). Keeps archive/unarchive auditable.
-  (sess, _project) <- Projects.sessionAndProject pid
+  (sess, _project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   -- request_type=Incoming/Outgoing scopes the action; absent (e.g. on the
   -- Archived tab) means apply to whichever direction the host carries.
   let outgoingM = directionOf =<< (parseTabM =<< currentTabM)

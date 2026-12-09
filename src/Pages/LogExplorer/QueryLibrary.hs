@@ -9,6 +9,7 @@ module Pages.LogExplorer.QueryLibrary (
 import Data.List qualified as L
 import Data.Vector qualified as V
 import Lucid
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pkg.Components.LogQueryBox (queryLibraryContent_)
 import Pkg.Parser (parseQueryToAST, toQText)
@@ -42,7 +43,7 @@ queryLibraryH pid = do
 
 saveQueryH :: Projects.ProjectId -> SaveQueryForm -> ATAuthCtx (RespHeaders QueryLibraryView)
 saveQueryH pid form = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let uid = sess.persistentSession.userId
       queryAST = fromRight [] $ parseQueryToAST (maybeToMonoid form.query)
   case (,) <$> nonEmptyT form.queryLibId <*> nonEmptyT form.queryTitle of
@@ -54,7 +55,7 @@ saveQueryH pid form = do
 
 deleteQueryH :: Projects.ProjectId -> Text -> ATAuthCtx (RespHeaders QueryLibraryView)
 deleteQueryH pid qId = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let uid = sess.persistentSession.userId
   Projects.queryLibItemDelete pid uid qId
   addSuccessToast "Deleted from Query Library successfully" Nothing

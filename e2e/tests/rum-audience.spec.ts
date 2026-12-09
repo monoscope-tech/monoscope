@@ -1,7 +1,8 @@
 import { test, expect } from "@playwright/test";
-import { DEMO_PROJECT, mirrorToTf, sql } from "./helpers";
+import { DEMO_PROJECT, asDemoAdmin, mirrorToTf, sql } from "./helpers";
 
-test("audience groups filter sessions, search users, and persist dashboard views", async ({ page }) => {
+test("audience groups filter sessions, search users, and persist dashboard views", async ({ page, baseURL }) => {
+  await asDemoAdmin(page, baseURL!); // Saved views are shared state: the anonymous guest may not write them.
   const app = `e2e-rum-audience-${Date.now()}`;
   const segment = `${app} Mobile Safari`;
   const cleanup = () => sql(`DELETE FROM otel_logs_and_spans WHERE project_id='${DEMO_PROJECT}' AND resource___service___name='${app}'; UPDATE projects.dashboards SET saved_views=ARRAY(SELECT v FROM unnest(saved_views) v WHERE v->>'name' <> '${segment}') WHERE project_id='${DEMO_PROJECT}' AND base_template='rum.yaml';`);
@@ -64,7 +65,8 @@ test("audience groups filter sessions, search users, and persist dashboard views
   } finally { cleanup(); }
 });
 
-test("saved views work on custom dashboards across tabs and retain the time range", async ({ page }) => {
+test("saved views work on custom dashboards across tabs and retain the time range", async ({ page, baseURL }) => {
+  await asDemoAdmin(page, baseURL!); // Saved views are shared state: the anonymous guest may not write them.
   const id = crypto.randomUUID();
   const schema = {
     title: "Shared dashboard views", widgets: [],
@@ -116,7 +118,8 @@ test("saved views work on custom dashboards across tabs and retain the time rang
   }
 });
 
-test("overview template scopes filters by tab and shares saved views", async ({ page }) => {
+test("overview template scopes filters by tab and shares saved views", async ({ page, baseURL }) => {
+  await asDemoAdmin(page, baseURL!); // Saved views are shared state: the anonymous guest may not write them.
   const id = crypto.randomUUID();
   sql(`INSERT INTO projects.dashboards (id,project_id,created_by,title,base_template) VALUES ('${id}','${DEMO_PROJECT}','00000000-0000-0000-0000-000000000000','Overview view adoption','_overview.yaml');`);
   try {
