@@ -101,7 +101,7 @@ Starts a fake on a free port in the background and prints `KEY=value` lines, end
   `/userinfo`, JWKS; RS256 tokens. Env: `AUTH0_DOMAIN`, `AUTH0_ISSUER_BASE_URL`, client id/secret.
 - `workos`: `/user_management/authorize`, `/user_management/authenticate` (user + RS256 access token),
   `/sso/jwks/<client>`, `/user_management/users/<id>`. Env: `WORKOS_API_HOSTNAME`/`_PORT`/`_HTTPS`,
-  `WORKOS_API_URL`, keys; SDKs that take the host only in code need it passed there.
+  `WORKOS_API_URL`, `WORKOS_API_ROOT`, `WORKOS_BASE_URL`, keys; SDKs that take the host only in code need it passed there.
 - `stripe`: any `/v1/...`: a list for collection GETs, otherwise an object with a fresh id, the posted
   fields and a plausible status (`payment_intent` succeeded with a `client_secret`, checkout session
   open with a `url`). Env: `STRIPE_API_BASE`, `STRIPE_HOST`/`_PORT`/`_PROTOCOL`, test keys.

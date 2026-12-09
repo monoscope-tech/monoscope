@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { freePort } from '../service.mjs';
-import { serve } from '../stub.mjs';
+import { providers, serve } from '../stub.mjs';
 
 async function stub(name, action) {
   const port = await freePort(), server = await serve(name, port), base = `http://127.0.0.1:${port}`;
@@ -31,6 +31,13 @@ test('workos authenticates the code into a user and a verifiable access token', 
   assert.ok(signedBy(auth.access_token, (await call('/sso/jwks/client_proof')).body.keys[0]));
   assert.equal((await call('/user_management/authorize')).status, 400);
 }));
+
+// Talstack #721: its login redirects to WORKOS_API_ROOT + /user_management/authorize. The stub set every WorkOS
+// variable but that one, so the redirect landed on the app's own 404 and no proof could ever sign in.
+test('workos points every common base-URL variable at the stub', () => {
+  const env = providers.workos.env('http://127.0.0.1:4000');
+  for (const key of ['WORKOS_API_ROOT', 'WORKOS_API_URL', 'WORKOS_BASE_URL']) assert.equal(env[key], 'http://127.0.0.1:4000', key);
+});
 
 test('stripe answers any /v1 call with a plausible object or list', () => stub('stripe', async (call) => {
   const customer = (await call('/v1/customers', { method: 'POST', body: 'email=a@b.c' })).body;
