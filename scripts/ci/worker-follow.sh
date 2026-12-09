@@ -4,6 +4,7 @@
 # CI, `make ship` or a rollback. Pull-based, so CI needs no way into this host. A restart happens only
 # when the worker's own inputs changed (release.sh worker_inputs), and only once no review is running.
 set -euo pipefail
+export HOME=${HOME:-/root} # systemd sets none, and cosign reads the registry login from ~/.docker
 W=ghcr.io/monoscope-tech/monoscope-impact-worker
 say() { echo "worker-follow: $*"; }
 
