@@ -7,6 +7,7 @@ module Models.Projects.ProjectApiKeys (
   encodeApiKeyB64,
   getProjectIdByApiKey,
   resolveApiKey,
+  browserTelemetryKey,
   wellFormedApiKey,
   maxCachedKeys,
   listenKeyInvalidations,
@@ -48,6 +49,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Notification qualified as PG
 import Database.PostgreSQL.Simple.Types (Query (..))
 import Effectful (Eff, IOE, type (:>))
+import Effectful.Exception (trySync)
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as Effectful
 import Effectful.Time (Time)
@@ -157,6 +159,17 @@ getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE
 -- pays one in-memory lookup per request; a failed stamp is logged and never fails the request.
 resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKey use key = HM.lookup key <$> resolveApiKeys use [key]
+
+
+-- | @key@ if it may be served to browsers, else empty. 'Config.telemetryApiKey' is spliced into every
+-- page, signed in or not, so only a live 'ScopeIngest' key qualifies: a full or read key, an unknown
+-- key, or a failed lookup turns browser monitoring off (2026-12: a full key was served on /login).
+browserTelemetryKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => Text -> Eff es Text
+browserTelemetryKey "" = pure ""
+browserTelemetryKey key =
+  trySync (resolveApiKey UsedToIngest key) >>= \case
+    Right (Just (_, ScopeIngest)) -> pure key
+    r -> "" <$ Log.logAttention "TELEMETRY_API_KEY is not an ingest-only key: browser monitoring is off" ("resolved", either show (maybe "unknown key" (show . snd)) r :: Text)
 
 
 -- | 'resolveApiKey' for many keys at once: every cache miss is read in one query, so a batch naming
