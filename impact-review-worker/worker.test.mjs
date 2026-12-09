@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
+import { staleOnError } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -389,4 +390,20 @@ for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel 
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('the egress keeps small text documents and serves them when the upstream fails, never archives', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), hook = staleOnError(dir, 16);
+  const get = (path) => new Request(`https://www.stackage.org/${path}`);
+  const ok = (body, type) => new Response(body, { headers: { 'content-type': type } });
+  const settled = async (n) => { while ((await readdir(dir).catch(() => [])).filter((f) => !f.endsWith('.type')).length < n) await new Promise((r) => setTimeout(r, 5)); };
+  assert.equal(await hook(ok('constraints: a', 'text/plain'), get('cabal.config')), undefined);
+  await settled(1);
+  for (const [path, body, type] of [['big.config', 'x'.repeat(17), 'text/plain'], ['pkg.tar.gz', 'tar', 'application/gzip']]) await hook(ok(body, type), get(path));
+  const stale = await hook(new Response('bad gateway', { status: 502 }), get('cabal.config'));
+  assert.deepEqual([stale.status, stale.headers.get('content-type'), await stale.text()], [200, 'text/plain', 'constraints: a']);
+  for (const path of ['big.config', 'pkg.tar.gz', 'never-fetched']) assert.equal(await hook(new Response('', { status: 503 }), get(path)), undefined);
+  assert.equal(await hook(new Response('', { status: 404 }), get('cabal.config')), undefined);
+  assert.equal(await hook(new Response('x', { status: 502 }), new Request(get('cabal.config'), { method: 'HEAD' })), undefined);
+  await rm(dir, { recursive: true, force: true });
 });

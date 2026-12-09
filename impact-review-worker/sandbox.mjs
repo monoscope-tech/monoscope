@@ -2,6 +2,9 @@
 // SDK bridge only. Haskell selects commands, paths, resources and cache publication;
 // image resolution preserves builds used by pending creation and retained checkpoints.
 import { jsonLines } from './jsonl.mjs';
+import { staleOnError } from './egress.mjs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { DEFAULT_GUEST_TMPFS, RealFSProvider, ReadonlyProvider, VM, VmCheckpoint, createHttpHooks, importImageFromDirectory, resolveImageSelector } from '@earendil-works/gondolin';
@@ -23,6 +26,7 @@ const { httpHooks } = createHttpHooks({
   // The proxy decodes gzip and br for the guest but passes zstd through without its content-encoding
   // header, so a client offering zstd (mise) reads compressed bytes as JSON.
   onRequest: (request) => { const headers = new Headers(request.headers); headers.set('user-agent', 'monoscope-sandbox'); headers.set('accept-encoding', 'gzip, br'); return new Request(request, { headers }); },
+  onResponse: staleOnError(join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'monoscope-egress')),
 });
 let vm;
 const controller = new AbortController();
