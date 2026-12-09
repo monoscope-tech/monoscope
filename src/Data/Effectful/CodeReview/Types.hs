@@ -163,20 +163,29 @@ data ProofFault = Ours | AgentError | PullRequest
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ProofFault
 
 
--- | A proof's owner from each side's check status and whether its environment failed (its setup, or the
--- proof kit's @monoscope-environment-failed@ marker: no browser, app unreachable, login rejected). A side
--- whose environment failed while the other's ran means the pull request broke startup or login: the PR's.
+-- | A proof's owner from each side's check status, whether its environment failed (its setup, or the
+-- proof kit's @monoscope-environment-failed@ marker: no browser, app unreachable, login rejected), and its
+-- output. A side whose environment failed while the other's ran means the pull request broke startup or
+-- login: the PR's. Both sides failing with the same non-empty output cannot show the pull request's effect, so
+-- it is never the PR's: the setup or command is wrong (Talstack #721 rendered the same signed-out page on both).
+-- It is not ours either, which would hide a genuine "the pull request does not fix it" behind a refund.
 --
--- >>> map proofFault [[(Passed, False), (Failed, False)], [(Failed, True), (Failed, True)], [(Passed, False), (Failed, True)]]
+-- >>> map proofFault [[(Passed, False, ""), (Failed, False, "")], [(Failed, True, ""), (Failed, True, "")], [(Passed, False, ""), (Failed, True, "")]]
 -- [PullRequest,Ours,PullRequest]
--- >>> map proofFault [[(OutOfMemory, False), (Passed, False)], [(Invalidated, False), (Passed, False)], [(Blocked, False), (Blocked, False)]]
+-- >>> map proofFault [[(OutOfMemory, False, ""), (Passed, False, "")], [(Invalidated, False, ""), (Passed, False, "")], [(Blocked, False, ""), (Blocked, False, "")]]
 -- [Ours,AgentError,AgentError]
-proofFault :: [(CheckStatus, Bool)] -> ProofFault
+-- >>> map proofFault [[(Failed, False, "page took a wrong turn"), (Failed, False, "page took a wrong turn")], [(Failed, False, "FAIL total"), (Failed, False, "FAIL rounding")], [(Failed, False, ""), (Failed, False, "")]]
+-- [AgentError,PullRequest,PullRequest]
+proofFault :: [(CheckStatus, Bool, Text)] -> ProofFault
 proofFault sides
-  | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst) sides = Ours
-  | any ((`elem` [Blocked, Invalidated]) . fst) sides = AgentError
-  | all snd sides = Ours
+  | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst3) sides = Ours
+  | any ((`elem` [Blocked, Invalidated]) . fst3) sides = AgentError
+  | all snd3 sides = Ours
+  | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput = AgentError
   | otherwise = PullRequest
+  where
+    fst3 (status, _, _) = status
+    snd3 (_, failed, _) = failed
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.

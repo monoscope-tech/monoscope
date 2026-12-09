@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.ImpactReview (reviewPullRequest, prepareReviewWorkspace, prepareBaseWorkspace, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery) where
+module Pkg.ImpactReview (reviewPullRequest, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Monad.Trans.Except (mapExceptT, throwE)
@@ -8,6 +8,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.CaseInsensitive qualified as CI
 import Data.Char (isDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
@@ -21,6 +22,7 @@ import Data.Effectful.CodeReview.Types (Evidence (..), EvidenceKind (..), Knowle
 import Data.Effectful.GitPublication qualified as Publication
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as LLM
+import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.Wreq qualified as HTTP
 import Data.List (partition)
 import Data.List.Extra (nubOrd)
@@ -46,6 +48,7 @@ import Effectful.Timeout qualified as Timeout
 import GHC.Clock (getMonotonicTime)
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
+import Lucid (a_, href_, p_, toHtml)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogQueries (selectLogTable)
@@ -58,13 +61,14 @@ import Models.Projects.ImpactReviews qualified as Reviews
 import Models.Projects.IssueFixes qualified as Fixes
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
-import Models.Projects.Projects qualified as Projects (AIUsageSource (..))
+import Models.Projects.Projects qualified as Projects (AIUsageSource (..), User (..), usersByProjectId)
 import OpenAI.V1.Chat.Completions qualified as OpenAI
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), rawSql)
+import Pkg.EmailTemplates qualified as ET
 import Pkg.Git qualified as Git
 import Pkg.LiveTail (capRowValue)
 import Pkg.Metrics qualified as Metrics
@@ -168,7 +172,7 @@ honestAssessments claims
 -- | Blocked: the VM could not run the check (a service, credential or build it needs); Skipped: left
 -- untested on purpose. Neither cites a recording.
 data ClaimStatus = Matches | Differs | Blocked | Skipped | Unverified
-  deriving stock (Eq, Generic, Ord, Read, Show)
+  deriving stock (Bounded, Enum, Eq, Generic, Ord, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" ClaimStatus
 
 
@@ -548,6 +552,21 @@ prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> prepareRevis
   maybe ((.base.revision) <$> (either throwError pure =<< Git.getPullRequest conn (Git.RepoRef run.owner run.repo run.revision) run.number)) pure run.base
 
 
+-- | A new proof worker build re-checks every repository's learned setup before that repository's next pull
+-- request does: the Dec 2026 worker image broke Talstack's setup, and its customers' reviews found out first.
+-- A setup run per repository, from its latest finished review, with its own budget; one that fails logs
+-- "Proof setup run failed" and the setup falls back to its last known good.
+revalidateProofSetups :: Text -> ATBackgroundCtx ()
+revalidateProofSetups worker = do
+  stale <- Reviews.setupsToRecheck worker
+  for_ stale \repository@(pid, owner, repo) -> do
+    latest <- find (\r -> (r.owner, r.repo, r.state) == (owner, repo, Reviews.Completed) && not (Reviews.setupOnly r)) <$> Reviews.latestRuns pid
+    maybe (Log.logInfo "No finished review to re-check the proof setup from" repository) (Reviews.queueSetupRun True) latest
+    -- Marked only once queued, so a job that fails partway re-checks the rest when it is retried.
+    Reviews.markRechecked worker repository
+  Log.logInfo "Proof setups queued for re-check under a new worker build" (worker, length stale)
+
+
 -- | The merge commit a merged pull request left on its base branch, built before the next pull request
 -- reviewed against it asks for it, so that review starts warm instead of waiting for the build.
 prepareBaseWorkspace :: Projects.ProjectId -> Text -> Text -> Text -> ATBackgroundCtx ()
@@ -849,6 +868,10 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   result <- analyse lease execution context conn mapped pr files
                   requireActive lease execution
                   Issues.saveRunResult context "Proof setup" (renderReview cfg.hostUrl run MonoscopeView result)
+                  -- A setup run is the repair and the re-check after a new worker build; ending without a working setup is ours to fix.
+                  whenJustM (Reviews.proofRecipe run) \recipe ->
+                    when (isJust recipe.failure || recipe.stage < 3)
+                      $ Log.logAttention "Proof setup run failed: the repository has no working proof setup" (run.owner, run.repo, run.id, recipe.stage)
                   Reviews.markSetupTried lease >> Reviews.finishRun lease Nothing
                 else do
                   result <- case run.result of
@@ -945,8 +968,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                         requireActive lease execution
                         -- A setup becomes browser-ready only once a second model confirms it starts the repository's own app.
                         learned <- Reviews.proofRecipe run
+                        worker <- (.config.gitHash) <$> ask @AuthContext
                         let browserReady = any ((== Just Agent.BrowserReady) . fmap (.stage) . (.setup)) sides
-                            keep = Reviews.saveProofs lease attemptId (not forked) script fault sides
+                            keep = Reviews.saveProofs lease attemptId (not forked) worker script fault sides
                         stored <- case script.setup of
                           Just setup
                             | browserReady
@@ -1081,10 +1105,37 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
 
     publish :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> Git.GitConn -> Git.RepoRef -> Git.PullRequest -> ReviewResult -> ReviewCtx ()
     publish lease@(Reviews.leasedRun -> run) execution context conn ref pr result = do
-      -- The run still completes, so without this a repository whose proof environment broke looks green (Talstack, 2026-12-08).
-      whenJust (result.claims >>= nonEmpty) \claims ->
-        when (all ((== Blocked) . (.status)) claims)
-          $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
+      -- A finished run looks green even when its proof environment broke (Talstack, 2026-12-08), so every review
+      -- reports its claims: a count per status feeds the proof-health dashboard, the line names the repository.
+      let claims = fold result.claims
+          tally status = length $ filter ((== status) . (.status)) claims
+          proven = tally Matches + tally Differs
+      for_ (universe @ClaimStatus) \status -> when (tally status > 0) $ Metrics.count Metrics.reviewClaims (tally status) [("status", OA.toAttribute $ T.toLower $ show @Text status), ("project_id", OA.toAttribute run.projectId.toText)]
+      recipe <- Reviews.proofRecipe run
+      Log.logInfo "Impact review finished"
+        $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe)]
+      when (not (null claims) && tally Blocked == length claims)
+        $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
+      -- A repository that proved something and has now had its claims blocked twice in a row regressed: flagged once,
+      -- at the change, and its members are told where its proof environment is, in case the fix is a key or seed
+      -- account. Reviews whose claims were only skipped or unverified (nothing to prove) are not a regression.
+      when (proven == 0 && tally Blocked > 0) $ Reviews.claimOutcomesBefore run >>= \case
+        [(0, blockedBefore), (provenEarlier, _)]
+          | blockedBefore > 0
+          , provenEarlier > 0 -> do
+              Log.logAttention "Impact review proofs regressed: the repository proved nothing in two reviews after proving" (run.owner, run.repo, run.id)
+              cfg <- (.config) <$> ask @AuthContext
+              let subject = "Monoscope proofs stopped working for " <> run.owner <> "/" <> run.repo
+                  settings = hostPath cfg.hostUrl (urls.codeMappingsSettings run.projectId Nothing)
+                  body = ET.renderEmail subject do
+                    p_ $ toHtml $ "The last two impact reviews of " <> run.owner <> "/" <> run.repo <> " could not record a proof, so their pull requests got no recording. The pull requests are not at fault; Monoscope has been alerted and repairs the setup on its own."
+                    p_ do
+                      "If the app needs test-mode keys or a seed account to start, add them in its "
+                      a_ [href_ settings] "proof environment"
+                      "."
+              users <- Projects.usersByProjectId run.projectId
+              for_ users \user -> tryAny $ Notify.sendNotification $ Notify.emailNotification (CI.original user.email) subject body
+        _ -> pass
       AI.authorizeRunOperation context Catalog.ExternalPublication >>= \case
         Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> Reviews.finishRun lease Nothing
         Left denial -> throwError $ ReviewStopped $ AI.toolDenialMessage denial
@@ -1368,7 +1419,7 @@ renderReview host run audience result =
   T.intercalate "\n\n"
     $ proofSection (fold result.claims)
     <> map issueText (fold result.issues)
-    <> [callout "NOTE" ["**Monoscope could not run " <> show blocked <> " of " <> show (length $ fold result.claims) <> " checks** in this repository's proof environment, so they say nothing about this pull request. [Proof environment](" <> settings <> ")"] | blocked > 0]
+    <> [callout "NOTE" ["**Monoscope could not run " <> show blocked <> " of " <> show (length $ fold result.claims) <> " checks** in this repository's proof environment, so they say nothing about this pull request. That is Monoscope's to fix, not this pull request's, and it repairs the setup on its own; if the app needs test keys or a seed account, add them in its [proof environment](" <> settings <> ")"] | blocked > 0]
     <> [(if null (fold result.claims) then "### " else "#### ") <> maybe ("Monoscope production impact · " <> label result.verdict) (riskHeading . mergeRisk) assessments]
     <> [plain s | Just s <- [result.summary]]
     <> ["**No proof needed** · " <> plain reason | Just reason <- [result.noProofNeeded]]

@@ -339,6 +339,7 @@ extra-source-files:
     static/migrations/0331_cohorts.sql
     static/migrations/0333_ai_caps_and_review_trust.sql
     static/migrations/0334_recheck_learned_proof_setups.sql
+    static/migrations/0335_proof_recipe_last_known_good.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

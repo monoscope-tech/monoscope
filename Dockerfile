@@ -154,6 +154,7 @@ COPY impact-review-worker/package.json impact-review-worker/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY impact-review-worker/pi-host.mjs impact-review-worker/jsonl.mjs impact-review-worker/review.mjs impact-review-worker/workspace.mjs impact-review-worker/sandbox.mjs impact-review-worker/prepare.sh ./
 COPY impact-review-worker/skills ./skills
+COPY impact-review-worker/canaries ./canaries
 RUN node --input-type=module -e "await import('./review.mjs'); await import('./pi-host.mjs')" && \
     node --check pi-host.mjs && node --check sandbox.mjs && \
     test -f skills/superpowers/systematic-debugging/SKILL.md && \

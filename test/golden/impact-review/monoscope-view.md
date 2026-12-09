@@ -22,7 +22,7 @@ The second retry sent a new key, so the provider saw two charges.
 
 > **Gives up after three timeouts** — It retried a fourth time before giving up.
 
-> **Monoscope could not run 1 of 6 checks** in this repository's proof environment, so they say nothing about this pull request. [Proof environment](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
+> **Monoscope could not run 1 of 6 checks** in this repository's proof environment, so they say nothing about this pull request. That is Monoscope's to fix, not this pull request's, and it repairs the setup on its own; if the app needs test keys or a seed account, add them in its [proof environment](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
 
 #### 🟡 Merge risk: medium
 

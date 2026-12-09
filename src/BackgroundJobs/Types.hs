@@ -71,6 +71,8 @@ data BgJobs
   | PrepareReviewWorkspace (UUIDId "pr_review")
   | -- | A merged pull request's merge commit, built before the next pull request is reviewed against it.
     PrepareBaseWorkspace Projects.ProjectId Text Text Text
+  | -- | A proof worker build that just started: every learned setup another build verified is re-checked under it.
+    RevalidateProofSetups Text
   | FixIssue Projects.ProjectId (UUIDId "issue_fix")
   | AutofixIssues Projects.ProjectId
   | PublishFix Projects.ProjectId (UUIDId "issue_fix")

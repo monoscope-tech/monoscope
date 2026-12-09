@@ -45,7 +45,7 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
   if [ ! -f cabal.project.local ] && git -c safe.directory='*' check-ignore -q cabal.project.local; then
     printf 'tests: True\noptimization: False\nwrite-ghc-environment-files: never\njobs: 2\nsemaphore: False\n' > cabal.project.local && flags=()
   fi
-  try cabal update && try cabal build all "${flags[@]}"
+  try cabal update && try cabal build all ${flags[@]+"${flags[@]}"}
 elif [ -f stack.yaml ] && has stack; then try stack build --test --no-run-tests --fast
 fi
 
