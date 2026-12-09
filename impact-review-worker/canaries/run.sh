@@ -24,7 +24,7 @@ for canary in "$@"; do
   # starts a stale build shows the base's heading and fails.
   heading() { printf "cat > /tmp/canary-heading.mjs <<'JS'\nexport default async ({ page, check }) => { check('heading reads %s', (await page.locator('h1').textContent()).trim() === '%s'); };\nJS\nproof-browser run /tmp/canary-heading.mjs --as admin\n" "$1" "$1"; }
   { echo '('; cat "$here/../prepare.sh"; echo ')'; echo '('; cat "$here/lib.sh" "$here/$canary/setup.sh"; echo 'proof-browser smoke'; heading Orders; echo ') || exit 1'
-    echo 'git apply .canary-pr.patch'; echo 'export PORT=$(( ${PORT:-3000} + 1 ))'
+    echo 'git apply .canary-pr.patch'; echo 'export PORT=$(( ${PORT:-3000} + 5 ))'
     echo '('; cat "$here/lib.sh" "$here/$canary/setup.sh"; echo 'proof-browser smoke'; heading 'Recent orders'; echo ') || exit 1'; } > "$work/$canary.sh"
   started=$SECONDS
   if [ -z "$guest" ]; then

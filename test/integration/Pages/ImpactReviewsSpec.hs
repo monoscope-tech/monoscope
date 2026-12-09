@@ -3514,6 +3514,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (fmap (\r -> (r.setup, r.stage, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)) `shouldReturn` Just ("browser app", 3, Nothing)
     runQueryEffect tr (Reviews.setupsToRecheck "test-worker") `shouldReturn` []
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
+    runQueryEffect tr $ Reviews.markRechecked "next-worker" (testPid, middle.owner, middle.repo)
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` []
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.

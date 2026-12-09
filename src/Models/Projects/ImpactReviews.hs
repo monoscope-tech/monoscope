@@ -80,8 +80,9 @@ module Models.Projects.ImpactReviews (
   ProofRecipe (..),
   SetupReuse (..),
   proofRecipe,
-  provenBefore,
+  claimOutcomesBefore,
   setupsToRecheck,
+  markRechecked,
   recordSetupFailure,
   PriorReview (..),
   priorReview,
@@ -1026,23 +1027,27 @@ priorReview run =
     ORDER BY p.created_at DESC LIMIT 1|]
 
 
--- | Repositories whose setup reached logins or the browser under a worker build other than @worker@, each
--- returned once per build: they are stamped as re-checked as they are taken.
+-- | Repositories whose setup reached logins or the browser under a worker build other than @worker@ and that
+-- this build has not queued a re-check for yet; 'markRechecked' records one once its setup run is queued.
 setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
 setupsToRecheck worker =
   Hasql.interp
-    [HI.sql|UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker}
-      WHERE stage >= 3 AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}
-      RETURNING project_id, owner, repo|]
+    [HI.sql|SELECT project_id, owner, repo FROM projects.pr_review_proof_recipes
+      WHERE stage >= 3 AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}|]
 
 
--- | Proven claims (matches and differs) in this repository's two latest earlier finished reviews that made
--- claims, newest first. A repository that proved something and then nothing twice has regressed.
-provenBefore :: DB es => ReviewRun -> Eff es [Int64]
-provenBefore run =
-  map HI.getOneColumn
-    <$> Hasql.interp
-      [HI.sql|SELECT (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' IN ('matches', 'differs'))
+markRechecked :: DB es => Text -> (ProjectId, Text, Text) -> Eff es ()
+markRechecked worker (pid, owner, repo) =
+  Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker} WHERE project_id = #{pid} AND owner = #{owner} AND repo = #{repo}|]
+
+
+-- | (proven, blocked) claims in this repository's two latest earlier finished reviews that made claims, newest
+-- first: proven is matches and differs, blocked is claims Monoscope's proof environment could not run.
+claimOutcomesBefore :: DB es => ReviewRun -> Eff es [(Int64, Int64)]
+claimOutcomesBefore run =
+  Hasql.interp
+    [HI.sql|SELECT (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' IN ('matches', 'differs')),
+        (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' = 'blocked')
         FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
         WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.id <> #{run.id} AND r.state = #{Completed}
           AND r.request->>'command' IS DISTINCT FROM 'setup' AND jsonb_typeof(r.result->'claims') = 'array' AND jsonb_array_length(r.result->'claims') > 0

@@ -559,9 +559,11 @@ prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> prepareRevis
 revalidateProofSetups :: Text -> ATBackgroundCtx ()
 revalidateProofSetups worker = do
   stale <- Reviews.setupsToRecheck worker
-  for_ stale \(pid, owner, repo) -> do
+  for_ stale \repository@(pid, owner, repo) -> do
     latest <- find (\r -> (r.owner, r.repo, r.state) == (owner, repo, Reviews.Completed) && not (Reviews.setupOnly r)) <$> Reviews.latestRuns pid
-    maybe (Log.logInfo "No finished review to re-check the proof setup from" (pid, owner, repo)) (Reviews.queueSetupRun True) latest
+    maybe (Log.logInfo "No finished review to re-check the proof setup from" repository) (Reviews.queueSetupRun True) latest
+    -- Marked only once queued, so a job that fails partway re-checks the rest when it is retried.
+    Reviews.markRechecked worker repository
   Log.logInfo "Proof setups queued for re-check under a new worker build" (worker, length stale)
 
 
@@ -1114,22 +1116,25 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe)]
       when (not (null claims) && tally Blocked == length claims)
         $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
-      -- A repository that proved something and has now proved nothing twice in a row regressed: flagged once, at the
-      -- change, and its members are told where its proof environment is, in case the fix is a key or seed account.
-      when (not (null claims) && proven == 0) $ Reviews.provenBefore run >>= \case
-        [0, before] | before > 0 -> do
-          Log.logAttention "Impact review proofs regressed: the repository proved nothing in two reviews after proving" (run.owner, run.repo, run.id)
-          cfg <- (.config) <$> ask @AuthContext
-          let subject = "Monoscope proofs stopped working for " <> run.owner <> "/" <> run.repo
-              settings = hostPath cfg.hostUrl (urls.codeMappingsSettings run.projectId Nothing)
-              body = ET.renderEmail subject do
-                p_ $ toHtml $ "The last two impact reviews of " <> run.owner <> "/" <> run.repo <> " could not record a proof, so their pull requests got no recording. The pull requests are not at fault; Monoscope has been alerted and repairs the setup on its own."
-                p_ do
-                  "If the app needs test-mode keys or a seed account to start, add them in its "
-                  a_ [href_ settings] "proof environment"
-                  "."
-          users <- Projects.usersByProjectId run.projectId
-          for_ users \user -> tryAny $ Notify.sendNotification $ Notify.emailNotification (CI.original user.email) subject body
+      -- A repository that proved something and has now had its claims blocked twice in a row regressed: flagged once,
+      -- at the change, and its members are told where its proof environment is, in case the fix is a key or seed
+      -- account. Reviews whose claims were only skipped or unverified (nothing to prove) are not a regression.
+      when (proven == 0 && tally Blocked > 0) $ Reviews.claimOutcomesBefore run >>= \case
+        [(0, blockedBefore), (provenEarlier, _)]
+          | blockedBefore > 0
+          , provenEarlier > 0 -> do
+              Log.logAttention "Impact review proofs regressed: the repository proved nothing in two reviews after proving" (run.owner, run.repo, run.id)
+              cfg <- (.config) <$> ask @AuthContext
+              let subject = "Monoscope proofs stopped working for " <> run.owner <> "/" <> run.repo
+                  settings = hostPath cfg.hostUrl (urls.codeMappingsSettings run.projectId Nothing)
+                  body = ET.renderEmail subject do
+                    p_ $ toHtml $ "The last two impact reviews of " <> run.owner <> "/" <> run.repo <> " could not record a proof, so their pull requests got no recording. The pull requests are not at fault; Monoscope has been alerted and repairs the setup on its own."
+                    p_ do
+                      "If the app needs test-mode keys or a seed account to start, add them in its "
+                      a_ [href_ settings] "proof environment"
+                      "."
+              users <- Projects.usersByProjectId run.projectId
+              for_ users \user -> tryAny $ Notify.sendNotification $ Notify.emailNotification (CI.original user.email) subject body
         _ -> pass
       AI.authorizeRunOperation context Catalog.ExternalPublication >>= \case
         Left (AI.AuthorityDenied Issues.ActionGrantRequired) -> Reviews.finishRun lease Nothing

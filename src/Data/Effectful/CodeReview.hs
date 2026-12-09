@@ -756,8 +756,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   , "advice" AE..= contrast
                                   , "note" AE..= case fault of
                                       PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
-                                      AgentError -> "The setup or command was wrong on a side (see its status); fix it and record again."
-                                      Ours -> "Monoscope's environment could not run this, or both sides failed the same way (see setup, exit codes and output), so the recording cannot show the pull request's effect and the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
+                                      AgentError -> "The setup or command was wrong on a side, or both sides failed the same way (see status and output), so this recording cannot show the pull request's effect; fix it and record again, or report the claim unverified."
+                                      Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
                                   ]
                               )
 
