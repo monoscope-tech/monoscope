@@ -1050,7 +1050,7 @@ claimOutcomesBefore run =
         (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' = 'blocked')
         FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
         WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.id <> #{run.id} AND r.state = #{Completed}
-          AND r.request->>'command' IS DISTINCT FROM 'setup' AND jsonb_typeof(r.result->'claims') = 'array' AND jsonb_array_length(r.result->'claims') > 0
+          AND r.request->>'command' IS DISTINCT FROM 'setup' AND r.result->'claims' @> '[{}]'
         ORDER BY r.finished_at DESC NULLS LAST LIMIT 2|]
 
 
