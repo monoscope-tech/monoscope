@@ -74,6 +74,7 @@ module Models.Telemetry.Telemetry (
   writeBatchIdentity,
   PoisonMsg,
   deadIdentityReason,
+  deadIdentityReasonFor,
   BulkInsertResult (..),
   SilentUnderPersistError (..),
   unaccountedRows,
@@ -1600,6 +1601,15 @@ type PoisonMsg =
 -- (counted and logged) instead of parking once the retry tiers are exhausted.
 deadIdentityReason :: Text
 deadIdentityReason = "unknown api key"
+
+
+-- | The reason for a payload whose @keys@ are all dead. Each key is cut to a prefix: the reason
+-- rides in Kafka headers and logs, and a dead key may be a live one mistyped.
+--
+-- >>> deadIdentityReasonFor ["xqBPL8UdPn4znIIa0qZs", "k1"]
+-- "unknown api key: xqBPL8Ud\8230, k1\8230"
+deadIdentityReasonFor :: [Text] -> Text
+deadIdentityReasonFor keys = deadIdentityReason <> ": " <> T.intercalate ", " [T.take 8 k <> "…" | k <- keys]
 
 
 -- | Rows inserted by a single-side ('bulkInsertOtelLogsAndSpans') bulk write.

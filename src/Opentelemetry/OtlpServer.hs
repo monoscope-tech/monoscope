@@ -502,7 +502,7 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
           [ (ackId, raw, reason)
           | (ackId, raw, keys, allowed, _) <- unresolved
           , let reason
-                  | null allowed && not (V.null keys) && all (`HS.member` dead) keys = Telemetry.deadIdentityReason <> ": " <> T.intercalate ", " (V.toList keys)
+                  | null allowed && not (V.null keys) && all (`HS.member` dead) keys = Telemetry.deadIdentityReasonFor (V.toList keys)
                   | otherwise = "unresolved project: payload carried telemetry but did not resolve or convert"
           ]
         !dropAckIds = HS.fromList [ackId | (ackId, _, _) <- dropPoison]
@@ -512,10 +512,12 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         poison = decodePoison <> invalidPoison <> dropPoison
 
     forM_ (decodePoison <> invalidPoison) \(_, raw, err) -> recordProtoError label (toString err) raw
-    unless (null dropPoison)
-      $ Log.logAttention
-        "processList: unresolved or zero-row payload — routing to DLQ instead of acking"
-        (AE.object ["label" AE..= label, "dropped_messages" AE..= length dropPoison, "ack_ids" AE..= [a | (a, _, _) <- dropPoison], "reasons" AE..= ordNub [r | (_, _, r) <- dropPoison]])
+    -- A dead key is a sender's problem, not ours: it is counted where Pkg.Queue drops it, and at
+    -- attention it raised one issue per retry pass (~2/s from one stale sender on 2026-12-10).
+    let (deadPoison, unresolvedPoison) = L.partition (\(_, _, r) -> Telemetry.deadIdentityReason `T.isPrefixOf` r) dropPoison
+        dlqLog ps = AE.object ["label" AE..= label, "dropped_messages" AE..= length ps, "ack_ids" AE..= [a | (a, _, _) <- ps], "reasons" AE..= ordNub [r | (_, _, r) <- ps]]
+    unless (null unresolvedPoison) $ Log.logAttention "processList: unresolved or zero-row payload — routing to DLQ instead of acking" (dlqLog unresolvedPoison)
+    unless (null deadPoison) $ Log.logInfo "processList: dead api key payload routed to the DLQ" (dlqLog deadPoison)
 
     if allEmpty
       then pure (Right (writeAckIds, poison))
