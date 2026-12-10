@@ -959,7 +959,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
         Nothing -> (envConfig0, False)
       -- Bot and billing ingress verify signatures made with the test keys (signSlackBody, signDiscordPayload, BillingSpec).
       -- Tests never use a Kafka broker, whatever KAFKA_BROKERS the local .env sets.
-      envConfig = envConfig1{environment = Dev, kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
+      envConfig = envConfig1{environment = Dev, kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, slackOpsWebhookUrl = "https://hooks.slack.test/ops", discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
   extractionWorker <- ExtractionWorker.initWorkerState envConfig.extractionWorkerShards envConfig.extractionQueueCapacity
   atomically $ writeTVar extractionWorker.lifecycle ExtractionWorker.Accepting
   traceSessionCache <- QueryCache.newTraceSessionCache

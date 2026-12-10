@@ -35,7 +35,7 @@ import System.Tracing (MessagingOp (Send), MessagingSystem (OddJobs), messagingA
 data BgJobs
   = InviteUserToProject Projects.UserId Projects.ProjectId Text Text
   | CreatedProjectSuccessfully Projects.UserId Projects.ProjectId Text Text
-  | SendDiscordData Projects.UserId Projects.ProjectId Text [Text] Text
+  | AnnounceNewProject Projects.UserId Projects.ProjectId Text [Text] Text
   | SyncProjectContacts Projects.ProjectId
   | NewAnomaly
       { projectId :: Projects.ProjectId

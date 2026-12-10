@@ -48,7 +48,6 @@ Configure Discord notifications:
 DISCORD_CLIENT_ID=your-client-id
 DISCORD_CLIENT_SECRET=your-secret
 DISCORD_BOT_TOKEN=your-bot-token
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
 ## How Anomaly Detection Works

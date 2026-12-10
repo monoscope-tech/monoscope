@@ -95,6 +95,7 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `SLACK_CLIENT_SECRET` | Slack app client secret |
 | `SLACK_REDIRECT_URI` | Slack OAuth redirect URI |
 | `SLACK_BOT_TOKEN` | Slack bot token |
+| `SLACK_OPS_WEBHOOK_URL` | Incoming webhook for the operator's internal channel (signups, daily admin digest, usage audit, pipeline alerts) |
 
 #### Discord Integration
 | Variable | Description |
@@ -103,7 +104,6 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `DISCORD_CLIENT_SECRET` | Discord app client secret |
 | `DISCORD_REDIRECT_URI` | Discord OAuth redirect URI |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DISCORD_WEBHOOK_URL` | Discord webhook URL |
 
 ### AI & LLM Configuration
 

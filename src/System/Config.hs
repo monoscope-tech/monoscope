@@ -145,7 +145,8 @@ data EnvConfig = EnvConfig
   , discordClientSecret :: Text
   , discordBotToken :: Text
   , discordPublicKey :: Text
-  , discordWebhookUrl :: Text
+  , slackOpsWebhookUrl :: Text
+  -- ^ Incoming webhook for the team's internal ops channel: signups, daily admin digest, usage audit, pipeline alerts.
   , githubAppId :: Text
   , githubAppPrivateKey :: Text
   , githubAppWebhookSecret :: Text

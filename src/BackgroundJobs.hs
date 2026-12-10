@@ -159,9 +159,12 @@ import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, f
 import Web.Links
 
 
-sendMessageToDiscord :: Config.AuthContext -> Text -> ATBackgroundCtx ()
-sendMessageToDiscord ctx msg =
-  void $ W.postWith (W.defaults & W.header "Content-Type" .~ ["application/json"]) (toString ctx.config.discordWebhookUrl) (AE.object ["content" AE..= msg])
+-- | Post to the team's internal ops Slack channel. A @markdown@ block renders the standard markdown
+-- (@**bold**@, @[t](url)@, fences) these messages are written in.
+sendOpsMessage :: Config.AuthContext -> Text -> ATBackgroundCtx ()
+sendOpsMessage ctx msg
+  | T.null ctx.config.slackOpsWebhookUrl = Log.logAttention "SLACK_OPS_WEBHOOK_URL is unset; ops message dropped" ("chars" :: Text, T.length msg)
+  | otherwise = Notify.sendNotification $ Notify.slackWebhookNotification ctx.config.slackOpsWebhookUrl "" [aesonQQ|{"text": #{msg}, "blocks": [{"type": "markdown", "text": #{msg}}]}|] Nothing
 
 
 -- | Get the constructor name of a BgJobs value
@@ -272,7 +275,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       pids <- filter (/= Projects.demoProjectId) <$> Integrations.slackConnectBacklog now
       -- conversations.create and inviteShared are Tier 2 (~20/min); a project costs a few calls.
       for_ (zip [0 ..] pids) \(i, pid) -> enqueueAt authCtx (addUTCTime (fromIntegral @Int $ i * 15) now) [SlackConnectSync pid True]
-    SendDiscordData userId projectId fullName stack foundUsFrom -> sendDiscordData authCtx userId projectId fullName stack foundUsFrom
+    AnnounceNewProject userId projectId fullName stack foundUsFrom -> announceNewProject authCtx userId projectId fullName stack foundUsFrom
     SyncProjectContacts pid -> whenJustM (Projects.projectById pid) \project ->
       unless (T.null authCtx.config.convertkitApiKey) $ do
         users <- Projects.usersByProjectId pid
@@ -628,7 +631,7 @@ deliverReport authCtx routine templateKey (from, to) digest = do
       void $ fanOutToTeam team Fanout{slack = InlineSlack, threads = Nothing, email} (RoutineReportAlert digest.headline period items reportUrl) pid project.title reportUrl
 
 
--- | Post the daily internal admin digest (usage, new projects, issues, alerts, job health) to Discord.
+-- | Post the daily internal admin digest (usage, new projects, issues, alerts, job health) to ops Slack.
 runMonoscopeAdminDaily :: Config.AuthContext -> ATBackgroundCtx ()
 runMonoscopeAdminDaily authCtx = do
   -- GC orphaned schema_template rows (no catalog refs, idle 7d)
@@ -637,8 +640,8 @@ runMonoscopeAdminDaily authCtx = do
   now <- Time.currentTime
   let since = addUTCTime (-86400) now
       dateStr = toText $ formatTime defaultTimeLocale "%Y-%m-%d" now
-      send = sendMessageToDiscord authCtx
-      -- Pack lines into ~1800-char Discord messages; always consumes at
+      send = sendOpsMessage authCtx
+      -- Pack lines into ~1800-char Slack messages; always consumes at
       -- least one line so an over-long line can't stall the unfold.
       chunkLines = unfoldr \case
         [] -> Nothing
@@ -806,15 +809,15 @@ runMonoscopeAdminDaily authCtx = do
   -- Section 9: Project links
   let linkRow (p, _, _, _) = "- [" <> p.title <> "](" <> projectUrl authCtx p.id <> ")"
   forM_ (chunkLines $ map linkRow sorted) send
-  Log.logInfo "Sent daily admin summary to Discord" ("project_count", length sorted)
+  Log.logInfo "Sent daily admin summary to ops Slack" ("project_count", length sorted)
 
 
--- | Compare reported vs ingested usage over the last 24h for paying projects and report drift to Discord.
+-- | Compare reported vs ingested usage over the last 24h for paying projects and report drift to ops Slack.
 runUsageAuditReport :: Config.AuthContext -> ATBackgroundCtx ()
 runUsageAuditReport authCtx = do
   now <- Time.currentTime
   let since = addUTCTime (-86400) now
-      send = sendMessageToDiscord authCtx
+      send = sendOpsMessage authCtx
   -- Paying projects only; cross-check reported (apis.daily_usage) vs ingested over last 24h.
   -- Ingested is read back from TimeFusion: Postgres's telemetry tables stopped receiving rows
   -- when writes went TF-only, so counting there flagged every paid project as 100% drift.
@@ -1125,9 +1128,9 @@ runDailyJobScheduling authCtx =
         whenJustM (Projects.projectById p) $ Issues.provisionReportRoutines >=> traverse_ \routine -> enqueueAIRoutine authCtx routine.id routine.scheduledAt
 
 
--- | Announce a newly created project to the team Discord channel, once per project member.
-sendDiscordData :: Config.AuthContext -> Projects.UserId -> Projects.ProjectId -> Text -> [Text] -> Text -> ATBackgroundCtx ()
-sendDiscordData authCtx userId projectId fullName stack foundUsFrom = whenJustM (Projects.projectById projectId) \project -> do
+-- | Announce a newly created project to the team's ops Slack channel, once per project member.
+announceNewProject :: Config.AuthContext -> Projects.UserId -> Projects.ProjectId -> Text -> [Text] -> Text -> ATBackgroundCtx ()
+announceNewProject authCtx userId projectId fullName stack foundUsFrom = whenJustM (Projects.projectById projectId) \project -> do
   users <- Projects.usersByProjectId projectId
   let stackString = T.intercalate ", " stack
   forM_ users \user -> do
@@ -1145,7 +1148,7 @@ sendDiscordData authCtx userId projectId fullName stack foundUsFrom = whenJustM 
   - **Stack**: {stackString}
   - **Found us from**: {foundUsFrom}
   |]
-    sendMessageToDiscord authCtx msg
+    sendOpsMessage authCtx msg
 
 
 -- | Run a step; if it throws, log the failure with the given label and continue.
@@ -1165,7 +1168,7 @@ tryStepIO logger ctx label action =
 
 -- | Hourly external watchdog (see the 'InfraHealthCheck' constructor). Runs two
 -- isolated checks — TimescaleDB↔TimeFusion count parity and Kafka pipeline
--- health — and posts a single consolidated Discord alert if either flags a
+-- health — and posts a single consolidated ops Slack alert if either flags a
 -- problem. Never throws: each check's failure becomes alert text, so a broker
 -- blip or TF outage surfaces rather than crashing the job.
 -- Bounded: the parity check runs up to 30 sequential TimeFusion aggregates, and
@@ -1197,7 +1200,7 @@ infraHealthCheck authCtx = do
     then Log.logInfo "InfraHealthCheck OK" (AE.object ["window" AE..= window, "info" AE..= info])
     else do
       Log.logAttention "InfraHealthCheck ALERT" (AE.object ["window" AE..= window, "alerts" AE..= alerts])
-      sendMessageToDiscord
+      sendOpsMessage
         authCtx
         ("**🚨 monoscope pipeline alert** (" <> window <> ")\n" <> unlines alerts <> bool ("```\n" <> unlines info <> "```") "" (null info))
 
