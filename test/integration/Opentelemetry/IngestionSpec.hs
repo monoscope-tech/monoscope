@@ -435,6 +435,10 @@ spec = do
       processMetrics [("overflow-ack", encodeMessage overflow)] metricsCeType >>= \case
         Right (acks, poison) -> (acks, map (\(ack, _, reason) -> (ack, reason)) poison) `shouldBe` ([], [("overflow-ack", "OTLP metric count exceeds BIGINT maximum")])
         Left failure -> expectationFailure $ "expected poison, got write failure: " <> toString (Telemetry.writeFailureSummary failure)
+      -- otlpExport_withNoItems_isAckedNotDeadLettered: the collector's sqlquery receiver exports a resource and
+      -- scope with no metrics; its zero rows lose nothing, yet ~1.6k a day went to the DLQ as "unresolved project".
+      let emptyExport = defMessage & MSF.resourceMetrics .~ [defMessage & PMF.resource .~ mkResource key [] & PMF.scopeMetrics .~ [defMessage]] :: MS.ExportMetricsServiceRequest
+      processMetrics [("empty-ack", encodeMessage emptyExport)] metricsCeType >>= either (fail . toString . Telemetry.writeFailureSummary) (`shouldBe` (["empty-ack"], []))
       -- A write persists the point exactly once, and a replay of it is idempotent.
       for_ ([("wt.live", Nothing), ("wt.replay", Just "tf-failed")] :: [(Text, Maybe Text)]) \(name, failure) -> do
         let send = processMetrics [("wt-ack", encodeMessage (createGaugeMetricAtTime key [] [] name 7 frozenTime))] (maybe id (HM.insert "monoscope-write-failure") failure metricsCeType)

@@ -418,7 +418,7 @@ processList msgs !attrs =
 
 processBatchPipeline
   :: forall req res es
-   . (DB es, Eff.Reader AuthContext :> es, IOE :> es, Log :> es, Message req, Time.Time :> es)
+   . (DB es, Eff.Reader AuthContext :> es, IOE :> es, Log :> es, OtlpExport req, Time.Time :> es)
   => Text
   -> [(Text, ByteString)]
   -> AuthContext
@@ -467,7 +467,10 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
       Metrics.count Metrics.unkeyedProjectRefused n [("otlp.signal", OA.toAttribute label)]
     let !decodePoison = [(ackId, raw, toText err) | (ackId, raw, Left err) <- decodedMsgs]
         -- invalidReason can be a full-request scan (metrics overflow) — evaluate once per message.
-        !checked = [(ackId, raw, req, keys, allowed, invalidReason req) | (ackId, raw, req, keys, (allowed, _)) <- msgMeta]
+        -- An export with no items (the collector's sqlquery receiver sends a bare resource and scope)
+        -- converts to zero rows and loses nothing, so it is acked, not dead-lettered as unresolved.
+        !emptyAcks = [ackId | (ackId, _, req, _, _) <- msgMeta, items req == 0]
+        !checked = [(ackId, raw, req, keys, allowed, invalidReason req) | (ackId, raw, req, keys, (allowed, _)) <- msgMeta, items req > 0]
         !invalidPoison = [(ackId, raw, err) | (ackId, raw, _, _, _, Just err) <- checked]
         !converted = [(ackId, raw, keys, allowed, convert fallbackTime projectCachesMap keyToIdMap req) | (ackId, raw, req, keys, allowed, Nothing) <- checked]
         -- 'all capped []' holds, so a payload naming nothing is accounted for either way.
@@ -504,7 +507,7 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
           ]
         !dropAckIds = HS.fromList [ackId | (ackId, _, _) <- dropPoison]
         !writeReady = [(ackId, raw, recs) | (ackId, raw, _, _, recs) <- converted, not (HS.member ackId dropAckIds)]
-        !writeAckIds = [ackId | (ackId, _, _) <- writeReady]
+        !writeAckIds = emptyAcks <> [ackId | (ackId, _, _) <- writeReady]
         !allEmpty = all (\(_, _, recs) -> V.null recs) writeReady
         poison = decodePoison <> invalidPoison <> dropPoison
 
@@ -512,7 +515,7 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
     unless (null dropPoison)
       $ Log.logAttention
         "processList: unresolved or zero-row payload — routing to DLQ instead of acking"
-        (AE.object ["label" AE..= label, "dropped_messages" AE..= length dropPoison, "ack_ids" AE..= [a | (a, _, _) <- dropPoison]])
+        (AE.object ["label" AE..= label, "dropped_messages" AE..= length dropPoison, "ack_ids" AE..= [a | (a, _, _) <- dropPoison], "reasons" AE..= ordNub [r | (_, _, r) <- dropPoison]])
 
     if allEmpty
       then pure (Right (writeAckIds, poison))
@@ -528,7 +531,7 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
           Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
             Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
             alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
-            pure $ Right ([a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
+            pure $ Right (emptyAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
           _ -> pure $ result $> (writeAckIds, poison)
   where
     cp suffix = fromString $ toString $ "processList:" <> label <> suffix
@@ -1795,16 +1798,33 @@ rejectAll :: (HasField p "errorMessage" Text, HasField res "partialSuccess" p, M
 rejectAll rejected n = defMessage & field @"partialSuccess" .~ (defMessage & rejected .~ fromIntegral n & field @"errorMessage" .~ Projects.freeTierExceededMessage)
 
 
+-- | An OTLP export request and the items it carries: spans, log records or metrics.
+class Message req => OtlpExport req where
+  items :: req -> Int
+
+
+instance OtlpExport TS.ExportTraceServiceRequest where
+  items = lengthOf (TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse)
+
+
+instance OtlpExport LS.ExportLogsServiceRequest where
+  items = lengthOf (LSF.resourceLogs . traverse . PLF.scopeLogs . traverse . PLF.logRecords . traverse)
+
+
+instance OtlpExport MS.ExportMetricsServiceRequest where
+  items = lengthOf (MSF.resourceMetrics . traverse . PMF.scopeMetrics . traverse . PMF.metrics . traverse)
+
+
 rejectTraces :: TS.ExportTraceServiceRequest -> TS.ExportTraceServiceResponse
-rejectTraces = rejectAll TSF.rejectedSpans . lengthOf (TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse)
+rejectTraces = rejectAll TSF.rejectedSpans . items
 
 
 rejectLogs :: LS.ExportLogsServiceRequest -> LS.ExportLogsServiceResponse
-rejectLogs = rejectAll LSF.rejectedLogRecords . lengthOf (LSF.resourceLogs . traverse . PLF.scopeLogs . traverse . PLF.logRecords . traverse)
+rejectLogs = rejectAll LSF.rejectedLogRecords . items
 
 
 rejectMetrics :: MS.ExportMetricsServiceRequest -> MS.ExportMetricsServiceResponse
-rejectMetrics = rejectAll MSF.rejectedDataPoints . lengthOf (MSF.resourceMetrics . traverse . PMF.scopeMetrics . traverse . PMF.metrics . traverse)
+rejectMetrics = rejectAll MSF.rejectedDataPoints . items
 
 
 -- | Shared skeleton for the three OTLP export RpcHandlers: read metadata/api-key,
