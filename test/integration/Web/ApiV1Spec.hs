@@ -114,6 +114,11 @@ team :: Text -> Text -> ApiT.TeamInput
 team name handle = ApiT.TeamInput name handle Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
 
+-- | A tool host that refuses nothing, for calls made as an admin.
+open :: Servant.Application -> MCP.ToolHost
+open = MCP.ToolHost (const Nothing)
+
+
 liveSchemaFields :: Maybe AE.Value -> Either String [Text]
 liveSchemaFields = maybe (Left "structuredContent missing") (fmap (Map.keys . (.fields)) . AET.parseEither (AE.parseJSON @Schema.Schema))
 
@@ -243,6 +248,19 @@ spec = describe "API v1" do
       let sid = UUID.toText (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
           createKeyAs role = setRole tr testPid role >> request app H.methodPost "/api/v1/mcp" [json, bearer sid, ("X-Project-Id", encodeUtf8 testPid.toText)] (AE.encode $ toolCall "create_api_key" ["body" AE..= AE.object ["title" AE..= ("mcp-" <> show role :: Text)]]) <&> \r -> AE.decode @AE.Value (WT.simpleBody r) ^? _Just . key "result" . key "isError"
       traverse createKeyAs [PM.PEdit, PM.PAdmin] `shouldReturn` [Just (AE.Bool True), Just (AE.Bool False)]
+      -- mcpComposite_skippedRefusal: composite tools ran outside the REST app's role check, so an
+      -- anonymous demo caller got paid LLM completions from analyze_issue that REST would refuse.
+      -- The arguments fail inside each tool, so a permitted call shows it ran without an LLM.
+      let composites hs = forM [toolCall "find_error_patterns" [], toolCall "search_events_nl" ["input" AE..= ("" :: Text)], toolCall "analyze_issue" ["issue_id" AE..= UUID.nil]] \body ->
+            request app H.methodPost "/api/v1/mcp" (json : hs) (AE.encode body) <&> \r -> case AE.decode @AE.Value (WT.simpleBody r) ^? _Just . key "result" of
+              Just res | res ^? key "isError" == Just (AE.Bool False) -> "ok"
+              res -> fromMaybe "no result" $ res ^? _Just . key "content" . _Array . traverse . key "text" . _String
+          asRole role = setRole tr testPid role >> composites [bearer sid, ("X-Project-Id", encodeUtf8 testPid.toText)]
+          demoMsg = "The demo project is read-only without credentials"
+          roleMsg = "Your role on this project does not allow this"
+      composites [demo] `shouldReturn` ["ok", demoMsg, demoMsg]
+      traverse (composites . one . bearer) [readKey, apiKey] `shouldReturn` [["ok", roleMsg, roleMsg], ["ok", "input must be non-empty", "Issue not found"]]
+      traverse asRole [PM.PView, PM.PEdit, PM.PAdmin] `shouldReturn` [["ok", roleMsg, roleMsg], ["ok", "input must be non-empty", "Issue not found"], ["ok", "input must be non-empty", "Issue not found"]]
       -- principalRefusalReadsConsumedPathInfo: the editor guard read Servant's routed pathInfo, which is
       -- empty at the auth check, so a direct REST editor could mint keys and PATCH itself to admin.
       let uid = (Servant.getResponse tr.trSessAndHeader).persistentSession.user.getUser.id
@@ -540,7 +558,7 @@ spec = describe "API v1" do
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
           app = genericServeTWithContext (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider) (apiV1Server (Authenticated testPid)) Servant.EmptyContext
-          via a = toBaseServantResponse tr . MCP.handleJsonRpc reg a testPid
+          via a = toBaseServantResponse tr . MCP.handleJsonRpc reg (open a) testPid
           -- Protocol and composite-toolCall paths must never reach the REST app.
           send = via (error "REST app invoked unexpectedly")
           isError r = r ^? key "result" . key "isError"
@@ -634,7 +652,7 @@ spec = describe "API v1" do
 
     it "toolsList_bodySchemaIncludesReferencedApiFields" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           body name = do
             input <- find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "inputSchema")
@@ -660,7 +678,7 @@ spec = describe "API v1" do
 
     it "tools/list derives read hints from operation policy, including POST queries and privileged reads" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           hint name = find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "annotations" . key "readOnlyHint")
       for_ ([("search_events", True), ("get_api_key", True), ("analyze_issue", True), ("create_monitor", False), ("delete_dashboard", False)] :: [(Text, Bool)]) $ \(name, readOnly) ->
@@ -683,7 +701,7 @@ spec = describe "API v1" do
         toBaseServantResponse tr
           $ MCP.handleJsonRpc
             reg
-            (buildTestApp tr testPid)
+            (open $ buildTestApp tr testPid)
             testPid
             (rpcCallNamed "list_metrics" $ AE.object ["service" AE..= ("checkout" :: Text), "limit" AE..= (1 :: Int)])
       (resp ^? key "result" . key "isError") `shouldBe` Just (AE.Bool False)
@@ -692,7 +710,7 @@ spec = describe "API v1" do
         toBaseServantResponse tr
           $ MCP.handleJsonRpc
             reg
-            (buildTestApp tr testPid)
+            (open $ buildTestApp tr testPid)
             testPid
             (rpcCallNamed "list_metrics" $ AE.object ["service" AE..= ("checkout" :: Text), "active" AE..= False])
       (inactive ^? key "result" . key "structuredContent" . key "active") `shouldBe` Just (AE.Bool False)
@@ -700,7 +718,7 @@ spec = describe "API v1" do
 
     it "tools/call search_events_nl passes project and timezone to the registered translator" $ \tr -> do
       let req = rpcCallNamed "search_events_nl" $ AE.object ["input" AE..= ("checkout errors" :: Text), "timezone" AE..= ("Europe/Berlin" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
       (resp ^? key "result" . key "structuredContent" . key "project_id") `shouldBe` Just (AE.toJSON testPid)
       (resp ^? key "result" . key "structuredContent" . key "query") `shouldBe` Just (AE.String "checkout errors")
       (resp ^? key "result" . key "structuredContent" . key "timezone") `shouldBe` Just (AE.String "Europe/Berlin")

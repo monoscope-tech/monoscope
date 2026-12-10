@@ -61,7 +61,7 @@ import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), RequestBody (..), defaultRequest, requestBody, responseStatus)
-import Network.HTTP.Types (Status, parseQuery, parseSimpleQuery, renderSimpleQuery, status202, status204, status401, status403, status429, status503)
+import Network.HTTP.Types (Status, StdMethod (GET), parseQuery, parseSimpleQuery, renderSimpleQuery, status202, status204, status401, status403, status429, status503)
 import Network.Wreq qualified as Wreq
 import Network.Wreq.Types qualified as WreqTypes
 import OddJobs.Job qualified as OddJobs
@@ -74,8 +74,8 @@ import Pages.Bots.Slack qualified as SlackPage
 import Pages.Bots.Utils qualified as Bot
 import Pages.Bots.Whatsapp (BodyType (..), getWhatsappList, parseWhatsappBody, twilioSignature, whatsappIncomingPostH)
 import Pages.CodeContext qualified as CodeContextPage
-import Pages.Projects qualified as ProjectPages
 import Pages.Issues qualified as IssuePage
+import Pages.Projects qualified as ProjectPages
 import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
@@ -1981,8 +1981,8 @@ spec = around withTestResources do
         search : schema : _ -> (elem "list_issues" $ json search ^.. _Just . key "tools" . values . key "name" . _String, json schema >>= (^? key "input_schema" . key "properties" . key "status" . key "type" . _String)) `shouldBe` (True, Just "string")
         _ -> expectationFailure "Expected issue discovery and schema"
       invoked <- newIORef ([] :: [Text])
-      let unclassified name = MCP.Tool name "Unclassified operation" (AE.object []) Nothing (MCP.ViaComposite \_ _ -> pure AE.Null)
-          classified (name, policy) = MCP.Tool name ("Project " <> name) (AE.object ["type" .= ("object" :: Text)]) (Just policy) (MCP.ViaComposite \_ _ -> pure AE.Null)
+      let unclassified name = MCP.Tool name "Unclassified operation" (AE.object []) Nothing (MCP.ViaComposite GET "/" \_ _ -> pure AE.Null)
+          classified (name, policy) = MCP.Tool name ("Project " <> name) (AE.object ["type" .= ("object" :: Text)]) (Just policy) (MCP.ViaComposite GET "/" \_ _ -> pure AE.Null)
           backend = AI.ProjectTools{AI.catalog = Map.fromList $ [(n, unclassified n) | n <- ["get_project", "read_artifact"]] <> [(fst p, classified p) | p <- [("get_dashboard_data", MCP.ReadOnly PM.PView), ("create_monitor", MCP.ProjectWrite)]], AI.invoke = \_ pid name _ -> liftIO $ (pid `shouldBe` testPid) >> modifyIORef' invoked (<> [name]) $> AE.object ["isError" .= False, "structuredContent" .= AE.object ["title" .= ("Dashboard" :: Text)]]}
           policed = (agentConfig testPid){AI.access = member tr, AI.projectTools = Just backend, AI.maxIterations = 8}
           monitorSteps = [fn "search_project_tools" [("query", "show dashboard data")], fn "get_project_tool_schema" [("name", "get_dashboard_data")], fn "get_dashboard_data" [], fn "create_monitor" [], fn "get_project_tool_schema" [("name", "get_project")], fn "get_project" [], fn "read_artifact" []]
@@ -1999,7 +1999,7 @@ spec = around withTestResources do
       -- A huge MCP envelope is bounded for the model but retained whole as evidence.
       let full = T.replicate 100_000 "x" <> "retained-evidence-end"
           envelope = AE.object ["isError" .= False, "content" .= ([AE.object ["type" .= ("text" :: Text), "text" .= full]] :: [AE.Value]), "structuredContent" .= AE.object ["evidence" .= full]]
-          bulky = AI.ProjectTools{AI.catalog = Map.singleton "get_project" $ MCP.Tool "get_project" "Read project" (AE.object []) (Just $ MCP.ReadOnly PM.PView) (MCP.ViaComposite \_ _ -> pure AE.Null), AI.invoke = \_ _ _ _ -> pure envelope}
+          bulky = AI.ProjectTools{AI.catalog = Map.singleton "get_project" $ MCP.Tool "get_project" "Read project" (AE.object []) (Just $ MCP.ReadOnly PM.PView) (MCP.ViaComposite GET "/" \_ _ -> pure AE.Null), AI.invoke = \_ _ _ _ -> pure envelope}
       bounded <- run (agentConfig testPid){AI.projectTools = Just bulky, AI.limits = AI.defaultLimits{AI.maxTokenBuffer = 1_000_000}} "Read project" [fn "get_project" []]
       map (.rawData) . (.toolCalls) <$> bounded `shouldBe` Right [Just envelope]
       readIORef seen >>= (`shouldSatisfy` \case [r] -> T.length r <= 8192 && T.take 64 full `T.isPrefixOf` r && "retained-evidence-end" `T.isSuffixOf` r && "truncated" `T.isInfixOf` r; _ -> False)
@@ -2055,7 +2055,7 @@ spec = around withTestResources do
       sends <- interactiveInvocation tr testPid (conversation 3) "Send this to Slack" Issues.Autonomous
       setRole tr testPid PM.PView
       monitorRan <- newIORef False
-      let monitorOnly = AI.ProjectTools{AI.catalog = Map.singleton "create_monitor" $ MCP.Tool "create_monitor" "Create a monitor" (AE.object []) (Just MCP.ProjectWrite) (MCP.ViaComposite \_ _ -> pure AE.Null), AI.invoke = \_ _ _ _ -> liftIO (writeIORef monitorRan True) $> AE.Null}
+      let monitorOnly = AI.ProjectTools{AI.catalog = Map.singleton "create_monitor" $ MCP.Tool "create_monitor" "Create a monitor" (AE.object []) (Just MCP.ProjectWrite) (MCP.ViaComposite GET "/" \_ _ -> pure AE.Null), AI.invoke = \_ _ _ _ -> liftIO (writeIORef monitorRan True) $> AE.Null}
           slackAccess config = config{AI.access = AI.SlackAccess "T_AUTHORITY" "U0123ABCDEF" (uid tr)}
           sendAs mode = runTestBgRecordingHTTP frozenTime tr $ slackOk $ echo (fn "send_to_slack" [("message", "Do not send")]) $ AI.runAgenticChatWithHistory (slackAccess $ durable tr (conversation 3) mode) "Send this to Slack" "model" "api-key-never-store"
       runTestBg frozenTime tr (echo (fn "create_monitor" []) $ chat (durable tr (conversation 2) writes){AI.projectTools = Just monitorOnly} "Create a monitor") >>= (`shouldSatisfy` answered (T.isInfixOf "project role"))

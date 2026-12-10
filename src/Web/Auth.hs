@@ -386,8 +386,8 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
 -- | Why @principal@ may not make this request, if it may not. A session token carries its
 -- member's role, which every handler ignores (a viewer could PATCH themselves to admin), and
 -- every handler sees only the project id (an anonymous demo caller could mint keys). So the
--- demo reader and a viewer only read, search and speak MCP, whose tool calls come back through
--- here one by one ('Web.Routes.apiV1App'), and only an admin writes members, API keys, teams or
+-- demo reader and a viewer only read, search and speak MCP, whose tool calls each meet this
+-- check again in 'Web.MCP.runTool', and only an admin writes members, API keys, teams or
 -- the project. An API key is a project credential, not an administrator, so it may not
 -- administer those either.
 -- Matched by path segment, since MCP calls arrive without the @/api/v1@ prefix, and on
