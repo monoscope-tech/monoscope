@@ -6,7 +6,7 @@ import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.List qualified as List
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Client.TLS qualified as HCTLS
-import Network.HTTP.Types (hAuthorization, status200)
+import Network.HTTP.Types (hAuthorization, status200, status503)
 import Network.Minio qualified as Minio
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
@@ -48,3 +48,20 @@ spec = describe "shared object-storage transport" do
     auth1 `shouldSatisfy` maybe False (BS.isInfixOf "Credential=first-key/")
     auth2 `shouldSatisfy` maybe False (\header -> BS.isInfixOf "Credential=second-key/" header && BS.isInfixOf "/eu-west-1/s3/aws4_request" header)
     auth3 `shouldSatisfy` maybe False (BS.isInfixOf "Credential=third-key/")
+
+  it "retries a transient upload failure" do
+    requests <- newIORef (0 :: Int)
+    let server request respond = do
+          void $ Wai.strictRequestBody request
+          if Wai.requestMethod request == "PUT"
+            then do
+              attempt <- atomicModifyIORef' requests \n -> (n + 1, n + 1)
+              respond $ if attempt == 1 then Wai.responseLBS status503 [] "" else Wai.responseLBS status200 [("ETag", "\"etag\"")] ""
+            else respond $ Wai.responseLBS status200 [] ""
+    manager <- HC.newManager HCTLS.tlsManagerSettings
+    Warp.testWithApplication (pure server) $ \port -> do
+      let info = fromString $ "http://127.0.0.1:" <> show port
+          config = Minio.setCreds (Minio.CredentialValue "access" "secret" Nothing) (Minio.setRegion "us-east-1" info)
+      result <- Storage.runMinio manager config $ Minio.putObject "test-bucket" "object" (CC.sourceLazy "body") (Just 4) Minio.defaultPutObjectOptions
+      unless (isRight result) $ expectationFailure "transient object-store failure was not retried"
+    (readIORef requests :: IO Int) `shouldReturn` 2
