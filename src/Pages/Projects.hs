@@ -1603,7 +1603,7 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
       handleOnboarding = when (Projects.isOnboarding project.paymentPlan) do
         let fullName = sess.user.firstName <> " " <> sess.user.lastName
             foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
-        BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.SendDiscordData sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
+        BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.AnnounceNewProject sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
 
   let auditPlan name =
         Projects.logAuditS pid Projects.AEPlanChanged sess

@@ -17,6 +17,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base64.URL qualified as B64URL
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
+import Data.Effectful.Wreq (runHTTPRecord)
 import Data.HashMap.Strict qualified as HM
 import Data.List (lookup)
 import Data.Pool (withResource)
@@ -317,9 +318,12 @@ spec = around withTestResources do
   it "admin daily summary posts its New Issues and Active Users sections" \tr -> do
     dbExec tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, created_at) VALUES (?, 'runtime_exception', 'summary probe', 'summary-probe', ?)|] (testPid, frozenTime)
     dbExec tr [sql|UPDATE users.persistent_sessions SET updated_at = ?|] (Only frozenTime)
-    (posts, ()) <- runTestBgRecordingHTTP frozenTime tr $ BackgroundJobs.processBackgroundJob tr.trATCtx BackgroundJobs.MonoscopeAdminDaily
-    let body = T.concat [decodeUtf8 b | (_, b) <- posts]
+    body <- T.concat <$> opsMessages tr BackgroundJobs.MonoscopeAdminDaily
     map (`T.isInfixOf` body) ["**New Issues**", "**Active Users**"] `shouldBe` [True, True]
+
+  it "announces a new project to the ops Slack channel" \tr -> do
+    msgs <- opsMessages tr $ BackgroundJobs.AnnounceNewProject (UUIDId UUID.nil) testPid "Ada Lovelace" ["Go"] "search"
+    msgs `shouldSatisfy` any (\m -> all (`T.isInfixOf` m) ["Ada Lovelace", "**Stack**: Go", "/p/" <> testPid.toText])
 
   -- Telemetry went TF-only, leaving Postgres's copies empty: the audit counted ingested rows there
   -- and flagged every paid project as 100% drift, every day.
@@ -337,8 +341,7 @@ spec = around withTestResources do
     bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
           tfOnly = tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}}
-      (posts, ()) <- runTestBgRecordingHTTP frozenTime tfOnly $ BackgroundJobs.processBackgroundJob tfOnly.trATCtx BackgroundJobs.UsageAuditReport
-      T.concat [decodeUtf8 b | (_, b) <- posts] `shouldNotSatisfy` T.isInfixOf "audit-tf-only"
+      opsMessages tfOnly BackgroundJobs.UsageAuditReport >>= (`shouldNotSatisfy` any (T.isInfixOf "audit-tf-only"))
 
   -- Share links keep 30d + 48h grace; replay data (no BYO bucket) keeps 30d. Both cut on the test clock.
   it "retention expires share events after 32 days and replay data after 30" \tr -> do
@@ -501,6 +504,15 @@ spec = around withTestResources do
     readIORef attempts `shouldReturn` 1
     attemptAt 480
     readIORef attempts `shouldReturn` 2
+
+
+-- | Markdown a background job posted to the ops Slack webhook.
+opsMessages :: TestResources -> BackgroundJobs.BgJobs -> IO [Text]
+opsMessages tr job = do
+  runTestBg frozenTime tr pass
+  ref <- newIORef []
+  (ns, ()) <- runTestBackgroundWithHTTP (runHTTPRecord ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ BackgroundJobs.processBackgroundJob tr.trATCtx job
+  pure [m | SlackNotification SlackData{webhookUrl = Just "https://hooks.slack.test/ops", payload = AE.Object o} <- ns, Just (AE.String m) <- [KM.lookup "text" o]]
 
 
 -- Round-trips the real settings form so the toggle is written the way the UI writes it.
