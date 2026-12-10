@@ -2997,6 +2997,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
     released <- maybe (fail "run missing") pure =<< runQueryEffect tr (Reviews.getRun otherRun.id)
     released.state `shouldBe` Reviews.Incomplete
 
+  -- 2026-12-09: a finished run whose claims were JSON null made this query fail every Talstack review's publication,
+  -- so each review job retried for hours and its pull request comment never left "still running".
+  it "claimOutcomesBefore_nullClaims_isSkippedNotAnError" \tr -> do
+    setup tr
+    for_ @[] [("opened", "a", "00"), ("synchronize", "b", "01"), ("synchronize", "c", "02")] \(action, rev, minute) ->
+      void $ deliver tr $ payload action (T.replicate 40 rev) ("2025-01-01T00:" <> minute <> ":00Z")
+    for_ @[] [("a", AE.object ["claims" AE..= AE.Null], "00"), ("b", AE.object ["claims" AE..= ([AE.object ["status" AE..= ("matches" :: Text)]] :: [AE.Value])], "01")] \(rev, result, minute) ->
+      dbExec tr "UPDATE projects.pr_review_runs SET state = ?, result = ?, finished_at = ?::timestamptz WHERE revision = ?" (Reviews.Completed, Aeson result, "2025-01-01T00:" <> minute <> ":30Z" :: Text, T.replicate 40 rev)
+    current <- maybe (fail "current run missing") pure . find ((== T.replicate 40 "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
+    runQueryEffect tr (Reviews.claimOutcomesBefore current) `shouldReturn` [(1, 0)]
+
   it "review lease: expired worker cleanup cannot release a replacement claim of the same review" \tr -> do
     setup tr
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"

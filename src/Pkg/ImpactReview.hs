@@ -1119,8 +1119,10 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       -- A repository that proved something and has now had its claims blocked twice in a row regressed: flagged once,
       -- at the change, and its members are told where its proof environment is, in case the fix is a key or seed
       -- account. Reviews whose claims were only skipped or unverified (nothing to prove) are not a regression.
-      when (proven == 0 && tally Blocked > 0) $ Reviews.claimOutcomesBefore run >>= \case
-        [(0, blockedBefore), (provenEarlier, _)]
+      -- Best effort: the check failing must not fail the review it reports on (on 2026-12-09 it looped Talstack's).
+      when (proven == 0 && tally Blocked > 0) $ tryAny (Reviews.claimOutcomesBefore run) >>= \case
+        Left failure -> Log.logAttention "Impact review regression check failed" (run.id, displayException failure)
+        Right [(0, blockedBefore), (provenEarlier, _)]
           | blockedBefore > 0
           , provenEarlier > 0 -> do
               Log.logAttention "Impact review proofs regressed: the repository proved nothing in two reviews after proving" (run.owner, run.repo, run.id)
