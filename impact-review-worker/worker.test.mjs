@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
+import { documentCache } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -389,4 +390,26 @@ for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel 
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('config documents survive a failing upstream: retried, then the last good copy; nothing else is touched', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [], fetched = [];
+  const hook = documentCache(dir, (request) => new URL(request.url).hostname === 'www.stackage.org', { limit: 16, retries: [0, 0],
+    fetcher: async (url, init) => { fetched.push([url, init.redirect]); return upstream.shift() ?? new Response('', { status: 502 }); } });
+  const get = (url, method = 'GET') => new Request(url, { method });
+  const config = 'https://www.stackage.org/nightly/cabal.config';
+  upstream.push(new Response('', { status: 503 }), new Response('constraints: a', { headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip' } }));
+  const retried = await hook(get(config));
+  assert.deepEqual([retried.status, retried.headers.get('content-encoding'), await retried.text()], [200, null, 'constraints: a']);
+  assert.deepEqual(fetched.map(([, redirect]) => redirect), ['manual', 'manual']);
+  const stale = await hook(get(config));
+  assert.deepEqual([stale.status, stale.headers.get('content-type'), await stale.text()], [200, 'text/plain', 'constraints: a']);
+  upstream.push(new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/cabal.config' } }));
+  const redirect = await hook(get('https://www.stackage.org/lts/cabal.config'));
+  assert.deepEqual([redirect.status, redirect.headers.get('location')], [302, 'https://elsewhere.example/cabal.config']);
+  fetched.length = 0;
+  for (const request of [get('https://www.stackage.org/ghc.tar.xz'), get('https://evil.example/x.json'), get(config, 'HEAD')]) assert.equal(await hook(request), undefined);
+  assert.equal(await hook(get('https://www.stackage.org/never.json')), undefined);
+  assert.equal(fetched.length, 3);
+  await rm(dir, { recursive: true, force: true });
 });
