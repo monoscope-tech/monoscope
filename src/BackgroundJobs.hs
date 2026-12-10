@@ -29,6 +29,7 @@ import Data.Effectful.UUID qualified as UUID
 import Data.Effectful.Wreq qualified as W
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HashSet
+import Data.Hashable qualified as Hashable
 import Data.List (lookup, partition)
 import Data.List.Extra (chunksOf, headDef, nubOrdOn)
 import Data.List.NonEmpty qualified as NE
@@ -208,6 +209,13 @@ enqueueJobs ctx jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (\j
 -- | Enqueue background jobs to run at a given time.
 enqueueAt :: MonadIO m => Config.AuthContext -> UTCTime -> [BgJobs] -> m ()
 enqueueAt ctx at jobs = liftIO $ withResource ctx.jobsPool \conn -> traverse_ (\j -> Jobs.enqueueJobAt conn (Jobs.jobTable j) at j) jobs
+
+
+-- | A project's fixed slot in the 45 minutes after @t@ for its whole-history TimeFusion scans
+-- (usage count, host sweep). All projects at :00 saturated TimeFusion: on 2026-12-10, 75% of
+-- its statement timeouts fell in :00–:15, failing usage counts and every other query there.
+staggered :: UTCTime -> Projects.ProjectId -> UTCTime
+staggered t pid = addUTCTime (fromIntegral (Hashable.hash pid `mod` 2700)) t
 
 
 -- | Enqueue each job independently; a failed enqueue does not abort the rest and is returned under its label.
@@ -1106,7 +1114,7 @@ runDailyJobScheduling authCtx =
           (queuedToday "HostRetentionSweep" (Just p.toText))
           (Log.logInfo "Jobs already scheduled for project today, skipping" ("project_id", p.toText))
           do
-            enqueueJobs authCtx [Jobs.ReportUsage p, Jobs.HostRetentionSweep p]
+            enqueueAt authCtx (staggered currentTime p) [Jobs.ReportUsage p, Jobs.HostRetentionSweep p]
             liftIO $ withResource authCtx.jobsPool \conn -> do
               let sched = seedJobs conn currentTime
               -- Derived-table maintenance jobs read from `apis.*` tables, not
@@ -1473,7 +1481,8 @@ runHourlyJob scheduledTime hour = do
 
   enqueueJobs ctx
     $ map (\batch -> Jobs.GenerateOtelFacetsBatch (V.fromList batch) scheduledTime) projectBatches
-    <> concatMap (\pid -> [Jobs.ReportUsage pid, ErrorBaselineCalculation pid, ErrorSpikeDetection pid, PerformanceIssueDetection pid, FrontendIssueDetection pid, FeedbackDetection pid]) activeProjects
+    <> concatMap (\pid -> [ErrorBaselineCalculation pid, ErrorSpikeDetection pid, PerformanceIssueDetection pid, FrontendIssueDetection pid, FeedbackDetection pid]) activeProjects
+  forM_ activeProjects \pid -> enqueueAt ctx (staggered scheduledTime pid) [Jobs.ReportUsage pid]
 
   -- Cleanup expired query cache entries
   tryStep "monitor-evaluation-retention" $ Monitors.pruneEvaluations (addUTCTime (-(7 * 86400)) scheduledTime)

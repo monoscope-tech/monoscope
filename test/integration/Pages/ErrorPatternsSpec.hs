@@ -20,6 +20,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns (BaselineState (..))
 import Models.Apis.PatternMerge qualified as PatternMerge
 import Models.Projects.Projects qualified as Projects
+import OddJobs.Types qualified as OddJobs
 import Pages.AIThreads qualified as AIThreads
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Issues qualified
@@ -166,7 +167,11 @@ spec = around withTestResources $ describe "Error patterns" do
     -- The hourly job schedules baselines and spike detection for projects with fresh telemetry.
     bg tr $ BackgroundJobs.runHourlyJob frozenTime 0
     let errorJob = \case BackgroundJobs.ErrorBaselineCalculation p -> [("baseline" :: Text, p)]; BackgroundJobs.ErrorSpikeDetection p -> [("spike", p)]; _ -> []
-    sort . filter ((== testPid) . snd) . concatMap (errorJob . snd) . V.toList <$> getPendingBackgroundJobs tr.trATCtx `shouldReturn` [("baseline", testPid), ("spike", testPid)]
+    pending <- V.toList <$> getPendingBackgroundJobs tr.trATCtx
+    sort (filter ((== testPid) . snd) (concatMap (errorJob . snd) pending)) `shouldBe` [("baseline", testPid), ("spike", testPid)]
+    -- hourlyUsageCount_staggeredAcrossTheHour: every project's whole-history usage scan at :00 saturated
+    -- TimeFusion (2026-12-10: 75% of statement timeouts in :00–:15), so each project takes a slot in the next 45 minutes.
+    [OddJobs.jobRunAt j | (j, BackgroundJobs.ReportUsage p) <- pending, p == testPid] `shouldSatisfy` \ts -> not (null ts) && all (\t -> t >= frozenTime && t < addUTCTime 2700 frozenTime) ts
     void $ runBackgroundJobsWhere frozenTime tr.trATCtx (not . null . errorJob)
 
   it "state: users and releases, resolve in the next release, regress, assign, subscribe and quiet decay" \tr -> do
