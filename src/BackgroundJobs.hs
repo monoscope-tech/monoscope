@@ -3515,6 +3515,26 @@ runHostRetentionSweep authCtx pid = do
 -- read-then-write check and double-send. Issues over the hourly budget are left
 -- unclaimed rather than dropped — they keep @last_notified_at IS NULL@ and the
 -- next run picks them up.
+-- | A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The ones a
+-- decision model settles as probes are acknowledged instead of announced; asked only of rows about to be sent,
+-- so a row is judged once.
+acknowledgeProbes :: Projects.ProjectId -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx (HashSet.HashSet Issues.IssueId)
+acknowledgeProbes pid candidates = do
+  ctx <- ask @Config.AuthContext
+  Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= \case
+    Left err -> mempty <$ unless (T.null ctx.config.typesafeApiKey) (Log.logAttention "Scanner check failed; new endpoints are announced unchecked" (pid, err))
+    Right answers -> do
+      now <- Time.currentTime
+      let scanIds = V.fromList [iid | (iid, _) <- candidates, (Decisions.settle <$> Map.lookup iid.toText (Decisions.nouls answers)) == Just Decisions.Yes]
+      acked :: V.Vector Issues.IssueId <-
+        Hasql.interp
+          [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
+             WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
+      forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
+      unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
+      pure $ HashSet.fromList $ V.toList acked
+
+
 sendNewEndpointAlerts :: Projects.ProjectId -> Text -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx ()
 sendNewEndpointAlerts _ _ [] = pass
 sendNewEndpointAlerts pid alertHash candidates = do
@@ -3542,7 +3562,8 @@ sendNewEndpointAlerts pid alertHash candidates = do
         -- one go — which is the trade this is meant to make. The alternative is
         -- what the reported incident looked like: the same family dripping out
         -- ten lines an hour for days.
-        let (toSend, overflow) = splitAt budget $ collapseEndpointAlertFamilies candidates
+        probes <- acknowledgeProbes pid candidates
+        let (toSend, overflow) = splitAt budget $ collapseEndpointAlertFamilies $ filter (not . (`HashSet.member` probes) . fst) candidates
             claimIds = V.fromList $ concatMap fst toSend
         claimedIds :: V.Vector Issues.IssueId <-
           Hasql.interp
@@ -3597,29 +3618,11 @@ notifyDiscoveredEndpoints pid = do
                AND e.url_path <> ''
              ORDER BY i.created_at
              LIMIT 200 |]
-  ctx <- ask @Config.AuthContext
-  -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer.
-  -- One the model settles as a probe is acknowledged instead of announced.
-  verdicts <-
-    if T.null ctx.config.typesafeApiKey
-      then pure $ Right mempty
-      else Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, method <> " " <> path <> "\nHost: " <> fromMaybe "" host <> "\nService: " <> fromMaybe "" service) | (iid, method, path, host, service, _) <- rows])
-  scanned <- either (\err -> Log.logAttention "Scanner check failed; new endpoints are announced unchecked" (pid, err) $> mempty) (pure . Map.keysSet . Map.filter ((== Decisions.Yes) . Decisions.settle) . Decisions.nouls) verdicts
-  let (scans, served) = partition (\r -> S.member (view _1 r).toText scanned) rows
-      scanIds = V.fromList $ map (view _1) scans
-  unless (V.null scanIds) do
-    now <- Time.currentTime
-    acked :: V.Vector Issues.IssueId <-
-      Hasql.interp
-        [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
-           WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
-    forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
-    Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
   sendNewEndpointAlerts
     pid
-    (maybe "" (view _1 >>> show) $ viaNonEmpty head served)
+    (maybe "" (view _1 >>> show) $ viaNonEmpty head rows)
     [ (iid, ET.EndpointAlertRow{label = method <> " " <> path, host, service, environment})
-    | (iid, method, path, host, service, environment) <- served
+    | (iid, method, path, host, service, environment) <- rows
     ]
 
 
@@ -3856,7 +3859,7 @@ processIssuesEnhancement scheduledTime = do
 enhanceIssuesWithLLM :: Projects.ProjectId -> V.Vector Issues.IssueId -> ATBackgroundCtx ()
 enhanceIssuesWithLLM pid issueIds = do
   ctx <- ask @Config.AuthContext
-  unless (T.null ctx.config.openaiApiKey) $ for_ issueIds \issueId ->
+  unless (T.null ctx.config.openaiApiKey || T.null ctx.config.typesafeApiKey) $ for_ issueIds \issueId ->
     whenJustM (Issues.getEventRoutine pid Issues.EventIssueEnrichment) \routine -> do
       acquired <- withXactLease ctx ("issue-enrichment:" <> pid.toText <> ":" <> issueId.toText)
         $ whenJustM (Issues.selectIssueById pid issueId) \issue -> unless (Issues.isNewEndpointOnly issue) do
@@ -3948,7 +3951,9 @@ embedAndMergeLogPatterns pid ctx =
 judgePairs :: Projects.ProjectId -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
 judgePairs pid kind pairs = do
   ctx <- ask @Config.AuthContext
-  fmap Decisions.mergedPairs <$> uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind pairs)
+  -- Each question carries both texts, so a backlog is asked in chunks that fit one request's context.
+  fmap concat . sequence <$> forM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
+    fmap (map (+ offset) . Decisions.mergedPairs) <$> uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind chunk)
 
 
 data MergeConfig k = MergeConfig

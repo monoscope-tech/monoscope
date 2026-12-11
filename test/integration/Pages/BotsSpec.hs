@@ -2932,7 +2932,7 @@ spec = around withTestResources do
       for_ (zip [30 ..] [ApproveReview, DeclineReview, ExpireBeforeReview]) \(n, scenario) -> do
         issue <- newIssue tr ("native-review-worker-" <> show n) "Original issue"
         calls <- newIORef (0 :: Int)
-        let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "native-review-worker-test-key"}}
+        let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "native-review-worker-test-key", typesafeApiKey = "native-review-worker-test-key"}}
             job = Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
             worker = runTestBgNoReset tr $ Reader.local (const appCtx) $ enriching (Just calls) "Reviewed issue title" "Recorded diagnosis.\nCheck the trace." $ Jobs.processBackgroundJob appCtx job
             sweep = runTestBgNoReset tr $ Reader.local (const appCtx) $ Jobs.processBackgroundJob appCtx $ Jobs.ProcessIssuesEnhancement $ addUTCTime 60 frozenTime
@@ -4567,7 +4567,7 @@ spec = around withTestResources do
       -- Saved instructions affect future work, never an existing snapshot; a pause during the model cancels without changing the issue.
       void $ call tr $ AIThreads.routineInstructionsPostH testPid routine.conversationId (AIThreads.RoutineInstructionsForm "Use the current error budget.")
       stoppedIssue <- newIssue tr "stopped-alert" "Keep original title"
-      runTestBg frozenTime tr $ interpose @ELLM.LLM (\_ -> \case ELLM.CallLLM{} -> Issues.pauseRoutine testPid routine.conversationId $> Right "Unauthorized new title"; request -> send @ELLM.LLM $ coerce request) $ enrich stoppedIssue
+      runTestBg frozenTime tr $ deciding (pure . answeringAll 0.9) $ interpose @ELLM.LLM (\_ -> \case ELLM.CallLLM{} -> Issues.pauseRoutine testPid routine.conversationId $> Right "Unauthorized new title"; request -> send @ELLM.LLM $ coerce request) $ enrich stoppedIssue
       fmap (.status) <$> runQueryEffect tr (Issues.getEventRun testPid $ Issues.IssueEnrichment stoppedIssue) `shouldReturn` Just Issues.RunCancelled
       fmap (.title) <$> runQueryEffect tr (Issues.selectIssueById testPid stoppedIssue) `shouldReturn` Just "Keep original title"
       runTestBg frozenTime tr $ model False $ enrich stoppedIssue

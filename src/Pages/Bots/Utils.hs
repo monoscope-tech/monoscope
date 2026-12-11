@@ -231,7 +231,7 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
     Nothing -> do
       -- A message about one open issue gets that issue's context, as an issue conversation does.
       config <- maybe ((.config) <$> ask @AuthContext) pure sourceConfig
-      (open, _) <- Issues.selectIssues pid Issues.PIssue Issues.inboxFilters{Issues.order = Just "-updated_at", Issues.limit = 30}
+      (open, _) <- if T.null config.typesafeApiKey then pure ([], 0) else Issues.selectIssues pid Issues.PIssue Issues.inboxFilters{Issues.order = Just "-updated_at", Issues.limit = 30}
       let byTitle = Map.fromList [(i.title, i) | i <- open]
       answers <- Decisions.decide config pid Projects.UsageInteractive (AE.object ["message" AE..= userQuery, "open_issues" AE..= Map.keys byTitle]) (bool (Decisions.issueReferenceQuestions $ Map.keys byTitle) mempty (null open))
       traverse (\issue -> buildIssuePrompt pid issue now) $ rightToMaybe answers >>= Decisions.referencedIssue >>= (`Map.lookup` byTitle)

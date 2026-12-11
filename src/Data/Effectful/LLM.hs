@@ -97,6 +97,23 @@ data Decision = Decision {model :: Text, state :: AE.Value, questions :: Map Tex
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
+-- | The wire shape TypeSafe's OpenAPI document gives each question and answer.
+--
+-- >>> let wire q json = AE.decode @AE.Value json == Just (AE.toJSON q)
+-- >>> wire (Noul "q" (Just (NoulCriteria "y" "n"))) "{\"type\":\"noul\",\"instructions\":\"q\",\"criteria\":{\"true\":\"y\",\"false\":\"n\"}}"
+-- True
+-- >>> wire (Noul "q" Nothing) "{\"type\":\"noul\",\"instructions\":\"q\"}"
+-- True
+-- >>> wire (Choice "c" (fromList [("a", "A")])) "{\"type\":\"choice\",\"instructions\":\"c\",\"criteria\":{\"a\":\"A\"}}"
+-- True
+-- >>> wire (Score "s" ["low", "high"]) "{\"type\":\"score\",\"instructions\":\"s\",\"criteria\":[\"low\",\"high\"]}"
+-- True
+-- >>> AE.decode @Answer "{\"type\":\"noul\",\"noul\":0.98}"
+-- Just (AnswerNoul {noul = 0.98})
+-- >>> AE.decode @Answer "{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9,\"probabilities\":{\"a\":0.9}}"
+-- Just (AnswerChoice {probabilities = fromList [("a",0.9)]})
+-- >>> AE.decode @Answer "{\"type\":\"score\",\"score\":1.7,\"confidence\":0.9,\"legend\":{\"0\":\"low\"},\"probabilities\":{\"0\":0.2,\"1\":0.8}}"
+-- Just (AnswerScore {probabilities = fromList [("0",0.2),("1",0.8)]})
 data Question
   = Noul {instructions :: Text, criteria :: Maybe NoulCriteria}
   | Choice {instructions :: Text, options :: Map Text Text}

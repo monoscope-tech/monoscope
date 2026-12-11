@@ -34,7 +34,7 @@ enrichIssue complete judge analyzedAt issue = runExceptT do
   enhancedTitle <- ExceptT $ generateEnhancedTitle complete issue
   (enhancedDescription, recommendedAction) <- ExceptT $ generateEnhancedDescription complete issue
   cause <- traverse (ExceptT . fmap (>>= nonEmptyLine) . complete . buildAnalysisPrompt) runtime
-  verdict <- Decisions.issueJudgement <$> ExceptT (judge (AE.object [AK.fromText k AE..= v | (k, v) <- ("Issue type", issueTypeLabel issue.issueType) : ("Title", issue.title) : maybe [] (snd . payloadFacts Full issue) (Issues.issuePayload issue)]) (Decisions.issueQuestions (issue.issueType /= Issues.ApiChange) (isJust runtime)))
+  verdict <- Decisions.issueJudgement <$> ExceptT (judge facts (Decisions.issueQuestions (issue.issueType /= Issues.ApiChange) (isJust runtime)))
   pure
     IssueEnrichment
       { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = verdict.complexity}
@@ -44,6 +44,10 @@ enrichIssue complete judge analyzedAt issue = runExceptT do
       }
   where
     nonEmptyLine = maybe badFormat Right . find (not . T.null) . map T.strip . lines
+    facts =
+      AE.object $ ["Issue type" AE..= issueTypeLabel issue.issueType, "Title" AE..= issue.title] <> case Issues.issuePayload issue of
+        Just (Issues.ApiChangeP d) -> ["Schema observation" AE..= d]
+        payload -> [AK.fromText k AE..= v | (k, v) <- maybe [] (snd . payloadFacts Full issue) payload]
 
 
 data EnrichmentResult = Observed | Applied
