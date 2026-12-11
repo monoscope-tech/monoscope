@@ -1850,6 +1850,7 @@ publishIssueFix pid fid = do
           Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{published.run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|] >>= \case
             True -> pure $ Right ()
             False -> do
+              -- The internal collector counts fix PRs by this title (monoscope.code_agents.project fix_prs_7d).
               let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
               queued <- raise $ runExceptT $ askForProof pid fid published (fromIntegral receipt.number)
               whenRight (Left Publication.GitHubFailure) queued $ const $ Right () <$ Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
