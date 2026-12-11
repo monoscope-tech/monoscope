@@ -640,9 +640,9 @@ spec = describe "API v1" do
             , ("modern ping is removed", [v, mh "ping"], req "ping" [meta], 404, Just (-32601))
             , ("invalid cursor", [], req "tools/list" ["cursor" AE..= ("x" :: Text)], 200, Just (-32602))
             ]
-      results <- forM cases \(_, hs, body, _, _) -> send hs body
-      [(l, s, r ^? key "error" . key "code" . _Integer) | ((l, _, _, _, _), (s, _, r)) <- zip cases results] `shouldBe` [(l, s, c) | (l, _, _, s, c) <- cases]
-      let result label = maybe AE.Null (\(_, _, r) -> r) $ List.lookup label (zip (map (\(l, _, _, _, _) -> l) cases) results)
+      results <- forM cases \(l, hs, body, _, _) -> (l,) <$> send hs body
+      [(l, s, r ^? key "error" . key "code" . _Integer) | (l, (s, _, r)) <- results] `shouldBe` [(l, s, c) | (l, _, _, s, c) <- cases]
+      let result label = maybe AE.Null (\(_, _, r) -> r) $ List.lookup label results
       result "legacy initialize" ^? key "result" . key "protocolVersion" `shouldBe` Just "2025-06-18"
       result "modern discover" ^.. key "result" . cosmos . key "resultType" `shouldBe` ["complete"]
       result "unsupported version" ^? key "error" . key "data" . key "requested" `shouldBe` Just "2099-01-01"
