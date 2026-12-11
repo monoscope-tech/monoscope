@@ -162,6 +162,11 @@ appCredential :: HI.Sql
 appCredential = [HI.sql|c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL|]
 
 
+-- | Mapping @m@ covers issue @i@'s service: it names it, or is repository-wide (no service) and the issue has one.
+serviceMapped :: HI.Sql
+serviceMapped = [HI.sql|coalesce(m.service, i.service) = i.service|]
+
+
 createRun :: DB es => ProjectId -> FixId -> IssueId -> CodeMappingId -> Revision -> UUIDId "guest_image" -> Eff es (Maybe FixId)
 createRun pid fid issue mapping base image =
   Hasql.interpOne
@@ -169,7 +174,7 @@ createRun pid fid issue mapping base image =
     SELECT #{fid}, p.id, i.id, jsonb_build_object('mappingId', m.id, 'credentialId', c.id, 'installationId', c.installation_id, 'owner', m.owner, 'repo', m.repo,
       'service', i.service, 'base', #{base}, 'imageBuildId', #{image}), p.billing_provider, p.customer_id
     FROM projects.projects p JOIN apis.issues i ON i.project_id = p.id
-    JOIN projects.code_mappings m ON m.project_id = p.id AND (m.service = i.service OR (m.service IS NULL AND i.service IS NOT NULL))
+    JOIN projects.code_mappings m ON m.project_id = p.id AND ^{serviceMapped}
     JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = p.id
     WHERE p.id = #{pid} AND p.deleted_at IS NULL AND i.id = #{issue} AND i.archived_at IS NULL
       AND m.id = #{mapping} AND ^{appCredential}
@@ -189,7 +194,7 @@ autofixCandidates pid n =
   Time.currentTime >>= \now ->
     Hasql.interp
       [HI.sql|SELECT DISTINCT ON (tried.n, i.created_at, i.id) i.id, m.id FROM apis.issues i
-    JOIN projects.code_mappings m ON m.project_id = i.project_id AND (m.service = i.service OR (m.service IS NULL AND i.service IS NOT NULL))
+    JOIN projects.code_mappings m ON m.project_id = i.project_id AND ^{serviceMapped}
     JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = i.project_id
     CROSS JOIN LATERAL (SELECT count(*) AS n, max(f.created_at) AS last FROM projects.issue_fix_runs f WHERE f.issue_id = i.id) tried
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
@@ -254,7 +259,7 @@ recordStepWith scope pid fid expected sid step = do
               JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = p.id
               WHERE r.id = #{fid} AND r.project_id = #{pid} AND r.version = #{expected} AND p.deleted_at IS NULL
                 AND ((#{owner} IS NULL AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_jobs j WHERE j.run_id = r.id)) OR r.id IN (SELECT run_id FROM leased))
-                AND i.archived_at IS NULL AND i.service = r.setup->>'service' AND coalesce(m.service, i.service) = i.service
+                AND i.archived_at IS NULL AND i.service = r.setup->>'service' AND ^{serviceMapped}
                 AND m.owner = r.setup->>'owner' AND m.repo = r.setup->>'repo'
                 AND c.id = (r.setup->>'credentialId')::uuid AND c.installation_id = (r.setup->>'installationId')::bigint
                 AND ^{appCredential}

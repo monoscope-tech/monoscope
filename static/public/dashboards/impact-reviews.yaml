@@ -18,124 +18,6 @@ discovery_metrics:
 widgets: []
 
 tabs:
-  - name: Customers
-    icon: users
-    widgets:
-      - type: table
-        title: Code agents by customer
-        description: Every project with a connected repository, from the internal collector (monoscope.code_agents.project, last 5 minutes). Unmapped repositories, and ones whose GitHub account was removed (No account), review and fix nothing; Reviews on / Autofix on are the active routines; counts cover the last 7 days. Failed fix runs include ones blocked on our environment and ones that found an open Monoscope PR already fixing the issue.
-        layout: { w: 12, h: 5 }
-        columns:
-          - field: project
-            title: Project
-          - field: repos_connected
-            title: Repos
-            column_type: number
-          - field: repos_without_account
-            title: No account
-            column_type: number
-            progress: column_percent
-            progress_variant: error
-          - field: repos_unmapped
-            title: Unmapped
-            column_type: number
-            progress: column_percent
-            progress_variant: error
-          - field: review_routine_active
-            title: Reviews on
-            column_type: number
-          - field: autofix_routine_active
-            title: Autofix on
-            column_type: number
-          - field: prs_seen_7d
-            title: PRs seen
-            column_type: number
-          - field: reviews_7d
-            title: Reviews
-            column_type: number
-          - field: reviews_completed_7d
-            title: Completed
-            column_type: number
-          - field: reviews_incomplete_7d
-            title: Incomplete
-            column_type: number
-            progress: column_percent
-            progress_variant: error
-          - field: fix_runs_7d
-            title: Fix runs
-            column_type: number
-          - field: fix_runs_fixed_7d
-            title: Fixed
-            column_type: number
-          - field: fix_runs_unfixed_7d
-            title: Unfixed
-            column_type: number
-          - field: fix_runs_failed_7d
-            title: Failed
-            column_type: number
-            progress: column_percent
-            progress_variant: error
-          - field: fix_prs_7d
-            title: Fix PRs
-            column_type: number
-          - field: project_id
-            title: Project ID
-        sql: |
-          SELECT attributes->>'project' AS project, attributes->>'project_id' AS project_id,
-            MAX(CASE WHEN attributes->>'signal' = 'repos_connected' THEN value END) AS repos_connected,
-            MAX(CASE WHEN attributes->>'signal' = 'repos_without_account' THEN value END) AS repos_without_account,
-            MAX(CASE WHEN attributes->>'signal' = 'repos_unmapped' THEN value END) AS repos_unmapped,
-            MAX(CASE WHEN attributes->>'signal' = 'review_routine_active' THEN value END) AS review_routine_active,
-            MAX(CASE WHEN attributes->>'signal' = 'autofix_routine_active' THEN value END) AS autofix_routine_active,
-            MAX(CASE WHEN attributes->>'signal' = 'prs_seen_7d' THEN value END) AS prs_seen_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'reviews_7d' THEN value END) AS reviews_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'reviews_completed_7d' THEN value END) AS reviews_completed_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'reviews_incomplete_7d' THEN value END) AS reviews_incomplete_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_7d' THEN value END) AS fix_runs_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_fixed_7d' THEN value END) AS fix_runs_fixed_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_unfixed_7d' THEN value END) AS fix_runs_unfixed_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_failed_7d' THEN value END) AS fix_runs_failed_7d,
-            MAX(CASE WHEN attributes->>'signal' = 'fix_prs_7d' THEN value END) AS fix_prs_7d
-          FROM otel_metrics
-          WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.code_agents.project' AND timestamp > now() - interval '5 minutes'
-          GROUP BY 1, 2
-          ORDER BY repos_unmapped + repos_without_account DESC, fix_runs_failed_7d DESC, project
-
-      - type: timeseries
-        title: Fix runs by customer
-        description: Fix runs started in the trailing 7 days, per project.
-        query: metrics | where metric_name == "monoscope.code_agents.project" and attributes.signal == "fix_runs_7d" | summarize max(value) by bin_auto(timestamp), attributes.project
-        layout: { w: 6, h: 4 }
-      - type: timeseries
-        title: Pull requests reviewed by customer
-        description: Review runs in the trailing 7 days, per project. A customer whose line sits at zero while it opens pull requests is not being reviewed.
-        query: metrics | where metric_name == "monoscope.code_agents.project" and attributes.signal == "reviews_7d" | summarize max(value) by bin_auto(timestamp), attributes.project
-        layout: { w: 6, h: 4 }
-
-      - type: table
-        title: GitHub deliveries by repository and outcome
-        description: Each pull_request and issue_comment delivery from the github.webhook span. Unmapped means a connected repository with no code mapping, so the pull request was not reviewed; NotReviewable covers drafts, closed pull requests and repositories no project connects.
-        layout: { w: 12, h: 4 }
-        columns:
-          - field: repository
-            title: Repository
-          - field: outcome
-            title: Outcome
-          - field: deliveries
-            title: Deliveries
-            column_type: number
-            progress: column_percent
-          - field: last_seen
-            title: Last seen
-        sql: |
-          SELECT attributes->'vcs'->'repository'->>'name' AS repository, attributes->'monoscope'->'webhook'->>'outcome' AS outcome,
-            COUNT(*) AS deliveries, MAX(timestamp) AS last_seen
-          FROM otel_logs_and_spans
-          WHERE project_id='{{project_id}}' AND name = 'github.webhook' {{time_filter}}
-          GROUP BY 1, 2
-          ORDER BY repository, deliveries DESC
-          LIMIT 200
-
   - name: Overview
     icon: grid
     widgets:
@@ -278,6 +160,128 @@ tabs:
           WHERE project_id='{{project_id}}' AND kind = 'log' AND body::text = '"PR review ask received"' {{time_filter}}
           GROUP BY 1, 2
           ORDER BY asks DESC
+
+  - name: Customers
+    icon: users
+    widgets:
+      - type: table
+        title: Code agents by customer
+        description: Every project with a connected repository, from the internal collector (monoscope.code_agents.project, last 5 minutes). Unmapped repositories, and ones whose GitHub account was removed (No account), review and fix nothing; Reviews on / Autofix on are the active routines; counts cover the last 7 days. Unfixed runs traced a root cause but could not verify a fix; Already in a PR found an open Monoscope PR fixing it; Failed runs errored before submitting.
+        layout: { w: 12, h: 5 }
+        columns:
+          - field: project
+            title: Project
+          - field: repos_connected
+            title: Repos
+            column_type: number
+          - field: repos_without_account
+            title: No account
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: repos_unmapped
+            title: Unmapped
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: review_routine_active
+            title: Reviews on
+            column_type: number
+          - field: autofix_routine_active
+            title: Autofix on
+            column_type: number
+          - field: prs_seen_7d
+            title: PRs seen
+            column_type: number
+          - field: reviews_7d
+            title: Reviews
+            column_type: number
+          - field: reviews_completed_7d
+            title: Completed
+            column_type: number
+          - field: reviews_incomplete_7d
+            title: Incomplete
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: fix_runs_7d
+            title: Fix runs
+            column_type: number
+          - field: fix_runs_fixed_7d
+            title: Fixed
+            column_type: number
+          - field: fix_runs_unfixed_7d
+            title: Unfixed
+            column_type: number
+          - field: fix_runs_duplicate_7d
+            title: Already in a PR
+            column_type: number
+          - field: fix_runs_failed_7d
+            title: Failed
+            column_type: number
+            progress: column_percent
+            progress_variant: error
+          - field: fix_prs_7d
+            title: Fix PRs
+            column_type: number
+          - field: project_id
+            title: Project ID
+        sql: |
+          SELECT attributes->>'project' AS project, attributes->>'project_id' AS project_id,
+            MAX(CASE WHEN attributes->>'signal' = 'repos_connected' THEN value END) AS repos_connected,
+            MAX(CASE WHEN attributes->>'signal' = 'repos_without_account' THEN value END) AS repos_without_account,
+            MAX(CASE WHEN attributes->>'signal' = 'repos_unmapped' THEN value END) AS repos_unmapped,
+            MAX(CASE WHEN attributes->>'signal' = 'review_routine_active' THEN value END) AS review_routine_active,
+            MAX(CASE WHEN attributes->>'signal' = 'autofix_routine_active' THEN value END) AS autofix_routine_active,
+            MAX(CASE WHEN attributes->>'signal' = 'prs_seen_7d' THEN value END) AS prs_seen_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'reviews_7d' THEN value END) AS reviews_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'reviews_completed_7d' THEN value END) AS reviews_completed_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'reviews_incomplete_7d' THEN value END) AS reviews_incomplete_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_7d' THEN value END) AS fix_runs_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_fixed_7d' THEN value END) AS fix_runs_fixed_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_unfixed_7d' THEN value END) AS fix_runs_unfixed_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_duplicate_7d' THEN value END) AS fix_runs_duplicate_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_runs_failed_7d' THEN value END) AS fix_runs_failed_7d,
+            MAX(CASE WHEN attributes->>'signal' = 'fix_prs_7d' THEN value END) AS fix_prs_7d
+          FROM otel_metrics
+          WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.code_agents.project' AND timestamp > now() - interval '5 minutes'
+          GROUP BY 1, 2
+          ORDER BY repos_unmapped DESC, repos_without_account DESC, fix_runs_failed_7d DESC, project
+
+      - type: timeseries
+        title: Fix runs by customer
+        description: Fix runs started in the trailing 7 days, per project.
+        query: metrics | where metric_name == "monoscope.code_agents.project" and attributes.signal == "fix_runs_7d" | summarize max(value) by bin_auto(timestamp), attributes.project
+        layout: { w: 6, h: 4 }
+      - type: timeseries
+        title: Pull requests reviewed by customer
+        description: Review runs in the trailing 7 days, per project. A customer whose line sits at zero while it opens pull requests is not being reviewed.
+        query: metrics | where metric_name == "monoscope.code_agents.project" and attributes.signal == "reviews_7d" | summarize max(value) by bin_auto(timestamp), attributes.project
+        layout: { w: 6, h: 4 }
+
+      - type: table
+        title: GitHub deliveries by repository and outcome
+        description: Each pull_request and issue_comment delivery from the github.webhook span. Unmapped means a connected repository with no code mapping, so the pull request was not reviewed; NotReviewable covers drafts, closed pull requests and repositories no project connects.
+        layout: { w: 12, h: 4 }
+        columns:
+          - field: repository
+            title: Repository
+          - field: outcome
+            title: Outcome
+          - field: deliveries
+            title: Deliveries
+            column_type: number
+            progress: column_percent
+          - field: last_seen
+            title: Last seen
+        sql: |
+          SELECT attributes->'vcs'->'repository'->>'name' AS repository, attributes->'monoscope'->'webhook'->>'outcome' AS outcome,
+            COUNT(*) AS deliveries, MAX(timestamp) AS last_seen
+          FROM otel_logs_and_spans
+          WHERE project_id='{{project_id}}' AND name = 'github.webhook' {{time_filter}}
+          GROUP BY 1, 2
+          ORDER BY repository, deliveries DESC
+          LIMIT 200
 
   - name: Proof health
     icon: flask

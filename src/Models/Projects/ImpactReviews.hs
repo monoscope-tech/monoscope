@@ -198,7 +198,7 @@ data Reception = RunQueued | JoinedRun | NotReviewable | Unmapped
 
 
 answered :: Reception -> Bool
-answered = (`elem` [RunQueued, JoinedRun])
+answered = \case RunQueued -> True; JoinedRun -> True; NotReviewable -> False; Unmapped -> False
 
 
 data PullRequestState = Open | Draft | Closed
