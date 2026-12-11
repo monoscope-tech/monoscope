@@ -659,9 +659,11 @@ spec = describe "API v1" do
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
         `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
-      -- Discovery: a browser at the MCP URL gets setup steps, clients get 405; the card and catalog point at the endpoint.
-      setup <- request app H.methodGet "/api/v1/mcp" [("Accept", "text/html")] ""
-      (status setup, Auth.mcpResource host Nothing `T.isInfixOf` decodeUtf8 (WT.simpleBody setup)) `shouldBe` (200, True)
+      -- Discovery: any GET but a client's event-stream probe gets setup steps (directory crawlers send no
+      -- text/html: setupPage_crawlerWithoutAccept_got405); the card and catalog point at the endpoint.
+      forM_ @[] [[("Accept", "text/html")], [], [("Accept", "*/*")]] \accept -> do
+        setup <- request app H.methodGet "/api/v1/mcp" accept ""
+        (status setup, Auth.mcpResource host Nothing `T.isInfixOf` decodeUtf8 (WT.simpleBody setup)) `shouldBe` (200, True)
       status <$> request app H.methodGet "/api/v1/mcp" [("Accept", "text/event-stream"), bearer apiKey] "" `shouldReturn` 405
       card <- AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet "/api/v1/mcp/server-card" [] ""
       (card ^? _Just . key "name" . _String, card ^? _Just . key "remotes" . nth 0 . key "url" . _String) `shouldBe` (Just "com.monoscopehq/mcp", Just (Auth.mcpResource host Nothing))
