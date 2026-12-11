@@ -1,3 +1,4 @@
+{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
 module Pages.Charts.Charts (queryMetrics, queryProjectMetrics, queryMetricsStream, queryMetricsWithCacheUsing, ChartStream, streamQuery_, StreamDesynced (..), MetricsData (..), MetricsStats (..), DataType (..), convertTimestampsToMs) where
@@ -50,9 +51,9 @@ import Pkg.DeriveUtils (DB, pgSpan)
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), analysisShapes, applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (Subject (..))
-import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, queryErrorText, rowFiltersOnly)
+import Pkg.Parser.Stats (AggFunction (..), BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, primaryAlertAggs, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
-import Relude
+import Relude hiding (Sum)
 import Servant qualified
 import Servant.Server (ServerError (errBody), err400)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
@@ -118,7 +119,7 @@ queryProjectMetrics :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es,
 queryProjectMetrics dbSource (maybeToMonoid -> respDataType) pid queryM querySQLM sinceM fromM toM sourceM binDensityM allParams = do
   authCtx <- Effectful.Reader.Static.ask @AuthContext
   now <- Time.currentTime
-  let ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM binDensityM queryM querySQLM allParams
+  let ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery respDataType pid now (Components.TimePicker sinceM fromM toM) sourceM binDensityM queryM querySQLM allParams
   resolved <- liftIO $ resolveCohorts authCtx pid now parsed
   case (resolved, sql) of
     (Left err, _) -> pure (emptyMetricsFor now fromD toD){error = Just err}
@@ -163,8 +164,8 @@ nameCategories cfg ast md
 
 -- | Shared preparation; scope errors precede KQL diagnostics on both transports.
 -- Chart routes supply the authenticated environment and service.
-prepareChartQuery :: Projects.ProjectId -> UTCTime -> Components.TimePicker -> Maybe Text -> Maybe BinDensity -> Maybe Text -> Maybe Text -> [(Text, Maybe Text)] -> ChartQuery
-prepareChartQuery pid now timePicker sourceM densityM queryM querySQLM allParams = ChartQuery{..}
+prepareChartQuery :: DataType -> Projects.ProjectId -> UTCTime -> Components.TimePicker -> Maybe Text -> Maybe BinDensity -> Maybe Text -> Maybe Text -> [(Text, Maybe Text)] -> ChartQuery
+prepareChartQuery requested pid now timePicker sourceM densityM queryM querySQLM allParams = ChartQuery{..}
   where
     (fromD, toD, currentRange) = Components.parseTimeRange now timePicker
     density = fromMaybe def densityM
@@ -180,7 +181,9 @@ prepareChartQuery pid now timePicker sourceM densityM queryM querySQLM allParams
     -- Rendering nested KQL functions costs depth times length, and /widget inflates up to 1 MiB.
     kqlParsed
       | T.compareLength kql 65536 == GT = Left $ "Query is " <> show (T.length kql) <> " characters; the limit is 65536."
-      | otherwise = first queryErrorText $ parseQueryDiagnosed source kql
+      | otherwise = do
+          ast <- first queryErrorText $ parseQueryDiagnosed source kql
+          if isNothing sql then validateNumericChart requested ast else Right ast
     liveRange = maybe False (T.null . snd) currentRange
 
 
@@ -242,6 +245,39 @@ rawSqlScopeError environment service template
   | isJust environment && isNothing service = Just "This raw SQL widget must include {{query_ast_filters}} to respect the selected environment."
   | isNothing environment && isJust service = Just "This raw SQL widget must include {{query_ast_filters}} to respect the selected service."
   | otherwise = Just "This raw SQL widget must include {{query_ast_filters}} to respect the selected environment and service."
+
+
+-- | Compile both complete and streamed KQL chart queries. The scalar JSON
+-- decoder needs a JSON column, not the native SQL type of the aggregate.
+--
+-- >>> import Pkg.Parser (fixedUTCTime, parseQueryToAST)
+-- >>> let q = parseQueryToAST "summarize count()"; cfg = defSqlQueryCfg def fixedUTCTime Nothing Nothing
+-- >>> (T.isPrefixOf "SELECT to_jsonb(value)" . kqlChartSQL DTJson cfg) <$> q
+-- Right True
+-- >>> (T.isPrefixOf "SELECT count(" . kqlChartSQL DTFloat cfg) <$> q
+-- Right True
+kqlChartSQL :: DataType -> SqlQueryCfg -> [Section] -> Text
+kqlChartSQL decoder cfg ast
+  | decoder == DTJson && resultShape ast == Scalar = "SELECT to_jsonb(value) FROM (" <> statement <> ") AS scalar_result(value)"
+  | otherwise = statement
+  where
+    statement = maybeToMonoid (snd $ queryASTToComponents cfg ast).finalSummarizeQuery
+
+
+-- | Numeric chart decoders cannot plot explicitly text-valued measures. Field-
+-- dependent types are still checked by the backend, as with a single measure.
+validateNumericChart :: DataType -> [Section] -> Either Text [Section]
+validateNumericChart requested ast
+  | decoderFor requested ast == DTMetric
+  , resultShape ast == TimeSeries
+  , any returnsText (primaryAlertAggs $ concat [metrics | SummarizeCommand metrics _ <- ast]) =
+      Left "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
+  | otherwise = Right ast
+  where
+    returnsText = \case
+      ToString{}; Strcat{} -> True
+      Count{}; CountIf{}; DCount{}; P50{}; P75{}; P90{}; P95{}; P99{}; P100{}; Percentile{}; Percentiles{}; Sum{}; Avg{}; Min{}; Max{}; Median{}; Stdev{}; Range{} -> False
+      Series{}; Coalesce{}; Iff{}; Case{}; Round{}; ToFloat{}; ToInt{}; Plain{}; ArithExpr{} -> False
 
 
 -- | Pick the result decoder when the caller didn't. @DTMetric@ pivots on a
@@ -314,8 +350,7 @@ queryMetricsWithCache authCtx dbSource respDataType pid source queryAST sqlQuery
   queryMetricsWithCacheUsing executeQueryWith Nothing respDataType pid source queryAST sqlQueryCfg originalQuery now live
   where
     executeQueryWith cfg ast _ = do
-      let (_, qc) = queryASTToComponents cfg ast
-          sqlQuery = maybeToMonoid qc.finalSummarizeQuery
+      let sqlQuery = kqlChartSQL respDataType cfg ast
           tbl = display (fromMaybe SSpans source)
       withChartSpan
         tbl
@@ -582,7 +617,7 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
         let chartData = coerce (V.fromList rows) :: V.Vector (V.Vector Text)
         pure baseMetricsData{dataText = chartData, rowsCount = fromIntegral $ V.length chartData}
       DTJson -> do
-        chartData <- V.fromList <$> runQ
+        chartData <- V.fromList . map (V.map (fromMaybe AE.Null)) <$> (runQ :: IO [V.Vector (Maybe AE.Value)])
         pure baseMetricsData{dataJSON = chartData, rowsCount = fromIntegral $ V.length chartData}
 
 
@@ -738,7 +773,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
   now <- Time.currentTime
   pid <- requireProject pidM
   let requested = maybeToMonoid dataTypeM
-      ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery pid now (Components.TimePicker sinceM fromM toM) sourceM densityM queryM querySQLM allParams
+      ChartQuery{config = cfg@SqlQueryCfg{dateRange = (fromD, toD), source}, ..} = prepareChartQuery requested pid now (Components.TimePicker sinceM fromM toM) sourceM densityM queryM querySQLM allParams
       run emit =
         resolveCohorts authCtx pid now parsed >>= \case
           Left message -> pure $ Left message
@@ -746,15 +781,13 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
             let actual = if isJust sql then requested else decoderFor requested ast
                 convert = nameCategories cfg ast . convertTimestampsToMs . coerceBinnedScalar requested actual
             let fetch cfg' ast' progress = do
-                  let (_, parts) = queryASTToComponents cfg' ast'
-                      (start, end) = cfg'.dateRange
+                  let (start, end) = cfg'.dateRange
                       key = QC.generateCacheKey pid source ast' cfg'
                       fixed = QC.rewriteBinAutoToFixed key.binInterval ast'
                       readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx pid dbSource
                       runChunk chunkCfg = do
-                        let (_, chunkParts) = queryASTToComponents chunkCfg fixed
-                            (chunkFrom, chunkTo) = chunkCfg.dateRange
-                        result <- readMetrics Nothing (maybeToMonoid chunkParts.finalSummarizeQuery) chunkFrom chunkTo
+                        let (chunkFrom, chunkTo) = chunkCfg.dateRange
+                        result <- readMetrics Nothing (kqlChartSQL actual chunkCfg fixed) chunkFrom chunkTo
                         either throwIO pure result
                   case (actual, chunkableChart ast', start, end) of
                     (DTMetric, True, Just a, Just b) | QC.chunkIntervalSupported key.binInterval && b > addUTCTime 86400 a -> do
@@ -772,7 +805,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
                     -- One aggregate query sends its rows in one burst once grouping finishes; framing
                     -- that burst as partials only redraws the chart. The chunked path has real progress.
                     _ -> do
-                      result <- readMetrics Nothing (maybeToMonoid parts.finalSummarizeQuery) start end
+                      result <- readMetrics Nothing (kqlChartSQL actual cfg' ast') start end
                       either throwIO pure result
             result <- tryAny $ case sql of
               Just template ->

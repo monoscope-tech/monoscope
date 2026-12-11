@@ -48,6 +48,7 @@ import Pkg.MonitorConfig (MonitorCondition (unit), MonitorConfig (condition, env
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.TestUtils
 import Pkg.UsageTelemetry qualified as UsageTelemetry
+import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Servant (NoContent (..))
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
@@ -554,6 +555,53 @@ spec = describe "API v1" do
       map (\e -> (e.urlPath, e.host, e.serviceName)) endpoints.items `shouldBe` [("/api-v1-probe", "probe.test", Just "probe")]
       ep <- maybe (fail "probe endpoint not listed") pure (viaNonEmpty head endpoints.items)
       (.summary.hash) <$> runB (ApiH.apiEndpointGet testPid ep.id) `shouldReturn` "api-v1-probe"
+
+    it "provider metrics return both counts over REST and MCP" \tr -> do
+      pid <- createTestProject tr "Provider metrics fixture"
+      apiKey <- createTestAPIKey tr pid "provider-metrics"
+      let query = "kind == \"client\" and attributes.server.address in (\"provider.example\")" :: Text
+          summarize = " | summarize calls=count(), errors=countif(status_code==\"ERROR\") by bin_auto(timestamp)"
+          binned = query <> summarize
+          scalar = query <> " | summarize count()"
+          params = [("from", "2024-12-31T23:58:00Z"), ("to", "2025-01-01T00:00:00Z")] :: [(Text, Text)]
+          rest q extra = do
+            response <- getPath tr ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey]
+            status response `shouldBe` 200
+            either fail pure $ AE.eitherDecode @MetricsData (WT.simpleBody response)
+          chart :: Text -> MetricsData -> (Text, Maybe Text, [Text], [[Maybe Double]])
+          chart label md = (label, md.error, V.toList md.headers, V.toList $ V.map (V.toList . V.drop 1) md.dataset)
+          check label md =
+            chart label md `shouldBe` (label, Nothing, ["timestamp", "calls", "errors"], [[Just 2, Just 1], [Just 1, Just 0]])
+          host = "provider.example" :: Text
+          client = PT.Span'SPAN_KIND_CLIENT
+          server = PT.Span'SPAN_KIND_SERVER
+          ok = PT.Status'STATUS_CODE_OK
+          err = PT.Status'STATUS_CODE_ERROR
+      for_ @[] [(90, host, client, ok), (90, host, client, err), (30, host, client, ok), (30, "other.example", client, err), (30, host, server, err)] \(before, provider, kind, code) -> do
+        traceIdText <- UUID.toText <$> UUIDV4.nextRandom
+        spanIdText <- UUID.toText <$> UUIDV4.nextRandom
+        ingestSpanReq tr $ withSpanKind kind $ withSpanStatus code $ mkSpanRequest traceIdText spanIdText Nothing "provider request" [] Nothing [mkAttr "server.address" provider] (mkResource apiKey []) (addUTCTime (negate before) frozenTime)
+      check "REST binned" =<< rest binned []
+      check "REST float and integer" =<< rest (query <> " | summarize calls=count(), errors=toint(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
+      grouped <- rest ("kind == \"client\" and attributes.server.address in (\"provider.example\", \"other.example\")" <> summarize <> ", attributes.server.address") []
+      chart "REST grouped" grouped
+        `shouldBe` ("REST grouped", Nothing, ["timestamp", "other.example / calls", "other.example / errors", "provider.example / calls", "provider.example / errors"], [[Nothing, Nothing, Just 2, Just 1], [Just 1, Just 1, Just 1, Just 0]])
+      absentGroup <- rest (binned <> ", attributes.server.port | take 1") []
+      chart "REST missing group and take" absentGroup
+        `shouldBe` ("REST missing group and take", Nothing, ["timestamp", "null / calls", "null / errors"], [[Just 1, Just 0]])
+      derived <- rest (binned <> " | extend ok=calls - errors, error_pct=100.0 * errors / calls") []
+      chart "REST derived measures" derived `shouldBe` ("REST derived measures", Nothing, ["timestamp", "error_pct", "ok"], [[Just 50, Just 1], [Just 0, Just 1]])
+      invalid <- rest (query <> " | summarize calls=count(), label=tostring(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
+      invalid.error `shouldBe` Just "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
+      metric <- rest scalar [("data_type", "json")]
+      ("REST scalar JSON" :: Text, metric.error, metric.dataJSON) `shouldBe` ("REST scalar JSON", Nothing, V.singleton $ V.singleton $ AE.Number 3)
+      response <- request (topAppWithHTTP (runHTTPGolden "./test/golden/") tr) H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
+      status response `shouldBe` 200
+      envelope <- either fail pure $ AE.eitherDecode @AE.Value (WT.simpleBody response)
+      envelope ^? key "result" . key "isError" `shouldBe` Just (AE.Bool False)
+      case envelope ^? key "result" . key "structuredContent" of
+        Just result -> either fail (check "MCP binned") $ AET.parseEither AE.parseJSON result
+        Nothing -> expectationFailure "MCP did not return a structured metrics result"
 
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
