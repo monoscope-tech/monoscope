@@ -633,7 +633,7 @@ enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.O
 approveSetup :: (DB es, LLM.LLM :> es, Log.Log :> es, Reader AuthContext :> es, Time.Time :> es) => Reviews.ReviewRun -> Text -> Eff es (Maybe Text)
 approveSetup run setup = do
   config <- (.config) <$> ask @AuthContext
-  Decisions.setupRejection <$> (Decisions.decide config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupQuestions >>= Decisions.orElse "Proof setup check could not run; the setup is kept" mempty)
+  Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
 
 
 -- | The learned proof setup, mirrored to the project wiki so people and agents can read and correct it.

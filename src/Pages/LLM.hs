@@ -963,8 +963,8 @@ evaluateSignals pid = do
     forM_ wanted \c -> do
       let asked = [sig | sig <- signals, c.key `elem` map (.key) (pending sig)]
           text = conversationText c.title $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
-      answers <- Decisions.decide ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= text]) (Decisions.signalQuestions [(sig.id.toText, sig.name, sig.description) | sig <- asked]) >>= Decisions.orElse ("LLM signal evaluation failed for conversation " <> c.key) mempty
-      let (sids, matched, reasons) = unzip3 [(sig.id, Decisions.settle p == Decisions.Yes, Decisions.signalReason p) | sig <- asked, Just p <- [M.lookup sig.id.toText (Decisions.nouls answers)]]
+      ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= text]) (Decisions.signals [(sig.id.toText, sig.name, sig.description) | sig <- asked])
+      let (sids, matched, reasons) = unzip3 [(sig.id, Decisions.settle p == Decisions.Yes, Decisions.signalReason p) | (sig, p) <- zip asked ps]
       unless (null sids)
         $ Hasql.interpExecute_
           [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)

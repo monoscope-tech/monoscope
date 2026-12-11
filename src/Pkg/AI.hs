@@ -967,7 +967,7 @@ runNlSearch pid config tzRaw input = do
   now <- Time.currentTime
   facets <- SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now
   -- Values the request names move to the front of their field, so the query uses the data's spelling.
-  pinned <- fmap Decisions.pinnedValues $ Decisions.orElse "Search grounding failed; facets keep their order" mempty =<< Decisions.decide config pid Projects.UsageInteractive (AE.object ["request" AE..= input]) (Decisions.facetQuestions [(f, map (\(FacetValue v _) -> v) vals) | Just summary <- [facets], let FacetData m = summary.facetJson, f <- keyFacetFields, Just vals <- [HM.lookup f m]])
+  pinned <- Decisions.decideOr "Search grounding failed; facets keep their order" [] config pid Projects.UsageInteractive (AE.object ["request" AE..= input]) (Decisions.pinnedValues [(f, map (\(FacetValue v _) -> v) vals) | Just summary <- [facets], let FacetData m = summary.facetJson, f <- keyFacetFields, Just vals <- [HM.lookup f m]])
   let front f = sortOn (\(FacetValue v _) -> (f, v) `notElem` pinned)
       grounded = facets <&> \summary -> let FacetData m = summary.facetJson in summary{facetJson = FacetData $ HM.mapWithKey front m}
   fmap render <$> runAgenticQuery ((nlSearchConfig pid grounded tzRaw){sourceConfig = Just config}) input config.openaiModel config.openaiApiKey

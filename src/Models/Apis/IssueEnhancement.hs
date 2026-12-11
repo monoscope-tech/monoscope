@@ -28,13 +28,13 @@ import Relude hiding (id)
 
 -- | The LLM writes the prose (title, briefing, root cause); one decision request over the issue's
 -- facts settles severity, error category and migration complexity.
-enrichIssue :: (Text -> Eff es (Either Text Text)) -> Decisions.Judge es -> UTCTime -> Issues.Issue -> Eff es (Either Text IssueEnrichment)
+enrichIssue :: (Text -> Eff es (Either Text Text)) -> (AE.Value -> Decisions.Ask Decisions.IssueJudgement -> Eff es (Either Decisions.DecisionFailure Decisions.IssueJudgement)) -> UTCTime -> Issues.Issue -> Eff es (Either Text IssueEnrichment)
 enrichIssue complete judge analyzedAt issue = runExceptT do
   let runtime = case Issues.issuePayload issue of Just (Issues.RuntimeExceptionP d) -> Just d; _ -> Nothing
   enhancedTitle <- ExceptT $ generateEnhancedTitle complete issue
   (enhancedDescription, recommendedAction) <- ExceptT $ generateEnhancedDescription complete issue
   cause <- traverse (ExceptT . fmap (>>= nonEmptyLine) . complete . buildAnalysisPrompt) runtime
-  verdict <- ExceptT $ (maybeToRight "Decision answers name no complexity level" . Decisions.issueJudgement <=< first show) <$> judge facts (Decisions.issueQuestions (issue.issueType /= Issues.ApiChange) (isJust runtime))
+  verdict <- ExceptT $ first show <$> judge facts (Decisions.issueJudgement (issue.issueType /= Issues.ApiChange) (isJust runtime))
   pure
     IssueEnrichment
       { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = verdict.complexity}

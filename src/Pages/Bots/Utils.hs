@@ -233,8 +233,8 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
       config <- maybe ((.config) <$> ask @AuthContext) pure sourceConfig
       (open, _) <- if T.null config.typesafeApiKey then pure ([], 0) else Issues.selectIssues pid Issues.PIssue Issues.inboxFilters{Issues.order = Just "-updated_at", Issues.limit = 30}
       let byTitle = Map.fromList [(i.title, i) | i <- open]
-      answers <- Decisions.decide config pid Projects.UsageInteractive (AE.object ["message" AE..= userQuery, "open_issues" AE..= Map.keys byTitle]) (bool (Decisions.issueReferenceQuestions $ Map.keys byTitle) mempty (null open)) >>= Decisions.orElse "Issue reference check failed; answering without issue context" mempty
-      traverse (\issue -> buildIssuePrompt pid issue now) $ Decisions.referencedIssue answers >>= (`Map.lookup` byTitle)
+      referenced <- Decisions.decideOr "Issue reference check failed; answering without issue context" Nothing config pid Projects.UsageInteractive (AE.object ["message" AE..= userQuery, "open_issues" AE..= Map.keys byTitle]) (bool (Decisions.referencedIssue $ Map.keys byTitle) (pure Nothing) (null open))
+      traverse (\issue -> buildIssuePrompt pid issue now) $ referenced >>= (`Map.lookup` byTitle)
   facetSummaryM <- if isNothing issuePrompt then SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now else pure Nothing
   let defaults = AI.defaultAgenticConfig pid
       config =

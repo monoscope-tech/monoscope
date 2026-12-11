@@ -3580,10 +3580,9 @@ sendNewEndpointAlerts pid alertHash candidates = do
     -- are asked, and every one of them is then sent or acknowledged, so each is judged once.
     acknowledgeProbes families = do
       ctx <- ask @Config.AuthContext
-      let keyed = Decisions.indexed "family_" families
-      answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- keyed]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
+      verdicts <- Decisions.decideOr "Scanner check failed; new endpoints are announced unchecked" [] ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.scannerProbes [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- Decisions.indexed "family_" families])
       now <- Time.currentTime
-      let scanIds = V.fromList $ concat [iids | (k, (iids, _)) <- keyed, Decisions.settledAt answers k == Just Decisions.Yes]
+      let scanIds = V.fromList $ concat [iids | ((iids, _), Decisions.Yes) <- zip families verdicts]
       acked <- Issues.systemAcknowledge now scanIds
       forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
       unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
@@ -3944,7 +3943,7 @@ judgePairs :: Projects.ProjectId -> Text -> Decisions.PatternKind -> [(Text, Tex
 judgePairs pid label kind pairs = do
   ctx <- ask @Config.AuthContext
   flip foldMapM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
-    map (+ offset) . Decisions.mergedPairs <$> (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind chunk) >>= Decisions.orElse ("Pattern merge judge failed for " <> label <> " patterns") mempty)
+    (\merges -> [offset + i | (i, True) <- zip [0 ..] merges]) <$> uncurry (Decisions.decideOr ("Pattern merge judge failed for " <> label <> " patterns") [] ctx.config pid Projects.UsageBackground) (Decisions.samePatterns kind chunk)
 
 
 data MergeConfig k = MergeConfig
@@ -4337,7 +4336,7 @@ reportUnwrittenIdRules = do
 askGroupVerdicts :: Projects.ProjectId -> Text -> Decisions.GroupKind -> Decisions.GroupPass -> [(Text, Text, [Text])] -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
 askGroupVerdicts pid failMsg kind stage groups = do
   ctx <- ask @Config.AuthContext
-  (failed, answered) <- partitionEithers <$> forConcurrently groups \(k, context, members) -> bimapF (k,) ((k,) . Decisions.groupVerdict kind stage) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupRequest kind stage context members))
+  (failed, answered) <- partitionEithers <$> forConcurrently groups \(k, context, members) -> bimapF (k,) (k,) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupReview kind stage context members))
   unless (null failed) $ Log.logAttention failMsg (pid, failed)
   pure $ HM.fromList answered <$ guard (not (null answered) || null failed)
 

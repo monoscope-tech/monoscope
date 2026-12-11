@@ -19,6 +19,7 @@ import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum)
 import Data.Effectful.LLM qualified as LLM
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Effectful (Eff, IOE, (:>))
 import Effectful.Log (Log)
@@ -205,8 +206,8 @@ discoverEndpoints config pid manager normalizedUrl = do
   probes <- probeCandidateUrls manager normalizedUrl
   let reachable = filter (isJust . (.status)) probes
       described p = "URL: " <> p.url <> "\nStatus: " <> maybe "" show p.status <> "\nContent-Type: " <> p.contentType <> "\nBody: " <> p.bodySnippet
-  health <- Decisions.orElse "Onboarding health check failed; ranking by path" Nothing . fmap Just =<< Decisions.decide config pid Projects.UsageInteractive (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
-  let isHealth p = maybe (healthPath p) (\answers -> Decisions.settledAt answers p.url == Just Decisions.Yes) health
+  health <- Decisions.decideOr "Onboarding health check failed; ranking by path" Nothing config pid Projects.UsageInteractive (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Just <$> Decisions.healthChecks [(p.url, described p) | p <- reachable])
+  let isHealth p = maybe (healthPath p) ((== Just Decisions.Yes) . Map.lookup p.url) health
   pure (probes, rankEndpoints isHealth normalizedUrl reachable)
 
 
