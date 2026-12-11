@@ -3515,27 +3515,6 @@ runHostRetentionSweep authCtx pid = do
 -- read-then-write check and double-send. Issues over the hourly budget are left
 -- unclaimed rather than dropped — they keep @last_notified_at IS NULL@ and the
 -- next run picks them up.
--- | A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The ones a
--- decision model settles as probes are acknowledged instead of announced; asked only of rows about to be sent,
--- so a row is judged once.
-acknowledgeProbes :: Projects.ProjectId -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx (HashSet.HashSet Issues.IssueId)
-acknowledgeProbes pid candidates = do
-  ctx <- ask @Config.AuthContext
-  answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
-  now <- Time.currentTime
-  let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
-  acked :: V.Vector Issues.IssueId <-
-    if V.null scanIds
-      then pure mempty
-      else
-        Hasql.interp
-          [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
-             WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
-  forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
-  unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
-  pure $ HashSet.fromList $ V.toList acked
-
-
 sendNewEndpointAlerts :: Projects.ProjectId -> Text -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx ()
 sendNewEndpointAlerts _ _ [] = pass
 sendNewEndpointAlerts pid alertHash candidates = do
@@ -3563,7 +3542,7 @@ sendNewEndpointAlerts pid alertHash candidates = do
         -- one go — which is the trade this is meant to make. The alternative is
         -- what the reported incident looked like: the same family dripping out
         -- ten lines an hour for days.
-        probes <- acknowledgeProbes pid candidates
+        probes <- acknowledgeProbes
         let (toSend, overflow) = splitAt budget $ collapseEndpointAlertFamilies $ filter (not . (`HashSet.member` probes) . fst) candidates
             claimIds = V.fromList $ concatMap fst toSend
         claimedIds :: V.Vector Issues.IssueId <-
@@ -3593,6 +3572,25 @@ sendNewEndpointAlerts pid alertHash candidates = do
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
             $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
+  where
+    -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The ones a
+    -- decision model settles as probes are acknowledged instead of announced; asked only of rows about to be sent,
+    -- so a row is judged once.
+    acknowledgeProbes = do
+      ctx <- ask @Config.AuthContext
+      answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
+      now <- Time.currentTime
+      let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
+      acked :: V.Vector Issues.IssueId <-
+        if V.null scanIds
+          then pure mempty
+          else
+            Hasql.interp
+              [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
+                 WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
+      forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
+      unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
+      pure $ HashSet.fromList $ V.toList acked
 
 
 -- | Announce the new endpoints template discovery has just confirmed are
