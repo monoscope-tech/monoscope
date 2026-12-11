@@ -509,12 +509,14 @@ describe('Live Tail fields and details', () => {
   test('links from a streamed record to its time window and scope in Explorer', async () => {
     history.replaceState({}, '', '?environment=production');
     const el = await mount();
+    el.droppedServer = 3;
     el.appendRows([logRow(1)]);
     el.openDetails(el.rows[0]);
     await el.updateComplete;
 
     const link = el.querySelector('dialog a[href*="/log_explorer"]') as HTMLAnchorElement;
     expect(link).not.toBeNull();
+    expect(el.querySelector('dialog')?.textContent).toContain('2023-12-31 23:58:00 to 2024-01-01 00:02:00 UTC');
     const url = new URL(link.href);
     expect(url.pathname).toBe('/p/p1/log_explorer');
     expect(Object.fromEntries(url.searchParams)).toEqual({
@@ -549,6 +551,10 @@ describe('Live Tail fields and details', () => {
 
     const dialog = el.querySelector('dialog') as HTMLDialogElement;
     expect(dialog.textContent).toContain('Complete stored JSON');
+    const link = dialog.querySelector<HTMLAnchorElement>('a[href*="/log_explorer"]')!;
+    expect(decodeURIComponent(new URL(link.href).searchParams.get('target_event') ?? '')).toBe(
+      '00000000-0000-4000-8000-000000000001/2024-01-01T00:00:00.000Z/detailed'
+    );
     expect(dialog.textContent).toContain('complete record');
     expect(dialog.textContent).toContain('attributes.order.id');
     expect(dialog.textContent).toContain('ord-full');
