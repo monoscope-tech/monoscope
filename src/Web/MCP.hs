@@ -527,12 +527,12 @@ aiCatalog cfg host =
     ]
 
 
--- | A browser opening the MCP URL gets setup instructions; anything else gets the transport's
--- 405 (this server keeps no GET stream).
+-- | Any GET of the MCP URL gets setup instructions (browsers and directory crawlers alike); only a
+-- client asking for the event stream gets the transport's 405, since this server keeps none.
 setupPage :: Wai.Request -> (Wai.Response -> IO Wai.ResponseReceived) -> ATBaseCtx Wai.ResponseReceived
 setupPage req send = do
   url <- Reader.asks @AuthContext \ctx -> mcpResource ctx.config.hostUrl (decodeUtf8 <$> Wai.requestHeaderHost req)
-  let wantsHtml = any (\(k, v) -> k == H.hAccept && "text/html" `BS.isInfixOf` v) (Wai.requestHeaders req)
+  let wantsStream = any (\(k, v) -> k == H.hAccept && "text/event-stream" `BS.isInfixOf` v) (Wai.requestHeaders req)
       snippet = pre_ [style_ "text-align:left;background:#f3f4f6;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all"] . toHtml
       page = plainPage_ "MCP server" do
         h1_ [style_ "font-size:1.5rem"] "Monoscope MCP server"
@@ -552,6 +552,6 @@ setupPage req send = do
         p_ $ a_ [href_ "https://monoscopehq.com/docs/ai/mcp/"] "Documentation"
   liftIO
     $ send
-      if wantsHtml && Wai.requestMethod req == H.methodGet
+      if not wantsStream && Wai.requestMethod req == H.methodGet
         then Wai.responseLBS H.status200 [(H.hContentType, "text/html; charset=utf-8"), ("Vary", "Accept")] (renderBS page)
         else Wai.responseLBS H.status405 [("Allow", "POST"), ("Vary", "Accept")] ""
