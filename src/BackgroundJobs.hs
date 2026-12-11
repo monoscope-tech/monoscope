@@ -1492,6 +1492,13 @@ runHourlyJob scheduledTime hour = do
   let logDeleted msg n = when (n > 0) $ Log.logInfo msg ("deleted_count", AE.toJSON n)
   QueryCache.cleanupExpiredCache >>= logDeleted "Cleaned up expired query cache entries"
   Hasql.interpExecute [HI.sql| DELETE FROM users.device_auth_codes WHERE expires_at < now() - interval '1 hour' |] >>= logDeleted "Cleaned up expired device auth codes"
+  -- Consent mints a session before the client redeems its code; a code never redeemed leaves that session behind.
+  -- An MCP client's grant whose session went idle can no longer refresh; reconnecting mints another.
+  Hasql.interpExecute
+    [HI.sql| DELETE FROM users.persistent_sessions WHERE id IN (SELECT g.session_id FROM users.oauth_grants g JOIN users.persistent_sessions ps ON ps.id = g.session_id
+               WHERE g.access_hash IS NULL AND g.code_expires_at < now() - interval '1 hour' OR ps.updated_at < now() - make_interval(days => #{Projects.sessionMaxAgeDays}::int)) |]
+    >>= logDeleted "Cleaned up unredeemed or idle MCP OAuth grants"
+  Hasql.interpExecute [HI.sql| DELETE FROM users.oauth_clients c WHERE created_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM users.oauth_grants g WHERE g.client_id = c.client_id) |] >>= logDeleted "Cleaned up unused MCP OAuth clients"
   Hasql.interpExecute [HI.sql| DELETE FROM otel_metrics_meta WHERE last_seen_at < now() - interval '3 months' |] >>= logDeleted "Cleaned up stale metrics metadata"
   -- Pacing reads today and yesterday only.
   Hasql.interpExecute [HI.sql| DELETE FROM projects.ingest_sampling WHERE hour < now() - interval '3 days' |] >>= logDeleted "Cleaned up old free-tier sampling counters"

@@ -154,14 +154,14 @@ import Pkg.MonitorConfig (MonitorConfig)
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude hiding (ask, id)
-import Servant (Capture, Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam, QueryParam', ReqBody, ServerT, Strict, addHeader, (:-), (:>))
+import Servant (Capture', Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam', ReqBody, ReqBody', Required, ServerT, StdMethod (POST), Strict, UVerb, Union, addHeader, (:-), (:>))
 import Servant.OpenApi (HasOpenApi (..), toOpenApi)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATBaseCtx, ApiPrincipal (..))
 import Utils (hostPath)
 import Web.ApiTypes hiding (count)
 import Web.FacetsFallback (facetsFallback)
-import Web.Links (AllQueryParams, QPT, QPage)
+import Web.Links (AllQueryParams, QPage)
 import Web.Wire qualified as Wire
 
 
@@ -176,181 +176,191 @@ data Refuses (status :: Nat)
 
 type ApiV1Routes :: Type -> Type
 data ApiV1Routes mode = ApiV1Routes
-  { ingestionKey :: mode :- Refuses 401 :> Refuses 403 :> Refuses 404 :> "ingestion-key" :> Get '[JSON] (Headers '[Header "Cache-Control" Text] Wire.IngestionKey)
+  { ingestionKey :: mode :- Description "Get the project's telemetry ingestion key (prefers an ingest-only key) for configuring an OpenTelemetry SDK or collector. Returns {key}. Only admin or editor sessions may call it; API-key callers are refused. Use list_api_keys to see or manage all keys." :> Refuses 401 :> Refuses 403 :> Refuses 404 :> "ingestion-key" :> Get '[JSON] (Headers '[Header "Cache-Control" Text] Wire.IngestionKey)
   , eventsSearch
       :: mode
-        :- Refuses 400
+        :- Description "Search logs and spans with a KQL query over a time window, newest first. Returns a table: cols (column names), logsData (rows), hasMore, and traces (span trees). The main tool for investigating errors and requests. Use search_events for very long queries, get_event_context for one full record, get_schema for field names."
+          :> Refuses 400
           :> "events"
-          :> QPT "query"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "source"
-          :> QueryParam "limit" Int
-          :> QueryParam "with_children" Bool
-          :> QueryParam "include_attributes" Bool
-          :> QPT "environment"
-          :> QPT "service"
+          :> QueryParam' '[Optional, Strict, Description "KQL filter or pipeline over logs and spans, e.g. `level == \"ERROR\" and resource.service.name == \"checkout\"` or `kind == \"server\" | summarize count() by bin_auto(timestamp)`. Omit to return the newest events. get_schema lists field names; list_facets lists common values."] "query" Text
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Data source: spans (default; logs and spans) or metrics."] "source" Text
+          :> QueryParam' '[Optional, Strict, Description "Maximum rows to return. Default 100, capped at 500. Ignored when the KQL has its own take/limit."] "limit" Int
+          :> QueryParam' '[Optional, Strict, Description "When true, also return the descendant spans of each matched span (its sub-tree). Default false returns only matching rows."] "with_children" Bool
+          :> QueryParam' '[Optional, Strict, Description "When true, include each row's full attributes map. Default false keeps responses small."] "include_attributes" Bool
+          :> QueryParam' '[Optional, Strict, Description "Only include telemetry from this deployment environment, e.g. production. Omit for all environments."] "environment" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include telemetry from this service (resource.service.name), e.g. checkout-api. Omit for all services."] "service" Text
           :> Get '[JSON] LogResult
   , eventGet
       :: mode
-        :- Refuses 404
+        :- Description "Fetch one log or span record in full (body, attributes, resource, trace and span ids) by its id and exact timestamp, both taken from a list_events or search_events row. Use after a search to inspect a single event. Returns 404 when no record matches."
+          :> Refuses 404
           :> "events"
-          :> Capture "event_id" UUID.UUID
+          :> Capture' '[Description "UUID of the event (the id column of a list_events or search_events row)."] "event_id" UUID.UUID
           :> "time"
-          :> Capture "timestamp" UTCTime
+          :> Capture' '[Description "The event's exact stored timestamp as ISO-8601 UTC, e.g. 2026-12-01T10:15:30.123456Z, from the same row's timestamp column."] "timestamp" UTCTime
           :> Get '[JSON] AE.Value
   , metricsQuery
       :: mode
-        :- "metrics"
+        :- Description "Run a KQL query over OpenTelemetry metrics (or spans) and return chart-ready results: headers, dataset rows of [timestamp, values...], rowsCount and stats. Use list_metrics first to find exact metric names and types; use list_events for raw log/span rows."
+          :> "metrics"
           :> QueryParam' '[Optional, Strict, Description "KQL over the metrics source, e.g. metrics | where metric_name == \"http.server.requests\" | summarize rate(value) by bin_auto(timestamp). Use rate(value) (per second) or increase(value) (per bin) for counters, last(value) for gauges; they are computed per series and reset-aware. rateif/increaseif/lastif(value, predicate) aggregate only the matching series, for ratios."] "query" Text
-          :> QueryParam "data_type" Charts.DataType
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "source"
-          :> QPT "environment"
-          :> QPT "service"
+          :> QueryParam' '[Optional, Strict, Description "Result shape: metric (default) for time series; float for a single number; text or json for tabular results."] "data_type" Charts.DataType
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Default data source when the query does not name one: metrics or spans."] "source" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include series from this deployment environment, e.g. production. Omit for all environments."] "environment" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include series from this service (resource.service.name), e.g. checkout-api. Omit for all services."] "service" Text
           :> Get '[JSON] Charts.MetricsData
   , metricsCatalog
       :: mode
-        :- "metrics"
+        :- Description "List the metrics this project reports, with metricName, metricType (gauge, sum, histogram...), metricUnit, metricDescription, metricLabels and lastSeen. Paginated with limit/offset; returns {metrics, total, hasMore}. Use before query_metrics to get exact metric names."
+          :> "metrics"
           :> "catalog"
-          :> QPT "service"
-          :> QPT "search"
-          :> QueryParam "limit" Int
-          :> QueryParam "offset" Int
-          :> QueryParam "active" Bool
+          :> QueryParam' '[Optional, Strict, Description "Only list metrics emitted by this service (resource.service.name), e.g. checkout-api."] "service" Text
+          :> QueryParam' '[Optional, Strict, Description "Substring to match against metric names, e.g. http.server or memory."] "search" Text
+          :> QueryParam' '[Optional, Strict, Description "Page size. Default 20."] "limit" Int
+          :> QueryParam' '[Optional, Strict, Description "Number of metrics to skip, for paging. Default 0; add limit while hasMore is true."] "offset" Int
+          :> QueryParam' '[Optional, Strict, Description "true (default) lists metrics that reported recently; false lists metrics that have stopped reporting."] "active" Bool
           :> Get '[JSON] Telemetry.MetricCatalogResponse
-  , schemaGet :: mode :- "schema" :> Get '[JSON] Schema.Schema
+  , schemaGet :: mode :- Description "Return the telemetry field schema: every queryable field path on logs and spans (e.g. level, resource.service.name, attributes.http.response.status_code) with its type, description and example values. Call before writing KQL for list_events, query_metrics or create_monitor." :> "schema" :> Get '[JSON] Schema.Schema
   , facetsGet
       :: mode
-        :- "facets"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "field"
+        :- Description "Return the most frequent values of faceted log/span fields (services, levels, status codes, hosts...) over a time window, as {field: [{value, count}]} sorted by count. Use to discover valid filter values before writing KQL. Returns {} when nothing is known."
+          :> "facets"
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 1h, 24h, 7d. Defaults to 24h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Return only this field's values, as a dotted path, e.g. resource.service.name or level. Omit for all faceted fields."] "field" Text
           :> Get '[JSON] AE.Value
-  , rrwebPost :: mode :- "rrweb" :> ReqBody '[JSON] Replay.ReplayPost :> Post '[JSON] AE.Value
+  , rrwebPost :: mode :- Description "Upload a batch of browser session-replay (rrweb) events for one session. Meant for the browser SDK, not for investigation; it does not read data." :> "rrweb" :> ReqBody' '[Required, Strict, Description "{events: [rrweb event objects], sessionId: UUID, timestamp: ISO-8601, user: {id, email, name} (optional)}."] '[JSON] Replay.ReplayPost :> Post '[JSON] AE.Value
   , -- Monitors (CRUD + lifecycle)
-    monitorsList :: mode :- "monitors" :> Get '[JSON] [Monitors.QueryMonitor]
-  , monitorGet :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> Get '[JSON] Monitors.QueryMonitor
-  , monitorCreate :: mode :- Refuses 400 :> "monitors" :> ReqBody '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
-  , monitorApply :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> "apply" :> ReqBody '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
-  , monitorYaml :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "yaml" :> Get '[JSON] MonitorConfig
+    monitorsList :: mode :- Description "List all alert monitors in the project with their KQL query, thresholds, schedule, alert config (title, severity, recipients) and current state (last triggered, muted, active). Not paginated. Use get_monitor for one monitor or get_monitor_yaml for its applyable config." :> "monitors" :> Get '[JSON] [Monitors.QueryMonitor]
+  , monitorGet :: mode :- Description "Get one monitor's full configuration and current state (query, thresholds, schedule, recipients, last evaluated/triggered, mute and active status)." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> Get '[JSON] Monitors.QueryMonitor
+  , monitorCreate :: mode :- Description "Create a new alert monitor that runs a KQL query on a schedule and notifies when the result crosses a threshold. Returns the created monitor. Use apply_monitor instead to create-or-update by title." :> Refuses 400 :> "monitors" :> ReqBody' '[Required, Strict, Description "Monitor definition. Required: title, query (KQL, e.g. `level == \"ERROR\" | summarize count()`), alert_threshold, trigger_less_than (false fires above the threshold), check_interval_mins, time_window_mins (>0), emails, slack_channels, teams (team UUIDs, may be []). Optional: warning_threshold, severity, subject, message, service, environment, active. Also accepts the get_monitor_yaml shape."] '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
+  , monitorApply :: mode :- Description "Create or update a monitor keyed by its title (monitors-as-code upsert): updates the monitor with the same title, otherwise creates one. Returns the resulting monitor. Pairs with get_monitor_yaml for round-tripping." :> Refuses 400 :> Refuses 404 :> "monitors" :> "apply" :> ReqBody' '[Required, Strict, Description "Monitor definition, same as create_monitor: flat {title, query, alert_threshold, trigger_less_than, check_interval_mins, time_window_mins, emails, slack_channels, teams, ...} or the get_monitor_yaml shape {title, condition, evaluation, notify}."] '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
+  , monitorYaml :: mode :- Description "Export a monitor as its applyable configuration {title, severity, condition: {query, thresholds}, evaluation: {intervals}, notify: {recipients}}. Edit and send it back through apply_monitor or update_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> "yaml" :> Get '[JSON] MonitorConfig
   -- ^ /yaml returns the applyable configuration as JSON (same for dashboards);
   -- the CLI renders it as YAML client-side via runYamlDump.
-  , monitorUpdate :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> ReqBody '[JSON] MonitorInput :> Put '[JSON] Monitors.QueryMonitor
-  , monitorPatch :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> ReqBody '[JSON] MonitorPatch :> Patch '[JSON] Monitors.QueryMonitor
-  , monitorDelete :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> Delete '[JSON] NoContent
-  , monitorToggleActive :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "toggle_active" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorMute :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "mute" :> QueryParam "duration_minutes" Int :> Post '[JSON] Monitors.QueryMonitor
-  , monitorUnmute :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "unmute" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorResolve :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "resolve" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorBulk :: mode :- Refuses 400 :> "monitors" :> "bulk" :> ReqBody '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
+  , monitorUpdate :: mode :- Description "Replace a monitor's whole definition (PUT); omitted optional fields are cleared. Use patch_monitor to change only some fields. Returns the updated monitor." :> Refuses 400 :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> ReqBody' '[Required, Strict, Description "Full monitor definition, same fields as create_monitor: title, query, alert_threshold, trigger_less_than, check_interval_mins, time_window_mins, emails, slack_channels, teams, plus optional fields."] '[JSON] MonitorInput :> Put '[JSON] Monitors.QueryMonitor
+  , monitorPatch :: mode :- Description "Change selected fields of a monitor; fields left out keep their current values. Returns the updated monitor. Use mute_monitor/toggle_monitor_active for silencing instead of editing." :> Refuses 400 :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> ReqBody' '[Required, Strict, Description "Any subset of monitor fields, e.g. {alert_threshold: 50, time_window_mins: 10, emails: [\"oncall@example.com\"]}. Same names as create_monitor."] '[JSON] MonitorPatch :> Patch '[JSON] Monitors.QueryMonitor
+  , monitorDelete :: mode :- Description "Delete a monitor; it stops evaluating and notifying. This cannot be undone through the API. To pause it instead, use toggle_monitor_active or mute_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor to delete, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> Delete '[JSON] NoContent
+  , monitorToggleActive :: mode :- Description "Flip a monitor between active and deactivated. A deactivated monitor is not evaluated at all; call again to reactivate. Returns the monitor with its new state. To keep evaluating but silence notifications, use mute_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> "toggle_active" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorMute :: mode :- Description "Silence a monitor's notifications for a number of minutes, or indefinitely; it keeps evaluating. Reverse with unmute_monitor. Returns the updated monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> "mute" :> QueryParam' '[Optional, Strict, Description "Mute for this many minutes, e.g. 60. Omit to mute until unmute_monitor is called."] "duration_minutes" Int :> Post '[JSON] Monitors.QueryMonitor
+  , monitorUnmute :: mode :- Description "Resume notifications for a muted monitor (reverses mute_monitor). Returns the updated monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> "unmute" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorResolve :: mode :- Description "Mark a triggered monitor's current alert as resolved, returning it to the normal state until it next crosses its threshold. Returns the updated monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "UUID of the monitor, from list_monitors."] "monitor_id" Monitors.QueryMonitorId :> "resolve" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorBulk :: mode :- Description "Apply one action to many monitors at once. Returns {succeeded: [ids], failed: [{id, error}]}. delete is permanent; mute is reversed by unmute and deactivate by activate." :> Refuses 400 :> "monitors" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action, ids: [monitor UUIDs from list_monitors], duration_minutes (optional, mute only)}. action is one of delete, activate, deactivate, mute, unmute, resolve."] '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
   , -- Events body variant (avoids URL length limits)
-    eventsQuery :: mode :- Refuses 400 :> "events" :> "query" :> ReqBody '[JSON] EventsQuery :> Post '[JSON] LogResult
+    eventsQuery :: mode :- Description "Same search as list_events but with parameters in a JSON body, for long KQL queries that would exceed URL limits. Returns cols, logsData, hasMore and traces." :> Refuses 400 :> "events" :> "query" :> ReqBody' '[Required, Strict, Description "{query (KQL, e.g. `level == \"ERROR\"`), since (e.g. 1h, default 1h), from, to (ISO-8601, used when since is absent), source (spans or metrics), limit (default 100, max 500), with_children, include_attributes, environment, service}. All optional."] '[JSON] EventsQuery :> Post '[JSON] LogResult
   , -- Share links
-    shareLinkCreate :: mode :- Refuses 404 :> "share" :> ReqBody '[JSON] ShareLinkCreate :> Post '[JSON] ShareLinkCreated
+    shareLinkCreate :: mode :- Description "Create a public, read-only link to one stored event that expires after 48 hours, for sharing with people without an account. Returns {id, url}." :> Refuses 404 :> "share" :> ReqBody' '[Required, Strict, Description "{event_id: UUID, event_created_at: the event's ISO-8601 timestamp, event_type: request, log or span (default request)}. Take id and timestamp from a list_events row."] '[JSON] ShareLinkCreate :> Post '[JSON] ShareLinkCreated
   , -- Dashboards (CRUD + IaC apply + widgets)
     dashboardsList
       :: mode
-        :- "dashboards"
-          :> QueryParam "sort" Dashboards.DashboardSort
-          :> QPT "team_id"
+        :- Description "List the project's dashboards with id, title, tags, teams, starred and timestamps. Not paginated. Use get_dashboard for widgets and get_dashboard_data for rendered values."
+          :> "dashboards"
+          :> QueryParam' '[Optional, Strict, Description "Sort order: title (A-Z), created_at or updated_at (default; newest first). Ignored when team_id is set."] "sort" Dashboards.DashboardSort
+          :> QueryParam' '[Optional, Strict, Description "Only list dashboards assigned to this team, by team UUID from list_teams."] "team_id" Text
           :> Get '[JSON] [DashboardSummary]
-  , dashboardGet :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> Get '[JSON] DashboardFull
+  , dashboardGet :: mode :- Description "Get one dashboard's definition: title, tags, teams and schema (variables, tabs and widgets with their KQL queries and layout). Does not run the queries; use get_dashboard_data for values." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> Get '[JSON] DashboardFull
   , -- Widget data resolved server-side, for clients that can't run the widget JS
     -- (the CLI renders these straight into the terminal).
     dashboardData
       :: mode
-        :- Refuses 404
+        :- Description "Run a dashboard's widget queries server-side and return their values for a time window: per widget its title, type, query, value, headers, rows and any error. Use to read what a dashboard shows; use get_dashboard for its definition."
+          :> Refuses 404
           :> "dashboards"
-          :> Capture "dashboard_id" Dashboards.DashboardId
+          :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId
           :> "data"
-          :> QPT "tab"
-          :> QPT "widget"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
+          :> QueryParam' '[Optional, Strict, Description "Tab to render, by slug of its name, for dashboards with tabs. Defaults to the first tab."] "tab" Text
+          :> QueryParam' '[Optional, Strict, Description "Render only this widget, by widget id or slugified title, e.g. p95-latency. Omit for all widgets."] "widget" Text
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
           :> AllQueryParams
           :> Get '[JSON] DashboardData
-  , dashboardCreate :: mode :- Refuses 400 :> "dashboards" :> ReqBody '[JSON] DashboardInput :> Post '[JSON] DashboardFull
-  , dashboardApply :: mode :- Refuses 404 :> "dashboards" :> "apply" :> ReqBody '[JSON] DashboardYAMLDoc :> Post '[JSON] DashboardFull
-  , dashboardUpdate :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> ReqBody '[JSON] DashboardInput :> Put '[JSON] DashboardFull
-  , dashboardPatch :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> ReqBody '[JSON] DashboardPatch :> Patch '[JSON] DashboardFull
-  , dashboardDelete :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> Delete '[JSON] NoContent
-  , dashboardDuplicate :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "duplicate" :> Post '[JSON] DashboardFull
-  , dashboardStar :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "star" :> Post '[JSON] DashboardFull
-  , dashboardUnstar :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "star" :> Delete '[JSON] NoContent
-  , dashboardYaml :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "yaml" :> Get '[JSON] DashboardYAMLDoc
-  , dashboardWidgetUpsert :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> ReqBody '[JSON] Widget.Widget :> Put '[JSON] Widget.Widget
-  , dashboardWidgetDelete :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> Capture "widget_id" Text :> Delete '[JSON] NoContent
-  , dashboardWidgetsReorder :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> "order" :> ReqBody '[JSON] (Map Text WidgetPosition) :> Patch '[JSON] NoContent
-  , dashboardBulk :: mode :- Refuses 400 :> "dashboards" :> "bulk" :> ReqBody '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
+  , dashboardCreate :: mode :- Description "Create a new dashboard. Returns the created dashboard with its id. Use apply_dashboard instead to create-or-update by file_path." :> Refuses 400 :> "dashboards" :> ReqBody' '[Required, Strict, Description "{title (required), tags: [text], teams: [team UUIDs], file_path, schema: {widgets: [{type, title, query, layout: {x, y, w, h}}]}}. type is e.g. timeseries, timeseries_line, stat, table, logs or top_list; query is KQL."] '[JSON] DashboardInput :> Post '[JSON] DashboardFull
+  , dashboardApply :: mode :- Description "Create or update a dashboard keyed by file_path (dashboards-as-code upsert): replaces the title, schema and tags of the dashboard with that file_path, otherwise creates one. Pairs with get_dashboard_yaml." :> Refuses 404 :> "dashboards" :> "apply" :> ReqBody' '[Required, Strict, Description "{file_path (required, the upsert key, e.g. dashboards/api.yaml), title (defaults to the file name), tags, teams, schema: {widgets: [{type, title, query}]}} - the get_dashboard_yaml shape."] '[JSON] DashboardYAMLDoc :> Post '[JSON] DashboardFull
+  , dashboardUpdate :: mode :- Description "Replace a dashboard's title and schema (PUT), and its tags when given (omitted tags are kept). The whole widget list is replaced; use upsert_dashboard_widget to change one widget or patch_dashboard for some fields. Returns the updated dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> ReqBody' '[Required, Strict, Description "{title (required), tags, schema: {widgets: [{type, title, query, layout}]}} - same shape as create_dashboard."] '[JSON] DashboardInput :> Put '[JSON] DashboardFull
+  , dashboardPatch :: mode :- Description "Change selected dashboard fields; omitted fields keep their values. Returns the updated dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> ReqBody' '[Required, Strict, Description "Any of {title, tags: [text], schema: {widgets: [...]}}; schema, when given, replaces the whole schema."] '[JSON] DashboardPatch :> Patch '[JSON] DashboardFull
+  , dashboardDelete :: mode :- Description "Permanently delete a dashboard and its widgets. This cannot be undone; get_dashboard_yaml first if you may need to recreate it." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard to delete, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> Delete '[JSON] NoContent
+  , dashboardDuplicate :: mode :- Description "Copy a dashboard, with all its widgets, into a new dashboard. Returns the new dashboard and its id; the original is unchanged." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard to copy, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "duplicate" :> Post '[JSON] DashboardFull
+  , dashboardStar :: mode :- Description "Star (favorite) a dashboard; starred shows as true in list_dashboards. Reverse with unstar_dashboard. Returns the dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "star" :> Post '[JSON] DashboardFull
+  , dashboardUnstar :: mode :- Description "Remove the star from a dashboard (reverses star_dashboard)." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "star" :> Delete '[JSON] NoContent
+  , dashboardYaml :: mode :- Description "Export a dashboard as its applyable document {file_path, title, tags, teams, schema}. Edit it and send it back through apply_dashboard to update the dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "yaml" :> Get '[JSON] DashboardYAMLDoc
+  , dashboardWidgetUpsert :: mode :- Description "Add a widget to a dashboard, or replace the existing widget with the same id. Other widgets are unchanged. Returns the widget." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> ReqBody' '[Required, Strict, Description "One widget: {id (set it to replace an existing widget), type (e.g. timeseries, stat, table, logs, top_list), title, query (KQL, e.g. `level == \"ERROR\" | summarize count() by bin_auto(timestamp)`), unit, layout: {x, y, w, h}}."] '[JSON] Widget.Widget :> Put '[JSON] Widget.Widget
+  , dashboardWidgetDelete :: mode :- Description "Remove one widget from a dashboard. This cannot be undone; other widgets are unchanged." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> Capture' '[Description "The widget's id, from the widgets in get_dashboard."] "widget_id" Text :> Delete '[JSON] NoContent
+  , dashboardWidgetsReorder :: mode :- Description "Move and resize dashboard widgets on the grid. Only the widgets named in the body change." :> Refuses 404 :> "dashboards" :> Capture' '[Description "UUID of the dashboard, from list_dashboards."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> "order" :> ReqBody' '[Required, Strict, Description "Map of widget id to grid position: {\"<widget id>\": {x, y, w, h}}, integers in grid units, e.g. {\"errors\": {\"x\": 0, \"y\": 0, \"w\": 6, \"h\": 4}}."] '[JSON] (Map Text WidgetPosition) :> Patch '[JSON] NoContent
+  , dashboardBulk :: mode :- Description "Apply one action to many dashboards at once. The only action is delete, which is permanent. Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "dashboards" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: \"delete\", ids: [dashboard UUIDs from list_dashboards]}."] '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
   , -- API keys
-    apiKeysList :: mode :- "api_keys" :> Get '[JSON] [ApiKeySummary]
-  , apiKeyGet :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> Get '[JSON] ApiKeySummary
-  , apiKeyCreate :: mode :- "api_keys" :> ReqBody '[JSON] ApiKeyCreate :> Post '[JSON] ApiKeyCreated
-  , apiKeyActivate :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> "activate" :> Post '[JSON] ApiKeySummary
-  , apiKeyDeactivate :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> "deactivate" :> Post '[JSON] ApiKeySummary
-  , apiKeyDelete :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> Delete '[JSON] NoContent
+    apiKeysList :: mode :- Description "List the project's API keys with id, title, key_prefix (first characters only), active, scope (full, read or ingest) and created_at. Secrets are never returned." :> "api_keys" :> Get '[JSON] [ApiKeySummary]
+  , apiKeyGet :: mode :- Description "Get one API key's metadata: title, key_prefix, active, scope and created_at. The secret is never returned." :> Refuses 404 :> "api_keys" :> Capture' '[Description "UUID of the API key, from list_api_keys."] "key_id" ProjectApiKeys.ProjectApiKeyId :> Get '[JSON] ApiKeySummary
+  , apiKeyCreate :: mode :- Description "Create a new API key. Returns its metadata and the plaintext key, which is shown only in this response; store it securely. Revoke with deactivate_api_key." :> "api_keys" :> ReqBody' '[Required, Strict, Description "{title (required, e.g. \"ci-pipeline\"), scope: full (default), read or ingest}."] '[JSON] ApiKeyCreate :> Post '[JSON] ApiKeyCreated
+  , apiKeyActivate :: mode :- Description "Re-enable a deactivated API key so it authenticates again (reverses deactivate_api_key). Returns the key's metadata." :> Refuses 404 :> "api_keys" :> Capture' '[Description "UUID of the API key, from list_api_keys."] "key_id" ProjectApiKeys.ProjectApiKeyId :> "activate" :> Post '[JSON] ApiKeySummary
+  , apiKeyDeactivate :: mode :- Description "Revoke an API key immediately; requests using it are rejected. Reversible with activate_api_key. Returns the key with active=false." :> Refuses 404 :> "api_keys" :> Capture' '[Description "UUID of the API key, from list_api_keys."] "key_id" ProjectApiKeys.ProjectApiKeyId :> "deactivate" :> Post '[JSON] ApiKeySummary
+  , apiKeyDelete :: mode :- Description "Revoke an API key so it can no longer authenticate. Any client using it stops working at once." :> Refuses 404 :> "api_keys" :> Capture' '[Description "UUID of the API key, from list_api_keys."] "key_id" ProjectApiKeys.ProjectApiKeyId :> Delete '[JSON] NoContent
   , -- /me + /project (singular) + /issues + /endpoints + /log_patterns
-    meGet :: mode :- Refuses 404 :> "me" :> Get '[JSON] MeResponse
-  , projectGet :: mode :- Refuses 404 :> "project" :> Get '[JSON] ProjectFull
-  , projectPatch :: mode :- Refuses 404 :> "project" :> ReqBody '[JSON] Projects.ProjectPatch :> Patch '[JSON] ProjectFull
+    meGet :: mode :- Description "Identify the current caller's project: returns projectId, a project summary (title, plan, time zone) and the Monoscope host URL. Call first to confirm which project the credentials act on." :> Refuses 404 :> "me" :> Get '[JSON] MeResponse
+  , projectGet :: mode :- Description "Get the current project's settings: title, description, plan, time zone, notification emails and daily/weekly report and alert toggles. Change them with patch_project." :> Refuses 404 :> "project" :> Get '[JSON] ProjectFull
+  , projectPatch :: mode :- Description "Update selected project settings; omitted fields keep their values. Returns the updated project." :> Refuses 404 :> "project" :> ReqBody' '[Required, Strict, Description "Any of {title, description, time_zone (IANA name, e.g. Europe/Berlin), daily_notif, weekly_notif, endpoint_alerts, error_alerts (booleans)}."] '[JSON] Projects.ProjectPatch :> Patch '[JSON] ProjectFull
   , endpointsList
       :: mode
-        :- "endpoints"
-          :> QPT "search"
-          :> QueryParam "outgoing" Bool
+        :- Description "List API endpoints discovered from traffic (method, host, url_path, service, request count, last seen). Paginated; returns {items, total_count, page, per_page, has_more}. Use get_endpoint for details."
+          :> "endpoints"
+          :> QueryParam' '[Optional, Strict, Description "Substring filter on the endpoint, e.g. /users or api.example.com."] "search" Text
+          :> QueryParam' '[Optional, Strict, Description "true lists outgoing calls this project makes to other services; false (default) lists incoming endpoints it serves."] "outgoing" Bool
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 100."] "per_page" Int
           :> Get '[JSON] (Paged EndpointSummary)
-  , endpointGet :: mode :- Refuses 404 :> "endpoints" :> Capture "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
+  , endpointGet :: mode :- Description "Get one endpoint's details: method, host, url_path, service, environment, url params, request count and timestamps." :> Refuses 404 :> "endpoints" :> Capture' '[Description "UUID of the endpoint, from list_endpoints."] "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
   , logPatternsList
       :: mode
-        :- "log_patterns"
+        :- Description "List log patterns (log lines clustered by template) with occurrence count, level, service, state and first/last seen. Paginated; returns {items, total_count, page, per_page, has_more}. Use to spot noisy or new log messages."
+          :> "log_patterns"
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 200."] "per_page" Int
           :> Get '[JSON] (Paged LogPatternSummary)
-  , logPatternGet :: mode :- Refuses 404 :> "log_patterns" :> Capture "pattern_id" Int64 :> Get '[JSON] LogPatternFull
-  , logPatternAck :: mode :- Refuses 404 :> "log_patterns" :> Capture "pattern_id" Int64 :> "ack" :> Post '[JSON] LogPatternFull
-  , logPatternsBulk :: mode :- Refuses 400 :> "log_patterns" :> "bulk" :> ReqBody '[JSON] (BulkAction Int64) :> Post '[JSON] (BulkResult Int64)
+  , logPatternGet :: mode :- Description "Get one log pattern: its template text, a sample message, counts, level, service and state." :> Refuses 404 :> "log_patterns" :> Capture' '[Description "Numeric id of the log pattern, from list_log_patterns."] "pattern_id" Int64 :> Get '[JSON] LogPatternFull
+  , logPatternAck :: mode :- Description "Acknowledge a log pattern, marking it as reviewed so it no longer shows as new. Returns the updated pattern. Use bulk_log_patterns for many patterns or to ignore one." :> Refuses 404 :> "log_patterns" :> Capture' '[Description "Numeric id of the log pattern, from list_log_patterns."] "pattern_id" Int64 :> "ack" :> Post '[JSON] LogPatternFull
+  , logPatternsBulk :: mode :- Description "Acknowledge or ignore many log patterns at once. Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "log_patterns" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: acknowledge (or ack) or ignore, ids: [numeric pattern ids from list_log_patterns]}."] '[JSON] (BulkAction Int64) :> Post '[JSON] (BulkResult Int64)
   , -- Issues
     issuesList
       :: mode
-        :- "issues"
-          :> QueryParam "status" IssueStatus
-          :> QPT "type"
-          :> QPT "service"
+        :- Description "List issues (grouped errors, exceptions, API changes and alerts) with title, type, severity, service, affected requests and ack/archive state, most recently seen first. Paginated; returns {items, total_count, page, per_page, has_more}. Use get_issue for stack traces and details."
+          :> "issues"
+          :> QueryParam' '[Optional, Strict, Description "Which issues: open (default; unacknowledged and unarchived), acknowledged, archived or all."] "status" IssueStatus
+          :> QueryParam' '[Optional, Strict, Description "Only this issue type, e.g. runtime_exception, api_change, query_alert."] "type" Text
+          :> QueryParam' '[Optional, Strict, Description "Only issues from this service (resource.service.name), e.g. checkout-api."] "service" Text
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 200."] "per_page" Int
           :> Get '[JSON] (Paged IssueApiSummary)
-  , issueGet :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> Get '[JSON] IssueApiFull
-  , issueAck :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "ack" :> QueryParam "duration_minutes" Int :> Post '[JSON] IssueApiFull
-  , issueUnack :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "unack" :> Post '[JSON] IssueApiFull
-  , issueArchive :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "archive" :> Post '[JSON] IssueApiFull
-  , issueUnarchive :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "unarchive" :> Post '[JSON] IssueApiFull
-  , issuesBulk :: mode :- Refuses 400 :> "issues" :> "bulk" :> ReqBody '[JSON] (BulkAction Issues.IssueId) :> Post '[JSON] (BulkResult Issues.IssueId)
-  , incidentsList :: mode :- "incidents" :> QueryParam "phase" Incidents.EpisodePhase :> QueryParam "limit" Int :> Get '[JSON] [IncidentSummary]
-  , incidentGet :: mode :- Refuses 404 :> "incidents" :> Capture "incident_id" Incidents.EpisodeId :> Get '[JSON] IncidentSummary
-  , auditEventsList :: mode :- "audit_events" :> QueryParam "source" Projects.ActivitySource :> QueryParam "actor" Text :> QueryParam "before" UTCTime :> QueryParam "limit" Int :> Get '[JSON] [Projects.ActivityEntry]
+  , issueGet :: mode :- Description "Get one issue in full: summary fields, issue data (error type, message, stack trace, sample request), recommended action and activity history." :> Refuses 404 :> "issues" :> Capture' '[Description "UUID of the issue, from list_issues."] "issue_id" Issues.IssueId :> Get '[JSON] IssueApiFull
+  , issueAck :: mode :- Description "Acknowledge an issue, pausing its notifications for a time or until it regresses. Reverse with unack_issue. Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "UUID of the issue, from list_issues."] "issue_id" Issues.IssueId :> "ack" :> QueryParam' '[Optional, Strict, Description "Pause notifications for this many minutes, e.g. 120. Omit to stay acknowledged until the issue regresses."] "duration_minutes" Int :> Post '[JSON] IssueApiFull
+  , issueUnack :: mode :- Description "Remove an issue's acknowledgement so it is open and notifies again (reverses ack_issue). Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "UUID of the issue, from list_issues."] "issue_id" Issues.IssueId :> "unack" :> Post '[JSON] IssueApiFull
+  , issueArchive :: mode :- Description "Archive an issue, hiding it from the open list. Reverse with unarchive_issue. Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "UUID of the issue, from list_issues."] "issue_id" Issues.IssueId :> "archive" :> Post '[JSON] IssueApiFull
+  , issueUnarchive :: mode :- Description "Restore an archived issue to the open list (reverses archive_issue). Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "UUID of the issue, from list_issues."] "issue_id" Issues.IssueId :> "unarchive" :> Post '[JSON] IssueApiFull
+  , issuesBulk :: mode :- Description "Apply one action to many issues: acknowledge, unacknowledge, archive, unarchive, merge (fold duplicates into the earliest-seen issue, which stays open) or unmerge (restore merged issues). Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "issues" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action, ids: [issue UUIDs from list_issues], duration_minutes (acknowledge only, optional), reason (merge only: the shared root cause)}. action is acknowledge (ack), unacknowledge (unack), archive, unarchive, merge or unmerge."] '[JSON] (BulkAction Issues.IssueId) :> Post '[JSON] (BulkResult Issues.IssueId)
+  , incidentsList :: mode :- Description "List recent incidents (episodes of an issue or alert firing) with phase, linked issue_id, started_at, last_event_at and closed_at, newest first. Use get_issue on issue_id for the cause." :> "incidents" :> QueryParam' '[Optional, Strict, Description "Only incidents in this phase: active, recovered or resolved. Omit for all."] "phase" Incidents.EpisodePhase :> QueryParam' '[Optional, Strict, Description "Maximum incidents to return. Default 20, max 100."] "limit" Int :> Get '[JSON] [IncidentSummary]
+  , incidentGet :: mode :- Description "Get one incident: phase, linked issue_id, started_at, last_event_at and closed_at." :> Refuses 404 :> "incidents" :> Capture' '[Description "UUID of the incident, from list_incidents."] "incident_id" Incidents.EpisodeId :> Get '[JSON] IncidentSummary
+  , auditEventsList :: mode :- Description "List the project's audit trail, newest first: people's changes (monitors, dashboards, keys, members), issue status changes and AI agent operations, each with event, actor, target and time. Page backwards with before." :> "audit_events" :> QueryParam' '[Optional, Strict, Description "Only one ledger: audit (people's changes), issue (issue lifecycle) or agent (AI agent operations). Omit for all."] "source" Projects.ActivitySource :> QueryParam' '[Optional, Strict, Description "Only entries whose actor email contains this text, e.g. alice@."] "actor" Text :> QueryParam' '[Optional, Strict, Description "Only entries before this ISO-8601 UTC time; pass the oldest entry's time to get the next page."] "before" UTCTime :> QueryParam' '[Optional, Strict, Description "Maximum entries. Default 100, max 500."] "limit" Int :> Get '[JSON] [Projects.ActivityEntry]
   , -- Teams + Members
-    teamsList :: mode :- "teams" :> Get '[JSON] [TeamSummary]
-  , teamGet :: mode :- Refuses 404 :> "teams" :> Capture "team_id" TeamId :> Get '[JSON] TeamFull
-  , teamCreate :: mode :- Refuses 400 :> "teams" :> ReqBody '[JSON] TeamInput :> Post '[JSON] TeamFull
-  , teamUpdate :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> ReqBody '[JSON] TeamInput :> Put '[JSON] TeamFull
-  , teamPatch :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> ReqBody '[JSON] TeamPatch :> Patch '[JSON] TeamFull
-  , teamDelete :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> Delete '[JSON] NoContent
-  , teamsBulk :: mode :- Refuses 400 :> "teams" :> "bulk" :> ReqBody '[JSON] (BulkAction TeamId) :> Post '[JSON] (BulkResult TeamId)
-  , membersList :: mode :- "members" :> Get '[JSON] [MemberSummary]
-  , memberGet :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> Get '[JSON] MemberSummary
-  , memberAdd :: mode :- Refuses 400 :> Refuses 404 :> "members" :> ReqBody '[JSON] MemberAdd :> Post '[JSON] MemberSummary
-  , memberPatch :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> ReqBody '[JSON] MemberPatch :> Patch '[JSON] MemberSummary
-  , memberRemove :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> Delete '[JSON] NoContent
+    teamsList :: mode :- Description "List teams with id, name, handle, description, member count and whether it is the built-in everyone team. Teams group members and notification channels for monitors and dashboards." :> "teams" :> Get '[JSON] [TeamSummary]
+  , teamGet :: mode :- Description "Get one team: name, handle, members and its notification channels (emails, Slack, Discord, phone numbers, PagerDuty services)." :> Refuses 404 :> "teams" :> Capture' '[Description "UUID of the team, from list_teams."] "team_id" TeamId :> Get '[JSON] TeamFull
+  , teamCreate :: mode :- Description "Create a team with members and notification channels. Returns the created team." :> Refuses 400 :> "teams" :> ReqBody' '[Required, Strict, Description "{name, handle (required, e.g. backend), description, members: [user UUIDs from list_members], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamInput :> Post '[JSON] TeamFull
+  , teamUpdate :: mode :- Description "Replace a team's whole definition (PUT); omitted lists are cleared. Use patch_team to change only some fields. Returns the updated team." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "UUID of the team, from list_teams."] "team_id" TeamId :> ReqBody' '[Required, Strict, Description "Full team: {name, handle (required), description, members: [user UUIDs], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamInput :> Put '[JSON] TeamFull
+  , teamPatch :: mode :- Description "Change selected team fields; omitted fields keep their values. A given list replaces the whole list. Returns the updated team." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "UUID of the team, from list_teams."] "team_id" TeamId :> ReqBody' '[Required, Strict, Description "Any of {name, handle, description, members: [user UUIDs from list_members], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamPatch :> Patch '[JSON] TeamFull
+  , teamDelete :: mode :- Description "Permanently delete a team. The built-in everyone team cannot be deleted." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "UUID of the team to delete, from list_teams."] "team_id" TeamId :> Delete '[JSON] NoContent
+  , teamsBulk :: mode :- Description "Delete many teams at once (permanent; the everyone team is skipped). Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "teams" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: \"delete\", ids: [team UUIDs from list_teams]}."] '[JSON] (BulkAction TeamId) :> Post '[JSON] (BulkResult TeamId)
+  , membersList :: mode :- Description "List the project's members with user_id, email, first and last name and permission (view, edit or admin)." :> "members" :> Get '[JSON] [MemberSummary]
+  , memberGet :: mode :- Description "Get one project member: email, name and permission." :> Refuses 404 :> "members" :> Capture' '[Description "UUID of the member's user, the user_id from list_members."] "user_id" Projects.UserId :> Get '[JSON] MemberSummary
+  , memberAdd :: mode :- Description "Add a user to the project by email or user id; an unknown email creates the user. Returns the new member. Undo with remove_member." :> Refuses 400 :> Refuses 404 :> "members" :> ReqBody' '[Required, Strict, Description "{email or user_id (one is required), permission: view (default), edit or admin}."] '[JSON] MemberAdd :> Post '[JSON] MemberSummary
+  , memberPatch :: mode :- Description "Change a project member's permission. Returns the updated member." :> Refuses 404 :> "members" :> Capture' '[Description "UUID of the member's user, the user_id from list_members."] "user_id" Projects.UserId :> ReqBody' '[Required, Strict, Description "{permission: view, edit or admin}."] '[JSON] MemberPatch :> Patch '[JSON] MemberSummary
+  , memberRemove :: mode :- Description "Remove a member from the project; they lose access immediately. Re-add with add_member." :> Refuses 404 :> "members" :> Capture' '[Description "UUID of the member's user, the user_id from list_members."] "user_id" Projects.UserId :> Delete '[JSON] NoContent
   , -- Model Context Protocol endpoint (JSON-RPC; tools derived from this OpenAPI spec)
-    mcp :: mode :- "mcp" :> ReqBody '[JSON] AE.Value :> Post '[JSON] AE.Value
+    mcp :: mode :- "mcp" :> Header "Origin" Text :> Header "MCP-Protocol-Version" Text :> Header "Mcp-Method" Text :> Header "Mcp-Name" Text :> ReqBody '[RawJSON] McpBody :> UVerb 'POST '[JSON] McpResponses
   }
   deriving stock (Generic)
 
@@ -386,7 +396,7 @@ type DashboardDataHandler = Projects.ProjectId -> Dashboards.DashboardId -> Mayb
 
 
 -- API v1 server
-apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> (AE.Value -> ATBaseCtx AE.Value) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
+apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
   ApiV1Routes
     { ingestionKey = apiIngestionKey principal
