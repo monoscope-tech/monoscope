@@ -48,6 +48,7 @@ import Pkg.MonitorConfig (MonitorCondition (unit), MonitorConfig (condition, env
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.TestUtils
 import Pkg.UsageTelemetry qualified as UsageTelemetry
+import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Servant (NoContent (..))
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
@@ -554,6 +555,48 @@ spec = describe "API v1" do
       map (\e -> (e.urlPath, e.host, e.serviceName)) endpoints.items `shouldBe` [("/api-v1-probe", "probe.test", Just "probe")]
       ep <- maybe (fail "probe endpoint not listed") pure (viaNonEmpty head endpoints.items)
       (.summary.hash) <$> runB (ApiH.apiEndpointGet testPid ep.id) `shouldReturn` "api-v1-probe"
+
+    it "provider metrics return both counts over REST and MCP" \tr -> do
+      pid <- createTestProject tr "Provider metrics fixture"
+      apiKey <- createTestAPIKey tr pid "provider-metrics"
+      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
+          query = "kind == \"client\" and attributes.server.address in (\"provider.example\")" :: Text
+          summarize = " | summarize calls=count(), errors=countif(status_code==\"ERROR\") by bin_auto(timestamp)"
+          binned = query <> summarize
+          scalar = query <> " | summarize count()"
+          params = [("from", "2024-12-31T23:58:00Z"), ("to", "2025-01-01T00:00:00Z")] :: [(Text, Text)]
+          rest q extra = do
+            response <- request app H.methodGet ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey] ""
+            status response `shouldBe` 200
+            either fail pure $ AE.eitherDecode @MetricsData (WT.simpleBody response)
+          check :: MetricsData -> IO ()
+          check md = do
+            md.error `shouldBe` Nothing
+            md.headers `shouldBe` V.fromList ["timestamp", "calls", "errors"]
+            V.toList (V.map (V.toList . V.drop 1) md.dataset) `shouldBe` [[Just 2, Just 1], [Just 1, Just 0]]
+          host = "provider.example" :: Text
+          client = PT.Span'SPAN_KIND_CLIENT
+          server = PT.Span'SPAN_KIND_SERVER
+          ok = PT.Status'STATUS_CODE_OK
+          err = PT.Status'STATUS_CODE_ERROR
+      for_ @[] [(90, host, client, ok), (90, host, client, err), (30, host, client, ok), (30, "other.example", client, err), (30, host, server, err)] \(before, provider, kind, code) -> do
+        traceIdText <- UUID.toText <$> UUIDV4.nextRandom
+        spanIdText <- UUID.toText <$> UUIDV4.nextRandom
+        ingestSpanReq tr $ withSpanKind kind $ withSpanStatus code $ mkSpanRequest traceIdText spanIdText Nothing "provider request" [] Nothing [mkAttr "server.address" provider] (mkResource apiKey []) (addUTCTime (negate before) frozenTime)
+      check =<< rest binned []
+      grouped <- rest ("kind == \"client\" and attributes.server.address in (\"provider.example\", \"other.example\")" <> summarize <> ", attributes.server.address") []
+      grouped.error `shouldBe` Nothing
+      V.toList grouped.headers `shouldBe` ["timestamp", "other.example / calls", "other.example / errors", "provider.example / calls", "provider.example / errors"]
+      V.toList (V.map (V.toList . V.drop 1) grouped.dataset) `shouldBe` [[Nothing, Nothing, Just 2, Just 1], [Just 1, Just 1, Just 1, Just 0]]
+      metric <- rest scalar [("data_type", "json")]
+      (metric.error, metric.dataJSON) `shouldBe` (Nothing, V.singleton $ V.singleton $ AE.Number 3)
+      response <- request app H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
+      status response `shouldBe` 200
+      envelope <- either fail pure $ AE.eitherDecode @AE.Value (WT.simpleBody response)
+      envelope ^? key "result" . key "isError" `shouldBe` Just (AE.Bool False)
+      case envelope ^? key "result" . key "structuredContent" of
+        Just result -> either fail check $ AET.parseEither AE.parseJSON result
+        Nothing -> expectationFailure "MCP did not return a structured metrics result"
 
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])

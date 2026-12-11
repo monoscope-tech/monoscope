@@ -244,6 +244,14 @@ rawSqlScopeError environment service template
   | otherwise = Just "This raw SQL widget must include {{query_ast_filters}} to respect the selected environment and service."
 
 
+-- KQL's scalar aggregates yield SQL numbers; the JSON decoder expects JSON OIDs.
+-- Keep the explicitly requested data_json envelope.
+kqlChartSQL :: DataType -> [Section] -> Text -> Text
+kqlChartSQL DTJson ast statement
+  | resultShape ast == Scalar = "SELECT to_jsonb(value) FROM (" <> statement <> ") AS scalar_result(value)"
+kqlChartSQL _ _ statement = statement
+
+
 -- | Pick the result decoder when the caller didn't. @DTMetric@ pivots on a
 -- leading timestamp column, so it only fits a query binned by time; used on
 -- anything else it fails with a column-type error rather than returning data.
@@ -315,7 +323,7 @@ queryMetricsWithCache authCtx dbSource respDataType pid source queryAST sqlQuery
   where
     executeQueryWith cfg ast _ = do
       let (_, qc) = queryASTToComponents cfg ast
-          sqlQuery = maybeToMonoid qc.finalSummarizeQuery
+          sqlQuery = kqlChartSQL respDataType ast (maybeToMonoid qc.finalSummarizeQuery)
           tbl = display (fromMaybe SSpans source)
       withChartSpan
         tbl
@@ -582,7 +590,8 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
         let chartData = coerce (V.fromList rows) :: V.Vector (V.Vector Text)
         pure baseMetricsData{dataText = chartData, rowsCount = fromIntegral $ V.length chartData}
       DTJson -> do
-        chartData <- V.fromList <$> runQ
+        rows <- runQ :: IO [V.Vector (Maybe AE.Value)]
+        let chartData = V.fromList $ map (V.map (fromMaybe AE.Null)) rows
         pure baseMetricsData{dataJSON = chartData, rowsCount = fromIntegral $ V.length chartData}
 
 
@@ -772,7 +781,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
                     -- One aggregate query sends its rows in one burst once grouping finishes; framing
                     -- that burst as partials only redraws the chart. The chunked path has real progress.
                     _ -> do
-                      result <- readMetrics Nothing (maybeToMonoid parts.finalSummarizeQuery) start end
+                      result <- readMetrics Nothing (kqlChartSQL actual ast' (maybeToMonoid parts.finalSummarizeQuery)) start end
                       either throwIO pure result
             result <- tryAny $ case sql of
               Just template ->

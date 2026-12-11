@@ -427,6 +427,9 @@ generateCacheKey pid sourceM sections sqlCfg =
       Search expr -> fingerprint expr
       WhereClause expr -> fingerprint expr
       HavingClause expr -> fingerprint expr
+      -- Historical rows from the one-measure chart compiler are incomplete.
+      SummarizeCommand (_ : _ : _) (Just (SummarizeByClause items))
+        | any (isJust . binOf) items -> "\NULbinned-multi-aggregate"
       _ -> ""
 
 
