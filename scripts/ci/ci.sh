@@ -737,7 +737,12 @@ cmd_gc() {
 
 COMPOSE_FILE=ci/compose.yml
 COMPOSE_PROJECT="monoscope-ci-$(printf '%s' "$ROOT" | sha256 | cut -c1-12)"
-SHARED_VOLUMES=(monoscope-ci_cabal monoscope-ci_npm monoscope-ci_dist monoscope-ci_playwright)
+# dist-newstyle is incremental against whichever tree last wrote it, so interleaved sessions on
+# different branches undid each other's builds. A branch hashes to one of three dist volumes (the
+# first is the original): its next sign-off starts warm, and disk stays bounded at three sets.
+DIST_VOLUMES=(monoscope-ci_dist monoscope-ci_dist-1 monoscope-ci_dist-2)
+export MONOSCOPE_CI_DIST_VOLUME=${DIST_VOLUMES[$(( $( (git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD) | cksum | cut -d' ' -f1) % 3 ))]}
+SHARED_VOLUMES=(monoscope-ci_cabal monoscope-ci_npm "$MONOSCOPE_CI_DIST_VOLUME" monoscope-ci_playwright)
 # The runner holds the checkout and .git read-write, so it runs the deps image master signed, by digest:
 # the latest tag is one any GH_TOKEN holder can move.
 runner_image() { MONOSCOPE_CI_DEPS_IMAGE=$(scripts/ci/release.sh deps-image) && export MONOSCOPE_CI_DEPS_IMAGE; }
@@ -905,7 +910,7 @@ cmd_shell() {
 # Volumes survive `down` on purpose: they hold the cabal store and dist-newstyle,
 # and losing them means the next `make ci` is a cold build. `clean` is the nuke.
 cmd_down() { compose down --remove-orphans && prune_orphan_stacks; }
-cmd_clean() { compose down -v --remove-orphans && docker volume rm "${SHARED_VOLUMES[@]}"; }
+cmd_clean() { compose down -v --remove-orphans && docker volume rm -f "${SHARED_VOLUMES[@]}" "${DIST_VOLUMES[@]}"; }
 
 # ---------------------------------------------------------------- deploy image
 
@@ -942,7 +947,22 @@ with open(sys.argv[1], "w") as lock:
 ' "${TMPDIR:-/tmp}/monoscope-$1-$(id -u).lock" "$1" "${@:2}"
 }
 
+# Run argv in its own process group, stopping the group if <pid> exits first or this shell is stopped.
+tethered() { # <pid> <argv...>
+  local watched=$1 run; shift
+  set -m; "$@" & run=$!; set +m
+  trap 'kill -- "-$run" 2>/dev/null' EXIT INT TERM HUP
+  while kill -0 "$run" 2>/dev/null; do
+    kill -0 "$watched" 2>/dev/null || { note "process $watched exited; stopping: $*"; kill -- "-$run" 2>/dev/null; }
+    sleep 5
+  done
+  trap - EXIT INT TERM HUP
+  wait "$run"
+}
+
 cmd_image() { # [sha] — build and push the production image for a commit
+  # A sign-off's build stops with its sign-off rather than building on for nobody.
+  [ -z "${CI_IMAGE_PARENT:-}" ] || { tethered "$CI_IMAGE_PARENT" env -u CI_IMAGE_PARENT "$0" image "$@"; return; }
   # One build at a time: concurrent builds split the emulated builder (four ran at 346s/module),
   # and a build queued behind one of the same tree reuses the image it pushed.
   [ "${CI_IMAGE_LOCKED:-}" = true ] || { locked image env CI_IMAGE_LOCKED=true "$0" image "$@"; return; }

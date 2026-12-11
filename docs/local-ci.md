@@ -110,8 +110,13 @@ Two deliberate differences from your normal `make test`:
   The cabal store, `dist-newstyle`, and the npm and Playwright caches are shared
   by every checkout (only `node_modules` stays per worktree) and persist, so only
   the first `make ci` on a machine is a cold build; a new worktree or sign-off
-  clone builds incrementally from whatever branch built last. `make ci-down` keeps
-  them; `make ci-clean` deletes them for every checkout.
+  clone builds incrementally from whatever branch built last. `dist-newstyle` has
+  three slots, picked by a hash of the branch name, so sessions interleaving
+  branches stop undoing each other's builds. `make ci-down` keeps them;
+  `make ci-clean` deletes them for every checkout.
+- **Image builds queue.** `ci.sh image` holds a host-wide lock, so sign-offs and
+  image-follow build one image at a time, and a queued build of an already-built
+  tree reuses it. A sign-off's image build stops when that sign-off exits.
   Each `integration-tests` invocation recreates only the ephemeral Postgres,
   MinIO, and TimeFusion service containers, so deterministic fixture IDs and
   telemetry rows never leak into the next run. The build-cache volumes remain.

@@ -427,8 +427,8 @@ generateCacheKey pid sourceM sections sqlCfg =
       Search expr -> fingerprint expr
       WhereClause expr -> fingerprint expr
       HavingClause expr -> fingerprint expr
-      -- Historical rows from the one-measure compiler are incomplete. This salt can
-      -- be removed after cleanupExpiredCache has purged those four-hour idle entries.
+      -- Historical rows from the one-measure compiler are incomplete. Remove this salt
+      -- after 2026-12-12: #1279 deployed 2026-12-11, and cleanupExpiredCache purges four-hour idle rows.
       SummarizeCommand (_ : _ : _) (Just (SummarizeByClause items))
         | any (isJust . binOf) items -> "\NULbinned-multi-aggregate"
       _ -> ""

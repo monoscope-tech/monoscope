@@ -530,7 +530,7 @@ ci:
 ci-signoff: fmt-check hpack-check
 	@result=0; image_pid=''; mkdir -p .ci; \
 	if [ -z "$$(git status --porcelain)" ]; then \
-	  ./scripts/ci/ci.sh image > .ci/image.log 2>&1 & image_pid=$$!; \
+	  CI_IMAGE_PARENT=$$PPID ./scripts/ci/ci.sh image > .ci/image.log 2>&1 & image_pid=$$!; \
 	else echo "── uncommitted changes: skipping the deploy image (commit and rerun to build it)"; fi; \
 	./scripts/ci/ci.sh local $(CHECKS) || result=$$?; \
 	if [ -n "$$image_pid" ]; then wait $$image_pid && tail -n 1 .ci/image.log || { result=1; tail -n 30 .ci/image.log; }; fi; \
