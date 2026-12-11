@@ -10,6 +10,8 @@ Ingest and explore logs, traces, and metrics stored in your S3 buckets. Query wi
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Haskell](https://img.shields.io/badge/Built%20with-Haskell-5e5086?logo=haskell)](https://www.haskell.org/)
 [![Discord](https://img.shields.io/discord/904634773329297429?color=7289da&logo=discord&logoColor=white)](https://discord.gg/BSFCaUHxt4)
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
+[![Monoscope MCP server on Glama](https://glama.ai/mcp/servers/monoscope-tech/monoscope/badges/score.svg)](https://glama.ai/mcp/servers/monoscope-tech/monoscope)
 
 [**Website**](https://monoscopehq.com) • [**Playground**](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/log_explorer) • [**Discord**](https://discord.gg/BSFCaUHxt4) • [**Twitter**](https://x.com/monoscope-tech) • [**Documentation**](https://docs.monoscope.tech)
 
@@ -180,6 +182,8 @@ Monoscope exposes itself as a [Model Context Protocol](https://modelcontextproto
 ```
 
 Every public REST endpoint is auto-registered as a verb-first tool (`list_monitors`, `search_events`, `mute_monitor`, …). See the [MCP reference](docs/mcp.md) for the full protocol, tool catalog, and examples.
+
+The server is also listed on [Glama](https://glama.ai/mcp/servers/monoscope-tech/monoscope), where you can browse its tools, check its quality score and try it in the [MCP Inspector](https://glama.ai/mcp/inspector) before installing.
 
 <br/>
 
