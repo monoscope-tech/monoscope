@@ -143,6 +143,7 @@ import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (classifyUrlPath, classifyUrlPathWith, extractObservation, mkBatchPathClassifiers, mkPathClassifier, processSpanToEntities)
 import PyF (fmtTrim)
 import Relude hiding (ask, local)
+import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Relude.Extra.Tuple (fmapToSnd)
 import System.Clock (Clock (Monotonic), diffTimeSpec, getTime, toNanoSecs)
@@ -4350,7 +4351,7 @@ reportUnwrittenIdRules = do
 askGroupVerdicts :: Projects.ProjectId -> Text -> Decisions.GroupKind -> Decisions.GroupPass -> [(Text, Text, [Text])] -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
 askGroupVerdicts pid failMsg kind stage groups = do
   ctx <- ask @Config.AuthContext
-  (failed, answered) <- partitionEithers <$> forM groups \(k, context, members) -> bimap (k,) ((k,) . Decisions.groupVerdict kind stage) <$> uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupRequest kind stage context members)
+  (failed, answered) <- partitionEithers <$> forM groups \(k, context, members) -> bimapF (k,) ((k,) . Decisions.groupVerdict kind stage) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupRequest kind stage context members))
   unless (null failed) $ Log.logAttention failMsg (pid, failed)
   pure $ HM.fromList answered <$ guard (not (null answered) || null failed)
 

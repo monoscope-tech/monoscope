@@ -108,7 +108,7 @@ decideUnmetered :: ELLM.LLM :> es => Config.EnvConfig -> AE.Value -> Map Text EL
 decideUnmetered config facts questions
   | T.null config.typesafeApiKey = pure $ Left NotConfigured
   | null questions = pure $ Right $ ELLM.unmetered mempty
-  | otherwise = (>>= complete) . first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions)
+  | otherwise = (complete <=< first RequestFailed) <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions)
   where
     complete reply = bool (Left MissingAnswers) (Right reply) (Map.keysSet reply.content == Map.keysSet questions)
 
@@ -194,7 +194,7 @@ groupRequest kind stage context members = case kind of
     )
   ErrorMessages ->
     ( AE.object ["error_type" AE..= context, "anchor_message" AE..= viaNonEmpty head values]
-    , Map.fromList $ indexed "value_" (map (message stage) (drop 1 values)) <> [("shape", errorShape) | Review <- [stage], length values > 1]
+    , Map.fromList $ indexed "value_" (map (message stage) (drop 1 values)) <> [("shape", errorShape) | length values > 1, Review <- [stage]]
     )
   where
     values = take 25 members
@@ -369,7 +369,7 @@ facetQuestions :: [(Text, [Text])] -> Map Text ELLM.Question
 facetQuestions fields =
   Map.fromList
     $ concat
-      [ [ ("names " <> field, noul ("Does `request` name a specific " <> field <> " value from this project?") ("It names or describes one, such as a service, status or operation the data contains.") "It names none, or only a time range or a general aggregate.")
+      [ [ ("names " <> field, noul ("Does `request` name a specific " <> field <> " value from this project?") "It names or describes one, such as a service, status or operation the data contains." "It names none, or only a time range or a general aggregate.")
         , ("value " <> field, ELLM.Choice ("Which " <> field <> " value does `request` name?") (Map.fromList [(v, "") | v <- take 255 values]))
         ]
       | (field, values) <- fields
@@ -382,7 +382,7 @@ facetQuestions fields =
 -- >>> pinnedValues $ Map.fromList [("names service", ELLM.AnswerNoul 0.9), ("value service", ELLM.AnswerChoice $ Map.fromList [("checkout-svc", 0.9)]), ("names level", ELLM.AnswerNoul 0.2), ("value level", ELLM.AnswerChoice $ Map.fromList [("ERROR", 0.6)])]
 -- [("service","checkout-svc")]
 pinnedValues :: Map Text ELLM.Answer -> [(Text, Text)]
-pinnedValues answers = [(field, v) | (k, p) <- Map.toList (nouls answers), Just field <- [T.stripPrefix "names " k], settle p == Yes, Just v <- [Map.lookup ("value " <> field) answers >>= topOption]]
+pinnedValues answers = [(field, v) | (k, p) <- Map.toList (nouls answers), settle p == Yes, Just field <- [T.stripPrefix "names " k], Just v <- [Map.lookup ("value " <> field) answers >>= topOption]]
 
 
 -- | Per new endpoint: a scan or bot probe, rather than a route the service serves?
