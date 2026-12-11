@@ -1210,7 +1210,13 @@ spec = do
         let ambiguousProvider = withHTTPResponses \_ endpoint -> pure $ if "/git/trees/" `T.isInfixOf` toText endpoint then Just "{\"tree\":[{\"path\":\"a/dashboards\",\"type\":\"tree\",\"sha\":\"a\"},{\"path\":\"b/monitors\",\"type\":\"tree\",\"sha\":\"b\"}]}" else Nothing
         void $ runJob tr (provider . ambiguousProvider) (BackgroundJobs.AnalyzeRepository testPid ambiguous.id)
         length <$> runQueryEffect tr (GitSync.getGitSyncs testPid) `shouldReturn` 1
-        runQueryEffect tr (CodeContext.getCodeMappings testPid) >>= (`shouldSatisfy` null)
+        -- No service names it, so it is mapped for all of them (Shipbubble, 2026-12-11: unmapped, it reviewed and fixed nothing).
+        map ((.repo) &&& (.service)) <$> runQueryEffect tr (CodeContext.getCodeMappings testPid) `shouldReturn` [("other", Nothing)]
+        shipPid <- createTestProject tr "unmatched"
+        shipAccount <- grantOf tr shipPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+        Just shipRepository <- runQueryEffect tr $ GitSync.connectRepository shipPid shipAccount.id (Git.GitRepo "team/other" "other" True "main")
+        void $ runJob tr (provider . ambiguousProvider) (BackgroundJobs.AnalyzeRepository shipPid shipRepository.id)
+        isJust <$> runQueryEffect tr (Issues.getEventRoutine shipPid Issues.EventIssueFix) `shouldReturn` True
 
       it "repositoryAnalysis_dailyRunReanalysesARepositoryAnalysedJustOverADayAgo" \tr -> do
         account <- grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")

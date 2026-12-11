@@ -353,18 +353,21 @@ instance AE.FromJSON FixSummary where
   parseJSON = parseVisual 180 FixSummary
 
 
--- | What a fix agent found when the workflow stopped it before a verified candidate.
+-- | What a fix agent found when the workflow stopped it before a verified candidate. 'duplicateOf' is the open
+-- Monoscope pull request that already fixes the root cause, which ends autofix for the issue.
 -- >>> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= ("Timeouts logged on empty lookups" :: Text), "blocker" AE..= ("No regression was admitted" :: Text)])
--- Success (FixBlocker {rootCause = "Timeouts logged on empty lookups", blocker = "No regression was admitted"})
+-- Success (FixBlocker {rootCause = "Timeouts logged on empty lookups", blocker = "No regression was admitted", duplicateOf = Nothing})
+-- >>> (.duplicateOf) <$> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= ("x" :: Text), "blocker" AE..= ("PR #792 fixes it" :: Text), "duplicateOf" AE..= (792 :: Int)])
+-- Success (Just 792)
 -- >>> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= T.replicate 241 "x", "blocker" AE..= ("x" :: Text)])
 -- Error "Visual explanation must be nonblank, bounded and free of control characters"
-data FixBlocker = FixBlocker {rootCause :: Text, blocker :: Text}
+data FixBlocker = FixBlocker {rootCause :: Text, blocker :: Text, duplicateOf :: Maybe Word64}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
 
 instance AE.FromJSON FixBlocker where
-  parseJSON = AE.withObject "Fix blocker" \o -> FixBlocker <$> (o AE..: "rootCause" >>= parseVisual 240 Relude.id) <*> (o AE..: "blocker" >>= parseVisual 600 Relude.id)
+  parseJSON = AE.withObject "Fix blocker" \o -> FixBlocker <$> (o AE..: "rootCause" >>= parseVisual 240 Relude.id) <*> (o AE..: "blocker" >>= parseVisual 600 Relude.id) <*> o AE..:? "duplicateOf"
 
 
 -- | A fix run ends with a verified fix or with the findings of a blocked one. The guest submits

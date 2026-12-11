@@ -498,8 +498,9 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
         previous <- lift $ GitSync.getRepositoryAnalysis pid rid
         unless (isJust $ previous >>= (.suggestions)) do
           mappings <- lift $ CodeContext.getCodeMappings pid
-          unless (any (\mapping -> mapping.owner == repository.owner && mapping.repo == repository.repo) mappings) $ for_ matches \service ->
-            lift $ CodeContext.insertCodeMapping pid cid (Git.RepoRef repository.owner repository.repo metadata.defaultBranch) (Just service) "" ""
+          -- A repository no service is named after is mapped for all of them: unmapped, it neither reviews nor fixes.
+          unless (any (\mapping -> mapping.owner == repository.owner && mapping.repo == repository.repo) mappings) $ for_ (if null matches then [Nothing] else map Just matches) \service ->
+            lift $ CodeContext.insertCodeMapping pid cid (Git.RepoRef repository.owner repository.repo metadata.defaultBranch) service "" ""
           -- Existing configuration always wins over detection, including an explicit pause.
           syncs <- lift $ GitSync.getGitSyncs pid
           unless (any (\sync -> (sync.host, sync.apiBase, sync.owner, sync.repo) == (repository.host, repository.apiBase, repository.owner, repository.repo)) syncs) do
