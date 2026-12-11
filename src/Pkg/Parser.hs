@@ -204,17 +204,16 @@ applySectionToComponent sqlCfg qc = \case
   HavingClause expr -> qc{havingClause = conj qc.havingClause expr}
   Source source -> qc{fromTable = Just $ display source}
   sec@(SummarizeCommand aggs byClauseM) ->
-    let primaryAggs = primaryAlertAggs aggs
-     in applySummarizeByClauseToQC
-          sqlCfg
-          byClauseM
-          qc
-            { aggregations = qc.aggregations <> map display aggs
-            , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) primaryAggs
-            , percentilesInfo = extractPercentilesInfo [sec]
-            , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
-            , seriesBinned = all seriesBinnable aggs
-            }
+    applySummarizeByClauseToQC
+      sqlCfg
+      byClauseM
+      qc
+        { aggregations = qc.aggregations <> map display aggs
+        , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) (primaryAlertAggs aggs)
+        , percentilesInfo = extractPercentilesInfo [sec]
+        , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
+        , seriesBinned = all seriesBinnable aggs
+        }
   -- extend adds computed columns (appends to defaults) AND tracks mappings for GROUP BY resolution
   ExtendCommand cols ->
     qc
@@ -560,17 +559,15 @@ sqlFromQueryComponents sqlCfg qc =
                           -- LIMIT counts buckets (or bucket/group pairs), not individual measures.
                           -- Both SELECT-list unnests zip equal-length arrays on PostgreSQL and TimeFusion.
                           let commaSep = T.intercalate ", "
-                              measures =
-                                [ ("measure_" <> show n, seriesPrefix <> sqlStringLit (fromMaybe ("value_" <> show n) alias), expr)
-                                | (n, agg) <- zip [1 :: Int ..] aggs
-                                , let (expr, alias) = splitTrailingAlias agg
-                                ]
-                              cols = commaSep [[fmt|{expr} AS {col}|] | (col, _, expr) <- measures]
-                              labels = commaSep [label | (_, label, _) <- measures]
-                              values = commaSep [col | (col, _, _) <- measures]
+                              (cols, labels, values) =
+                                unzip3
+                                  [ ([fmt|{expr} AS measure_{n}|], seriesPrefix <> sqlStringLit (fromMaybe ("value_" <> show n) alias), "measure_" <> show n)
+                                  | (n, agg) <- zip [1 :: Int ..] aggs
+                                  , let (expr, alias) = splitTrailingAlias agg
+                                  ]
                               seriesPrefix = if null qc.groupByClause then "" else "group_label || ' / ' || "
-                           in [fmt|SELECT chart_bucket, unnest(ARRAY[{labels}]), unnest(ARRAY[{values}])
-                              FROM (SELECT extract(epoch from {bucketExpr})::integer AS chart_bucket, {groupCol} AS group_label, {cols}
+                           in [fmt|SELECT chart_bucket, unnest(ARRAY[{commaSep labels}]), unnest(ARRAY[{commaSep values}])
+                              FROM (SELECT extract(epoch from {bucketExpr})::integer AS chart_bucket, {groupCol} AS group_label, {commaSep cols}
                                     FROM {dataTable} WHERE {dataWhere} GROUP BY {groupByPart} {havingClause}
                                     ORDER BY chart_bucket DESC {limitClause}) AS buckets
                               ORDER BY chart_bucket DESC|]

@@ -1695,6 +1695,8 @@ data QueryError = QueryError {message :: Text, column :: Int, width :: Int, hint
 --
 -- >>> parseQueryDiagnosed Nothing "summarize max(duration) by bin(timestamp, 1m) | summarize min(max_duration)"
 -- Left (QueryError {message = "A query can have only one summarize", column = 49, width = 9, hint = Just "Put every aggregation in one summarize, e.g. summarize max(duration), min(duration) by bin_auto(timestamp)"})
+-- >>> isLeft (parseQueryDiagnosed Nothing "| summarize O'Neil=count() by bin_auto(timestamp)")
+-- True
 --
 -- >>> parseQueryDiagnosed Nothing "attribute contains \"x\""
 -- Left (QueryError {message = "Unknown field \"attribute\"", column = 1, width = 9, hint = Just "Did you mean \"attributes\"?"})

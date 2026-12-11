@@ -1,3 +1,4 @@
+{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
 module Pages.Charts.Charts (queryMetrics, queryProjectMetrics, queryMetricsStream, queryMetricsWithCacheUsing, ChartStream, streamQuery_, StreamDesynced (..), MetricsData (..), MetricsStats (..), DataType (..), convertTimestampsToMs) where
@@ -52,7 +53,7 @@ import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuer
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (AggFunction (..), BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, primaryAlertAggs, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
-import Relude
+import Relude hiding (Sum)
 import Servant qualified
 import Servant.Server (ServerError (errBody), err400)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
@@ -274,12 +275,11 @@ validateNumericChart requested ast
   | otherwise = Right ast
   where
     aggs = concat [metrics | SummarizeCommand metrics _ <- ast]
-    primaryCount = sum [length $ primaryAlertAggs metrics | SummarizeCommand metrics _ <- ast]
-    visible = if primaryCount == length aggs then aggs else take 1 aggs
+    visible = bool (take 1 aggs) aggs (primaryAlertAggs aggs == aggs)
     returnsText = \case
-      ToString{} -> True
-      Strcat{} -> True
-      _ -> False
+      ToString{}; Strcat{} -> True
+      Count{}; CountIf{}; DCount{}; P50{}; P75{}; P90{}; P95{}; P99{}; P100{}; Percentile{}; Percentiles{}; Sum{}; Avg{}; Min{}; Max{}; Median{}; Stdev{}; Range{} -> False
+      Series{}; Coalesce{}; Iff{}; Case{}; Round{}; ToFloat{}; ToInt{}; Plain{}; ArithExpr{} -> False
 
 
 -- | Pick the result decoder when the caller didn't. @DTMetric@ pivots on a
@@ -619,8 +619,7 @@ fetchMetricsDataWithProgress deadline progress respDataType sqlQuery now fromD t
         let chartData = coerce (V.fromList rows) :: V.Vector (V.Vector Text)
         pure baseMetricsData{dataText = chartData, rowsCount = fromIntegral $ V.length chartData}
       DTJson -> do
-        rows <- runQ :: IO [V.Vector (Maybe AE.Value)]
-        let chartData = V.fromList $ map (V.map (fromMaybe AE.Null)) rows
+        chartData <- V.fromList . map (V.map (fromMaybe AE.Null)) <$> (runQ :: IO [V.Vector (Maybe AE.Value)])
         pure baseMetricsData{dataJSON = chartData, rowsCount = fromIntegral $ V.length chartData}
 
 

@@ -559,14 +559,13 @@ spec = describe "API v1" do
     it "provider metrics return both counts over REST and MCP" \tr -> do
       pid <- createTestProject tr "Provider metrics fixture"
       apiKey <- createTestAPIKey tr pid "provider-metrics"
-      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
-          query = "kind == \"client\" and attributes.server.address in (\"provider.example\")" :: Text
+      let query = "kind == \"client\" and attributes.server.address in (\"provider.example\")" :: Text
           summarize = " | summarize calls=count(), errors=countif(status_code==\"ERROR\") by bin_auto(timestamp)"
           binned = query <> summarize
           scalar = query <> " | summarize count()"
           params = [("from", "2024-12-31T23:58:00Z"), ("to", "2025-01-01T00:00:00Z")] :: [(Text, Text)]
           rest q extra = do
-            response <- request app H.methodGet ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey] ""
+            response <- getPath tr ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey]
             status response `shouldBe` 200
             either fail pure $ AE.eitherDecode @MetricsData (WT.simpleBody response)
           chart :: Text -> MetricsData -> (Text, Maybe Text, [Text], [[Maybe Double]])
@@ -594,7 +593,7 @@ spec = describe "API v1" do
       invalid.error `shouldBe` Just "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
       metric <- rest scalar [("data_type", "json")]
       ("REST scalar JSON" :: Text, metric.error, metric.dataJSON) `shouldBe` ("REST scalar JSON", Nothing, V.singleton $ V.singleton $ AE.Number 3)
-      response <- request app H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
+      response <- request (topAppWithHTTP (runHTTPGolden "./test/golden/") tr) H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
       status response `shouldBe` 200
       envelope <- either fail pure $ AE.eitherDecode @AE.Value (WT.simpleBody response)
       envelope ^? key "result" . key "isError" `shouldBe` Just (AE.Bool False)
