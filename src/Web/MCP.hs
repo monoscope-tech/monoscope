@@ -69,7 +69,7 @@ import UnliftIO qualified
 import Utils (encodeText, hostPath, toUriStr)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes (ApiProblem (..), ApiProblemBody (..))
-import Web.Auth (isMcpResource, mcpResource, plainPage_)
+import Web.Auth (isAppUrl, mcpResource, plainPage_)
 import Web.Operations (Operation (..))
 import Web.Operations qualified as Operations
 
@@ -385,7 +385,7 @@ rpcError mid code msg = rpc mid "error" $ AE.object ["code" AE..= code, "message
 -- >>> map (allowedOrigin "https://app.monoscope.tech/") ["https://app.monoscope.tech", "https://api.monoscope.tech", "http://localhost:6274", "http://127.0.0.1:6274", "https://evil.test", "https://app.monoscope.tech.evil.test", "null"]
 -- [True,True,True,True,False,False,False]
 allowedOrigin :: Text -> Text -> Bool
-allowedOrigin hostUrl o = isMcpResource hostUrl (o <> "/api/v1/mcp") || any (\h -> o == h || (h <> ":") `T.isPrefixOf` o) ["http://localhost", "http://127.0.0.1"]
+allowedOrigin hostUrl o = isAppUrl "" hostUrl o || any (\h -> o == h || (h <> ":") `T.isPrefixOf` o) ["http://localhost", "http://127.0.0.1"]
 
 
 -- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "search_events_nl", "whoami", "ack_issue"]

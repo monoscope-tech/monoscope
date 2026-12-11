@@ -47,7 +47,7 @@ import Servant (Header, Headers, NoContent (..), addHeader)
 import Servant.Server (ServerError (..), err302, err400, err401)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
-import Web.Auth (isMcpResource, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, tokenDigest)
+import Web.Auth (isAppUrl, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
@@ -237,7 +237,7 @@ validate req = runExceptT do
   let back = BackToClient . redirectTo cfg redirectUri req.state . errorParams
       check ok e = unless ok $ hoistEither $ Left $ back e
   check (req.responseType == Just "code") UnsupportedResponseType
-  check (all (isMcpResource cfg.hostUrl) req.resource) InvalidTarget
+  check (all (isAppUrl mcpPath cfg.hostUrl) req.resource) InvalidTarget
   challenge <- hoistEither $ maybeToRight (back PkceRequired) $ mfilter (const $ req.codeChallengeMethod == Just "S256") req.codeChallenge
   pure Authorization{clientId = cid, state = req.state, ..}
 
@@ -350,7 +350,7 @@ data TokenResponse = TokenResponse {accessToken :: Text, tokenType :: Text, expi
 tokenH :: TokenRequest -> ATBaseCtx (Headers '[Header "Cache-Control" Text] TokenResponse)
 tokenH req = do
   cfg <- asks @AuthContext (.config)
-  unless (all (isMcpResource cfg.hostUrl) req.resource) $ throwError $ refuse InvalidTarget
+  unless (all (isAppUrl mcpPath cfg.hostUrl) req.resource) $ throwError $ refuse InvalidTarget
   cid <- maybe (throwError $ refuse InvalidClient) pure (UUID.fromText =<< req.clientId)
   let required k = maybe (throwError $ refuse $ Missing k) pure
   -- Both grants rotate every secret in one UPDATE; only which row they may rotate differs.

@@ -41,7 +41,8 @@ module Web.Auth (
   mcpScope,
   mcpResource,
   mcpResourceMetadata,
-  isMcpResource,
+  isAppUrl,
+  mcpPath,
 ) where
 
 import Control.Error (note)
@@ -395,8 +396,12 @@ oauthTokenPrefix = "mso_"
 -- >>> (mcpResourceMetadata "https://app.monoscope.tech/" (Just "api.monoscope.tech"), mcpResource "http://localhost:8080/" (Just "evil.test"))
 -- ("https://api.monoscope.tech/.well-known/oauth-protected-resource/api/v1/mcp","http://localhost:8080/api/v1/mcp")
 mcpResource, mcpResourceMetadata :: Text -> Maybe Text -> Text
-mcpResource = onAppHost "/api/v1/mcp"
-mcpResourceMetadata = onAppHost "/.well-known/oauth-protected-resource/api/v1/mcp"
+mcpResource = onAppHost mcpPath
+mcpResourceMetadata = onAppHost ("/.well-known/oauth-protected-resource" <> mcpPath)
+
+
+mcpPath :: Text
+mcpPath = "/api/v1/mcp"
 
 
 onAppHost :: Text -> Text -> Maybe Text -> Text
@@ -407,12 +412,15 @@ onAppHost path hostUrl hostM = fst (T.breakOn "://" hostUrl) <> "://" <> fromMay
     sibling h = T.all (\c -> isAlphaNum c || c `elem` (".-:" :: String)) h && (h == home || "." `T.isInfixOf` parent && ("." <> parent) `T.isSuffixOf` h)
 
 
--- | Whether an OAuth @resource@ parameter names the MCP endpoint on one of this app's hosts.
+-- | Whether a URL is @path@ on one of this app's hosts: an OAuth @resource@ naming the MCP
+-- endpoint, or (with an empty path) a browser @Origin@.
 --
--- >>> map (isMcpResource "https://app.monoscope.tech/") ["https://api.monoscope.tech/api/v1/mcp", "https://app.monoscope.tech/api/v1/mcp", "https://evil.test/api/v1/mcp", "https://api.monoscope.tech/api/v1/events"]
+-- >>> map (isAppUrl mcpPath "https://app.monoscope.tech/") ["https://api.monoscope.tech/api/v1/mcp", "https://app.monoscope.tech/api/v1/mcp", "https://evil.test/api/v1/mcp", "https://api.monoscope.tech/api/v1/events"]
 -- [True,True,False,False]
-isMcpResource :: Text -> Text -> Bool
-isMcpResource hostUrl r = r == mcpResource hostUrl (Just $ hostOf r)
+-- >>> map (isAppUrl "" "https://app.monoscope.tech/") ["https://api.monoscope.tech", "https://app.monoscope.tech.evil.test", "null"]
+-- [True,False,False]
+isAppUrl :: Text -> Text -> Text -> Bool
+isAppUrl path hostUrl u = u == onAppHost path hostUrl (Just $ hostOf u)
 
 
 hostOf :: Text -> Text
@@ -421,7 +429,7 @@ hostOf = T.takeWhile (/= '/') . T.drop 3 . snd . T.breakOn "://"
 
 apiKeyAuthHandler :: Logger -> AuthContext -> ApiKeyAuthContext
 apiKeyAuthHandler logger env = mkAuthHandler \req -> do
-  let mcp = rawPathInfo req `elem` ["/api/v1/mcp", "/api/v1/mcp/"]
+  let mcp = decodeUtf8 (rawPathInfo req) `elem` ([mcpPath, mcpPath <> "/"] :: [Text])
       -- An OAuth token's audience is the MCP endpoint alone (RFC 8707); anywhere else it is no credential.
       mbAuth = mfilter (\a -> mcp || not (oauthTokenPrefix `T.isPrefixOf` stripBearer a)) $ L.lookup hAuthorization (requestHeaders req) <&> decodeUtf8
       mbHeaderPid = Projects.projectIdFromText . decodeUtf8 =<< L.lookup "X-Project-Id" (requestHeaders req)
