@@ -21,6 +21,7 @@ import Data.Char (isAlphaNum)
 import Data.Effectful.LLM qualified as LLM
 import Data.Text qualified as T
 import Effectful (Eff, IOE, (:>))
+import Effectful.Log (Log)
 import GHC.Clock (getMonotonicTime)
 import Models.Projects.OnboardingInstrument (SuggestedUrl (..))
 import Network.HTTP.Client qualified as HC
@@ -196,13 +197,13 @@ friendlyHttpError ex = case fromException ex of
 
 -- | Probe candidate endpoints and rank them, asking a decision model which responses are health checks.
 -- Without an answer, a health-looking path that replies with JSON or plain text counts as one.
-discoverEndpoints :: (IOE :> es, LLM.LLM :> es) => Config.EnvConfig -> HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
+discoverEndpoints :: (IOE :> es, LLM.LLM :> es, Log :> es) => Config.EnvConfig -> HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
 discoverEndpoints config manager normalizedUrl = do
   probes <- probeCandidateUrls manager normalizedUrl
   let reachable = filter (isJust . (.status)) probes
       described p = "URL: " <> p.url <> "\nStatus: " <> maybe "" show p.status <> "\nContent-Type: " <> p.contentType <> "\nBody: " <> p.bodySnippet
-  answers <- Decisions.decideUnmetered config (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
-  let isHealth p = maybe (healthPath p) (\r -> Decisions.settledAt r.content p.url == Just Decisions.Yes) (rightToMaybe answers)
+  health <- Decisions.orElse "Onboarding health check failed; ranking by path" Nothing . fmap (Just . (.content)) =<< Decisions.decideUnmetered config (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
+  let isHealth p = maybe (healthPath p) (\answers -> Decisions.settledAt answers p.url == Just Decisions.Yes) health
   pure (probes, rankEndpoints isHealth normalizedUrl reachable)
 
 

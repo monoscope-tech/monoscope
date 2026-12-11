@@ -34,7 +34,7 @@ enrichIssue complete judge analyzedAt issue = runExceptT do
   enhancedTitle <- ExceptT $ generateEnhancedTitle complete issue
   (enhancedDescription, recommendedAction) <- ExceptT $ generateEnhancedDescription complete issue
   cause <- traverse (ExceptT . fmap (>>= nonEmptyLine) . complete . buildAnalysisPrompt) runtime
-  verdict <- Decisions.issueJudgement <$> ExceptT (judge facts (Decisions.issueQuestions (issue.issueType /= Issues.ApiChange) (isJust runtime)))
+  verdict <- ExceptT $ (>>= maybeToRight "Decision answers name no complexity level" . Decisions.issueJudgement) . first show <$> judge facts (Decisions.issueQuestions (issue.issueType /= Issues.ApiChange) (isJust runtime))
   pure
     IssueEnrichment
       { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = verdict.complexity}

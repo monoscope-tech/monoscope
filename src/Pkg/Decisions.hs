@@ -5,7 +5,9 @@ module Pkg.Decisions (
   Settled (..),
   settle,
   settledAt,
+  DecisionFailure (..),
   Judge,
+  orElse,
   decide,
   decideUnmetered,
   nouls,
@@ -48,6 +50,8 @@ import Data.Effectful.LLM qualified as ELLM
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Effectful (Eff, (:>))
+import Effectful.Log (Log)
+import Effectful.Log qualified as Log
 import Effectful.Time (Time)
 import Models.Projects.Projects qualified as Projects
 import Pkg.DeriveUtils (DB)
@@ -72,7 +76,18 @@ settle p
   | otherwise = Unsettled
 
 
-type Judge es = AE.Value -> Map Text ELLM.Question -> Eff es (Either Text (Map Text ELLM.Answer))
+-- | Why no answers came back. 'NotConfigured' is a deployment choice, not a fault.
+data DecisionFailure = NotConfigured | AllowanceSpent | MissingAnswers | RequestFailed Text
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+type Judge es = AE.Value -> Map Text ELLM.Question -> Eff es (Either DecisionFailure (Map Text ELLM.Answer))
+
+
+-- | The answers, or @fallback@ with the failure logged unless decisions are not configured.
+orElse :: Log :> es => Text -> a -> Either DecisionFailure a -> Eff es a
+orElse what fallback = either (\failure -> fallback <$ unless (failure == NotConfigured) (Log.logAttention what failure)) pure
 
 
 -- | One request against the project's AI allowance. Output tokens are free.
@@ -80,7 +95,7 @@ decide :: (DB es, ELLM.LLM :> es, Time :> es) => Config.EnvConfig -> Projects.Pr
 decide config pid source facts questions
   | null questions || T.null config.typesafeApiKey = fmap (.content) <$> decideUnmetered config facts questions
   | otherwise =
-      maybe (Left "This project has used today's AI allowance.") (fmap (.content))
+      maybe (Left AllowanceSpent) (fmap (.content))
         <$> Projects.meteredAI pid config.typesafeModel source estimate priced (decideUnmetered config facts questions)
   where
     estimate = fromIntegral (BSL.length (AE.encode (facts, questions)) + 3) `div` 4
@@ -89,17 +104,20 @@ decide config pid source facts questions
 
 -- | A request outside any project's allowance (onboarding, before a project exists). An unset key,
 -- or a reply missing an answer, is an error: never a "no".
-decideUnmetered :: ELLM.LLM :> es => Config.EnvConfig -> AE.Value -> Map Text ELLM.Question -> Eff es (Either Text (ELLM.Reply (Map Text ELLM.Answer)))
+decideUnmetered :: ELLM.LLM :> es => Config.EnvConfig -> AE.Value -> Map Text ELLM.Question -> Eff es (Either DecisionFailure (ELLM.Reply (Map Text ELLM.Answer)))
 decideUnmetered config facts questions
-  | T.null config.typesafeApiKey = pure $ Left "TypeSafe is not configured (TYPESAFE_API_KEY)"
+  | T.null config.typesafeApiKey = pure $ Left NotConfigured
   | null questions = pure $ Right $ ELLM.unmetered mempty
-  | otherwise = (>>= complete) <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions)
+  | otherwise = (>>= complete) . first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions)
   where
-    complete reply = bool (Left "Decision reply is missing answers") (Right reply) (Map.keysSet reply.content == Map.keysSet questions)
+    complete reply = bool (Left MissingAnswers) (Right reply) (Map.keysSet reply.content == Map.keysSet questions)
 
 
 nouls :: Map Text ELLM.Answer -> Map Text Double
-nouls = Map.mapMaybe \case ELLM.AnswerNoul p -> Just p; _ -> Nothing
+nouls = Map.mapMaybe \case
+  ELLM.AnswerNoul p -> Just p
+  ELLM.AnswerChoice _ -> Nothing
+  ELLM.AnswerScore _ -> Nothing
 
 
 settledAt :: Map Text ELLM.Answer -> Text -> Maybe Settled
@@ -275,24 +293,22 @@ data IssueJudgement = IssueJudgement {complexity :: Text, critical :: Maybe Bool
 
 
 -- | Critical when it is not settled as outside production and touches auth, a core flow or users.
+-- Nothing when the complexity answer is not one of the three levels asked.
 --
 -- >>> let n = ELLM.AnswerNoul
 -- >>> let base = Map.fromList [("complexity", ELLM.AnswerScore $ Map.fromList [("0", 0.1), ("1", 0.2), ("2", 0.7)]), ("auth", n 0.1), ("core_flow", n 0.9), ("users_affected", n 0.2), ("production", n 0.5)]
 -- >>> issueJudgement base
--- IssueJudgement {complexity = "high", critical = Just True, category = Nothing}
--- >>> (.critical) $ issueJudgement $ Map.insert "production" (n 0.1) base
--- Just False
--- >>> (.critical) $ issueJudgement $ Map.insert "core_flow" (n 0.5) base
--- Just False
+-- Just (IssueJudgement {complexity = "high", critical = Just True, category = Nothing})
+-- >>> map (fmap (.critical) . issueJudgement . ($ base)) [Map.insert "production" (n 0.1), Map.insert "core_flow" (n 0.5)]
+-- [Just (Just False),Just (Just False)]
 -- >>> issueJudgement $ Map.fromList [("complexity", ELLM.AnswerScore $ Map.fromList [("0", 0.6), ("1", 0.4)]), ("category", ELLM.AnswerChoice $ Map.fromList [("timeout", 0.7), ("network", 0.3)])]
--- IssueJudgement {complexity = "low", critical = Nothing, category = Just "timeout"}
-issueJudgement :: Map Text ELLM.Answer -> IssueJudgement
-issueJudgement answers =
-  IssueJudgement
-    { complexity = fromMaybe "medium" $ (Map.lookup "complexity" answers >>= topOption) >>= \l -> ["low", "medium", "high"] !!? fromMaybe 1 (readMaybe (toString l))
-    , critical = (\p -> p /= No && any ((== Just Yes) . settledAt answers) ["auth", "core_flow", "users_affected"]) <$> settledAt answers "production"
-    , category = Map.lookup "category" answers >>= topOption
-    }
+-- Just (IssueJudgement {complexity = "low", critical = Nothing, category = Just "timeout"})
+-- >>> issueJudgement $ Map.insert "complexity" (n 0.9) base
+-- Nothing
+issueJudgement :: Map Text ELLM.Answer -> Maybe IssueJudgement
+issueJudgement answers = do
+  complexity <- Map.lookup "complexity" answers >>= topOption >>= readMaybe . toString >>= (["low", "medium", "high"] !!?)
+  pure IssueJudgement{complexity, critical = (\p -> p /= No && any ((== Just Yes) . settledAt answers) ["auth", "core_flow", "users_affected"]) <$> settledAt answers "production", category = Map.lookup "category" answers >>= topOption}
 
 
 -- | What a proof setup must do, and must not, each asked alone. 'setupRejection' names the failure.

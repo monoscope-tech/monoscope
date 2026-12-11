@@ -3521,18 +3521,19 @@ runHostRetentionSweep authCtx pid = do
 acknowledgeProbes :: Projects.ProjectId -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx (HashSet.HashSet Issues.IssueId)
 acknowledgeProbes pid candidates = do
   ctx <- ask @Config.AuthContext
-  Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= \case
-    Left err -> mempty <$ unless (T.null ctx.config.typesafeApiKey) (Log.logAttention "Scanner check failed; new endpoints are announced unchecked" (pid, err))
-    Right answers -> do
-      now <- Time.currentTime
-      let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
-      acked :: V.Vector Issues.IssueId <-
+  answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
+  now <- Time.currentTime
+  let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
+  acked :: V.Vector Issues.IssueId <-
+    if V.null scanIds
+      then pure mempty
+      else
         Hasql.interp
           [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
              WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
-      forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
-      unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
-      pure $ HashSet.fromList $ V.toList acked
+  forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
+  unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
+  pure $ HashSet.fromList $ V.toList acked
 
 
 sendNewEndpointAlerts :: Projects.ProjectId -> Text -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx ()
@@ -3948,7 +3949,7 @@ embedAndMergeLogPatterns pid ctx =
 
 
 -- | Indices of the ambiguous pairs a decision model settles as one pattern.
-judgePairs :: Projects.ProjectId -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
+judgePairs :: Projects.ProjectId -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx (Either Decisions.DecisionFailure [Int])
 judgePairs pid kind pairs = do
   ctx <- ask @Config.AuthContext
   -- Each question carries both texts, so a backlog is asked in chunks that fit one request's context.
@@ -3960,7 +3961,7 @@ data MergeConfig k = MergeConfig
   { label :: Text
   , normalizeEmb :: Text -> Text -- normalize text before embedding (e.g. unify placeholders)
   , canMerge :: Text -> Text -> Bool
-  , judgeFn :: [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
+  , judgeFn :: [(Text, Text)] -> ATBackgroundCtx (Either Decisions.DecisionFailure [Int])
   , verifyMerge :: Maybe ([k] -> ATBackgroundCtx (Map k Text))
   }
 
