@@ -501,6 +501,7 @@ library
       Pkg.Components.Table
       Pkg.Components.TimePicker
       Pkg.Components.Widget
+      Pkg.Decisions
       Pkg.DeriveUtils
       Pkg.Drain
       Pkg.EmailTemplates
@@ -1097,6 +1098,7 @@ test-suite test-dev
       Pkg.Components.Table
       Pkg.Components.TimePicker
       Pkg.Components.Widget
+      Pkg.Decisions
       Pkg.DeriveUtils
       Pkg.Drain
       Pkg.EmailTemplates

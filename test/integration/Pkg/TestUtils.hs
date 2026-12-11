@@ -142,6 +142,8 @@ module Pkg.TestUtils (
   toNanos,
   -- MinIO test helpers
   requireMinio,
+  deciding,
+  answeringAll,
   slackPayloadViolations,
 )
 where
@@ -176,6 +178,7 @@ import Data.Either.Extra
 import Data.Generics.Product.Fields (field)
 import Data.GeoIP2 qualified as GeoIP2
 import Data.HashMap.Strict qualified as HM
+import Data.Map.Strict qualified as Map
 import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
 import Data.ProtoLens (decodeMessage, defMessage, encodeMessage)
 import Data.Text qualified as T
@@ -764,6 +767,24 @@ runTestEffect pool hpool logger tp action = do
 -- 'runTestBg' in the same spec) observe the advanced clock. SQL queries that go
 -- through @app_now()@ see the same clock too, because all test DB access runs
 -- under 'runHasqlPoolSynced'.
+-- | Decision models switched on with a test key, each request answered by @reply@; other model calls pass through.
+deciding :: (ELLM.LLM :> es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es) => (ELLM.Decision -> IO (Map Text ELLM.Answer)) -> Eff es a -> Eff es a
+deciding reply =
+  Effectful.Reader.Static.local (\ctx -> ctx{config = ctx.config{typesafeApiKey = "ts-test-key-not-real"}})
+    . interpose @ELLM.LLM \_ -> \case
+      ELLM.Decide _ d -> Right . ELLM.unmetered <$> liftIO (reply d)
+      request -> send @ELLM.LLM $ coerce request
+
+
+-- | Every Noul at @p@; every Choice and Score on its first option.
+answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
+answeringAll p d =
+  d.questions <&> \case
+    ELLM.Noul{} -> ELLM.AnswerNoul p
+    ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.fromList $ take 1 [(k, 1) | k <- Map.keys options]
+    ELLM.Score{} -> ELLM.AnswerScore $ Map.singleton "0" 1
+
+
 runTestBg :: UTCTime -> TestResources -> ATBackgroundCtx a -> IO a
 runTestBg t TestResources{..} action = do
   setTestTime trTestClock t

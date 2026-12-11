@@ -3518,6 +3518,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let lastGood = dbOne tr "SELECT good_setup || ' @ ' || good_worker FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
     saveReached 9 "browser app" Agent.BrowserReady 30 30
     lastGood `shouldReturn` Just ("browser app @ test-worker" :: Text)
+    -- setupApproval_namesTheFirstSettledFailure: an unsettled answer keeps the setup, as a failed check does.
+    let judged harness d = pure $ Map.mapWithKey (\k _ -> LLM.AnswerNoul $ if k == "serves_harness" then harness else bool 0.1 0.9 (k `elem` ["builds_revision", "starts_own_app"])) d.questions
+    traverse (\harness -> runTestBg frozenTime tr $ deciding (judged harness) $ Impact.approveSetup middle "npm run build && npm run storybook") [0.9, 0.5]
+      `shouldReturn` ([Just "It serves a benchmark, demo, storybook or test-harness page instead of the app.", Nothing] :: [Maybe Text])
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
     saveReached 10 "patched app" Agent.AppAnswers 20 20
     progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)

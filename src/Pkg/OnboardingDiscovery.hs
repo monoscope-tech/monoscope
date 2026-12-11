@@ -9,7 +9,8 @@ module Pkg.OnboardingDiscovery (
   candidateUrls,
   probeCandidateUrls,
   discoverEndpoints,
-  rankEndpointsDeterministic,
+  rankEndpoints,
+  healthPath,
   extractUrlsFromText,
 ) where
 
@@ -18,6 +19,7 @@ import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum)
 import Data.Effectful.LLM qualified as LLM
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Effectful (Eff, IOE, (:>))
 import GHC.Clock (getMonotonicTime)
@@ -26,7 +28,9 @@ import Network.HTTP.Client qualified as HC
 import Network.HTTP.Types.Header (hContentType)
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Network.Wreq qualified as Wreq
+import Pkg.Decisions qualified as Decisions
 import Relude
+import System.Config qualified as Config
 import UnliftIO.Async (forConcurrently)
 import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout (timeout)
@@ -191,73 +195,31 @@ friendlyHttpError ex = case fromException ex of
   _ -> "Could not reach endpoint"
 
 
--- | Probe candidate endpoints and rank them via LLM (with deterministic fallback).
-discoverEndpoints :: (IOE :> es, LLM.LLM :> es) => HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
-discoverEndpoints manager normalizedUrl = do
+-- | Probe candidate endpoints and rank them, asking a decision model which responses are health checks.
+-- Without an answer, a health-looking path that replies with JSON or plain text counts as one.
+discoverEndpoints :: (IOE :> es, LLM.LLM :> es) => Config.EnvConfig -> HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
+discoverEndpoints config manager normalizedUrl = do
   probes <- probeCandidateUrls manager normalizedUrl
   let reachable = filter (isJust . (.status)) probes
-  suggestions <-
-    if null reachable
-      then pure []
-      else do
-        llmRes <- classifyWithLLM normalizedUrl reachable
-        pure $ fromMaybe (rankEndpointsDeterministic normalizedUrl reachable) llmRes
-  pure (probes, suggestions)
+      described p = "URL: " <> p.url <> "\nStatus: " <> maybe "" show p.status <> "\nContent-Type: " <> p.contentType <> "\nBody: " <> p.bodySnippet
+  answers <- Decisions.decideUnmetered config (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
+  let health = either (const Nothing) (Just . Decisions.nouls . (.content)) answers
+      isHealth p = maybe (healthPath p) ((== Just Decisions.Yes) . fmap Decisions.settle . Map.lookup p.url) health
+  pure (probes, rankEndpoints isHealth normalizedUrl reachable)
 
 
-classifyWithLLM :: LLM.LLM :> es => Text -> [ProbeResult] -> Eff es (Maybe [SuggestedUrl])
-classifyWithLLM target probes = do
-  let systemPrompt =
-        "You are an observability onboarding assistant. Given HTTP probe results for a service, "
-          <> "pick the best 1 to 4 endpoints to monitor for uptime. Distinguish real JSON/text healthcheck "
-          <> "endpoints from SPA catch-all HTML pages that return 200 on every path, and skip 404s. "
-          <> "Respond ONLY with a JSON array of objects: "
-          <> "[{\"url\": string, \"name\": string, \"reason\": string, \"expectedStatus\": int, \"recommended\": bool}]. "
-          <> "Keep name <= 32 chars and reason <= 48 chars."
-      userPrompt = "Target entered: " <> target <> "\nProbe results JSON:\n" <> decodeUtf8 (AE.encode probes)
-  LLM.callLLM systemPrompt userPrompt "" <&> \case
-    Left _ -> Nothing
-    Right raw ->
-      let cleaned = LLM.stripCodeBlock raw
-       in case AE.eitherDecodeStrict @[LLMEndpoint] (encodeUtf8 cleaned) of
-            Left _ -> Nothing
-            Right [] -> Nothing
-            Right xs ->
-              Just
-                [ SuggestedUrl
-                    { url = e.url
-                    , name = e.name
-                    , reason = e.reason
-                    , expectedStatus = e.expectedStatus
-                    , statusCode = matched >>= (.status)
-                    , latencyMs = matched >>= (.latencyMs)
-                    , recommended = e.recommended
-                    }
-                | e <- take 5 xs
-                , let matched = find ((== e.url) . (.url)) probes
-                , isJust matched
-                ]
+-- | A health-looking path that replies with JSON or plain text.
+healthPath :: ProbeResult -> Bool
+healthPath p = any (`T.isInfixOf` T.toLower p.path) ["health", "ready", "status", "ping", "live"] && any (`T.isInfixOf` T.toLower p.contentType) ["json", "text/plain"]
 
 
-data LLMEndpoint = LLMEndpoint
-  { url :: Text
-  , name :: Text
-  , reason :: Text
-  , expectedStatus :: Int
-  , recommended :: Bool
-  }
-  deriving stock (Generic)
-  deriving anyclass (AE.FromJSON)
-
-
--- | Deterministic ranking when LLM is unavailable: prefers real JSON/text health paths
--- over SPA catch-all duplicates, and always keeps the user's primary URL if reachable.
+-- | Ranks health checks first, then the entered URL, skipping SPA catch-all duplicates of the root page.
 --
 -- >>> let p u pt st ct body = ProbeResult u pt (Just st) (Just 45) ct body Nothing
--- >>> map (.url) $ rankEndpointsDeterministic "https://api.acme.com" [p "https://api.acme.com" "/" 200 "text/html" "<html>app</html>", p "https://api.acme.com/health" "/health" 200 "application/json" "{\"ok\":true}", p "https://api.acme.com/ping" "/ping" 404 "text/plain" "not found"]
+-- >>> map (.url) $ rankEndpoints healthPath "https://api.acme.com" [p "https://api.acme.com" "/" 200 "text/html" "<html>app</html>", p "https://api.acme.com/health" "/health" 200 "application/json" "{\"ok\":true}", p "https://api.acme.com/ping" "/ping" 404 "text/plain" "not found"]
 -- ["https://api.acme.com/health","https://api.acme.com"]
-rankEndpointsDeterministic :: Text -> [ProbeResult] -> [SuggestedUrl]
-rankEndpointsDeterministic entered probes =
+rankEndpoints :: (ProbeResult -> Bool) -> Text -> [ProbeResult] -> [SuggestedUrl]
+rankEndpoints isHealth entered probes =
   let okProbes = filter (\p -> maybe False (\c -> c >= 200 && c < 400) p.status) probes
       rootHtml = find (\p -> p.path == "/" && "text/html" `T.isInfixOf` T.toLower p.contentType) okProbes
       isSpaDup p =
@@ -268,30 +230,21 @@ rankEndpointsDeterministic entered probes =
           && maybe False (\r -> not (T.null r.bodySnippet) && T.take 80 r.bodySnippet == T.take 80 p.bodySnippet) rootHtml
       distinct = filter (not . isSpaDup) okProbes
       score p =
-        ( if isHealthPath p.path && isStructured p
-            then 0 :: Int
-            else
-              if isHealthPath p.path
-                then 1
-                else
-                  if p.url == entered
-                    then 2
-                    else
-                      if p.path == "/"
-                        then 3
-                        else 4
+        ( if
+            | isHealth p -> 0 :: Int
+            | p.url == entered -> 1
+            | p.path == "/" -> 2
+            | otherwise -> 3
         , fromMaybe 9999 p.latencyMs
         )
       ordered = take 4 $ sortOn score distinct
       host = maybe "Service" (toText . uriRegName) (parseURI (toString entered) >>= uriAuthority)
    in zipWith (toSuggestion host) [0 :: Int ..] ordered
   where
-    isHealthPath pt = any (`T.isInfixOf` T.toLower pt) ["health", "ready", "status", "ping", "live"]
-    isStructured p = any (`T.isInfixOf` T.toLower p.contentType) ["json", "text/plain"]
     toSuggestion fallbackHost idx p =
       let pHost = maybe fallbackHost (toText . uriRegName) (parseURI (toString p.url) >>= uriAuthority)
           (label, reason)
-            | isHealthPath p.path = (pHost <> " health", "Health check endpoint")
+            | isHealth p = (pHost <> " health", "Health check endpoint")
             | p.path == "/" = (pHost, if "app." `T.isPrefixOf` pHost then "Web app" else if "api." `T.isPrefixOf` pHost then "API endpoint" else if "status." `T.isPrefixOf` pHost then "Status page" else "Primary site")
             | otherwise = (pHost <> " " <> p.path, "Reachable endpoint")
        in SuggestedUrl

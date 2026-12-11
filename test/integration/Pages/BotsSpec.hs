@@ -363,6 +363,7 @@ spec = around withTestResources do
                   pure $ Right $ Chat.Message Chat.Assistant "A result that must not be released" Chat.defaultMessageData{Chat.toolCalls = toolCalls}
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             database = interpose @Hasql.Hasql \_ effect -> do
               whenM (readIORef revoked) $ modifyIORef' queriesAfterRevocation (+ 1)
               case effect of
@@ -628,6 +629,7 @@ spec = around withTestResources do
                 pure $ Right $ Chat.Message Chat.Assistant "The investigation answer is ready." Chat.defaultMessageData
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           responses = withHTTPResponses $ \_ _ -> pure $ Just "{\"ok\":true,\"messages\":[],\"ts\":\"1735689610.000001\",\"members\":[\"U0123ABCDEF\"]}"
           throttle = interpose @HTTP.HTTP $ \_ request -> case request of
             HTTP.PostWith options url body | url == "https://slack.com/api/chat.startStream" || url == "https://slack.com/api/chat.postMessage" -> do
@@ -706,6 +708,7 @@ spec = around withTestResources do
                     else Chat.Message Chat.Assistant "Evidence check complete; cause remains unconfirmed." Chat.defaultMessageData
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           work receipt = runTestBgRecordingHTTP frozenTime tr $ transport $ provider $ tryAny $ processSlackEvent receipt
       receipt <- receiveSlackEvent tr $ threadEvent "T_PROGRESS" "CPROGRESS" "Investigate checkout" "1735689602.000001" "1735689600.000001" & key "event" . key "type" . _String .~ "app_mention"
       (firstRequests, failed) <- work receipt
@@ -779,6 +782,7 @@ spec = around withTestResources do
                   _ -> liftIO $ fail "Unexpected tool history"
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           run model = snd <$> (runTestBgRecordingHTTP frozenTime tr $ transport $ provider $ tryAny $ AI.runAgenticChatWithHistory config "Compare the source revisions" model "api-key-never-store")
       run "checkpoint-original" >>= (`shouldSatisfy` isLeft)
       pending <- runQueryEffect tr $ Investigations.loadCheckpoint turn
@@ -884,6 +888,7 @@ spec = around withTestResources do
                 pure $ Right $ Chat.Message Chat.Assistant "Recorded evidence." Chat.defaultMessageData
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           transport = withHTTPResponses \opts endpoint ->
             if endpoint == "https://slack.com/api/conversations.replies" && opts ^. Wreq.param "include_all_metadata" == ["true"]
               then do
@@ -1253,6 +1258,7 @@ spec = around withTestResources do
                     else Chat.Message Chat.Assistant "The alert records 84 s. Deployment evidence is unavailable; the proposed cause remains unconfirmed." Chat.defaultMessageData
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
       receipt <- receiveSlackEvent tr $ threadEvent "T_INCIDENT" "CINCIDENT" "Could tonight's deployment explain this?" "1735689602.000001" "1735689600.000001"
       (requests, result) <-
         runTestBgRecordingHTTP frozenTime tr
@@ -1341,6 +1347,7 @@ spec = around withTestResources do
                 pure $ Right $ Chat.Message Chat.Assistant answer Chat.defaultMessageData
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           transport secondPage = withHTTPResponses \opts url -> case url of
             "https://slack.com/api/conversations.members" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
             "https://slack.com/api/agents.sessions.setStatus" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
@@ -1508,6 +1515,7 @@ spec = around withTestResources do
             ELLM.CallAgenticChat{} -> fmap ELLM.unmetered <$> liftIO (bracket_ (putMVar entered ()) (writeIORef interrupted True) (takeMVar blocked))
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           stopped ts = toBaseServantResponse tr $ Slack.slackInvestigationStopped testPid "T_STOP" "CSTOP" "1735689600.000001" ts
       receipt <- receiveSlackEvent tr $ event "1735689601.000001"
       let userId = (getResponse tr.trSessAndHeader).user.id
@@ -1913,6 +1921,7 @@ spec = around withTestResources do
             ELLM.CallAgenticChat{} -> liftIO (threadDelay 20_000_000) $> Left "late"
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
       -- MCP cancels a composite tool at its timeout, after the request was sent: the call must still count.
       timeout 3_000_000 (runTestBg frozenTime tr $ unanswered $ AI.runNlSearch testPid tr.trATCtx.config Nothing "show slow checkouts") >>= (`shouldSatisfy` isNothing)
       dbOne @_ @Int tr [sql|SELECT COALESCE(sum(input_tokens), 0)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) >>= (`shouldSatisfy` (> 0))
@@ -1927,6 +1936,23 @@ spec = around withTestResources do
       void $ tool tr "run_query" "name != null"
       bot tr >>= (`shouldSatisfy` isRight)
       sequence [void <$> timeout 1_000_000 (tool starved "run_query" "name != null"), void <$> timeout 1_000_000 (tool starved "run_sql_query" ("SELECT count(*) FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "'")), void <$> timeout 1_000_000 (bot starved)] `shouldReturn` [Nothing, Nothing, Nothing]
+    it "botQuery_namingAnOpenIssue_answersWithThatIssuesContext" \tr -> do
+      void $ seedIssue tr (issueSeed Issues.RuntimeException "Checkout NullPointerException"){service = Just "checkout", environment = Just "production"}
+      systems <- newIORef []
+      let config = tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"}
+          ask' refers d =
+            pure
+              $ d.questions
+              <&> \case
+                ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.mapWithKey (\k _ -> bool 0 1 (k == "Checkout NullPointerException")) options
+                _ -> ELLM.AnswerNoul refers
+          run refers = runTestBg frozenTime tr $ agent (\h _ -> modifyIORef systems (foldMap Chat.content h :) $> said "{\"explanation\":\"Looked.\"}") $ deciding (ask' refers) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) config AI.ServiceAccess testPid "why is checkout throwing?" (pure Nothing)
+      -- Only a settled reference swaps in the issue's context; an unsettled one keeps the general prompt.
+      for_ [(0.5, False), (0.9, True)] \(refers, grounded) -> do
+        writeIORef systems []
+        void $ run refers
+        readIORef systems >>= (`shouldBe` grounded) . any ("--- ISSUE CONTEXT ---" `T.isInfixOf`)
+
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
       let setup config = Eff.runEff (Time.runTime $ AI.agenticSetup config "any query" "model") <&> \(system, _, params) -> (system.content, toolNames params)
@@ -2908,7 +2934,7 @@ spec = around withTestResources do
         calls <- newIORef (0 :: Int)
         let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "native-review-worker-test-key"}}
             job = Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
-            worker = runTestBgNoReset tr $ Reader.local (const appCtx) $ enriching (Just calls) "Reviewed issue title" "Recorded diagnosis.\nCheck the trace.\nlow" $ Jobs.processBackgroundJob appCtx job
+            worker = runTestBgNoReset tr $ Reader.local (const appCtx) $ enriching (Just calls) "Reviewed issue title" "Recorded diagnosis.\nCheck the trace." $ Jobs.processBackgroundJob appCtx job
             sweep = runTestBgNoReset tr $ Reader.local (const appCtx) $ Jobs.processBackgroundJob appCtx $ Jobs.ProcessIssuesEnhancement $ addUTCTime 60 frozenTime
             enrichmentOf i = runQueryEffect tr (Issues.getEventRun testPid $ Issues.IssueEnrichment i) >>= maybe (fail "Missing enrichment run") pure
         worker
@@ -2924,13 +2950,14 @@ spec = around withTestResources do
               ELLM.CallLLM{} -> liftIO $ putMVar entered () >> takeMVar blocked
               ELLM.CallAgenticChat{} -> pure $ Left "No agent model"
               ELLM.EmbedDocuments{} -> pure $ Left "No embeddings"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
         withAsync (runTestBgNoReset tr $ Reader.local (const appCtx) $ abandoned $ Jobs.processBackgroundJob appCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton fresh) \_ ->
           timeout 5_000_000 (takeMVar entered) `shouldReturn` Just ()
         (.status) <$> enrichmentOf fresh `shouldReturn` Issues.RunRunning
         sweep
         traverse queuedJobs [job, Jobs.EnhanceIssuesWithLLM testPid $ V.singleton fresh] `shouldReturn` [1, 1]
         replicateM_ 2 worker
-        readIORef calls `shouldReturn` 3
+        readIORef calls `shouldReturn` 2
         if scenario == ExpireBeforeReview then advanceTestTime tr (24 * 60 * 60 + 1) else decide operation.id $ decisionOf scenario
         withResource tr.trPool \connection -> PGS.withTransaction connection do
           PGS.query connection "SELECT pg_try_advisory_xact_lock(hashtext(?))" (Only $ "issue-enrichment:" <> testPid.toText <> ":" <> issue.toText) `shouldReturn` [Only True]
@@ -2943,7 +2970,7 @@ spec = around withTestResources do
         (finished.id, finished.status) `shouldBe` (waiting.id, if scenario == ApproveReview then Issues.RunSucceeded else Issues.RunCancelled)
         Just retained <- runQueryEffect tr $ Issues.selectIssueById testPid issue
         (retained.title, isJust retained.llmEnhancedAt) `shouldBe` (if scenario == ApproveReview then "Reviewed issue title" else "Original issue", scenario == ApproveReview)
-        readIORef calls `shouldReturn` 3
+        readIORef calls `shouldReturn` 2
         sweep
         queuedJobs job `shouldReturn` 1
         -- The abandoned worker's issue would otherwise join the next sweep's batch.
@@ -3334,6 +3361,7 @@ spec = around withTestResources do
               modifyIORef' titleStatuses (<> [(.status) <$> current])
               pure $ Right "Queued conversation"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding request"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
       dbExec tr [sql|DELETE FROM background_jobs|] ()
       replicateM_ 2 $ start model $ chatForm (request 1)
       readIORef calls `shouldReturn` 0
@@ -3380,6 +3408,7 @@ spec = around withTestResources do
             ELLM.CallAgenticChat{} -> liftIO $ throwIO $ ErrorCall "Revoked request must not run inference"
             ELLM.CallLLM{} -> liftIO $ throwIO $ ErrorCall "Revoked request must not request a title"
             ELLM.EmbedDocuments{} -> liftIO $ throwIO $ ErrorCall "Revoked request must not embed"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
       start refuse $ chatForm (request 3)
       dbExec tr [sql|DELETE FROM projects.project_members WHERE project_id = ? AND user_id = ?|] (testPid, uid tr)
       replicateM_ 2 $ execute refuse (request 3)
@@ -4484,16 +4513,16 @@ spec = around withTestResources do
       let configured = Reader.local @AuthContext \ctx -> ctx{config = ctx.config{openaiApiKey = "routine-test-key"}}
           enrich issue = configured $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
           model :: Bool -> ATBackgroundCtx a -> ATBackgroundCtx a
-          model activated = interpose @ELLM.LLM \_ -> \case
-            ELLM.CallLLM _ prompt _ -> do
-              liftIO $ (activated, T.isInfixOf "Prefer checkout evidence." prompt) `shouldBe` (True, True)
-              pure
-                $ Right
-                  if
-                    | "issue titler" `T.isInfixOf` prompt -> "Checkout latency exceeds its threshold"
-                    | "issue describer" `T.isInfixOf` prompt -> "Checkout latency is twice the threshold.\nCompare the checkout traces.\nlow"
-                    | otherwise -> "critical\n0\n0"
-            request -> send @ELLM.LLM $ coerce request
+          model activated =
+            deciding (pure . answeringAll 0.9) . interpose @ELLM.LLM \_ -> \case
+              ELLM.CallLLM _ prompt _ -> do
+                liftIO $ (activated, T.isInfixOf "Prefer checkout evidence." prompt) `shouldBe` (True, True)
+                pure
+                  $ Right
+                    if
+                      | "issue titler" `T.isInfixOf` prompt -> "Checkout latency exceeds its threshold"
+                      | otherwise -> "Checkout latency is twice the threshold.\nCompare the checkout traces."
+              request -> send @ELLM.LLM $ coerce request
           runsNow = runQueryEffect tr $ Issues.listRoutineRuns testPid 12
       -- Unactivated automation spends no tokens and changes no metadata.
       runTestBg frozenTime tr $ model False $ enrich issueId
@@ -4510,18 +4539,19 @@ spec = around withTestResources do
       runQueryEffect tr (Issues.selectIssueById testPid issueId) >>= (`shouldBe` Just ("Checkout latency exceeds its threshold", "Compare the checkout traces.")) . fmap (\i -> (i.title, i.recommendedAction))
       -- A provider failure or malformed stage is retried as a new attempt of the same source.
       retryIssue <- newIssue tr "retry-alert" "Retry latency"
-      let failing :: (Text -> Either Text Text) -> ATBackgroundCtx a -> ATBackgroundCtx a
-          failing reply = interpose @ELLM.LLM \_ -> \case
-            ELLM.CallLLM _ prompt _ -> pure $ reply prompt
-            request -> send @ELLM.LLM $ coerce request
+      let failing :: (Text -> Either Text Text) -> Bool -> ATBackgroundCtx a -> ATBackgroundCtx a
+          failing reply decides =
+            deciding (\d -> if decides then pure (answeringAll 0.9 d) else fail "Decision unavailable") . interpose @ELLM.LLM \_ -> \case
+              ELLM.CallLLM _ prompt _ -> pure $ reply prompt
+              request -> send @ELLM.LLM $ coerce request
           staged stage invalid prompt =
             Right
               if
                 | stage `T.isInfixOf` prompt -> invalid
-                | "issue describer" `T.isInfixOf` prompt -> "Observed latency.\nCompare traces.\nlow"
-                | otherwise -> "critical\n0\n0"
-      for_ ([const (Left "Provider unavailable"), staged "issue describer" "Truncated description", staged "issue-severity" "ambiguous\n-1\n0"] :: [Text -> Either Text Text]) \reply ->
-        tryAny (runTestBg frozenTime tr $ failing reply $ enrich retryIssue) >>= (`shouldSatisfy` isLeft)
+                | "issue describer" `T.isInfixOf` prompt -> "Observed latency.\nCompare traces."
+                | otherwise -> "Retry latency title"
+      for_ ([(const (Left "Provider unavailable"), True), (staged "issue describer" "Truncated description", True), (staged "issue titler" "Retry latency title", False)] :: [(Text -> Either Text Text, Bool)]) \(reply, decides) ->
+        tryAny (runTestBg frozenTime tr $ failing reply decides $ enrich retryIssue) >>= (`shouldSatisfy` isLeft)
       map (.status) <$> runsNow >>= (`shouldSatisfy` elem Issues.RunFailed)
       runTestBg frozenTime tr $ model True $ enrich retryIssue
       sort . map (.attempt) <$> runsNow `shouldReturn` [1, 1, 2, 3, 4]
@@ -4545,7 +4575,7 @@ spec = around withTestResources do
 
     it "native completion: policy, authority and explicit stops gate the metadata change; a failed completion or receipt rolls everything back" \tr -> do
       enrichment <- installEnrichment tr Issues.Autonomous
-      let enrichCounting calls issue = runTestBg frozenTime tr $ enriching calls "Enriched title" "Observed checkout latency.\nCompare the traces.\nlow" $ Reader.local @AuthContext (\ctx -> ctx{config = ctx.config{openaiApiKey = "routine-test-key"}}) $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
+      let enrichCounting calls issue = runTestBg frozenTime tr $ enriching calls "Enriched title" "Observed checkout latency.\nCompare the traces." $ Reader.local @AuthContext (\ctx -> ctx{config = ctx.config{openaiApiKey = "routine-test-key"}}) $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
           enrich = enrichCounting Nothing
           titleOf issue = fmap (.title) <$> runQueryEffect tr (Issues.selectIssueById testPid issue)
           eventRunOf issue = runQueryEffect tr (Issues.getEventRun testPid $ Issues.IssueEnrichment issue) >>= maybe (fail "Missing enrichment run") pure
@@ -4607,7 +4637,7 @@ spec = around withTestResources do
                 `shouldThrow` \case Investigations.OperationScopeMismatch -> True; _ -> False
             _ -> expectationFailure "Expected the retained typed enrichment intent"
         enrichCounting (Just calls) issue
-        readIORef calls `shouldReturn` 3
+        readIORef calls `shouldReturn` 2
         completed <- eventRunOf issue
         (completed.id, completed.status) `shouldBe` (interrupted.id, Issues.RunSucceeded)
         titleOf issue `shouldReturn` Just "Enriched title"
@@ -5299,6 +5329,7 @@ spec = around withTestResources do
                   liftIO $ fmap (.title) title `shouldBe` Just expected
                   pure $ said "Checkout evidence retained."
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
         when (scenario == ExistingTitle) do
           principal <- runQueryEffect tr (Slack.resolveSlackPrincipal "T_TITLE" "U0123ABCDEF" $ Just testPid) >>= maybe (fail "Missing linked principal") pure
           runQueryEffect tr (Slack.bindSlackInvestigation principal "T_TITLE" "CTITLE" "1735689600.000001") `shouldReturn` True
@@ -5801,6 +5832,7 @@ agent reply = interpose @ELLM.LLM \_ -> \case
   ELLM.CallAgenticChat history params _ -> fmap ELLM.unmetered <$> reply history params
   ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
   ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+  ELLM.Decide{} -> pure $ Left "Unexpected decision call"
 
 
 said :: Text -> Either Text Chat.Message
@@ -6116,18 +6148,20 @@ enrichmentRun tr routine input issue = runTestBgNoReset tr do
 
 
 -- | Answer the issue titler with @title@ and the describer with @description@, counting calls.
-enriching :: (ELLM.LLM :> es, Eff.IOE :> es) => Maybe (IORef Int) -> Text -> Text -> Eff es a -> Eff es a
-enriching calls title description = interpose @ELLM.LLM \_ -> \case
-  ELLM.CallLLM _ prompt _ -> do
-    traverse_ (`modifyIORef'` (+ 1)) calls
-    pure
-      $ Right
-        if
-          | "issue titler" `T.isInfixOf` prompt -> title
-          | "issue describer" `T.isInfixOf` prompt -> description
-          | otherwise -> "critical\n0\n0"
-  ELLM.CallAgenticChat{} -> pure $ Left "Unexpected agentic request"
-  ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding request"
+enriching :: (ELLM.LLM :> es, Eff.IOE :> es, Reader.Reader AuthContext :> es) => Maybe (IORef Int) -> Text -> Text -> Eff es a -> Eff es a
+enriching calls title description =
+  deciding (pure . answeringAll 0.9) . interpose @ELLM.LLM \_ -> \case
+    ELLM.CallLLM _ prompt _ -> do
+      traverse_ (`modifyIORef'` (+ 1)) calls
+      pure
+        $ Right
+          if
+            | "issue titler" `T.isInfixOf` prompt -> title
+            | "issue describer" `T.isInfixOf` prompt -> description
+            | otherwise -> "Recorded root cause."
+    ELLM.CallAgenticChat{} -> pure $ Left "Unexpected agentic request"
+    ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding request"
+    request -> send @ELLM.LLM $ coerce request
 
 
 formOf :: FromForm a => Text -> a

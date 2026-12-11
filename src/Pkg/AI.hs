@@ -146,6 +146,7 @@ import Pkg.AgentCatalog (LocalOperation (..))
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.TimePicker (TimePicker (..), parseTimeRange)
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), encodeEnumSC, idFromText)
 import Pkg.EmailTemplates qualified as ET
 import Pkg.GenAI qualified as GenAI
@@ -965,7 +966,11 @@ runNlSearch
 runNlSearch pid config tzRaw input = do
   now <- Time.currentTime
   facets <- SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now
-  fmap render <$> runAgenticQuery ((nlSearchConfig pid facets tzRaw){sourceConfig = Just config}) input config.openaiModel config.openaiApiKey
+  -- Values the request names move to the front of their field, so the query uses the data's spelling.
+  pinned <- either (const []) Decisions.pinnedValues <$> Decisions.decide config pid Projects.UsageInteractive (AE.object ["request" AE..= input]) (Decisions.facetQuestions [(f, map (\(FacetValue v _) -> v) vals) | Just summary <- [facets], let FacetData m = summary.facetJson, f <- keyFacetFields, Just vals <- [HM.lookup f m]])
+  let front f = sortOn (\(FacetValue v _) -> (f, v) `notElem` pinned)
+      grounded = facets <&> \summary -> let FacetData m = summary.facetJson in summary{facetJson = FacetData $ HM.mapWithKey front m}
+  fmap render <$> runAgenticQuery ((nlSearchConfig pid grounded tzRaw){sourceConfig = Just config}) input config.openaiModel config.openaiApiKey
   where
     render resp =
       AE.object
@@ -1014,11 +1019,15 @@ formatQueryResults maxRows results count =
 -- | One "column: v1, v2…" line per key facet field present, at most 8 values each.
 facetLines :: (FacetValue -> Text) -> FacetSummary -> [Text]
 facetLines render summary =
-  [ T.replace "___" "." f <> ": " <> T.intercalate ", " (map render $ take 8 vals)
+  [ f <> ": " <> T.intercalate ", " (map render $ take 8 vals)
   | let FacetData facetMap = summary.facetJson
-  , f <- ["resource___service___name", "level", "status_code", "attributes___http___response___status_code", "attributes___http___request___method", "attributes___error___type", "kind", "name"]
+  , f <- keyFacetFields
   , Just vals <- [HM.lookup f facetMap]
   ]
+
+
+keyFacetFields :: [Text]
+keyFacetFields = ["resource.service.name", "level", "status_code", "attributes.http.response.status_code", "attributes.http.request.method", "attributes.error.type", "kind", "name"]
 
 
 formatFacetContext :: Maybe FacetSummary -> Text

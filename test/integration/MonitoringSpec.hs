@@ -63,11 +63,11 @@ import Pkg.Components.Widget qualified as Widget
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
-import System.Tracing qualified as Tracing
 import ProcessMessage (processMessages)
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import System.Config qualified as Config
+import System.Tracing qualified as Tracing
 import System.Types (ATBackgroundCtx)
 import UnliftIO.Async (concurrently)
 import UnliftIO.Exception (throwIO, tryAny)
@@ -1454,6 +1454,7 @@ spec = describe "Monitoring" do
                   pure $ Right $ Chat.Message Chat.Assistant (if recovered then "Recorded closing summary." else "Recorded alert analysis.") Chat.defaultMessageData
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             drain = do
               queued <- liftIO $ dbQuery tr [sql|SELECT payload FROM background_jobs WHERE payload ->> 'tag' = 'InvestigateIncident' ORDER BY id|] ()
               for_ queued \(PGS.Only (Aeson job)) -> Jobs.processBackgroundJobWithTools (Just Routes.mcpProjectTools) tr.trATCtx job
@@ -1530,6 +1531,7 @@ spec = describe "Monitoring" do
                             }
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             execute = runTestBgNoReset tr $ model $ Jobs.processBackgroundJobWithTools (Just backend) tr.trATCtx $ Jobs.InvestigateIncident testPid event root
         when interrupted do
           tryAny execute >>= (`shouldSatisfy` isLeft)
@@ -1572,6 +1574,7 @@ spec = describe "Monitoring" do
                       else Chat.Message Chat.Assistant "" Chat.defaultMessageData{Chat.toolCalls = Just [Chat.ToolCall "review-remediation" "function" $ Chat.ToolFunction "create_dashboard" $ one ("body", AE.object ["title" AE..= ("Reviewed incident remediation" :: Text)])]}
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             work = captureNotifs tr $ model $ Jobs.processBackgroundJobWithTools (Just backend) tr.trATCtx job >> runSlackIncidentDeliveries
             reports notifications = [sd | Notify.SlackNotification sd <- notifications, maybe False (T.isPrefixOf "AI incident analysis") (sd.payload ^? key "text" . _String)]
         dbExec tr [sql|DELETE FROM background_jobs WHERE payload = ?|] (PGS.Only $ Aeson $ AE.toJSON job)
@@ -1627,6 +1630,7 @@ spec = describe "Monitoring" do
                   pure $ Right $ Chat.Message Chat.Assistant "This result must stay in the run history." Chat.defaultMessageData
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
         when (interruption == PauseBeforeIncidentRun) $ runTestBgNoReset tr $ Issues.pauseRoutine testPid installation
         outcome <- runTestBgNoReset tr $ model $ tryAny $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.InvestigateIncident testPid event root
         outcome `shouldSatisfy` isRight
@@ -1685,6 +1689,7 @@ spec = describe "Monitoring" do
             ELLM.CallAgenticChat{} -> fmap ELLM.unmetered <$> (modifyIORef' calls (+ 1) $> Right (Chat.Message Chat.Assistant report Chat.defaultMessageData))
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           work = run $ model $ Jobs.processBackgroundJob resources.trATCtx $ Jobs.InvestigateIncident testPid event root
           ddl statement = dbExec tr statement ()
       bracket_

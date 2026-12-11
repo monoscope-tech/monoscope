@@ -204,6 +204,10 @@ data EnvConfig = EnvConfig
   , openaiBaseUrl :: Text
   , aiInputMicrousdPerMillionTokens :: AIPrice
   , aiOutputMicrousdPerMillionTokens :: AIPrice
+  , -- TypeSafe System One (Jev): typed judgments with calibrated probabilities. Output is free.
+    typesafeApiKey :: Text
+  , typesafeModel :: Text
+  , decisionInputMicrousdPerMillionTokens :: AIPrice
   , hostUrl :: Text
   , monoscopePusherServiceAccountB64 :: Text
   , twilioAccountSid :: Text
@@ -398,6 +402,8 @@ instance DefConfig EnvConfig where
       , uptimeProbeRegion = "eu-west"
       , aiInputMicrousdPerMillionTokens = AIPrice 0
       , aiOutputMicrousdPerMillionTokens = AIPrice 0
+      , typesafeModel = "jev-latest"
+      , decisionInputMicrousdPerMillionTokens = AIPrice 0
       , kafkaGroupConcurrency = 4
       , enableKafkaDeadLetterService = True
       , enableOtlpGrpcService = True

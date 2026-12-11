@@ -247,7 +247,7 @@ onboardingDiscoverUrlsPostH pid form = do
           []
           isAuto
     Just normalized -> do
-      (probes, suggestions) <- Discovery.discoverEndpoints appCtx.scrapeManager normalized
+      (probes, suggestions) <- Discovery.discoverEndpoints appCtx.config appCtx.scrapeManager normalized
       if null suggestions
         then
           let reason = fromMaybe "Could not reach this host." $ viaNonEmpty head $ mapMaybe (.err) probes
