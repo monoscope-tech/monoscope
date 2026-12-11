@@ -768,6 +768,14 @@ runTestEffect pool hpool logger tp action = do
 -- 'runTestBg' in the same spec) observe the advanced clock. SQL queries that go
 -- through @app_now()@ see the same clock too, because all test DB access runs
 -- under 'runHasqlPoolSynced'.
+runTestBg :: UTCTime -> TestResources -> ATBackgroundCtx a -> IO a
+runTestBg t TestResources{..} action = do
+  setTestTime trTestClock t
+  (notifications, result) <- runTestBackgroundWithClock trTracerProvider trTestClock trLogger trATCtx action
+  logNotifications trATCtx trLogger notifications
+  pure result
+
+
 -- | Decision models switched on with a test key, each request answered by @reply@; other model calls pass through.
 deciding :: (ELLM.LLM :> es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es) => (ELLM.Decision -> IO (Map Text ELLM.Answer)) -> Eff es a -> Eff es a
 deciding reply =
@@ -789,14 +797,6 @@ answering yes pick d =
 
 answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
 answeringAll p = answering (const p) (const True)
-
-
-runTestBg :: UTCTime -> TestResources -> ATBackgroundCtx a -> IO a
-runTestBg t TestResources{..} action = do
-  setTestTime trTestClock t
-  (notifications, result) <- runTestBackgroundWithClock trTracerProvider trTestClock trLogger trATCtx action
-  logNotifications trATCtx trLogger notifications
-  pure result
 
 
 -- | Like 'runTestBg' but does NOT reset the clock. Use this in multi-tick

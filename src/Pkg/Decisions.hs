@@ -9,7 +9,6 @@ module Pkg.Decisions (
   Judge,
   orElse,
   decide,
-  decideUnmetered,
   nouls,
   topOption,
 
@@ -87,7 +86,13 @@ type Judge es = AE.Value -> Map Text ELLM.Question -> Eff es (Either DecisionFai
 
 -- | The answers, or @fallback@ with the failure logged unless decisions are not configured.
 orElse :: Log :> es => Text -> a -> Either DecisionFailure a -> Eff es a
-orElse what fallback = either (\failure -> fallback <$ unless (failure == NotConfigured) (Log.logAttention what failure)) pure
+orElse what fallback = either (\failure -> fallback <$ logged failure) pure
+  where
+    logged = \case
+      NotConfigured -> pass
+      AllowanceSpent -> Log.logInfo what AllowanceSpent
+      MissingAnswers -> Log.logAttention what MissingAnswers
+      failure@(RequestFailed _) -> Log.logAttention what failure
 
 
 -- | One request against the project's AI allowance. Output tokens are free.
@@ -102,8 +107,7 @@ decide config pid source facts questions
     priced reply = let input = maybe estimate (round . (.input)) reply.usage in Projects.AIUsageTotals input (maybe 0 (round . (.output)) reply.usage) ((input * Config.aiPriceMicrousd config.decisionInputMicrousdPerMillionTokens + 999_999) `div` 1_000_000)
 
 
--- | A request outside any project's allowance (onboarding, before a project exists). An unset key,
--- or a reply missing an answer, is an error: never a "no".
+-- | An unset key, or a reply missing an answer, is an error: never a "no".
 decideUnmetered :: ELLM.LLM :> es => Config.EnvConfig -> AE.Value -> Map Text ELLM.Question -> Eff es (Either DecisionFailure (ELLM.Reply (Map Text ELLM.Answer)))
 decideUnmetered config facts questions
   | T.null config.typesafeApiKey = pure $ Left NotConfigured
@@ -167,13 +171,13 @@ pairQuestions kind pairs = (AE.String background, Map.fromList $ indexed "pair_"
         )
 
 
--- | Indices of the pairs to merge: only a settled yes merges, since an unmerged duplicate costs a row
--- and a wrong merge hides a bug.
+-- | Indices of the pairs to merge, read from each answer's key: only a settled yes merges, since an
+-- unmerged duplicate costs a row and a wrong merge hides a bug.
 --
--- >>> mergedPairs (Map.fromList [("pair_0000", ELLM.AnswerNoul 0.9), ("pair_0001", ELLM.AnswerNoul 0.5), ("pair_0002", ELLM.AnswerNoul 0.75)])
--- [0,2]
+-- >>> mergedPairs (Map.fromList [("pair_0000", ELLM.AnswerNoul 0.9), ("pair_0001", ELLM.AnswerNoul 0.5), ("pair_0012", ELLM.AnswerNoul 0.75)])
+-- [0,12]
 mergedPairs :: Map Text ELLM.Answer -> [Int]
-mergedPairs answers = [i | (i, (_, p)) <- zip [0 ..] (Map.toAscList $ nouls answers), settle p == Yes]
+mergedPairs answers = [i | (k, p) <- Map.toList (nouls answers), settle p == Yes, Just i <- [readMaybe . toString =<< T.stripPrefix "pair_" k]]
 
 
 data GroupKind = PathSegments | ErrorMessages

@@ -22,13 +22,16 @@ import Data.Effectful.LLM qualified as LLM
 import Data.Text qualified as T
 import Effectful (Eff, IOE, (:>))
 import Effectful.Log (Log)
+import Effectful.Time (Time)
 import GHC.Clock (getMonotonicTime)
 import Models.Projects.OnboardingInstrument (SuggestedUrl (..))
+import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Types.Header (hContentType)
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Network.Wreq qualified as Wreq
 import Pkg.Decisions qualified as Decisions
+import Pkg.DeriveUtils (DB)
 import Relude
 import System.Config qualified as Config
 import UnliftIO.Async (forConcurrently)
@@ -197,12 +200,12 @@ friendlyHttpError ex = case fromException ex of
 
 -- | Probe candidate endpoints and rank them, asking a decision model which responses are health checks.
 -- Without an answer, a health-looking path that replies with JSON or plain text counts as one.
-discoverEndpoints :: (IOE :> es, LLM.LLM :> es, Log :> es) => Config.EnvConfig -> HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
-discoverEndpoints config manager normalizedUrl = do
+discoverEndpoints :: (DB es, IOE :> es, LLM.LLM :> es, Log :> es, Time :> es) => Config.EnvConfig -> Projects.ProjectId -> HC.Manager -> Text -> Eff es ([ProbeResult], [SuggestedUrl])
+discoverEndpoints config pid manager normalizedUrl = do
   probes <- probeCandidateUrls manager normalizedUrl
   let reachable = filter (isJust . (.status)) probes
       described p = "URL: " <> p.url <> "\nStatus: " <> maybe "" show p.status <> "\nContent-Type: " <> p.contentType <> "\nBody: " <> p.bodySnippet
-  health <- Decisions.orElse "Onboarding health check failed; ranking by path" Nothing . fmap (Just . (.content)) =<< Decisions.decideUnmetered config (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
+  health <- Decisions.orElse "Onboarding health check failed; ranking by path" Nothing . fmap Just =<< Decisions.decide config pid Projects.UsageInteractive (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
   let isHealth p = maybe (healthPath p) (\answers -> Decisions.settledAt answers p.url == Just Decisions.Yes) health
   pure (probes, rankEndpoints isHealth normalizedUrl reachable)
 

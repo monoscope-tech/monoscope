@@ -3543,8 +3543,9 @@ sendNewEndpointAlerts pid alertHash candidates = do
         -- one go — which is the trade this is meant to make. The alternative is
         -- what the reported incident looked like: the same family dripping out
         -- ten lines an hour for days.
-        probes <- acknowledgeProbes
-        let (toSend, overflow) = splitAt budget $ collapseEndpointAlertFamilies $ filter (not . (`HashSet.member` probes) . fst) candidates
+        let (families, overflow) = splitAt budget $ collapseEndpointAlertFamilies candidates
+        probes <- acknowledgeProbes families
+        let toSend = filter (not . any (`HashSet.member` probes) . fst) families
             claimIds = V.fromList $ concatMap fst toSend
         claimedIds :: V.Vector Issues.IssueId <-
           Hasql.interp
@@ -3574,14 +3575,15 @@ sendNewEndpointAlerts pid alertHash candidates = do
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
             $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
   where
-    -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The ones a
-    -- decision model settles as probes are acknowledged instead of announced; asked only of rows about to be sent,
-    -- so a row is judged once.
-    acknowledgeProbes = do
+    -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The families a
+    -- decision model settles as probes are acknowledged instead of announced. Only the families about to be sent
+    -- are asked, and every one of them is then sent or acknowledged, so each is judged once.
+    acknowledgeProbes families = do
       ctx <- ask @Config.AuthContext
-      answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(iid.toText, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (iid, row) <- candidates]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
+      let keyed = zip (map show [0 :: Int ..]) families
+      answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- keyed]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
       now <- Time.currentTime
-      let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
+      let scanIds = V.fromList $ concat [iids | (k, (iids, _)) <- keyed, Decisions.settledAt answers k == Just Decisions.Yes]
       acked :: V.Vector Issues.IssueId <-
         if V.null scanIds
           then pure mempty
@@ -3928,7 +3930,7 @@ embedAndMergeErrors pid ctx =
       { label = "error"
       , normalizeEmb = Drain.normalizeErrorForEmbedding
       , canMerge = Drain.errorCanMerge
-      , judgeFn = judgePairs pid Decisions.ErrorPatterns
+      , kind = Decisions.ErrorPatterns
       , verifyMerge = Nothing
       }
 
@@ -3942,25 +3944,25 @@ embedAndMergeLogPatterns pid ctx =
       { label = "log"
       , normalizeEmb = Drain.normalizePlaceholders
       , canMerge = Drain.logCanMerge
-      , judgeFn = judgePairs pid Decisions.LogTemplates
+      , kind = Decisions.LogTemplates
       , verifyMerge = Just PatternMergeDB.fetchLogSamples
       }
 
 
--- | Indices of the ambiguous pairs a decision model settles as one pattern.
-judgePairs :: Projects.ProjectId -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx (Either Decisions.DecisionFailure [Int])
-judgePairs pid kind pairs = do
+-- | Indices of the ambiguous pairs a decision model settles as one pattern. Each question carries both
+-- texts, so a backlog is asked in chunks that fit one request; a failed chunk merges nothing.
+judgePairs :: Projects.ProjectId -> Text -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx [Int]
+judgePairs pid label kind pairs = do
   ctx <- ask @Config.AuthContext
-  -- Each question carries both texts, so a backlog is asked in chunks that fit one request's context.
-  fmap concat . sequence <$> forM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
-    fmap (map (+ offset) . Decisions.mergedPairs) <$> uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind chunk)
+  fmap concat $ forM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
+    map (+ offset) . Decisions.mergedPairs <$> (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind chunk) >>= Decisions.orElse ("Pattern merge judge failed for " <> label <> " patterns") mempty)
 
 
 data MergeConfig k = MergeConfig
   { label :: Text
   , normalizeEmb :: Text -> Text -- normalize text before embedding (e.g. unify placeholders)
   , canMerge :: Text -> Text -> Bool
-  , judgeFn :: [(Text, Text)] -> ATBackgroundCtx (Either Decisions.DecisionFailure [Int])
+  , kind :: Decisions.PatternKind
   , verifyMerge :: Maybe ([k] -> ATBackgroundCtx (Map k Text))
   }
 
@@ -3992,16 +3994,11 @@ embedAndMerge pid ctx cfg =
                 samples <- fetchSamples (map fst merges)
                 pure $ filter (\(newId, canId) -> fromMaybe True $ Drain.verifyMergeDecision <$> Map.lookup canId allTexts <*> Map.lookup newId samples) merges
         verified validAutoMerges >>= void . PatternMergeDB.assignPatternsToCanonical
-        let !validAmbiguous = filter validMerge ambiguous
-        unless (null validAmbiguous) do
-          let pairs = mapMaybe (\(newId, canId) -> (,) <$> Map.lookup newId allTexts <*> Map.lookup canId allTexts) validAmbiguous
-          unless (null pairs) do
-            judgeResult <- cfg.judgeFn pairs
-            case judgeResult of
-              Left err -> Log.logAttention ("Pattern merge judge failed for " <> cfg.label <> " patterns") (pid, err)
-              Right mergeIdxs -> do
-                let ambiguousV = V.fromList validAmbiguous
-                verified (mapMaybe (ambiguousV V.!?) mergeIdxs) >>= void . PatternMergeDB.assignPatternsToCanonical
+        -- Each pair keeps its ids, so a merge index always names the pair that was asked.
+        let judged = V.fromList $ mapMaybe (\m@(newId, canId) -> (m,) <$> ((,) <$> Map.lookup newId allTexts <*> Map.lookup canId allTexts)) $ filter validMerge ambiguous
+        unless (V.null judged) do
+          mergeIdxs <- judgePairs pid cfg.label cfg.kind $ map snd $ V.toList judged
+          verified (mapMaybe (fmap fst . (judged V.!?)) mergeIdxs) >>= void . PatternMergeDB.assignPatternsToCanonical
 
 
 -- Endpoint template discovery ---------------------------------------------------

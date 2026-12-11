@@ -948,8 +948,8 @@ evaluateSignals pid = do
   window <- llmWindow Nothing Nothing Nothing
   convs <- conversationsOf <$> windowUnits pid window
   signals <- selectSignals pid
-  unless (null signals) do
-    ctx <- ask @AuthContext
+  ctx <- ask @AuthContext
+  unless (null signals || T.null ctx.config.typesafeApiKey) do
     judged <-
       fromList
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
@@ -963,14 +963,13 @@ evaluateSignals pid = do
     forM_ wanted \c -> do
       let asked = [sig | sig <- signals, c.key `elem` map (.key) (pending sig)]
           text = conversationText c.title $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
-      Decisions.decide ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= text]) (Decisions.signalQuestions [(sig.id.toText, sig.name, sig.description) | sig <- asked]) >>= \case
-        Left err -> Log.logAttention "LLM signal evaluation failed" (AE.object ["conversation" AE..= c.key, "error" AE..= err])
-        Right answers -> do
-          let (sids, matched, reasons) = unzip3 [(sig.id, Decisions.settle p == Decisions.Yes, Decisions.signalReason p) | sig <- asked, Just p <- [M.lookup sig.id.toText (Decisions.nouls answers)]]
-          Hasql.interpExecute_
-            [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
-              SELECT s, #{c.key}, m, r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
-              ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
+      answers <- Decisions.decide ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= text]) (Decisions.signalQuestions [(sig.id.toText, sig.name, sig.description) | sig <- asked]) >>= Decisions.orElse ("LLM signal evaluation failed for conversation " <> c.key) mempty
+      let (sids, matched, reasons) = unzip3 [(sig.id, Decisions.settle p == Decisions.Yes, Decisions.signalReason p) | sig <- asked, Just p <- [M.lookup sig.id.toText (Decisions.nouls answers)]]
+      unless (null sids)
+        $ Hasql.interpExecute_
+          [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
+            SELECT s, #{c.key}, m, r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
+            ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
   where
     -- What the judge reads: the opening request, the latest call's messages, and failed tools.
     conversationText :: Maybe Text -> [Call] -> Text
