@@ -85,18 +85,15 @@ spec = around withTestResources do
       dbExec tr [sql| INSERT INTO apis.llm_signals (project_id, name, description) SELECT ?, 'Filler ' || n, 'x' FROM generate_series(1, 19) n |] (Only pid)
       call tr (LLM.llmSignalPostH pid (LLM.SignalForm "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
       dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name LIKE 'Filler %' |] (Only pid)
-      prompts <- newIORef []
-      let judge = interpose @ELLM.LLM \_ -> \case
-            ELLM.CallLLM _ prompt _ -> modifyIORef prompts (prompt :) $> Right "```json\n[{\"key\":\"conv-1\",\"match\":true,\"reason\":\"Asks about checkout latency.\"}]\n```"
-            ELLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
-            ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
-      runTestBg (addUTCTime 60 now) tr $ judge $ LLM.evaluateSignals pid
-      runTestBg (addUTCTime 60 now) tr $ judge $ LLM.evaluateSignals pid
-      readIORef prompts >>= (`shouldSatisfy` \ps -> length ps == 1 && all ("Why is checkout slow?" `T.isInfixOf`) ps)
+      -- One decision request per conversation, one question per signal; a judged pair is not asked again.
+      asked <- newIORef []
+      let judge = deciding \d -> modifyIORef asked (d :) $> answeringAll 0.9 d
+      replicateM_ 2 $ runTestBg (addUTCTime 60 now) tr $ judge $ LLM.evaluateSignals pid
+      readIORef asked >>= (`shouldSatisfy` \ds -> length ds == 1 && all (\d -> "Why is checkout slow?" `T.isInfixOf` show d.state && any (("The user asks why checkout is slow." `T.isInfixOf`) . (.instructions)) d.questions) ds)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody flagged))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing (Just "Slow checkout") Nothing from to Nothing (Just "1")
-      (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Asks about checkout latency." `T.isInfixOf` html
+      (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Judged 90% likely" `T.isInfixOf` html
       -- The verdict reaches the conversation page too.
-      renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Asks about checkout latency."])
+      renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.SignalsBody signals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       -- Plain-language signals list their verdicts; every built-in rule is listed beside them.
       [(s'.name, s'.matched, s'.judged, s'.builtIn) | s' <- toList signals.rows] `shouldSatisfy` \rs -> take 1 rs == [("Slow checkout", 1, 1, False)] && map (\(n, _, _, _) -> n) (drop 1 rs) == map LLM.signalLabel universe
@@ -169,6 +166,7 @@ spec = around withTestResources do
             ELLM.CallAgenticChat{} -> pure $ Right $ ELLM.Reply (Chat.Message Chat.Assistant "The pool is exhausted." Chat.defaultMessageData) (Just $ GenAI.Usage 1200 340 800 0)
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
       runTestBg frozenTime tr (provider $ AI.runAgenticChatWithHistory (AI.defaultAgenticConfig testPid) "Why is checkout slow?" "model" "key") >>= (`shouldSatisfy` isRight)
       dbQuery @_ @(Int64, Int64) tr [sql| SELECT input_tokens, output_tokens FROM projects.ai_usage WHERE project_id = ? |] (Only testPid) `shouldReturn` [(1200, 340)]
 

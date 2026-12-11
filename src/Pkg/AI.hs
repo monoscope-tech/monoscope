@@ -146,6 +146,7 @@ import Pkg.AgentCatalog (LocalOperation (..))
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.TimePicker (TimePicker (..), parseTimeRange)
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), encodeEnumSC, idFromText)
 import Pkg.EmailTemplates qualified as ET
 import Pkg.GenAI qualified as GenAI
@@ -965,7 +966,11 @@ runNlSearch
 runNlSearch pid config tzRaw input = do
   now <- Time.currentTime
   facets <- SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now
-  fmap render <$> runAgenticQuery ((nlSearchConfig pid facets tzRaw){sourceConfig = Just config}) input config.openaiModel config.openaiApiKey
+  -- Values the request names move to the front of their field, so the query uses the data's spelling.
+  pinned <- Decisions.decideOr "Search grounding failed; facets keep their order" [] config pid Projects.UsageInteractive (AE.object ["request" AE..= input]) (Decisions.pinnedValues [(f, map (\(FacetValue v _) -> v) vals) | Just summary <- [facets], let FacetData m = summary.facetJson, f <- keyFacetFields, Just vals <- [HM.lookup f m]])
+  let front f = sortOn (\(FacetValue v _) -> (f, v) `notElem` pinned)
+      grounded = facets <&> \summary -> let FacetData m = summary.facetJson in summary{facetJson = FacetData $ HM.mapWithKey front m}
+  fmap render <$> runAgenticQuery ((nlSearchConfig pid grounded tzRaw){sourceConfig = Just config}) input config.openaiModel config.openaiApiKey
   where
     render resp =
       AE.object
@@ -1014,11 +1019,15 @@ formatQueryResults maxRows results count =
 -- | One "column: v1, v2…" line per key facet field present, at most 8 values each.
 facetLines :: (FacetValue -> Text) -> FacetSummary -> [Text]
 facetLines render summary =
-  [ T.replace "___" "." f <> ": " <> T.intercalate ", " (map render $ take 8 vals)
+  [ f <> ": " <> T.intercalate ", " (map render $ take 8 vals)
   | let FacetData facetMap = summary.facetJson
-  , f <- ["resource___service___name", "level", "status_code", "attributes___http___response___status_code", "attributes___http___request___method", "attributes___error___type", "kind", "name"]
+  , f <- keyFacetFields
   , Just vals <- [HM.lookup f facetMap]
   ]
+
+
+keyFacetFields :: [Text]
+keyFacetFields = ["resource.service.name", "level", "status_code", "attributes.http.response.status_code", "attributes.http.request.method", "attributes.error.type", "kind", "name"]
 
 
 formatFacetContext :: Maybe FacetSummary -> Text
@@ -1503,8 +1512,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
                 DurableRun context -> case context.source of
                   (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
                   (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
-              estimate = estimatedTokens (step.history, request)
-              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (estimatedTokens message) (round . (.output)) tokens)
+              estimate = Projects.estimatedTokens (step.history, request)
+              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (Projects.estimatedTokens message) (round . (.output)) tokens)
           response <- Projects.meteredAI config.projectId (show request.model) source estimate usage $ ELLM.callAgenticChat step.history request apiKey
           void $ requireConfigAccess config
           case response of
@@ -1652,26 +1661,15 @@ callRoutineLLM config model context task = do
 -- | 'Projects.meteredAI' for one prompt, priced by @config@ (unpriced without one); a spent allowance is a 'Left'.
 meteredLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Maybe Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Text -> Text -> Text -> Eff es (Either Text Text)
 meteredLLM config pid source model apiKey prompt =
-  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . estimatedTokens) (ELLM.callLLM model prompt apiKey)
+  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . Projects.estimatedTokens) (ELLM.callLLM model prompt apiKey)
   where
-    estimate = estimatedTokens prompt
-
-
-estimatedTokens :: AE.ToJSON a => a -> Int
-estimatedTokens = ceiling . (/ 4) . fromIntegral . BSL.length . AE.encode
+    estimate = Projects.estimatedTokens prompt
 
 
 pricedUsage :: Maybe Config.EnvConfig -> Int -> Int -> Projects.AIUsageTotals
-pricedUsage config inputTokens outputTokens =
-  Projects.AIUsageTotals
-    { inputTokens
-    , outputTokens
-    , costMicrousd = priced inputTokens (.aiInputMicrousdPerMillionTokens) + priced outputTokens (.aiOutputMicrousdPerMillionTokens)
-    }
+pricedUsage config = Projects.pricedTokens (rate (.aiInputMicrousdPerMillionTokens)) (rate (.aiOutputMicrousdPerMillionTokens))
   where
-    priced tokens rate = fromInteger $ maybe 0 (min (toInteger $ maxBound @Int) . charge) config
-      where
-        charge cfg = (toInteger tokens * toInteger (Config.aiPriceMicrousd $ rate cfg) + 999_999) `div` 1_000_000
+    rate f = maybe 0 (Config.aiPriceMicrousd . f) config
 
 
 data OperationPolicy = OperationPolicy

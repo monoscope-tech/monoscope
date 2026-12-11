@@ -44,6 +44,7 @@ spec = aroundAll withTestResources do
                   pure $ Right $ map (const [1, 0]) docs
             LLM.CallLLM{} -> pure $ Left "No merge judge is needed for this fixture"
             LLM.CallAgenticChat{} -> pure $ Left "No agent is needed for this fixture"
+            LLM.Decide{} -> pure $ Left "No merge judge is needed for this fixture"
           saved = withResource tr.trPool \conn -> do
             [PG.Only ready] <-
               PG.query_

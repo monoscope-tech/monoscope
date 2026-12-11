@@ -9,6 +9,7 @@ import Control.Lens ((.~), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, _Array, _Object, _String)
+import Data.Effectful.LLM qualified as ELLM
 import Data.Effectful.Notify (EmailData (..), Notification (..))
 import Data.Generics.Product.Fields (field)
 import Data.HashMap.Strict qualified as HM
@@ -109,6 +110,27 @@ spec = around withTestResources do
     routesOf other `shouldReturn` ["GET /v1/own"]
 
   -- A "param" verdict deletes issues if wrong and nothing downstream checks it.
+  it "a residual group is reviewed one value per question, and code reaches the verdict and shape" \tr -> do
+    pid <- createTestProject tr "group-review"
+    insertEndpoints tr [endpoint pid "GET" host ("/v1/files/" <> f) | f <- ["k9f2", "q7x1", "z3m8"]]
+    asked <- newIORef []
+    let opaque d = modifyIORef asked (d :) $> answering (const 0.1) (== "token") d
+    runTestBg frozenTime tr $ deciding opaque $ BackgroundJobs.reviewResidualEndpointGroups pid
+    (map (length . (.questions)) <$> readIORef asked) `shouldReturn` [4]
+    dbQuery @_ @(Text, Text) tr [sql| SELECT verdict, shape FROM apis.endpoint_group_reviews WHERE project_id = ? |] (Only pid) `shouldReturn` [("param", "token")]
+
+  it "a new endpoint a decision model settles as a scanner probe is acknowledged, not announced" \tr -> do
+    pid <- createTestProject tr "scanned"
+    let paths = ["/.env", "/v1/orders"]
+        hashOf = Endpoints.hashEndpoint pid.toText host "GET"
+        probe = pure . answering (bool 0.1 0.95 . T.isInfixOf "/.env") (const True)
+    insertEndpoints tr [endpoint pid "GET" host p | p <- paths]
+    for_ paths \p -> dbExec tr [sql| INSERT INTO apis.issues (project_id, issue_type, endpoint_hash, target_hash, title) VALUES (?, 'api_change', ?, ?, 'test issue') |] (pid, hashOf p, hashOf p)
+    runTestBg frozenTime tr $ deciding probe $ BackgroundJobs.notifyDiscoveredEndpoints pid
+    sort
+      <$> dbQuery @_ @(Text, Bool, Bool) tr [sql| SELECT target_hash, acknowledged_at IS NOT NULL, last_notified_at IS NOT NULL FROM apis.issues WHERE project_id = ? |] (Only pid)
+      `shouldReturn` sort [(hashOf "/.env", True, False), (hashOf "/v1/orders", False, True)]
+
   it "merge evidence needs agreement across passes, a real population, and no route-word majority" \_ -> do
     let metrics = ["app.cart.get_cart.latency", "aspnetcore.routing.match_attempts", "k8s.container.cpu_limit", "app_recommendations_counter"]
     map

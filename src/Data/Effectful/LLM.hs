@@ -3,6 +3,11 @@ module Data.Effectful.LLM (
   callLLM,
   callAgenticChat,
   embedDocuments,
+  decide,
+  Decision (..),
+  Question (..),
+  NoulCriteria (..),
+  Answer (..),
   openAIEmbeddings,
   embedDocumentsBounded,
   embedDocumentsWithProgress,
@@ -24,6 +29,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key)
 import Data.ByteString qualified as BS
 import Data.Default (Default (..))
+import Data.Digest.XXHash (xxHash)
 import Data.Effectful.Wreq (withGoldenCache)
 import Data.HashMap.Strict qualified as HM
 import Data.IntMap.Strict qualified as IntMap
@@ -31,6 +37,7 @@ import Data.Text qualified as T
 import Data.Text.Foreign qualified as TextForeign
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
+import Deriving.Aeson qualified as DAE
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
@@ -40,6 +47,8 @@ import Langchain.Embeddings.OpenAI qualified as EmbOAI
 import Langchain.LLM.Core qualified as LLMCore
 import Langchain.LLM.OpenAICompatible ()
 import Network.HTTP.Client qualified as HC
+import Network.HTTP.Types.Status (statusCode)
+import Numeric (showHex)
 import OpenAI.V1 (Methods (..), makeMethods)
 import OpenAI.V1.Chat.Completions qualified as OpenAIV1
 import OpenAI.V1.Models qualified as Models
@@ -81,11 +90,66 @@ unmetered :: a -> Reply a
 unmetered = (`Reply` Nothing)
 
 
+-- | A TypeSafe System One request: typed questions, each answered independently against one @state@.
+-- Question names stay in code; only instructions and criteria reach the model.
+data Decision = Decision {model :: Text, state :: AE.Value, questions :: Map Text Question}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | The wire shape TypeSafe's OpenAPI document gives each question and answer.
+--
+-- >>> let wire q json = AE.decode @AE.Value json == Just (AE.toJSON q)
+-- >>> wire (Noul "q" (Just (NoulCriteria "y" "n"))) "{\"type\":\"noul\",\"instructions\":\"q\",\"criteria\":{\"true\":\"y\",\"false\":\"n\"}}"
+-- True
+-- >>> wire (Noul "q" Nothing) "{\"type\":\"noul\",\"instructions\":\"q\"}"
+-- True
+-- >>> wire (Choice "c" (fromList [("a", "A")])) "{\"type\":\"choice\",\"instructions\":\"c\",\"criteria\":{\"a\":\"A\"}}"
+-- True
+-- >>> wire (Score "s" ["low", "high"]) "{\"type\":\"score\",\"instructions\":\"s\",\"criteria\":[\"low\",\"high\"]}"
+-- True
+-- >>> AE.decode @Answer "{\"type\":\"noul\",\"noul\":0.98}"
+-- Just (AnswerNoul {noul = 0.98})
+-- >>> AE.decode @Answer "{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9,\"probabilities\":{\"a\":0.9}}"
+-- Just (AnswerChoice {probabilities = fromList [("a",0.9)]})
+-- >>> AE.decode @Answer "{\"type\":\"score\",\"score\":1.7,\"confidence\":0.9,\"legend\":{\"0\":\"low\"},\"probabilities\":{\"0\":0.2,\"1\":0.8}}"
+-- Just (AnswerScore {probabilities = fromList [("0",0.2),("1",0.8)]})
+data Question
+  = Noul {instructions :: Text, criteria :: Maybe NoulCriteria}
+  | Choice {instructions :: Text, options :: Map Text Text}
+  | Score {instructions :: Text, levels :: [Text]}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.SumTaggedObject "type" "contents", DAE.ConstructorTagModifier DAE.CamelToSnake, DAE.FieldLabelModifier '[DAE.Rename "options" "criteria", DAE.Rename "levels" "criteria"]] Question
+
+
+-- | What a yes and a no each look like, as concrete situations.
+data NoulCriteria = NoulCriteria {yes :: Text, no :: Text}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "yes" "true", DAE.Rename "no" "false"]] NoulCriteria
+
+
+-- | A Noul is P(yes); Choice and Score carry a probability per option name or level index.
+data Answer = AnswerNoul {noul :: Double} | AnswerChoice {probabilities :: Map Text Double} | AnswerScore {probabilities :: Map Text Double}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.SumTaggedObject "type" "contents", DAE.ConstructorTagModifier '[DAE.StripPrefix "Answer", DAE.CamelToSnake]] Answer
+
+
+data DecisionReply = DecisionReply {answers :: Map Text Answer, usage :: DecisionUsage}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+data DecisionUsage = DecisionUsage {inputTokens :: Int, outputTokens :: Int}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier DAE.CamelToSnake] DecisionUsage
+
+
 type role LLM phantom nominal
 data LLM :: Effect where
   CallLLM :: Text -> Text -> Text -> LLM m (Either Text Text)
   CallAgenticChat :: LLMCore.ChatHistory -> OpenAIV1.CreateChatCompletion -> Text -> LLM m (Either Text (Reply LLMCore.Message))
   EmbedDocuments :: EmbOAI.OpenAIEmbeddings -> [DocLoader.Document] -> LLM m (Either Text [[Float]])
+  Decide :: Text -> Decision -> LLM m (Either Text (Reply (Map Text Answer)))
 
 
 type instance DispatchOf LLM = 'Dynamic
@@ -238,6 +302,7 @@ runLLMReal t = interpret $ \_ -> \case
   CallLLM model prompt apiKey -> liftIO $ fmap (replyText . (.content)) <$> completeChat t apiKey (promptParams model prompt)
   CallAgenticChat history params apiKey -> liftIO $ fmap (fmap LLMCore.from) <$> completeChat t apiKey (withHistory history params)
   EmbedDocuments config docs -> liftIO $ genAISpan t "embeddings" config.model [] (const []) $ embedDocumentsBounded (firstF show . EmbCore.embedDocuments config) docs
+  Decide apiKey decision -> liftIO $ decisionSpan t decision $ requestDecision t.manager apiKey decision
 
 
 -- | Golden test interpreter that caches responses
@@ -246,6 +311,12 @@ runLLMGolden t goldenDir = interpret $ \_ -> \case
   CallLLM model prompt apiKey -> liftIO $ inference t (promptParams model prompt) (\r -> contentAttr t "gen_ai.output.messages" ([AE.object ["role" AE..= ("assistant" :: Text), "content" AE..= r]] :: [AE.Value])) $ getOrCreateGoldenResponse t.manager goldenDir model prompt apiKey
   CallAgenticChat history params apiKey -> liftIO $ fmap unmetered <$> inference t (withHistory history params) (contentAttr t "gen_ai.output.messages" . pure @[] . LLMCore.to @(OpenAIV1.Message (V.Vector OpenAIV1.Content))) (getOrCreateAgenticGoldenResponse t.manager goldenDir history params apiKey)
   EmbedDocuments config docs -> liftIO $ getOrCreateEmbeddingGoldenResponse goldenDir config docs
+  Decide apiKey decision ->
+    liftIO
+      $ decisionSpan t decision
+      $ withGoldenCache goldenDir ("systemone_" <> showHex (xxHash $ AE.encode decision) ".json") ("Failed to decode decision cache from: " <>) (fmap unmetered . snd @Decision)
+      $ (\r -> ((decision, (.content) <$> r), r))
+      <$> requestDecision t.manager apiKey decision
 
 
 withHistory :: LLMCore.ChatHistory -> OpenAIV1.CreateChatCompletion -> OpenAIV1.CreateChatCompletion
@@ -273,6 +344,21 @@ inference t params =
     <> contentAttr t "gen_ai.input.messages" params.messages
   where
     Models.Model model = params.model
+
+
+decisionSpan :: LLMTelemetry -> Decision -> IO (Either Text (Reply (Map Text Answer))) -> IO (Either Text (Reply (Map Text Answer)))
+decisionSpan t d = genAISpan t "systemone" d.model ([("gen_ai.provider.name", "typesafe")] <> contentAttr t "gen_ai.input.messages" d) (contentAttr t "gen_ai.output.messages" . (.content))
+
+
+-- | One System One call. A non-200 or an undecodable body is an error, never an answer.
+requestDecision :: HC.Manager -> Text -> Decision -> IO (Either Text (Reply (Map Text Answer)))
+requestDecision mgr apiKey decision = do
+  request <- HC.parseRequest "POST https://api.typesafe.ai/v1/systemone"
+  response <- tryAny $ HC.httpLbs request{HC.requestHeaders = [("Authorization", "Bearer " <> encodeUtf8 apiKey), ("Content-Type", "application/json")], HC.requestBody = HC.RequestBodyLBS $ AE.encode decision} mgr
+  pure $ case response of
+    Left err -> Left $ "Decision Error: " <> show err
+    Right r | statusCode (HC.responseStatus r) /= 200 -> Left $ "Decision Error: HTTP " <> show (statusCode $ HC.responseStatus r) <> " " <> decodeUtf8 (HC.responseBody r)
+    Right r -> bimap (("Decision Error: " <>) . toText) (\DecisionReply{answers, usage} -> Reply answers $ Just $ GenAI.Usage (fromIntegral usage.inputTokens) (fromIntegral usage.outputTokens) 0 0) $ AE.eitherDecode $ HC.responseBody r
 
 
 capturesContent :: GenAIContentCapture -> Bool

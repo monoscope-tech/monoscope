@@ -142,6 +142,9 @@ module Pkg.TestUtils (
   toNanos,
   -- MinIO test helpers
   requireMinio,
+  deciding,
+  answering,
+  answeringAll,
   slackPayloadViolations,
 )
 where
@@ -176,6 +179,7 @@ import Data.Either.Extra
 import Data.Generics.Product.Fields (field)
 import Data.GeoIP2 qualified as GeoIP2
 import Data.HashMap.Strict qualified as HM
+import Data.Map.Strict qualified as Map
 import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
 import Data.ProtoLens (decodeMessage, defMessage, encodeMessage)
 import Data.Text qualified as T
@@ -772,6 +776,29 @@ runTestBg t TestResources{..} action = do
   pure result
 
 
+-- | Decision models switched on with a test key, each request answered by @reply@; other model calls pass through.
+deciding :: (ELLM.LLM :> es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es) => (ELLM.Decision -> IO (Map Text ELLM.Answer)) -> Eff es a -> Eff es a
+deciding reply =
+  Effectful.Reader.Static.local (\ctx -> ctx{config = ctx.config{typesafeApiKey = "ts-test-key-not-real"}})
+    . interpose @ELLM.LLM \_ -> \case
+      ELLM.Decide _ d -> Right . ELLM.unmetered <$> liftIO (reply d)
+      request -> send @ELLM.LLM $ coerce request
+
+
+-- | Each Noul at @yes@ of its instructions; each Choice on the first option @pick@ accepts, else its first;
+-- each Score on its lowest level.
+answering :: (Text -> Double) -> (Text -> Bool) -> ELLM.Decision -> Map Text ELLM.Answer
+answering yes pick d =
+  d.questions <&> \case
+    ELLM.Noul i _ -> ELLM.AnswerNoul (yes i)
+    ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.fromList $ take 1 $ map (,1) $ filter pick (Map.keys options) <> Map.keys options
+    ELLM.Score{} -> ELLM.AnswerScore $ Map.singleton "0" 1
+
+
+answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
+answeringAll p = answering (const p) (const True)
+
+
 -- | Like 'runTestBg' but does NOT reset the clock. Use this in multi-tick
 -- specs that advance time with 'advanceMinutes' / 'advanceHours' / 'advanceDays'
 -- between job runs — otherwise 'runTestBg' would snap the clock back.
@@ -1016,6 +1043,8 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
               , timefusionPgUrl = "test-db-connection-from-pool"
               , apiKeyEncryptionSecretKey = "monoscope123456123456monoscope12"
               , convertkitApiKey = ""
+              , -- Decisions stay off unless a spec opts in ('deciding', or DecisionsSpec's goldens), as in CI.
+                typesafeApiKey = ""
               , convertkitApiSecret = ""
               , requestPubsubTopics = ["monoscope-prod-default"]
               , -- Without this the field defaults to "" (no .env in CI), so clientMetadataH's

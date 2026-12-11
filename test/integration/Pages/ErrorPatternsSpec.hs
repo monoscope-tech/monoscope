@@ -314,12 +314,12 @@ spec = around withTestResources $ describe "Error patterns" do
               $ Right
               $ if
                 | "issue titler" `T.isInfixOf` prompt -> "Checkout runtime failure"
-                | "issue describer" `T.isInfixOf` prompt -> "A runtime failure was observed.\nCompare the application trace.\nlow"
-                | "issue-severity" `T.isInfixOf` prompt -> "critical\n0\n0"
-                | otherwise -> "The fixture application dereferenced an absent value.\nruntime"
+                | "issue describer" `T.isInfixOf` prompt -> "A runtime failure was observed.\nCompare the application trace."
+                | otherwise -> "The fixture application dereferenced an absent value."
           LLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
           LLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
-        appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "issue-routine-test-key"}}
+          LLM.Decide _ d -> pure $ Right $ LLM.unmetered $ answeringAll 0.9 d
+        appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "issue-routine-test-key", typesafeApiKey = "issue-routine-test-key"}}
     enhancements `shouldSatisfy` (not . null)
     runTestBg frozenTime tr $ Reader.local (const appCtx) $ provider $ traverse_ (BackgroundJobs.processBackgroundJob appCtx) enhancements
     executions <- runQueryEffect tr $ Issues.listConversationRuns testPid routine.conversationId 100
@@ -425,13 +425,11 @@ spec = around withTestResources $ describe "Error patterns" do
   it "patternJudge_unmeteredOperatorLlm_reviewIsMeteredAndCapped" \tr -> do
     void $ seed tr "BudgetError" (Just "budget-shape") [("budget-a", "budget form a"), ("budget-b", "budget form b")]
     calls <- newIORef (0 :: Int)
-    let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "group-review-test-key", enableErrorGroupReview = True}}
+    let appCtx = tr.trATCtx{config = tr.trATCtx.config{enableErrorGroupReview = True}}
         review = do
           void $ bg tr $ PatternMerge.setReviewCursor testPid ""
-          runTestBg frozenTime tr $ Reader.local (const appCtx) $ (`interpose` BackgroundJobs.processBackgroundJob appCtx (BackgroundJobs.ErrorGroupReview frozenTime testPid)) \_ -> \case
-            LLM.CallLLM{} -> modifyIORef' calls (+ 1) $> Right "[]"
-            LLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
-            LLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+          -- Unsettled answers: the group is kept apart, and nothing is proposed for refutation.
+          runTestBg frozenTime tr $ Reader.local (const appCtx) $ deciding (\d -> modifyIORef' calls (+ 1) $> answeringAll 0.5 d) $ BackgroundJobs.processBackgroundJob appCtx (BackgroundJobs.ErrorGroupReview frozenTime testPid)
         background = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'background'|] (Only testPid)
     -- The demo project's spent allowance stops the operator-key review before the model is called.
     dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 10000000, 0, 0, ?)|] (testPid, frozenTime)
@@ -441,6 +439,7 @@ spec = around withTestResources $ describe "Error patterns" do
     dbExec tr [sql|DELETE FROM projects.ai_usage WHERE project_id = ?|] (Only testPid)
     review
     (,) <$> readIORef calls <*> background `shouldReturn` (1, 1)
+    dbOne tr [sql|SELECT verdict FROM apis.error_group_reviews WHERE project_id = ? AND group_key = 'budget-shape'|] (Only testPid) `shouldReturn` ("routes" :: Text)
     dbOne @_ @Int tr [sql|SELECT sum(cost_microusd)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
 
   it "notifications: Slack and Discord alerts thread their reminders, and a regression alerts again" \tr -> do

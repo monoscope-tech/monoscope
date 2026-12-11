@@ -19,7 +19,6 @@ module Pages.LLM (
   evaluateSignals,
   llmSignalPostH,
   llmSignalRunPostH,
-  parseVerdicts,
   LLMSignal (..),
   SignalRow (..),
   SignalForm (..),
@@ -69,6 +68,7 @@ import Pkg.AI qualified as AI
 import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (DB, UUIDId, rawSql, unAesonTextMaybe)
 import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
@@ -940,36 +940,16 @@ selectMatches pid keys =
       WHERE s.project_id = #{pid} AND m.matched AND m.conversation_key = ANY(#{keys}) |]
 
 
-data Verdict = Verdict {key :: Text, match :: Bool, reason :: Text}
-  deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON)
-
-
-data JudgeError = JudgeCallFailed Text | JudgeUnparseable Text
-  deriving stock (Show)
-
-
--- | The judge's answer, fenced or not. A key answered twice is dropped ('Drain.answeredOnce').
---
--- >>> parseVerdicts "```json\n[{\"key\":\"c1\",\"match\":true,\"reason\":\"asked twice\"}]\n```"
--- Right [Verdict {key = "c1", match = True, reason = "asked twice"}]
--- >>> map (.key) <$> parseVerdicts "[{\"key\":\"a\",\"match\":true,\"reason\":\"\"},{\"key\":\"b\",\"match\":true,\"reason\":\"\"},{\"key\":\"a\",\"match\":false,\"reason\":\"\"}]"
--- Right ["b"]
--- >>> isLeft $ parseVerdicts "I think yes"
--- True
-parseVerdicts :: Text -> Either Text [Verdict]
-parseVerdicts = bimap toText (Drain.answeredOnce (.key)) . AE.eitherDecodeStrict . encodeUtf8 . ELLM.stripCodeBlock
-
-
 -- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
--- one window read and one span fetch for the project, then one model call per signal.
+-- one window read and one span fetch for the project, then one decision request per conversation,
+-- asking every signal pending for it at once.
 evaluateSignals :: (DB es, ELLM.LLM :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
 evaluateSignals pid = do
   window <- llmWindow Nothing Nothing Nothing
   convs <- conversationsOf <$> windowUnits pid window
   signals <- selectSignals pid
-  unless (null signals) do
-    ctx <- ask @AuthContext
+  ctx <- ask @AuthContext
+  unless (null signals || T.null ctx.config.typesafeApiKey) do
     judged <-
       fromList
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
@@ -980,24 +960,16 @@ evaluateSignals pid = do
         wanted = ordNubOn (.key) $ concatMap pending signals
     calls <- maybe (pure []) (\ws -> selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) 5000 (concatMap (.units) ws)) (nonEmpty wanted)
     let byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
-        texts = M.fromList [(c.key, conversationText c.title $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units) | c <- wanted]
-    forM_ signals \sig -> whenNotNull (pending sig) \(toList -> todo) -> do
-      let prompt =
-            unlines
-              $ [ "You judge AI agent conversations for an observability product."
-                , "Signal \"" <> sig.name <> "\": " <> sig.description
-                , "For each conversation below, decide whether the signal applies. Answer with JSON only: an array of {\"key\": string, \"match\": boolean, \"reason\": one short sentence}."
-                ]
-              <> ["<conversation key=\"" <> c.key <> "\">\n" <> M.findWithDefault "" c.key texts <> "\n</conversation>" | c <- todo]
-      reply <- AI.meteredLLM (Just ctx.config) pid ProjectsM.UsageSignal ctx.config.openaiSmallModel ctx.config.openaiApiKey prompt
-      case first JudgeCallFailed reply >>= first JudgeUnparseable . parseVerdicts of
-        Left err -> Log.logAttention "LLM signal evaluation failed" (AE.object ["signal" AE..= sig.id, "error" AE..= show @Text err])
-        Right verdicts -> do
-          let vs = filter ((`elem` map (.key) todo) . (.key)) verdicts
-          Hasql.interpExecute_
-            [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
-              SELECT #{sig.id}, k, m, r FROM unnest(#{V.fromList $ map (.key) vs}::text[], #{V.fromList $ map (.match) vs}::bool[], #{V.fromList $ map (.reason) vs}::text[]) AS v(k, m, r)
-              ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
+    forM_ wanted \c -> do
+      let asked = [sig | sig <- signals, c.key `elem` map (.key) (pending sig)]
+          text = conversationText c.title $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
+      ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= text]) (Decisions.signals [(sig.id.toText, sig.name, sig.description) | sig <- asked])
+      let (sids, matched, reasons) = unzip3 [(sig.id, Decisions.settle p == Decisions.Yes, Decisions.signalReason p) | (sig, p) <- zip asked ps]
+      unless (null sids)
+        $ Hasql.interpExecute_
+          [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
+            SELECT s, #{c.key}, m, r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
+            ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
   where
     -- What the judge reads: the opening request, the latest call's messages, and failed tools.
     conversationText :: Maybe Text -> [Call] -> Text

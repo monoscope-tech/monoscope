@@ -115,6 +115,8 @@ module Models.Projects.Projects (
   AIUsageSource (..),
   recordAIUsage,
   meteredAI,
+  pricedTokens,
+  estimatedTokens,
   getAIUsageTotals,
   aiDailyTokenCap,
   withinAIBudget,
@@ -188,6 +190,7 @@ module Models.Projects.Projects (
 where
 
 import Data.Aeson qualified as AE
+import Data.ByteString.Lazy qualified as BSL
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isDigit)
 import Data.Default
@@ -1265,6 +1268,20 @@ data AIUsageTotals = AIUsageTotals
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (HI.DecodeRow)
+
+
+-- | Tokens priced at micro-USD per million (input rate, output rate), each side rounded up and saturating.
+--
+-- >>> pricedTokens 2_500_000 0 1 7
+-- AIUsageTotals {inputTokens = 1, outputTokens = 7, costMicrousd = 3}
+pricedTokens :: Int -> Int -> Int -> Int -> AIUsageTotals
+pricedTokens inRate outRate inputTokens outputTokens = AIUsageTotals{inputTokens, outputTokens, costMicrousd = cost inputTokens inRate + cost outputTokens outRate}
+  where
+    cost tokens rate = fromInteger $ min (toInteger $ maxBound @Int) $ (toInteger tokens * toInteger rate + 999_999) `div` 1_000_000
+
+
+estimatedTokens :: AE.ToJSON a => a -> Int
+estimatedTokens = ceiling . (/ 4) . (fromIntegral :: Int64 -> Double) . BSL.length . AE.encode
 
 
 data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground

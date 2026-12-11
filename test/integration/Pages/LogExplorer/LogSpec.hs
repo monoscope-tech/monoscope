@@ -10,6 +10,7 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteString.Builder (Builder, toLazyByteString)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.LLM qualified as ELLM
 import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as Map
 import Data.Pool (defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
@@ -22,9 +23,11 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PG
+import Effectful.Dispatch.Dynamic (interpose, send)
 import GHC.Clock (getMonotonicTimeNSec)
 import Hasql.Interpolate qualified as HI
 import Ki qualified
+import Langchain.LLM.Core qualified as Chat
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.SchemaCatalog qualified as SC
 import Models.Apis.ShareEvents qualified as ShareEvents
@@ -41,6 +44,7 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.LogExplorer.QueryLibrary qualified as QueryLibrary
 import Pages.Share qualified as Share
 import Pages.Telemetry qualified as TelemetryPage
+import Pkg.AI qualified as AI
 import Pkg.Components.LogQueryBox qualified as LogQueryBox
 import Pkg.Components.Widget (VizType (..))
 import Pkg.DeriveUtils (AesonText (..))
@@ -59,7 +63,7 @@ import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.QueryParam.Record (RecordParam)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..))
+import System.Config (AuthContext (..), EnvConfig (..))
 import System.Server qualified as Server
 import Text.Read (read)
 import Utils (toXXHash)
@@ -588,6 +592,17 @@ spec = do
               _ -> -1 :: Int
       eventually (expand "abcd1234") (== 1) `shouldReturn` 1
       mapM expand ["00000000", spanName] `shouldReturn` [0, 0]
+
+    it "nlSearch_namedFacetValue_leadsTheModelsDataContext" \tr -> do
+      seedSummary tr testPid
+      prompts <- newIORef []
+      -- The request names POST, which the facet lists after GET; the decision moves it to the front.
+      let namesPost = pure . answering (bool 0.1 0.9 . T.isInfixOf "attributes.http.request.method") (== "POST")
+          model = interpose @ELLM.LLM \_ -> \case
+            ELLM.CallAgenticChat history _ _ -> modifyIORef prompts (foldMap Chat.content history :) $> Right (ELLM.unmetered $ Chat.Message Chat.Assistant "{\"query\":\"attributes.http.request.method == \\\"POST\\\"\"}" Chat.defaultMessageData)
+            request -> send @ELLM.LLM $ coerce request
+      void $ runTestBg frozenTime tr $ deciding namesPost $ model $ AI.runNlSearch testPid tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"} Nothing "show POST requests"
+      readIORef prompts >>= (`shouldSatisfy` any ("attributes.http.request.method: \"POST\", \"GET\"" `T.isInfixOf`))
 
     it "facets: seeded summaries, real-span flushes, narrowed reads, bulk refresh, API wire shape" \tr -> do
       let unknown = mkPid 9999

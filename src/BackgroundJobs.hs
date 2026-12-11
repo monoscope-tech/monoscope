@@ -122,6 +122,7 @@ import Pkg.AI qualified as AI
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.AgentCatalog qualified as Catalog
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (AesonText (..), BaselineState (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, pgSpan, rawSql, selectFrom, unAesonTextMaybe, withPgHeartbeat)
 import Pkg.Drain qualified as Drain
 import Pkg.EmailTemplates qualified as ET
@@ -142,6 +143,7 @@ import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (classifyUrlPath, classifyUrlPathWith, extractObservation, mkBatchPathClassifiers, mkPathClassifier, processSpanToEntities)
 import PyF (fmtTrim)
 import Relude hiding (ask, local)
+import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import Relude.Extra.Tuple (fmapToSnd)
 import System.Clock (Clock (Monotonic), diffTimeSpec, getTime, toNanoSecs)
@@ -3548,7 +3550,9 @@ sendNewEndpointAlerts pid alertHash candidates = do
         -- one go — which is the trade this is meant to make. The alternative is
         -- what the reported incident looked like: the same family dripping out
         -- ten lines an hour for days.
-        let (toSend, overflow) = splitAt budget $ collapseEndpointAlertFamilies candidates
+        let (families, overflow) = splitAt budget $ collapseEndpointAlertFamilies candidates
+        probes <- acknowledgeProbes families
+        let toSend = filter (not . any (`HashSet.member` probes) . fst) families
             claimIds = V.fromList $ concatMap fst toSend
         claimedIds :: V.Vector Issues.IssueId <-
           Hasql.interp
@@ -3577,6 +3581,19 @@ sendNewEndpointAlerts pid alertHash candidates = do
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
           when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
             $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
+  where
+    -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The families a
+    -- decision model settles as probes are acknowledged instead of announced. Only the families about to be sent
+    -- are asked, and every one of them is then sent or acknowledged, so each is judged once.
+    acknowledgeProbes families = do
+      ctx <- ask @Config.AuthContext
+      verdicts <- Decisions.decideOr "Scanner check failed; new endpoints are announced unchecked" [] ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.scannerProbes [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- Decisions.indexed "family_" families])
+      now <- Time.currentTime
+      let scanIds = V.fromList $ concat [iids | ((iids, _), Decisions.Yes) <- zip families verdicts]
+      acked <- Issues.systemAcknowledge now scanIds
+      forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
+      unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
+      pure $ HashSet.fromList $ V.toList acked
 
 
 -- | Announce the new endpoints template discovery has just confirmed are
@@ -3718,12 +3735,7 @@ autoAckProvenEndpoints pid = do
             then pure 0
             else do
               let provenIds = V.fromList [iid | (iid, _, _) <- proven]
-              ackedIds :: V.Vector Issues.IssueId <-
-                Hasql.interp
-                  [HI.sql| UPDATE apis.issues
-                     SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
-                     WHERE id = ANY(#{provenIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL
-                     RETURNING id |]
+              ackedIds <- Issues.systemAcknowledge now provenIds
               let ackedSet = HashSet.fromList $ V.toList ackedIds
               forM_ (filter (\(iid, _, _) -> HashSet.member iid ackedSet) proven) \(iid, total, hrs) ->
                 Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing
@@ -3844,7 +3856,7 @@ processIssuesEnhancement scheduledTime = do
 enhanceIssuesWithLLM :: Projects.ProjectId -> V.Vector Issues.IssueId -> ATBackgroundCtx ()
 enhanceIssuesWithLLM pid issueIds = do
   ctx <- ask @Config.AuthContext
-  unless (T.null ctx.config.openaiApiKey) $ for_ issueIds \issueId ->
+  unless (T.null ctx.config.openaiApiKey || T.null ctx.config.typesafeApiKey) $ for_ issueIds \issueId ->
     whenJustM (Issues.getEventRoutine pid Issues.EventIssueEnrichment) \routine -> do
       acquired <- withXactLease ctx ("issue-enrichment:" <> pid.toText <> ":" <> issueId.toText)
         $ whenJustM (Issues.selectIssueById pid issueId) \issue -> unless (Issues.isNewEndpointOnly issue) do
@@ -3860,12 +3872,8 @@ enhanceIssuesWithLLM pid issueIds = do
                   Just Investigations.SavedCheckpoint{checkpoint = Investigations.NativePending (Catalog.EnrichIssue retained)} -> pure retained
                   Just Investigations.SavedCheckpoint{checkpoint = (Investigations.ModelPending{}; Investigations.ToolsPending{}; Investigations.BrowserPending{}; Investigations.AnswerReady{}; Investigations.LegacyUncertain{}; Investigations.NativePending{}; Investigations.NativeReady)} -> throwError "Issue enrichment checkpoint has another operation"
                   Nothing -> do
-                    let complete = AI.callRoutineLLM ctx.config ctx.config.openaiSmallModel context
-                    enhancement <- ExceptT $ Enhancement.enhanceIssueWithLLM complete issue
-                    classification <- if issue.issueType == Issues.ApiChange then pure Nothing else Just <$> ExceptT (Enhancement.classifyIssueCriticality complete issue)
-                    analysis <- if issue.issueType /= Issues.RuntimeException then pure Nothing else Just <$> ExceptT (Enhancement.analyzeErrorPattern complete issue)
                     now <- lift Time.currentTime
-                    pure $ Enhancement.IssueEnrichment enhancement classification analysis now
+                    ExceptT $ Enhancement.enrichIssue (AI.callRoutineLLM ctx.config ctx.config.openaiSmallModel context) (Decisions.decide ctx.config pid Projects.UsageRoutine) now issue
                 decision <- lift $ AI.authorizeRunOperation context Catalog.ProjectWrite
                 policy <- case decision of
                   Right snapshot -> pure snapshot.execution
@@ -3917,7 +3925,7 @@ embedAndMergeErrors pid ctx =
       { label = "error"
       , normalizeEmb = Drain.normalizeErrorForEmbedding
       , canMerge = Drain.errorCanMerge
-      , judgeFn = mkJudge pid Drain.buildErrorJudgePrompt
+      , kind = Decisions.ErrorPatterns
       , verifyMerge = Nothing
       }
 
@@ -3931,28 +3939,25 @@ embedAndMergeLogPatterns pid ctx =
       { label = "log"
       , normalizeEmb = Drain.normalizePlaceholders
       , canMerge = Drain.logCanMerge
-      , judgeFn = mkJudge pid Drain.buildLogClusterJudgePrompt
+      , kind = Decisions.LogTemplates
       , verifyMerge = Just PatternMergeDB.fetchLogSamples
       }
 
 
--- | Build a judge from a prompt builder. Calls LLM and parses the response.
-mkJudge :: Projects.ProjectId -> ([(Text, Text)] -> Text) -> [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
-mkJudge pid buildPrompt pairs = fmap Drain.parseJudgeResponse <$> backgroundLLM pid (buildPrompt pairs)
-
-
--- | The small model on the operator key for @pid@'s housekeeping: metered against its AI cap, unbilled.
-backgroundLLM :: Projects.ProjectId -> Text -> ATBackgroundCtx (Either Text Text)
-backgroundLLM pid prompt = do
+-- | Indices of the ambiguous pairs a decision model settles as one pattern. Each question carries both
+-- texts, so a backlog is asked in chunks that fit one request; a failed chunk merges nothing.
+judgePairs :: Projects.ProjectId -> Text -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx [Int]
+judgePairs pid label kind pairs = do
   ctx <- ask @Config.AuthContext
-  AI.meteredLLM Nothing pid Projects.UsageBackground ctx.config.openaiSmallModel ctx.config.openaiApiKey prompt
+  flip foldMapM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
+    (\merges -> [offset + i | (i, True) <- zip [0 ..] merges]) <$> uncurry (Decisions.decideOr ("Pattern merge judge failed for " <> label <> " patterns") [] ctx.config pid Projects.UsageBackground) (Decisions.samePatterns kind chunk)
 
 
 data MergeConfig k = MergeConfig
   { label :: Text
   , normalizeEmb :: Text -> Text -- normalize text before embedding (e.g. unify placeholders)
   , canMerge :: Text -> Text -> Bool
-  , judgeFn :: [(Text, Text)] -> ATBackgroundCtx (Either Text [Int])
+  , kind :: Decisions.PatternKind
   , verifyMerge :: Maybe ([k] -> ATBackgroundCtx (Map k Text))
   }
 
@@ -3984,16 +3989,11 @@ embedAndMerge pid ctx cfg =
                 samples <- fetchSamples (map fst merges)
                 pure $ filter (\(newId, canId) -> fromMaybe True $ Drain.verifyMergeDecision <$> Map.lookup canId allTexts <*> Map.lookup newId samples) merges
         verified validAutoMerges >>= void . PatternMergeDB.assignPatternsToCanonical
-        let !validAmbiguous = filter validMerge ambiguous
-        unless (null validAmbiguous) do
-          let pairs = mapMaybe (\(newId, canId) -> (,) <$> Map.lookup newId allTexts <*> Map.lookup canId allTexts) validAmbiguous
-          unless (null pairs) do
-            judgeResult <- cfg.judgeFn pairs
-            case judgeResult of
-              Left err -> Log.logAttention ("LLM judge failed for " <> cfg.label <> " patterns") (pid, err)
-              Right mergeIdxs -> do
-                let ambiguousV = V.fromList validAmbiguous
-                verified (mapMaybe (ambiguousV V.!?) mergeIdxs) >>= void . PatternMergeDB.assignPatternsToCanonical
+        -- Each pair keeps its ids, so a merge index always names the pair that was asked.
+        let judged = V.fromList $ mapMaybe (\m@(newId, canId) -> (m,) <$> ((,) <$> Map.lookup newId allTexts <*> Map.lookup canId allTexts)) $ filter validMerge ambiguous
+        unless (V.null judged) do
+          mergeIdxs <- judgePairs pid cfg.label cfg.kind $ map snd $ V.toList judged
+          verified (mapMaybe (fmap fst . (judged V.!?)) mergeIdxs) >>= void . PatternMergeDB.assignPatternsToCanonical
 
 
 -- Endpoint template discovery ---------------------------------------------------
@@ -4117,7 +4117,7 @@ residualGroups minMembers paths =
 reviewResidualEndpointGroups :: Projects.ProjectId -> ATBackgroundCtx ()
 reviewResidualEndpointGroups pid = do
   ctx <- ask @Config.AuthContext
-  when (ctx.config.enableEndpointGroupReview && not (T.null ctx.config.openaiApiKey)) $ tryStep "endpointGroupReview" do
+  when (ctx.config.enableEndpointGroupReview && not (T.null ctx.config.typesafeApiKey)) $ tryStep "endpointGroupReview" do
     endpoints <- Endpoints.getUnmergedEndpoints pid
     learned <- map fst <$> Endpoints.learnedIdRulesFor pid
     let byMethod = HM.toList $ HM.fromListWith (<>) [(e.method, [T.splitOn "/" (classifyUrlPathWith learned e.urlPath)]) | e <- endpoints]
@@ -4140,7 +4140,7 @@ reviewResidualEndpointGroups pid = do
           take endpointGroupReviewBatch
             $ sortOn (\(_, _, n, _, _, _) -> negate n) [g | g@(gkey, mhash, _, _, _, _) <- keyed, maybe True (\r -> r.dueForReconfirm || r.membersHash /= mhash) (HM.lookup gkey seen)]
     unless (null fresh)
-      $ whenJustM (askGroupVerdicts pid "Endpoint group review: LLM call failed" (Drain.buildGroupReviewPrompt [(k, p, c) | (k, _, _, p, _, c) <- fresh])) \verdicts -> do
+      $ whenJustM (askGroupVerdicts pid "Endpoint group review: decision call failed" Decisions.PathSegments Decisions.Review [(k, p, c) | (k, _, _, p, _, c) <- fresh]) \verdicts -> do
         let rows = [(gkey, mhash, n, display v, sh) | (gkey, mhash, n, _, _, _) <- fresh, Just (v, sh) <- [HM.lookup gkey verdicts]]
         Endpoints.recordGroupReviews pid rows
         Log.logInfo
@@ -4338,12 +4338,14 @@ reportUnwrittenIdRules = do
       ("shapes", [AE.object ["shape" AE..= s.shape, "groups" AE..= s.groups, "endpoints" AE..= s.endpoints] | s <- shapes])
 
 
--- | Ask the small model for group verdicts, logging and failing closed on error.
-askGroupVerdicts :: Projects.ProjectId -> Text -> Text -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
-askGroupVerdicts pid failMsg prompt =
-  backgroundLLM pid prompt >>= \case
-    Left err -> Log.logAttention failMsg (pid, err) $> Nothing
-    Right txt -> pure $ Just $ HM.fromList [(k, (v, sh)) | (k, v, sh) <- Drain.parseGroupReview txt]
+-- | One decision request per (key, context, members) group. A group whose call fails is logged and
+-- left out, so it counts as unanswered; Nothing when every call failed.
+askGroupVerdicts :: Projects.ProjectId -> Text -> Decisions.GroupKind -> Decisions.GroupPass -> [(Text, Text, [Text])] -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
+askGroupVerdicts pid failMsg kind stage groups = do
+  ctx <- ask @Config.AuthContext
+  (failed, answered) <- partitionEithers <$> forConcurrently groups \(k, context, members) -> bimapF (k,) (k,) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupReview kind stage context members))
+  unless (null failed) $ Log.logAttention failMsg (pid, failed)
+  pure $ HM.fromList answered <$ guard (not (null answered) || null failed)
 
 
 data QuarantineSpec a = QuarantineSpec
@@ -4351,20 +4353,21 @@ data QuarantineSpec a = QuarantineSpec
   , step, prefix, restoredField :: Text
   , fetch :: Projects.ProjectId -> ATBackgroundCtx [a]
   , key :: a -> Text
-  , prompt :: [a] -> Text
+  , kind :: Decisions.GroupKind
+  , groups :: [a] -> [(Text, Text, [Text])]
   , revert :: Projects.ProjectId -> a -> ATBackgroundCtx Int64
   }
 
 
--- | Shared fail-closed quarantine re-check: challenge pending merges via LLM and
+-- | Shared fail-closed quarantine re-check: challenge pending merges with a decision model and
 -- revert only keys present in the asked batch that the model now refutes.
 recheckQuarantine :: QuarantineSpec a -> Projects.ProjectId -> ATBackgroundCtx ()
 recheckQuarantine spec pid = do
   ctx <- ask @Config.AuthContext
-  when (spec.enabled ctx.config && not (T.null ctx.config.openaiApiKey)) $ tryStep spec.step do
+  when (spec.enabled ctx.config && not (T.null ctx.config.typesafeApiKey)) $ tryStep spec.step do
     pending <- spec.fetch pid
     unless (null pending)
-      $ whenJustM (askGroupVerdicts pid (spec.prefix <> ": LLM call failed, merges stay quarantined") (spec.prompt pending)) \verdicts -> do
+      $ whenJustM (askGroupVerdicts pid (spec.prefix <> ": decision call failed, merges stay quarantined") spec.kind Decisions.Challenge (spec.groups pending)) \verdicts -> do
         let refuted = [item | item <- pending, maybe False ((/= Drain.Param) . fst) (HM.lookup (spec.key item) verdicts)]
         forM_ refuted \item -> do
           restored <- spec.revert pid item
@@ -4399,7 +4402,9 @@ recheckQuarantinedMerges =
       , prefix = "Quarantine re-check"
       , fetch = Endpoints.getQuarantinedMerges
       , key = (.groupKey)
-      , prompt = \pending -> Drain.buildMergeChallengePrompt [(m.groupKey, m.canonicalPath, ordNub (V.toList m.urlPaths)) | m <- pending]
+      , kind = Decisions.PathSegments
+      , -- The values the merge collapsed: each path's segments where the template has a parameter.
+        groups = \pending -> [(m.groupKey, m.canonicalPath, ordNub [seg | p <- V.toList m.urlPaths, (t, seg) <- zip (T.splitOn "/" m.canonicalPath) (T.splitOn "/" p), "{" `T.isPrefixOf` t]) | m <- pending]
       , revert = \pid m -> Endpoints.appliedCanonicalHashes pid m.groupKey >>= Endpoints.revertGroupApply pid m.groupKey
       , restoredField = "endpoints_restored"
       }
@@ -5859,10 +5864,10 @@ errorGroupEvidenceMet confirmations firstCount nowCount survivedRefute =
 reviewErrorGroups :: Projects.ProjectId -> ATBackgroundCtx ()
 reviewErrorGroups pid = do
   ctx <- ask @Config.AuthContext
-  if not ctx.config.enableErrorGroupReview || T.null ctx.config.openaiApiKey
+  if not ctx.config.enableErrorGroupReview || T.null ctx.config.typesafeApiKey
     -- Attention, not info: the embedding tier this replaces produced nothing for
     -- months behind a log line nobody's level was low enough to see.
-    then Log.logAttention "Error group review disabled or unconfigured, skipping" (pid, "no_api_key", T.null ctx.config.openaiApiKey)
+    then Log.logAttention "Error group review disabled or unconfigured, skipping" (pid, "no_api_key", T.null ctx.config.typesafeApiKey)
     else tryStep "errorGroupReview" do
       backfillErrorShapes pid
       cursor <- PatternMergeDB.getReviewCursor pid
@@ -5894,7 +5899,7 @@ reviewErrorGroups pid = do
                 -- happens only inside hashing. This is a vendor call, so the
                 -- substitution has to be made here, explicitly, before the text leaves.
                 pure (gkey, mhash, g, ordNub $ map EF.normalizeMessage $ Map.elems texts)
-              whenJustM (askGroupVerdicts pid "Error group review: LLM call failed" (Drain.buildErrorGroupReviewPrompt [(k, g.errorType, msgs) | (k, _, g, msgs) <- members])) \verdicts -> do
+              whenJustM (askGroupVerdicts pid "Error group review: decision call failed" Decisions.ErrorMessages Decisions.Review [(k, g.errorType, msgs) | (k, _, g, msgs) <- members]) \verdicts -> do
                 -- One pass, verdict and shape together — as the endpoint sibling does.
                 let rows =
                       [ (gkey, mhash, g.memberCount, display v, sh)
@@ -5920,7 +5925,7 @@ reviewErrorGroups pid = do
 refuteErrorGroups :: Projects.ProjectId -> [(Text, PatternMergeDB.ErrorShapeGroup, [Text])] -> ATBackgroundCtx ()
 refuteErrorGroups pid proposed =
   whenJustM
-    (askGroupVerdicts pid "Error merge refutation: LLM call failed, proposals stay ineligible" (Drain.buildErrorMergeChallengePrompt [(k, g.errorType, msgs) | (k, g, msgs) <- proposed]))
+    (askGroupVerdicts pid "Error merge refutation: decision call failed, proposals stay ineligible" Decisions.ErrorMessages Decisions.Challenge [(k, g.errorType, msgs) | (k, g, msgs) <- proposed])
     \verdicts -> do
       let asked = [k | (k, _, _) <- proposed]
           answered = [(k, v) | k <- asked, Just (v, _) <- [HM.lookup k verdicts]]
@@ -5981,7 +5986,8 @@ recheckQuarantinedErrorMerges =
       , prefix = "Error quarantine re-check"
       , fetch = PatternMergeDB.getQuarantinedErrorMerges
       , key = \(k, _, _, _) -> k
-      , prompt = \pending -> Drain.buildErrorMergeChallengePrompt [(k, et, ordNub $ map EF.normalizeMessage $ V.toList msgs) | (k, et, msgs, _) <- pending]
+      , kind = Decisions.ErrorMessages
+      , groups = \pending -> [(k, et, ordNub $ map EF.normalizeMessage $ V.toList msgs) | (k, et, msgs, _) <- pending]
       , revert = \pid (k, _, _, cids) -> PatternMergeDB.revertErrorGroupApply pid k cids
       , restoredField = "patterns_restored"
       }
