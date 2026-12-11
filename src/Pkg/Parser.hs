@@ -38,7 +38,6 @@ data QueryComponents = QueryComponents
   , extendSelect :: [Text] -- extend: appends to default columns
   , aggregations :: [Text] -- Summarize aggregations (separate from extended columns in select)
   , alertAggregations :: [Text] -- Primary alert expressions (no aliases), dropping post-summarize extend helpers
-  , chartHasHelperAggregates :: Bool -- Preserve one-series charts that use inlined aggregate helpers
   , finalColumns :: [Text]
   , finalSqlQuery :: Text
   , hasCountOver :: Bool -- True if finalSqlQuery includes count(*) OVER() as last column
@@ -212,7 +211,6 @@ applySectionToComponent sqlCfg qc = \case
           qc
             { aggregations = qc.aggregations <> map display aggs
             , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) primaryAggs
-            , chartHasHelperAggregates = qc.chartHasHelperAggregates || length primaryAggs < length aggs
             , percentilesInfo = extractPercentilesInfo [sec]
             , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
             , seriesBinned = all seriesBinnable aggs
@@ -557,24 +555,24 @@ sqlFromQueryComponents sqlCfg qc =
                   groupByPart = if null qc.groupByClause then bucketExpr else bucketExpr <> ", " <> groupCol
                in case qc.aggregations of
                     aggs@(_ : _ : _)
-                      | not qc.chartHasHelperAggregates ->
-                          -- Aggregate once, then emit one (bucket, series, value) per measure.
-                          -- Limit the grouped rows before expansion so a bucket/group cannot lose its last measure.
-                          let measures =
-                                [ (n, "measure_" <> show n, sqlStringLit label, expr)
+                      -- The alert list omits inlined helpers; those queries keep their legacy primary series.
+                      | length qc.alertAggregations == length aggs ->
+                          -- LIMIT counts buckets (or bucket/group pairs), not individual measures.
+                          -- Both SELECT-list unnests zip equal-length arrays on PostgreSQL and TimeFusion.
+                          let commaSep = T.intercalate ", "
+                              measures =
+                                [ ("measure_" <> show n, seriesPrefix <> sqlStringLit (fromMaybe ("value_" <> show n) alias), expr)
                                 | (n, agg) <- zip [1 :: Int ..] aggs
                                 , let (expr, alias) = splitTrailingAlias agg
-                                      label = fromMaybe ("value_" <> show n) alias
                                 ]
-                              cols = T.intercalate ", " [[fmt|{expr} AS {col}|] | (_, col, _, expr) <- measures]
-                              labels = T.intercalate ", " [[fmt|({n}, {label})|] | (n, _, label, _) <- measures]
-                              values = unwords [[fmt|WHEN {n} THEN {col}|] | (n, col, _, _) <- measures]
-                              series = if null qc.groupByClause then "measure_label" else "group_label || ' / ' || measure_label"
-                           in [fmt|SELECT chart_bucket, {series}, CASE measure_index {values} END
+                              cols = commaSep [[fmt|{expr} AS {col}|] | (col, _, expr) <- measures]
+                              labels = commaSep [label | (_, label, _) <- measures]
+                              values = commaSep [col | (col, _, _) <- measures]
+                              seriesPrefix = if null qc.groupByClause then "" else "group_label || ' / ' || "
+                           in [fmt|SELECT chart_bucket, unnest(ARRAY[{labels}]), unnest(ARRAY[{values}])
                               FROM (SELECT extract(epoch from {bucketExpr})::integer AS chart_bucket, {groupCol} AS group_label, {cols}
                                     FROM {dataTable} WHERE {dataWhere} GROUP BY {groupByPart} {havingClause}
                                     ORDER BY chart_bucket DESC {limitClause}) AS buckets
-                              CROSS JOIN (VALUES {labels}) AS measures(measure_index, measure_label)
                               ORDER BY chart_bucket DESC|]
                     aggs ->
                       let agg = fromMaybe "count(*)::float" (listToMaybe aggs)

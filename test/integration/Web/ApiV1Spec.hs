@@ -569,11 +569,10 @@ spec = describe "API v1" do
             response <- request app H.methodGet ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey] ""
             status response `shouldBe` 200
             either fail pure $ AE.eitherDecode @MetricsData (WT.simpleBody response)
-          check :: MetricsData -> IO ()
-          check md = do
-            md.error `shouldBe` Nothing
-            md.headers `shouldBe` V.fromList ["timestamp", "calls", "errors"]
-            V.toList (V.map (V.toList . V.drop 1) md.dataset) `shouldBe` [[Just 2, Just 1], [Just 1, Just 0]]
+          chart :: Text -> MetricsData -> (Text, Maybe Text, [Text], [[Maybe Double]])
+          chart label md = (label, md.error, V.toList md.headers, V.toList $ V.map (V.toList . V.drop 1) md.dataset)
+          check label md =
+            chart label md `shouldBe` (label, Nothing, ["timestamp", "calls", "errors"], [[Just 2, Just 1], [Just 1, Just 0]])
           host = "provider.example" :: Text
           client = PT.Span'SPAN_KIND_CLIENT
           server = PT.Span'SPAN_KIND_SERVER
@@ -583,19 +582,24 @@ spec = describe "API v1" do
         traceIdText <- UUID.toText <$> UUIDV4.nextRandom
         spanIdText <- UUID.toText <$> UUIDV4.nextRandom
         ingestSpanReq tr $ withSpanKind kind $ withSpanStatus code $ mkSpanRequest traceIdText spanIdText Nothing "provider request" [] Nothing [mkAttr "server.address" provider] (mkResource apiKey []) (addUTCTime (negate before) frozenTime)
-      check =<< rest binned []
+      check "REST binned" =<< rest binned []
+      check "REST float and integer" =<< rest (query <> " | summarize calls=count(), errors=toint(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
       grouped <- rest ("kind == \"client\" and attributes.server.address in (\"provider.example\", \"other.example\")" <> summarize <> ", attributes.server.address") []
-      grouped.error `shouldBe` Nothing
-      V.toList grouped.headers `shouldBe` ["timestamp", "other.example / calls", "other.example / errors", "provider.example / calls", "provider.example / errors"]
-      V.toList (V.map (V.toList . V.drop 1) grouped.dataset) `shouldBe` [[Nothing, Nothing, Just 2, Just 1], [Just 1, Just 1, Just 1, Just 0]]
+      chart "REST grouped" grouped
+        `shouldBe` ("REST grouped", Nothing, ["timestamp", "other.example / calls", "other.example / errors", "provider.example / calls", "provider.example / errors"], [[Nothing, Nothing, Just 2, Just 1], [Just 1, Just 1, Just 1, Just 0]])
+      absentGroup <- rest (binned <> ", attributes.server.port | take 1") []
+      chart "REST missing group and take" absentGroup
+        `shouldBe` ("REST missing group and take", Nothing, ["timestamp", "null / calls", "null / errors"], [[Just 1, Just 0]])
+      invalid <- rest (query <> " | summarize calls=count(), label=tostring(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
+      invalid.error `shouldBe` Just "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
       metric <- rest scalar [("data_type", "json")]
-      (metric.error, metric.dataJSON) `shouldBe` (Nothing, V.singleton $ V.singleton $ AE.Number 3)
+      ("REST scalar JSON" :: Text, metric.error, metric.dataJSON) `shouldBe` ("REST scalar JSON", Nothing, V.singleton $ V.singleton $ AE.Number 3)
       response <- request app H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
       status response `shouldBe` 200
       envelope <- either fail pure $ AE.eitherDecode @AE.Value (WT.simpleBody response)
       envelope ^? key "result" . key "isError" `shouldBe` Just (AE.Bool False)
       case envelope ^? key "result" . key "structuredContent" of
-        Just result -> either fail check $ AET.parseEither AE.parseJSON result
+        Just result -> either fail (check "MCP binned") $ AET.parseEither AE.parseJSON result
         Nothing -> expectationFailure "MCP did not return a structured metrics result"
 
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do

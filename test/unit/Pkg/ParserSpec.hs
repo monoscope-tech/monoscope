@@ -17,7 +17,7 @@ import Pkg.Parser (
   parseQueryToAST,
   parseQueryToComponents,
  )
-import Pkg.Parser.Expr (errorFlagSql)
+import Pkg.Parser.Expr (errorFlagSql, sqlStringLit)
 import Pkg.Parser.Stats (Sources (..))
 import Relude
 import System.Directory (doesFileExist)
@@ -132,6 +132,14 @@ spec = do
           sql = fromMaybe "" c.finalSummarizeQuery
       sql `shouldSatisfy` T.isInfixOf "COALESCE((name)::text, 'null')"
       sql `shouldSatisfy` T.isInfixOf "::text"
+
+    it "quotes apostrophes in SQL values but does not accept them in aggregation identifiers" do
+      sqlStringLit "O'Neil" `shouldBe` "'O''Neil'"
+      parseQueryToAST "| summarize O'Neil=count() by bin_auto(timestamp)" `shouldSatisfy` isLeft
+
+    it "rejects a second summarize after a derived measure rather than compiling extra helpers" do
+      let kql = "summarize hits=count(), total=sum(duration) by bin(timestamp, 1m) | extend ratio=100.0 * hits / total | summarize extra=count() by bin(timestamp, 1m)"
+      parseQueryToAST kql `shouldSatisfy` either (T.isInfixOf "A query can have only one summarize") (const False)
 
     it "keeps non-time groups in binned table results" do
       let (query, components) = fromRight' $ parseQueryToComponents (defSqlQueryCfg defPid fixedUTCTime Nothing Nothing) "| summarize count() by bin_auto(timestamp), level"
