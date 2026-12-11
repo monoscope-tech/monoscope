@@ -38,7 +38,7 @@ data QueryComponents = QueryComponents
   , extendSelect :: [Text] -- extend: appends to default columns
   , aggregations :: [Text] -- Summarize aggregations (separate from extended columns in select)
   , alertAggregations :: [Text] -- Primary alert expressions (no aliases), dropping post-summarize extend helpers
-  , chartAggregations :: [Text] -- 'chartMeasures': the series a binned chart plots
+  , chartAggregations :: [Text] -- Series a binned chart plots: 'primaryAlertAggs' with aliases
   , finalColumns :: [Text]
   , finalSqlQuery :: Text
   , hasCountOver :: Bool -- True if finalSqlQuery includes count(*) OVER() as last column
@@ -211,7 +211,7 @@ applySectionToComponent sqlCfg qc = \case
       qc
         { aggregations = qc.aggregations <> map display aggs
         , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) (primaryAlertAggs aggs)
-        , chartAggregations = qc.chartAggregations <> map display (chartMeasures aggs)
+        , chartAggregations = qc.chartAggregations <> map display (primaryAlertAggs aggs)
         , percentilesInfo = extractPercentilesInfo [sec]
         , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
         , seriesBinned = all seriesBinnable aggs

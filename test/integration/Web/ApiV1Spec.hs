@@ -589,6 +589,8 @@ spec = describe "API v1" do
       absentGroup <- rest (binned <> ", attributes.server.port | take 1") []
       chart "REST missing group and take" absentGroup
         `shouldBe` ("REST missing group and take", Nothing, ["timestamp", "null / calls", "null / errors"], [[Just 1, Just 0]])
+      derived <- rest (binned <> " | extend ok=calls - errors, error_pct=100.0 * errors / calls") []
+      chart "REST derived measures" derived `shouldBe` ("REST derived measures", Nothing, ["timestamp", "error_pct", "ok"], [[Just 50, Just 1], [Just 0, Just 1]])
       invalid <- rest (query <> " | summarize calls=count(), label=tostring(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
       invalid.error `shouldBe` Just "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
       metric <- rest scalar [("data_type", "json")]

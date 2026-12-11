@@ -69,7 +69,6 @@ module Pkg.Parser.Stats (
   seriesBinsSQL,
   seriesBinnable,
   primaryAlertAggs,
-  chartMeasures,
   aggForAlert,
 ) where
 
@@ -270,15 +269,6 @@ primaryAlertAggs aggs = case filter (\a -> aggToSqlNoAlias a `S.notMember` helpe
       SAgg a -> a : inlinedSubAggs a
       SArith l _ r -> go l <> go r
       SVal _ -> []
-
-
--- | The series a binned chart plots: every measure, or only the derived one
--- (listed first) when helpers were inlined into an @extend@.
---
--- >>> [map aggName (chartMeasures aggs) | Right secs <- parseQueryToAST <$> ["summarize a = count(), b = sum(duration) by bin_auto(timestamp)", "metrics | summarize hits = count(), total = sum(value) | extend pct = 100.0 * hits / total"], SummarizeCommand aggs _ <- secs]
--- [["a","b"],["pct"]]
-chartMeasures :: [AggFunction] -> [AggFunction]
-chartMeasures aggs = bool (take 1 aggs) aggs (primaryAlertAggs aggs == aggs)
 
 
 data AggFunction

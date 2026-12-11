@@ -51,7 +51,7 @@ import Pkg.DeriveUtils (DB, pgSpan)
 import Pkg.Metrics qualified as Metrics
 import Pkg.Parser (BinDensity, QueryComponents (finalColumns, finalSummarizeQuery, whereClause), RangeEnd (..), ResultShape (..), SqlQueryCfg (..), TemplateLang (..), analysisShapes, applyScopedQuery, buildDateRange, defSqlQueryCfg, fillQueryTemplate, listToColNames, mkScopedQuery, pSource, queryASTToComponents, resultShape, scopedWhere, variablePresets, variablePresetsKQL)
 import Pkg.Parser.Expr (Subject (..))
-import Pkg.Parser.Stats (AggFunction (..), BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), chartMeasures, parseQueryDiagnosed, queryErrorText, rowFiltersOnly)
+import Pkg.Parser.Stats (AggFunction (..), BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), parseQueryDiagnosed, primaryAlertAggs, queryErrorText, rowFiltersOnly)
 import Pkg.QueryCache qualified as QC
 import Relude hiding (Sum)
 import Servant qualified
@@ -270,7 +270,7 @@ validateNumericChart :: DataType -> [Section] -> Either Text [Section]
 validateNumericChart requested ast
   | decoderFor requested ast == DTMetric
   , resultShape ast == TimeSeries
-  , any returnsText (chartMeasures $ concat [metrics | SummarizeCommand metrics _ <- ast]) =
+  , any returnsText (primaryAlertAggs $ concat [metrics | SummarizeCommand metrics _ <- ast]) =
       Left "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
   | otherwise = Right ast
   where
