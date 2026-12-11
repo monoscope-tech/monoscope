@@ -1076,7 +1076,8 @@ routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
   Right (Right (writeAcks, [])) -> pure $ AckReady writeAcks
   Right (Right (writeAcks, poison)) -> do
     let firstReason = maybe "" (\(_, _, r) -> r) (listToMaybe poison)
-    LogBase.logAttention "routeBatchOutcome: poison messages → DLQ"
+    -- Dead keys alone are expected traffic (see processList); any other poison needs a look.
+    (if all (\(_, _, r) -> Telemetry.deadIdentityReason `T.isPrefixOf` r) poison then LogBase.logInfo else LogBase.logAttention) "routeBatchOutcome: poison messages → DLQ"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "poison_count" AE..= length poison, "write_acks" AE..= length writeAcks]
     dlqThen poison (attrs <> one ("monoscope-poison-reason", firstReason)) (writeAcks <> [ackId | (ackId, _, _) <- poison])
   Right (Left wf) -> do

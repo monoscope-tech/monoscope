@@ -1010,8 +1010,8 @@ spec = do
         >>= ( `shouldBe`
                 ( []
                 ,
-                  [ ("ack-unknown-key", Telemetry.deadIdentityReason <> ": no-such-project-key-2026-07-27")
-                  , ("ack-revoked-key", Telemetry.deadIdentityReason <> ": " <> revoked)
+                  [ ("ack-unknown-key", Telemetry.deadIdentityReason <> ": no-such-…")
+                  , ("ack-revoked-key", Telemetry.deadIdentityReason <> ": " <> T.take 8 revoked <> "…")
                   , ("ack-cached-miss", "unresolved project: payload carried telemetry but did not resolve or convert")
                   ]
                 )
@@ -1021,6 +1021,13 @@ spec = do
       tfReplayBefore <- countDemoSpans tr "ack-tf-replay"
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
+
+    -- deadKeyFlood_notAttention (2026-12-10): one sender's never-issued key raised two attention
+    -- logs per retry pass (~2/s, the top open issue) and carried the whole key in every reason.
+    it "deadKeyFlood_notAttention" \tr -> do
+      (poison, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ OtlpServer.processList [validLogMsg "no-such-project-key-2026-12-10" "ack-dead-only"] logsAttrs
+      (map (\(a, _, r) -> (a, r)) . snd <$> rightToMaybe poison) `shouldBe` Just [("ack-dead-only", Telemetry.deadIdentityReason <> ": no-such-…")]
+      map (\n -> length (logsNamed n logs)) ["processList: unresolved or zero-row payload — routing to DLQ instead of acking", "processList: dead api key payload routed to the DLQ"] `shouldBe` [0, 1]
 
     -- kafka_oneUnresolvedKeyParksCobatchedTenantRecords: the public collector batches every sender into one
     -- Kafka record, so a junk or read-only key beside a valid one withheld and parked the valid tenant's rows.
