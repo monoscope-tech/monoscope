@@ -3525,7 +3525,7 @@ acknowledgeProbes pid candidates = do
     Left err -> mempty <$ unless (T.null ctx.config.typesafeApiKey) (Log.logAttention "Scanner check failed; new endpoints are announced unchecked" (pid, err))
     Right answers -> do
       now <- Time.currentTime
-      let scanIds = V.fromList [iid | (iid, _) <- candidates, (Decisions.settle <$> Map.lookup iid.toText (Decisions.nouls answers)) == Just Decisions.Yes]
+      let scanIds = V.fromList [iid | (iid, _) <- candidates, Decisions.settledAt answers iid.toText == Just Decisions.Yes]
       acked :: V.Vector Issues.IssueId <-
         Hasql.interp
           [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}

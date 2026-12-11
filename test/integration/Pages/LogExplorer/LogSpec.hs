@@ -597,13 +597,7 @@ spec = do
       seedSummary tr testPid
       prompts <- newIORef []
       -- The request names POST, which the facet lists after GET; the decision moves it to the front.
-      let namesPost d =
-            pure
-              $ d.questions
-              <&> \case
-                ELLM.Noul i _ -> ELLM.AnswerNoul $ bool 0.1 0.9 ("attributes.http.request.method" `T.isInfixOf` i)
-                ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.mapWithKey (\k _ -> bool 0.1 0.9 (k == "POST")) options
-                ELLM.Score{} -> ELLM.AnswerScore mempty
+      let namesPost = pure . answering (bool 0.1 0.9 . T.isInfixOf "attributes.http.request.method") (== "POST")
           model = interpose @ELLM.LLM \_ -> \case
             ELLM.CallAgenticChat history _ _ -> modifyIORef prompts (foldMap Chat.content history :) $> Right (ELLM.unmetered $ Chat.Message Chat.Assistant "{\"query\":\"attributes.http.request.method == \\\"POST\\\"\"}" Chat.defaultMessageData)
             request -> send @ELLM.LLM $ coerce request

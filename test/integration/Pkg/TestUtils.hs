@@ -143,6 +143,7 @@ module Pkg.TestUtils (
   -- MinIO test helpers
   requireMinio,
   deciding,
+  answering,
   answeringAll,
   slackPayloadViolations,
 )
@@ -776,13 +777,18 @@ deciding reply =
       request -> send @ELLM.LLM $ coerce request
 
 
--- | Every Noul at @p@; every Choice and Score on its first option.
-answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
-answeringAll p d =
+-- | Each Noul at @yes@ of its instructions; each Choice on the first option @pick@ accepts, else its first;
+-- each Score on its lowest level.
+answering :: (Text -> Double) -> (Text -> Bool) -> ELLM.Decision -> Map Text ELLM.Answer
+answering yes pick d =
   d.questions <&> \case
-    ELLM.Noul{} -> ELLM.AnswerNoul p
-    ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.fromList $ take 1 [(k, 1) | k <- Map.keys options]
+    ELLM.Noul i _ -> ELLM.AnswerNoul (yes i)
+    ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.fromList $ take 1 $ map (,1) $ filter pick (Map.keys options) <> Map.keys options
     ELLM.Score{} -> ELLM.AnswerScore $ Map.singleton "0" 1
+
+
+answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
+answeringAll p = answering (const p) (const True)
 
 
 runTestBg :: UTCTime -> TestResources -> ATBackgroundCtx a -> IO a

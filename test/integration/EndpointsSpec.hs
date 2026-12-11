@@ -114,13 +114,7 @@ spec = around withTestResources do
     pid <- createTestProject tr "group-review"
     insertEndpoints tr [endpoint pid "GET" host ("/v1/files/" <> f) | f <- ["k9f2", "q7x1", "z3m8"]]
     asked <- newIORef []
-    let opaque d =
-          modifyIORef asked (d :)
-            $> ( d.questions <&> \case
-                   ELLM.Noul{} -> ELLM.AnswerNoul 0.1
-                   ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.mapWithKey (\k _ -> bool 0 1 (k == "token")) options
-                   ELLM.Score{} -> ELLM.AnswerScore mempty
-               )
+    let opaque d = modifyIORef asked (d :) $> answering (const 0.1) (== "token") d
     runTestBg frozenTime tr $ deciding opaque $ BackgroundJobs.reviewResidualEndpointGroups pid
     (map (length . (.questions)) <$> readIORef asked) `shouldReturn` [4]
     dbQuery @_ @(Text, Text) tr [sql| SELECT verdict, shape FROM apis.endpoint_group_reviews WHERE project_id = ? |] (Only pid) `shouldReturn` [("param", "token")]
@@ -129,7 +123,7 @@ spec = around withTestResources do
     pid <- createTestProject tr "scanned"
     let paths = ["/.env", "/v1/orders"]
         hashOf = Endpoints.hashEndpoint pid.toText host "GET"
-        probe d = pure $ d.questions <&> \q -> ELLM.AnswerNoul $ bool 0.1 0.95 ("/.env" `T.isInfixOf` q.instructions)
+        probe = pure . answering (bool 0.1 0.95 . T.isInfixOf "/.env") (const True)
     insertEndpoints tr [endpoint pid "GET" host p | p <- paths]
     for_ paths \p -> dbExec tr [sql| INSERT INTO apis.issues (project_id, issue_type, endpoint_hash, target_hash, title) VALUES (?, 'api_change', ?, ?, 'test issue') |] (pid, hashOf p, hashOf p)
     runTestBg frozenTime tr $ deciding probe $ BackgroundJobs.notifyDiscoveredEndpoints pid

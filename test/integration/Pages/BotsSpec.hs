@@ -1940,13 +1940,7 @@ spec = around withTestResources do
       void $ seedIssue tr (issueSeed Issues.RuntimeException "Checkout NullPointerException"){service = Just "checkout", environment = Just "production"}
       systems <- newIORef []
       let config = tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"}
-          ask' refers d =
-            pure
-              $ d.questions
-              <&> \case
-                ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.mapWithKey (\k _ -> bool 0 1 (k == "Checkout NullPointerException")) options
-                _ -> ELLM.AnswerNoul refers
-          run refers = runTestBg frozenTime tr $ agent (\h _ -> modifyIORef systems (foldMap Chat.content h :) $> said "{\"explanation\":\"Looked.\"}") $ deciding (ask' refers) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) config AI.ServiceAccess testPid "why is checkout throwing?" (pure Nothing)
+          run refers = runTestBg frozenTime tr $ agent (\h _ -> modifyIORef systems (foldMap Chat.content h :) $> said "{\"explanation\":\"Looked.\"}") $ deciding (pure . answering (const refers) (== "Checkout NullPointerException")) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) config AI.ServiceAccess testPid "why is checkout throwing?" (pure Nothing)
       -- Only a settled reference swaps in the issue's context; an unsettled one keeps the general prompt.
       for_ [(0.5, False), (0.9, True)] \(refers, grounded) -> do
         writeIORef systems []

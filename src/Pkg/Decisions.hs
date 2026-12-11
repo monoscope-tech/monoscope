@@ -4,6 +4,7 @@
 module Pkg.Decisions (
   Settled (..),
   settle,
+  settledAt,
   Judge,
   decide,
   decideUnmetered,
@@ -77,8 +78,7 @@ type Judge es = AE.Value -> Map Text ELLM.Question -> Eff es (Either Text (Map T
 -- | One request against the project's AI allowance. Output tokens are free.
 decide :: (DB es, ELLM.LLM :> es, Time :> es) => Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Judge es
 decide config pid source facts questions
-  | null questions = pure $ Right mempty
-  | T.null config.typesafeApiKey = pure $ Left notConfigured
+  | null questions || T.null config.typesafeApiKey = fmap (.content) <$> decideUnmetered config facts questions
   | otherwise =
       maybe (Left "This project has used today's AI allowance.") (fmap (.content))
         <$> Projects.meteredAI pid config.typesafeModel source estimate priced (decideUnmetered config facts questions)
@@ -91,19 +91,19 @@ decide config pid source facts questions
 -- or a reply missing an answer, is an error: never a "no".
 decideUnmetered :: ELLM.LLM :> es => Config.EnvConfig -> AE.Value -> Map Text ELLM.Question -> Eff es (Either Text (ELLM.Reply (Map Text ELLM.Answer)))
 decideUnmetered config facts questions
-  | T.null config.typesafeApiKey = pure $ Left notConfigured
+  | T.null config.typesafeApiKey = pure $ Left "TypeSafe is not configured (TYPESAFE_API_KEY)"
   | null questions = pure $ Right $ ELLM.unmetered mempty
   | otherwise = (>>= complete) <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions)
   where
     complete reply = bool (Left "Decision reply is missing answers") (Right reply) (Map.keysSet reply.content == Map.keysSet questions)
 
 
-notConfigured :: Text
-notConfigured = "TypeSafe is not configured (TYPESAFE_API_KEY)"
-
-
 nouls :: Map Text ELLM.Answer -> Map Text Double
 nouls = Map.mapMaybe \case ELLM.AnswerNoul p -> Just p; _ -> Nothing
+
+
+settledAt :: Map Text ELLM.Answer -> Text -> Maybe Settled
+settledAt answers k = settle <$> Map.lookup k (nouls answers)
 
 
 -- | The most probable option of a Choice, or level of a Score.
@@ -290,11 +290,9 @@ issueJudgement :: Map Text ELLM.Answer -> IssueJudgement
 issueJudgement answers =
   IssueJudgement
     { complexity = fromMaybe "medium" $ (Map.lookup "complexity" answers >>= topOption) >>= \l -> ["low", "medium", "high"] !!? fromMaybe 1 (readMaybe (toString l))
-    , critical = (\p -> settle p /= No && any (\k -> (settle <$> Map.lookup k ps) == Just Yes) ["auth", "core_flow", "users_affected"]) <$> Map.lookup "production" ps
+    , critical = (\p -> p /= No && any ((== Just Yes) . settledAt answers) ["auth", "core_flow", "users_affected"]) <$> settledAt answers "production"
     , category = Map.lookup "category" answers >>= topOption
     }
-  where
-    ps = nouls answers
 
 
 -- | What a proof setup must do, and must not, each asked alone. 'setupRejection' names the failure.
@@ -315,7 +313,7 @@ setupQuestions =
 -- >>> map (setupRejection . a) [[0.9, 0.9, 0.1, 0.1, 0.1], [0.5, 0.9, 0.5, 0.1, 0.1], [0.9, 0.9, 0.8, 0.1, 0.1], [0.1, 0.9, 0.1, 0.1, 0.9]]
 -- [Nothing,Nothing,Just "It serves a benchmark, demo, storybook or test-harness page instead of the app.",Just "It does not build the checked-out revision before starting the app."]
 setupRejection :: Map Text ELLM.Answer -> Maybe Text
-setupRejection answers = viaNonEmpty head [reason | (k, failing, reason) <- checks, (settle <$> Map.lookup k (nouls answers)) == Just failing]
+setupRejection answers = viaNonEmpty head [reason | (k, failing, reason) <- checks, settledAt answers k == Just failing]
   where
     checks =
       [ ("builds_revision", No, "It does not build the checked-out revision before starting the app.")
@@ -347,7 +345,7 @@ issueReferenceQuestions titles =
 -- >>> referencedIssue $ Map.fromList [("refers", ELLM.AnswerNoul 0.5), ("issue", ELLM.AnswerChoice $ Map.fromList [("Checkout NPE", 0.8)])]
 -- Nothing
 referencedIssue :: Map Text ELLM.Answer -> Maybe Text
-referencedIssue answers = guard ((settle <$> Map.lookup "refers" (nouls answers)) == Just Yes) *> (Map.lookup "issue" answers >>= topOption)
+referencedIssue answers = guard (settledAt answers "refers" == Just Yes) *> (Map.lookup "issue" answers >>= topOption)
 
 
 -- | Per facet field: does the request name one of its values, and which. Option names are the values.

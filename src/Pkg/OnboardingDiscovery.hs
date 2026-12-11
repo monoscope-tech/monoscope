@@ -19,7 +19,6 @@ import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum)
 import Data.Effectful.LLM qualified as LLM
-import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Effectful (Eff, IOE, (:>))
 import GHC.Clock (getMonotonicTime)
@@ -203,8 +202,7 @@ discoverEndpoints config manager normalizedUrl = do
   let reachable = filter (isJust . (.status)) probes
       described p = "URL: " <> p.url <> "\nStatus: " <> maybe "" show p.status <> "\nContent-Type: " <> p.contentType <> "\nBody: " <> p.bodySnippet
   answers <- Decisions.decideUnmetered config (AE.String "HTTP probe results for a service being set up for uptime monitoring.") (Decisions.healthQuestions [(p.url, described p) | p <- reachable])
-  let health = either (const Nothing) (Just . Decisions.nouls . (.content)) answers
-      isHealth p = maybe (healthPath p) ((== Just Decisions.Yes) . fmap Decisions.settle . Map.lookup p.url) health
+  let isHealth p = maybe (healthPath p) (\r -> Decisions.settledAt r.content p.url == Just Decisions.Yes) (rightToMaybe answers)
   pure (probes, rankEndpoints isHealth normalizedUrl reachable)
 
 
