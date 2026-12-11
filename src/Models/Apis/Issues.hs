@@ -76,6 +76,7 @@ module Models.Apis.Issues (
   AckSet (..),
   ackUntil,
   indefiniteUntil,
+  systemAcknowledge,
   isSilenced,
   setAckState,
   ackCascade,
@@ -1217,6 +1218,16 @@ data AckWindow = AckIndefinite | AckFor Int
 -- Haskell decoding).
 indefiniteUntil :: UTCTime
 indefiniteUntil = UTCTime (ModifiedJulianDay 100000) 0
+
+
+-- | Acknowledge open issues as the system, indefinitely; returns the ones this call acknowledged.
+systemAcknowledge :: DB es => UTCTime -> V.Vector IssueId -> Eff es (V.Vector IssueId)
+systemAcknowledge now ids
+  | V.null ids = pure mempty
+  | otherwise =
+      Hasql.interp
+        [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{indefiniteUntil}
+           WHERE id = ANY(#{ids}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
 
 
 -- | End instant of an acknowledgement window opened at @now@.

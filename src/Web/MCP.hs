@@ -201,11 +201,9 @@ allTools spec nlSearch =
                   $issueJson
                   </issue>
                   |]
-          -- Pricing mirrors Pkg.AI.pricedUsage, inlined to avoid the Pkg.AI -> Web.MCP import cycle.
           let cfg = authCtx.config
               estTokens t = (T.length t + 3) `div` 4
-              cost tokens rate = (tokens * aiPriceMicrousd rate + 999_999) `div` 1_000_000
-              priced analysis = ProjectsM.AIUsageTotals (estTokens prompt) (estTokens analysis) (cost (estTokens prompt) cfg.aiInputMicrousdPerMillionTokens + cost (estTokens analysis) cfg.aiOutputMicrousdPerMillionTokens)
+              priced analysis = ProjectsM.pricedTokens (aiPriceMicrousd cfg.aiInputMicrousdPerMillionTokens) (aiPriceMicrousd cfg.aiOutputMicrousdPerMillionTokens) (estTokens prompt) (estTokens analysis)
           ProjectsM.meteredAI pid cfg.openaiModel ProjectsM.UsageMcp (estTokens prompt) priced (ELLM.callLLM cfg.openaiModel prompt cfg.openaiApiKey) <&> \case
             Nothing -> toolError "LLM call failed: this project has used today's AI allowance"
             Just (Left err) -> toolError ("LLM call failed: " <> err)

@@ -1512,8 +1512,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
                 DurableRun context -> case context.source of
                   (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
                   (Issues.InteractiveRun{}; Issues.ConversationRun{}; Issues.FixRun{}) -> interactive
-              estimate = estimatedTokens (step.history, request)
-              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (estimatedTokens message) (round . (.output)) tokens)
+              estimate = Projects.estimatedTokens (step.history, request)
+              usage (ELLM.Reply message tokens) = pricedUsage config.sourceConfig (maybe estimate (round . (.input)) tokens) (maybe (Projects.estimatedTokens message) (round . (.output)) tokens)
           response <- Projects.meteredAI config.projectId (show request.model) source estimate usage $ ELLM.callAgenticChat step.history request apiKey
           void $ requireConfigAccess config
           case response of
@@ -1661,26 +1661,15 @@ callRoutineLLM config model context task = do
 -- | 'Projects.meteredAI' for one prompt, priced by @config@ (unpriced without one); a spent allowance is a 'Left'.
 meteredLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Maybe Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Text -> Text -> Text -> Eff es (Either Text Text)
 meteredLLM config pid source model apiKey prompt =
-  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . estimatedTokens) (ELLM.callLLM model prompt apiKey)
+  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . Projects.estimatedTokens) (ELLM.callLLM model prompt apiKey)
   where
-    estimate = estimatedTokens prompt
-
-
-estimatedTokens :: AE.ToJSON a => a -> Int
-estimatedTokens = ceiling . (/ 4) . fromIntegral . BSL.length . AE.encode
+    estimate = Projects.estimatedTokens prompt
 
 
 pricedUsage :: Maybe Config.EnvConfig -> Int -> Int -> Projects.AIUsageTotals
-pricedUsage config inputTokens outputTokens =
-  Projects.AIUsageTotals
-    { inputTokens
-    , outputTokens
-    , costMicrousd = priced inputTokens (.aiInputMicrousdPerMillionTokens) + priced outputTokens (.aiOutputMicrousdPerMillionTokens)
-    }
+pricedUsage config = Projects.pricedTokens (rate (.aiInputMicrousdPerMillionTokens)) (rate (.aiOutputMicrousdPerMillionTokens))
   where
-    priced tokens rate = fromInteger $ maybe 0 (min (toInteger $ maxBound @Int) . charge) config
-      where
-        charge cfg = (toInteger tokens * toInteger (Config.aiPriceMicrousd $ rate cfg) + 999_999) `div` 1_000_000
+    rate f = maybe 0 (Config.aiPriceMicrousd . f) config
 
 
 data OperationPolicy = OperationPolicy

@@ -3580,17 +3580,11 @@ sendNewEndpointAlerts pid alertHash candidates = do
     -- are asked, and every one of them is then sent or acknowledged, so each is judged once.
     acknowledgeProbes families = do
       ctx <- ask @Config.AuthContext
-      let keyed = zip (map show [0 :: Int ..]) families
+      let keyed = Decisions.indexed "family_" families
       answers <- Decisions.decide ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.probeQuestions [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- keyed]) >>= Decisions.orElse "Scanner check failed; new endpoints are announced unchecked" mempty
       now <- Time.currentTime
       let scanIds = V.fromList $ concat [iids | (k, (iids, _)) <- keyed, Decisions.settledAt answers k == Just Decisions.Yes]
-      acked :: V.Vector Issues.IssueId <-
-        if V.null scanIds
-          then pure mempty
-          else
-            Hasql.interp
-              [HI.sql| UPDATE apis.issues SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
-                 WHERE id = ANY(#{scanIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL RETURNING id |]
+      acked <- Issues.systemAcknowledge now scanIds
       forM_ acked \iid -> Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing $ Just $ AE.object ["reason" AE..= ("scanner_probe" :: Text)]
       unless (V.null acked) $ Log.logInfo "Acknowledged new endpoints a decision model judged scanner probes" ("project_id", pid.toText, "acked", V.length acked)
       pure $ HashSet.fromList $ V.toList acked
@@ -3735,12 +3729,7 @@ autoAckProvenEndpoints pid = do
             then pure 0
             else do
               let provenIds = V.fromList [iid | (iid, _, _) <- proven]
-              ackedIds :: V.Vector Issues.IssueId <-
-                Hasql.interp
-                  [HI.sql| UPDATE apis.issues
-                     SET acknowledged_at = #{now}, acknowledged_by = NULL, acknowledged_until = #{Issues.indefiniteUntil}
-                     WHERE id = ANY(#{provenIds}::uuid[]) AND acknowledged_at IS NULL AND archived_at IS NULL
-                     RETURNING id |]
+              ackedIds <- Issues.systemAcknowledge now provenIds
               let ackedSet = HashSet.fromList $ V.toList ackedIds
               forM_ (filter (\(iid, _, _) -> HashSet.member iid ackedSet) proven) \(iid, total, hrs) ->
                 Issues.logIssueActivity pid iid Issues.IEAcknowledged Nothing
@@ -3954,7 +3943,7 @@ embedAndMergeLogPatterns pid ctx =
 judgePairs :: Projects.ProjectId -> Text -> Decisions.PatternKind -> [(Text, Text)] -> ATBackgroundCtx [Int]
 judgePairs pid label kind pairs = do
   ctx <- ask @Config.AuthContext
-  fmap concat $ forM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
+  flip foldMapM (zip [0, 50 ..] (chunksOf 50 pairs)) \(offset, chunk) ->
     map (+ offset) . Decisions.mergedPairs <$> (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.pairQuestions kind chunk) >>= Decisions.orElse ("Pattern merge judge failed for " <> label <> " patterns") mempty)
 
 
@@ -4348,7 +4337,7 @@ reportUnwrittenIdRules = do
 askGroupVerdicts :: Projects.ProjectId -> Text -> Decisions.GroupKind -> Decisions.GroupPass -> [(Text, Text, [Text])] -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
 askGroupVerdicts pid failMsg kind stage groups = do
   ctx <- ask @Config.AuthContext
-  (failed, answered) <- partitionEithers <$> forM groups \(k, context, members) -> bimapF (k,) ((k,) . Decisions.groupVerdict kind stage) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupRequest kind stage context members))
+  (failed, answered) <- partitionEithers <$> forConcurrently groups \(k, context, members) -> bimapF (k,) ((k,) . Decisions.groupVerdict kind stage) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupRequest kind stage context members))
   unless (null failed) $ Log.logAttention failMsg (pid, failed)
   pure $ HM.fromList answered <$ guard (not (null answered) || null failed)
 

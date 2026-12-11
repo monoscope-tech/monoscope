@@ -10,6 +10,7 @@ module Pkg.Decisions (
   orElse,
   decide,
   nouls,
+  indexed,
   topOption,
 
   -- * Pattern deduplication
@@ -44,7 +45,6 @@ module Pkg.Decisions (
 ) where
 
 import Data.Aeson qualified as AE
-import Data.ByteString.Lazy qualified as BSL
 import Data.Effectful.LLM qualified as ELLM
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -103,8 +103,8 @@ decide config pid source facts questions
       maybe (Left AllowanceSpent) (fmap (.content))
         <$> Projects.meteredAI pid config.typesafeModel source estimate priced (decideUnmetered config facts questions)
   where
-    estimate = fromIntegral (BSL.length (AE.encode (facts, questions)) + 3) `div` 4
-    priced reply = let input = maybe estimate (round . (.input)) reply.usage in Projects.AIUsageTotals input (maybe 0 (round . (.output)) reply.usage) ((input * Config.aiPriceMicrousd config.decisionInputMicrousdPerMillionTokens + 999_999) `div` 1_000_000)
+    estimate = Projects.estimatedTokens (facts, questions)
+    priced reply = Projects.pricedTokens (Config.aiPriceMicrousd config.decisionInputMicrousdPerMillionTokens) 0 (maybe estimate (round . (.input)) reply.usage) (maybe 0 (round . (.output)) reply.usage)
 
 
 -- | An unset key, or a reply missing an answer, is an error: never a "no".
@@ -228,19 +228,15 @@ groupVerdict :: GroupKind -> GroupPass -> Map Text ELLM.Answer -> (Drain.GroupVe
 groupVerdict kind stage answers = (verdict, maybe "" (fromMaybe "" . topOption) (Map.lookup "shape" answers))
   where
     members = map settle $ Map.elems $ nouls $ Map.delete "shape" answers
-    -- Whether a member, settled, reads as the same route / the same bug.
-    oneOf = case (kind, stage) of
-      (PathSegments, Review) -> (== No)
-      (PathSegments, Challenge) -> (== Yes)
-      (ErrorMessages, Review) -> (== Yes)
-      (ErrorMessages, Challenge) -> (== No)
-    apart = case (kind, stage) of
-      (PathSegments, Review) -> (== Yes)
-      (ErrorMessages, Review) -> (== No)
-      (_, Challenge) -> const False
+    -- The settled answer that reads as one route / one bug, and the one that reads as distinct (Review only).
+    (same, apart) = case (kind, stage) of
+      (PathSegments, Review) -> (No, Just Yes)
+      (PathSegments, Challenge) -> (Yes, Nothing)
+      (ErrorMessages, Review) -> (Yes, Just No)
+      (ErrorMessages, Challenge) -> (No, Nothing)
     verdict
-      | all oneOf members = Drain.Param
-      | any oneOf members && all (\m -> oneOf m || apart m) members = Drain.Mixed
+      | all (== same) members = Drain.Param
+      | (same `elem` members) && all (\m -> m == same || Just m == apart) members = Drain.Mixed
       | otherwise = Drain.Routes
 
 
