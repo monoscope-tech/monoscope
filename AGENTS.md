@@ -587,3 +587,5 @@ Light-mode-first, **dark-mode parity required**. OKLCH-based semantic tokens (`f
 4. **Progressive disclosure earns its keep during incidents.** Summary counts up front; detail one click away. Never bury the exception type two clicks deep in a 29-error trace.
 5. **Dark mode is not an afterthought.** Every token verified in both themes.
 6. **Shared views are first-class.** A share link may be opened by someone without an account, on a phone, during a panic. Readable standalone.
+
+## Imported Claude Cowork project instructions
