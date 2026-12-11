@@ -15,17 +15,23 @@ module Web.MCP (
   minimumPermission,
   agentExclusions,
   allTools,
-  handleJsonRpc,
+  Envelope (..),
+  Reply (..),
+  serve,
+  serverCard,
+  aiCatalog,
+  setupPage,
   runTool,
   toolError,
   problemText,
 ) where
 
-import Control.Lens (cosmos, over, preview, transform, (^.), (^..))
+import Control.Lens (cosmos, over, preview, transform, (^.), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, _Number, _Object, _String)
+import Data.ByteString qualified as BS
 import Data.Graph qualified as Graph
 import Data.HashMap.Strict.InsOrd qualified as IOH
 import Data.Map.Strict qualified as Map
@@ -48,6 +54,7 @@ import Network.Wai qualified as Wai
 -- synchronously and capture its full response.
 
 import Data.Effectful.LLM qualified as ELLM
+import Lucid
 import Models.Projects.Projects qualified as ProjectsM
 import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
@@ -59,15 +66,12 @@ import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
 import System.Types (ATBaseCtx)
 import UnliftIO qualified
-import Utils (encodeText, toUriStr)
+import Utils (encodeText, hostPath, toUriStr)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes (ApiProblem (..), ApiProblemBody (..))
+import Web.Auth (isMcpResource, mcpResource, plainPage_)
 import Web.Operations (Operation (..))
-
-
--- | Bump on each MCP spec version we test against.
-mcpProtocolVersion :: Text
-mcpProtocolVersion = "2025-06-18"
+import Web.Operations qualified as Operations
 
 
 -- | Hard ceiling on a single tool call. Keeps a hung sub-handler from blocking
@@ -219,8 +223,8 @@ openApiTool :: OpenApi -> Text -> ByteString -> OA.Operation -> Tool Dispatch
 openApiTool spec p m op =
   Tool
     { name = maybe derivedName (.name) operation
-    , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.summary) <|> (op ^. OA.description) <|> fmap (.summary) operation)
-    , inputSchema = withDefinitions $ schemaObject (maybe id (KM.insert "body") bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
+    , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
+    , inputSchema = withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
     , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq}
     }
@@ -243,11 +247,14 @@ openApiTool spec p m op =
     -- Fallback name when no override exists: drops {id} braces, joins with
     -- underscores, and appends the lowercase method so names are unique.
     derivedName = T.intercalate "_" $ filter (not . T.null) (T.splitOn "/" (T.filter (`notElem` ("{}" :: String)) p)) <> [T.toLower (decodeUtf8 m)]
-    paramSchemaJson q =
-      let s = maybe (AE.object [("type", AE.String "string")]) AE.toJSON (q ^. OA.schema)
-       in case (q ^. OA.description, s) of
-            (Just d, AE.Object o) -> AE.Object (KM.insert "description" (AE.String d) o)
-            _ -> s
+    paramSchemaJson q = described (fromMaybe (fallbackDoc q) (q ^. OA.description)) $ maybe (AE.object [("type", AE.String "string")]) AE.toJSON (q ^. OA.schema)
+    described d = over _Object (KM.insert "description" (AE.String d))
+    bodyDoc = fromMaybe "The JSON request body; its fields are described by the schema." (mrb >>= (^. OA.description))
+    -- An undocumented path id names the listing tool for the segment it follows.
+    fallbackDoc q
+      | q ^. OA.in_ == OA.ParamPath, let n = q ^. OA.name = "ID of the " <> T.replace "_" " " (fromMaybe n $ T.stripSuffix "_id" n) <> maybe "." (\l -> ", as returned by " <> l <> ".") (listing n)
+      | otherwise = "The " <> T.replace "_" " " (q ^. OA.name) <> " parameter."
+    listing n = viaNonEmpty head [o.name | seg <- take 1 (reverse $ takeWhile (/= "{" <> n <> "}") $ T.splitOn "/" p), o <- Operations.operations, o.method == Operations.GET, o.path == "/" <> seg]
     -- Prefer the JSON media-type entry; fall back to whatever's first if a
     -- route ever declares only e.g. multipart. Tools call back over JSON, so this
     -- ordering keeps the agent-visible schema accurate.
@@ -256,44 +263,169 @@ openApiTool spec p m op =
        in (find (("application/json" `T.isPrefixOf`) . show . fst) entries <|> listToMaybe entries) >>= fmap AE.toJSON . (^. OA.schema) . snd
 
 
--- | Top-level dispatcher. Handles JSON-RPC requests for the MCP protocol:
--- @initialize@, @notifications/*@, @tools/list@, @tools/call@.
-handleJsonRpc :: Map Text (Tool Dispatch) -> ToolHost -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
-handleJsonRpc reg host pid req = case parseRpcReq req of
-  Nothing -> pure $ rpcError AE.Null (-32600) "Invalid Request"
-  Just (mid, m, params)
-    -- MCP spec says notifications expect no response body. On a request/response
-    -- HTTP transport an empty body would break the JSON-RPC envelope, so we
-    -- return @null@; clients ignore the result. Revisit if/when we add SSE.
-    | "notifications/" `T.isPrefixOf` m -> pure AE.Null
-    | m == "initialize" -> pure $ rpcOk mid initializeResult
-    | m == "tools/list" -> pure $ rpcOk mid $ AE.object ["tools" AE..= map describeTool (Map.elems reg)]
-    | m == "tools/call" -> case parseToolCall params of
-        Nothing -> pure $ rpcError mid (-32602) "Invalid params"
-        Just (toolName, args) -> case Map.lookup toolName reg of
-          Nothing -> pure $ rpcOk mid (toolError ("Unknown tool: " <> toolName))
-          Just t -> rpcOk mid <$> runTool host pid t args
-    | otherwise -> pure $ rpcError mid (-32601) ("Method not found: " <> m)
+-- | An MCP POST as the transport sees it: the headers the protocol reads and the undecoded body,
+-- so that malformed JSON answers -32700 instead of a framework 400.
+data Envelope = Envelope {origin :: !(Maybe Text), protocolVersion :: !(Maybe Text), method :: !(Maybe Text), name :: !(Maybe Text), body :: !ByteString}
+
+
+-- | Each constructor is one HTTP status of the endpoint; 'Accepted' (202) has no body.
+data Reply = Ok AE.Value | Accepted | BadRequest AE.Value | Forbidden AE.Value | NotFound AE.Value
+
+
+-- | 2026-07-28 is stateless: every request carries its version and capabilities in @_meta@ and
+-- names its method in headers. Older clients run the @initialize@ session they negotiated.
+data Era = Legacy | Modern
+
+
+latestVersion :: Text
+latestVersion = "2026-07-28"
+
+
+-- | Newest first: an @initialize@ asking for none of these is offered the head.
+legacyVersions :: NonEmpty Text
+legacyVersions = "2025-11-25" :| ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+
+supportedVersions :: [Text]
+supportedVersions = latestVersion : toList legacyVersions
+
+
+-- | Serve one JSON-RPC message, validated in the order the transport spec checks it:
+-- Origin, JSON, envelope, notification, era headers, @_meta@, version, method.
+serve :: Map Text (Tool Dispatch) -> ToolHost -> Projects.ProjectId -> Envelope -> ATBaseCtx Reply
+serve reg host pid env = do
+  cfg <- Reader.asks @AuthContext (.config)
+  if not (all (allowedOrigin cfg.hostUrl) env.origin)
+    then pure $ Forbidden $ rpcError AE.Null (-32600) "Origin not allowed"
+    else case AE.eitherDecodeStrict env.body of
+      Left _ -> pure $ BadRequest $ rpcError AE.Null (-32700) "Parse error"
+      Right (AE.Object o)
+        | KM.lookup "jsonrpc" o == Just "2.0"
+        , Just m <- textArg "method" o ->
+            let params = fromMaybe KM.empty (KM.lookup "params" o >>= preview _Object)
+             in case KM.lookup "id" o of
+                  Nothing -> pure Accepted
+                  Just mid -> either pure (\era -> dispatch cfg era mid m params) (eraOf mid m params)
+      Right v -> pure $ BadRequest $ rpcError (fromMaybe AE.Null $ v ^? key "id") (-32600) "Invalid Request"
   where
+    eraOf mid m params =
+      let meta k = AE.Object params ^? key "_meta" . key (AK.fromText $ "io.modelcontextprotocol/" <> k)
+          metaVersion = meta "protocolVersion" >>= preview _String
+          headerError = Left . BadRequest . rpcError mid (-32020)
+          named = if m == "resources/read" then textArg "uri" params else textArg "name" params
+       in case metaVersion <|> mfilter (== latestVersion) env.protocolVersion of
+            Nothing -> case env.protocolVersion of
+              Just v | v `notElem` legacyVersions -> Left $ BadRequest $ unsupported mid v
+              _ -> Right Legacy
+            Just v
+              | env.method /= Just m -> headerError "Mcp-Method header is missing or does not match the request method"
+              | isNothing env.protocolVersion || isJust metaVersion && metaVersion /= env.protocolVersion -> headerError "MCP-Protocol-Version header is missing or does not match _meta"
+              | m `elem` ["tools/call", "resources/read", "prompts/get"] && env.name /= named -> headerError "Mcp-Name header is missing or does not match the request"
+              | isNothing metaVersion || isNothing (meta "clientCapabilities") -> Left $ BadRequest $ rpcError mid (-32602) "_meta must carry io.modelcontextprotocol/protocolVersion and clientCapabilities"
+              | v /= latestVersion -> Left $ BadRequest $ unsupported mid v
+              | otherwise -> Right Modern
+    unsupported mid v = rpc mid "error" $ AE.object ["code" AE..= (-32022 :: Int), "message" AE..= ("Unsupported protocol version" :: Text), "data" AE..= AE.object ["supported" AE..= supportedVersions, "requested" AE..= v]]
+    dispatch cfg era mid m params = case m of
+      "initialize" | Legacy <- era -> ok $ AE.object ["protocolVersion" AE..= negotiated, "capabilities" AE..= capabilities, "serverInfo" AE..= serverInfo cfg, "instructions" AE..= instructions]
+      "ping" | Legacy <- era -> ok $ AE.object []
+      "server/discover" | Modern <- era -> ok $ cached $ AE.object ["supportedVersions" AE..= supportedVersions, "capabilities" AE..= capabilities, "instructions" AE..= instructions]
+      "tools/list"
+        | KM.member "cursor" params -> failWith (-32602) "Invalid cursor: tools/list returns every tool in one page"
+        | otherwise -> ok $ cached $ AE.object ["tools" AE..= [describeTool t | t <- Map.elems reg, isJust t.agentPolicy]]
+      "tools/call" -> case (textArg "name" params, fromMaybe KM.empty (KM.lookup "arguments" params >>= preview _Object)) of
+        (Nothing, _) -> failWith (-32602) "Invalid params: name is required"
+        (Just toolName, args) -> case Map.lookup toolName reg of
+          Just t | isJust t.agentPolicy -> ok =<< runTool host pid t args
+          _ -> ok $ toolError ("Unknown tool: " <> toolName)
+      -- Nothing is offered under these; answering lets legacy clients probe without an error.
+      _ | Legacy <- era, Just k <- Map.lookup m (Map.fromList [("resources/list", "resources"), ("resources/templates/list", "resourceTemplates"), ("prompts/list", "prompts" :: AK.Key)]) -> ok $ AE.object [k AE..= ([] :: [AE.Value])]
+      _ -> failWith (-32601) ("Method not found: " <> m)
+      where
+        negotiated = fromMaybe (head legacyVersions) $ find (`elem` legacyVersions) (textArg "protocolVersion" params)
+        -- Modern results say they are complete and carry the server's identity.
+        ok result = pure $ Ok $ rpc mid "result" $ case era of
+          Legacy -> result
+          Modern -> over _Object (KM.insert "resultType" "complete" . KM.insert "_meta" (AE.object ["io.modelcontextprotocol/serverInfo" AE..= serverInfo cfg])) result
+        -- A legacy session reads any non-2xx as a lost session, so its errors stay 200.
+        failWith code msg = pure $ case era of
+          Legacy -> Ok $ rpcError mid code msg
+          Modern -> (if code == -32601 then NotFound else BadRequest) $ rpcError mid code msg
+        cached = over _Object (KM.insert "ttlMs" (AE.Number 300_000) . KM.insert "cacheScope" "private")
+    capabilities = AE.object ["tools" AE..= AE.object ["listChanged" AE..= True]]
     describeTool t =
-      AE.object
-        $ ["name" AE..= t.name, "description" AE..= t.description, "inputSchema" AE..= t.inputSchema]
-        <> maybe [] (\policy -> ["annotations" AE..= AE.object ["readOnlyHint" AE..= (case policy of ReadOnly{} -> True; _ -> False)]]) t.agentPolicy
-    parseRpcReq = \case
-      AE.Object o -> (fromMaybe AE.Null (KM.lookup "id" o),,fromMaybe (AE.object []) (KM.lookup "params" o)) <$> textArg "method" o
-      _ -> Nothing
-    parseToolCall = \case
-      AE.Object o -> (,fromMaybe KM.empty (KM.lookup "arguments" o >>= preview _Object)) <$> textArg "name" o
-      _ -> Nothing
-    rpc mid k v = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= mid, k AE..= (v :: AE.Value)]
-    rpcOk mid = rpc mid "result"
-    rpcError mid code msg = rpc mid "error" $ AE.object ["code" AE..= (code :: Int), "message" AE..= (msg :: Text)]
-    initializeResult =
-      AE.object
-        [ "protocolVersion" AE..= mcpProtocolVersion
-        , "capabilities" AE..= AE.object ["tools" AE..= AE.object []]
-        , "serverInfo" AE..= AE.object ["name" AE..= ("monoscope" :: Text), "version" AE..= ("1.0" :: Text)]
-        ]
+      let (method, access) = case t.dispatch of
+            ViaOpenApi b -> (b.method, (.access) =<< Map.lookup (b.method, b.path) apiOperations)
+            ViaComposite m _ _ -> (H.renderStdMethod m, Nothing)
+          readOnly = case t.agentPolicy of Just ReadOnly{} -> True; _ -> False
+          overwrites = method `elem` ([H.methodDelete, H.methodPut] :: [H.Method])
+          -- Overwrites (PUT, upserting applies), and deletions: those, and bulk actions offering one, need an admin.
+          admin = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin]
+          destructive = not readOnly && (method == H.methodPut || "apply_" `T.isPrefixOf` t.name || admin && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name))
+       in AE.object
+            [ "name" AE..= t.name
+            , "title" AE..= toolTitle t.name
+            , "description" AE..= t.description
+            , "inputSchema" AE..= t.inputSchema
+            , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= destructive, "idempotentHint" AE..= (readOnly || overwrites || "apply_" `T.isPrefixOf` t.name), "openWorldHint" AE..= False]
+            ]
+
+
+rpc :: AE.Value -> AK.Key -> AE.Value -> AE.Value
+rpc mid k v = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= mid, k AE..= v]
+
+
+rpcError :: AE.Value -> Int -> Text -> AE.Value
+rpcError mid code msg = rpc mid "error" $ AE.object ["code" AE..= code, "message" AE..= msg]
+
+
+-- | Browsers send @Origin@; MCP clients don't. A page on another site must not drive the endpoint
+-- (DNS rebinding), so only this host and local tooling (e.g. the MCP Inspector) pass.
+--
+-- >>> map (allowedOrigin "https://app.monoscope.tech/") ["https://app.monoscope.tech", "https://api.monoscope.tech", "http://localhost:6274", "http://127.0.0.1:6274", "https://evil.test", "https://app.monoscope.tech.evil.test", "null"]
+-- [True,True,True,True,False,False,False]
+allowedOrigin :: Text -> Text -> Bool
+allowedOrigin hostUrl o = isMcpResource hostUrl (o <> "/api/v1/mcp") || any (\h -> o == h || (h <> ":") `T.isPrefixOf` o) ["http://localhost", "http://127.0.0.1"]
+
+
+-- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "search_events_nl", "whoami", "ack_issue"]
+-- ["List API keys","Get monitor YAML","Search events (natural language)","Who am I","Acknowledge issue"]
+toolTitle :: Text -> Text
+toolTitle "whoami" = "Who am I"
+toolTitle n = case T.splitOn "_" n of
+  w : ws -> unwords $ T.toTitle (word w) : map word ws
+  [] -> n
+  where
+    word w = fromMaybe w $ Map.lookup w (Map.fromList [("api", "API"), ("yaml", "YAML"), ("nl", "(natural language)"), ("ack", "acknowledge"), ("unack", "unacknowledge")])
+
+
+-- | The identity every handshake and the server card share.
+serverInfo :: EnvConfig -> AE.Value
+serverInfo cfg =
+  AE.object
+    [ "name" AE..= ("monoscope" :: Text)
+    , "title" AE..= ("Monoscope" :: Text)
+    , "version" AE..= ("1.1.0" :: Text)
+    , "description" AE..= ("Search logs, traces and metrics, and triage issues, monitors and incidents in Monoscope." :: Text)
+    , "websiteUrl" AE..= ("https://monoscopehq.com" :: Text)
+    , "icons" AE..= ([AE.object ["src" AE..= hostPath cfg.hostUrl "public/android-chrome-512x512.png", "mimeType" AE..= ("image/png" :: Text), "sizes" AE..= (["512x512"] :: [Text])]] :: [AE.Value])
+    ]
+
+
+instructions :: Text
+instructions =
+  [text|
+    Monoscope is an observability platform. These tools act on one project: the one this connection was authorized for.
+
+    Investigating:
+    - Call `get_schema` first to learn the telemetry fields, then call `search_events` with a KQL query (for example `level == "ERROR" and resource.service.name == "checkout"`) over a time range such as since="1h". If you are unsure of KQL, call `search_events_nl` to translate a plain-language question into a query.
+    - Call `find_error_patterns` to see which log patterns are spiking right now, and `list_issues` for grouped errors and anomalies; call `analyze_issue` for a diagnosis of one issue.
+    - Call `query_metrics` for metric time series; `list_metrics` lists the metric names.
+    - Call `list_incidents` and `list_monitors` for alerting state.
+
+    IDs come from list results: for example a monitor_id from `list_monitors`, an issue_id from `list_issues`, a dashboard_id from `list_dashboards`.
+
+    Changes (acknowledging issues, muting monitors, editing dashboards) are refused when the signed-in member's role does not allow them; the error says so. Times are UTC unless a timezone is given.
+    |]
 
 
 runTool :: ToolHost -> Projects.ProjectId -> Tool Dispatch -> AE.Object -> ATBaseCtx AE.Value
@@ -372,3 +504,55 @@ callOpenApi app req args = do
 
 textArg :: Text -> AE.Object -> Maybe Text
 textArg k o = KM.lookup (AK.fromText k) o >>= preview _String
+
+
+-- | SEP-2127 server card, served at @<mcp-url>/server-card@ for clients and directories.
+serverCard :: EnvConfig -> Maybe Text -> AE.Value
+serverCard cfg host =
+  over _Object (KM.insert "name" "com.monoscopehq/mcp" . KM.union extra) (serverInfo cfg)
+  where
+    extra =
+      KM.fromList
+        [ ("$schema", "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json")
+        , ("repository", AE.object ["url" AE..= ("https://github.com/monoscope-tech/monoscope" :: Text), "source" AE..= ("github" :: Text)])
+        , ("remotes", AE.toJSON $ one @[AE.Value] $ AE.object ["type" AE..= ("streamable-http" :: Text), "url" AE..= mcpResource cfg.hostUrl host, "supportedProtocolVersions" AE..= supportedVersions])
+        ]
+
+
+-- | @/.well-known/ai-catalog.json@: where on this host the server card lives.
+aiCatalog :: EnvConfig -> Maybe Text -> AE.Value
+aiCatalog cfg host =
+  AE.object
+    [ "specVersion" AE..= ("1.0" :: Text)
+    , "entries" AE..= one @[AE.Value] (AE.object ["identifier" AE..= ("urn:air:monoscopehq.com:mcp:monoscope" :: Text), "type" AE..= ("application/mcp-server-card+json" :: Text), "url" AE..= (mcpResource cfg.hostUrl host <> "/server-card")])
+    ]
+
+
+-- | A browser opening the MCP URL gets setup instructions; anything else gets the transport's
+-- 405 (this server keeps no GET stream).
+setupPage :: Wai.Request -> (Wai.Response -> IO Wai.ResponseReceived) -> ATBaseCtx Wai.ResponseReceived
+setupPage req send = do
+  url <- Reader.asks @AuthContext \ctx -> mcpResource ctx.config.hostUrl (decodeUtf8 <$> Wai.requestHeaderHost req)
+  let wantsHtml = any (\(k, v) -> k == H.hAccept && "text/html" `BS.isInfixOf` v) (Wai.requestHeaders req)
+      snippet = pre_ [style_ "text-align:left;background:#f3f4f6;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all"] . toHtml
+      page = plainPage_ "MCP server" do
+        h1_ [style_ "font-size:1.5rem"] "Monoscope MCP server"
+        p_ "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
+        snippet url
+        div_ [style_ "text-align:left"] do
+          h2_ [style_ "font-size:1.1rem"] "Claude"
+          p_ "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"
+          snippet $ "claude mcp add --transport http monoscope " <> url
+          h2_ [style_ "font-size:1.1rem"] "ChatGPT"
+          p_ "Settings → Apps → Advanced settings → enable Developer mode → Create app, paste the URL and choose OAuth."
+          h2_ [style_ "font-size:1.1rem"] "Cursor, VS Code and others"
+          snippet $ "{\"mcpServers\": {\"monoscope\": {\"url\": \"" <> url <> "\"}}}"
+          h2_ [style_ "font-size:1.1rem"] "With an API key"
+          p_ "Clients that cannot sign in can send a project API key (Settings → API keys) as a header:"
+          snippet "Authorization: Bearer <your API key>"
+        p_ $ a_ [href_ "https://monoscopehq.com/docs/ai/mcp/"] "Documentation"
+  liftIO
+    $ send
+      if wantsHtml && Wai.requestMethod req == H.methodGet
+        then Wai.responseLBS H.status200 [(H.hContentType, "text/html; charset=utf-8"), ("Vary", "Accept")] (renderBS page)
+        else Wai.responseLBS H.status405 [("Allow", "POST"), ("Vary", "Accept")] ""

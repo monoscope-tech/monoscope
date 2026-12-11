@@ -14,6 +14,9 @@ module Web.ApiTypes (
   refusal,
   refuse,
   readOnlyMessage,
+  RawJSON,
+  McpBody (..),
+  McpResponses,
   -- Monitor types
   MonitorInput (..),
   MonitorPatch (..),
@@ -97,7 +100,8 @@ import Pages.Charts.Types qualified as Charts
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (CamelSchema (..), JsonValueSchema (..), SnakeJSON (..), SnakeSchema (..), WrappedEnumSC (..))
 import Relude
-import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err401, err403, err404)
+import Servant (Accept, FromHttpApiData, MimeUnrender (..), NoContent, ServerError (..), ToHttpApiData (..), WithStatus, err400, err401, err403, err404)
+import System.Types (Mime)
 import Web.Wire (ApiProblem (..), ApiProblemBody (..), Paged (..), ProblemCode (..))
 
 
@@ -192,6 +196,28 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       RTeam -> "Team"
       RMember -> "Member"
       RUser -> "User"
+
+
+-- | A JSON request body kept as bytes, for handlers that verify or parse it themselves.
+data RawJSON
+  deriving (Accept) via Mime "application/json"
+
+
+instance MimeUnrender RawJSON ByteString where
+  mimeUnrender _ = Right . toStrict
+
+
+-- | An MCP POST body, undecoded: the protocol answers malformed JSON with its own error.
+newtype McpBody = McpBody ByteString
+  deriving newtype (MimeUnrender RawJSON)
+  deriving (ToSchema) via JsonValueSchema McpBody
+
+
+-- | servant-openapi3 documents a 'NoContent' 'Verb' but has no schema for one inside a 'UVerb'.
+deriving via JsonValueSchema NoContent instance ToSchema NoContent
+
+
+type McpResponses = '[WithStatus 200 AE.Value, WithStatus 202 NoContent, WithStatus 400 AE.Value, WithStatus 403 AE.Value, WithStatus 404 AE.Value]
 
 
 readOnlyMessage :: Text

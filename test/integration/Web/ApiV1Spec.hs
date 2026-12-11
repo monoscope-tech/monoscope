@@ -4,7 +4,7 @@ import Control.Lens (cosmos, ix, (^.), (^..), (^?), _Just)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
-import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
+import Data.Aeson.Lens (key, nth, _Array, _Bool, _Integer, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
@@ -49,7 +49,7 @@ import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.TestUtils
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
-import Servant (NoContent (..))
+import Servant (NoContent (..), ResponseHeader (..), getResponse, lookupResponseHeader)
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
@@ -61,6 +61,9 @@ import UnliftIO.Exception (bracket_)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
 import Web.Auth (resolveApiPrincipal)
+import Web.Auth qualified as Auth
+import Web.FormUrlEncoded qualified as Form
+import Web.OAuth qualified as OAuth
 import Web.MCP qualified as MCP
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
@@ -118,6 +121,12 @@ team name handle = ApiT.TeamInput name handle Nothing Nothing Nothing Nothing No
 -- | A tool host that refuses nothing, for calls made as an admin.
 open :: Servant.Application -> MCP.ToolHost
 open = MCP.ToolHost (const Nothing)
+
+
+-- | One JSON-RPC exchange as a client sending no MCP headers, i.e. in the legacy session era.
+handleJsonRpc :: Map Text (MCP.Tool MCP.Dispatch) -> MCP.ToolHost -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
+handleJsonRpc reg host pid =
+  fmap (\case MCP.Ok v -> v; MCP.Accepted -> AE.Null; MCP.BadRequest v -> v; MCP.Forbidden v -> v; MCP.NotFound v -> v) . MCP.serve reg host pid . MCP.Envelope Nothing Nothing Nothing Nothing . toStrict . AE.encode
 
 
 liveSchemaFields :: Maybe AE.Value -> Either String [Text]
@@ -603,10 +612,126 @@ spec = describe "API v1" do
         Just result -> either fail (check "MCP binned") $ AET.parseEither AE.parseJSON result
         Nothing -> expectationFailure "MCP did not return a structured metrics result"
 
+    it "MCP transport: both protocol eras, header validation, statuses, tool metadata, discovery documents" \tr -> do
+      apiKey <- createTestAPIKey tr testPid "mcp-transport"
+      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
+          host = tr.trATCtx.config.hostUrl
+          send hs body = request app H.methodPost "/api/v1/mcp" (json : bearer apiKey : hs) body <&> \r -> (status r, WT.simpleBody r, fromMaybe AE.Null $ AE.decode @AE.Value (WT.simpleBody r))
+          req m ps = AE.encode $ AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (7 :: Int), "method" AE..= (m :: Text), "params" AE..= AE.object ps]
+          metaAt ver = "_meta" AE..= AE.object ["io.modelcontextprotocol/protocolVersion" AE..= (ver :: Text), "io.modelcontextprotocol/clientCapabilities" AE..= AE.object []]
+          meta = metaAt "2026-07-28"
+          v = ("MCP-Protocol-Version", "2026-07-28")
+          mh m = ("Mcp-Method", m)
+          cases :: [(String, H.RequestHeaders, LByteString, Int, Maybe Integer)]
+          cases =
+            [ ("modern discover", [v, mh "server/discover"], req "server/discover" [meta], 200, Nothing)
+            , ("legacy initialize", [], req "initialize" ["protocolVersion" AE..= ("2025-06-18" :: Text)], 200, Nothing)
+            , ("legacy ping", [], req "ping" [], 200, Nothing)
+            , ("malformed JSON", [v, mh "server/discover"], "{\"jsonrpc\":", 400, Just (-32700))
+            , ("not JSON-RPC", [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":24}", 400, Just (-32600))
+            , ("foreign Origin", [("Origin", "https://evil.test")], req "tools/list" [], 403, Just (-32600))
+            , ("local Origin", [("Origin", "http://localhost:6274")], req "tools/list" [], 200, Nothing)
+            , ("no Mcp-Method", [v], req "tools/list" [meta], 400, Just (-32020))
+            , ("Mcp-Method mismatch", [v, mh "prompts/list"], req "tools/list" [meta], 400, Just (-32020))
+            , ("version header mismatch", [("MCP-Protocol-Version", "2025-11-25"), mh "server/discover"], req "server/discover" [meta], 400, Just (-32020))
+            , ("Mcp-Name mismatch", [v, mh "tools/call", ("Mcp-Name", "get_project")], req "tools/call" [meta, "name" AE..= ("get_schema" :: Text)], 400, Just (-32020))
+            , ("no clientCapabilities", [v, mh "tools/list"], req "tools/list" ["_meta" AE..= AE.object ["io.modelcontextprotocol/protocolVersion" AE..= ("2026-07-28" :: Text)]], 400, Just (-32602))
+            , ("unsupported version", [("MCP-Protocol-Version", "2099-01-01"), mh "tools/list"], req "tools/list" [metaAt "2099-01-01"], 400, Just (-32022))
+            , ("modern ping is removed", [v, mh "ping"], req "ping" [meta], 404, Just (-32601))
+            , ("invalid cursor", [], req "tools/list" ["cursor" AE..= ("x" :: Text)], 200, Just (-32602))
+            ]
+      results <- forM cases \(_, hs, body, _, _) -> send hs body
+      [(l, s, r ^? key "error" . key "code" . _Integer) | ((l, _, _, _, _), (s, _, r)) <- zip cases results] `shouldBe` [(l, s, c) | (l, _, _, s, c) <- cases]
+      let result label = maybe AE.Null (\(_, _, r) -> r) $ List.lookup label (zip (map (\(l, _, _, _, _) -> l) cases) results)
+      result "legacy initialize" ^? key "result" . key "protocolVersion" `shouldBe` Just "2025-06-18"
+      result "modern discover" ^.. key "result" . cosmos . key "resultType" `shouldBe` ["complete"]
+      result "unsupported version" ^? key "error" . key "data" . key "requested" `shouldBe` Just "2099-01-01"
+      (notified, notifiedBody, _) <- send [] "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+      (notified, notifiedBody) `shouldBe` (202, "")
+      -- Every advertised tool is listing-ready: a title, all four behavior hints, and documented inputs.
+      (_, _, listed) <- send [v, mh "tools/list"] (req "tools/list" [meta])
+      let tools = listed ^.. key "result" . key "tools" . _Array . traverse
+          gaps t =
+            [k | k <- ["title", "description"], isNothing (t ^? key k . _String)]
+              <> [h | h <- ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"], isNothing (t ^? key "annotations" . key h . _Bool)]
+              <> [p | (p, s) <- maybe [] AEKM.toList (t ^? key "inputSchema" . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+      filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
+      (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
+      [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
+        `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
+      -- Discovery: a browser at the MCP URL gets setup steps, clients get 405; the card and catalog point at the endpoint.
+      setup <- request app H.methodGet "/api/v1/mcp" [("Accept", "text/html")] ""
+      (status setup, Auth.mcpResource host Nothing `T.isInfixOf` decodeUtf8 (WT.simpleBody setup)) `shouldBe` (200, True)
+      status <$> request app H.methodGet "/api/v1/mcp" [("Accept", "text/event-stream"), bearer apiKey] "" `shouldReturn` 405
+      card <- AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet "/api/v1/mcp/server-card" [] ""
+      (card ^? _Just . key "name" . _String, card ^? _Just . key "remotes" . nth 0 . key "url" . _String) `shouldBe` (Just "com.monoscopehq/mcp", Just (Auth.mcpResource host Nothing))
+      catalog <- AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet "/.well-known/ai-catalog.json" [] ""
+      catalog ^? _Just . key "entries" . nth 0 . key "url" . _String `shouldBe` Just (Auth.mcpResource host Nothing <> "/server-card")
+
+    it "MCP OAuth: discovery, registration, consent, PKCE exchange, audience, refresh rotation, revocation" \tr -> do
+      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
+          host = tr.trATCtx.config.hostUrl
+          issuer = T.dropWhileEnd (== '/') host
+          getJson p = AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet p [] ""
+          mcpList hs = status <$> request app H.methodPost "/api/v1/mcp" (json : hs) (AE.encode $ rpc "tools/list" [])
+          formPost p fields = request app H.methodPost p [(H.hContentType, "application/x-www-form-urlencoded")] (toLazy $ H.renderSimpleQuery False fields) <&> \r -> (status r, fromMaybe AE.Null $ AE.decode @AE.Value (WT.simpleBody r))
+      -- The 401 names the resource metadata, which names this host as the issuer whose metadata promises PKCE and iss.
+      unauth <- request app H.methodPost "/api/v1/mcp" [json] (AE.encode $ rpc "tools/list" [])
+      List.lookup "WWW-Authenticate" (WT.simpleHeaders unauth) `shouldBe` Just (encodeUtf8 $ "Bearer resource_metadata=\"" <> Auth.mcpResourceMetadata host Nothing <> "\", scope=\"mcp\"")
+      prm <- getJson "/.well-known/oauth-protected-resource/api/v1/mcp"
+      (prm ^? _Just . key "resource" . _String, prm ^.. _Just . key "authorization_servers" . _Array . traverse . _String) `shouldBe` (Just (Auth.mcpResource host Nothing), [issuer])
+      asm <- getJson "/.well-known/oauth-authorization-server"
+      (asm ^? _Just . key "issuer" . _String, asm ^.. _Just . key "code_challenge_methods_supported" . _Array . traverse . _String, asm ^? _Just . key "authorization_response_iss_parameter_supported") `shouldBe` (Just issuer, ["S256"], Just (AE.Bool True))
+      -- Dynamic registration refuses redirects a browser could be bounced through.
+      let register uris = request app H.methodPost "/oauth/register" [json] (AE.encode $ AE.object ["client_name" AE..= ("Claude" :: Text), "redirect_uris" AE..= (uris :: [Text])])
+      status <$> register ["http://evil.test/cb"] `shouldReturn` 400
+      registered <- register ["https://claude.ai/api/mcp/auth_callback"]
+      status registered `shouldBe` 201
+      cid <- maybe (fail "no client_id") pure $ AE.decode @AE.Value (WT.simpleBody registered) ^? _Just . key "client_id" . _String
+      let callback = "https://claude.ai/api/mcp/auth_callback"
+          verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+          challenge = Just "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+          authReq redirect pkce = OAuth.AuthorizeRequest (Just "code") (Just cid) (Just redirect) (Just "st8") pkce (Just "S256") (Just "mcp") (Just $ Auth.mcpResource host Nothing)
+          consentPage redirect = renderT . getResponse <$> runAuthHandler tr (OAuth.authorizeH (authReq redirect challenge))
+          decide pkce d = runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback pkce) <> Form.toForm ([("project_id", testPid.toText), ("decision", d)] :: [(Text, Text)])) <&> \h -> case lookupResponseHeader @"Location" h of
+            Header l -> l
+            _ -> ""
+          param k url = join $ List.lookup k $ H.parseQueryText $ encodeUtf8 $ T.drop 1 $ T.dropWhile (/= '?') url
+      consentPage callback >>= (`shouldContainAll` ["Claude", "claude.ai", "name=\"project_id\"", testPid.toText])
+      -- An unregistered redirect is an error page, never a redirect: no open redirect.
+      consentPage "https://evil.test/cb" >>= (`shouldContainAll` ["does not match"])
+      denied <- decide challenge "deny"
+      map (`param` denied) ["error", "state", "iss"] `shouldBe` [Just "access_denied", Just "st8", Just issuer]
+      noPkce <- decide Nothing "allow"
+      param "error" noPkce `shouldBe` Just "invalid_request"
+      allowed <- decide challenge "allow"
+      code <- maybe (fail $ "no code in " <> toString allowed) pure $ param "code" allowed
+      (param "iss" allowed, callback `T.isPrefixOf` allowed) `shouldBe` (Just issuer, True)
+      let exchange v = formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 code), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", v), ("resource", encodeUtf8 $ Auth.mcpResource host Nothing)]
+      fst <$> exchange "a-wrong-verifier-a-wrong-verifier-a-wrong-verifier" `shouldReturn` 400
+      (exchanged, tokens) <- exchange verifier
+      exchanged `shouldBe` 200
+      fst <$> exchange verifier `shouldReturn` 400
+      let tokenField k r = fromMaybe "" $ r ^? key k . _String
+          access = tokenField "access_token" tokens
+          refresh r = formPost "/oauth/token" [("grant_type", "refresh_token"), ("refresh_token", encodeUtf8 r), ("client_id", encodeUtf8 cid)]
+      -- The token speaks MCP as the member, and is no credential anywhere else (RFC 8707 audience).
+      mcpList [bearer access] `shouldReturn` 200
+      status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
+      -- Refresh rotates both secrets; a spent refresh token is refused.
+      (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)
+      refreshed `shouldBe` 200
+      fst <$> refresh (tokenField "refresh_token" tokens) `shouldReturn` 400
+      let rotatedAccess = tokenField "access_token" rotated
+      mcpList [bearer rotatedAccess] `shouldReturn` 200
+      -- Revoking either token ends the grant's session.
+      fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 $ tokenField "refresh_token" rotated)] `shouldReturn` 200
+      mcpList [bearer rotatedAccess] `shouldReturn` 401
+
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
           app = genericServeTWithContext (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider) (apiV1Server (Authenticated testPid)) Servant.EmptyContext
-          via a = toBaseServantResponse tr . MCP.handleJsonRpc reg (open a) testPid
+          via a = toBaseServantResponse tr . handleJsonRpc reg (open a) testPid
           -- Protocol and composite-toolCall paths must never reach the REST app.
           send = via (error "REST app invoked unexpectedly")
           isError r = r ^? key "result" . key "isError"
@@ -628,7 +753,7 @@ spec = describe "API v1" do
       -- mcpQueryArg_longKql_refusedBeforeTheApp: a tool's KQL reached the REST app unbounded.
       long <- send (toolCall "query_metrics" ["query" AE..= T.replicate 4001 "a"])
       long ^.. key "result" . key "content" . _Array . traverse . key "text" . _String `shouldBe` ["Query is 4001 characters; the limit is 4000."]
-      send (rpc "notifications/initialized" []) `shouldReturn` AE.Null
+      send (AE.object ["jsonrpc" AE..= ("2.0" :: Text), "method" AE..= ("notifications/initialized" :: Text)]) `shouldReturn` AE.Null
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])
       (isError created, created ^? key "result" . key "structuredContent" . key "summary" . key "handle" . _String) `shouldBe` (Just (AE.Bool False), Just teamHandle)
@@ -700,7 +825,7 @@ spec = describe "API v1" do
 
     it "toolsList_bodySchemaIncludesReferencedApiFields" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           body name = do
             input <- find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "inputSchema")
@@ -726,7 +851,7 @@ spec = describe "API v1" do
 
     it "tools/list derives read hints from operation policy, including POST queries and privileged reads" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           hint name = find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "annotations" . key "readOnlyHint")
       for_ ([("search_events", True), ("get_api_key", True), ("analyze_issue", True), ("create_monitor", False), ("delete_dashboard", False)] :: [(Text, Bool)]) $ \(name, readOnly) ->
@@ -747,7 +872,7 @@ spec = describe "API v1" do
           VALUES (#{testPid}, 'checkout.old', 'GAUGE', 'ms', 'old metric', 'checkout', 'test', '{}', #{oldTime}, #{oldTime}, #{oldTime}, #{oldTime})|]
       resp <-
         toBaseServantResponse tr
-          $ MCP.handleJsonRpc
+          $ handleJsonRpc
             reg
             (open $ buildTestApp tr testPid)
             testPid
@@ -756,7 +881,7 @@ spec = describe "API v1" do
       (resp ^? key "result" . key "structuredContent" . key "metrics" . _Array . ix 0 . key "metricName" . _String) `shouldBe` Just "checkout.duration"
       inactive <-
         toBaseServantResponse tr
-          $ MCP.handleJsonRpc
+          $ handleJsonRpc
             reg
             (open $ buildTestApp tr testPid)
             testPid
@@ -766,7 +891,7 @@ spec = describe "API v1" do
 
     it "tools/call search_events_nl passes project and timezone to the registered translator" $ \tr -> do
       let req = rpcCallNamed "search_events_nl" $ AE.object ["input" AE..= ("checkout errors" :: Text), "timezone" AE..= ("Europe/Berlin" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg (open dummyApp) testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       (resp ^? key "result" . key "structuredContent" . key "project_id") `shouldBe` Just (AE.toJSON testPid)
       (resp ^? key "result" . key "structuredContent" . key "query") `shouldBe` Just (AE.String "checkout errors")
       (resp ^? key "result" . key "structuredContent" . key "timezone") `shouldBe` Just (AE.String "Europe/Berlin")

@@ -35,6 +35,13 @@ module Web.Auth (
   deviceApproveH,
   deviceLogoutH,
   DeviceCodeForm (..),
+  plainPage_,
+  tokenDigest,
+  oauthTokenPrefix,
+  mcpScope,
+  mcpResource,
+  mcpResourceMetadata,
+  isMcpResource,
 ) where
 
 import Control.Error (note)
@@ -44,8 +51,10 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (ToJSON)
 import Data.Bits (shiftR, (.&.))
+import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
+import Data.Char (isAlphaNum)
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as EHasql
 import Data.Effectful.UUID (UUIDEff, genUUID, runUUID)
@@ -73,7 +82,7 @@ import Effectful.Reader.Static qualified
 import Effectful.Time (Time, currentTime, runTime)
 import Hasql.Interpolate qualified as HI
 import Log (Logger)
-import Lucid (Html, ToHtml (..), renderBS, term)
+import Lucid (Html, HtmlT, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
@@ -82,7 +91,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types (RequestHeaders, decodePathSegments, hAuthorization, hCookie, hUserAgent, methodGet, methodHead, methodPost, parseQueryText, renderSimpleQuery, urlEncode)
-import Network.Wai (Request (queryString, rawPathInfo, rawQueryString, requestHeaders, requestMethod))
+import Network.Wai (Request (queryString, rawPathInfo, rawQueryString, requestHeaderHost, requestHeaders, requestMethod))
 import Network.Wreq (FormParam ((:=)), defaults, header, responseBody)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper)
 import Pages.Components (brandLogo_, signOutButton_)
@@ -106,6 +115,7 @@ import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
 import "base64" Data.ByteString.Base64 qualified as B64
+import "cryptonite" Crypto.Hash qualified as Crypto
 
 
 type APItoolkitAuthContext = AuthHandler Request (Headers '[Header "Set-Cookie" SetCookie] Projects.Session)
@@ -335,28 +345,85 @@ type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 
 -- | The principal behind a bearer: an API key with its scope, or a session token with its
 -- member's role, read from the one session row that proved it (a second read could miss a
--- session deleted in between and fall back to a full key).
+-- session deleted in between and fall back to a full key). An OAuth access token stands for
+-- the session and project its grant pinned, so it carries that member's current role too.
 resolveApiPrincipal :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe ApiPrincipal)
 resolveApiPrincipal bearerToken pidM =
-  -- A session id is never a key; trying it as one would count every CLI request as a malformed key.
-  runMaybeT $ (guard (isNothing $ UUID.fromText token) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
+  runMaybeT $ oauth <|> (guard (not oauthLike && isNothing (UUID.fromText token)) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
     sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
     pid <- hoistMaybe pidM
-    sess <- MaybeT $ Projects.getPersistentSession sessId
-    -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
-    guard $ not $ Projects.isDemoGuest sess.user.getUser
-    guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
-    fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
-      ProjectMembers.PAdmin -> Authenticated pid
-      ProjectMembers.PEdit -> Editor pid
-      ProjectMembers.PView -> Viewer pid
+    sessionPrincipal sessId pid
   where
     token = stripBearer bearerToken
+    oauthLike = oauthTokenPrefix `T.isPrefixOf` token
+    oauth = do
+      guard oauthLike
+      (sessId, pid) <- MaybeT $ EHasql.interpOne [HI.sql| SELECT session_id, project_id FROM users.oauth_grants WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() |]
+      sessionPrincipal (Projects.PersistentSessionId sessId) pid
+    sessionPrincipal sessId pid = do
+      sess <- MaybeT $ Projects.getPersistentSession sessId
+      -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
+      guard $ not $ Projects.isDemoGuest sess.user.getUser
+      guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
+      fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
+        ProjectMembers.PAdmin -> Authenticated pid
+        ProjectMembers.PEdit -> Editor pid
+        ProjectMembers.PView -> Viewer pid
+
+
+-- | OAuth codes and tokens are stored as SHA-256 digests, so a database read cannot replay them.
+tokenDigest :: Text -> ByteString
+tokenDigest = BA.convert . Crypto.hashWith Crypto.SHA256 . encodeUtf8 @Text @ByteString
+
+
+mcpScope :: Text
+mcpScope = "mcp"
+
+
+-- | Access tokens carry this prefix, which keeps them out of the API-key path and its metrics.
+oauthTokenPrefix :: Text
+oauthTokenPrefix = "mso_"
+
+
+-- | The MCP endpoint's canonical URL (RFC 8707 resource) and its RFC 9728 metadata, on the host
+-- the client called: clients refuse a resource on another origin than the one they connected to,
+-- and the app's sibling hosts (api.monoscope.tech beside app.monoscope.tech) serve the same
+-- endpoint. Any other Host gets the configured one.
+--
+-- >>> map (mcpResource "https://app.monoscope.tech/") [Nothing, Just "api.monoscope.tech", Just "evil.test", Just "evil.test/.monoscope.tech"]
+-- ["https://app.monoscope.tech/api/v1/mcp","https://api.monoscope.tech/api/v1/mcp","https://app.monoscope.tech/api/v1/mcp","https://app.monoscope.tech/api/v1/mcp"]
+-- >>> (mcpResourceMetadata "https://app.monoscope.tech/" (Just "api.monoscope.tech"), mcpResource "http://localhost:8080/" (Just "evil.test"))
+-- ("https://api.monoscope.tech/.well-known/oauth-protected-resource/api/v1/mcp","http://localhost:8080/api/v1/mcp")
+mcpResource, mcpResourceMetadata :: Text -> Maybe Text -> Text
+mcpResource = onAppHost "/api/v1/mcp"
+mcpResourceMetadata = onAppHost "/.well-known/oauth-protected-resource/api/v1/mcp"
+
+
+onAppHost :: Text -> Text -> Maybe Text -> Text
+onAppHost path hostUrl hostM = fst (T.breakOn "://" hostUrl) <> "://" <> fromMaybe home (mfilter sibling hostM) <> path
+  where
+    home = hostOf hostUrl
+    parent = T.drop 1 $ T.dropWhile (/= '.') home
+    sibling h = T.all (\c -> isAlphaNum c || c `elem` (".-:" :: String)) h && (h == home || "." `T.isInfixOf` parent && ("." <> parent) `T.isSuffixOf` h)
+
+
+-- | Whether an OAuth @resource@ parameter names the MCP endpoint on one of this app's hosts.
+--
+-- >>> map (isMcpResource "https://app.monoscope.tech/") ["https://api.monoscope.tech/api/v1/mcp", "https://app.monoscope.tech/api/v1/mcp", "https://evil.test/api/v1/mcp", "https://api.monoscope.tech/api/v1/events"]
+-- [True,True,False,False]
+isMcpResource :: Text -> Text -> Bool
+isMcpResource hostUrl r = r == mcpResource hostUrl (Just $ hostOf r)
+
+
+hostOf :: Text -> Text
+hostOf = T.takeWhile (/= '/') . T.drop 3 . snd . T.breakOn "://"
 
 
 apiKeyAuthHandler :: Logger -> AuthContext -> ApiKeyAuthContext
 apiKeyAuthHandler logger env = mkAuthHandler \req -> do
-  let mbAuth = L.lookup hAuthorization (requestHeaders req) <&> decodeUtf8
+  let mcp = rawPathInfo req `elem` ["/api/v1/mcp", "/api/v1/mcp/"]
+      -- An OAuth token's audience is the MCP endpoint alone (RFC 8707); anywhere else it is no credential.
+      mbAuth = mfilter (\a -> mcp || not (oauthTokenPrefix `T.isPrefixOf` stripBearer a)) $ L.lookup hAuthorization (requestHeaders req) <&> decodeUtf8
       mbHeaderPid = Projects.projectIdFromText . decodeUtf8 =<< L.lookup "X-Project-Id" (requestHeaders req)
       runEffs :: Eff '[Log, EHasql.Hasql, Effectful.Reader.Static.Reader AuthContext, IOE] a -> Handler a
       runEffs act =
@@ -366,6 +433,10 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
           & EHasql.runHasqlPool env.hasqlPool
           & Effectful.Reader.Static.runReader env
           & runEff
+      -- MCP clients start OAuth discovery from this challenge (RFC 9728).
+      challenge e
+        | mcp && errHTTPCode e == 401 = e{errHeaders = ("WWW-Authenticate", encodeUtf8 $ "Bearer resource_metadata=\"" <> mcpResourceMetadata env.config.hostUrl (decodeUtf8 <$> requestHeaderHost req) <> "\", scope=\"" <> mcpScope <> "\"") : errHeaders e}
+        | otherwise = e
   authed <- join <$> traverse (runEffs . (`resolveApiPrincipal` mbHeaderPid)) mbAuth
   principal <- case (mbHeaderPid, authed) of
     -- Demo project: world-readable, mirrors the web UI bypass in `sessionByID`.
@@ -373,7 +444,7 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
     (_, Just resolved) -> pure resolved
     -- A lapsed login session says why and how to recover; anything else stays generic.
     _ ->
-      T.throwError . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
+      T.throwError . challenge . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
         Nothing -> pure $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
         Just sid ->
           runEffs (Projects.sessionLapse $ Projects.PersistentSessionId sid) <&> \case
@@ -449,7 +520,7 @@ logoutConfirmPage = plainPage_ "Sign out" do
 
 
 -- | The bare centred page the auth flows show outside the app shell.
-plainPage_ :: Text -> Html () -> Html ()
+plainPage_ :: Monad m => Text -> HtmlT m () -> HtmlT m ()
 plainPage_ title body = html_ do
   head_ do
     title_ $ toHtml $ "Monoscope - " <> title

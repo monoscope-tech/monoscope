@@ -163,6 +163,7 @@ module Models.Projects.Projects (
   sessionIdFromCookies,
   getSession,
   insertSession,
+  sessionMaxAgeDays,
   getPersistentSession,
   SessionLapse (..),
   sessionLapse,

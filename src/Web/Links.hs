@@ -93,7 +93,7 @@ import Servant.QueryParam.TypeLevel (Eval, Exp)
 import Servant.Server.Internal.Delayed (passToServer)
 import System.Types (Action, Mime, RespHeaders, Unrefusable)
 import Web.Cookie (SetCookie)
-import Web.FormUrlEncoded (FromForm)
+import Web.FormUrlEncoded (Form, FromForm)
 
 
 type ProjectId = Capture "projectID" Projects.ProjectId
@@ -442,6 +442,9 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , -- Device auth
     deviceApprove :: mode :- "device" :> Get '[HTML] (RespHeaders (Html ()))
   , deviceApprovePost :: mode :- "device" :> ReqBody '[FormUrlEncoded] (Opaque "Auth.DeviceCodeForm") :> Post '[HTML] (RespHeaders (Html ()))
+  , -- OAuth consent for MCP clients
+    oauthAuthorize :: mode :- "oauth" :> "authorize" :> QPT "response_type" :> QPT "client_id" :> QPT "redirect_uri" :> QPT "state" :> QPT "code_challenge" :> QPT "code_challenge_method" :> QPT "scope" :> QPT "resource" :> Get '[HTML] (Headers '[Header "Content-Security-Policy" Text, Header "X-Frame-Options" Text] (Opaque "OAuth.Consent"))
+  , oauthAuthorizePost :: mode :- "oauth" :> "authorize" :> ReqBody '[FormUrlEncoded] Form :> Verb 'POST 303 '[HTML] (Headers '[Header "Location" Text] NoContent)
   , -- Sub-route groups
     projects :: mode :- ProjectsRoutes
   , issues :: mode :- "p" :> ProjectId :> "issues" :> IssuesRoutes

@@ -99,7 +99,7 @@ import UnliftIO.Exception (handle)
 import Utils qualified
 import Web.ApiHandlers (ApiV1Routes (..), apiV1OpenApiSpec)
 import Web.ApiHandlers qualified as ApiH
-import Web.ApiTypes (ApiActor (..))
+import Web.ApiTypes (ApiActor (..), RawJSON)
 import Web.ApiTypes qualified as ApiT
 import Web.Auth (APItoolkitAuthContext, ApiKeyAuthContext, apiKeyAuthHandler, authHandler, servantRejection)
 import Web.Auth qualified as Auth
@@ -107,16 +107,9 @@ import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (Form)
 import Web.Links
 import Web.MCP qualified as MCP
+import Web.OAuth qualified as OAuth
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "cryptohash-md5" Crypto.Hash.MD5 qualified as MD5
-
-
-data RawJSON
-  deriving (Accept) via Mime "application/json"
-
-
-instance MimeUnrender RawJSON BS.ByteString where
-  mimeUnrender _ = Right . toStrict
 
 
 -- | Preserve Slack's form bytes until the handler verifies their signature.
@@ -221,8 +214,18 @@ data Routes mode = Routes
   , emailPreviewList :: mode :- "dev" :> RemoteHost :> "emails" :> Get '[HTML] (Html ())
   , emailPreview :: mode :- "dev" :> RemoteHost :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
   , reportPreview :: mode :- "dev" :> RemoteHost :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
+  , -- OAuth 2.1 for MCP clients, and the documents that let clients and directories find the server
+    oauthProtectedResource :: mode :- ".well-known" :> "oauth-protected-resource" :> CaptureAll "path" Text :> Header "Host" Text :> Get '[JSON] OAuth.ProtectedResource
+  , oauthServerMetadata :: mode :- ".well-known" :> "oauth-authorization-server" :> CaptureAll "path" Text :> Get '[JSON] OAuth.AuthServerMetadata
+  , oauthRegister :: mode :- "oauth" :> "register" :> ReqBody '[JSON] OAuth.ClientRegistration :> PostCreated '[JSON] OAuth.RegisteredClient
+  , oauthToken :: mode :- "oauth" :> "token" :> ReqBody '[FormUrlEncoded] OAuth.TokenRequest :> Post '[JSON] (Headers '[Header "Cache-Control" Text] OAuth.TokenResponse)
+  , oauthRevoke :: mode :- "oauth" :> "revoke" :> ReqBody '[FormUrlEncoded] Form :> Post '[JSON] NoContent
+  , aiCatalog :: mode :- ".well-known" :> "ai-catalog.json" :> Header "Host" Text :> Get '[JSON] AE.Value
+  , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
+  , -- After 'apiV1': its POST takes MCP calls, so only the other methods (a browser's GET) reach here.
+    mcpSetup :: mode :- "api" :> "v1" :> "mcp" :> RawM
   }
   deriving stock (Generic)
 
@@ -294,8 +297,16 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , emailPreviewList = \peer -> guardDevOnly peer *> emailPreviewListH
         , emailPreview = \peer -> (guardDevOnly peer *>) . emailPreviewH
         , reportPreview = \peer pid -> (guardDevOnly peer *>) . reportPreviewH projectTools pid
+        , oauthProtectedResource = OAuth.protectedResourceH
+        , oauthServerMetadata = OAuth.authServerMetadataH
+        , oauthRegister = OAuth.registerH
+        , oauthToken = OAuth.tokenH
+        , oauthRevoke = OAuth.revokeH
+        , aiCatalog = \host -> Reader.asks @AuthContext \ctx -> MCP.aiCatalog ctx.config host
+        , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
+        , mcpSetup = MCP.setupPage
         , cookieProtected = \sessionWithCookies ->
             Servant.hoistServerWithContext
               (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
@@ -313,8 +324,14 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1ServerAs actor principal =
-  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
-    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId request
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \origin protocolVersion method name (ApiT.McpBody body) ->
+    withRunInIO \run ->
+      run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId MCP.Envelope{..} >>= \case
+        MCP.Ok v -> Servant.respond (Servant.WithStatus @200 v)
+        MCP.Accepted -> Servant.respond (Servant.WithStatus @202 NoContent)
+        MCP.BadRequest v -> Servant.respond (Servant.WithStatus @400 v)
+        MCP.Forbidden v -> Servant.respond (Servant.WithStatus @403 v)
+        MCP.NotFound v -> Servant.respond (Servant.WithStatus @404 v)
 
 
 -- | MCP tool calls skip the auth handler, so 'MCP.runTool' applies its refusal to each of them.
@@ -517,6 +534,8 @@ cookieProtectedServer projectTools runNow =
     , -- Device auth
       deviceApprove = Auth.deviceApproveH Nothing
     , deviceApprovePost = Auth.deviceApproveH . Just
+    , oauthAuthorize = \responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource -> OAuth.authorizeH (OAuth.AuthorizeRequest responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource)
+    , oauthAuthorizePost = OAuth.authorizePostH
     , -- Sub-route handlers
       projects = projectsServer
     , logExplorer = slotted (Proxy @LogExplorerRoutes) logExplorerServer
@@ -1103,6 +1122,7 @@ errorFormatters env =
 
 -- The page-defined types "Web.Links" names but cannot import.
 type instance Opaque "AIThreads.AIChatForm" = AIThreads.AIChatForm
+type instance Opaque "OAuth.Consent" = OAuth.Consent
 type instance Opaque "AIThreads.AIPage" = AIThreads.AIPage
 type instance Opaque "AIThreads.CopilotDock" = AIThreads.CopilotDock
 type instance Opaque "AIThreads.CopilotForm" = AIThreads.CopilotForm
