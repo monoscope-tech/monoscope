@@ -1043,6 +1043,8 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
               , timefusionPgUrl = "test-db-connection-from-pool"
               , apiKeyEncryptionSecretKey = "monoscope123456123456monoscope12"
               , convertkitApiKey = ""
+              , -- Decisions stay off unless a spec opts in ('deciding', or DecisionsSpec's goldens), as in CI.
+                typesafeApiKey = ""
               , convertkitApiSecret = ""
               , requestPubsubTopics = ["monoscope-prod-default"]
               , -- Without this the field defaults to "" (no .env in CI), so clientMetadataH's

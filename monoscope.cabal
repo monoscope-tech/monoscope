@@ -845,6 +845,7 @@ test-suite integration-tests
       Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
+      Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
       Pkg.TestUtils
       ReplaySpec
@@ -1165,6 +1166,7 @@ test-suite test-dev
       Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
+      Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
       Pkg.TestUtils
       ReplaySpec
