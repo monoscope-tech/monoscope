@@ -167,7 +167,7 @@ module Models.Projects.Projects (
   getPersistentSession,
   SessionLapse (..),
   sessionLapse,
-  newPersistentSessionId,
+  newSession,
   -- Audit Log
   AuditEvent (..),
   AuditTarget (..),
@@ -1898,8 +1898,9 @@ data PersistentSession = PersistentSession
     via (GenericEntity '[Schema "users", TableName "persistent_sessions", PrimaryKey "id"] PersistentSession)
 
 
-newPersistentSessionId :: UUIDEff :> es => Eff es PersistentSessionId
-newPersistentSessionId = PersistentSessionId <$> genUUID
+-- | A fresh, empty session for the user: a login, an approved CLI device, or an MCP client's grant.
+newSession :: (DB es, UUIDEff :> es) => UserId -> Eff es PersistentSessionId
+newSession uid = PersistentSessionId <$> genUUID >>= \sid -> sid <$ insertSession sid uid (SessionData Map.empty)
 
 
 insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es ()

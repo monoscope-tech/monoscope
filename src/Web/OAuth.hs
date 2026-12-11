@@ -310,8 +310,7 @@ authorizePostH form = do
           chosen = parseMaybe "project_id" form & either (const Nothing) (>>= \pid -> find ((== pid) . (.id)) sess.persistentSession.projects.getProjects)
       case (parseMaybe @Text "decision" form, chosen) of
         (Right (Just "allow"), Just project) | not (Projects.isDemoGuest sess.user) -> do
-          sessId <- Projects.newPersistentSessionId
-          Projects.insertSession sessId sess.user.id (Projects.SessionData mempty)
+          sessId <- Projects.newSession sess.user.id
           code <- newToken "msc_"
           grantId <- genUUID
           EHasql.interpExecute_

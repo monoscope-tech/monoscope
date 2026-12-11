@@ -311,17 +311,17 @@ serve reg host pid env = do
     eraOf mid m params =
       let meta k = AE.Object params ^? key "_meta" . key (AK.fromText $ "io.modelcontextprotocol/" <> k)
           metaVersion = meta "protocolVersion" >>= preview _String
-          headerError = Left . BadRequest . rpcError mid (-32020)
+          bad code = Left . BadRequest . rpcError mid code
           named = if m == "resources/read" then textArg "uri" params else textArg "name" params
        in case metaVersion <|> mfilter (== latestVersion) env.protocolVersion of
             Nothing -> case env.protocolVersion of
               Just v | v `notElem` legacyVersions -> Left $ BadRequest $ unsupported mid v
               _ -> Right Legacy
             Just v
-              | env.method /= Just m -> headerError "Mcp-Method header is missing or does not match the request method"
-              | isNothing env.protocolVersion || isJust metaVersion && metaVersion /= env.protocolVersion -> headerError "MCP-Protocol-Version header is missing or does not match _meta"
-              | m `elem` ["tools/call", "resources/read", "prompts/get"] && env.name /= named -> headerError "Mcp-Name header is missing or does not match the request"
-              | isNothing metaVersion || isNothing (meta "clientCapabilities") -> Left $ BadRequest $ rpcError mid (-32602) "_meta must carry io.modelcontextprotocol/protocolVersion and clientCapabilities"
+              | env.method /= Just m -> bad (-32020) "Mcp-Method header is missing or does not match the request method"
+              | isNothing env.protocolVersion || isJust metaVersion && metaVersion /= env.protocolVersion -> bad (-32020) "MCP-Protocol-Version header is missing or does not match _meta"
+              | m `elem` ["tools/call", "resources/read", "prompts/get"] && env.name /= named -> bad (-32020) "Mcp-Name header is missing or does not match the request"
+              | isNothing metaVersion || isNothing (meta "clientCapabilities") -> bad (-32602) "_meta must carry io.modelcontextprotocol/protocolVersion and clientCapabilities"
               | v /= latestVersion -> Left $ BadRequest $ unsupported mid v
               | otherwise -> Right Modern
     unsupported mid v = rpc mid "error" $ AE.object ["code" AE..= (-32022 :: Int), "message" AE..= ("Unsupported protocol version" :: Text), "data" AE..= AE.object ["supported" AE..= supportedVersions, "requested" AE..= v]]
@@ -331,14 +331,14 @@ serve reg host pid env = do
       "server/discover" | Modern <- era -> ok $ cached $ AE.object ["supportedVersions" AE..= supportedVersions, "capabilities" AE..= capabilities, "instructions" AE..= instructions]
       "tools/list"
         | KM.member "cursor" params -> failWith (-32602) "Invalid cursor: tools/list returns every tool in one page"
-        | otherwise -> ok $ cached $ AE.object ["tools" AE..= [describeTool t | t <- Map.elems reg, isJust t.agentPolicy]]
+        | otherwise -> ok $ cached $ AE.object ["tools" AE..= map describeTool (Map.elems advertised)]
       "tools/call" -> case (textArg "name" params, fromMaybe KM.empty (KM.lookup "arguments" params >>= preview _Object)) of
         (Nothing, _) -> failWith (-32602) "Invalid params: name is required"
-        (Just toolName, args) -> case Map.lookup toolName reg of
-          Just t | isJust t.agentPolicy -> ok =<< runTool host pid t args
-          _ -> ok $ toolError ("Unknown tool: " <> toolName)
+        (Just toolName, args) -> maybe (ok $ toolError ("Unknown tool: " <> toolName)) (\t -> ok =<< runTool host pid t args) (Map.lookup toolName advertised)
       -- Nothing is offered under these; answering lets legacy clients probe without an error.
-      _ | Legacy <- era, Just k <- Map.lookup m (Map.fromList [("resources/list", "resources"), ("resources/templates/list", "resourceTemplates"), ("prompts/list", "prompts" :: AK.Key)]) -> ok $ AE.object [k AE..= ([] :: [AE.Value])]
+      "resources/list" | Legacy <- era -> ok $ AE.object ["resources" AE..= ([] :: [AE.Value])]
+      "resources/templates/list" | Legacy <- era -> ok $ AE.object ["resourceTemplates" AE..= ([] :: [AE.Value])]
+      "prompts/list" | Legacy <- era -> ok $ AE.object ["prompts" AE..= ([] :: [AE.Value])]
       _ -> failWith (-32601) ("Method not found: " <> m)
       where
         negotiated = fromMaybe (head legacyVersions) $ find (`elem` legacyVersions) (textArg "protocolVersion" params)
@@ -351,22 +351,23 @@ serve reg host pid env = do
           Legacy -> Ok $ rpcError mid code msg
           Modern -> (if code == -32601 then NotFound else BadRequest) $ rpcError mid code msg
         cached = over _Object (KM.insert "ttlMs" (AE.Number 300_000) . KM.insert "cacheScope" "private")
+    -- A tool without an agent policy (ingestion) is neither listed nor callable.
+    advertised = Map.filter (isJust . (.agentPolicy)) reg
     capabilities = AE.object ["tools" AE..= AE.object ["listChanged" AE..= True]]
     describeTool t =
       let (method, access) = case t.dispatch of
             ViaOpenApi b -> (b.method, (.access) =<< Map.lookup (b.method, b.path) apiOperations)
             ViaComposite m _ _ -> (H.renderStdMethod m, Nothing)
           readOnly = case t.agentPolicy of Just ReadOnly{} -> True; _ -> False
-          overwrites = method `elem` ([H.methodDelete, H.methodPut] :: [H.Method])
-          -- Overwrites (PUT, upserting applies), and deletions: those, and bulk actions offering one, need an admin.
-          admin = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin]
-          destructive = not readOnly && (method == H.methodPut || "apply_" `T.isPrefixOf` t.name || admin && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name))
+          overwrites = method == H.methodPut || "apply_" `T.isPrefixOf` t.name
+          -- Deletions, and bulk actions offering one, are the ones that need an admin.
+          deletes = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin] && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name)
        in AE.object
             [ "name" AE..= t.name
             , "title" AE..= toolTitle t.name
             , "description" AE..= t.description
             , "inputSchema" AE..= t.inputSchema
-            , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= destructive, "idempotentHint" AE..= (readOnly || overwrites || "apply_" `T.isPrefixOf` t.name), "openWorldHint" AE..= False]
+            , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
             ]
 
 
@@ -395,7 +396,7 @@ toolTitle n = case T.splitOn "_" n of
   w : ws -> unwords $ T.toTitle (word w) : map word ws
   [] -> n
   where
-    word w = fromMaybe w $ Map.lookup w (Map.fromList [("api", "API"), ("yaml", "YAML"), ("nl", "(natural language)"), ("ack", "acknowledge"), ("unack", "unacknowledge")])
+    word = \case "api" -> "API"; "yaml" -> "YAML"; "nl" -> "(natural language)"; "ack" -> "acknowledge"; "unack" -> "unacknowledge"; w -> w
 
 
 -- | The identity every handshake and the server card share.

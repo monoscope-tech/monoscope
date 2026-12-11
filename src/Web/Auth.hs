@@ -765,8 +765,7 @@ data Signin = Existing {userId :: Projects.UserId} | Created {userId :: Projects
 authorizeUserAndPersist :: (DB es, HTTP :> es, Time :> es, UUIDEff :> es) => Maybe Text -> Bool -> Text -> Text -> Text -> Text -> Eff es (Projects.PersistentSessionId, Signin)
 authorizeUserAndPersist convertkitApiKeyM sudo firstName lastName picture email = do
   signin <- userIdForEmail sudo firstName lastName picture email
-  persistentSessId <- Projects.newPersistentSessionId
-  Projects.insertSession persistentSessId signin.userId (Projects.SessionData Map.empty)
+  persistentSessId <- Projects.newSession signin.userId
   _ <- whenJust convertkitApiKeyM \ckKey -> addConvertKitUser ckKey email firstName lastName
   pure (persistentSessId, signin)
 
@@ -931,8 +930,7 @@ deviceApproveH formM = do
     if form.confirm /= Just True
       then pure $ Just (userCode, requester)
       else do
-        persistentSessId <- lift Projects.newPersistentSessionId
-        lift $ Projects.insertSession persistentSessId sess.user.id (Projects.SessionData Map.empty)
+        persistentSessId <- lift $ Projects.newSession sess.user.id
         let sessUuid = persistentSessId.getPersistentSessionId
         updated <-
           lift
