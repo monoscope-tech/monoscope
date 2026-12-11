@@ -807,16 +807,7 @@ cmd_local() {
   # Host checks and fully attested selections never queue behind another session.
   if [ "${CI_LOCAL_LOCKED:-}" != true ]; then
     local rc=0
-    python3 -c '
-import fcntl, os, sys
-with open(sys.argv[1], "w") as lock:
-    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("ci: waiting for another local CI run", file=sys.stderr)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    os.set_inheritable(lock.fileno(), True)
-    os.execvpe(sys.argv[2], [sys.argv[2], "local", *sys.argv[3:]], {**os.environ, "CI_LOCAL_LOCKED": "true"})
-' "${TMPDIR:-/tmp}/monoscope-ci-$(id -u).lock" "$0" "${container_checks[@]}" || rc=$?
+    locked ci env CI_LOCAL_LOCKED=true "$0" local "${container_checks[@]}" || rc=$?
     collect_host "$host_pid" "$host_log" || host_rc=$?
     rm -f "$host_fp"
     collect_host "$release_pid" "$release_log" || host_rc=$?
@@ -936,7 +927,25 @@ TF_REMOTE=${MONOSCOPE_TF_REMOTE:-https://github.com/monoscope-tech/timefusion}
 
 image_exists() { docker manifest inspect "$IMAGE:$1" >/dev/null 2>&1; }
 
+# Run argv holding the host-wide <name> lock, waiting (and saying so) while another run holds it.
+# The descriptor is inherited, so the lock lasts until argv exits.
+locked() { # <name> <argv...>
+  python3 -c '
+import fcntl, os, sys
+with open(sys.argv[1], "w") as lock:
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"ci: waiting for another {sys.argv[2]} run", file=sys.stderr)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    os.set_inheritable(lock.fileno(), True)
+    os.execvp(sys.argv[3], sys.argv[3:])
+' "${TMPDIR:-/tmp}/monoscope-$1-$(id -u).lock" "$1" "${@:2}"
+}
+
 cmd_image() { # [sha] — build and push the production image for a commit
+  # One build at a time: concurrent builds split the emulated builder (four ran at 346s/module),
+  # and a build queued behind one of the same tree reuses the image it pushed.
+  [ "${CI_IMAGE_LOCKED:-}" = true ] || { locked image env CI_IMAGE_LOCKED=true "$0" image "$@"; return; }
   local sha
   sha=${1:-HEAD}
   sha=$(git rev-parse "$sha^{commit}")
