@@ -1701,6 +1701,8 @@ spec = around withTestResources do
       -- Any catalog routine that may act; report templates install read-only.
       template <- maybe (fail "routine catalog must not be empty") pure $ Issues.routineTemplate "telemetry-quality-check"
       length Issues.routineTemplates `shouldSatisfy` (>= 15)
+      -- Monitoring gaps kept alert-quality-review's key, so installs of the older template upgrade in place.
+      (.title) <$> Issues.routineTemplate "alert-quality-review" `shouldBe` Just "Monitoring gaps"
       (needsTitle, summary, listed, scheduled, paused, resumed, deleted) <- runTestBg frozenTime tr do
         startConversation (conversation 1) Issues.CTWeb
         needsTitle <- isNothing <$> Issues.getConversationTitle testPid (conversation 1)
