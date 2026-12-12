@@ -1920,13 +1920,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let config = directory </> "maintenance.json"
         cache = directory </> "cache"
         unknown = cache </> "operator-file"
-    writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (maxBound :: Word64)]
+    -- minFreePercent 0: the budget under test is the configured one, whatever the host's disk holds.
+    writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (maxBound :: Word64), "minFreePercent" AE..= (0 :: Int)]
     (initialized, _) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
     initialized `shouldBe` ExitSuccess
     doesDirectoryExist cache `shouldReturn` True
     writeFileBS unknown "Retain this unknown file."
     for_ [0, maxBound] \budget -> do
-      writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (budget :: Word64)]
+      writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (budget :: Word64), "minFreePercent" AE..= (0 :: Int)]
       (status, output) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
       report <- either fail pure $ AE.eitherDecodeStrict @Workspace.MaintenanceReport $ encodeUtf8 output
       Workspace.maintenanceBudgetMet report `shouldBe` (budget == maxBound)
@@ -2259,7 +2260,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
               parse (field "projectId") record `shouldReturn` testPid
             let maintenanceConfig = directory </> "maintenance.json"
                 maintain budget = do
-                  writeFileLBS maintenanceConfig $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= remote, "maxBytes" AE..= (budget :: Word64)]
+                  writeFileLBS maintenanceConfig $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= remote, "maxBytes" AE..= (budget :: Word64), "minFreePercent" AE..= (0 :: Int)]
                   (maintenanceStatus, maintenanceOutput) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", maintenanceConfig]
                   report <- either fail pure $ AE.eitherDecodeStrict @Workspace.MaintenanceReport $ encodeUtf8 maintenanceOutput
                   maintenanceStatus `shouldBe` if Workspace.maintenanceBudgetMet report then ExitSuccess else ExitFailure 1

@@ -245,7 +245,8 @@ data Operation = Lookup | Prepare FilePath Int | Archive | Restore
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
 
 
-data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: FilePath, maxBytes :: Word64}
+-- | @minFreePercent@: the free share of the disk the budget shrinks to keep (default 15).
+data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: FilePath, maxBytes :: Word64, minFreePercent :: Maybe Word64}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
 
@@ -856,7 +857,7 @@ maintain options = do
       outcome <- tryAny $ reclaimLeases root pid >> recoverStages root options.remote pid
       pure (pid, outcome)
     usedAfterRecovery <- allocated root
-    budget <- either (const options.maxBytes) (\(size, free) -> pressureBudget options.maxBytes size free usedAfterRecovery) <$> tryAny (diskSpace root)
+    budget <- either (const options.maxBytes) (\(size, free) -> pressureBudget (fromMaybe 15 options.minFreePercent) options.maxBytes size free usedAfterRecovery) <$> tryAny (diskSpace root)
     -- Every project is pruned each run, not only over budget: entries idle for a week leave for the remote anyway.
     initial <- forM recognized \pid -> (pid,) <$> allocated (root </> projectText pid)
     (reports, failed, _) <-
@@ -889,19 +890,21 @@ maintain options = do
         _ -> fail "Unreadable df output"
 
 
--- | The cache's budget: its configured size, shrunk by however far the disk it shares has fallen under 15% free.
+-- | The cache's budget: its configured size, shrunk by however far the disk it shares has fallen under @percent@ free.
 --
--- >>> pressureBudget 100 1000 200 50
+-- >>> pressureBudget 15 100 1000 200 50
 -- 100
--- >>> pressureBudget 1000 1000 100 400
+-- >>> pressureBudget 15 1000 1000 100 400
 -- 350
--- >>> pressureBudget 300 1000 100 400
+-- >>> pressureBudget 15 300 1000 100 400
 -- 300
--- >>> pressureBudget 1000 1000 0 100
+-- >>> pressureBudget 15 1000 1000 0 100
 -- 0
-pressureBudget :: Word64 -> Word64 -> Word64 -> Word64 -> Word64
-pressureBudget maxBytes size free used =
-  let deficit = toInteger size * 15 `div` 100 - toInteger free
+-- >>> pressureBudget 0 1000 1000 0 100
+-- 1000
+pressureBudget :: Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> Word64
+pressureBudget percent maxBytes size free used =
+  let deficit = toInteger size * toInteger percent `div` 100 - toInteger free
    in if deficit <= 0 then maxBytes else min maxBytes $ fromInteger $ max 0 $ toInteger used - deficit
 
 
