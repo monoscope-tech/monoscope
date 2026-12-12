@@ -605,6 +605,11 @@ deploy-status:
 deploy-worker:
 	./scripts/ci/ci.sh deploy-worker
 
+# Restart the proof worker (e.g. after editing /etc/monoscope/impact-worker.env) once no review is
+# running, the way worker-follow does; a bare `systemctl restart` kills the reviews in flight.
+worker-restart:
+	./scripts/ci/ci.sh worker-restart
+
 # Install the worker host's timer that follows every production deploy (CI's included) onto the
 # proof worker, restarting it only when the worker's inputs changed. Once per host.
 worker-follow-install:
@@ -653,6 +658,6 @@ tf-image:
 builder-rm:
 	./scripts/ci/ci.sh builder rm
 
-.PHONY: ci ci-signoff ci-status ci-shell land ci-down ci-clean ci-selftest deploy-image image-follow image-follow-install image-follow-uninstall tmux-image-follow ship kafka-topics deploy-app rollback-app deploy-status deploy-worker worker-follow-install builder-setup builder-status builder-rm tf-image
+.PHONY: ci ci-signoff ci-status ci-shell land ci-down ci-clean ci-selftest deploy-image image-follow image-follow-install image-follow-uninstall tmux-image-follow ship kafka-topics deploy-app rollback-app deploy-status deploy-worker worker-restart worker-follow-install builder-setup builder-status builder-rm tf-image
 
 .PHONY: all test fmt fmt-check hpack-check lint fix-lint live-reload kill-live-reload live-reload-cli live-reload-doctests live-test-dev tmux-live-test-dev build-chart-cli build-chart-cli-linux tmux-live-reload tmux-live-reload-cli tmux-pin-here tmux-unpin tmux-web-components-watch tmux-minio-local kill-web-components-watch web-components-watch e2e-install test-e2e test-e2e-real test-e2e-ui gen-proto sync-otel-proto update-otel-proto minio-local timefusion-start timefusion-stop test-integration-tf
