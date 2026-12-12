@@ -222,7 +222,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           setupStep_ "1" "Add Monoscope's skills" $ cmd_ "npx skills add monoscope-tech/skills"
           setupStep_ "2" "Install the CLI and log in" $ cmd_ "curl -fsSL https://monoscopehq.com/install.sh | sh"
           setupStep_ "3" "Connect the MCP server" do
-            cmd_ $ host <> mcpPath
+            cmd_ serverUrl
             p_ [class_ "text-xs text-textWeak"] do
               "Sign in with Monoscope. For clients without OAuth, use a Bearer token. "
               a_ ([href_ $ urls.apiGet d.pid, class_ "text-textBrand hover:underline"] <> navTabAttrs) "Create a key"
@@ -232,6 +232,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           copyButton_ "btn btn-sm btn-primary gap-1.5" "w-3.5 h-3.5" "#agent-prompt.textContent" []
       where
         host = T.dropWhileEnd (== '/') d.hostUrl
+        serverUrl = host <> mcpPath
         setupStep_ :: Text -> Text -> Html () -> Html ()
         setupStep_ n label body = li_ [class_ "flex gap-3"] do
           span_ [class_ "flex size-5 shrink-0 items-center justify-center rounded-full bg-fillWeak text-[11px] font-semibold tabular-nums text-textWeak"] $ toHtml n
@@ -245,7 +246,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
             [ "Connect to my Monoscope project " <> d.pid.toText <> ":"
             , "1. Add the skills: npx skills add monoscope-tech/skills"
             , "2. Install the CLI and log in: curl -fsSL https://monoscopehq.com/install.sh | sh && monoscope auth login && monoscope config set project " <> d.pid.toText
-            , "3. Add the remote HTTP MCP server " <> host <> mcpPath <> " and let me sign in with Monoscope using OAuth."
+            , "3. Add the remote HTTP MCP server " <> serverUrl <> " and let me sign in with Monoscope using OAuth."
             , "Then list today's open issues to confirm."
             ]
 

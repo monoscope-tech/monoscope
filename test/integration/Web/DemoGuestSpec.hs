@@ -77,7 +77,7 @@ spec = around withTestResources $ describe "Shared demo guest" do
             [ httpStatus who (Uptime.uptimeCheckPostH testPid uptime)
             , httpStatus who (Uptime.statusPagePostH testPid (Uptime.StatusPageForm "Acme Status" slug (Just "x") UptimeM.VPublic []))
             , httpStatus who (Settings.prometheusTestH testPid scrape)
-            , httpStatus who (Onboarding.onboardingCreateUptimesPostH testPid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["[\"https://api.acme.com/health\",\"Acme\",200]"]})
+            , httpStatus who (Onboarding.onboardingCreateUptimesPostH testPid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["{\"url\":\"https://api.acme.com/health\",\"name\":\"Acme\",\"expectedStatus\":200}"]})
             , httpStatus who (AIThreads.routineInstallPostH testPid (AIThreads.RoutineTemplateForm "unknown"))
             , httpStatus who (AIThreads.startThreadPostHWithTools Nothing testPid (formOf "query=Every+hour&mode=routine&intervalMinutes=15"))
             , httpStatus who (Monitors.alertUpsertPostH testPid (formOf "alertThreshold=1&direction=above&title=t&severity=warning&subject=s&message=m&query=name%20!%3D%20null&since=1H&from=&to="))

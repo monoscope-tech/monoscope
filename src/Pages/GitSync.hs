@@ -803,9 +803,10 @@ githubAppCallbackH instIdM _setupAction stateM codeM = do
           GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid >>= \case
             Left err -> pure $ ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
             Right () -> do
-              account <- case attempt.destination of
-                GitSync.InstallOnboarding -> find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
-                _ -> pure Nothing
+              account <-
+                if attempt.destination == GitSync.InstallOnboarding
+                  then find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
+                  else pure Nothing
               pure $ Continue "GitHub account verified. Continuing setup." $ urls.repositoryConnectGet attempt.projectId ((.id) <$> account)
         (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> do
           nonce <- GitSync.createInstallationAttempt session.persistentSession.id attempt{GitSync.step = GitSync.AuthorizeApp iid}

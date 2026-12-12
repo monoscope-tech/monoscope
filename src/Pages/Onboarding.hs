@@ -201,29 +201,16 @@ onboardingQuickStartPostH pid form = do
   let cleanTitle = let t = T.strip form.projectName in if T.null t then project.title else t
       cleanLoc = let l = T.strip form.location in if l `elem` ["usa", "eu", "asia"] then l else "usa"
       answers = HI.AsJsonb $ AE.object ["location" AE..= cleanLoc, "companyName" AE..= cleanTitle]
-      stepName = show QuickStart :: Text
-  when (form.monitorErrors == Just True && Projects.isOnboarding project.paymentPlan && stepName `notElem` project.onboardingStepsCompleted) do
-    let title = "HTTP server errors"
-        input = def{Monitor.title, Monitor.query = "status_code >= 500 | summarize count()", Monitor.alertThreshold = 5, Monitor.timeWindowMins = 60, Monitor.checkIntervalMins = 60}
-    existing <- Monitors.queryMonitorByTitle pid title
-    when (isNothing existing) do
-      now <- Time.currentTime
-      mid <- Monitors.QueryMonitorId <$> UUIDEff.genUUID
-      monitor <- either (const $ throwError err500) pure $ Monitor.monitorFromInput pid now mid Nothing input
-      Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) True monitor >>= \case
-        Nothing -> void $ Monitors.queryMonitorUpsert monitor
-        Just breach -> addErrorToast "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach)
-  Hasql.interpExecute_
-    [HI.sql|
-      UPDATE projects.projects
-      SET title = #{cleanTitle},
-          questions = COALESCE(questions, '{}'::jsonb) || #{answers},
-          onboarding_steps_completed = CASE
-            WHEN #{stepName} = ANY(COALESCE(onboarding_steps_completed, ARRAY[]::text[])) THEN onboarding_steps_completed
-            ELSE array_append(COALESCE(onboarding_steps_completed, ARRAY[]::text[]), #{stepName})
-          END
-      WHERE id = #{pid}
-    |]
+  Hasql.interpExecute_ [HI.sql|UPDATE projects.projects SET title = #{cleanTitle}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} WHERE id = #{pid}|]
+  firstSave <- Projects.completeOnboardingStep pid (show QuickStart)
+  when (firstSave == 1 && form.monitorErrors == Just True && Projects.isOnboarding project.paymentPlan) do
+    let input = def{Monitor.title = "HTTP server errors", Monitor.query = "status_code >= 500 | summarize count()", Monitor.alertThreshold = 5, Monitor.timeWindowMins = 60, Monitor.checkIntervalMins = 60}
+    now <- Time.currentTime
+    mid <- Monitors.QueryMonitorId <$> UUIDEff.genUUID
+    monitor <- either (const $ throwError err500) pure $ Monitor.monitorFromInput pid now mid Nothing input
+    Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) True monitor >>= \case
+      Nothing -> void $ Monitors.queryMonitorUpsert monitor
+      Just breach -> addErrorToast "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach)
   dest <- case form.next of
     "auto" -> do
       hasGitHub <- any (isJust . (.installationId)) <$> GitSync.getGitHubCredentials pid
@@ -276,9 +263,10 @@ onboardingCreateUptimesPostH :: Projects.ProjectId -> CreateUptimesForm -> ATAut
 onboardingCreateUptimesPostH pid form = do
   (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
-  let selected = ordNubOn (.url) $ mapMaybe selectedCheck form.selected
+  let valid = mapMaybe selectedCheck form.selected
+      selected = ordNubOn (.url) valid
       cap = (Projects.planLimits project.paymentPlan).uptimeChecks
-  forM_ (take cap selected) $ PromCfg.ensureUptime cap pid
+  forM_ (take 4 selected) $ PromCfg.ensureUptime cap pid
   checks <- PromCfg.configsByProjectId pid PromCfg.CKUptime
   let saved = mapMaybe (\s -> find (\c -> c.enabled && c.url == s.url) checks) selected
       title = fromMaybe project.title $ mfilter (not . T.null) (T.strip <$> form.projectName)
@@ -288,10 +276,10 @@ onboardingCreateUptimesPostH pid form = do
       else do
         markStepCompleted pid (show MonitorUrl)
         Uptime.ensureDefaultStatusPage pid title $ map (.id.unUUIDId) saved
-  addRespHeaders $ CreatedUptimesHtml pid (map (\c -> (c.name, c.url)) saved) (length saved < length selected) page (T.dropWhileEnd (== '/') appCtx.config.hostUrl)
+  addRespHeaders $ CreatedUptimesHtml pid (map (\c -> (c.name, c.url)) saved) (length valid < length form.selected || length saved < length selected) page (T.dropWhileEnd (== '/') appCtx.config.hostUrl)
   where
     selectedCheck entry = do
-      (url, label, expected) <- AE.decodeStrict (encodeUtf8 entry)
+      SelectedEndpoint url label expected <- AE.decodeStrict (encodeUtf8 entry)
       guard $ safeScrapeUrl url && expected >= 200 && expected < 400
       pure PromCfg.UptimeSpec{name = if T.null label then url else label, url, interval = 60, expected, regions = [], method = PromCfg.MGet, headers = PromCfg.RequestHeaders mempty, body = Nothing, contains = Nothing, teams = []}
 
@@ -371,6 +359,11 @@ data DiscoverUrlForm = DiscoverUrlForm
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
+
+
+data SelectedEndpoint = SelectedEndpoint {url :: Text, name :: Text, expectedStatus :: Int}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data CreateUptimesForm = CreateUptimesForm
@@ -874,7 +867,7 @@ renderQuickUptimeForm_ pid suggestions =
             input_
               $ [ type_ "checkbox"
                 , name_ "selected"
-                , value_ $ decodeUtf8 $ AE.encode (s.url, s.name, s.expectedStatus)
+                , value_ $ decodeUtf8 $ AE.encode (SelectedEndpoint s.url s.name s.expectedStatus)
                 , class_ "checkbox checkbox-sm checkbox-primary mt-0.5 shrink-0"
                 ]
               <> [checked_ | s.recommended]
@@ -904,7 +897,7 @@ renderCreatedUptimes CreatedUptimesHtml{..} =
         <> " uptime "
         <> bool "checks" "check" (length createdChecks == 1)
         <> " enabled"
-    when incomplete $ p_ [role_ "alert", class_ "text-sm text-textError"] "Some checks are paused, share a name or exceed your plan limit."
+    when incomplete $ p_ [role_ "alert", class_ "text-sm text-textError"] "Some selections could not be enabled. Check the URL, name and plan limit."
     a_ [href_ (urls.monitors createdPid).uptimeGet, target_ "_blank", rel_ "noopener", class_ "text-sm text-textBrand hover:underline"] "View live uptime results"
     ul_ [class_ "space-y-1 text-xs text-textWeak"] do
       forM_ createdChecks \(name, u) ->

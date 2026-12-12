@@ -182,6 +182,11 @@ spec = around withTestResources do
     (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
+  it "onboardingQuickStart_concurrentSubmissionsCreateOneMonitor" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))
+    dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60 AND deactivated_at IS NULL" (Only pid) `shouldReturn` 1
+
   it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step m = call tr (Onboarding.onboardingGetH pid m) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d
@@ -193,7 +198,7 @@ spec = around withTestResources do
     (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{monitorErrors = Nothing, projectName = "Acme Cloud", location = "eu", next = "url"}
     lookupResponseHeader @"HX-Redirect" qsHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=MonitorUrl")
     -- Creating uptime checks also creates an internal status page
-    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["[\"https://api.acme.com/health\",\"Acme Health\",200]"]}
+    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["{\"url\":\"https://api.acme.com/health\",\"name\":\"Acme Health\",\"expectedStatus\":200}"]}
     length created.createdChecks `shouldBe` 1
     created.createdStatusPage `shouldSatisfy` isJust
     project <- projectOf tr pid

@@ -37,6 +37,7 @@ import Data.Yaml qualified as Yaml
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Exception (trySync)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -1546,7 +1547,10 @@ repositoryConnectPostH pid cid form = do
     Right () -> do
       when page.content.onboarding $ for_ page.conf.currProject \project -> do
         ctx <- Effectful.Reader.Static.ask @AuthContext
-        whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+        let provision = whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+        whenLeftM_ (trySync provision) \err -> do
+          Log.logWarn "Auto Improve setup failed" (pid, displayException err)
+          addErrorToast "Auto Improve setup needs attention" (Just "Check your project routines.")
       addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
       redirectCS $ if page.content.onboarding then stepUrl pid Projects.AutoInstrument else urls.repositoriesGet pid Nothing Nothing
       addRespHeaders page

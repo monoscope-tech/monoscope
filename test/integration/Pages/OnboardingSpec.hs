@@ -23,19 +23,21 @@ spec :: Spec
 spec = around withTestResources $ describe "Onboarding" do
   it "onboardingUptime_retriesReuseTheCheckWithoutFabricatingProbeResults" \tr -> do
     pid <- createTestProject tr "Shop"
-    let create = Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["[\"https://example.com\",\"Shop\",204]"] (Just "Store"))
+    let create = Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
     replicateM_ 2 $ httpStatus tr (void create) `shouldReturn` 200
     dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.check_results WHERE project_id = ?|] (Only pid) `shouldReturn` 0
     dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.prometheus_scrape_configs WHERE project_id = ? AND kind = 'uptime' AND expected_status = 204|] (Only pid) `shouldReturn` 1
     dbOne @_ @Int tr [sql|SELECT cardinality(check_ids) FROM apis.status_pages WHERE project_id = ?|] (Only pid) `shouldReturn` 1
 
+    invalid <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["bad", "{\"url\":\"https://example.com/error\",\"name\":\"error\",\"expectedStatus\":404}"] Nothing)
+    (invalid.createdChecks, invalid.incomplete) `shouldBe` ([], True)
     pages <- renderT <$> call tr (Uptime.statusPagesGetH pid)
     pages `shouldContainAll` ["Store Status", "Awaiting first result"]
 
   it "onboardingUptime_keepsNewChecksOffExistingPublicPages" \tr -> do
     pid <- createTestProject tr "Shop"
     Right _ <- call tr $ Uptime.statusPagePostH pid (Uptime.StatusPageForm "Public" "shop" Nothing Health.VPublic [])
-    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["[\"https://example.com\",\"Shop\",204]"] (Just "Store"))
+    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
     (.visibility) <$> created.createdStatusPage `shouldBe` Just Health.VInternal
 
   -- 2026-11 audit: quick-start and finish were gated at membership, so a read-only viewer
