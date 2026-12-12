@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accepts, createBucket, freePort, overlay, overlayDigests, parse, start, waitFor } from '../service.mjs';
+import { accepts, binaries, createBucket, freePort, overlay, overlayDigests, parse, start, waitFor } from '../service.mjs';
 
 test('parse takes add-ons, keyed apart from the plain service', () => {
   assert.deepEqual([parse('postgres@16+timescaledb').key, parse('postgres@16+timescaledb').version, parse('postgres@16+timescaledb').addons.length], ['postgres+timescaledb', '16', 1]);
@@ -54,6 +54,8 @@ exit 0`);
     assert.match(url, /^redis:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(await start('redis@7', options), url);
     assert.deepEqual(readFileSync(join(root, 'calls'), 'utf8').trim().split('\n'), ['where conda:redis-server@7', 'install conda:redis-server@7', 'where conda:redis-server@7']);
+    // Fix checks run in-process test setups (tmp-postgres needs initdb on PATH): bin installs without starting.
+    assert.equal(await binaries('redis@7', options), join(tool, 'bin'));
   } finally {
     const { pid } = JSON.parse(readFileSync(join(root, 'services', 'redis', 'state.json'), 'utf8'));
     process.kill(pid);
@@ -62,7 +64,7 @@ exit 0`);
 });
 
 test('the CLI prints usage for a bad command', () => {
-  assert.throws(() => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, 'stop'], { stdio: 'pipe' }), /usage: proof-service start/);
+  assert.throws(() => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, 'stop'], { stdio: 'pipe' }), /usage: proof-service start\|bin/);
 });
 
 // A release asset can be replaced by anyone with contents:write; its bytes are native code postgres preloads.

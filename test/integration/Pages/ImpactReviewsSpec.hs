@@ -4966,7 +4966,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     store <- storeIn directory
     let repository = directory </> "repository"
         fid = UUIDId $ UUID.fromWords 96 0x4000 0x80000000 n
-        blocker = Agent.FixBlocker "retry_token drops its caller's token." "No regression could be admitted."
+        blocker = Agent.FixBlocker "retry_token drops its caller's token." "No regression could be admitted." Nothing
         script = "set -eu\n. ./runtime.sh\n[ \"$(retry_token original)\" = original ] || { echo 'retry token lost'; exit 1; }\n" :: Text
         unfixed = [SdkTool "submit_fix" $ AE.toJSON $ Agent.Unfixed @Text blocker, SdkText "Blocked."]
         candidate =
@@ -5176,6 +5176,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
     sweep
     fixed `shouldReturn` [Only issue]
 
+  -- Shipbubble (2026-12-11): its one service did not name its repository, so the repository had no mapping, every
+  -- pull request was NotReviewable with nothing logged, and autofix never ran. A repository-wide mapping covers every
+  -- service, and a connected repository with no mapping at all says so.
+  it "repositoryWideMapping_fixesAnyServiceAndAnUnmappedRepositoryIsReported" \tr -> do
+    setup tr
+    dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only testPid)
+    [mapping] <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
+    issue <- seedIssue tr (issueSeed Issues.RuntimeException "repository-wide"){service = Just "production-checkout-api", at = frozenTime}
+    setTestTime tr.trTestClock $ addUTCTime 7200 frozenTime
+    map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5) `shouldReturn` [issue]
+    base <- fixRevision revision
+    let fid = UUIDId $ UUID.fromWords 98 0 0 1
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ?" (Only testPid)
+    (_, spans) <- withCapturedSpans \_ -> deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [textAttr hook "monoscope.webhook.outcome" | (_, hook) <- spans, hotName hook == "github.webhook"] `shouldBe` [Just "Unmapped"]
+
   -- 2026-11-26: ~80 issues each got a fresh hour-long fix attempt every 23 h, all failing the same way.
   it "autofix_backsOffRepeatedFixesAndTriesUntriedIssuesFirst" \tr -> do
     (mapping, issue, base) <- fixFixture tr "autofix-backoff"
@@ -5197,6 +5214,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.issue_fix_jobs SET result = '{}'::jsonb, investigation = '{}'::jsonb, finished_at = now() WHERE run_id = ?" (Only fid1)
     ranHoursAgo 120
     candidates `shouldReturn` [untried]
+    -- 2026-12: 39 Talstack runs in a week re-found an open Monoscope PR already fixing their issue; that verdict is final.
+    let fid2 = UUIDId $ UUID.fromWords 97 0 0 3
+    runQueryEffect tr (Fixes.createRun testPid fid2 untried mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid2
+    runQueryEffect tr (Fixes.queueJob testPid user fid2) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, finished_at = now(), created_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "x" "PR #792 already fixes it" (Just 792), addUTCTime (-120 * 3600) now, fid2)
+    dbExec tr "UPDATE projects.issue_fix_runs SET created_at = ? WHERE id = ?" (addUTCTime (-120 * 3600) now, fid2)
+    candidates `shouldReturn` []
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"

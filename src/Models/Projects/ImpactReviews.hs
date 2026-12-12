@@ -9,6 +9,7 @@ module Models.Projects.ImpactReviews (
   pullRequestEvent,
   askedFor,
   Reception (..),
+  answered,
   PullRequestEvent (..),
   Ask (..),
   Command (..),
@@ -189,10 +190,15 @@ data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigg
 
 
 -- | What a delivery did: queued a review, joined one already queued or running, or neither
--- (closed, not linked to any project, or a mode that waits to be asked).
-data Reception = RunQueued | JoinedRun | NotReviewable
+-- (closed, not linked to any project, or a mode that waits to be asked). 'Unmapped': a connected
+-- repository without a code mapping, which reviews nothing until it gets one.
+data Reception = RunQueued | JoinedRun | NotReviewable | Unmapped
   deriving stock (Eq, Generic, Read, Show)
   deriving (HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" Reception
+
+
+answered :: Reception -> Bool
+answered = \case RunQueued -> True; JoinedRun -> True; NotReviewable -> False; Unmapped -> False
 
 
 data PullRequestState = Open | Draft | Closed
@@ -441,7 +447,10 @@ receiveEvent request event =
   ), jobs AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
     SELECT now(), 'queued', jsonb_build_object('tag', 'ReviewPullRequest', 'contents', id) FROM queued RETURNING 1
-  ) SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs) THEN #{RunQueued} WHEN EXISTS (SELECT 1 FROM decided WHERE queue) THEN #{JoinedRun} ELSE #{NotReviewable} END|]
+  ) SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs) THEN #{RunQueued} WHEN EXISTS (SELECT 1 FROM decided WHERE queue) THEN #{JoinedRun}
+    WHEN NOT EXISTS (SELECT 1 FROM eligible) AND EXISTS (SELECT 1 FROM projects.repositories r JOIN projects.git_credentials c ON c.id = r.credential_id AND c.project_id = r.project_id
+      WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId} AND lower(r.owner) = #{event.owner} AND lower(r.repo) = #{event.repo}) THEN #{Unmapped}
+    ELSE #{NotReviewable} END|]
 
 
 -- | Whether a review of the pull request was ever asked for, by a member or by Monoscope for its fix.

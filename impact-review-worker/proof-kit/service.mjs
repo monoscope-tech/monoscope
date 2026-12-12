@@ -106,20 +106,31 @@ export async function waitFor(port, { timeoutMs = 60000, alive = () => true } = 
 const bootId = () => { try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return ''; } };
 const running = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-export async function start(spec, { root = process.env.PROOF_SERVICES ?? join(tmpdir(), 'proof-services'), mise = process.env.PROOF_MISE ?? 'mise' } = {}) {
-  const { name, key, service, version, addons } = parse(spec);
+const defaults = { root: process.env.PROOF_SERVICES ?? join(tmpdir(), 'proof-services'), mise: process.env.PROOF_MISE ?? 'mise' };
+
+// Installs a service's tool (and add-ons) through mise once; an installed tool, cached in the workspace
+// checkpoint, needs no install, which may consult the remote index.
+async function install(spec, mise) {
+  const parsed = parse(spec), { service, version, addons } = parsed;
+  const env = { ...process.env, MISE_YES: '1', ...service.mise };
+  const where = () => execFileSync(mise, ['where', `${service.tool}@${version}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  let prefix;
+  try { prefix = where(); } catch { execFileSync(mise, ['install', `${service.tool}@${version}`], { env, stdio: ['ignore', 'ignore', 'inherit'] }); prefix = where(); }
+  for (const addon of addons) await addon.install(prefix, version);
+  return { ...parsed, env, prefix };
+}
+
+export const binaries = async (spec, { mise = defaults.mise } = {}) => join((await install(spec, mise)).prefix, 'bin');
+
+export async function start(spec, { root = defaults.root, mise = defaults.mise } = {}) {
+  const { key } = parse(spec);
   const dir = join(root, key), state = join(dir, 'state.json');
   // A workspace checkpoint keeps the state file but not the process, so a state from another boot is stale.
   if (existsSync(state)) {
     const last = JSON.parse(readFileSync(state, 'utf8'));
     if (last.boot === bootId() && running(last.pid) && await accepts(last.port)) return last.url;
   }
-  const env = { ...process.env, MISE_YES: '1', ...service.mise };
-  // An installed tool (cached in the workspace checkpoint) needs no install, which may consult the remote index.
-  const where = () => execFileSync(mise, ['where', `${service.tool}@${version}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  let prefix;
-  try { prefix = where(); } catch { execFileSync(mise, ['install', `${service.tool}@${version}`], { env, stdio: ['ignore', 'ignore', 'inherit'] }); prefix = where(); }
-  for (const addon of addons) await addon.install(prefix, version);
+  const { name, service, addons, env, prefix } = await install(spec, mise);
   const bin = join(prefix, 'bin');
   const data = join(dir, 'data'), log = join(dir, 'log');
   rmSync(dir, { recursive: true, force: true });
@@ -140,12 +151,12 @@ export async function start(spec, { root = process.env.PROOF_SERVICES ?? join(tm
 }
 
 if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, spec] = process.argv.slice(2);
-  if (command !== 'start' || !spec) {
-    console.error(`usage: proof-service start <${Object.keys(services).join('|')}>[@version][+addon], e.g. postgres@16+timescaledb`);
+  const [command, spec] = process.argv.slice(2), run = { start, bin: binaries }[command];
+  if (!run || !spec) {
+    console.error(`usage: proof-service start|bin <${Object.keys(services).join('|')}>[@version][+addon], e.g. postgres@16+timescaledb; bin prints the binaries' directory without starting it`);
     process.exit(2);
   }
   if (process.getuid?.() === 0) { console.error('proof-service: run as the agent account, not root'); process.exit(2); }
-  try { console.log(await start(spec)); }
+  try { console.log(await run(spec)); }
   catch (error) { console.error(`proof-service: ${error.message}`); process.exit(1); }
 }

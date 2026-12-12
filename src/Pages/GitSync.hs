@@ -114,7 +114,10 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_reque
                 Right () -> status "ok" <$ outcome "review_requested"
         | otherwise -> case ImpactReviews.decodeEvent req.body of
             Left err -> status "ignored" <$ (outcome "ignored" >> Log.logInfo "Ignoring GitHub PR event" err)
-            Right event -> ImpactReviews.receiveEvent Nothing event >>= \reception -> status "ok" <$ outcome (show reception)
+            Right event ->
+              ImpactReviews.receiveEvent Nothing event >>= \reception -> do
+                when (reception == ImpactReviews.Unmapped) $ Log.logAttention "Pull request not reviewed: its connected repository has no code mapping" (event.owner, event.repo, event.number)
+                status "ok" <$ outcome (show reception)
   where
     attr :: Otel.ToAttribute a => Text -> Maybe a -> Maybe (Text, Otel.Attribute)
     attr k = fmap ((k,) . Otel.toAttribute)

@@ -341,6 +341,7 @@ extra-source-files:
     static/migrations/0334_recheck_learned_proof_setups.sql
     static/migrations/0335_proof_recipe_last_known_good.sql
     static/migrations/0336_mcp_oauth.sql
+    static/migrations/0337_otel_monitor_code_agent_health.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
