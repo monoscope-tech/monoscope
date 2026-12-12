@@ -757,13 +757,17 @@ serve reg host pid env = do
           overwrites = method == H.methodPut || "apply_" `T.isPrefixOf` t.name
           -- Deletions, and bulk actions offering one, are the ones that need an admin.
           deletes = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin] && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name)
+          -- Anything that changes or revokes what exists, rather than adding to it or toggling a reversible state.
+          destructive = not readOnly && (overwrites || deletes || method == H.methodPatch || any (`T.isPrefixOf` t.name) ["delete_", "remove_", "deactivate_"])
+          -- A monitor definition sends alerts to Slack, email, PagerDuty and the like; a share link is public.
+          openWorld = t.name `elem` ["create_monitor", "update_monitor", "patch_monitor", "apply_monitor", "create_share_link"]
        in AE.object
             $ [("outputSchema", schema) | ViaOpenApi b <- [t.dispatch], Just schema <- [b.outputSchema]]
             <> [ "name" AE..= t.name
                , "title" AE..= toolTitle t.name
                , "description" AE..= t.description
                , "inputSchema" AE..= t.inputSchema
-               , "annotations" AE..= AE.object ["title" AE..= toolTitle t.name, "readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
+               , "annotations" AE..= AE.object ["title" AE..= toolTitle t.name, "readOnlyHint" AE..= readOnly, "destructiveHint" AE..= destructive, "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= openWorld]
                ]
 
 
@@ -792,7 +796,7 @@ toolTitle = \case
   "get_schema" -> "Get telemetry field schema"
   "get_member" -> "Get project member"
   "analyze_issue" -> "Diagnose issue with AI"
-  "search_events_nl" -> "Search events in plain language"
+  "search_events_nl" -> "Translate a question into KQL"
   n -> case T.splitOn "_" n of
     "patch" : ws -> "Update " <> unwords (map word ws) <> " fields"
     "bulk" : ws -> "Bulk action on " <> unwords (map word ws)
