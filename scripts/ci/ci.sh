@@ -1541,6 +1541,7 @@ case "$cmd" in
   deploy-rollback) cmd_deploy "${1:?rollback needs a SHA}" rollback ;;
   deploy-status) cmd_deploy_status ;;
   deploy-worker) cmd_deploy_worker "$@" ;;
+  worker-restart) caprover_env; [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"; ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s restart < scripts/ci/worker-follow.sh ;;
   worker-follow-install) cmd_worker_follow_install ;;
   image-follow-install) cmd_image_follow_install ;;
   image-follow-uninstall) cmd_image_follow_uninstall ;;

@@ -33,9 +33,19 @@ report() {
     say "could not report to Monoscope: $1"
 }
 
+# restart_when_idle: a restart kills the reviews it interrupts, so wait at most a review's budget. A waiter
+# already queued restarts onto the latest :current, so it is neither started nor announced twice.
+restart_when_idle() {
+  systemctl is-active -q monoscope-impact-worker-restart && return 0
+  say "restarting once no review is running"
+  systemd-run --quiet --collect --unit monoscope-impact-worker-restart sh -c \
+    'for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done; systemctl restart monoscope-impact-worker'
+}
+
 case "${1:-}" in
   canaries) canaries "$2" "$3"; exit ;;
   report) report "$2" "$3"; exit ;;
+  restart) restart_when_idle; exit ;;
 esac
 
 # The timer and `make deploy-worker` may run it at once; the second has nothing to add.
@@ -81,9 +91,5 @@ if [ "$(image_id "$W:current")" != "$(image_id "$want")" ]; then
   rm -f "$failed.log"
   docker tag "$want" "$W:current"
 fi
-# A restart kills the reviews it interrupts, so wait at most a review's budget. A waiter already
-# queued restarts onto the new :current, so it is neither started nor announced twice.
-systemctl is-active -q monoscope-impact-worker-restart && exit 0
-say "tree $tree changes the worker (inputs ${new:-unlabelled}); restarting once no review is running"
-systemd-run --quiet --collect --unit monoscope-impact-worker-restart sh -c \
-  'for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done; systemctl restart monoscope-impact-worker'
+say "tree $tree changes the worker (inputs ${new:-unlabelled})"
+restart_when_idle
