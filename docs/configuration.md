@@ -61,6 +61,7 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `API_KEY_ENCRYPTION_SECRET_KEY` | Secret for API key encryption (min 32 chars) | - |
 | `MESSAGES_PER_PUBSUB_PULL_BATCH` | Batch size for message processing | 100 |
 | `ENABLE_BACKGROUND_JOBS` | Enable background job processing | True |
+| `JOB_QUEUES` | Job tables to run: `all`, or `long` for a review worker (reviews and workspace builds only) | all |
 | `MAX_CONCURRENT_JOBS` | Maximum concurrent background jobs | 4 |
 | `ENABLE_DAILY_JOB_SCHEDULING` | Enable daily scheduled jobs | True |
 

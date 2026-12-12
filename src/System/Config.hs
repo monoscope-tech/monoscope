@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), JobQueues (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
@@ -124,6 +124,7 @@ data EnvConfig = EnvConfig
   , convertkitApiKey :: Text
   , convertkitApiSecret :: Text
   , enableBackgroundJobs :: Bool
+  , jobQueues :: JobQueues
   , slackClientId :: Text
   , slackClientSecret :: Text
   , slackSigningSecret :: Text
@@ -589,6 +590,17 @@ data DeploymentEnv = Prod | Staging | Dev
 
 instance Default DeploymentEnv where
   def = Staging
+
+
+-- | The job tables a process with background jobs runs. The review worker (JOB_QUEUES=long) runs only
+-- reviews and workspace builds, the jobs that need its VM slots, and leaves the general queue to the app.
+data JobQueues = JQAll | JQLong
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (Var) via DeriveUtils.WrappedEnumSC 'Nothing "JQ" JobQueues
+
+
+instance Default JobQueues where
+  def = JQAll
 
 
 -- | Writes stamp @ingested_at@ only once TimeFusion has the column; until then an INSERT naming it fails.

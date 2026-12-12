@@ -3227,7 +3227,7 @@ jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enabl
         threadDelay (30 * 60 * 1_000_000)
         tryStepIO logger appCtx "ensureDailyJobScheduled" $ ensureDailyJobScheduled appCtx
     )
-    $ UIO.concurrently_ (startJobRunner config)
+    $ UIO.concurrently_ (when (appCtx.config.jobQueues == Config.JQAll) $ startJobRunner config)
     -- Workspace builds (up to an hour) and reviews (30 minutes) outlast the queue's timeout, which odd-jobs
     -- also treats as a stale lock, so they run from their own table with a budget just above a build's.
     -- VM slots bound them: one build at a time per node, and claimRun admits reviews by agent slots. A
