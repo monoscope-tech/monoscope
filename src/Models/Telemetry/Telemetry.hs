@@ -1254,10 +1254,29 @@ metricExemplars pid scope (lo, hi) limit = do
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
   stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
-  pure \s e ->
-    if stamped
-      then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|]
-      else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+  pure \s e -> case receiptFilter stamped s of
+    ByReceipt -> [HI.sql| ingested_at > #{s} AND ingested_at <= #{e}|]
+    ByReceiptOrLegacyTimestamp -> [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|]
+    ByTimestamp -> [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+
+
+data ReceiptFilter = ByReceipt | ByReceiptOrLegacyTimestamp | ByTimestamp
+  deriving stock (Eq, Show)
+
+
+-- | TimeFusion stamps @ingested_at@ on every row it has received since 2026-12-05 (TF #509 rolled
+-- out 12-04), so only windows that start earlier can hold unstamped rows. The legacy fallback
+-- costs ~36x: one day of the busiest project took 21.5s with it and 0.6s without (warm cache),
+-- and a cold day hit TimeFusion's statement timeout and failed the usage report.
+--
+-- >>> let t d = UTCTime (fromGregorian 2026 12 d) 0
+-- >>> [receiptFilter True (t 5), receiptFilter True (addUTCTime (-1) (t 5)), receiptFilter False (t 6)]
+-- [ByReceipt,ByReceiptOrLegacyTimestamp,ByTimestamp]
+receiptFilter :: Bool -> UTCTime -> ReceiptFilter
+receiptFilter stamped windowStart
+  | not stamped = ByTimestamp
+  | windowStart >= UTCTime (fromGregorian 2026 12 5) 0 = ByReceipt
+  | otherwise = ByReceiptOrLegacyTimestamp
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
