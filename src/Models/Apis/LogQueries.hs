@@ -835,7 +835,9 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
         Just (Left colExpr) ->
           Hasql.interp $ rawSql ("SELECT " <> colExpr <> "::text, " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere <> " AND " <> colExpr <> " IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000")
         Just (Right pathParts) ->
-          Hasql.interp $ [HI.sql|SELECT attributes #>> #{pathParts}, |] <> rawSql (bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere) <> [HI.sql| AND attributes #>> #{pathParts} IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
+          -- One text parameter per segment: TimeFusion reads a text[] parameter (`#>> $1`) as NULL.
+          let path = [HI.sql|attributes|] <> foldMap (\p -> [HI.sql|->#{p}|]) (init pathParts) <> [HI.sql|->>#{last pathParts}|]
+           in Hasql.interp $ [HI.sql|SELECT |] <> path <> rawSql (", " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere) <> [HI.sql| AND |] <> path <> [HI.sql| IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
         Nothing -> pure []
       Log.logTrace "fetchLogPatterns: on-the-fly query done" $ AE.object ["raw_results" AE..= length rawResults]
       -- Level and service arrive per (pattern, bucket, level, service) group rather than
@@ -867,7 +869,7 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
       pure (HM.size merged, [PatternRow{logPattern = pat, count = fromIntegral cnt, level = modal lvls, service = modal svcs, volume = densifyBuckets range bs, mergedCount = 0, isError = maybe False ((== "error") . T.toLower) (modal lvls), hashes = []} | (pat, (cnt, lvls, svcs, bs)) <- sorted])
   where
     -- SAFETY: All Left branches produce safe column names from hardcoded whitelists
-    -- (flattenedOtelAttributes, the inline root-column list). Right branch uses parameterized #>> operator.
+    -- (flattenedOtelAttributes, the inline root-column list). Right branch binds each path segment as a parameter.
     -- User input never reaches SQL as raw text — only as column lookups or parameterized values.
     resolveFieldExpr f
       | f == "url_path" = Just $ Left "attributes___url___path"
@@ -875,7 +877,7 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
       | f == "summary" = Just $ Left "array_to_string(summary, chr(30))"
       | f `S.member` flattenedOtelAttributes = Just $ Left $ transformFlattenedAttribute f
       | f `elem` (["body", "level", "kind", "name", "status_code", "status_message"] :: [Text]) = Just $ Left f
-      | Just rest <- T.stripPrefix "attributes." f, not (T.null rest) = Just $ Right $ T.splitOn "." rest
+      | Just rest <- T.stripPrefix "attributes." f, Just parts <- nonEmpty (T.splitOn "." rest), not (T.null rest) = Just $ Right parts
       | otherwise = Nothing
 
 

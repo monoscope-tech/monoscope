@@ -472,6 +472,16 @@ spec = do
       let eventsAround t = (.events) <$> runTestBg frozenTime tr (Telemetry.getUsageTotals pid (addUTCTime (-3600) t) (addUTCTime 3600 t))
       (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (1, 1)
 
+    -- patternsOnAttributePath_runsOnTimeFusion (2026-12-12): the fallback bound the path as a
+    -- text[] parameter, which TimeFusion read as NULL ("json_as_text … got Null"), so patterns over
+    -- any attributes.* field without precomputed patterns failed.
+    it "patternsOnAttributePath_runsOnTimeFusion" \tr -> do
+      pid <- createTestProject tr "patterns-attribute-path"
+      key <- createTestAPIKey tr pid "patterns-attribute-path-key"
+      for_ ["vanilla", "vanilla", "pistachio"] \flavor -> ingestSessionEvent tr key "GET /scoop" [("custom.flavor", flavor)] Nothing frozenTime
+      Log.PatternsView total rows _ _ <- call tr (Log.logPatternsH pid Nothing Nothing (Just $ fst testTimeRange) (Just $ snd testTimeRange) (Just "spans") (Just "attributes.custom.flavor") Nothing)
+      (total, sort [(r.logPattern, r.count) | r <- V.toList rows]) `shouldBe` (2, [("pistachio", 1), ("vanilla", 2)])
+
     it "sessions: aggregated by session and user identity with a reconciled summary, sorted, filtered, expanded, replay-flagged, isolated per project" \tr -> do
       -- Sessions derive from user identity, so project-wide totals are only meaningful over a
       -- project of this example's own (TimeFusion is shared).
