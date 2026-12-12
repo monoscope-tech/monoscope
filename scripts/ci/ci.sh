@@ -465,7 +465,8 @@ for root, _, files in os.walk("dist-newstyle"):
       # though a fresh checkout leaves every source newer by mtime, which e2e.sh's guard (meant for
       # local runs) refused, failing a deploy whose build was attested.
       local bin=${E2E_SERVER_BIN:-}
-      [ -n "$bin" ] || { cabal build monoscope-server -j $CABAL_FLAGS "$CABAL_OPTS" && bin=$(cabal list-bin monoscope-server); }
+      # Same flags as the build, last line only: see the build check's list-bin calls.
+      [ -n "$bin" ] || { cabal build monoscope-server -j $CABAL_FLAGS "$CABAL_OPTS" && bin=$(cabal list-bin monoscope-server $CABAL_FLAGS | tail -n 1); }
       prepare_browser
       E2E_SERVER_BIN=$bin scripts/e2e.sh
       ;;
