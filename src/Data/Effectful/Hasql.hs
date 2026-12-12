@@ -319,10 +319,10 @@ runHasqlPool pool = interpret \_ -> liftIO . onPool pool
 -- stops the query too instead of leaving it running to TimeFusion's 90s cap. TimeFusion has no RESET; @0@ restores its
 -- default, on failure as well, so the pooled connection carries nothing to its next user.
 boundTimefusion :: Labeled "timefusion" Hasql :> es => Int -> Eff es a -> Eff es a
-boundTimefusion millis = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> send $ Labeled $ case op of
+boundTimefusion millis = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> send $ Labeled @"timefusion" $ case op of
   UseSession s -> UseSession (bounded s)
   UseLabeledSession name attrs s -> UseLabeledSession name attrs (bounded s)
-  UseStatement attrs params statement -> UseLabeledSession "bounded statement" attrs (bounded $ Session.statement params statement)
+  UseStatement attrs params st -> UseLabeledSession "bounded statement" attrs (bounded $ Session.statement params st)
   where
     restore = Session.script "SET statement_timeout = 0"
     bounded :: Session a -> Session a

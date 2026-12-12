@@ -64,6 +64,7 @@ import Web.Auth (resolveApiPrincipal)
 import Web.Auth qualified as Auth
 import Web.FormUrlEncoded qualified as Form
 import Web.OAuth qualified as OAuth
+import UnliftIO.Exception qualified as UnliftIO
 import Web.MCP qualified as MCP
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
@@ -198,11 +199,12 @@ spec = describe "API v1" do
     -- answers): a tool's TimeFusion reads carry a deadline TimeFusion enforces, and the pooled connection is back at its
     -- default afterwards, also after a read that failed.
     it "mcpToolReads_endInsideTheToolTimeout" \tr -> do
-      let shown = Hasql.withHasqlTimefusion $ fmap HI.getOneColumn <$> Hasql.interpOne @(HI.OneColumn Text) [HI.sql| SHOW statement_timeout |]
-      runQueryEffect tr (MCP.boundToolReads shown) `shouldReturn` Just "25000ms"
-      failed <- try @SomeException $ runQueryEffect tr $ MCP.boundToolReads $ Hasql.withHasqlTimefusion $ Hasql.interpOne @(HI.OneColumn Int) [HI.sql| SELECT no_such_column FROM otel_logs_and_spans |]
+      let shown :: Hasql.Hasql :> es => Eff es (Maybe Text)
+          shown = fmap HI.getOneColumn <$> Hasql.interpOne @(HI.OneColumn Text) [HI.sql| SHOW statement_timeout |]
+      runQueryEffect tr (MCP.boundToolReads $ Hasql.withHasqlTimefusion shown) `shouldReturn` Just "25000ms"
+      failed <- UnliftIO.tryAny $ runQueryEffect tr $ MCP.boundToolReads $ Hasql.withHasqlTimefusion $ Hasql.interpOne @(HI.OneColumn Int) [HI.sql| SELECT no_such_column FROM otel_logs_and_spans |]
       isLeft failed `shouldBe` True
-      replicateM 4 (runQueryEffect tr shown) `shouldReturn` replicate 4 (Just "90000ms")
+      replicateM 4 (runQueryEffect tr $ Hasql.withHasqlTimefusion shown) `shouldReturn` replicate 4 (Just "90000ms")
 
     it "HTTP auth: API keys gate /api/v1 and MCP, the demo project is open, secrets are never echoed or cached" \tr -> do
       apiKey <- createTestAPIKey tr testPid "ingestion-key-auth"
