@@ -316,7 +316,7 @@ compositeTools :: [Tool CompositeOperation]
 compositeTools =
   [ composite "find_error_patterns" "Top established log patterns ranked by current-hour event count. Use to answer 'what is blowing up right now' without crafting a query." [("limit", "integer", "Max patterns to return (default 20).")] [] FindErrorPatterns
   , composite "search_events_nl" "Translate a natural-language description (e.g. 'failed payments in the last hour for service checkout') into a KQL query for the events index. Returns the suggested query, time range and an explanation; call search_events with the query to execute." [("input", "string", "The natural-language description of what to find."), ("timezone", "string", "IANA timezone name for relative time interpretation (optional, e.g. 'America/Los_Angeles').")] ["input"] SearchEventsNL
-  , composite "analyze_issue" "Fetch an issue by id and return both the issue payload and an LLM-generated diagnosis (probable cause, key signals, suggested next steps). Costs one LLM call." [("issue_id", "string", "UUID of the issue to analyze.")] ["issue_id"] AnalyzeIssue
+  , composite "analyze_issue" "Fetch an issue by id and return both the issue payload and an LLM-generated diagnosis (probable cause, key signals, suggested next steps). Costs one LLM call." [("issue_id", "string", "Which issue: copy the id field of a list_issues or get_issue result.")] ["issue_id"] AnalyzeIssue
   ]
   where
     composite name description props required = Tool name description (propsSchema props required) (Just $ ReadOnly ProjectMembers.PView)

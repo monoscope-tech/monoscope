@@ -324,11 +324,14 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("BulkAction_Int64.action", "acknowledge (or ack) to mark the patterns reviewed, or ignore to hide them.")
         , ("BulkAction_UUIDId_issue.action", "acknowledge (ack), unacknowledge (unack), archive, unarchive, merge (fold duplicates into the earliest-seen issue) or unmerge.")
         , ("BulkAction_UUIDId_team.action", "delete, the only team action; the everyone team is skipped.")
+        , ("BulkAction_UUIDId_issue.duration_minutes", "For acknowledge: pause the issues' notifications for this many minutes. Omit to acknowledge until the issue regresses.")
+        , ("DashboardYAMLDoc.title", "Dashboard name shown in listings. Omit to use the file name from file_path.")
+        , ("MonitorInput.title", "Monitor name, shown in alert notifications and listings; apply_monitor matches existing monitors by it.")
         , ("BulkAction_Int64.duration_minutes", "Not used for log patterns.")
         , ("BulkAction_Int64.reason", "Not used for log patterns.")
         , ("BulkAction_UUIDId_team.duration_minutes", "Not used for teams.")
-        , ("BulkAction_UUIDId_team.reason", "Not used for teams.")
-        , ("BulkAction_UUID.reason", "Not used for monitors or dashboards.")
+        , ("BulkAction_UUIDId_team.reason", "The shared root cause recorded by an issue merge; teams have no merge, so leave it out.")
+        , ("BulkAction_UUID.reason", "The shared root cause recorded by an issue merge; monitors and dashboards have no merge, so leave it out.")
         , ("BulkAction_UUID.duration_minutes", "For mute on monitors: silence for this many minutes; omit to mute until unmuted. Not used for dashboards.")
         , ("BulkAction_UUID.ids", "Ids of the monitors or dashboards to act on, from list_monitors or list_dashboards.")
         , ("BulkAction_Int64.ids", "Numeric ids of the log patterns to act on, from list_log_patterns.")
@@ -354,7 +357,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("MonitorAlertConfig.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
         , ("MonitorPatch.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
         , ("ProjectPatch.title", "New project name.")
-        , ("ProjectPatch.description", "New project description.")
+        , ("ProjectPatch.description", "New project description: a sentence on what the project monitors, shown on the project page and in reports.")
         , ("time_zone", "IANA time zone used for reports and schedules, e.g. Europe/Berlin.")
         , ("daily_notif", "Whether members get the daily summary email.")
         , ("weekly_notif", "Whether members get the weekly report email.")
@@ -372,7 +375,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("check_interval_mins", "How often the monitor runs, in minutes.")
         , ("time_window_mins", "How many minutes of data each check evaluates.")
         , ("threshold_sustained_for_mins", "Only alert after the threshold has been crossed for this many minutes, to avoid flapping.")
-        , ("notify_after_mins", "Wait this many minutes after the alert opens before notifying.")
+        , ("notify_after_mins", "Wait this many minutes after the alert opens before notifying, so a brief blip that recovers sends nothing. Omit to notify as soon as the alert opens.")
         , ("stop_after_count", "Stop repeating notifications for an open alert after this many.")
         , ("emails", "Email addresses that receive this monitor's alerts.")
         , ("email_all", "When true, email every project member.")
@@ -391,9 +394,9 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("TeamPatch.description", "What the team owns.")
         , ("members", "User ids of the team's members, from list_members.")
         , ("notify_emails", "Email addresses notified for the team's alerts.")
-        , ("discord_channels", "Discord channel ids notified for the team's alerts.")
+        , ("discord_channels", "Discord channel ids (Copy Channel ID in Discord, a long number) notified for the team's alerts; Discord must be connected in project settings.")
         , ("phone_numbers", "Phone numbers, in E.164 form (e.g. +4915112345678), texted for the team's alerts.")
-        , ("pagerduty_services", "PagerDuty service keys paged for the team's alerts.")
+        , ("pagerduty_services", "PagerDuty Events API v2 integration keys (from the service's Integrations tab), one per service to page for the team's alerts.")
         , ("event_id", "Id of the log or span to share, from list_events or search_events.")
         , ("event_created_at", "The event's exact timestamp, as returned with it by list_events or search_events.")
         , ("event_type", "Kind of event shared: request, log or span. Defaults to request.")
@@ -884,8 +887,8 @@ allowedOrigin :: Text -> Text -> Bool
 allowedOrigin hostUrl o = isAppUrl "" hostUrl o || any (\h -> o == h || (h <> ":") `T.isPrefixOf` o) ["http://localhost", "http://127.0.0.1"]
 
 
--- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "patch_monitor", "bulk_log_patterns", "whoami", "ack_issue"]
--- ["List API keys","Get monitor YAML","Update monitor fields","Bulk action on log patterns","Show signed-in identity","Acknowledge issue"]
+-- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "patch_monitor", "bulk_monitors", "whoami", "ack_issue"]
+-- ["List API keys","Get monitor YAML","Update monitor fields","Bulk action on monitors","Show signed-in identity","Acknowledge issue"]
 toolTitle :: Text -> Text
 toolTitle = \case
   "whoami" -> "Show signed-in identity"
@@ -893,6 +896,10 @@ toolTitle = \case
   "get_member" -> "Get project member"
   "analyze_issue" -> "Diagnose issue with AI"
   "search_events_nl" -> "Translate a question into KQL"
+  "find_error_patterns" -> "Find spiking log patterns"
+  "bulk_log_patterns" -> "Acknowledge or ignore log patterns"
+  "bulk_teams" -> "Delete teams in bulk"
+  "patch_member" -> "Change member role"
   n -> case T.splitOn "_" n of
     "patch" : ws -> "Update " <> unwords (map word ws) <> " fields"
     "bulk" : ws -> "Bulk action on " <> unwords (map word ws)
