@@ -669,6 +669,9 @@ spec = describe "API v1" do
               -- At any depth, body definitions included: reviewers score undocumented nested fields as missing inputs.
               <> [p | schema <- ["inputSchema", "outputSchema"], (p, s) <- concatMap AEKM.toList (t ^.. key schema . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
               <> ["outputSchema not an object" | Just root <- [t ^? key "outputSchema"], root ^? key "type" /= Just "object"]
+              -- Claude's directory review flags an untyped body and a tool without annotations.title.
+              <> ["body has no type" | Just body <- [t ^? key "inputSchema" . key "properties" . key "body"], isNothing (body ^? key "type")]
+              <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
               <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)

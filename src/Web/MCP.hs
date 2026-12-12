@@ -233,7 +233,7 @@ openApiTool spec p m op =
   Tool
     { name = maybe derivedName (.name) operation
     , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
-    , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
+    , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc . over _Object (KM.insertWith (\_ old -> old) "type" "object")) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
     , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq, outputSchema = documentedOutput}
     }
@@ -682,7 +682,7 @@ serve reg host pid env = do
                , "title" AE..= toolTitle t.name
                , "description" AE..= t.description
                , "inputSchema" AE..= t.inputSchema
-               , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
+               , "annotations" AE..= AE.object ["title" AE..= toolTitle t.name, "readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
                ]
 
 
