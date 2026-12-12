@@ -32,6 +32,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
+import Data.Aeson.QQ (aesonQQ)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Graph qualified as Graph
@@ -251,7 +252,10 @@ openApiTool spec p m op =
     documentFields defName = transform $ over (key "properties" . _Object) $ KM.mapWithKey \field ->
       over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
     -- OpenAPI's int64/double and its time pattern are not JSON Schema formats: no client enforces them.
-    enforcedFormats = transform $ over _Object \o -> if any (`elem` ["int64", "int32", "double", "float", "yyyy-mm-ddThh:MM:ssZ"]) (KM.lookup "format" o >>= preview _String) then KM.delete "format" o else o
+    -- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
+    enforcedFormats = transform $ over _Object \o ->
+      KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
+        $ if any (`elem` ["int64", "int32", "double", "float", "yyyy-mm-ddThh:MM:ssZ"]) (KM.lookup "format" o >>= preview _String) then KM.delete "format" o else o
     operation = Map.lookup (m, p) apiOperations
     params = mapMaybe (preview OA._Inline) (op ^. OA.parameters)
     namesIn loc = [q ^. OA.name | q <- params, q ^. OA.in_ == loc]
@@ -316,6 +320,16 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         [ ("ApiKeyCreate.title", "Name that identifies the key in listings, e.g. ci-deploys.")
         , ("ApiKeyCreate.scope", "What the key may do: full (read and write), read (read only) or ingest (send telemetry only). Defaults to full.")
         , ("action", "The bulk action to run on every id; the tool description lists the actions this resource accepts.")
+        , ("BulkAction_UUID.action", "For monitors: delete, activate, deactivate, mute, unmute or resolve. For dashboards: delete.")
+        , ("BulkAction_Int64.action", "acknowledge (or ack) to mark the patterns reviewed, or ignore to hide them.")
+        , ("BulkAction_UUIDId_issue.action", "acknowledge (ack), unacknowledge (unack), archive, unarchive, merge (fold duplicates into the earliest-seen issue) or unmerge.")
+        , ("BulkAction_UUIDId_team.action", "delete, the only team action; the everyone team is skipped.")
+        , ("BulkAction_Int64.duration_minutes", "Not used for log patterns.")
+        , ("BulkAction_Int64.reason", "Not used for log patterns.")
+        , ("BulkAction_UUIDId_team.duration_minutes", "Not used for teams.")
+        , ("BulkAction_UUIDId_team.reason", "Not used for teams.")
+        , ("BulkAction_UUID.reason", "Not used for monitors or dashboards.")
+        , ("BulkAction_UUID.duration_minutes", "For mute on monitors: silence for this many minutes; omit to mute until unmuted. Not used for dashboards.")
         , ("BulkAction_UUID.ids", "Ids of the monitors or dashboards to act on, from list_monitors or list_dashboards.")
         , ("BulkAction_Int64.ids", "Numeric ids of the log patterns to act on, from list_log_patterns.")
         , ("BulkAction_UUIDId_issue.ids", "Ids of the issues to act on, from list_issues.")
@@ -762,13 +776,95 @@ serve reg host pid env = do
           -- A monitor definition sends alerts to Slack, email, PagerDuty and the like; a share link is public.
           openWorld = t.name `elem` ["create_monitor", "update_monitor", "patch_monitor", "apply_monitor", "create_share_link"]
        in AE.object
-            $ [("outputSchema", schema) | ViaOpenApi b <- [t.dispatch], Just schema <- [b.outputSchema]]
+            $ [("outputSchema", schema) | Just schema <- [Map.lookup t.name dynamicOutputs <|> (case t.dispatch of ViaOpenApi b -> b.outputSchema; ViaComposite{} -> Nothing)]]
             <> [ "name" AE..= t.name
                , "title" AE..= toolTitle t.name
                , "description" AE..= t.description
                , "inputSchema" AE..= t.inputSchema
                , "annotations" AE..= AE.object ["title" AE..= toolTitle t.name, "readOnlyHint" AE..= readOnly, "destructiveHint" AE..= destructive, "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= openWorld]
                ]
+
+
+-- | Output schemas for tools whose results are dynamic JSON rather than a typed response. Like the
+-- derived ones they document rather than constrain: every type admits null and nothing is required.
+dynamicOutputs :: Map Text AE.Value
+dynamicOutputs =
+  Map.fromList
+    [
+      ( "find_error_patterns"
+      , [aesonQQ|{"type": "object", "properties": {
+          "as_of": {"type": ["string", "null"], "description": "When the counts were taken (ISO-8601 UTC)."},
+          "patterns": {"type": ["array", "null"], "description": "Log patterns, highest current-hour count first.", "items": {"type": "object", "properties": {
+            "pattern_id": {"type": ["integer", "null"], "description": "Log pattern id; pass to get_log_pattern or bulk_log_patterns."},
+            "log_pattern": {"type": ["string", "null"], "description": "The pattern template, with variable parts replaced by placeholders."},
+            "sample_message": {"type": ["string", "null"], "description": "One real message that matched the pattern."},
+            "current_hour_count": {"type": ["integer", "null"], "description": "Matching events so far this hour."},
+            "baseline_mean": {"type": ["number", "null"], "description": "Typical hourly count for this pattern."},
+            "baseline_mad": {"type": ["number", "null"], "description": "Median absolute deviation of the hourly count; spikes are judged against it."},
+            "baseline_state": {"type": ["string", "null"], "description": "Whether the baseline is established yet, e.g. learning or established."},
+            "pending_anomaly_direction": {"type": ["string", "null"], "description": "spike or drop when the current rate is anomalous; null otherwise."},
+            "pending_anomaly_detected_at": {"type": ["string", "null"], "description": "When the anomaly was first seen (ISO-8601 UTC); null if none."},
+            "is_error": {"type": ["boolean", "null"], "description": "True if the matched logs are errors."},
+            "log_level": {"type": ["string", "null"], "description": "Severity of the matched logs, e.g. ERROR; null if unknown."},
+            "service_name": {"type": ["string", "null"], "description": "Service that emitted the logs; null if unknown."},
+            "pattern_hash": {"type": ["string", "null"], "description": "Stable hash identifying the pattern."},
+            "project_id": {"type": ["string", "null"], "description": "Project the pattern belongs to."}}}}}}|]
+      )
+    ,
+      ( "search_events_nl"
+      , [aesonQQ|{"type": "object", "properties": {
+          "query": {"type": ["string", "null"], "description": "The KQL query that answers the question; pass it to search_events or list_events to run it."},
+          "time_range": {"type": ["object", "null"], "description": "Window the question implies.", "properties": {
+            "since": {"type": ["string", "null"], "description": "Relative window, e.g. 1h; null when from/to are set."},
+            "from": {"type": ["string", "null"], "description": "Absolute window start (ISO-8601 UTC); null for a relative window."},
+            "to": {"type": ["string", "null"], "description": "Absolute window end (ISO-8601 UTC); null for a relative window."}}},
+          "visualization_type": {"type": ["string", "null"], "description": "Suggested way to show the result, e.g. logs, timeseries or table."},
+          "commentary": {"type": ["string", "null"], "description": "How the question was interpreted, or null."}}}|]
+      )
+    ,
+      ( "analyze_issue"
+      , [aesonQQ|{"type": "object", "properties": {
+          "analysis": {"type": ["string", "null"], "description": "Diagnosis in Markdown: probable cause, key signals and suggested next steps."},
+          "issue": {"type": ["object", "null"], "description": "The issue analysed, as get_issue returns it: summary, issue_data, recommended_action, migration_complexity and activity."}}}|]
+      )
+    ,
+      ( "list_facets"
+      , [aesonQQ|{"type": "object", "description": "One key per faceted field (a dotted path such as resource.service.name), each listing its most frequent values.", "properties": {
+          "source": {"type": ["string", "null"], "description": "fallback when the values were computed live because no summary was cached; absent otherwise."}},
+          "additionalProperties": {"type": ["array", "string", "null"], "items": {"type": "object", "properties": {
+            "value": {"type": ["string", "null"], "description": "A value the field took."},
+            "count": {"type": ["integer", "null"], "description": "How many events had it in the window."}}}}}|]
+      )
+    ,
+      ( "get_event_context"
+      , [aesonQQ|{"type": "object", "properties": {
+          "id": {"type": ["string", "null"], "description": "Event id."},
+          "timestamp": {"type": ["string", "null"], "description": "When the event happened (ISO-8601 UTC)."},
+          "observed_timestamp": {"type": ["string", "null"], "description": "When the collector received it (ISO-8601 UTC)."},
+          "kind": {"type": ["string", "null"], "description": "log, or a span kind such as server, client or internal."},
+          "name": {"type": ["string", "null"], "description": "Span name; null for logs."},
+          "level": {"type": ["string", "null"], "description": "Log level, e.g. ERROR; null for spans without one."},
+          "severity": {"type": ["object", "null"], "description": "OpenTelemetry severity: severity_text and severity_number."},
+          "body": {"type": ["string", "object", "array", "number", "boolean", "null"], "description": "Log body as sent: usually the message text, sometimes structured."},
+          "summary": {"type": ["array", "null"], "description": "Short display fields Monoscope derived for the event.", "items": {}},
+          "attributes": {"type": ["object", "null"], "description": "Event attributes, e.g. http.*, db.*, exception.*."},
+          "resource": {"type": ["object", "null"], "description": "Resource attributes of the emitter, e.g. service.name, host.name."},
+          "context": {"type": ["object", "null"], "description": "Trace context: trace_id, span_id and flags."},
+          "parent_id": {"type": ["string", "null"], "description": "Parent span id; null for root spans and logs."},
+          "start_time": {"type": ["string", "null"], "description": "Span start (ISO-8601 UTC)."},
+          "end_time": {"type": ["string", "null"], "description": "Span end (ISO-8601 UTC); null for logs."},
+          "duration": {"type": ["integer", "null"], "description": "Span duration in nanoseconds; null for logs."},
+          "status_code": {"type": ["string", "null"], "description": "Span status: OK, ERROR or UNSET."},
+          "status_message": {"type": ["string", "null"], "description": "Span status message, if any."},
+          "events": {"type": ["array", "object", "null"], "description": "Span events, such as recorded exceptions."},
+          "links": {"type": ["array", "object", "string", "null"], "description": "Links to other spans."},
+          "errors": {"type": ["array", "object", "null"], "description": "Errors extracted from the event, with type, message and stack trace."},
+          "hashes": {"type": ["array", "null"], "description": "Grouping hashes linking the event to its issue (err:) and log pattern (pat:).", "items": {"type": "string"}},
+          "message_size_bytes": {"type": ["integer", "null"], "description": "Size of the stored event in bytes."},
+          "project_id": {"type": ["string", "null"], "description": "Project the event belongs to."},
+          "date": {"type": ["string", "null"], "description": "Partition timestamp of the stored row (ISO-8601 UTC)."}}}|]
+      )
+    ]
 
 
 rpc :: AE.Value -> AK.Key -> AE.Value -> AE.Value
@@ -881,6 +977,7 @@ toolError msg = toolResult True msg Nothing
 
 -- | A refusal's @error.message@ (+ suggestion) for a tool's text content; the raw body when it isn't an 'ApiProblemBody'.
 problemText :: LByteString -> Text
+problemText body | BL.null body = "The request was refused; check that every id and timestamp argument is filled in and valid."
 problemText body = maybe (decodeUtf8 body) (\(ApiProblemBody p) -> p.message <> foldMap (\s -> " (" <> s <> ")") p.suggestion) (AE.decode body)
 
 
