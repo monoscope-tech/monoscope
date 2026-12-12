@@ -55,6 +55,7 @@ import Servant qualified
 import System.Config qualified as Config
 import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
 import System.Server qualified as Server
+import System.Environment (setEnv, unsetEnv)
 import System.Timeout qualified as Timeout
 import UnliftIO.Async (cancel, concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, finally, tryAny)
@@ -398,6 +399,17 @@ spec = around withTestResources do
     let disabled = tr.trATCtx{Config.config = tr.trATCtx.config{Config.enableBackgroundJobs = False, Config.enableDailyJobScheduling = False}}
     Timeout.timeout 1_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger disabled tr.trTracerProvider) `shouldReturn` Just ()
     dailyJobs `shouldReturn` 2
+
+  -- jobQueues_long_leavesTheGeneralQueueToTheApp (2026-12-12): the review worker also ran general jobs,
+  -- sometimes on a lagging image, and their cron check-ins vanished whenever its telemetry did.
+  it "jobQueues_long_leavesTheGeneralQueueToTheApp" \tr -> do
+    dbExec tr [sql|INSERT INTO background_jobs (run_at, status, payload) VALUES (now() - interval '1 minute', 'queued', '{"tag": "ExpireShareEvents"}')|] ()
+    -- With no VM slots (a web replica) and the general runner skipped, init has nothing to run and
+    -- returns; JQAll would block in the general runner and claim the job.
+    let longOnly = tr.trATCtx{Config.config = tr.trATCtx.config{Config.jobQueues = Config.JQLong}}
+    bracket_ (setEnv "IMPACT_REVIEW_VM_SLOTS" "0,0,0") (unsetEnv "IMPACT_REVIEW_VM_SLOTS")
+      $ Timeout.timeout 5_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger longOnly tr.trTracerProvider) `shouldReturn` Just ()
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'ExpireShareEvents' AND status = 'queued'|] () `shouldReturn` 1
 
   -- A session lock taken and released by separate pool checkouts only worked while both landed on
   -- one server session; a lost unlock would skip every later day, usage metering included.
