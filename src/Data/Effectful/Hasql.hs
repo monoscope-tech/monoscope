@@ -18,6 +18,7 @@ module Data.Effectful.Hasql (
   isUniqueViolation,
   runHasqlPool,
   slotTimefusion,
+  boundTimefusion,
   use,
   statement,
   transaction,
@@ -63,6 +64,7 @@ import Data.Time (NominalDiffTime, UTCTime, addUTCTime, defaultTimeLocale, forma
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
+import Control.Monad.Except (catchError, throwError)
 import Effectful
 import Effectful.Dispatch.Dynamic (interpose, interpret, send)
 import Effectful.Exception qualified as EE
@@ -313,6 +315,20 @@ runHasqlPool pool = interpret \_ -> liftIO . onPool pool
 
 -- | Every TimeFusion statement of @act@ holds a permit of @slots@ while it runs on @pool@. It runs
 -- here rather than passing on to an enclosing handler, so a nested call never takes a second permit.
+-- | Every TimeFusion statement in @act@ gets a deadline TimeFusion enforces, so a caller that gives up (an MCP tool call)
+-- stops the query too instead of leaving it running to TimeFusion's 90s cap. TimeFusion has no RESET; @0@ restores its
+-- default, on failure as well, so the pooled connection carries nothing to its next user.
+boundTimefusion :: Labeled "timefusion" Hasql :> es => Int -> Eff es a -> Eff es a
+boundTimefusion millis = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> send $ Labeled $ case op of
+  UseSession s -> UseSession (bounded s)
+  UseLabeledSession name attrs s -> UseLabeledSession name attrs (bounded s)
+  UseStatement attrs params statement -> UseLabeledSession "bounded statement" attrs (bounded $ Session.statement params statement)
+  where
+    restore = Session.script "SET statement_timeout = 0"
+    bounded :: Session a -> Session a
+    bounded s = Session.script ("SET statement_timeout = " <> show millis) *> catchError (s <* restore) (\e -> restore *> throwError e)
+
+
 slotTimefusion :: (IOE :> es, Labeled "timefusion" Hasql :> es) => QSem -> TracedPool -> Eff es a -> Eff es a
 slotTimefusion slots pool = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> liftIO $ bracket_ (waitQSem slots) (signalQSem slots) (onPool pool op)
 
