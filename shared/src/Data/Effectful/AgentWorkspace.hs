@@ -1621,9 +1621,13 @@ lookupWorkspace options operation request = do
                 copy (source </> "prepare.sh") "/run/monoscope-prepare.sh"
                 -- The script stops with a fifth of the budget left, enough to checkpoint and publish what it built.
                 remaining <- (\now -> max 30 $ seconds - ceiling (now - begun) - seconds `div` 5) <$> getMonotonicTime
-                ran <- rpc @Execution $ Execute $ GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") True
-                let unfinished = ran.exitCode `elem` [124, 137]
-                unless (ran.exitCode == 0 || unfinished) $ throwIO $ userError $ "prepare.sh exited " <> show ran.exitCode <> ": " <> toString (T.takeEnd 2000 ran.stdout)
+                -- Logged, not discarded: a failed setup's error carries the end of what the script printed.
+                let output = source </> "prepare.log"
+                writeFileBS output "" >> Posix.setFileMode output 0o600
+                ran <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") False) output (8 * 1048576) DiscardOutput
+                let exitCode = case ran of Exited code -> code; LogLimit -> 1
+                    unfinished = exitCode `elem` [124, 137]
+                unless (exitCode == 0 || unfinished) $ readFileBS output >>= \printed -> throwIO $ userError $ "prepare.sh exited " <> show exitCode <> ": " <> toString (T.takeEnd 4000 $ decodeUtf8 printed)
                 revision <- guestGit ["rev-parse", "HEAD"]
                 after <- sourceHash
                 ensure $ revision == baseText && before == after
