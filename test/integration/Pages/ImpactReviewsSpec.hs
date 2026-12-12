@@ -42,6 +42,7 @@ import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
 import Data.Time (addUTCTime)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (execute)
@@ -1952,6 +1953,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
       doesDirectoryExist stage `shouldReturn` True
     void $ CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
     doesDirectoryExist stage `shouldReturn` False
+    -- staleCache_isReclaimed (2026-12-12: 24 GB of killed builds and 125 GB of old guest images sat in production's
+    -- cache): a killed build's directory, an unresumed partial, a week-dead unreadable entry and an old unread guest image
+    -- go; their live counterparts stay.
+    now <- floor <$> getPOSIXTime :: IO Integer
+    let workspaces = project </> "workspaces"
+        objects = cache </> "gondolin" </> "images" </> "objects"
+        age days path = let t = fromInteger (now - days * 86400) in Posix.setFileTimes path t t
+        stale = [(workspaces </> ".prepare-killed", 1), (workspaces </> "partial-abandoned", 3), (workspaces </> toString (T.replicate 64 "b"), 8), (objects </> "old-guest", 4)]
+        live = [workspaces </> ".prepare-running", workspaces </> "partial-recent", workspaces </> toString (T.replicate 64 "c"), objects </> "current-guest"]
+    for_ (map fst stale <> live) \path -> createDirectoryIfMissing True path >> writeFileBS (path </> "stray") "content"
+    for_ stale \(path, days) -> age days (path </> "stray") >> age days path
+    (_, output) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
+    report <- either fail pure $ AE.eitherDecodeStrict @AE.Value $ encodeUtf8 output
+    parse (field "removedImages") report `shouldReturn` (["old-guest"] :: [FilePath])
+    traverse (doesDirectoryExist . fst) stale `shouldReturn` [False, False, False, False]
+    traverse doesDirectoryExist live `shouldReturn` [True, True, True, True]
+    readFileBS unknown `shouldReturn` "Retain this unknown file."
 
   it "nativeGuest_resumePreservesCompletedEdits" \_ -> do
     profile <- nativeTestImage
