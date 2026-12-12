@@ -9,6 +9,7 @@
 -- this module exists.
 module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
 
+import BackgroundJobs (enqueueAIRoutine)
 import BackgroundJobs.Types qualified as Jobs
 import Commonmark qualified as Markdown
 import Commonmark.Extensions (HasWikilinks (..), TitlePosition (..), gfmExtensions, wikilinksSpec)
@@ -57,7 +58,7 @@ import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.Header qualified as Header
 import Network.Wai qualified as Wai
 import Numeric (showFFloat)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..))
@@ -1497,6 +1498,7 @@ newtype RepositoryConnectForm = RepositoryConnectForm
 
 data RepositoryConnectGet = RepositoryConnectGet
   { projectId :: Projects.ProjectId
+  , onboarding :: Bool
   , accounts :: [GitSync.GitHubCredential]
   , credential :: Maybe GitSync.GitHubCredential
   , repositories :: Either Text [Git.GitRepo]
@@ -1514,12 +1516,12 @@ repositoryConnectGetH pid cid = do
 
 repositoryConnectPage :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> ATAuthCtx (PageCtx RepositoryConnectGet)
 repositoryConnectPage projectId cid = do
-  (_, _, bw) <- mkPageCtx projectId
+  (_, project, bw) <- mkPageCtx projectId
   accounts <- codeContextCredentials projectId
   selectedAccount <- codeContextCredential projectId cid
   repositories <- maybe (pure $ Right []) (credentialRepos Nothing) selectedAccount
   let credential = find (\account -> Just account.id == ((.id) <$> selectedAccount)) accounts
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, accounts, credential, repositories, selected = [], connectionError = Nothing}
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, onboarding = Projects.isOnboarding project.paymentPlan, accounts, credential, repositories, selected = [], connectionError = Nothing}
 
 
 repositoryConnectPostH :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> RepositoryConnectForm -> ATAuthCtx (RespHeaders (PageCtx RepositoryConnectGet))
@@ -1542,13 +1544,19 @@ repositoryConnectPostH pid cid form = do
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
+      when page.content.onboarding $ for_ page.conf.currProject \project -> do
+        ctx <- Effectful.Reader.Static.ask @AuthContext
+        whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
       addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoriesGet pid Nothing Nothing
+      redirectCS $ if page.content.onboarding then stepUrl pid Projects.AutoInstrument else urls.repositoriesGet pid Nothing Nothing
       addRespHeaders page
 
 
 instance ToHtml RepositoryConnectGet where
   toHtml page = repoSubPage_ "Connect repositories" "Choose repositories to add. Monoscope analyzes their services and enables source context, PR reviews, and dashboard and monitor sync where setup is clear. This can post reviews and open configuration PRs. You can disable each capability at any time." do
+    when page.onboarding do
+      p_ [class_ "text-sm text-textWeak"] "Connecting also enables Auto Improve. Each Monday it checks production data for a code improvement and reports its findings without changing your code."
+      a_ [href_ $ stepUrl page.projectId Projects.Instrument, class_ "text-sm text-textBrand hover:underline"] "Back to project setup"
     let connectionUrl = urls.repositoryConnectGet page.projectId ((.id) <$> page.credential)
     div_ [id_ "repository-connect-content", class_ "space-y-5 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       unless (null page.accounts) $ form_

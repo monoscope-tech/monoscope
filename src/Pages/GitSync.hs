@@ -800,13 +800,13 @@ githubAppCallbackH instIdM _setupAction stateM codeM = do
       let installation = case attempt.step of GitSync.InstallApp -> instIdM; GitSync.AuthorizeApp iid -> Just iid
       case (installation, codeM) of
         (Just iid, Just code) ->
-          GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid <&> \case
-            Left err -> ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
-            Right () ->
-              let nextUrl = case attempt.destination of
-                    GitSync.InstallOnboarding -> urls.projects.onboading attempt.projectId (Just Projects.AutoInstrument)
-                    _ -> urls.repositoryConnectGet attempt.projectId Nothing
-               in Continue "GitHub account verified. Continuing setup." nextUrl
+          GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid >>= \case
+            Left err -> pure $ ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
+            Right () -> do
+              account <- case attempt.destination of
+                GitSync.InstallOnboarding -> find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
+                _ -> pure Nothing
+              pure $ Continue "GitHub account verified. Continuing setup." $ urls.repositoryConnectGet attempt.projectId ((.id) <$> account)
         (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> do
           nonce <- GitSync.createInstallationAttempt session.persistentSession.id attempt{GitSync.step = GitSync.AuthorizeApp iid}
           pure $ Continue "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped callback <> "&state=" <> UUID.toText nonce

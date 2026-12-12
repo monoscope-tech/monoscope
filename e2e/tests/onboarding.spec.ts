@@ -46,14 +46,18 @@ test.describe("Onboarding flow", () => {
 
     await expect(page.getByText("Step 2 of 4")).toBeVisible();
     await expect(page.getByText("Instrument your apps or servers")).toBeVisible();
+    await expect(page.locator("#panel-github")).toBeVisible();
+    await page.getByText("Connect MCP or other integrations").click();
+    await expect(page.getByRole("link", { name: "Open all integrations" })).toHaveAttribute("href", /settings\/integrations/);
+    await page.locator("#inst-tab-ai").check();
     await page.locator('.ai-target-pill[data-target="kubernetes"]').click();
     await expect(page.locator("#ai-target-kubernetes")).toBeVisible();
     await expect(page.locator("#quick-cmd-kubernetes")).toContainText("helm upgrade --install monoscope-otel");
 
-    await page.locator("label", { hasText: "GitHub PR" }).click();
+    await page.locator("#inst-tab-github").check();
     await expect(page.locator("#panel-github")).toBeVisible();
 
-    await page.getByRole("link", { name: /Proceed/i }).first().click();
+    await page.getByRole("link", { name: "Proceed to alerts" }).click();
     await expect(page.getByText("Step 3 of 4")).toBeVisible();
     await expect(page.getByText("How should we notify you about issues?")).toBeVisible();
 

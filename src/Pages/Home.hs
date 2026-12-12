@@ -45,6 +45,7 @@ import System.Types qualified
 import Text.Slugify (slugify)
 import UnliftIO.Exception (catch)
 import Utils (countNoun, faSprite_, fmtInt, formatWithCommas, navTabAttrs, popoverPanel_, popoverTrigger_)
+import Web.Auth (mcpPath)
 import Web.Links (CookieProtectedRoutes (..), MonitorsRoutes' (..), ProjectsRoutes' (..), TelemetryRoutes' (..), urls)
 
 
@@ -190,6 +191,10 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       , ("web", "Real user monitoring", urls.rumRedirect d.pid [] [])
       , ("sparkles", "LLM & agents", (urls.traces d.pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
       , ("list-check", "Monitors", (urls.monitors d.pid).listGet Nothing Nothing)
+      , ("heart-pulse", "Uptime", (urls.monitors d.pid).uptimeGet)
+      , ("satellite-dish", "Status pages", (urls.monitors d.pid).statusPagesGet)
+      , ("code-branch", "Repositories", urls.repositoriesGet d.pid Nothing Nothing)
+      , ("plug", "Integrations", urls.projects.integrationGet d.pid)
       , ("swap", "API catalog", apiCatalogUrl d.pid Nothing)
       ]
 
@@ -199,7 +204,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       div_ [class_ "inline-flex items-center rounded-full surface-raised text-sm font-medium text-textStrong shadow-[0_0_0_1px_var(--color-strokeWeak)] hover:shadow-[0_0_0_1px_var(--color-strokeStrong)] transition-shadow"] do
         button_ ([type_ "button", class_ "inline-flex items-center gap-2.5 rounded-s-full ps-3.5 pe-2 py-2 active:scale-[0.96] transition-transform duration-100 cursor-pointer"] <> popoverTrigger_ "connect-agent-pop") do
           span_ [class_ "flex items-center gap-1.5 text-iconNeutral", Aria.hidden_ "true"] $ forM_ ["brand-claude", "brand-openai", "brand-cursor"] \icon -> faSprite_ icon "solid" "w-4 h-4"
-          "Connect your agent"
+          "Connect your agent with MCP"
         button_
           [ type_ "button"
           , Aria.label_ "Copy the agent setup prompt"
@@ -209,7 +214,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           $ span_ [class_ "copy-icon"]
           $ faSprite_ "copy" "regular" "w-4 h-4"
         span_ [id_ "agent-copy-status", role_ "status", class_ "sr-only"] ""
-      div_ ([class_ "dropdown dropdown-end z-50 mt-2 w-[min(30rem,calc(100vw-2rem))] rounded-2xl border border-strokeWeak bg-bgRaised p-5 shadow-lg flex flex-col gap-4", role_ "dialog", Aria.label_ "Connect your agent"] <> popoverPanel_ "connect-agent-pop") do
+      div_ ([class_ "dropdown dropdown-end z-50 mt-2 w-[min(30rem,calc(100vw-2rem))] rounded-2xl border border-strokeWeak bg-bgRaised p-5 shadow-lg flex flex-col gap-4", role_ "dialog", Aria.label_ "Connect your agent with MCP"] <> popoverPanel_ "connect-agent-pop") do
         div_ [class_ "flex flex-col gap-1"] do
           p_ [class_ "text-base font-semibold text-textStrong"] "Connect your coding agent"
           p_ [class_ "text-sm text-textWeak"] "Copy one prompt into Claude Code, Codex or Cursor. It does these three steps."
@@ -217,9 +222,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           setupStep_ "1" "Add Monoscope's skills" $ cmd_ "npx skills add monoscope-tech/skills"
           setupStep_ "2" "Install the CLI and log in" $ cmd_ "curl -fsSL https://monoscopehq.com/install.sh | sh"
           setupStep_ "3" "Connect the MCP server" do
-            cmd_ $ host <> "/api/v1/mcp"
+            cmd_ $ host <> mcpPath
             p_ [class_ "text-xs text-textWeak"] do
-              "With an API key as a Bearer token. "
+              "Sign in with Monoscope. For clients without OAuth, use a Bearer token. "
               a_ ([href_ $ urls.apiGet d.pid, class_ "text-textBrand hover:underline"] <> navTabAttrs) "Create a key"
         pre_ [id_ "agent-prompt", hidden_ ""] $ toHtml prompt
         div_ [class_ "flex items-center justify-between gap-3 border-t border-strokeWeak pt-4"] do
@@ -240,7 +245,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
             [ "Connect to my Monoscope project " <> d.pid.toText <> ":"
             , "1. Add the skills: npx skills add monoscope-tech/skills"
             , "2. Install the CLI and log in: curl -fsSL https://monoscopehq.com/install.sh | sh && monoscope auth login && monoscope config set project " <> d.pid.toText
-            , "3. Add the MCP server " <> host <> "/api/v1/mcp (HTTP) with \"Authorization: Bearer <API key>\". Ask me for the key (" <> host <> urls.apiGet d.pid <> ") and never commit it."
+            , "3. Add the remote HTTP MCP server " <> host <> mcpPath <> " and let me sign in with Monoscope using OAuth."
             , "Then list today's open issues to confirm."
             ]
 

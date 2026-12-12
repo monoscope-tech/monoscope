@@ -182,7 +182,7 @@ spec = around withTestResources do
     (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
-  it "redesigned quick-start onboarding saves name/region, creates verified uptime checks, and queues durable repo instrumentation" \tr0 -> do
+  it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step m = call tr (Onboarding.onboardingGetH pid m) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d
     -- Default landing is QuickStart
@@ -190,10 +190,10 @@ spec = around withTestResources do
       Onboarding.QuickStartStep{} -> pass
       other -> expectationFailure $ "expected QuickStartStep, got " <> show other
     -- Submitting QuickStart saves project name + region and routes to MonitorUrl
-    (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{projectName = "Acme Cloud", location = "eu", next = "url"}
+    (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{monitorErrors = Nothing, projectName = "Acme Cloud", location = "eu", next = "url"}
     lookupResponseHeader @"HX-Redirect" qsHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=MonitorUrl")
-    -- Creating uptime checks records an initial probe result and auto-creates an Internal default status page
-    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{selected = ["https://api.acme.com/health||Acme Health"]}
+    -- Creating uptime checks also creates an internal status page
+    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["[\"https://api.acme.com/health\",\"Acme Health\",200]"]}
     length created.createdChecks `shouldBe` 1
     created.createdStatusPage `shouldSatisfy` isJust
     project <- projectOf tr pid

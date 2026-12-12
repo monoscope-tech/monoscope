@@ -319,7 +319,8 @@ deleteStatusPage pid sid = Hasql.interpExecute [HI.sql| DELETE FROM apis.status_
 -- attach any newly created check IDs to it so users never start with an empty status page.
 ensureDefaultStatusPage :: DB es => Projects.ProjectId -> Text -> [UUID.UUID] -> Eff es (Maybe StatusPage)
 ensureDefaultStatusPage pid projectTitle newIds = do
-  existing <- statusPagesByProject pid
+  let internalPages = filter ((== VInternal) . (.visibility)) <$> statusPagesByProject pid
+  existing <- internalPages
   case existing of
     p : _ -> do
       let merged = ordNub (V.toList p.checkIds <> newIds)
@@ -335,7 +336,7 @@ ensureDefaultStatusPage pid projectTitle newIds = do
           fallbackSlug = baseSlug <> "-" <> T.take 8 pid.toText
       inserted <- insertStatusPage pid baseSlug pageTitle desc VInternal newIds
       when (inserted == 0) $ void $ insertStatusPage pid fallbackSlug pageTitle desc VInternal newIds
-      listToMaybe <$> statusPagesByProject pid
+      listToMaybe <$> internalPages
 
 
 -- | Flip a status page between Internal and Public visibility and return the updated row.
