@@ -157,6 +157,7 @@ data Routes mode = Routes
   , cookieProtected :: mode :- AuthProtect "optional-cookie-auth" :> Servant.NamedRoutes CookieProtectedRoutes
   , ping :: mode :- "ping" :> Get '[PlainText] Text
   , robots :: mode :- "robots.txt" :> Get '[PlainText] Text
+  , favicon :: mode :- "favicon.ico" :> Servant.Raw
   , status :: mode :- "status" :> Get '[JSON] Status
   , login :: mode :- "login" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QueryFlag "auth0_callback_failure" :> Header "Cookie" ByteString :> Get '[HTML] (PageCtx Auth.AuthPage)
   , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
@@ -244,6 +245,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , -- The demo project and share links are public; crawlers walking their dashboards ran
           -- every widget query (SemrushBot: ~500 requests per 3h on deleted demo dashboards).
           robots = pure "User-agent: *\nDisallow: /p/\nDisallow: /share/\n"
+        , -- Connector directories and MCP clients show the server host's /favicon.ico.
+          favicon = Tagged \_ send -> send (Wai.responseFile H.ok200 [(H.hContentType, "image/x-icon"), (H.hCacheControl, "public, max-age=86400")] "./static/public/favicon.ico" Nothing)
         , status = statusH
         , login = Auth.loginPageH
         , loginStart = Auth.loginH
