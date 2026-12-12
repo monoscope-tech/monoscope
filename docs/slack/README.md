@@ -147,7 +147,7 @@ or a delayed worker cannot remove a later reconnection. The same worker recovers
 failed intake cleanup. The manifest includes the required event subscription.
 
 Stored event receipts lose their message content (text, blocks, files and edits)
-30 days after receipt once processed, or when the last project disconnects the
+30 days after receipt unless a queued job still needs them, or when the last project disconnects the
 workspace. Ids, timestamps and channels stay for deduplication and run history.
 
 The credential resolver refreshes rotating tokens before expiry or on their next
