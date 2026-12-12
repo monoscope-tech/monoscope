@@ -861,18 +861,18 @@ maintain options = do
     (reports, failed, _) <-
       foldM
         ( \(reports, failed, used) (pid, _) -> do
-                let parent = root </> projectText pid
-                outcome <- tryAny do
-                  canonical parent
-                  Posix.getSymbolicLinkStatus parent >>= ensure . Posix.isDirectory
-                  leases <- doesDirectoryExist (parent </> "leases")
-                  bytes <- measureAllocation $ (parent </> "workspaces") :| [parent </> "leases" | leases]
-                  let target = fromInteger $ max 0 (toInteger bytes - max 0 (toInteger used - toInteger budget))
-                  prune ArchiveIdle (PruneOptions root options.remote) (PruneRequest pid target Nothing)
-                after <- allocated root
-                pure $ case outcome of
-                  Right report -> (report : reports, failed, after)
-                  Left _ -> (reports, pid : failed, after)
+            let parent = root </> projectText pid
+            outcome <- tryAny do
+              canonical parent
+              Posix.getSymbolicLinkStatus parent >>= ensure . Posix.isDirectory
+              leases <- doesDirectoryExist (parent </> "leases")
+              bytes <- measureAllocation $ (parent </> "workspaces") :| [parent </> "leases" | leases]
+              let target = fromInteger $ max 0 (toInteger bytes - max 0 (toInteger used - toInteger budget))
+              prune ArchiveIdle (PruneOptions root options.remote) (PruneRequest pid target Nothing)
+            after <- allocated root
+            pure $ case outcome of
+              Right report -> (report : reports, failed, after)
+              Left _ -> (reports, pid : failed, after)
         )
         ([], [pid | (pid, Left _) <- recovery] <> [action.projectId | (_, Right actions) <- recovery, action <- actions, StageRecoveryFailed <- [action.outcome]], usedAfterRecovery)
         (sortOn (negate . toInteger . snd) initial)
@@ -910,10 +910,11 @@ collectImages :: FilePath -> [ProjectId] -> IO [FilePath]
 collectImages root projects = do
   now <- getCurrentTime
   let objects = root </> "gondolin" </> "images" </> "objects"
-  referenced <- concat <$> forM projects \pid -> do
-    let parent = root </> projectText pid </> "workspaces"
-        assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
-    mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
+  referenced <-
+    concat <$> forM projects \pid -> do
+      let parent = root </> projectText pid </> "workspaces"
+          assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
+      mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
   present <- doesDirectoryExist objects
   candidates <- if present then listDirectory objects else pure []
   flip filterM candidates \name -> do
@@ -1143,10 +1144,11 @@ prune archivePolicy options request = do
     save PruneStarted
     -- A build killed mid-way (deploy, timeout) leaves its temporary directory; none outlives an hour. A timed-out
     -- build's resumable partial is dropped once nothing has resumed it for two days.
-    leftovers <- listDirectory parent >>= filterM \name -> do
-      let stale age = (< addUTCTime (negate age) now) <$> getModificationTime (parent </> name)
-      reclaim <- if ".prepare-" `isPrefixOf` name then stale (6 * 3600) else if "partial-" `isPrefixOf` name then stale (2 * nominalDay) else pure False
-      reclaim <$ when reclaim (removePathForcibly $ parent </> name)
+    leftovers <-
+      listDirectory parent >>= filterM \name -> do
+        let stale age = (< addUTCTime (negate age) now) <$> getModificationTime (parent </> name)
+        reclaim <- if ".prepare-" `isPrefixOf` name then stale (6 * 3600) else if "partial-" `isPrefixOf` name then stale (2 * nominalDay) else pure False
+        reclaim <$ when reclaim (removePathForcibly $ parent </> name)
     names <- filter (`notElem` leftovers) <$> listDirectory parent
     let keys = mapMaybe (mkFingerprint . toText) names
         idle entry = case archivePolicy of ArchiveIdle -> entry.lastUsed < addUTCTime (negate $ 7 * nominalDay) now; RetainUnarchived -> False
