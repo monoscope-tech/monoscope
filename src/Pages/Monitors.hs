@@ -283,6 +283,9 @@ monitorScheduleSection_ :: Text -> Int -> Int -> ScheduleCondition -> Html ()
 monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow conditionType = do
   let timeOpts :: [(Int, Text)]
       timeOpts = [(1, "minute"), (2, "2 minutes"), (5, "5 minutes"), (10, "10 minutes"), (15, "15 minutes"), (30, "30 minutes"), (60, "hour"), (360, "6 hours"), (720, "12 hours"), (1440, "day")]
+      -- A schedule set through the API (e.g. 180m) must stay selectable: with no matching option the
+      -- browser picks the first, and saving the editor silently shrank such a monitor to one minute.
+      optsWith current = sortOn fst $ timeOpts <> [(current, show current <> " minutes") | current > 0, current `notElem` map fst timeOpts]
       isFree = Projects.isFreeTier paymentPlan
       minFreq
         | isFree = 60
@@ -295,8 +298,8 @@ monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow condition
   panel_ (Collapsible True) def{icon = Just "clock"} "Monitor Schedule" do
     when isFree $ p_ [class_ "text-xs text-textWeak mt-1"] "Free plan: hourly minimum frequency. Upgrade for faster checks."
     div_ [class_ "flex flex-col gap-3 py-2 sm:flex-row"] do
-      formSelectField_ FieldSm "Execute the query" "frequency" False $ forM_ timeOpts mkFreqOpt
-      formSelectFieldWith_ FieldSm def{extraAttrs = [chartUpdateAttr]} "Include rows from" "timeWindow" False $ forM_ timeOpts mkTimeOpt
+      formSelectField_ FieldSm "Execute the query" "frequency" False $ forM_ (optsWith defaultFrequency) mkFreqOpt
+      formSelectFieldWith_ FieldSm def{extraAttrs = [chartUpdateAttr]} "Include rows from" "timeWindow" False $ forM_ (optsWith defaultTimeWindow) mkTimeOpt
       case conditionType of
         FixedThreshold -> div_ [class_ "fieldset flex-1 min-w-0"] do
           span_ [class_ "label text-xs text-textStrong"] "Alert when"
