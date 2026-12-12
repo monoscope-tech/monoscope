@@ -1175,7 +1175,7 @@ fetchIssue pid iid = notFoundOr RIssue =<< Issues.selectIssueById pid iid
 apiIssueGet :: Projects.ProjectId -> Issues.IssueId -> ATBaseCtx IssueApiFull
 apiIssueGet pid iid = do
   i <- fetchIssue pid iid >>= enrichIssue pid
-  activity <- map (\entry -> IssueApiActivity (show entry.event) entry.createdBy entry.createdAt) <$> Issues.selectIssueActivity pid iid
+  activity <- map (\entry -> IssueApiActivity (case entry.event of Issues.Lifecycle e -> display e; Issues.Episode k -> "episode:" <> display k) entry.createdBy entry.createdAt) <$> Issues.selectIssueActivity pid iid
   pure IssueApiFull{summary = issueToSummary i, recommendedAction = i.recommendedAction, migrationComplexity = i.migrationComplexity, issueData = coerce i.issueData, activity}
 
 

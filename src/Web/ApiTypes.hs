@@ -77,6 +77,7 @@ import Data.Default (Default)
 import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
+import Data.OpenApi.Internal.Schema (GToSchema)
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -84,6 +85,7 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Error.Static (Error, throwError)
+import GHC.Generics (Rep)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
@@ -489,11 +491,7 @@ data BulkFailure a = BulkFailure
   deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkFailure a)
 
 
--- A bare @a@ field overlaps openapi3's Maybe-field instance, so each id type is derived concretely.
-deriving via SnakeSchema (BulkFailure UUID.UUID) instance ToSchema (BulkFailure UUID.UUID)
-deriving via SnakeSchema (BulkFailure Int64) instance ToSchema (BulkFailure Int64)
-deriving via SnakeSchema (BulkFailure Issues.IssueId) instance ToSchema (BulkFailure Issues.IssueId)
-deriving via SnakeSchema (BulkFailure PM.TeamId) instance ToSchema (BulkFailure PM.TeamId)
+deriving via SnakeSchema (BulkFailure a) instance (GToSchema (Rep (BulkFailure a)), Typeable a) => ToSchema (BulkFailure a)
 
 
 data BulkResult a = BulkResult
