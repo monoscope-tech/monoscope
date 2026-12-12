@@ -547,7 +547,7 @@ spec = around withTestResources do
       quoted <- dbOne tr [sql|INSERT INTO apis.slack_events (id, team_id, event_id, payload) VALUES (gen_random_uuid(), 'T_RETAIN', 'EvShortcut', ?) RETURNING id|] (Only shortcut)
       now <- dbOne tr [sql|SELECT now()|] ()
       dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '31 days', processed_at = now() WHERE team_id = 'T_RETAIN'|] ()
-      dbExec tr [sql|UPDATE apis.slack_events SET processed_at = NULL WHERE id IN ?|] (Only $ PGS.In [pending, stranded])
+      dbExec tr [sql|UPDATE apis.slack_events SET processed_at = NULL WHERE id IN (?, ?)|] (pending, stranded)
       -- A receipt whose processing job died is never processed; only a live job keeps it whole.
       dbExec tr [sql|UPDATE background_jobs SET status = 'failed' WHERE payload = ?|] (Only $ Aeson $ AE.toJSON $ Jobs.ProcessSlackEvent stranded)
       dbExec tr [sql|UPDATE apis.slack_events SET received_at = now() - interval '29 days' WHERE id = ?|] (Only recent)
