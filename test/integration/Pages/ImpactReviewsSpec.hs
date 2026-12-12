@@ -3541,6 +3541,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let judged harness d = pure $ Map.mapWithKey (\k _ -> LLM.AnswerNoul $ if k == "serves_harness" then harness else bool 0.1 0.9 (k `elem` ["builds_revision", "starts_own_app"])) d.questions
     traverse (\harness -> runTestBg frozenTime tr $ deciding (judged harness) $ Impact.approveSetup middle "npm run build && npm run storybook") [0.9, 0.5]
       `shouldReturn` ([Just "It serves a benchmark, demo, storybook or test-harness page instead of the app.", Nothing] :: [Maybe Text])
+    -- setupApproval_refusesOffline (Talstack, 2026-12-12): refused before any judgement, even one that would approve it.
+    runTestBg frozenTime tr (deciding (judged 0.1) $ Impact.approveSetup middle "cabal build exe:app --offline && ./app")
+      `shouldReturn` Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
     saveReached 10 "patched app" Agent.AppAnswers 20 20
     progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)

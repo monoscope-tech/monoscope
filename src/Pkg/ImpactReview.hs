@@ -631,9 +631,13 @@ enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.O
 -- a benchmark, demo, story or test-harness page, a stub server, or sessions the setup invented rather than
 -- created through the app. A decision model reads the script; when the answers do not settle it, the setup is kept.
 approveSetup :: (DB es, LLM.LLM :> es, Log.Log :> es, Reader AuthContext :> es, Time.Time :> es) => Reviews.ReviewRun -> Text -> Eff es (Maybe Text)
-approveSetup run setup = do
-  config <- (.config) <$> ask @AuthContext
-  Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
+approveSetup run setup
+  -- A warm workspace is never guaranteed (evicted, rebuilt for a new guest): Talstack's `cabal build --offline` found
+  -- no checkout of a git dependency and blocked every proof (2026-12-12). The guest reaches registries and GitHub.
+  | "--offline" `T.isInfixOf` setup = pure $ Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
+  | otherwise = do
+      config <- (.config) <$> ask @AuthContext
+      Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
 
 
 -- | The learned proof setup, mirrored to the project wiki so people and agents can read and correct it.
