@@ -142,7 +142,7 @@ activateApiKey kid =
 
 
 getProjectApiKey :: DB es => ProjectApiKeyId -> Eff es (Maybe ProjectApiKey)
-getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE id = #{kid} AND active = true |])
+getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE id = #{kid} |])
 
 
 -- | Cache-backed lookup. DB-level failures (connection refused, pool exhausted, …)

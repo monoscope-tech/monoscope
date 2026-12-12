@@ -890,11 +890,7 @@ apiKeyActivate who pid kid = withRefetch (apiKeyGet pid kid) (ProjectApiKeys.act
 
 
 apiKeyDeactivate :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
-apiKeyDeactivate who pid kid = do
-  s <- apiKeyGet pid kid
-  _ <- revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid
-  -- getProjectApiKey filters to active keys, so return pre-fetched summary with active=False
-  pure $ s & #active .~ False
+apiKeyDeactivate who pid kid = withRefetch (apiKeyGet pid kid) (revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid)
 
 
 apiKeyDelete :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx NoContent

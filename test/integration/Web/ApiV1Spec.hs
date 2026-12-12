@@ -480,6 +480,9 @@ spec = describe "API v1" do
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
       (.active) <$> runB (ApiH.apiKeyDeactivate keyActor testPid key'.summary.id) `shouldReturn` False
+      -- apiKeyActivate_deactivatedKey_isNotFound: activation looked the key up among ACTIVE keys only, so it
+      -- 404'd on every key it could reactivate (2026-12-12, a revoked self-telemetry key had to be restored in SQL).
+      (.active) <$> runB (ApiH.apiKeyActivate keyActor testPid key'.summary.id) `shouldReturn` True
 
       me <- runB $ ApiH.apiMe testPid
       (me.projectId, me.project.id) `shouldBe` (testPid, testPid)
@@ -490,7 +493,7 @@ spec = describe "API v1" do
       -- left no audit entry, so a leaked key or an unexpected admin showed nothing on the audit page.
       map (\e -> (e.event, e.actorKind, e.actor))
         <$> runQueryEffect tr (Projects.projectActivity testPid [] (Just Projects.ASAudit) Nothing Nothing 100)
-        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
+        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_activated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
 
     it "tenant scoping: another project's resources are 404 by id and absent from listings" \tr -> do
       let runB :: ATBaseCtx a -> IO a
