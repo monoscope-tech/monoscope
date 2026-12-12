@@ -64,7 +64,6 @@ import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), 
 import Pages.Containers (mkWindow, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
 import Pages.LogExplorer.LogItem qualified as LogItem
-import Pkg.AI qualified as AI
 import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
@@ -75,7 +74,6 @@ import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)

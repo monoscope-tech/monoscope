@@ -1307,6 +1307,9 @@ cmd_ship() {
   if [ -n "$ship_image_pid" ]; then
     wait "$ship_image_pid" || { tail -n 40 "$ship_image_log" >&2; die "production image build failed"; }
     tail -n 3 "$ship_image_log"
+  elif image_exists "$sha"; then
+    # Published before the checks started, or while they ran (image-follow builds every master head).
+    note "image for $sha is already published — skipping the build"
   else
     cmd_image "$sha"
   fi

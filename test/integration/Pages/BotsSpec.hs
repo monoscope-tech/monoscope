@@ -4567,6 +4567,15 @@ spec = around withTestResources do
       runTestBg frozenTime tr $ model False $ enrich stoppedIssue
       (>>= (.instructions)) <$> runQueryEffect tr (Issues.getRoutineRunEvidence testPid run.id) `shouldReturn` Just "Prefer checkout evidence."
 
+    it "enrichment_withoutDecisionModels_stillWritesTheProse" \tr -> do
+      void $ installEnrichment tr Issues.Autonomous
+      issue <- newIssue tr "openai-only" "Original title"
+      let prose = interpose @ELLM.LLM \_ -> \case
+            ELLM.CallLLM _ prompt _ -> pure $ Right if "issue titler" `T.isInfixOf` prompt then "OpenAI-only title" else "Saw the failure.\nCheck the trace."
+            request -> send @ELLM.LLM $ coerce request
+      runTestBg frozenTime tr $ prose $ Reader.local @AuthContext (\ctx -> ctx{config = ctx.config{openaiApiKey = "routine-test-key"}}) $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
+      dbOne tr [sql|SELECT title || ' / ' || migration_complexity FROM apis.issues WHERE id = ?|] (Only issue) `shouldReturn` ("OpenAI-only title / n/a" :: Text)
+
     it "native completion: policy, authority and explicit stops gate the metadata change; a failed completion or receipt rolls everything back" \tr -> do
       enrichment <- installEnrichment tr Issues.Autonomous
       let enrichCounting calls issue = runTestBg frozenTime tr $ enriching calls "Enriched title" "Observed checkout latency.\nCompare the traces." $ Reader.local @AuthContext (\ctx -> ctx{config = ctx.config{openaiApiKey = "routine-test-key"}}) $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.EnhanceIssuesWithLLM testPid $ V.singleton issue
