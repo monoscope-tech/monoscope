@@ -285,7 +285,7 @@ monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow condition
       timeOpts = [(1, "minute"), (2, "2 minutes"), (5, "5 minutes"), (10, "10 minutes"), (15, "15 minutes"), (30, "30 minutes"), (60, "hour"), (360, "6 hours"), (720, "12 hours"), (1440, "day")]
       -- A schedule set through the API (e.g. 180m) must stay selectable: with no matching option the
       -- browser picks the first, and saving the editor silently shrank such a monitor to one minute.
-      optsWith current = sortOn fst $ timeOpts <> [(current, show current <> " minutes") | current > 0, current `notElem` map fst timeOpts]
+      optsWith current = sortWith fst $ timeOpts <> [(current, show current <> " minutes") | current > 0, current `notElem` map fst timeOpts]
       isFree = Projects.isFreeTier paymentPlan
       minFreq
         | isFree = 60
