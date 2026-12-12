@@ -737,6 +737,8 @@ spec = describe "API v1" do
           refresh r = formPost "/oauth/token" [("grant_type", "refresh_token"), ("refresh_token", encodeUtf8 r), ("client_id", encodeUtf8 cid)]
       -- The token speaks MCP as the member, and is no credential anywhere else (RFC 8707 audience).
       mcpList [bearer access] `shouldReturn` 200
+      -- bearerScheme_caseInsensitive: ChatGPT sends "bearer"; RFC 6750 makes the scheme case-insensitive.
+      mcpList [("Authorization", encodeUtf8 $ "bearer " <> access)] `shouldReturn` 200
       status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
       -- Refresh rotates both secrets; a spent refresh token is refused.
       (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)
