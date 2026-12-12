@@ -232,7 +232,7 @@ openApiTool spec p m op =
   Tool
     { name = maybe derivedName (.name) operation
     , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
-    , inputSchema = withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
+    , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
     , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq}
     }
@@ -243,8 +243,13 @@ openApiTool spec p m op =
           rewrite = transform $ over (key "$ref" . _String) $ \reference -> maybe reference ("#/$defs/" <>) $ T.stripPrefix "#/components/schemas/" reference
           (graph, definitionAt, vertexFor) = Graph.graphFromEdges [(value, name, references value) | (name, schema) <- IOH.toList $ spec ^. OA.components . OA.schemas, let value = AE.toJSON schema]
           needed = ordNub $ concatMap (maybe [] (Graph.reachable graph) . vertexFor) $ references input
-          definitions = AE.object [AK.fromText name AE..= rewrite value | vertex <- needed, let (value, name, _) = definitionAt vertex]
+          definitions = AE.object [AK.fromText name AE..= documentFields name (rewrite value) | vertex <- needed, let (value, name, _) = definitionAt vertex]
        in if null needed then input else over _Object (KM.insert "$defs" definitions) $ rewrite input
+    -- Body fields come from derived schemas, which carry no per-field prose.
+    documentFields defName = transform $ over (key "properties" . _Object) $ KM.mapWithKey \field ->
+      over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
+    -- OpenAPI's int64/double and its time pattern are not JSON Schema formats: no client enforces them.
+    enforcedFormats = transform $ over _Object \o -> if any (`elem` ["int64", "int32", "double", "float", "yyyy-mm-ddThh:MM:ssZ"]) (KM.lookup "format" o >>= preview _String) then KM.delete "format" o else o
     operation = Map.lookup (m, p) apiOperations
     params = mapMaybe (preview OA._Inline) (op ^. OA.parameters)
     namesIn loc = [q ^. OA.name | q <- params, q ^. OA.in_ == loc]
@@ -269,6 +274,90 @@ openApiTool spec p m op =
     bodyContentSchema rb =
       let entries = IOH.toList (rb ^. OA.content)
        in (find (("application/json" `T.isPrefixOf`) . show . fst) entries <|> listToMaybe entries) >>= fmap AE.toJSON . (^. OA.schema) . snd
+
+
+-- | Agent-facing prose for request-body fields, by field name; a few names mean different things
+-- in different bodies, so @definition.field@ is tried first.
+--
+-- >>> (fieldDoc "MemberAdd" "permission", fieldDoc "BulkAction_Int64" "ids", fieldDoc "Unknown" "nope")
+-- (Just "Role to grant: view (read only), edit (change monitors, dashboards, issues) or admin (also manage members, teams, keys and the project). Defaults to view.",Just "Numeric ids of the log patterns to act on, from list_log_patterns.",Nothing)
+fieldDoc :: Text -> Text -> Maybe Text
+fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.lookup field docs
+  where
+    kql = "Write KQL, e.g. level == \"ERROR\" and resource.service.name == \"checkout\"; call get_schema for field names."
+    docs =
+      Map.fromList
+        [ ("ApiKeyCreate.title", "Name that identifies the key in listings, e.g. ci-deploys.")
+        , ("ApiKeyCreate.scope", "What the key may do: full (read and write), read (read only) or ingest (send telemetry only). Defaults to full.")
+        , ("action", "The bulk action to run on every id; the tool description lists the actions this resource accepts.")
+        , ("BulkAction_UUID.ids", "Ids of the monitors or dashboards to act on, from list_monitors or list_dashboards.")
+        , ("BulkAction_Int64.ids", "Numeric ids of the log patterns to act on, from list_log_patterns.")
+        , ("BulkAction_(UUIDId_\"issue\").ids", "Ids of the issues to act on, from list_issues.")
+        , ("BulkAction_(UUIDId_\"team\").ids", "Ids of the teams to act on, from list_teams.")
+        , ("duration_minutes", "For acknowledge or mute: pause notifications for this many minutes. Omit to pause until the item changes state.")
+        , ("reason", "For merge: the shared root cause, recorded on every merged issue.")
+        , ("query", "KQL query to run. " <> kql)
+        , ("EventsQuery.since", "Relative window ending now, e.g. 15m, 1h, 24h or 7d. Takes precedence over from and to; defaults to 1h.")
+        , ("from", "Window start as an ISO-8601 UTC time, e.g. 2026-01-01T00:00:00Z. Used with to when since is absent.")
+        , ("to", "Window end as an ISO-8601 UTC time. Used with from when since is absent.")
+        , ("source", "Which telemetry to search: spans (traces and logs, the default) or metrics.")
+        , ("environment", "Only this deployment environment, as reported in resource attributes (e.g. production). Omit for all environments.")
+        , ("service", "Only this service, as named in resource.service.name. Omit for all services.")
+        , ("EventsQuery.limit", "Maximum rows to return; defaults to 100, at most 500. A take or limit in the KQL wins.")
+        , ("with_children", "When true, also return the descendant spans of each matching span, so whole sub-trees come back.")
+        , ("include_attributes", "When true, include each row's full attribute map; off by default to keep responses small.")
+        , ("email", "Email of the person to add. An unknown email creates a user who can sign in with it. Give this or user_id.")
+        , ("user_id", "Id of an existing user, from list_members of another project or a prior add_member. Give this or email.")
+        , ("permission", "Role to grant: view (read only), edit (change monitors, dashboards, issues) or admin (also manage members, teams, keys and the project). Defaults to view.")
+        , ("MemberPatch.permission", "New role for the member: view, edit or admin.")
+        , ("title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
+        , ("ProjectPatch.title", "New project name.")
+        , ("ProjectPatch.description", "New project description.")
+        , ("time_zone", "IANA time zone used for reports and schedules, e.g. Europe/Berlin.")
+        , ("daily_notif", "Whether members get the daily summary email.")
+        , ("weekly_notif", "Whether members get the weekly report email.")
+        , ("endpoint_alerts", "Whether to notify when new API endpoints are detected.")
+        , ("error_alerts", "Whether to notify when new errors appear.")
+        , ("severity", "Alert severity shown in notifications: Critical, Error, Warning or Info. Defaults to Error.")
+        , ("subject", "Subject line of alert notifications; defaults to the monitor title.")
+        , ("message", "Body text of alert notifications, e.g. a runbook link.")
+        , ("unit", "Unit of the query value, shown in alerts and charts, e.g. ms or %.")
+        , ("alert_threshold", "Value at which the monitor alerts. The query result is compared against it every check.")
+        , ("warning_threshold", "Optional lower-severity value that raises a warning before the alert threshold.")
+        , ("alert_recovery_threshold", "Value the result must cross back over to resolve an alert; defaults to the alert threshold.")
+        , ("warning_recovery_threshold", "Value the result must cross back over to clear a warning; defaults to the warning threshold.")
+        , ("trigger_less_than", "When true, alert when the value falls below the threshold (e.g. throughput dropping) instead of above it.")
+        , ("check_interval_mins", "How often the monitor runs, in minutes.")
+        , ("time_window_mins", "How many minutes of data each check evaluates.")
+        , ("threshold_sustained_for_mins", "Only alert after the threshold has been crossed for this many minutes, to avoid flapping.")
+        , ("notify_after_mins", "Wait this many minutes after the alert opens before notifying.")
+        , ("stop_after_count", "Stop repeating notifications for an open alert after this many.")
+        , ("emails", "Email addresses that receive this monitor's alerts.")
+        , ("email_all", "When true, email every project member.")
+        , ("slack_channels", "Slack channel ids to notify; the workspace must be connected in project settings.")
+        , ("teams", "Ids of teams to notify, from list_teams.")
+        , ("visualization_type", "Chart type for the monitor's query on its page, a widget type such as timeseries or timeseries_line. Omit for the default.")
+        , ("active", "Whether the monitor runs. Inactive monitors keep their settings but never alert.")
+        , ("condition", "What to measure and when to alert: the query and its thresholds.")
+        , ("evaluation", "How often and over what window the condition is checked.")
+        , ("notify", "Who is told when the monitor alerts, and how.")
+        , ("name", "Team name shown in listings, e.g. Payments.")
+        , ("handle", "Short unique handle used to mention or route to the team, e.g. payments. \"everyone\" is reserved.")
+        , ("TeamInput.description", "What the team owns.")
+        , ("TeamPatch.description", "What the team owns.")
+        , ("members", "User ids of the team's members, from list_members.")
+        , ("notify_emails", "Email addresses notified for the team's alerts.")
+        , ("discord_channels", "Discord channel ids notified for the team's alerts.")
+        , ("phone_numbers", "Phone numbers, in E.164 form (e.g. +4915112345678), texted for the team's alerts.")
+        , ("pagerduty_services", "PagerDuty service keys paged for the team's alerts.")
+        , ("event_id", "Id of the log or span to share, from list_events or search_events.")
+        , ("event_created_at", "The event's exact timestamp, as returned with it by list_events or search_events.")
+        , ("event_type", "Kind of event shared: request, log or span. Defaults to request.")
+        , ("x", "Column of the widget's top-left corner on the 12-column grid, from 0.")
+        , ("y", "Row of the widget's top-left corner, from 0.")
+        , ("w", "Widget width in grid columns, 1 to 12.")
+        , ("h", "Widget height in grid rows.")
+        ]
 
 
 -- | An MCP POST as the transport sees it: the headers the protocol reads and the undecoded body,
@@ -396,15 +485,22 @@ allowedOrigin :: Text -> Text -> Bool
 allowedOrigin hostUrl o = isAppUrl "" hostUrl o || any (\h -> o == h || (h <> ":") `T.isPrefixOf` o) ["http://localhost", "http://127.0.0.1"]
 
 
--- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "search_events_nl", "whoami", "ack_issue"]
--- ["List API keys","Get monitor YAML","Search events (natural language)","Who am I","Acknowledge issue"]
+-- | >>> map toolTitle ["list_api_keys", "get_monitor_yaml", "patch_monitor", "bulk_log_patterns", "whoami", "ack_issue"]
+-- ["List API keys","Get monitor YAML","Update monitor fields","Bulk action on log patterns","Show signed-in identity","Acknowledge issue"]
 toolTitle :: Text -> Text
-toolTitle "whoami" = "Who am I"
-toolTitle n = case T.splitOn "_" n of
-  w : ws -> unwords $ T.toTitle (word w) : map word ws
-  [] -> n
+toolTitle = \case
+  "whoami" -> "Show signed-in identity"
+  "get_schema" -> "Get telemetry field schema"
+  "get_member" -> "Get project member"
+  "analyze_issue" -> "Diagnose issue with AI"
+  "search_events_nl" -> "Search events in plain language"
+  n -> case T.splitOn "_" n of
+    "patch" : ws -> "Update " <> unwords (map word ws) <> " fields"
+    "bulk" : ws -> "Bulk action on " <> unwords (map word ws)
+    w : ws -> unwords $ T.toTitle (word w) : map word ws
+    [] -> n
   where
-    word = \case "api" -> "API"; "yaml" -> "YAML"; "nl" -> "(natural language)"; "ack" -> "acknowledge"; "unack" -> "unacknowledge"; w -> w
+    word = \case "api" -> "API"; "yaml" -> "YAML"; "ack" -> "acknowledge"; "unack" -> "unacknowledge"; w -> w
 
 
 -- | The identity every handshake and the server card share.
