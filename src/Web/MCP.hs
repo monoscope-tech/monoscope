@@ -18,6 +18,7 @@ module Web.MCP (
   Envelope (..),
   Reply (..),
   serve,
+  boundToolReads,
   serverCard,
   aiCatalog,
   setupPage,
@@ -40,7 +41,9 @@ import Data.OpenApi qualified as OA
 import Data.Ord (clamp)
 import Data.Text qualified as T
 import Data.UUID qualified as UUID
+import Effectful (Eff, (:>))
 import Effectful.Error.Static qualified as Error
+import Effectful.Labeled (Labeled)
 import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
 import Models.Apis.LogPatterns qualified as LogPatterns
@@ -53,6 +56,7 @@ import Network.Wai qualified as Wai
 -- explicit lib dep) is the cheapest stable way to drive a 'Wai.Application'
 -- synchronously and capture its full response.
 
+import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as ELLM
 import Lucid
 import Models.Projects.Projects qualified as ProjectsM
@@ -79,6 +83,12 @@ import Web.Operations qualified as Operations
 -- entered, so it cannot save us).
 toolCallTimeoutMicros :: Int
 toolCallTimeoutMicros = 30_000_000 -- 30s
+
+
+-- | A tool's TimeFusion reads end inside its timeout, server-side: the timeout cannot interrupt a query blocked in
+-- libpq, so without this a slow read answered the agent only at TimeFusion's 90s cap, long after the agent gave up.
+boundToolReads :: Labeled "timefusion" Hasql.Hasql :> es => Eff es a -> Eff es a
+boundToolReads = Hasql.boundTimefusion (toolCallTimeoutMicros `div` 1000 - 5000)
 
 
 -- | Truncate REST tool response bodies before stuffing them into MCP
@@ -435,7 +445,7 @@ runTool host pid t args = do
           ViaOpenApi _ -> liftIO $ callOpenApi host.restApp req args
           ViaComposite _ _ run -> run pid args
       caught =
-        action
+        boundToolReads action
           `Error.catchError` (\_cs (e :: Servant.ServerError) -> pure $ toolError $ problemText $ Servant.errBody e)
           `UnliftIO.catchAny` (\e -> pure $ toolError $ "Internal error: " <> show e)
   fromMaybe (toolError $ "Timed out after " <> show (toolCallTimeoutMicros `div` 1_000_000) <> "s")

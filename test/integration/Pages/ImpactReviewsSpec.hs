@@ -42,6 +42,7 @@ import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
 import Data.Time (addUTCTime)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (execute)
@@ -1919,13 +1920,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let config = directory </> "maintenance.json"
         cache = directory </> "cache"
         unknown = cache </> "operator-file"
-    writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (maxBound :: Word64)]
+    -- minFreePercent 0: the budget under test is the configured one, whatever the host's disk holds.
+    writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (maxBound :: Word64), "minFreePercent" AE..= (0 :: Int)]
     (initialized, _) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
     initialized `shouldBe` ExitSuccess
     doesDirectoryExist cache `shouldReturn` True
     writeFileBS unknown "Retain this unknown file."
     for_ [0, maxBound] \budget -> do
-      writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (budget :: Word64)]
+      writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (budget :: Word64), "minFreePercent" AE..= (0 :: Int)]
       (status, output) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
       report <- either fail pure $ AE.eitherDecodeStrict @Workspace.MaintenanceReport $ encodeUtf8 output
       Workspace.maintenanceBudgetMet report `shouldBe` (budget == maxBound)
@@ -1952,6 +1954,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
       doesDirectoryExist stage `shouldReturn` True
     void $ CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
     doesDirectoryExist stage `shouldReturn` False
+    -- staleCache_isReclaimed (2026-12-12: 24 GB of killed builds and 125 GB of old guest images sat in production's
+    -- cache): a killed build's directory, an unresumed partial, a week-dead unreadable entry and an old unread guest image
+    -- go; their live counterparts stay.
+    now <- floor <$> getPOSIXTime :: IO Integer
+    let workspaces = project </> "workspaces"
+        objects = cache </> "gondolin" </> "images" </> "objects"
+        age days path = let t = fromInteger (now - days * 86400) in Posix.setFileTimes path t t
+        stale = [(workspaces </> ".prepare-killed", 1), (workspaces </> "partial-abandoned", 3), (workspaces </> toString (T.replicate 64 "b"), 8), (objects </> "old-guest", 4)]
+        live = [workspaces </> ".prepare-running", workspaces </> "partial-recent", workspaces </> toString (T.replicate 64 "c"), objects </> "current-guest"]
+    for_ (map fst stale <> live) \path -> createDirectoryIfMissing True path >> writeFileBS (path </> "stray") "content"
+    for_ stale \(path, days) -> age days (path </> "stray") >> age days path
+    (_, output) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", config]
+    report <- either fail pure $ AE.eitherDecodeStrict @AE.Value $ encodeUtf8 output
+    parse (field "removedImages") report `shouldReturn` (["old-guest"] :: [FilePath])
+    traverse (doesDirectoryExist . fst) stale `shouldReturn` [False, False, False, False]
+    traverse doesDirectoryExist live `shouldReturn` [True, True, True, True]
+    readFileBS unknown `shouldReturn` "Retain this unknown file."
 
   it "nativeGuest_resumePreservesCompletedEdits" \_ -> do
     profile <- nativeTestImage
@@ -2241,7 +2260,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
               parse (field "projectId") record `shouldReturn` testPid
             let maintenanceConfig = directory </> "maintenance.json"
                 maintain budget = do
-                  writeFileLBS maintenanceConfig $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= remote, "maxBytes" AE..= (budget :: Word64)]
+                  writeFileLBS maintenanceConfig $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= remote, "maxBytes" AE..= (budget :: Word64), "minFreePercent" AE..= (0 :: Int)]
                   (maintenanceStatus, maintenanceOutput) <- CLI.runCLILifecycleLive ["workspace", "maintain", "--config", maintenanceConfig]
                   report <- either fail pure $ AE.eitherDecodeStrict @Workspace.MaintenanceReport $ encodeUtf8 maintenanceOutput
                   maintenanceStatus `shouldBe` if Workspace.maintenanceBudgetMet report then ExitSuccess else ExitFailure 1

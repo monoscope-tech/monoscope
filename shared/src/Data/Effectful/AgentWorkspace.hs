@@ -17,7 +17,8 @@ import Data.Char (isAlphaNum, isAscii, isControl)
 import Data.Conduit.Combinators qualified as CC
 import Data.Sequence qualified as Seq
 import Data.Text qualified as T
-import Data.Time (UTCTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, getCurrentTime, nominalDay)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.UUID (UUID)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID4
@@ -34,7 +35,8 @@ import Network.URI (URI (..), URIAuth (..), parseURI)
 import Pkg.Deriving (UUIDId (..), WrappedEnumSC (..))
 import Pkg.GitCommand qualified as HostGit
 import Relude hiding (Identity, identity, withFile)
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, findExecutable, listDirectory, removePathForcibly, renameDirectory, renameFile)
+import Relude.Extra.Tuple (traverseToSnd)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, findExecutable, getModificationTime, listDirectory, removePathForcibly, renameDirectory, renameFile)
 import System.Environment (getEnvironment)
 import System.FileLock (SharedExclusive (..), lockFile, tryLockFile, unlockFile, withFileLock, withTryFileLock)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
@@ -243,12 +245,13 @@ data Operation = Lookup | Prepare FilePath Int | Archive | Restore
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
 
 
-data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: FilePath, maxBytes :: Word64}
+-- | @minFreePercent@: the free share of the disk the budget shrinks to keep (default 15).
+data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: FilePath, maxBytes :: Word64, minFreePercent :: Maybe Word64}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
 
 
-data MaintenanceReport = MaintenanceReport {beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], recoveries :: [StageRecovery]}
+data MaintenanceReport = MaintenanceReport {beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], removedImages :: [FilePath], recoveries :: [StageRecovery]}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -309,7 +312,9 @@ data RetainReason = Pinned | ArchiveUnavailable | InvalidEntry
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" RetainReason
 
 
-data PruneAction = Evicted Fingerprint | Kept Fingerprint RetainReason | EvictionFailed Fingerprint
+-- | Discarded: deleted without an archive, because nothing could use it (unreadable, corrupt) or the remote cannot
+-- hold it and it sat idle for a week.
+data PruneAction = Evicted Fingerprint | Kept Fingerprint RetainReason | EvictionFailed Fingerprint | Discarded Fingerprint
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -852,32 +857,76 @@ maintain options = do
       outcome <- tryAny $ reclaimLeases root pid >> recoverStages root options.remote pid
       pure (pid, outcome)
     usedAfterRecovery <- allocated root
-    initial <- if usedAfterRecovery <= options.maxBytes then pure [] else forM recognized \pid -> (pid,) <$> allocated (root </> projectText pid)
+    budget <- either (const options.maxBytes) (\(size, free) -> pressureBudget (fromMaybe 15 options.minFreePercent) options.maxBytes size free usedAfterRecovery) <$> tryAny (diskSpace root)
+    -- Every project is pruned each run, not only over budget: entries idle for a week leave for the remote anyway.
+    initial <- forM recognized \pid -> (pid,) <$> allocated (root </> projectText pid)
     (reports, failed, _) <-
       foldM
-        ( \accumulator@(reports, failed, used) (pid, _) ->
-            if used <= options.maxBytes
-              then pure accumulator
-              else do
-                let parent = root </> projectText pid
-                outcome <- tryAny do
-                  canonical parent
-                  Posix.getSymbolicLinkStatus parent >>= ensure . Posix.isDirectory
-                  leases <- doesDirectoryExist (parent </> "leases")
-                  bytes <- measureAllocation $ (parent </> "workspaces") :| [parent </> "leases" | leases]
-                  let target = fromInteger $ max 0 (toInteger bytes - max 0 (toInteger used - toInteger options.maxBytes))
-                  prune ArchiveIdle (PruneOptions root options.remote) (PruneRequest pid target Nothing)
-                after <- allocated root
-                pure $ case outcome of
-                  Right report -> (report : reports, failed, after)
-                  Left _ -> (reports, pid : failed, after)
+        ( \(reports, failed, used) (pid, _) -> do
+            let parent = root </> projectText pid
+            outcome <- tryAny do
+              canonical parent
+              Posix.getSymbolicLinkStatus parent >>= ensure . Posix.isDirectory
+              leases <- doesDirectoryExist (parent </> "leases")
+              bytes <- measureAllocation $ (parent </> "workspaces") :| [parent </> "leases" | leases]
+              let target = fromInteger $ max 0 (toInteger bytes - max 0 (toInteger used - toInteger budget))
+              prune ArchiveIdle (PruneOptions root options.remote) (PruneRequest pid target Nothing)
+            after <- allocated root
+            pure $ case outcome of
+              Right report -> (report : reports, failed, after)
+              Left _ -> (reports, pid : failed, after)
         )
         ([], [pid | (pid, Left _) <- recovery] <> [action.projectId | (_, Right actions) <- recovery, action <- actions, StageRecoveryFailed <- [action.outcome]], usedAfterRecovery)
         (sortOn (negate . toInteger . snd) initial)
+    removedImages <- collectImages root recognized
     after <- allocated root
-    pure $ MaintenanceReport before after options.maxBytes (reverse reports) (reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] (concat [actions | (_, Right actions) <- recovery])
+    pure $ MaintenanceReport before after budget (reverse reports) (reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] removedImages (concat [actions | (_, Right actions) <- recovery])
   where
     allocated path = measureAllocation $ one path
+    diskSpace path = do
+      output <- decodeUtf8 @Text <$> readProcessStdout_ (proc "df" ["-B1", "--output=size,avail", path])
+      case mapMaybe (readMaybe . toString) . words <$> drop 1 (lines output) of
+        [[size, free]] -> pure (size, free)
+        _ -> fail "Unreadable df output"
+
+
+-- | The cache's budget: its configured size, shrunk by however far the disk it shares has fallen under @percent@ free.
+--
+-- >>> pressureBudget 15 100 1000 200 50
+-- 100
+-- >>> pressureBudget 15 1000 1000 100 400
+-- 350
+-- >>> pressureBudget 15 300 1000 100 400
+-- 300
+-- >>> pressureBudget 15 1000 1000 0 100
+-- 0
+-- >>> pressureBudget 0 1000 1000 0 100
+-- 1000
+pressureBudget :: Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> Word64
+pressureBudget percent maxBytes size free used =
+  let deficit = toInteger size * toInteger percent `div` 100 - toInteger free
+   in if deficit <= 0 then maxBytes else min maxBytes $ fromInteger $ max 0 $ toInteger used - deficit
+
+
+-- | Guest images the cache imported that no kept checkpoint was built on and no VM has read for three days. Each is a
+-- whole guest (25 GB) and every guest rebuild imports a new one; one a VM still boots is read, so it stays.
+collectImages :: FilePath -> [ProjectId] -> IO [FilePath]
+collectImages root projects = do
+  now <- getCurrentTime
+  let objects = root </> "gondolin" </> "images" </> "objects"
+  referenced <-
+    concat <$> forM projects \pid -> do
+      let parent = root </> projectText pid </> "workspaces"
+          assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
+      mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
+  present <- doesDirectoryExist objects
+  candidates <- if present then listDirectory objects else pure []
+  flip filterM candidates \name -> do
+    let image = objects </> name
+    modified <- getModificationTime image
+    read' <- listDirectory image >>= traverse (fmap (posixSecondsToUTCTime . Posix.accessTimeHiRes) . Posix.getFileStatus . (image </>))
+    let unused = name `notElem` referenced && foldr max modified read' < addUTCTime (negate $ 3 * nominalDay) now
+    unused <$ when unused (removePathForcibly image)
 
 
 stageKind :: StagePhase -> StageKind
@@ -1059,8 +1108,8 @@ prune archivePolicy options request = do
   now <- getCurrentTime
   root <- canonicalizePath options.cacheDir
   withProjectLock root request.projectId do
-    remote <- readRemote options.remote
-    connection <- connectStorage remote
+    -- Without object storage nothing can be archived, but the local cleanup still runs.
+    objectStore <- rightToMaybe <$> tryAny (readRemote options.remote >>= traverseToSnd connectStorage)
     let project = root </> projectText request.projectId
         parent = project </> "workspaces"
         leases = project </> "leases"
@@ -1097,16 +1146,32 @@ prune archivePolicy options request = do
         Identifier uid = identifier
         save outcome = publish (journals </> toString (UUID.toText uid) <> ".json") (record :: PruneRecord){outcome}
     save PruneStarted
-    names <- listDirectory parent
+    -- A build killed mid-way (deploy, timeout) leaves its temporary directory; none outlives an hour. A timed-out
+    -- build's resumable partial is dropped once nothing has resumed it for two days.
+    leftovers <-
+      listDirectory parent >>= filterM \name -> do
+        let stale age = (< addUTCTime (negate age) now) <$> getModificationTime (parent </> name)
+        reclaim <- if ".prepare-" `isPrefixOf` name then stale (6 * 3600) else if "partial-" `isPrefixOf` name then stale (2 * nominalDay) else pure False
+        reclaim <$ when reclaim (removePathForcibly $ parent </> name)
+    names <- filter (`notElem` leftovers) <$> listDirectory parent
     let keys = mapMaybe (mkFingerprint . toText) names
+        idle entry = case archivePolicy of ArchiveIdle -> entry.lastUsed < addUTCTime (negate $ 7 * nominalDay) now; RetainUnarchived -> False
+        discard key = either (const $ EvictionFailed key) (const $ Discarded key) <$> tryAny (removePathForcibly (directory key) >> sync parent)
+        leasedBy key = either (const False) ((> 1) . Posix.linkCount) <$> tryIOError (Posix.getSymbolicLinkStatus $ directory key </> "baseline.qcow2")
     checked <- forM keys $ \key -> (key,) <$> tryAny (readEntry key)
+    -- An entry this build cannot read may be a newer worker's during a rolling deploy, so it stays until a week
+    -- unused; then it is an older shape or a stray file nothing will read again.
+    unusable <- forM [key | (key, Left _) <- checked] \key -> do
+      touched <- foldr max (posixSecondsToUTCTime 0) . rights <$> traverse (tryIOError . getModificationTime) [directory key, directory key </> "last-used.json"]
+      stuck <- if touched < addUTCTime (negate $ 7 * nominalDay) now then not <$> leasedBy key else pure False
+      if stuck then discard key else pure $ Kept key InvalidEntry
     (before, leased) <- measure
-    let initial = PruneReport request.projectId before before leased request.maxBytes (Seq.fromList [Kept key InvalidEntry | (key, Left _) <- checked]) [name | name <- names, name /= ".native.lock", isNothing $ mkFingerprint $ toText name] Unpriced
+    let initial = PruneReport request.projectId before before leased request.maxBytes (Seq.fromList unusable) [name | name <- names, name /= ".native.lock", isNothing $ mkFingerprint $ toText name] Unpriced
     save $ PruneRunning initial
     final <-
       foldM
         ( \report entry ->
-            if report.afterBytes <= request.maxBytes
+            if report.afterBytes <= request.maxBytes && not (idle entry)
               then pure report
               else do
                 action <-
@@ -1115,18 +1180,21 @@ prune archivePolicy options request = do
                     else do
                       diskFingerprint <- tryAny $ fingerprint $ directory entry.key </> "baseline.qcow2"
                       case diskFingerprint of
-                        Left _ -> pure $ Kept entry.key InvalidEntry
-                        Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> pure $ Kept entry.key InvalidEntry
+                        Left _ -> discard entry.key
+                        Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> discard entry.key
                         Right _ -> do
                           proof <- tryAny do
-                            archived <- tryAny $ verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)
+                            let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) objectStore
+                            archived <- tryAny verify
                             case (archived, archivePolicy) of
                               (Right verified, _) -> pure verified
                               (Left failure, RetainUnarchived) -> throwIO failure
                               (Left _, ArchiveIdle) -> do
                                 void $ transfer root entry.manifest.identity Upload options.remote \remote' prefix connection' -> uploadCheckpoint remote' prefix connection' $ Prepared{manifest = entry.manifest, path = directory entry.key </> "baseline.qcow2", outcome = Cached}
-                                verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)
+                                verify
                           case proof of
+                            -- The remote cannot take it (over its object limit, or unreachable); a week unused, it goes.
+                            Left _ | idle entry -> discard entry.key
                             Left _ -> pure $ Kept entry.key ArchiveUnavailable
                             Right verified -> do
                               removed <- tryAny $ withStage root (EvictionOperation verified) \temporary -> do
@@ -1553,9 +1621,13 @@ lookupWorkspace options operation request = do
                 copy (source </> "prepare.sh") "/run/monoscope-prepare.sh"
                 -- The script stops with a fifth of the budget left, enough to checkpoint and publish what it built.
                 remaining <- (\now -> max 30 $ seconds - ceiling (now - begun) - seconds `div` 5) <$> getMonotonicTime
-                ran <- rpc @Execution $ Execute $ GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") True
-                let unfinished = ran.exitCode `elem` [124, 137]
-                unless (ran.exitCode == 0 || unfinished) $ throwIO $ userError $ "prepare.sh exited " <> show ran.exitCode <> ": " <> toString (T.takeEnd 2000 ran.stdout)
+                -- Logged, not discarded: a failed setup's error carries the end of what the script printed.
+                let output = source </> "prepare.log"
+                writeFileBS output "" >> Posix.setFileMode output 0o600
+                ran <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") False) output (8 * 1048576) DiscardOutput
+                let exitCode = case ran of Exited code -> code; LogLimit -> 1
+                    unfinished = exitCode `elem` [124, 137]
+                unless (exitCode == 0 || unfinished) $ readFileBS output >>= \printed -> throwIO $ userError $ "prepare.sh exited " <> show exitCode <> ": " <> toString (T.takeEnd 4000 $ decodeUtf8 printed)
                 revision <- guestGit ["rev-parse", "HEAD"]
                 after <- sourceHash
                 ensure $ revision == baseText && before == after
@@ -1588,8 +1660,9 @@ lookupWorkspace options operation request = do
                           let miss = restored >>= either (Just . toText . displayException) (const Nothing)
                           fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
                 -- A fresh build is archived where storage is configured, so another node restores it or starts warm from it.
+                -- Best effort: the build is saved here either way, and maintenance archives it before evicting it.
                 for_ ((,) <$> options.remote <*> result) \(remote', prepared) -> case prepared.outcome of
-                  Built{} -> void $ locked $ transfer root identity Upload remote' \remote prefix connection -> uploadCheckpoint remote prefix connection prepared
+                  Built{} -> void $ tryAny $ locked $ transfer root identity Upload remote' \remote prefix connection -> uploadCheckpoint remote prefix connection prepared
                   (Cached; Restored; Unfinished _) -> pass
                 pure result
   where
