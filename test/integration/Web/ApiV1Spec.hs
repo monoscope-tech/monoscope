@@ -666,7 +666,13 @@ spec = describe "API v1" do
           gaps t =
             [k | k <- ["title", "description"], isNothing (t ^? key k . _String)]
               <> [h | h <- ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"], isNothing (t ^? key "annotations" . key h . _Bool)]
-              <> [p | (p, s) <- maybe [] AEKM.toList (t ^? key "inputSchema" . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              -- At any depth, body definitions included: reviewers score undocumented nested fields as missing inputs.
+              <> [p | schema <- ["inputSchema", "outputSchema"], (p, s) <- concatMap AEKM.toList (t ^.. key schema . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              <> ["outputSchema not an object" | Just root <- [t ^? key "outputSchema"], root ^? key "type" /= Just "object"]
+              -- Claude's directory review flags an untyped body and a tool without annotations.title.
+              <> ["body has no type" | Just body <- [t ^? key "inputSchema" . key "properties" . key "body"], isNothing (body ^? key "type")]
+              <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
+              <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
@@ -731,6 +737,8 @@ spec = describe "API v1" do
           refresh r = formPost "/oauth/token" [("grant_type", "refresh_token"), ("refresh_token", encodeUtf8 r), ("client_id", encodeUtf8 cid)]
       -- The token speaks MCP as the member, and is no credential anywhere else (RFC 8707 audience).
       mcpList [bearer access] `shouldReturn` 200
+      -- bearerScheme_caseInsensitive: ChatGPT sends "bearer"; RFC 6750 makes the scheme case-insensitive.
+      mcpList [("Authorization", encodeUtf8 $ "bearer " <> access)] `shouldReturn` 200
       status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
       -- Refresh rotates both secrets; a spent refresh token is refused.
       (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)

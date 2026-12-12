@@ -22,6 +22,7 @@ module Web.Auth (
   demoGuestSessionId,
   principalRefusal,
   targetsDemoProject,
+  stripBearer,
   errorPageHtml,
   htmlServerError,
   servantRejection,
@@ -129,12 +130,15 @@ basicAuthChallenge :: ServerError
 basicAuthChallenge = err401{errHeaders = [("WWW-Authenticate", "Basic realm=\"Monoscope\"")]}
 
 
--- | Drop the @Bearer @ scheme from an @Authorization@ value, if present.
+-- | Drop the @Bearer @ scheme from an @Authorization@ value, if present. The scheme is
+-- case-insensitive (RFC 6750 §2.1); ChatGPT sends @bearer@.
 --
--- >>> stripBearer "Bearer abc" == "abc" && stripBearer "abc" == "abc"
--- True
+-- >>> map stripBearer ["Bearer abc", "bearer abc", "BEARER abc", "abc", "Bearerabc"]
+-- ["abc","abc","abc","abc","Bearerabc"]
 stripBearer :: Text -> Text
-stripBearer t = fromMaybe t (T.stripPrefix "Bearer " t)
+stripBearer t = case T.splitAt 7 t of
+  (scheme, rest) | T.toLower scheme == "bearer " -> rest
+  _ -> t
 
 
 -- | The configured basic-auth user, if the header carries its credentials.
