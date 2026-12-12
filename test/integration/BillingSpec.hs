@@ -722,6 +722,14 @@ spec = around withTestResources do
     plan `shouldReturn` "Free"
     webhook "subscription_resumed"
     plan `shouldReturn` "Test Plan"
+    -- lsUnpaid_downgrades (Lunix, KrosAI and others kept a paid plan for months): Lemon Squeezy ends failed dunning
+    -- with subscription_updated at status unpaid; any other update stays a no-op.
+    lsRaw "subscription_updated" "subscriptions" "12345" ["status" AE..= ("active" :: Text), "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
+    plan `shouldReturn` "Test Plan"
+    lsRaw "subscription_updated" "subscriptions" "12345" ["status" AE..= ("unpaid" :: Text), "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
+    plan `shouldReturn` "Free"
+    webhook "subscription_resumed"
+    plan `shouldReturn` "Test Plan"
     banner `shouldReturn` []
     (deleteReqs, _) <- runAsBaseRecordingHTTP tr $ atAuthToBase tr.trSessAndHeader $ CreateProject.deleteProjectGetH pid
     map fst deleteReqs `shouldContain` ["https://api.lemonsqueezy.com/v1/subscriptions/12345"]
