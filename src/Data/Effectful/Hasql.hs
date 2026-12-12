@@ -54,6 +54,7 @@ module Data.Effectful.Hasql (
 import Control.Concurrent.QSem (QSem, signalQSem, waitQSem)
 import Control.Exception (ErrorCall (..), bracket_)
 import Control.Exception.Annotated qualified as Ann
+import Control.Monad.Except (catchError, throwError)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Effectful.Sleep (Sleep, monotonicMicros, runSleep, sleepMicros)
@@ -64,7 +65,6 @@ import Data.Time (NominalDiffTime, UTCTime, addUTCTime, defaultTimeLocale, forma
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
-import Control.Monad.Except (catchError, throwError)
 import Effectful
 import Effectful.Dispatch.Dynamic (interpose, interpret, send)
 import Effectful.Exception qualified as EE
