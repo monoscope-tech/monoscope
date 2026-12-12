@@ -106,11 +106,14 @@ import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Types qualified as AET
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
+import Data.Char (isAlphaNum)
+import Data.Data.Lens (template)
 import Data.Default (def)
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
 import Data.Generics.Labels ()
 import Data.Generics.Product.Subtype (upcast)
+import Data.HashMap.Strict.InsOrd qualified as IOH
 import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (OpenApi, SecurityDefinitions (..), SecurityScheme (..), SecuritySchemeType (..), ToSchema (..))
@@ -377,6 +380,12 @@ apiV1OpenApiSpec =
     .~ SecurityDefinitions (fromList [("BearerAuth", SecurityScheme (SecuritySchemeApiKey (OA.ApiKeyParams "Authorization" OA.ApiKeyHeader)) Nothing)])
       & OA.security
     .~ [OA.SecurityRequirement (fromList [("BearerAuth", [])])]
+      & (OA.components . OA.schemas %~ IOH.fromList . map (first componentName) . IOH.toList)
+      & (template %~ \(OA.Reference r) -> OA.Reference (componentName r))
+  where
+    -- openapi3 names a parameterised schema after its type, e.g. BulkAction_(UUIDId_"issue"); component
+    -- names must match [A-Za-z0-9._-]+, and OpenAI rejects the whole MCP tool list over one that doesn't.
+    componentName = T.filter \c -> isAlphaNum c || c `elem` ("._-" :: String)
 
 
 instance HasServer api ctx => HasServer (Refuses s :> api) ctx where
