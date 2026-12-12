@@ -321,7 +321,7 @@ data RenderedWidget = RenderedWidget
   -- ^ Group widgets nest a sub-grid; child layouts are relative to the parent.
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema RenderedWidget
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema RenderedWidget
 
 
 -- | Full dashboard view: summary + schema body/sha.
