@@ -1103,8 +1103,8 @@ prune archivePolicy options request = do
   now <- getCurrentTime
   root <- canonicalizePath options.cacheDir
   withProjectLock root request.projectId do
-    remote <- readRemote options.remote
-    connection <- connectStorage remote
+    -- Without object storage nothing can be archived, but the local cleanup still runs.
+    storage <- rightToMaybe <$> tryAny (readRemote options.remote >>= \remote -> (remote,) <$> connectStorage remote)
     let project = root </> projectText request.projectId
         parent = project </> "workspaces"
         leases = project </> "leases"
@@ -1178,13 +1178,14 @@ prune archivePolicy options request = do
                         Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> discard entry.key
                         Right _ -> do
                           proof <- tryAny do
-                            archived <- tryAny $ verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)
+                            let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) storage
+                            archived <- tryAny verify
                             case (archived, archivePolicy) of
                               (Right verified, _) -> pure verified
                               (Left failure, RetainUnarchived) -> throwIO failure
                               (Left _, ArchiveIdle) -> do
                                 void $ transfer root entry.manifest.identity Upload options.remote \remote' prefix connection' -> uploadCheckpoint remote' prefix connection' $ Prepared{manifest = entry.manifest, path = directory entry.key </> "baseline.qcow2", outcome = Cached}
-                                verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)
+                                verify
                           case proof of
                             -- The remote cannot take it (over its object limit, or unreachable); a week unused, it goes.
                             Left _ | idle entry -> discard entry.key
