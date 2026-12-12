@@ -678,6 +678,10 @@ spec = describe "API v1" do
               <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
               <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
+      -- Every tool documents its result (only a dashboard widget's definition stays opaque), and no
+      -- integer argument advertises the Int64 range in place of its documented one.
+      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` ["upsert_dashboard_widget"]
+      [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
         `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
