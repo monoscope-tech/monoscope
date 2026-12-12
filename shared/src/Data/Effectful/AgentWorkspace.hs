@@ -35,6 +35,7 @@ import Network.URI (URI (..), URIAuth (..), parseURI)
 import Pkg.Deriving (UUIDId (..), WrappedEnumSC (..))
 import Pkg.GitCommand qualified as HostGit
 import Relude hiding (Identity, identity, withFile)
+import Relude.Extra.Tuple (traverseToSnd)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, findExecutable, getModificationTime, listDirectory, removePathForcibly, renameDirectory, renameFile)
 import System.Environment (getEnvironment)
 import System.FileLock (SharedExclusive (..), lockFile, tryLockFile, unlockFile, withFileLock, withTryFileLock)
