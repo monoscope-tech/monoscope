@@ -100,22 +100,22 @@ import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
-import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
-import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
-import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService qualified as MS
-import Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields qualified as MSF
-import Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService qualified as TS
-import Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields qualified as TSF
-import Proto.Opentelemetry.Proto.Common.V1.Common qualified as PC
-import Proto.Opentelemetry.Proto.Common.V1.Common_Fields qualified as PCF
-import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
-import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
-import Proto.Opentelemetry.Proto.Metrics.V1.Metrics qualified as PM
-import Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields qualified as PMF
-import Proto.Opentelemetry.Proto.Resource.V1.Resource qualified as PR
-import Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as PRF
-import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
-import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService qualified as MS
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService_Fields qualified as MSF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService qualified as TS
+import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Trace.V1.TraceService_Fields qualified as TSF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Common.V1.Common qualified as PC
+import "monoscope-proto" Proto.Opentelemetry.Proto.Common.V1.Common_Fields qualified as PCF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
+import "monoscope-proto" Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Metrics.V1.Metrics qualified as PM
+import "monoscope-proto" Proto.Opentelemetry.Proto.Metrics.V1.Metrics_Fields qualified as PMF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource qualified as PR
+import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as PRF
+import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
+import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
 import Servant (NoContent (..), ServerError (..), err400, err404, err503)
