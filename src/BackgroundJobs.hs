@@ -3857,7 +3857,7 @@ processIssuesEnhancement scheduledTime = do
 enhanceIssuesWithLLM :: Projects.ProjectId -> V.Vector Issues.IssueId -> ATBackgroundCtx ()
 enhanceIssuesWithLLM pid issueIds = do
   ctx <- ask @Config.AuthContext
-  unless (T.null ctx.config.openaiApiKey || T.null ctx.config.typesafeApiKey) $ for_ issueIds \issueId ->
+  unless (T.null ctx.config.openaiApiKey) $ for_ issueIds \issueId ->
     whenJustM (Issues.getEventRoutine pid Issues.EventIssueEnrichment) \routine -> do
       acquired <- withXactLease ctx ("issue-enrichment:" <> pid.toText <> ":" <> issueId.toText)
         $ whenJustM (Issues.selectIssueById pid issueId) \issue -> unless (Issues.isNewEndpointOnly issue) do

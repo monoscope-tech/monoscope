@@ -1,12 +1,16 @@
 module Pages.OnboardingSpec (spec) where
 
+import Data.Effectful.LLM qualified as ELLM
+import Effectful.Dispatch.Dynamic (interpose, send)
+import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
 import Pages.Onboarding qualified as Onboarding
 import Pkg.OnboardingDiscovery qualified as Discovery
+import Pkg.OnboardingInstrument qualified as Instrument
 import Pkg.TestUtils
-import System.Config (AuthContext (hasqlPool))
+import System.Config (AuthContext (..), EnvConfig (..))
 import System.IO.Error (userError)
 import UnliftIO.Exception (throwIO)
 import Web.Auth qualified as Auth
@@ -17,6 +21,18 @@ spec :: Spec
 spec = around withTestResources $ describe "Onboarding" do
   -- 2026-11 audit: quick-start and finish were gated at membership, so a read-only viewer
   -- renamed the project and marked onboarding steps complete.
+  -- instrumentationPlan_usesTheConfiguredModelAndKey: the plan call passed its system prompt as the
+  -- model and an empty key, so every plan failed and fell back to the template.
+  it "instrumentationPlan_usesTheConfiguredModelAndKey" \tr -> do
+    seen <- newIORef []
+    let cfg = tr.trATCtx.config
+        model = interpose @ELLM.LLM \_ -> \case
+          ELLM.CallLLM m _ key -> modifyIORef seen ((m, key) :) $> Right "{\"stack\":\"Node.js\",\"summary\":\"OTel setup\",\"files\":[{\"path\":\"otel.ts\",\"content\":\"// otel\"}]}"
+          request -> send @ELLM.LLM $ coerce request
+    plan <- runTestBg frozenTime tr $ model $ Instrument.generateInstrumentationPlan cfg testPid "Node.js" "acme/shop" ["package.json"] [("package.json", "{}")]
+    map (.path) plan.files `shouldBe` ["otel.ts"]
+    readIORef seen `shouldReturn` [(cfg.openaiModel, cfg.openaiApiKey)]
+
   it "onboardingWrites_requireTheEditorRole" \tr -> do
     pid <- createTestProject tr "Acme Shop"
     let title = dbOne @_ @Text tr [sql|SELECT title FROM projects.projects WHERE id = ?|] (Only pid)

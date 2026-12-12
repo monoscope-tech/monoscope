@@ -34,12 +34,13 @@ enrichIssue complete judge analyzedAt issue = runExceptT do
   enhancedTitle <- ExceptT $ generateEnhancedTitle complete issue
   (enhancedDescription, recommendedAction) <- ExceptT $ generateEnhancedDescription complete issue
   cause <- traverse (ExceptT . fmap (>>= nonEmptyLine) . complete . buildAnalysisPrompt) runtime
-  verdict <- ExceptT $ first show <$> judge facts (Decisions.issueJudgement (issue.issueType /= Issues.ApiChange) (isJust runtime))
+  -- Without decision models (an OpenAI-only deployment) the prose still lands; complexity is "n/a".
+  verdict <- ExceptT $ (\case Left Decisions.NotConfigured -> Right Nothing; judged -> bimap show Just judged) <$> judge facts (Decisions.issueJudgement (issue.issueType /= Issues.ApiChange) (isJust runtime))
   pure
     IssueEnrichment
-      { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = verdict.complexity}
-      , classification = (,0,0) <$> verdict.critical
-      , analysis = (,) <$> cause <*> verdict.category
+      { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = maybe "n/a" (.complexity) verdict}
+      , classification = (,0,0) <$> (verdict >>= (.critical))
+      , analysis = (,) <$> cause <*> (verdict >>= (.category))
       , analyzedAt
       }
   where
