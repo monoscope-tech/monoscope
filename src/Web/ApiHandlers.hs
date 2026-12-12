@@ -226,7 +226,7 @@ data ApiV1Routes mode = ApiV1Routes
           :> QueryParam' '[Optional, Strict, Description "Only list metrics emitted by this service (resource.service.name), e.g. checkout-api."] "service" Text
           :> QueryParam' '[Optional, Strict, Description "Substring to match against metric names, e.g. http.server or memory."] "search" Text
           :> QueryParam' '[Optional, Strict, Description "Page size. Default 20."] "limit" Int
-          :> QueryParam' '[Optional, Strict, Description "Number of metrics to skip, for paging. Default 0; add limit while hasMore is true."] "offset" Int
+          :> QueryParam' '[Optional, Strict, Description "Number of metrics to skip, for paging; add limit to it while hasMore is true. Default 0."] "offset" Int
           :> QueryParam' '[Optional, Strict, Description "true (default) lists metrics that reported recently; false lists metrics that have stopped reporting."] "active" Bool
           :> Get '[JSON] Telemetry.MetricCatalogResponse
   , schemaGet :: mode :- Description "Return the telemetry field schema: every queryable field path on logs and spans (e.g. level, resource.service.name, attributes.http.response.status_code) with its type, description and example values. Call before writing KQL for list_events, query_metrics or create_monitor." :> "schema" :> Get '[JSON] Schema.Schema
