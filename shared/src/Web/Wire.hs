@@ -19,7 +19,7 @@ import Data.Aeson qualified as AE
 import Data.OpenApi (ToSchema)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAES
-import Pkg.Deriving (CamelSchema (..), JsonValueSchema (..), WrappedEnumSC (..))
+import Pkg.Deriving (CamelSchema (..), SnakeSchema (..), WrappedEnumSC (..))
 import Relude
 
 
@@ -81,7 +81,7 @@ newtype ApiProblemBody = ApiProblemBody {error :: ApiProblem}
 newtype IngestionKey = IngestionKey {key :: Text}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
-  deriving (ToSchema) via JsonValueSchema IngestionKey
+  deriving (ToSchema) via CamelSchema IngestionKey
 
 
 -- | Envelope every paginated @/api/v1@ listing returns.
@@ -94,7 +94,9 @@ data Paged a = Paged
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAES.Snake (Paged a)
-  deriving (ToSchema) via JsonValueSchema (Paged a)
+
+
+deriving via SnakeSchema (Paged a) instance (ToSchema [a], Typeable a) => ToSchema (Paged a)
 
 
 -- | One value of a faceted field plus how often it was seen.

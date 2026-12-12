@@ -2071,7 +2071,10 @@ spec = around withTestResources do
         runTestBg frozenTime tr (agent (\h _ -> pure $ case toolResults h of [] -> invoking [fn "ack_issue" [("issue_id", AE.toJSON issueId)], newDashboard "Agent attribution regression"]; [_, _] -> invoking [fn "get_issue" [("issue_id", AE.toJSON issueId)]]; _ -> said "Issue acknowledged.") $ chat (tooled $ durable tr (conversation 1) acknowledge) "Acknowledge this issue")
           >>= either (fail . toString) pure
       -- The acknowledgement and the view are both attributed to the requester.
-      [v | c <- answer.toolCalls, c.name == "get_issue", Just v <- [c.rawData]] ^.. traverse . key "structuredContent" . key "activity" . _Array . traverse . key "created_by" . _String `shouldBe` replicate 2 (uid tr).toText
+      let activity = [v | c <- answer.toolCalls, c.name == "get_issue", Just v <- [c.rawData]] ^.. traverse . key "structuredContent" . key "activity" . _Array . traverse
+      activity ^.. traverse . key "created_by" . _String `shouldBe` replicate 2 (uid tr).toText
+      -- issueActivity_eventIsTheStoredSpelling: events were Haskell show output ("Lifecycle IEViewed").
+      sort (activity ^.. traverse . key "event" . _String) `shouldBe` ["acknowledged", "viewed"]
       dbQuery tr [sql|SELECT acknowledged_at IS NOT NULL, acknowledged_by FROM apis.issues WHERE id = ?|] (Only issueId) `shouldReturn` [(True, Just $ uid tr)]
       dbQuery tr [sql|SELECT created_by FROM projects.dashboards WHERE project_id = ? AND title = 'Agent attribution regression'|] (Only testPid) `shouldReturn` [Only $ uid tr]
       writes <- interactiveInvocation tr testPid (conversation 2) "Create a monitor" Issues.Autonomous
