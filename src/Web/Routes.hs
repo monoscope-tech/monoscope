@@ -339,7 +339,7 @@ apiV1ToolHost :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -
 apiV1ToolHost run actor principal =
   MCP.ToolHost (fmap ApiT.refusal . Auth.principalRefusal principal)
     $ genericServeTWithContext
-      (Handler . ExceptT . run . Error.runErrorNoCallStack @ServerError . Eff.inject)
+      (Handler . ExceptT . run . MCP.boundToolReads . Error.runErrorNoCallStack @ServerError . Eff.inject)
       (apiV1ServerAs actor principal)
       Servant.EmptyContext
 
