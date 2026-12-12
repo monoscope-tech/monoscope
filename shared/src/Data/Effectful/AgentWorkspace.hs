@@ -910,7 +910,7 @@ collectImages :: FilePath -> [ProjectId] -> IO [FilePath]
 collectImages root projects = do
   now <- getCurrentTime
   let objects = root </> "gondolin" </> "images" </> "objects"
-  referenced <- fmap concat $ forM projects \pid -> do
+  referenced <- concat <$> forM projects \pid -> do
     let parent = root </> projectText pid </> "workspaces"
         assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
     mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
@@ -920,7 +920,7 @@ collectImages root projects = do
     let image = objects </> name
     modified <- getModificationTime image
     read' <- listDirectory image >>= traverse (fmap (posixSecondsToUTCTime . Posix.accessTimeHiRes) . Posix.getFileStatus . (image </>))
-    let unused = name `notElem` referenced && foldr max modified read' < addUTCTime (-3 * nominalDay) now
+    let unused = name `notElem` referenced && foldr max modified read' < addUTCTime (negate $ 3 * nominalDay) now
     unused <$ when unused (removePathForcibly image)
 
 
@@ -1149,15 +1149,15 @@ prune archivePolicy options request = do
       reclaim <$ when reclaim (removePathForcibly $ parent </> name)
     names <- filter (`notElem` leftovers) <$> listDirectory parent
     let keys = mapMaybe (mkFingerprint . toText) names
-        idle entry = case archivePolicy of ArchiveIdle -> entry.lastUsed < addUTCTime (-7 * nominalDay) now; RetainUnarchived -> False
+        idle entry = case archivePolicy of ArchiveIdle -> entry.lastUsed < addUTCTime (negate $ 7 * nominalDay) now; RetainUnarchived -> False
         discard key = either (const $ EvictionFailed key) (const $ Discarded key) <$> tryAny (removePathForcibly (directory key) >> sync parent)
         leasedBy key = either (const False) ((> 1) . Posix.linkCount) <$> tryIOError (Posix.getSymbolicLinkStatus $ directory key </> "baseline.qcow2")
     checked <- forM keys $ \key -> (key,) <$> tryAny (readEntry key)
     -- An entry this build cannot read may be a newer worker's during a rolling deploy, so it stays until a week
     -- unused; then it is an older shape or a stray file nothing will read again.
     unusable <- forM [key | (key, Left _) <- checked] \key -> do
-      touched <- fmap (foldr max (posixSecondsToUTCTime 0) . rights) $ traverse (tryIOError . getModificationTime) [directory key, directory key </> "last-used.json"]
-      stuck <- if touched < addUTCTime (-7 * nominalDay) now then not <$> leasedBy key else pure False
+      touched <- foldr max (posixSecondsToUTCTime 0) . rights <$> traverse (tryIOError . getModificationTime) [directory key, directory key </> "last-used.json"]
+      stuck <- if touched < addUTCTime (negate $ 7 * nominalDay) now then not <$> leasedBy key else pure False
       if stuck then discard key else pure $ Kept key InvalidEntry
     (before, leased) <- measure
     let initial = PruneReport request.projectId before before leased request.maxBytes (Seq.fromList unusable) [name | name <- names, name /= ".native.lock", isNothing $ mkFingerprint $ toText name] Unpriced
