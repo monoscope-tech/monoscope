@@ -56,7 +56,7 @@ import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W
 import Data.Generics.Labels ()
 import Data.Generics.Product.Fields (HasField', field')
-import Data.OpenApi (ToParamSchema)
+import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
 import Data.Time (UTCTime)
@@ -82,7 +82,7 @@ import Network.HTTP.Client qualified as HC
 import Network.Wreq qualified as Wreq
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (SortField (..), SortOrder (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
+import Pkg.DeriveUtils (JsonValueSchema (..), SortField (..), SortOrder (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
 import Pkg.Parser (TemplateLang (..), fillQueryTemplate, variablePresets, variablePresetsKQL)
 import Relude
 import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err404)
@@ -145,6 +145,8 @@ data Dashboard = Dashboard
   deriving (FromField, ToField) via Aeson Dashboard
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Dashboard
   deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb Dashboard
+  -- Widget's nested types have no ToSchema; a definition is documented as an open JSON value.
+  deriving (ToSchema) via JsonValueSchema Dashboard
 
 
 data DashboardView = DashboardView
