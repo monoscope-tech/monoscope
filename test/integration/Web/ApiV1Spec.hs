@@ -779,6 +779,14 @@ spec = describe "API v1" do
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])
       (isError created, created ^? key "result" . key "structuredContent" . key "summary" . key "handle" . _String) `shouldBe` (Just (AE.Bool False), Just teamHandle)
+      -- listAndNoContent_structuredObjects: list results came back as a bare array and deletes as
+      -- nothing, so neither had an outputSchema and a list's structuredContent was not an object.
+      let outputOf n = [t ^? key "outputSchema" | t <- tools, t ^? key "name" . _String == Just n]
+      (outputOf "list_teams" ^.. traverse . _Just . key "properties" . key "items" . key "type" . _Array . traverse . _String, outputOf "delete_team" ^.. traverse . _Just . key "properties" . key "ok" . key "type" . _String) `shouldBe` (["array", "null"], ["boolean"])
+      listed <- via app (toolCall "list_teams" [])
+      teamHandle `elem` (listed ^.. key "result" . key "structuredContent" . key "items" . _Array . traverse . key "handle" . _String) `shouldBe` True
+      deleted <- via app (toolCall "delete_team" ["team_id" AE..= (created ^? key "result" . key "structuredContent" . key "summary" . key "id" . _String)])
+      (deleted ^? key "result" . key "structuredContent", deleted ^.. key "result" . key "content" . _Array . traverse . key "text" . _String) `shouldBe` (Just (AE.object ["ok" AE..= True]), ["OK"])
 
     let specJson = AE.toJSON apiV1OpenApiSpec
     let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
