@@ -99,7 +99,7 @@ import Pkg.Metrics qualified as Metrics
 import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.UsageTelemetry qualified as UsageTelemetry
-import ProcessMessage (fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
+import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
 import Servant (NoContent (..), ServerError (..), err400, err404, err503)
@@ -659,7 +659,11 @@ migrateElasticsearchPathParts keyVals =
 --
 -- A browser pageview names its page in @page.url@ only; a fetch's own @url.full@ outranks it:
 -- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://app.test/pricing?ref=x")]
--- [("page.url",String "https://app.test/pricing?ref=x"),("url.path",String "/pricing")]
+-- [("page.url",String "https://app.test/pricing?ref=x"),("url.path",String "/pricing"),("http.route",String "/pricing")]
+-- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://shop.test/product/9SIQT8TOJO")]
+-- [("page.url",String "https://shop.test/product/9SIQT8TOJO"),("url.path",String "/product/9SIQT8TOJO"),("http.route",String "/product/{param}")]
+-- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://app.test/p/00000000-0000-0000-0000-000000000000/dashboards/b6fa4c4b-0e9e-4fe8-8641-ae0cc5f6eeba/tab/overview")]
+-- [("page.url",String "https://app.test/p/00000000-0000-0000-0000-000000000000/dashboards/b6fa4c4b-0e9e-4fe8-8641-ae0cc5f6eeba/tab/overview"),("url.path",String "/p/00000000-0000-0000-0000-000000000000/dashboards/b6fa4c4b-0e9e-4fe8-8641-ae0cc5f6eeba/tab/overview"),("http.route",String "/p/{uuid}/dashboards/{uuid_1}/tab/overview")]
 -- >>> OS.migrateHttpSemanticConventions [("page.url", AE.String "https://app.test/pricing"), ("url.full", AE.String "https://api.test/v1/cart")]
 -- [("page.url",String "https://app.test/pricing"),("url.full",String "https://api.test/v1/cart"),("url.path",String "/v1/cart")]
 --
@@ -786,7 +790,13 @@ migrateHttpSemanticConventions !keyVals =
 
     migrateUrlFullPath
       | hasUrlPath || isJust httpTargetM = []
-      | Just (AE.String full) <- HM.lookup "url.full" kvMap <|> HM.lookup "http.url" kvMap <|> HM.lookup "page.url" kvMap, "://" `T.isInfixOf` full = [("url.path", AE.String $ urlPathFromRawUrl full)]
+      | Just (AE.String full) <- HM.lookup "url.full" kvMap <|> HM.lookup "http.url" kvMap, "://" `T.isInfixOf` full = [("url.path", AE.String $ urlPathFromRawUrl full)]
+      -- A page view's route is its path with id segments collapsed, so flows and funnels group pages, not ids.
+      | Just (AE.String page) <- HM.lookup "page.url" kvMap
+      , "://" `T.isInfixOf` page =
+          let path = urlPathFromRawUrl page
+              (route, _, _) = ensureUrlParams path
+           in ("url.path", AE.String path) : [("http.route", AE.String route) | not (HM.member "http.route" kvMap)]
       | otherwise = []
 
     -- Migrate method "_OTHER" case
