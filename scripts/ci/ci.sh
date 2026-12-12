@@ -1188,7 +1188,7 @@ cmd_deploy_worker() { # [sha]
   [ -n "${IMPACT_WORKER_HOST:-}" ] || { note "IMPACT_WORKER_HOST unset — proof worker not redeployed"; return 0; }
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh worker "$sha"
   # The host's copy follows this checkout's, so a change to how workers are gated reaches the next deploy.
-  git show "$sha:scripts/ci/worker-follow.sh" | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'"
+  git show "$sha:scripts/ci/worker-follow.sh" | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow.new && chmod 755 /usr/local/bin/monoscope-worker-follow.new && mv /usr/local/bin/monoscope-worker-follow.new /usr/local/bin/monoscope-worker-follow'"
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow
   refresh_guest "$sha"
 }
@@ -1240,7 +1240,7 @@ cmd_worker_follow_install() {
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"
   [ -f scripts/ci/cosign.pub ] || die "scripts/ci/cosign.pub is missing; worker-follow only runs builder-signed images (docs/local-ci.md)"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow.new && chmod 755 /usr/local/bin/monoscope-worker-follow.new && mv /usr/local/bin/monoscope-worker-follow.new /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'mkdir -p /etc/monoscope && cat > /etc/monoscope/cosign.pub'" < scripts/ci/cosign.pub
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s <<'REMOTE'
 set -e

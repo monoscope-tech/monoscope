@@ -11,11 +11,17 @@ say() { echo "worker-follow: $*"; }
 # canaries <worker image> <guest dir>: every canary repository (impact-review-worker/canaries) proves its base
 # and head under that worker and guest, as a review would. Three changes in Dec 2026 (a worker image, a setup
 # rule, the session format) broke customers' proofs, and customers' pull requests found out first.
+# A fresh cache per run, on the scratch disk: a warm workspace skips prepare (which hid a broken yarn registry on
+# 2026-12-09), and a kept one grew by every run's guest import on the root disk (102 GB by 2026-12-12).
 canaries() {
-  install -d -o 1000 -g 1000 /var/lib/monoscope/canary-cache # the worker image runs as uid 1000
+  local cache status=0
+  cache=$(mktemp -d -p /mnt/ephemeral monoscope-canaries.XXXXXX)
+  chown 1000:1000 "$cache" # the worker image runs as uid 1000
   docker run --rm --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" --memory 32g --cpus 16 \
-    --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src=/var/lib/monoscope/canary-cache,dst=/canary-cache \
-    -e CANARY_CACHE=/canary-cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest
+    --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src="$cache",dst=/canary-cache \
+    -e CANARY_CACHE=/canary-cache -e XDG_CACHE_HOME=/canary-cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest || status=$?
+  rm -rf "$cache"
+  return "$status"
 }
 
 # report <message> <detail file>: an attention log in Monoscope's own project, sent with the worker's OTLP
