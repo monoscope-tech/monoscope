@@ -71,6 +71,7 @@ import Relude
 import Servant qualified
 import System.Config (AuthContext (..), EnvConfig (..), aiPriceMicrousd)
 import System.Types (ATBaseCtx)
+import Text.Regex.TDFA ((=~))
 import UnliftIO qualified
 import Utils (encodeText, hostPath, toUriStr)
 import Web.ApiHandlers qualified as ApiH
@@ -253,9 +254,14 @@ openApiTool spec p m op =
       over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
     -- OpenAPI's int64/double and its time pattern are not JSON Schema formats: no client enforces them.
     -- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
+    -- A documented default or range becomes schema, leaving the description to say what the value means.
     enforcedFormats = transform $ over _Object \o ->
-      KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
+      boundsFromDescription
+        $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
         $ if any (`elem` ["int64", "int32", "double", "float", "yyyy-mm-ddThh:MM:ssZ"]) (KM.lookup "format" o >>= preview _String) then KM.delete "format" o else o
+    boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
+      (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
+      _ -> o
     operation = Map.lookup (m, p) apiOperations
     params = mapMaybe (preview OA._Inline) (op ^. OA.parameters)
     namesIn loc = [q ^. OA.name | q <- params, q ^. OA.in_ == loc]
@@ -346,7 +352,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("source", "Which telemetry to search: spans (traces and logs, the default) or metrics.")
         , ("environment", "Only this deployment environment, as reported in resource attributes (e.g. production). Omit for all environments.")
         , ("service", "Only this service, as named in resource.service.name. Omit for all services.")
-        , ("EventsQuery.limit", "Maximum rows to return; defaults to 100, at most 500. A take or limit in the KQL wins.")
+        , ("EventsQuery.limit", "Maximum rows to return. Defaults to 100, at most 500. A take or limit in the KQL wins.")
         , ("with_children", "When true, also return the descendant spans of each matching span, so whole sub-trees come back.")
         , ("include_attributes", "When true, include each row's full attribute map; off by default to keep responses small.")
         , ("email", "Email of the person to add. An unknown email creates a user who can sign in with it. Give this or user_id.")
@@ -868,6 +874,23 @@ dynamicOutputs =
           "date": {"type": ["string", "null"], "description": "Partition timestamp of the stored row (ISO-8601 UTC)."}}}|]
       )
     ]
+
+
+-- | Pull a documented default and range out of an integer argument's description.
+--
+-- >>> map schemaBounds ["Items per page. Default 50, max 100.", "Max patterns to return (default 20).", "Maximum rows to return. Defaults to 100, at most 500. A take or limit in the KQL wins.", "Widget width in grid columns, 1 to 12.", "Row of the widget's top-left corner, from 0.", "Mute for this many minutes, e.g. 60."]
+-- [([("default",50),("maximum",100)],"Items per page."),([("default",20)],"Max patterns to return."),([("default",100),("maximum",500)],"Maximum rows to return. A take or limit in the KQL wins."),([("minimum",1),("maximum",12)],"Widget width in grid columns."),([("minimum",0)],"Row of the widget's top-left corner."),([],"Mute for this many minutes, e.g. 60.")]
+schemaBounds :: Text -> ([(AK.Key, Integer)], Text)
+schemaBounds d0 = foldl' rule ([], d0) rules
+  where
+    rules :: [(Text, [Text] -> [(AK.Key, Text)])]
+    rules = [defaults, range, from]
+    defaults = (" ?\\(?[Dd]efaults? (to )?([0-9]+)(,? (max|capped at|at most) ([0-9]+))?\\)?[.;]?" :: Text, \case [_, n, _, _, mx] -> ("default", n) : [("maximum", mx) | not (T.null mx)]; _ -> [])
+    range = (",? ([0-9]+) to ([0-9]+)", \case [lo, hi] -> [("minimum", lo), ("maximum", hi)]; _ -> [])
+    from = (",? from ([0-9]+)", \case [lo] -> [("minimum", lo)]; _ -> [])
+    rule (acc, d) (re, toBounds) = case d =~ re :: (Text, Text, Text, [Text]) of
+      (_, "", _, _) -> (acc, d)
+      (before, _, after, groups) -> (acc <> [(k, n) | (k, t) <- toBounds groups, Just n <- [readMaybe (toString t)]], (\r -> bool r (r <> ".") ("." `T.isSuffixOf` d && not ("." `T.isSuffixOf` r))) $ T.strip $ T.replace " ." "." (before <> after))
 
 
 rpc :: AE.Value -> AK.Key -> AE.Value -> AE.Value
