@@ -1270,7 +1270,7 @@ data ReceiptFilter = ByReceipt | ByReceiptOrLegacyTimestamp | ByTimestamp
 -- and a cold day hit TimeFusion's statement timeout and failed the usage report.
 --
 -- >>> let t d = UTCTime (fromGregorian 2026 12 d) 0
--- >>> [receiptFilter True (t 5), receiptFilter True (addUTCTime (-1) (t 5)), receiptFilter False (t 6)]
+-- >>> [receiptFilter True (t 5), receiptFilter True (addUTCTime (-1) (t 5)), receiptFilter False (t 6)] :: [ReceiptFilter]
 -- [ByReceipt,ByReceiptOrLegacyTimestamp,ByTimestamp]
 receiptFilter :: Bool -> UTCTime -> ReceiptFilter
 receiptFilter stamped windowStart
