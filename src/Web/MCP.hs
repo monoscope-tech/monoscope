@@ -31,7 +31,7 @@ import Control.Lens (cosmos, over, preview, transform, (^.), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Lens (key, _Number, _Object, _String)
+import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
 import Data.ByteString qualified as BS
 import Data.Graph qualified as Graph
 import Data.HashMap.Strict.InsOrd qualified as IOH
@@ -119,6 +119,7 @@ data OpenApiBinding = OpenApiBinding
   , pathParams :: ![Text]
   , queryParams :: ![Text]
   , bodyRequired :: !Bool
+  , outputSchema :: !(Maybe AE.Value)
   }
 
 
@@ -234,7 +235,7 @@ openApiTool spec p m op =
     , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
     , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
-    , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq}
+    , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq, outputSchema = documentedOutput}
     }
   where
     -- Keep recursive schemas finite and include only their reachable definitions.
@@ -274,6 +275,22 @@ openApiTool spec p m op =
     bodyContentSchema rb =
       let entries = IOH.toList (rb ^. OA.content)
        in (find (("application/json" `T.isPrefixOf`) . show . fst) entries <|> listToMaybe entries) >>= fmap AE.toJSON . (^. OA.schema) . snd
+    -- Clients validate structuredContent against a declared outputSchema and reject the call on a
+    -- mismatch, so only a typed object response gets one, and it documents rather than constrains:
+    -- every type admits null (optional fields serialise as null), and no required, enum or format.
+    documentedOutput = do
+      response <- IOH.lookup 200 (op ^. OA.responses . OA.responses) >>= preview OA._Inline
+      schema <- withDefinitions . documentFields "" <$> bodyContentSchema response
+      let root = maybe schema (\r -> fromMaybe AE.Null $ schema ^? key "$defs" . key (AK.fromText r)) (T.stripPrefix "#/$defs/" =<< schema ^? key "$ref" . _String)
+      guard $ root ^? key "type" == Just "object" && isJust (root ^? key "properties" . _Object)
+      pure $ over _Object (KM.insert "type" "object") $ lenient schema
+    lenient = over _Object $ KM.mapMaybeWithKey \k v -> case AK.toText k of
+      "type" -> Just $ maybe v (\t -> AE.toJSON ([t, "null"] :: [Text])) (mfilter (/= "null") $ preview _String v)
+      -- Maps from a field or definition name to a schema, not schemas themselves.
+      container | container `elem` (["properties", "$defs"] :: [Text]) -> Just $ over _Object (fmap lenient) v
+      "items" -> Just $ over _Array (fmap lenient) (lenient v)
+      kept | kept `elem` (["$ref", "description", "title"] :: [Text]) -> Just v
+      _ -> Nothing
 
 
 -- | Agent-facing prose for request-body fields, by field name; a few names mean different things
@@ -357,6 +374,206 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("y", "Row of the widget's top-left corner, from 0.")
         , ("w", "Widget width in grid columns, 1 to 12.")
         , ("h", "Widget height in grid rows.")
+        , ("ApiKeyCreated.key", "Full API key secret, returned only once at creation; store it now, it cannot be retrieved again.")
+        , ("ApiKeyCreated.summary", "Metadata of the new key (id, title, key_prefix, scope, active); use its id with get_api_key or deactivate_api_key.")
+        , ("ApiKeySummary.active", "True if the key can authenticate; false once deactivated.")
+        , ("ApiKeySummary.created_at", "When the key was created (ISO-8601 UTC).")
+        , ("ApiKeySummary.id", "API key id; pass to get_api_key, activate_api_key, deactivate_api_key or delete_api_key.")
+        , ("ApiKeySummary.key_prefix", "First 12 characters of the key, for recognising it; never the full secret.")
+        , ("ApiKeySummary.scope", "What the key may do: full (read and write), read (read-only) or ingest (telemetry ingestion only).")
+        , ("ApiKeySummary.title", "Human-readable key name.")
+        , ("FieldInfo.description", "What the field holds.")
+        , ("FieldInfo.examples", "Example or allowed values for the field, when known; null otherwise.")
+        , ("FieldInfo.field_type", "Value type of the field, e.g. string, number, boolean, object or array.")
+        , ("IncidentSummary.closed_at", "When the incident was resolved (ISO-8601 UTC); null while still active or recovered.")
+        , ("IncidentSummary.id", "Incident id; pass to get_incident.")
+        , ("IncidentSummary.issue_id", "Issue this incident belongs to; pass to get_issue. Null if none.")
+        , ("IncidentSummary.last_event_at", "Time of the most recent event in this incident (ISO-8601 UTC).")
+        , ("IncidentSummary.phase", "Lifecycle phase: active, recovered or resolved.")
+        , ("IncidentSummary.project_id", "Project the incident belongs to.")
+        , ("IncidentSummary.started_at", "When the incident started (ISO-8601 UTC).")
+        , ("LogPatternFull.log_pattern", "The pattern template, with variable parts replaced by placeholders.")
+        , ("LogPatternFull.sample_message", "One real message that matched this pattern; null if none was kept.")
+        , ("LogPatternFull.summary", "Pattern metadata: id, state, counts, service, level and first/last seen times.")
+        , ("LogPatternSummary.first_seen_at", "When the pattern was first seen (ISO-8601 UTC).")
+        , ("LogPatternSummary.id", "Log pattern id (integer); pass to get_log_pattern, ack_log_pattern or bulk_log_patterns.")
+        , ("LogPatternSummary.is_error", "True if the matched logs are errors.")
+        , ("LogPatternSummary.last_seen_at", "When the pattern was last seen (ISO-8601 UTC).")
+        , ("LogPatternSummary.log_level", "Log severity of matched logs, e.g. INFO or ERROR; null if unknown.")
+        , ("LogPatternSummary.occurrence_count", "Number of log events that matched this pattern.")
+        , ("LogPatternSummary.pattern_hash", "Stable hash identifying the pattern template.")
+        , ("LogPatternSummary.project_id", "Project the pattern belongs to.")
+        , ("LogPatternSummary.service_name", "Service that emitted the matched logs; null if unknown.")
+        , ("LogPatternSummary.source_field", "Event field the pattern was extracted from, e.g. summary.")
+        , ("LogPatternSummary.state", "Review state: new, acknowledged or ignored.")
+        , ("LogResult.colIdxMap", "Map from column name to its index within each logsData row.")
+        , ("LogResult.cols", "Column names to display for the result, in order.")
+        , ("LogResult.count", "Total matching rows when the query computes it; otherwise rows returned plus one if more exist (use hasMore).")
+        , ("LogResult.cursor", "Timestamp of the last returned row; null when no rows. Use it as the upper bound to page to older results.")
+        , ("LogResult.error", "Sanitized backend error message when the query failed; absent on success.")
+        , ("LogResult.hasMore", "True if more rows match beyond those returned.")
+        , ("LogResult.logsData", "Result rows; each is an array of values positioned per colIdxMap. An id with timestamp can be passed to get_event_context.")
+        , ("LogResult.nextUrl", "Web UI URL for the next (older) page; empty for API responses.")
+        , ("LogResult.queryResultCount", "Number of leading logsData rows that matched the query; later rows are child spans/logs added for trace context.")
+        , ("LogResult.recentUrl", "Web UI URL for the most recent results; empty for API responses.")
+        , ("LogResult.resetLogsUrl", "Web UI URL resetting the time range; empty for API responses.")
+        , ("LogResult.serviceColors", "Map from service name to its display color.")
+        , ("LogResult.traces", "Trace trees built from the matched spans, newest first; empty for aggregate (summarize) results.")
+        , ("LogResult.viz", "Suggested chart type when the result is an aggregate a log list cannot show, e.g. timeseries or top_list; absent for plain events.")
+        , ("MeResponse.host_url", "Base URL of this deployment's web UI, for building links.")
+        , ("MeResponse.project", "Summary of the project the credentials belong to.")
+        , ("MeResponse.project_id", "Id of the project the credentials belong to.")
+        , ("MemberSummary.email", "Member's email address.")
+        , ("MemberSummary.first_name", "Member's first name.")
+        , ("MemberSummary.id", "Project membership record id (not the user id).")
+        , ("MemberSummary.last_name", "Member's last name.")
+        , ("MemberSummary.permission", "Member's project permission: view, edit or admin.")
+        , ("MemberSummary.user_id", "User id; pass to get_member, patch_member or remove_member.")
+        , ("MetricCatalogResponse.active", "True if this page lists metrics seen since activeSince; false if it lists older, inactive ones.")
+        , ("MetricCatalogResponse.activeSince", "Cutoff for activity: metrics seen after this time (7 days before now) count as active.")
+        , ("MetricCatalogResponse.hasMore", "True if more metrics exist beyond this page.")
+        , ("MetricCatalogResponse.metrics", "Metrics on this page with type, unit, description, labels and last seen time.")
+        , ("MetricCatalogResponse.search", "Name substring filter that was applied; null if none.")
+        , ("MetricCatalogResponse.service", "Service filter that was applied; null for all services.")
+        , ("MetricCatalogResponse.total", "Total number of metrics matching the filters in this activity group.")
+        , ("MetricChartListData.lastSeen", "When the metric last received data (ISO-8601 UTC).")
+        , ("MetricChartListData.metricDescription", "Description reported by the instrumentation; may be empty.")
+        , ("MetricChartListData.metricLabels", "Attribute (label) keys seen on this metric, usable for filtering and grouping in query_metrics.")
+        , ("MetricChartListData.metricName", "Metric name, as used in query_metrics KQL.")
+        , ("MetricChartListData.metricType", "OpenTelemetry metric type, e.g. gauge, sum or histogram.")
+        , ("MetricChartListData.metricUnit", "Unit reported for the metric, e.g. ms or By; may be empty.")
+        , ("MetricsData.data_float", "Single scalar result for scalar queries; null otherwise.")
+        , ("MetricsData.data_json", "Rows of JSON values for JSON-typed queries; empty otherwise.")
+        , ("MetricsData.data_text", "Rows of text cells for table-style queries; empty otherwise.")
+        , ("MetricsData.dataset", "Time series rows: first value is the bucket time in epoch milliseconds, then one value per series named in headers (null = gap).")
+        , ("MetricsData.error", "Sanitized error message when the query failed; null on success.")
+        , ("MetricsData.from", "Start of the queried range in epoch milliseconds; null if unbounded.")
+        , ("MetricsData.headers", "Column names for dataset rows: 'timestamp' then one name per series.")
+        , ("MetricsData.rows_count", "Total of all series values for time series, or number of rows returned for other result types.")
+        , ("MetricsData.rows_per_min", "rows_count divided by the range length in minutes; null for non time-series results.")
+        , ("MetricsData.stats", "Summary statistics over all series values; null for non time-series results.")
+        , ("MetricsData.to", "End of the queried range in epoch milliseconds; null if unbounded.")
+        , ("MetricsStats.count", "Number of non-null values across all series.")
+        , ("MetricsStats.last", "Sum across series of the newest bucket; null if that bucket has no values.")
+        , ("MetricsStats.max", "Largest single value across all series.")
+        , ("MetricsStats.max_group_sum", "Largest per-bucket total across series.")
+        , ("MetricsStats.mean", "Average of all values (sum / count).")
+        , ("MetricsStats.min", "Smallest single value across all series.")
+        , ("MetricsStats.mode", "Most frequent value (smallest wins ties).")
+        , ("MetricsStats.sum", "Sum of all values across all series.")
+        , ("MonitorAlertConfig.email_all", "True to email every project member on alert.")
+        , ("MonitorAlertConfig.emails", "Extra email addresses notified on alert.")
+        , ("MonitorAlertConfig.message", "Body text of alert notifications.")
+        , ("MonitorAlertConfig.severity", "Alert severity label, e.g. Info, Warning, Error or Critical.")
+        , ("MonitorAlertConfig.slack_channels", "Slack channels notified on alert.")
+        , ("MonitorAlertConfig.subject", "Subject line of alert notifications.")
+        , ("MonitorAlertConfig.title", "Monitor title; apply_monitor upserts by this title.")
+        , ("MonitorAlertConfig.unit", "Display unit for the monitored value, e.g. ms; null if none.")
+        , ("MonitorCondition.alert_recovery_threshold", "Value the result must return past to clear an alert; null means the alert threshold itself.")
+        , ("MonitorCondition.alert_threshold", "Value that, once crossed, puts the monitor into alerting.")
+        , ("MonitorCondition.query", "KQL query whose result is compared against the thresholds.")
+        , ("MonitorCondition.trigger_less_than", "True if the monitor fires when the value falls below a threshold; false when it rises above.")
+        , ("MonitorCondition.unit", "Display unit for the value, e.g. ms; absent if none.")
+        , ("MonitorCondition.warning_recovery_threshold", "Value the result must return past to clear a warning; absent means the warning threshold itself.")
+        , ("MonitorCondition.warning_threshold", "Value that, once crossed, puts the monitor into warning; absent if no warning level.")
+        , ("MonitorConfig.active", "Whether the monitor is evaluated; false when paused.")
+        , ("MonitorConfig.condition", "Query, thresholds and direction that decide when the monitor fires.")
+        , ("MonitorConfig.environment", "Deployment environment the query is scoped to; absent for all environments.")
+        , ("MonitorConfig.evaluation", "Schedule: check interval, time window and how long a breach must last.")
+        , ("MonitorConfig.notify", "Notification settings: recipients, message, renotify interval and stop count; absent if unset.")
+        , ("MonitorConfig.service", "Service the query is scoped to; absent for all services.")
+        , ("MonitorConfig.severity", "Alert severity label, e.g. Info, Warning, Error or Critical.")
+        , ("MonitorConfig.title", "Monitor title; apply_monitor upserts by this title.")
+        , ("MonitorConfig.visualization_type", "Chart type for the monitor's graph; absent means the default timeseries.")
+        , ("MonitorEvaluation.check_interval_mins", "How often the monitor is evaluated, in minutes.")
+        , ("MonitorEvaluation.threshold_sustained_for_mins", "Minutes a breach must persist before the monitor changes status; absent or 0 means immediately.")
+        , ("MonitorEvaluation.time_window_mins", "Length of the data window each evaluation queries, in minutes.")
+        , ("MonitorNotification.email_all", "True to email every project member.")
+        , ("MonitorNotification.emails", "Extra email addresses to notify.")
+        , ("MonitorNotification.message", "Body text of notifications.")
+        , ("MonitorNotification.notify_after_mins", "Minutes between repeat notifications while still triggered; absent for no reminders.")
+        , ("MonitorNotification.slack_channels", "Slack channels to notify.")
+        , ("MonitorNotification.stop_after_count", "Maximum notifications sent for one triggered episode; absent for no limit.")
+        , ("MonitorNotification.subject", "Subject line of notifications.")
+        , ("MonitorNotification.teams", "Ids of teams to notify; pass each to get_team.")
+        , ("ProjectFull.daily_notif", "True if daily summary reports are enabled.")
+        , ("ProjectFull.endpoint_alerts", "True if alerts for newly discovered endpoints are enabled.")
+        , ("ProjectFull.error_alerts", "True if alerts for new errors are enabled.")
+        , ("ProjectFull.notify_emails", "Email addresses that receive project notifications.")
+        , ("ProjectFull.summary", "Core project fields: id, title, description, plan, time zone and timestamps.")
+        , ("ProjectFull.weekly_notif", "True if weekly summary reports are enabled.")
+        , ("ProjectSummary.created_at", "When the project was created (ISO-8601 UTC).")
+        , ("ProjectSummary.description", "Project description; may be empty.")
+        , ("ProjectSummary.id", "Project id.")
+        , ("ProjectSummary.payment_plan", "Billing plan name, e.g. Free.")
+        , ("ProjectSummary.time_zone", "Project time zone name.")
+        , ("ProjectSummary.title", "Project name.")
+        , ("ProjectSummary.updated_at", "When the project was last updated (ISO-8601 UTC).")
+        , ("QueryMonitor.alert_config", "Title, severity, message and alert recipients of the monitor.")
+        , ("QueryMonitor.alert_last_triggered", "When the monitor last entered alerting (ISO-8601 UTC); null if never.")
+        , ("QueryMonitor.alert_recovery_threshold", "Value the result must return past to clear an alert; null means the alert threshold itself.")
+        , ("QueryMonitor.alert_threshold", "Value that, once crossed, puts the monitor into alerting.")
+        , ("QueryMonitor.check_interval_mins", "How often the monitor is evaluated, in minutes.")
+        , ("QueryMonitor.created_at", "When the monitor was created (ISO-8601 UTC).")
+        , ("QueryMonitor.current_status", "Current status: normal, warning or alerting.")
+        , ("QueryMonitor.current_value", "Value from the latest evaluation; 0 before the first.")
+        , ("QueryMonitor.dashboard_id", "Dashboard the monitor was created from; pass to get_dashboard. Null if standalone.")
+        , ("QueryMonitor.deactivated_at", "When the monitor was paused (ISO-8601 UTC); null while active.")
+        , ("QueryMonitor.deleted_at", "When the monitor was deleted (ISO-8601 UTC); null if not deleted.")
+        , ("QueryMonitor.environment", "Deployment environment the query is scoped to; null for all.")
+        , ("QueryMonitor.evaluation_generation", "Id that changes when the definition changes or is reset, retiring earlier evaluation history.")
+        , ("QueryMonitor.id", "Monitor id; pass to get_monitor, patch_monitor, mute_monitor, resolve_monitor and other monitor tools.")
+        , ("QueryMonitor.last_evaluated", "When the monitor was last evaluated (ISO-8601 UTC); null before the first evaluation.")
+        , ("QueryMonitor.log_query", "KQL query the monitor evaluates.")
+        , ("QueryMonitor.log_query_as_sql", "SQL compiled from log_query that is actually run.")
+        , ("QueryMonitor.muted_until", "Notifications are muted until this time (ISO-8601 UTC); null if not muted.")
+        , ("QueryMonitor.notification_count", "Notifications sent in the current triggered episode.")
+        , ("QueryMonitor.project_id", "Project the monitor belongs to.")
+        , ("QueryMonitor.renotify_interval_mins", "Minutes between repeat notifications while still triggered; null for no reminders.")
+        , ("QueryMonitor.service", "Service the query is scoped to; null for all.")
+        , ("QueryMonitor.stop_after_count", "Maximum notifications per triggered episode; null for no limit.")
+        , ("QueryMonitor.sustained_state", "Per-level breach tracking (warning and alert) used for threshold_sustained_for_mins.")
+        , ("QueryMonitor.teams", "Ids of teams notified; pass each to get_team.")
+        , ("QueryMonitor.threshold_sustained_for_mins", "Minutes a breach must persist before the status changes; 0 means immediately.")
+        , ("QueryMonitor.time_window_mins", "Length of the data window each evaluation queries, in minutes.")
+        , ("QueryMonitor.trigger_less_than", "True if the monitor fires when the value falls below a threshold; false when it rises above.")
+        , ("QueryMonitor.updated_at", "When the monitor was last updated (ISO-8601 UTC).")
+        , ("QueryMonitor.visualization_type", "Chart type for the monitor's graph, e.g. timeseries.")
+        , ("QueryMonitor.warning_last_triggered", "When the monitor last entered warning (ISO-8601 UTC); null if never.")
+        , ("QueryMonitor.warning_recovery_threshold", "Value the result must return past to clear a warning; null means the warning threshold itself.")
+        , ("QueryMonitor.warning_threshold", "Value that, once crossed, puts the monitor into warning; null if no warning level.")
+        , ("QueryMonitor.widget_id", "Dashboard widget the monitor was created from; null if standalone.")
+        , ("Schema.fields", "Map from queryable field path (e.g. level, attributes.http.response.status_code) to its type, description and example values.")
+        , ("ShareLinkCreated.id", "Share link id.")
+        , ("ShareLinkCreated.url", "Public URL showing the event without login; expires after 48 hours.")
+        , ("SustainedState.alert", "Breach tracking for the alert threshold.")
+        , ("SustainedState.warning", "Breach tracking for the warning threshold.")
+        , ("TeamFull.discord_channels", "Discord channels the team is notified on.")
+        , ("TeamFull.members", "Users in the team.")
+        , ("TeamFull.notify_emails", "Email addresses the team is notified at.")
+        , ("TeamFull.pagerduty_services", "PagerDuty services the team is notified through.")
+        , ("TeamFull.phone_numbers", "Phone numbers the team is notified at.")
+        , ("TeamFull.slack_channels", "Slack channels the team is notified on.")
+        , ("TeamFull.summary", "Team metadata: id, name, handle, description and member count.")
+        , ("TeamSummary.created_at", "When the team was created (ISO-8601 UTC).")
+        , ("TeamSummary.description", "Team description; may be empty.")
+        , ("TeamSummary.handle", "Short unique team handle.")
+        , ("TeamSummary.id", "Team id; pass to get_team, update_team, patch_team or delete_team.")
+        , ("TeamSummary.is_everyone", "True for the built-in @everyone team, which covers every project member.")
+        , ("TeamSummary.member_count", "Number of members in the team.")
+        , ("TeamSummary.name", "Team display name.")
+        , ("TeamSummary.updated_at", "When the team was last updated (ISO-8601 UTC).")
+        , ("ThresholdRun.contents", "For Pending or Sustained, when the current breach began (ISO-8601 UTC); absent for InRange.")
+        , ("ThresholdRun.tag", "InRange (not breached), Pending (breached, not yet long enough) or Sustained (breached long enough to trigger).")
+        , ("TraceTreeEntry.children", "Map from span id to its child span ids, ordered by start time; describes the tree under root.")
+        , ("TraceTreeEntry.duration", "Duration of the tree in nanoseconds, from first span start to last span end.")
+        , ("TraceTreeEntry.root", "Span id (or log id) at the root of this tree.")
+        , ("TraceTreeEntry.start_time", "Start of the tree in nanoseconds since the Unix epoch.")
+        , ("TraceTreeEntry.trace_id", "Trace id the tree belongs to.")
+        , ("TraceTreeEntry.trace_start_time", "Earliest event timestamp in the trace (ISO-8601); null if unknown.")
+        , ("UserRef.email", "User's email address.")
+        , ("UserRef.id", "User id; pass to get_member.")
+        , ("UserRef.name", "User's full name; null if not set.")
         ]
 
 
@@ -460,12 +677,13 @@ serve reg host pid env = do
           -- Deletions, and bulk actions offering one, are the ones that need an admin.
           deletes = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin] && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name)
        in AE.object
-            [ "name" AE..= t.name
-            , "title" AE..= toolTitle t.name
-            , "description" AE..= t.description
-            , "inputSchema" AE..= t.inputSchema
-            , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
-            ]
+            $ [("outputSchema", schema) | ViaOpenApi b <- [t.dispatch], Just schema <- [b.outputSchema]]
+            <> [ "name" AE..= t.name
+               , "title" AE..= toolTitle t.name
+               , "description" AE..= t.description
+               , "inputSchema" AE..= t.inputSchema
+               , "annotations" AE..= AE.object ["readOnlyHint" AE..= readOnly, "destructiveHint" AE..= (not readOnly && (overwrites || deletes)), "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= False]
+               ]
 
 
 rpc :: AE.Value -> AK.Key -> AE.Value -> AE.Value

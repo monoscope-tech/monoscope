@@ -667,7 +667,8 @@ spec = describe "API v1" do
             [k | k <- ["title", "description"], isNothing (t ^? key k . _String)]
               <> [h | h <- ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"], isNothing (t ^? key "annotations" . key h . _Bool)]
               -- At any depth, body definitions included: reviewers score undocumented nested fields as missing inputs.
-              <> [p | (p, s) <- concatMap AEKM.toList (t ^.. key "inputSchema" . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              <> [p | schema <- ["inputSchema", "outputSchema"], (p, s) <- concatMap AEKM.toList (t ^.. key schema . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              <> ["outputSchema not an object" | Just root <- [t ^? key "outputSchema"], root ^? key "type" /= Just "object"]
               <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
