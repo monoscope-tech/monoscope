@@ -33,6 +33,7 @@ import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Graph qualified as Graph
 import Data.HashMap.Strict.InsOrd qualified as IOH
 import Data.Map.Strict qualified as Map
@@ -276,14 +277,22 @@ openApiTool spec p m op =
       let entries = IOH.toList (rb ^. OA.content)
        in (find (("application/json" `T.isPrefixOf`) . show . fst) entries <|> listToMaybe entries) >>= fmap AE.toJSON . (^. OA.schema) . snd
     -- Clients validate structuredContent against a declared outputSchema and reject the call on a
-    -- mismatch, so only a typed object response gets one, and it documents rather than constrains:
-    -- every type admits null (optional fields serialise as null), and no required, enum or format.
+    -- mismatch, so only a typed object or list response gets one (a list arrives as {items: [...]},
+    -- an empty body as {ok: true}; see 'structuredOf'). It documents rather than constrains: every
+    -- type admits null (optional fields serialise as null), and no required, enum or format.
     documentedOutput = do
       response <- IOH.lookup 200 (op ^. OA.responses . OA.responses) >>= preview OA._Inline
-      schema <- withDefinitions . documentFields "" <$> bodyContentSchema response
-      let root = maybe schema (\r -> fromMaybe AE.Null $ schema ^? key "$defs" . key (AK.fromText r)) (T.stripPrefix "#/$defs/" =<< schema ^? key "$ref" . _String)
-      guard $ root ^? key "type" == Just "object" && isJust (root ^? key "properties" . _Object)
-      pure $ over _Object (KM.insert "type" "object") $ lenient schema
+      case withDefinitions . documentFields "" <$> bodyContentSchema response of
+        Nothing -> pure $ AE.object ["type" AE..= ("object" :: Text), "properties" AE..= AE.object ["ok" AE..= AE.object ["type" AE..= ("boolean" :: Text), "description" AE..= ("True when the change was applied." :: Text)]]]
+        Just schema -> do
+          let root = maybe schema (\r -> fromMaybe AE.Null $ schema ^? key "$defs" . key (AK.fromText r)) (T.stripPrefix "#/$defs/" =<< schema ^? key "$ref" . _String)
+              items = over _Object (KM.insert "description" "Every result, in the order the endpoint returns them." . KM.delete "$defs") schema
+              wrapped = AE.object $ ["type" AE..= ("object" :: Text), "properties" AE..= AE.object ["items" AE..= items]] <> [("$defs", d) | Just d <- [schema ^? key "$defs"]]
+              documented = over _Object (KM.insert "type" "object") . lenient
+          if
+            | root ^? key "type" == Just "object" && isJust (root ^? key "properties" . _Object) -> pure $ documented schema
+            | root ^? key "type" == Just "array" && isJust (root ^? key "items" . _Object) -> pure $ documented wrapped
+            | otherwise -> Nothing
     lenient = over _Object $ KM.mapMaybeWithKey \k v -> case AK.toText k of
       "type" -> Just $ maybe v (\t -> AE.toJSON ([t, "null"] :: [Text])) (mfilter (/= "null") $ preview _String v)
       -- Maps from a field or definition name to a schema, not schemas themselves.
@@ -439,6 +448,19 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("MetricChartListData.lastSeen", "When the metric last received data (ISO-8601 UTC).")
         , ("MetricChartListData.metricDescription", "Description reported by the instrumentation; may be empty.")
         , ("MetricChartListData.metricLabels", "Attribute (label) keys seen on this metric, usable for filtering and grouping in query_metrics.")
+        , ("ActivityEntry.at", "When the action happened, ISO-8601 UTC.")
+        , ("ActivityEntry.actor", "Who acted, e.g. a member's name or email; empty for system actions.")
+        , ("ActivityEntry.actor_kind", "What kind of actor: user, agent, system or api.")
+        , ("ActivityEntry.event", "What happened, e.g. monitor_created or member_removed.")
+        , ("ActivityEntry.target_id", "Id of the affected object, for get_* tools.")
+        , ("ActivityEntry.target_kind", "Kind of the affected object, e.g. monitor, dashboard or api_key.")
+        , ("ActivityEntry.target_title", "Title of the affected object when the action happened.")
+        , ("DashboardSummary.created_at", "When the dashboard was created, ISO-8601 UTC.")
+        , ("DashboardSummary.updated_at", "When the dashboard last changed, ISO-8601 UTC.")
+        , ("DashboardSummary.file_path", "Dashboards-as-code key (e.g. dashboards/api.yaml), set when created by apply_dashboard.")
+        , ("DashboardSummary.id", "Dashboard id, for get_dashboard and get_dashboard_data.")
+        , ("DashboardSummary.starred", "Whether the dashboard is starred.")
+        , ("DashboardSummary.tags", "Free-form labels for grouping dashboards.")
         , ("MetricChartListData.metricName", "Metric name, as used in query_metrics KQL.")
         , ("MetricChartListData.metricType", "OpenTelemetry metric type, e.g. gauge, sum or histogram.")
         , ("MetricChartListData.metricUnit", "Unit reported for the metric, e.g. ms or By; may be empty.")
@@ -822,7 +844,21 @@ callOpenApi app req args = do
       -- @content@ side; the structured side carries the full payload.
       truncated = if T.length bodyT <= maxToolBodyChars then bodyT else T.take maxToolBodyChars bodyT <> "\n…[truncated, full payload in structuredContent]"
       refused = H.statusCode (WT.simpleStatus resp) >= 400
-  pure $ toolResult refused (if refused then problemText bodyLBS else truncated) (AE.decode bodyLBS)
+  pure $ toolResult refused (if refused then problemText bodyLBS else bool truncated "OK" (T.null bodyT)) (if refused then AE.decode bodyLBS else structuredOf bodyLBS)
+
+
+-- | MCP requires @structuredContent@ to be an object: a list is wrapped as @{items}@ and an empty
+-- (no-content) success is @{ok: true}@, matching the outputSchema 'documentedOutput' declares.
+--
+-- >>> map structuredOf ["{\"a\":1}", "[1,2]", "", "\"text\""]
+-- [Just (Object (fromList [("a",Number 1.0)])),Just (Object (fromList [("items",Array [Number 1.0,Number 2.0])])),Just (Object (fromList [("ok",Bool True)])),Just (String "text")]
+structuredOf :: LByteString -> Maybe AE.Value
+structuredOf body
+  | BL.null body = Just $ AE.object ["ok" AE..= True]
+  | otherwise =
+      AE.decode body <&> \case
+        a@(AE.Array _) -> AE.object ["items" AE..= a]
+        v -> v
 
 
 textArg :: Text -> AE.Object -> Maybe Text

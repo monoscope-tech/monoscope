@@ -84,6 +84,7 @@ import Effectful.Reader.Static qualified
 import Effectful.Time (Time, currentTime, runTime)
 import Hasql.Interpolate qualified as HI
 import Log (Logger)
+import Log qualified
 import Lucid (Html, HtmlT, ToHtml (..), renderBS, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
@@ -133,11 +134,11 @@ basicAuthChallenge = err401{errHeaders = [("WWW-Authenticate", "Basic realm=\"Mo
 -- | Drop the @Bearer @ scheme from an @Authorization@ value, if present. The scheme is
 -- case-insensitive (RFC 6750 §2.1); ChatGPT sends @bearer@.
 --
--- >>> map stripBearer ["Bearer abc", "bearer abc", "BEARER abc", "abc", "Bearerabc"]
--- ["abc","abc","abc","abc","Bearerabc"]
+-- >>> map stripBearer ["Bearer abc", "bearer abc", "BEARER abc", "abc", "Bearerabc", " Bearer  abc \n"]
+-- ["abc","abc","abc","abc","Bearerabc","abc"]
 stripBearer :: Text -> Text
-stripBearer t = case T.splitAt 7 t of
-  (scheme, rest) | T.toLower scheme == "bearer " -> rest
+stripBearer (T.strip -> t) = case T.splitAt 7 t of
+  (scheme, rest) | T.toLower scheme == "bearer " -> T.strip rest
   _ -> t
 
 
@@ -455,7 +456,9 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
     (Just pid, _) | pid == Projects.demoProjectId, ((.projectId) <$> authed) /= Just pid -> pure $ DemoReader pid
     (_, Just resolved) -> pure resolved
     -- A lapsed login session says why and how to recover; anything else stays generic.
-    _ ->
+    _ -> do
+      -- Why a client's credential was refused, without the credential: scheme, token shape, length.
+      whenJust (guard mcp *> mbAuth) \a -> runEffs $ Log.logInfo "mcp: credential refused" $ AE.object ["scheme" AE..= T.takeWhile (/= ' ') a, "oauth_token" AE..= (oauthTokenPrefix `T.isPrefixOf` stripBearer a), "length" AE..= T.length a]
       T.throwError . challenge . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
         Nothing -> pure $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
         Just sid ->
