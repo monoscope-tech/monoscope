@@ -187,6 +187,21 @@ spec = around withTestResources do
     void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))
     dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60 AND deactivated_at IS NULL" (Only pid) `shouldReturn` 1
 
+  it "onboardingQuickStart_countsHttp5xxResponsesInsteadOfSpanStatus" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let start = void $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))
+    dbExec tr "ALTER TABLE monitors.query_monitors ADD CONSTRAINT reject_starter CHECK (check_interval_mins <> 60) NOT VALID" ()
+    tryAny start >>= (`shouldSatisfy` isLeft)
+    dbExec tr "ALTER TABLE monitors.query_monitors DROP CONSTRAINT reject_starter" ()
+    start
+    key <- createTestAPIKey tr pid "starter"
+    now <- getCurrentTime
+    for_ ["200", "404", "503"] \code ->
+      ingestSpanLinked tr key "cafebabe11223344cafebabe11223344" ("1234567890abc" <> code) Nothing "checkout" [("http.response.status_code", code)] now
+    advanceMinutes tr 1
+    void $ captureNotifs tr BJ.checkTriggeredQueryMonitors
+    dbOne @_ @Double tr "SELECT current_value FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60" (Only pid) `shouldReturn` 1
+
   it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step m = call tr (Onboarding.onboardingGetH pid m) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d

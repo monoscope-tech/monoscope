@@ -1545,13 +1545,14 @@ repositoryConnectPostH pid cid form = do
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
-      when page.content.onboarding $ for_ page.conf.currProject \project -> do
+      routineResult <- trySync $ when page.content.onboarding $ for_ page.conf.currProject \project -> do
         ctx <- Effectful.Reader.Static.ask @AuthContext
-        let provision = whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
-        whenLeftM_ (trySync provision) \err -> do
-          Log.logWarn "Auto Improve setup failed" (pid, displayException err)
-          addErrorToast "Auto Improve setup needs attention" (Just "Check your project routines.")
-      addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
+        whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+      case routineResult of
+        Left err -> do
+          Log.logAttention "Auto Improve setup failed" (pid, displayException err)
+          addErrorToast "Repositories connected, but Auto Improve needs attention" (Just "Check your project routines.")
+        Right () -> addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
       redirectCS $ if page.content.onboarding then stepUrl pid Projects.AutoInstrument else urls.repositoriesGet pid Nothing Nothing
       addRespHeaders page
 

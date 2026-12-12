@@ -66,6 +66,7 @@ import Effectful.Reader.Static (ask)
 import Effectful.State.Static.Local qualified as State
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Hasql.Transaction.Sessions qualified as TxS
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
@@ -201,16 +202,24 @@ onboardingQuickStartPostH pid form = do
   let cleanTitle = let t = T.strip form.projectName in if T.null t then project.title else t
       cleanLoc = let l = T.strip form.location in if l `elem` ["usa", "eu", "asia"] then l else "usa"
       answers = HI.AsJsonb $ AE.object ["location" AE..= cleanLoc, "companyName" AE..= cleanTitle]
-  Hasql.interpExecute_ [HI.sql|UPDATE projects.projects SET title = #{cleanTitle}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} WHERE id = #{pid}|]
-  firstSave <- Projects.completeOnboardingStep pid (show QuickStart)
-  when (firstSave == 1 && form.monitorErrors == Just True && Projects.isOnboarding project.paymentPlan) do
-    let input = def{Monitor.title = "HTTP server errors", Monitor.query = "status_code >= 500 | summarize count()", Monitor.alertThreshold = 5, Monitor.timeWindowMins = 60, Monitor.checkIntervalMins = 60}
-    now <- Time.currentTime
-    mid <- Monitors.QueryMonitorId <$> UUIDEff.genUUID
-    monitor <- either (const $ throwError err500) pure $ Monitor.monitorFromInput pid now mid Nothing input
-    Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) True monitor >>= \case
-      Nothing -> void $ Monitors.queryMonitorUpsert monitor
-      Just breach -> addErrorToast "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach)
+  starter <-
+    if form.monitorErrors == Just True && Projects.isOnboarding project.paymentPlan
+      then do
+        let input = def{Monitor.title = "HTTP server errors", Monitor.query = "attributes.http.response.status_code >= 500 | summarize count()", Monitor.alertThreshold = 5, Monitor.timeWindowMins = 60, Monitor.checkIntervalMins = 60}
+        now <- Time.currentTime
+        mid <- Monitors.QueryMonitorId <$> UUIDEff.genUUID
+        monitor <- either (const $ throwError err500) pure $ Monitor.monitorFromInput pid now mid Nothing input
+        Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) True monitor >>= \case
+          Nothing -> pure $ Just monitor
+          Just breach -> Nothing <$ addErrorToast "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach)
+      else pure Nothing
+  created <- Hasql.transaction TxS.ReadCommitted TxS.Write do
+    Hasql.executeTx [HI.sql|UPDATE projects.projects SET title = #{cleanTitle}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} WHERE id = #{pid}|]
+    firstSave <- HI.getRowsAffected <$> Hasql.queryTx (Projects.completeOnboardingStepSql pid (show QuickStart))
+    let selected = starter <* guard (firstSave == 1)
+    whenJust selected $ Hasql.executeTx . Monitors.queryMonitorUpsertSql
+    pure $ isJust selected
+  when created $ Activation.recordActivationMilestone pid Activation.MonitorCreated
   dest <- case form.next of
     "auto" -> do
       hasGitHub <- any (isJust . (.installationId)) <$> GitSync.getGitHubCredentials pid
@@ -266,7 +275,7 @@ onboardingCreateUptimesPostH pid form = do
   let valid = mapMaybe selectedCheck form.selected
       selected = ordNubOn (.url) valid
       cap = (Projects.planLimits project.paymentPlan).uptimeChecks
-  forM_ (take 4 selected) $ PromCfg.ensureUptime cap pid
+  forM_ (take Discovery.maxSuggestions selected) $ PromCfg.ensureUptime cap pid
   checks <- PromCfg.configsByProjectId pid PromCfg.CKUptime
   let saved = mapMaybe (\s -> find (\c -> c.enabled && c.url == s.url) checks) selected
       title = fromMaybe project.title $ mfilter (not . T.null) (T.strip <$> form.projectName)
@@ -745,7 +754,7 @@ step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount offerMonitor su
 
           when offerMonitor $ label_ [class_ "flex items-start gap-3 text-sm text-textStrong cursor-pointer"] do
             input_ [type_ "checkbox", name_ "monitorErrors", value_ "true", checked_, class_ "checkbox checkbox-sm checkbox-primary"]
-            "Monitor HTTP errors hourly and alert when more than 5 requests return a 5xx response."
+            "Monitor HTTP errors hourly and alert when at least 5 requests return a 5xx response."
 
       -- Optional 10-second AI Uptime Discovery (auto-detects domain & app/api subdomains from work email)
       section_ [class_ "p-4 bg-fillWeak border border-strokeWeak rounded-xl space-y-3", Aria.label_ "Instant uptime monitoring"] do
