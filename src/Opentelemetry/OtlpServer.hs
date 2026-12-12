@@ -100,6 +100,19 @@ import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
+import Relude hiding (ask)
+import Relude.Extra.Enum (safeToEnum)
+import Servant (NoContent (..), ServerError (..), err400, err404, err503)
+import System.Config (AuthContext (..), EnvConfig (..))
+import System.IO.Unsafe (unsafePerformIO)
+import System.Logging qualified as Log
+import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
+import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
+import UnliftIO.Async (forConcurrently_, race_)
+import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
+import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
+import "base16-bytestring" Data.ByteString.Base16 qualified as B16
+import "base64" Data.ByteString.Base64 qualified as B64
 import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
 import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
 import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Metrics.V1.MetricsService qualified as MS
@@ -116,19 +129,6 @@ import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource qualifie
 import "monoscope-proto" Proto.Opentelemetry.Proto.Resource.V1.Resource_Fields qualified as PRF
 import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import "monoscope-proto" Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
-import Relude hiding (ask)
-import Relude.Extra.Enum (safeToEnum)
-import Servant (NoContent (..), ServerError (..), err400, err404, err503)
-import System.Config (AuthContext (..), EnvConfig (..))
-import System.IO.Unsafe (unsafePerformIO)
-import System.Logging qualified as Log
-import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
-import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
-import UnliftIO.Async (forConcurrently_, race_)
-import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
-import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
-import "base16-bytestring" Data.ByteString.Base16 qualified as B16
-import "base64" Data.ByteString.Base64 qualified as B64
 
 
 -- | Custom request metadata for OTLP services containing optional API key from Authorization header
