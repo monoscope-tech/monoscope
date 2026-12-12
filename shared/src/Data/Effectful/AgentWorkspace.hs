@@ -1104,7 +1104,7 @@ prune archivePolicy options request = do
   root <- canonicalizePath options.cacheDir
   withProjectLock root request.projectId do
     -- Without object storage nothing can be archived, but the local cleanup still runs.
-    storage <- rightToMaybe <$> tryAny (readRemote options.remote >>= \configured -> (configured,) <$> connectStorage configured)
+    objectStore <- rightToMaybe <$> tryAny (readRemote options.remote >>= \configured -> (configured,) <$> connectStorage configured)
     let project = root </> projectText request.projectId
         parent = project </> "workspaces"
         leases = project </> "leases"
@@ -1178,7 +1178,7 @@ prune archivePolicy options request = do
                         Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> discard entry.key
                         Right _ -> do
                           proof <- tryAny do
-                            let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) storage
+                            let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) objectStore
                             archived <- tryAny verify
                             case (archived, archivePolicy) of
                               (Right verified, _) -> pure verified
