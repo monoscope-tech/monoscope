@@ -1139,7 +1139,7 @@ stripeSig secret at body = "t=" <> ts <> ",v1=" <> decodeUtf8 (B16.encode $ BA.c
 lsEvent :: Text -> Text -> Projects.ProjectId -> Settings.WebhookData
 lsEvent secret eventName pid =
   Settings.WebhookData
-    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com"}}
+    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com", status = Nothing}}
     , meta = Settings.MetaData{customData = Just Settings.CustomData{projectId = Just pid.toText, projectSig = Just $ Settings.lsCheckoutSig secret pid}, eventName}
     }
 
