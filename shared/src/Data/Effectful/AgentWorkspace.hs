@@ -912,8 +912,8 @@ collectImages root projects = do
   let objects = root </> "gondolin" </> "images" </> "objects"
   referenced <- fmap concat $ forM projects \pid -> do
     let parent = root </> projectText pid </> "workspaces"
-    names <- listDirectory parent
-    fmap catMaybes $ forM names \name -> fmap (takeFileName . (.assetDir)) . rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
+        assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
+    mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
   present <- doesDirectoryExist objects
   candidates <- if present then listDirectory objects else pure []
   flip filterM candidates \name -> do
@@ -1151,13 +1151,13 @@ prune archivePolicy options request = do
     let keys = mapMaybe (mkFingerprint . toText) names
         idle entry = case archivePolicy of ArchiveIdle -> entry.lastUsed < addUTCTime (-7 * nominalDay) now; RetainUnarchived -> False
         discard key = either (const $ EvictionFailed key) (const $ Discarded key) <$> tryAny (removePathForcibly (directory key) >> sync parent)
-        pinned key = either (const False) ((> 1) . Posix.linkCount) <$> tryIOError (Posix.getSymbolicLinkStatus $ directory key </> "baseline.qcow2")
+        leasedBy key = either (const False) ((> 1) . Posix.linkCount) <$> tryIOError (Posix.getSymbolicLinkStatus $ directory key </> "baseline.qcow2")
     checked <- forM keys $ \key -> (key,) <$> tryAny (readEntry key)
     -- An entry this build cannot read may be a newer worker's during a rolling deploy, so it stays until a week
     -- unused; then it is an older shape or a stray file nothing will read again.
     unusable <- forM [key | (key, Left _) <- checked] \key -> do
       touched <- fmap (foldr max (posixSecondsToUTCTime 0) . rights) $ traverse (tryIOError . getModificationTime) [directory key, directory key </> "last-used.json"]
-      stuck <- if touched < addUTCTime (-7 * nominalDay) now then not <$> pinned key else pure False
+      stuck <- if touched < addUTCTime (-7 * nominalDay) now then not <$> leasedBy key else pure False
       if stuck then discard key else pure $ Kept key InvalidEntry
     (before, leased) <- measure
     let initial = PruneReport request.projectId before before leased request.maxBytes (Seq.fromList unusable) [name | name <- names, name /= ".native.lock", isNothing $ mkFingerprint $ toText name] Unpriced
