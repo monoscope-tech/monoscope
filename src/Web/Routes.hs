@@ -222,6 +222,7 @@ data Routes mode = Routes
   , oauthToken :: mode :- "oauth" :> "token" :> ReqBody '[FormUrlEncoded] OAuth.TokenRequest :> Post '[JSON] (Headers '[Header "Cache-Control" Text] OAuth.TokenResponse)
   , oauthRevoke :: mode :- "oauth" :> "revoke" :> ReqBody '[FormUrlEncoded] Form :> Post '[JSON] NoContent
   , aiCatalog :: mode :- ".well-known" :> "ai-catalog.json" :> Header "Host" Text :> Get '[JSON] AE.Value
+  , openaiAppsChallenge :: mode :- ".well-known" :> "openai-apps-challenge" :> Get '[PlainText] Text
   , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
@@ -306,6 +307,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , oauthToken = OAuth.tokenH
         , oauthRevoke = OAuth.revokeH
         , aiCatalog = \host -> Reader.asks @AuthContext \ctx -> MCP.aiCatalog ctx.config host
+        , -- Domain-verification token from OpenAI's plugin portal (public; it proves we control api.monoscope.tech)
+          openaiAppsChallenge = pure "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
         , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
