@@ -968,9 +968,15 @@ deleteSlackData pid =
       AND NOT EXISTS (SELECT 1 FROM apis.slack other WHERE other.team_id = slack_events.team_id AND other.project_id <> #{pid})|]
 
 
--- | Retention for processed receipts received before the cutoff.
+-- | Retention for receipts received before the cutoff, unless unprocessed with a live job still reading them.
 redactSlackEvents :: DB es => UTCTime -> Eff es Int64
-redactSlackEvents cutoff = Hasql.interpExecute $ redactSlackEventsSql [HI.sql|processed_at IS NOT NULL AND received_at < #{cutoff}|]
+redactSlackEvents cutoff =
+  Hasql.interpExecute
+    $ redactSlackEventsSql
+      [HI.sql|received_at < #{cutoff} AND (processed_at IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM background_jobs job WHERE job.status IN ('queued', 'locked', 'retry')
+          AND ((job.payload->>'tag' = 'ProcessSlackEvent' AND job.payload->>'contents' = slack_events.id::text)
+            OR (job.payload->>'tag' = 'ResetSlackSession' AND job.payload->'contents'->>2 = slack_events.id::text))))|]
 
 
 -- | Strip what users wrote (including a shortcut's quoted message). Identity and
