@@ -1104,7 +1104,7 @@ prune archivePolicy options request = do
   root <- canonicalizePath options.cacheDir
   withProjectLock root request.projectId do
     -- Without object storage nothing can be archived, but the local cleanup still runs.
-    objectStore <- rightToMaybe <$> tryAny (readRemote options.remote >>= \configured -> (configured,) <$> connectStorage configured)
+    objectStore <- rightToMaybe <$> tryAny (readRemote options.remote >>= traverseToSnd connectStorage)
     let project = root </> projectText request.projectId
         parent = project </> "workspaces"
         leases = project </> "leases"
