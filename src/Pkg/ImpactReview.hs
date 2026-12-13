@@ -1831,7 +1831,6 @@ publishesFixes policy = Issues.permitsActions policy && isNothing (Issues.review
 
 
 -- | While the autofix routine is active and may publish, queues fix runs for its candidates, owned by its installer.
--- A run is named by its issue and base revision, so overlapping sweeps converge on one run.
 autofixIssues :: Projects.ProjectId -> ATBackgroundCtx ()
 autofixIssues pid = whenJustM (mfilter (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix) \_ -> do
   cfg <- (.config) <$> ask @AuthContext
@@ -1846,7 +1845,7 @@ autofixIssues pid = whenJustM (mfilter (publishesFixes . (.policy)) <$> Issues.g
         openPrs <- ExceptT $ first OpenPullRequestsUnavailable <$> Git.listOpenPullRequests conn repoRef
         whenJust (matchingOpenFixPullRequest issue openPrs) $ throwE . AlreadyHasOpenPullRequest . (.number)
         base <- ExceptT $ (first InvalidHead . Fixes.mkRevision <=< first HeadUnavailable) <$> Git.headRevision conn repoRef
-        let fid = UUIDId $ UUID5.generateNamed issue.unUUIDId $ BS.unpack $ encodeUtf8 $ Fixes.revisionText base
+        let fid = Fixes.runName issue base image
         -- Image and head lookups take time; a routine paused meanwhile must not start this run.
         current <- ExceptT $ maybeToRight RoutineStopped . mfilter (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix
         void $ ExceptT $ maybeToRight RunRefused <$> Fixes.createRun pid fid issue mid base image
