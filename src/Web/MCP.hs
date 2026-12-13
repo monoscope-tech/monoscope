@@ -252,13 +252,16 @@ openApiTool spec p m op =
     -- Body fields come from derived schemas, which carry no per-field prose.
     documentFields defName = transform $ over (key "properties" . _Object) $ KM.mapWithKey \field ->
       over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
-    -- OpenAPI's int64/double and its time pattern are not JSON Schema formats: no client enforces them.
+    -- OpenAPI's int64/double are not JSON Schema formats, and its time pattern is spelled date-time there.
     -- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
     -- A documented default or range becomes schema, leaving the description to say what the value means.
     enforcedFormats = transform $ over _Object \o ->
       boundsFromDescription
         $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
-        $ if any (`elem` ["int64", "int32", "double", "float", "yyyy-mm-ddThh:MM:ssZ"]) (KM.lookup "format" o >>= preview _String) then KM.delete "format" o else o
+        $ case KM.lookup "format" o >>= preview _String of
+          Just "yyyy-mm-ddThh:MM:ssZ" -> KM.insert "format" "date-time" o
+          Just f | f `elem` ["int64", "int32", "double", "float"] -> KM.delete "format" o
+          _ -> o
     boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
       (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
       _ -> o
@@ -444,6 +447,28 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("DashboardData.from", "Window start in epoch milliseconds, matching every widget's x-axis.")
         , ("DashboardData.to", "Window end in epoch milliseconds.")
         , ("DashboardData.widgets", "Each widget with its layout and computed data: rows for charts, text_rows for tables, value for stats.")
+        , ("RenderedWidget.id", "Widget id, or null; pass it (or the slugified title) as widget to render only this one.")
+        , ("RenderedWidget.title", "Widget title as shown on the dashboard.")
+        , ("RenderedWidget.subtitle", "Secondary line under the title, if any.")
+        , ("RenderedWidget.w_type", "Widget kind, which says which data fields are filled: timeseries charts fill headers and rows, stat fills value, table and logs fill columns and text_rows, group fills children.")
+        , ("RenderedWidget.unit", "Unit of the values, e.g. ms or req/s; null if unitless.")
+        , ("RenderedWidget.query", "The KQL query the widget runs; pass it to search_events to explore the underlying events.")
+        , ("RenderedWidget.layout", "Position and size in the dashboard's 12-column grid.")
+        , ("RenderedWidget.summarize_by", "How a stat collapses its series to one number: sum, max, min, count, mean, rate or last.")
+        , ("RenderedWidget.value", "The single number a stat widget shows; null for other kinds.")
+        , ("RenderedWidget.headers", "Column names for rows: the first is the timestamp, the rest name each series.")
+        , ("RenderedWidget.rows", "Chart data, one row per time bucket: the bucket time in epoch seconds, then one value per series in headers order; null where a series has no point.")
+        , ("RenderedWidget.text_rows", "Table and log rows as text, cells in columns order.")
+        , ("RenderedWidget.stats", "Summary of the chart's values: min, max, sum, count, mean, mode, max_group_sum and last.")
+        , ("RenderedWidget.error", "Why the widget's query failed; null on success.")
+        , ("RenderedWidget.columns", "Column names for text_rows.")
+        , ("RenderedWidget.children", "For a group widget, the widgets inside it; their layouts are relative to the group.")
+        , ("Layout.x", "Column of the left edge, 0 to 11.")
+        , ("Layout.y", "Row of the top edge, from 0.")
+        , ("Layout.w", "Width in grid columns, up to 12.")
+        , ("Layout.h", "Height in grid rows.")
+        , ("Layout.min_width", "Narrowest width the widget may shrink to, in grid columns.")
+        , ("ActivityEntry.source", "Which ledger the entry is from: audit (people's changes), issue (issue lifecycle) or agent (AI agent operations).")
         , ("EndpointSummary.id", "Endpoint id; pass to get_endpoint.")
         , ("EndpointSummary.url_path", "Path template with parameters normalised, e.g. /users/{id}.")
         , ("EndpointSummary.method", "HTTP method, e.g. GET.")
@@ -549,7 +574,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("MetricsData.data_float", "Single scalar result for scalar queries; null otherwise.")
         , ("MetricsData.data_json", "Rows of JSON values for JSON-typed queries; empty otherwise.")
         , ("MetricsData.data_text", "Rows of text cells for table-style queries; empty otherwise.")
-        , ("MetricsData.dataset", "Time series rows: first value is the bucket time in epoch milliseconds, then one value per series named in headers (null = gap).")
+        , ("MetricsData.dataset", "Time series rows: first value is the bucket time in epoch seconds, then one value per series named in headers (null = gap).")
         , ("MetricsData.error", "Sanitized error message when the query failed; null on success.")
         , ("MetricsData.from", "Start of the queried range in epoch milliseconds; null if unbounded.")
         , ("MetricsData.headers", "Column names for dataset rows: 'timestamp' then one name per series.")

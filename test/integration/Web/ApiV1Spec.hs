@@ -683,6 +683,10 @@ spec = describe "API v1" do
       [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` ["upsert_dashboard_widget"]
       [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
+      -- Timestamps keep a format clients understand; a dashboard's widgets are typed, not opaque.
+      let tool n = fromMaybe AE.Null $ find (\t -> t ^? key "name" . _String == Just n) tools
+      tool "list_audit_events" ^? key "inputSchema" . key "properties" . key "before" . key "format" . _String `shouldBe` Just "date-time"
+      tool "get_dashboard_data" ^? key "outputSchema" . cosmos . key "RenderedWidget" . key "properties" . key "rows" . key "description" . _String `shouldSatisfy` maybe False ("epoch seconds" `T.isInfixOf`)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
         `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
       -- OpenAI's tool review flags writes that reach outside Monoscope unless openWorldHint says so.
