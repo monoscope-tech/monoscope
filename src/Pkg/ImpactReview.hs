@@ -159,7 +159,7 @@ mergeRisk assessments
 -- request. When none was proven and some were blocked, verification is not assessed rather than graded
 -- against the author (Talstack #764 read "Verification poor" because our VM could not load Playwright).
 --
--- >>> let claim status = Claim "Admins edit scales" status "s" []
+-- >>> let claim status = Claim (Just False) "Admins edit scales" status "s" []
 -- >>> let graded = [Assessment d Poor ["Recordings stopped at setup"] | d <- universe]
 -- >>> map (\cs -> [(a.grade, a.gaps) | a <- honestAssessments cs graded, a.dimension == Verification]) [[claim Blocked, claim Blocked], [claim Blocked, claim Matches], []]
 -- [[(NotAssessed,["Monoscope could not run its proofs for this repository"])],[(Poor,["Recordings stopped at setup"])],[(Poor,["Recordings stopped at setup"])]]
@@ -180,7 +180,8 @@ data ClaimStatus = Matches | Differs | Blocked | Skipped | Unverified
 
 
 -- | Something the PR says it does, checked by recording it on base and head.
-data Claim = Claim {title :: Text, status :: ClaimStatus, summary :: Text, proofKeys :: [Text]}
+-- @missingData@: the agent's answer to whether absent records stopped the claim (results stored before it lack it).
+data Claim = Claim {missingData :: Maybe Bool, title :: Text, status :: ClaimStatus, summary :: Text, proofKeys :: [Text]}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -384,12 +385,14 @@ validateDraft changed evidence recorded value = do
 -- and a matching claim's head recording succeeded. A review that needs no proof has neither.
 --
 -- >>> let recorded key code = [ProofLink key side "r" (Just $ if side == Agent.Head then code else 1) "" "" "" Nothing Nothing Nothing (Just $ if code == 11 then Agent.Ours else Agent.PullRequest) | side <- [Agent.Base, Agent.Head]]
--- >>> let claim status keys = Claim "Prints the version" status "Shown by the CLI." keys
+-- >>> let claim status keys = Claim (Just False) "Prints the version" status "Shown by the CLI." keys
 -- >>> let check = either id (const "accepted") . validateClaims (recorded "proof-1" 0 <> recorded "proof-2" 1 <> take 1 (recorded "proof-3" 0)) Nothing
 -- >>> map check [[claim Matches ["proof-1"]], [claim Unverified []], [claim Differs ["proof-2"]], [claim Differs []], [claim Matches ["proof-9"]], [claim Matches ["proof-2"]], [claim Differs ["proof-3"]], [claim Blocked [], claim Skipped []]]
 -- ["accepted","accepted","accepted","A matching or differing claim must cite a recorded proof","Claim cites a proof that was not recorded on base and head","A matching claim needs a head recording that succeeded","Claim cites a proof that was not recorded on base and head","accepted"]
 -- >>> either id (const "accepted") $ validateClaims (recorded "proof-4" 11) Nothing [claim Differs ["proof-4"]]
 -- "proof-4 failed in Monoscope's environment on both sides; report the claim as blocked"
+-- >>> either id (const "accepted") $ validateClaims [] Nothing [(claim Blocked []){missingData = Just True}]
+-- "Prints the version: create the records it needs (through the app as the role that would, or the repository's seed commands) and record it; missing data never leaves a claim unproven"
 -- >>> let skip reason recordings = either id (const "accepted") . validateClaims recordings (Just reason)
 -- >>> [skip "Only the README changes." [] [], skip " " [] [], skip "Docs only." [] [claim Unverified []], skip "Docs only." (recorded "proof-1" 0) []] :: [Text]
 -- ["accepted","Say what the diff shows","A review that needs no proof has no claims or recordings","A review that needs no proof has no claims or recordings"]
@@ -407,6 +410,8 @@ validateClaims recorded noProofNeeded claims = do
     for_ (find (any ((== Just Agent.Ours) . (.fault)) . cited) claim.proofKeys) \key ->
       when (claim.status `elem` [Matches, Differs]) $ Left $ key <> " failed in Monoscope's environment on both sides; report the claim as blocked"
     unless (not (T.null $ T.strip claim.title) && not (T.null $ T.strip claim.summary)) $ Left "Each claim needs a title and a summary"
+    -- 2026-12-13: Talstack claims stayed blocked on "no seeded cycle" and "no configured policy" despite the prompt saying to create them.
+    when (claim.missingData == Just True) $ Left $ claim.title <> ": create the records it needs (through the app as the role that would, or the repository's seed commands) and record it; missing data never leaves a claim unproven"
 
 
 -- | An issue is something a recording showed, so it cites at least one.

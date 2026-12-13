@@ -3711,12 +3711,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
             (Just "Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.")
             (Just [Impact.Assessment d g gaps | (d, g, gaps) <- grades])
             ( Just
-                [ Impact.Claim "Retries a timed-out capture once" Impact.Matches "The capture command now retries after the first timeout and succeeds." ["proof-1"]
-                , Impact.Claim "Reuses the idempotency key on every retry" Impact.Differs "The second retry sent a new key, so the provider saw two charges." ["proof-2"]
-                , Impact.Claim "Shows the retry count in the receipt" Impact.Unverified "The receipt page needs a browser, which this review cannot record." []
-                , Impact.Claim "Gives up after three timeouts" Impact.Differs "It retried a fourth time before giving up." []
-                , Impact.Claim "Charges a live card" Impact.Blocked "The VM has no Stripe live key, so no real charge could be made." []
-                , Impact.Claim "Retries on a 500 from the provider" Impact.Skipped "The fixture provider never returns a 500; left to the integration suite." []
+                [ Impact.Claim (Just False) "Retries a timed-out capture once" Impact.Matches "The capture command now retries after the first timeout and succeeds." ["proof-1"]
+                , Impact.Claim (Just False) "Reuses the idempotency key on every retry" Impact.Differs "The second retry sent a new key, so the provider saw two charges." ["proof-2"]
+                , Impact.Claim (Just False) "Shows the retry count in the receipt" Impact.Unverified "The receipt page needs a browser, which this review cannot record." []
+                , Impact.Claim (Just False) "Gives up after three timeouts" Impact.Differs "It retried a fourth time before giving up." []
+                , Impact.Claim (Just False) "Charges a live card" Impact.Blocked "The VM has no Stripe live key, so no real charge could be made." []
+                , Impact.Claim (Just False) "Retries on a 500 from the provider" Impact.Skipped "The fixture provider never returns a 500; left to the integration suite." []
                 ]
             )
             (Just [Impact.ProofLink key side (T.replicate 40 (if side == Agent.Base then "d" else "a")) (Just $ if side == Agent.Base then 1 else 0) (media "gif") (media "mp4") (media "cast") (Just browser) (Just [Impact.Shot label (media (show n <> ".png")) (Just width) | (n, (label, width)) <- zip [1 :: Int ..] (if browser then take (if side == Agent.Base then 1 else 2) [("Receipt card", 720), ("Retry history", 2560)] else [("Capture retried twice", 1904)])]) (Just [(t, step) | browser, (t, step) <- [(0, "Open the receipt"), (6.4, "Retry the charge"), (14.2, "Read the retry count")]]) Nothing | (key, browser) <- [("proof-1", True), ("proof-2", False)], side <- [Agent.Base, Agent.Head], let media ext = "https://app.monoscope.tech/p/x/reviews/r/proofs/" <> key <> "-" <> T.toLower (show side) <> (if "png" `T.isSuffixOf` ext then "-" else ".") <> ext <> "?sig=s"])
@@ -3732,12 +3732,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A change the diff shows whole says so instead of recording it.
     goldenText "impact-review/github-comment-no-proof.md" $ Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) result{Impact.findings = [], Impact.claims = Nothing, Impact.proofs = Nothing, Impact.summary = Just "Adds a Railway deploy button to the README and drops the obsolete Compose version field.", Impact.noProofNeeded = Just "Only the README and docker-compose.yml change; the diff shows both."}
     -- A browser proof leads with its recording, chapters and the merge-base and pull-request stills.
-    let uiProof = result{Impact.claims = Just [Impact.Claim "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once under the charge; before, it showed only the amount." ["proof-1"], Impact.Claim "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout and succeeds." ["proof-2"]]}
+    let uiProof = result{Impact.claims = Just [Impact.Claim (Just False) "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once under the charge; before, it showed only the amount." ["proof-1"], Impact.Claim (Just False) "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout and succeeds." ["proof-2"]]}
     goldenText "impact-review/github-comment-ui-proof.md" $ Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" (Just \case Reviews.Up -> "https://app.monoscope.tech/rate/up"; Reviews.Down -> "https://app.monoscope.tech/rate/down")) uiProof{Impact.issues = Just [Impact.Issue "Receipt total overflows its card at 1280px" "The total runs 9px past the receipt card on the right; it fits at 1440px." ["proof-1"]]}
     -- While proofs run, the comment lists each planned claim and how far it has got.
     goldenText "impact-review/github-comment-progress.md" $ Impact.renderProgress "https://app.monoscope.tech" (T.replicate 40 "d") (T.replicate 40 "a") [Reviews.ClaimProgress "Shows the retry count in the receipt" (Reviews.Proved "proof-1"), Reviews.ClaimProgress "Retries a timed-out capture once" Reviews.Running, Reviews.ClaimProgress "Keeps the receipt link | after a retry" Reviews.Pending] (fold uiProof.proofs)
     -- Browser/UI proofs lead over CLI proofs even when listed after them.
-    let cliFirst = result{Impact.claims = Just [Impact.Claim "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout." ["proof-2"], Impact.Claim "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once." ["proof-1"]]}
+    let cliFirst = result{Impact.claims = Just [Impact.Claim (Just False) "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout." ["proof-2"], Impact.Claim (Just False) "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once." ["proof-1"]]}
         cliFirstComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) cliFirst
     T.takeWhile (/= '\n') cliFirstComment `shouldSatisfy` T.isInfixOf "Shows the retry count in the receipt"
     -- Dense time-series queries show a chart only (no duplicate table); scanty ones show a table only (no chart).
@@ -3752,12 +3752,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) allGood `shouldNotSatisfy` T.isInfixOf "| Check | Verdict | Risk |"
     -- Talstack #764 (Dec 2026): every check was blocked because our VM could not load Playwright, and the comment
     -- graded the author's verification "poor". Our failures are said up front and leave verification unassessed.
-    let ourFailure = result{Impact.claims = Just [Impact.Claim "Admins can manage rating scales" Impact.Blocked "The VM could not resolve its Playwright module." []]}
+    let ourFailure = result{Impact.claims = Just [Impact.Claim (Just False) "Admins can manage rating scales" Impact.Blocked "The VM could not resolve its Playwright module." []]}
         ourComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) ourFailure
     ourComment `shouldSatisfy` T.isInfixOf "| **Verification** | ➖ not assessed | Monoscope could not run its proofs for this repository |"
     ourComment `shouldSatisfy` T.isInfixOf "**Monoscope could not run 1 of 1 checks** in this repository's proof environment"
     -- Unverified claims do not plaster failed-setup screenshots at the top of the PR.
-    let unverifiedLead = result{Impact.claims = Just [Impact.Claim "Payroll dashboard renders" Impact.Unverified "Setup failed before tests ran." ["proof-2"]]}
+    let unverifiedLead = result{Impact.claims = Just [Impact.Claim (Just False) "Payroll dashboard renders" Impact.Unverified "Setup failed before tests ran." ["proof-2"]]}
         unverifiedComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) unverifiedLead
     unverifiedComment `shouldNotSatisfy` T.isInfixOf "<img src=\"https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png"
     unverifiedComment `shouldSatisfy` T.isInfixOf "[Watch recording]("
