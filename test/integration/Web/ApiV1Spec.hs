@@ -678,9 +678,9 @@ spec = describe "API v1" do
               <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
               <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
-      -- Every tool documents its result (only a dashboard widget's definition stays opaque), and no
-      -- integer argument advertises the Int64 range in place of its documented one.
-      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` ["upsert_dashboard_widget"]
+      -- Every tool documents its result, and no integer argument advertises the Int64 range in place
+      -- of its documented one.
+      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` []
       [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
       -- Timestamps keep a format clients understand; a dashboard's widgets are typed, not opaque.
