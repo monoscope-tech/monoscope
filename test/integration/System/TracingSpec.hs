@@ -78,13 +78,15 @@ spec = around withTestResources do
     [(hotName h, hotStatus h) | (_, h) <- spans, "tick." `T.isPrefixOf` hotName h] `shouldMatchList` [("tick.cancelled", Unset), ("tick.failed", Error "boom")]
 
   -- Dec 2026: ~2k request spans a week ended ERROR with InvalidRequest "Client closed connection prematurely":
-  -- a browser left or a stream closed after its 200. A client leaving is not a server failure; a handler failing still is.
+  -- a client left mid-response (a page navigated away, a stream closed). That is not a server failure; a handler
+  -- failing still is. The exception still reaches Warp, which needs it to finish the connection.
   it "a request the client left is not an error; a failing one still is" \_ -> do
-    (_, spans) <- withCapturedSpans \_ -> do
+    (outcomes, spans) <- withCapturedSpans \_ -> do
       traced <- newOpenTelemetryWaiMiddleware
-      for_ [throwIO Warp.ConnectionClosedByPeer, throwIO $ ErrorCall "boom"] \failure ->
-        void $ try @SomeException $ traced (Server.clientDisconnects \_ _ -> failure) defaultRequest (const $ pure ResponseReceived)
-    [hotStatus h | (Server, h) <- spans] `shouldMatchList` [Unset, Error "boom"]
+      forM [throwIO Warp.ConnectionClosedByPeer, throwIO $ ErrorCall "boom"] \failure ->
+        isLeft <$> try @SomeException (traced (Server.clientDisconnects \_ _ -> failure) defaultRequest (const $ pure ResponseReceived))
+    outcomes `shouldBe` [True, True]
+    [hotStatus h | (Server, h) <- spans] `shouldMatchList` [Ok, Error "boom"]
 
   -- 2026-11-22: per-call helpers were ~60% of prod's 620k self-spans/hour.
   it "AutoInstrument skips NotInstrumented helpers but still wraps the rest" \tr -> do
