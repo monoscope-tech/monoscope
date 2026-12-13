@@ -28,6 +28,7 @@ module Models.Projects.Projects (
   projectEmailRecipients,
   projectPhoneRecipients,
   accessibleMembership,
+  guestOnlyOnDemo,
   freeTierOwner,
   usersByIds,
   selectProjectsForUser,
@@ -861,6 +862,18 @@ accessibleMembership =
   [HI.sql| AND pm.active AND pm.deleted_at IS NULL AND (lower(p.payment_plan) <> 'free' OR pm.user_id = |]
     <> freeTierOwner "p.id"
     <> ")"
+    <> guestOnlyOnDemo "p.id" "pm.user_id"
+
+
+-- | The shared demo guest's session id is public, so its membership counts on the demo alone: an
+-- invite anywhere else would hand that project to everyone holding the published cookie.
+guestOnlyOnDemo :: HI.Sql -> HI.Sql -> HI.Sql
+guestOnlyOnDemo pid uid =
+  " AND ("
+    <> pid
+    <> [HI.sql| = #{demoProjectId} OR NOT EXISTS (SELECT 1 FROM users.users guest WHERE guest.id = |]
+    <> uid
+    <> [HI.sql| AND guest.email = #{demoGuestEmail}))|]
 
 
 selectProjectsForUser :: DB es => UserId -> Eff es [ProjectListItem]
