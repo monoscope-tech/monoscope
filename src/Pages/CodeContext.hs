@@ -1545,23 +1545,33 @@ repositoryConnectPostH pid cid form = do
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
-      routineResult <- trySync $ when page.content.onboarding $ for_ page.conf.currProject \project -> do
-        ctx <- Effectful.Reader.Static.ask @AuthContext
-        whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
-      case routineResult of
-        Left err -> do
-          Log.logAttention "Auto Improve setup failed" (pid, displayException err)
-          addErrorToast "Repositories connected, but Auto Improve needs attention" (Just "Check your project routines.")
-        Right () -> addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ if page.content.onboarding then stepUrl pid Projects.AutoInstrument else urls.repositoriesGet pid Nothing Nothing
+      finishRepositoryConnection page (urls.repositoriesGet pid Nothing Nothing)
       addRespHeaders page
+
+
+finishRepositoryConnection :: PageCtx a -> Text -> ATAuthCtx ()
+finishRepositoryConnection page destination = do
+  let onboarding = mfilter (Projects.isOnboarding . (.paymentPlan)) page.conf.currProject
+  routineResult <- trySync $ for_ onboarding \project -> do
+    ctx <- Effectful.Reader.Static.ask @AuthContext
+    whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+  case routineResult of
+    Left err -> do
+      Log.logAttention "Auto Improve setup failed" ((.id) <$> onboarding, displayException err)
+      addErrorToast "Repository access saved, but Auto Improve needs attention" (Just "Check your project routines.")
+    Right () -> addSuccessToast "Repository access saved" (Just "We’re checking for services and configuration files.")
+  redirectCS $ maybe destination (\project -> stepUrl project.id Projects.AutoInstrument) onboarding
+
+
+repositorySetupNote_ :: Monad m => Projects.ProjectId -> HtmlT m ()
+repositorySetupNote_ pid = do
+  p_ [class_ "text-sm text-textWeak"] "Connecting also enables Auto Improve. Each Monday it checks production data for a code improvement and reports its findings without changing your code."
+  a_ [href_ $ stepUrl pid Projects.AutoInstrument, class_ "text-sm text-textBrand hover:underline"] "Back to project setup"
 
 
 instance ToHtml RepositoryConnectGet where
   toHtml page = repoSubPage_ "Connect repositories" "Choose repositories to add. Monoscope analyzes their services and enables source context, PR reviews, and dashboard and monitor sync where setup is clear. This can post reviews and open configuration PRs. You can disable each capability at any time." do
-    when page.onboarding do
-      p_ [class_ "text-sm text-textWeak"] "Connecting also enables Auto Improve. Each Monday it checks production data for a code improvement and reports its findings without changing your code."
-      a_ [href_ $ stepUrl page.projectId Projects.Instrument, class_ "text-sm text-textBrand hover:underline"] "Back to project setup"
+    when page.onboarding $ repositorySetupNote_ page.projectId
     let connectionUrl = urls.repositoryConnectGet page.projectId ((.id) <$> page.credential)
     div_ [id_ "repository-connect-content", class_ "space-y-5 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       unless (null page.accounts) $ form_
@@ -1610,6 +1620,7 @@ data RepositoryTokenForm = RepositoryTokenForm
 
 data RepositoryTokenGet = RepositoryTokenGet
   { projectId :: Projects.ProjectId
+  , onboarding :: Bool
   , host :: Git.GitHost
   , apiBase :: Maybe Text
   , repoFullName :: Text
@@ -1621,8 +1632,8 @@ data RepositoryTokenGet = RepositoryTokenGet
 repositoryTokenPage :: Projects.ProjectId -> ATAuthCtx (PageCtx RepositoryTokenGet)
 repositoryTokenPage pid = do
   requireReviewWrite pid
-  (_, _, bw) <- mkPageCtx pid
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid Git.GitHub Nothing "" Nothing
+  (_, project, bw) <- mkPageCtx pid
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid (Projects.isOnboarding project.paymentPlan) Git.GitHub Nothing "" Nothing
 
 
 repositoryTokenGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx RepositoryTokenGet))
@@ -1663,13 +1674,13 @@ repositoryTokenPostH pid form = do
   case result of
     Left err -> addRespHeaders safePage{content = (safePage.content :: RepositoryTokenGet){connectionError = Just err}}
     Right repository -> do
-      addSuccessToast "Repository connected" (Just "We’re analyzing its services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoryGet pid repository.id
+      finishRepositoryConnection page (urls.repositoryGet pid repository.id)
       addRespHeaders safePage
 
 
 instance ToHtml RepositoryTokenGet where
   toHtml page = repoSubPage_ "Connect with a token" "Monoscope analyzes this repository and configures source context and configuration sync where supported. Automatic PR reviews require the GitHub App. You can disable each capability later." do
+    when page.onboarding $ repositorySetupNote_ page.projectId
     div_ [id_ "repository-token-content", class_ "space-y-4 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       whenJust page.connectionError $ p_ [role_ "alert", class_ "text-sm text-textError break-words"] . toHtml
       morphPostForm_ (urls.repositoryTokenPost page.projectId) "repository-token-content" "repository-token-indicator" do

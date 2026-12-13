@@ -182,6 +182,15 @@ spec = around withTestResources do
     (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
+  it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let screen target = renderT <$> call tr (Onboarding.onboardingGetH pid target)
+    void $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" Nothing)
+    screen Nothing >>= (`shouldContainAll` ["Step 2 of 4", "Connect GitHub"])
+    screen (Just Onboarding.QuickStart) >>= (`shouldContainAll` ["Step 1 of 4", "Acme"])
+    void $ testServant tr $ Onboarding.onboardingFinishPostH pid
+    screen Nothing >>= (`shouldContainAll` ["Step 4 of 4", "Please pick a plan"])
+
   it "onboardingQuickStart_concurrentSubmissionsCreateOneMonitor" \tr0 -> do
     (tr, pid) <- onboarded tr0
     void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))

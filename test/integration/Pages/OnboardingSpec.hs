@@ -30,7 +30,10 @@ spec = around withTestResources $ describe "Onboarding" do
     dbOne @_ @Int tr [sql|SELECT cardinality(check_ids) FROM apis.status_pages WHERE project_id = ?|] (Only pid) `shouldReturn` 1
 
     invalid <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["bad", "{\"url\":\"https://example.com/error\",\"name\":\"error\",\"expectedStatus\":404}"] Nothing)
-    (invalid.createdChecks, invalid.incomplete) `shouldBe` ([], True)
+    invalid.createdChecks `shouldBe` []
+    renderT invalid `shouldContainAll` ["Discover endpoints again"]
+    conflict <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com/other\",\"name\":\"Shop\",\"expectedStatus\":200}"] Nothing)
+    renderT conflict `shouldContainAll` ["already in use", "Manage uptime checks"]
     pages <- renderT <$> call tr (Uptime.statusPagesGetH pid)
     pages `shouldContainAll` ["Store Status", "Awaiting first result"]
 

@@ -55,6 +55,7 @@ import Pages.CodeContext qualified as PageCodeContext
 import Pages.Components (stackTrace_)
 import Pages.Dashboards qualified as DashboardPage
 import Pages.GitSync qualified as GitSyncPage
+import Pages.Onboarding qualified as Onboarding
 import Pkg.Git qualified as Git
 import Pkg.TestUtils
 import Servant (ServerError (..), err404, getHeaders, getResponse)
@@ -557,6 +558,17 @@ spec = do
         _ <- testServant tr $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just victim.toText) Nothing
         syncState `shouldReturn` syncs
         mappingIds `shouldReturn` seeded
+
+      it "repositoryPicker_tokenConnectionReturnsToOnboardingWithoutOfferingAGitHubSetupPR" \tr -> do
+        pid <- createTestProject tr "Northwind"
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
+        let form = PageCodeContext.RepositoryTokenForm Git.GitLab Nothing "team/checkout" "fixture-token" Nothing
+        (response, _) <- testServant tr $ getOnly Nothing "{\"path_with_namespace\":\"team/checkout\",\"visibility\":\"private\",\"default_branch\":\"stable\"}" $ PageCodeContext.repositoryTokenPostH pid form
+        getHeaders response `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> pid.toText <> "/onboarding?step=AutoInstrument"))
+        hub <- renderT <$> call tr (Onboarding.onboardingGetH pid (Just Projects.AutoInstrument))
+        hub `shouldContainAll` ["1 repository connected", "Connect GitHub", "Automatic PR reviews require the GitHub App"]
+        hub `shouldNotSatisfy` T.isInfixOf "Start setup agent"
+        dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only pid) `shouldReturn` 1
 
       it "repositoryTokenConnection_checksAccessOnEveryHostWithoutEnablingSyncAndRequiresExplicitReplacement" \tr -> do
         let form = PageCodeContext.RepositoryTokenForm Git.GitHub Nothing "team/checkout" "fixture-token" Nothing

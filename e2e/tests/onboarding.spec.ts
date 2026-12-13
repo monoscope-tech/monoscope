@@ -45,10 +45,13 @@ test.describe("Onboarding flow", () => {
     await page.getByRole("button", { name: /Proceed/i }).click();
 
     await expect(page.getByText("Step 2 of 4")).toBeVisible();
-    await expect(page.getByText("Instrument your apps or servers")).toBeVisible();
+    await expect(page.getByText("Connect code and send data")).toBeVisible();
     await expect(page.locator("#panel-github")).toBeVisible();
     await page.getByText("Connect MCP or other integrations").click();
     await expect(page.getByRole("link", { name: "Open all integrations" })).toHaveAttribute("href", /settings\/integrations/);
+    await expect(page.locator("#api-key-display")).toBeHidden();
+    await page.getByText("Show API key and send a test event").click();
+    await expect(page.locator("#api-key-display")).toBeVisible();
     await page.locator("#inst-tab-ai").check();
     await page.locator('.ai-target-pill[data-target="kubernetes"]').click();
     await expect(page.locator("#ai-target-kubernetes")).toBeVisible();
@@ -64,6 +67,20 @@ test.describe("Onboarding flow", () => {
     await page.getByRole("button", { name: /Proceed/i }).click();
     await expect(page.getByText("Step 4 of 4")).toBeVisible();
     await expect(page.locator("#freePricing")).toBeVisible();
+  });
+
+  test("mobile setup exposes repository access and can reopen the same guide", async ({ page, baseURL }) => {
+    await asDemoAdmin(page, baseURL!);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${ONBOARDING_URL}?step=AutoInstrument`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("link", { name: "Connect GitHub", exact: true })).toBeInViewport();
+    await expect(page.getByRole("link", { name: "Proceed to alerts" })).toBeInViewport();
+    for (let i = 0; i < 2; i++) {
+      await page.locator("#m-lang-js").click();
+      await expect(page.locator("#docs-panel")).toBeVisible();
+      await page.getByRole("button", { name: "Back to selection" }).click();
+      await expect(page.locator("#docs-panel")).toBeHidden();
+    }
   });
 
   test("moves from legacy profile setup to an instrumentable project", async ({ page, baseURL }) => {
