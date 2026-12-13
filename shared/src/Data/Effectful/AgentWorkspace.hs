@@ -1585,7 +1585,7 @@ lookupWorkspace options operation request = do
                     guestGit args = execute (Just "/workspace") False $ "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
                     parseHash value = maybe invalid pure $ viaNonEmpty head (words value) >>= mkFingerprint
                     copy hostPath destination = rpc @() $ CopyFile $ Copy hostPath destination
-                void $ git ["init", "--quiet", clean]
+                void $ git ["init", "--quiet", HostGit.objectFormat baseText, clean]
                 void $ git ["-C", clean, "fetch", "--quiet", "--no-tags", "--", cleanCheckout, toString baseText]
                 void $ git ["-C", clean, "checkout", "--quiet", "--detach", toString baseText]
                 void $ git ["-C", clean, "remote", "add", "origin", toString repoText]

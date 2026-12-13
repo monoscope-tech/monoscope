@@ -12,6 +12,7 @@ import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.BodyWrapper (PageCtx (..))
@@ -20,14 +21,28 @@ import Pages.Dashboards qualified as Dashboards
 import Pages.Home qualified as Home
 import Pages.Settings qualified as Settings
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Git qualified as Git
 import Pkg.TestUtils
 import Servant (ServerError (..))
+import System.Config (AuthContext (..), EnvConfig (..))
 import Web.Links (CookieProtectedRoutes (..), ProjectsRoutes' (..), urls)
 import Web.Routes qualified as Routes
 
 
 spec :: Spec
 spec = around withTestResources $ describe "Home screen" do
+  it "home_unfinishedGitHubInstallationResumesAtTheAccountPickerUntilConnected" \tr -> do
+    pid <- createTestProject tr "Team"
+    let home = renderT <$> call tr (Home.homeGetH pid)
+        prompt = "Choose repositories for PR reviews"
+    Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "team" (Just 987654) Nothing
+    setRole tr pid ProjectMembers.PView
+    home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    setRole tr pid ProjectMembers.PEdit
+    home >>= (`shouldContainAll` [prompt, urls.repositoryConnectGet pid (Just account.id)])
+    void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
+    home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+
   it "home_warningUsesTheLatestTriggerAcrossSeverityLevels" \tr -> do
     let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 906
         recent = addUTCTime (-60) frozenTime
