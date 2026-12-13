@@ -865,9 +865,27 @@ dynamicOutputs =
       ( "list_facets"
       , [aesonQQ|{"type": "object", "description": "One key per faceted field (a dotted path such as resource.service.name), each listing its most frequent values.", "properties": {
           "source": {"type": ["string", "null"], "description": "fallback when the values were computed live because no summary was cached; absent otherwise."}},
-          "additionalProperties": {"type": ["array", "string", "null"], "items": {"type": "object", "properties": {
+          "additionalProperties": {"type": ["array", "null"], "description": "The field's most frequent values, most frequent first.", "items": {"type": "object", "properties": {
             "value": {"type": ["string", "null"], "description": "A value the field took."},
             "count": {"type": ["integer", "null"], "description": "How many events had it in the window."}}}}}|]
+      )
+    ,
+      ( "upsert_dashboard_widget"
+      , [aesonQQ|{"type": "object", "description": "The widget as saved; other definition fields (axes, thresholds, columns, display options) appear when set.", "properties": {
+          "id": {"type": ["string", "null"], "description": "Widget id; pass it again to replace this widget, or to delete_dashboard_widget."},
+          "type": {"type": ["string", "null"], "description": "Widget kind, e.g. timeseries, stat, table, logs or top_list."},
+          "title": {"type": ["string", "null"], "description": "Title shown on the dashboard."},
+          "subtitle": {"type": ["string", "null"], "description": "Secondary line under the title."},
+          "query": {"type": ["string", "null"], "description": "The KQL query the widget runs."},
+          "sql": {"type": ["string", "null"], "description": "Raw SQL the widget runs instead of KQL, if set."},
+          "unit": {"type": ["string", "null"], "description": "Unit of the values, e.g. ms."},
+          "summarize_by": {"type": ["string", "null"], "description": "How a stat collapses its series: sum, max, min, count, mean, rate or last."},
+          "layout": {"type": ["object", "null"], "description": "Position and size in the 12-column grid.", "properties": {
+            "x": {"type": ["integer", "null"], "description": "Column of the left edge."},
+            "y": {"type": ["integer", "null"], "description": "Row of the top edge."},
+            "w": {"type": ["integer", "null"], "description": "Width in grid columns."},
+            "h": {"type": ["integer", "null"], "description": "Height in grid rows."}}},
+          "children": {"type": ["array", "null"], "description": "For a group widget, the widgets inside it.", "items": {"type": "object"}}}}|]
       )
     ,
       ( "get_event_context"
