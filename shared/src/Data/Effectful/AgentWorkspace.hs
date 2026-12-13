@@ -1534,7 +1534,7 @@ lookupWorkspace options operation request = do
           ensure $ measured == FileFingerprint archived.sha256 archived.bytes
           writeFileLBS (temporary </> "manifest.json") $ AE.encode (archived :: Manifest){assetDir = image.assetDir}
           Posix.setFileMode (temporary </> "manifest.json") 0o600
-          restored <- maybe invalid pure =<< loadWorkspace target image temporary (rpc . InspectCheckpoint)
+          restored <- maybe (invalidBecause "the downloaded checkpoint does not load") pure =<< loadWorkspace target image temporary (rpc . InspectCheckpoint)
           traverse_ sync [disk, temporary </> "manifest.json", temporary]
           locked $ loadWorkspace target image destination (rpc . InspectCheckpoint) >>= \case
             Just published -> pure published
@@ -1774,7 +1774,7 @@ connectStorage remote = do
 
 
 storage :: Minio.MinioConn -> Minio.Minio a -> IO a
-storage connection action = either (const invalid) pure =<< Minio.runMinioWith connection action
+storage connection action = either (invalidBecause . ("object storage: " <>) . show) pure =<< Minio.runMinioWith connection action
 
 
 -- | Freeze a live disk independently of the pristine verifier baseline.
@@ -1884,8 +1884,18 @@ invalid :: IO a
 invalid = throwIO $ userError "Invalid prepared workspace"
 
 
+-- | 'invalid' with its cause: a restore miss read "Invalid prepared workspace" whether the object was never
+-- archived (NoSuchKey) or the download broke, so the 19 real failures among 816 misses were undiagnosable.
+--
+-- >>> import Control.Exception (try, SomeException, displayException)
+-- >>> either (displayException @SomeException) show <$> try (decode @Int "\"x\"")
+-- "user error (Invalid prepared workspace: Error in $: parsing Int failed, expected Number, but encountered String)"
+invalidBecause :: Text -> IO a
+invalidBecause cause = throwIO $ userError $ toString $ "Invalid prepared workspace: " <> cause
+
+
 decode :: AE.FromJSON a => ByteString -> IO a
-decode = either (const invalid) pure . AE.eitherDecodeStrict
+decode = either (invalidBecause . toText) pure . AE.eitherDecodeStrict
 
 
 sync :: FilePath -> IO ()
@@ -2025,7 +2035,7 @@ withSandboxRelease pool bridge released action = withSlot pool do
             bytes <-
               (LBS.hPut (getStdin process) (AE.encode command <> "\n") >> hFlush (getStdin process) >> restoreCall receive)
                 `Exception.onException` pending
-            (validate bytes >> either (const invalid) (either (fail . toString) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
+            (validate bytes >> either (invalidBecause . ("sandbox reply: " <>) . toText) (either (fail . toString) pure) (AE.eitherDecodeStrict @(Either Text value) bytes)) `Exception.finally` ready
       result <- Exception.try @SomeException $ restore $ action rpc
       closed <- Exception.try @SomeException $ restore $ Timeout.timeout (2 * 1000000) do
         rpc $ Close ()
