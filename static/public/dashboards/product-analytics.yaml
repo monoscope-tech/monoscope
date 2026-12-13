@@ -7,7 +7,8 @@ refresh_interval: 300s
 
 # A person is a value of attributes.user.id, which ingest fills from user.email when a span sets only
 # that. Rows with neither are left out of person counts. Funnels and flows follow browser page
-# views (name == "pageview"), counting a person by user.id, else session.id, through TimeFusion's
+# views (name == "pageview") by route (the path with id segments collapsed, set at ingest), counting a
+# person by user.id, else session.id, through TimeFusion's
 # window_funnel / path_edges aggregates (Pkg.Parser.analysisSQL).
 
 variables:
@@ -17,8 +18,8 @@ variables:
     sql: &pages
       source: timefusion
       statement: |
-        SELECT attributes___url___path FROM otel_logs_and_spans
-        WHERE project_id='{{project_id}}' AND name = 'pageview' AND attributes___url___path IS NOT NULL {{time_filter}}
+        SELECT attributes___http___route FROM otel_logs_and_spans
+        WHERE project_id='{{project_id}}' AND name = 'pageview' AND attributes___http___route IS NOT NULL {{time_filter}}
         GROUP BY 1 ORDER BY count(*) DESC LIMIT 50
     multi: false
   - key: step2
@@ -36,11 +37,11 @@ variables:
     type: query
     sql:
       source: timefusion
-      # The id is the value; the label (name · tenant · email) is what the picker shows and searches.
+      # The id is the value; the label (name · email) is what the picker shows and searches. Tenant is
+      # left to the People table: reading it from the attributes blob made this, run on every render, 4x slower.
       statement: |
         SELECT attributes___user___id,
-               concat_ws(' · ', COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id),
-                         max(variant_to_json(attributes)->'tenant'->>'name'), max(attributes___user___email))
+               concat_ws(' · ', COALESCE(max(attributes___user___full_name), max(attributes___user___name), attributes___user___id), max(attributes___user___email))
         FROM otel_logs_and_spans
         WHERE project_id='{{project_id}}' AND attributes___user___id IS NOT NULL {{time_filter}}
         GROUP BY attributes___user___id ORDER BY max(timestamp) DESC LIMIT 200
@@ -86,7 +87,7 @@ tabs:
 
       - type: top_list
         title: Top pages by users
-        query: name == "pageview" and isnotempty(attributes.url.path) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.url.path | sort by users desc
+        query: name == "pageview" and isnotempty(attributes.http.route) and isnotempty(attributes.user.id) | summarize users = dcount(attributes.user.id) by attributes.http.route | sort by users desc
         unit: users
         layout: { w: 5, h: 5 }
 
@@ -99,7 +100,7 @@ tabs:
       - type: sankey
         title: User flows
         description: The pages people move through from their first page view, and where they leave. Click a page to build a funnel from it.
-        query: name == "pageview" | paths node attributes.url.path depth 4 top 6
+        query: name == "pageview" | paths node attributes.http.route depth 4 top 6
         layout: { w: 6, h: 6 }
         # Also where a node's "Funnel from here" goes.
         cta:
@@ -133,13 +134,13 @@ tabs:
       - type: funnel
         title: Funnel
         description: Each bar is the share of people from step 1 who reached it within a day, by user.id or else session.id. Click a step to see where people went next.
-        query: name == "pageview" | funnel within 1d steps (attributes.url.path == "{{var-step1}}", attributes.url.path == "{{var-step2}}", attributes.url.path == "{{var-step3}}")
+        query: name == "pageview" | funnel within 1d steps (attributes.http.route == "{{var-step1}}", attributes.http.route == "{{var-step2}}", attributes.http.route == "{{var-step3}}")
         layout: { w: 12, h: 6 }
 
       - type: sankey
         title: After step 1
         description: Where people went from step 1, to help pick the next steps.
-        query: name == "pageview" | paths node attributes.url.path from (attributes.url.path == "{{var-step1}}") depth 3 top 6
+        query: name == "pageview" | paths node attributes.http.route from (attributes.http.route == "{{var-step1}}") depth 3 top 6
         layout: { w: 12, h: 6 }
 
   - name: People
