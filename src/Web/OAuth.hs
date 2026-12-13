@@ -47,6 +47,7 @@ import Servant (Header, Headers, NoContent (..), addHeader)
 import Servant.Server (ServerError (..), err302, err400, err401)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
+import Utils (faSprite_)
 import Web.Auth (isAppUrl, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
@@ -257,27 +258,37 @@ data Consent
 
 instance ToHtml Consent where
   toHtmlRaw = toHtml
-  toHtml consent = plainPage_ "Connect an MCP client" do
-    h1_ [style_ "font-size:1.5rem"] "Connect to Monoscope"
-    case consent of
-      Unanswerable UnknownClient -> p_ [style_ "color:#b91c1c"] "This MCP client is not registered with Monoscope. Remove the connector, add it again and retry."
-      Unanswerable RedirectMismatch -> p_ [style_ "color:#b91c1c"] "The redirect address does not match the client's registration."
-      SignInFirst -> p_ "Sign in to Monoscope to connect an MCP client."
-      NoProject -> p_ do "Create a project first, then connect again. " >> a_ [href_ "/p/new"] "Create a project"
-      Ask{..} -> do
-        p_ [style_ "font-size:1.15rem"] $ toHtml clientName <> " wants to use Monoscope as " <> toHtml email <> "."
-        p_ [style_ "color:#4b5563"] "It can search telemetry and read issues, monitors and dashboards in the project you pick, and make the changes your role there allows."
-        form_ [method_ "POST", action_ "/oauth/authorize", style_ "text-align:left;margin:20px 0"] do
-          forM_ (Form.toListStable $ toForm request) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
-          fieldset_ [style_ "border:1px solid #e5e7eb;border-radius:8px;padding:8px 16px"] do
-            legend_ "Project"
-            forM_ (zip [0 :: Int ..] projects) \(i, pr) -> label_ [style_ "display:block;margin:6px 0"] do
-              input_ $ [type_ "radio", name_ "project_id", value_ pr.id.toText, required_ ""] <> [checked_ | i == 0]
-              " " >> toHtml pr.title
-          p_ [style_ "color:#b45309"] $ "You will be sent back to " <> toHtml redirectHost <> ". Allow only if you started this connection."
-          div_ [style_ "display:flex;gap:12px;justify-content:center"] do
-            button_ [type_ "submit", name_ "decision", value_ "deny", style_ "padding:12px 28px;font-size:1rem;cursor:pointer;background:white;border:1px solid #d1d5db;border-radius:6px"] "Deny"
-            button_ [type_ "submit", name_ "decision", value_ "allow", style_ "padding:12px 28px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Allow"
+  toHtml consent = plainPage_ "Connect an MCP client" case consent of
+    Unanswerable UnknownClient -> refusal "This MCP client is not registered with Monoscope. Remove the connector, add it again and retry."
+    Unanswerable RedirectMismatch -> refusal "The redirect address does not match the client's registration."
+    SignInFirst -> refusal "Sign in to Monoscope to connect an MCP client."
+    NoProject -> do
+      heading "Connect to Monoscope"
+      p_ [class_ "mt-2 text-sm text-textWeak"] "Create a project first, then connect again."
+      a_ [href_ "/p/new", class_ "btn btn-primary mt-6 w-full"] "Create a project"
+    Ask{..} -> do
+      heading $ "Connect " <> clientName <> " to Monoscope"
+      p_ [class_ "mt-2 text-sm text-textWeak"] $ "Signed in as " >> span_ [class_ "font-medium text-textStrong"] (toHtml email)
+      p_ [class_ "mt-4 text-sm text-textWeak text-pretty"] "It can search telemetry and read issues, monitors and dashboards in the project you pick, and make the changes your role there allows."
+      form_ [method_ "POST", action_ "/oauth/authorize", class_ "mt-6"] do
+        forM_ (Form.toListStable $ toForm request) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
+        fieldset_ do
+          legend_ [class_ "mb-2 text-sm font-medium text-textStrong"] "Project"
+          div_ [class_ "max-h-72 divide-y divide-strokeWeak overflow-y-auto rounded-xl ring-1 ring-strokeWeak"] do
+            forM_ (zip [0 :: Int ..] projects) \(i, pr) -> label_ [class_ "flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-fillHover has-[:checked]:bg-fillSelected"] do
+              input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ pr.id.toText, required_ ""] <> [checked_ | i == 0]
+              span_ [class_ "truncate text-sm"] $ toHtml pr.title
+        div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
+          faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
+          span_ $ "You will be sent back to " <> toHtml redirectHost <> ". Allow only if you started this connection."
+        div_ [class_ "mt-6 grid grid-cols-2 gap-3"] do
+          button_ [type_ "submit", name_ "decision", value_ "deny", class_ "btn btn-ghost ring-1 ring-strokeWeak"] "Deny"
+          button_ [type_ "submit", name_ "decision", value_ "allow", class_ "btn btn-primary"] "Allow"
+    where
+      heading :: Monad m => Text -> HtmlT m ()
+      heading = h1_ [class_ "text-xl font-semibold text-textStrong text-balance"] . toHtml
+      refusal :: Monad m => Text -> HtmlT m ()
+      refusal message = heading "Connect to Monoscope" >> p_ [class_ "mt-2 text-sm text-textError"] (toHtml message)
 
 
 -- | The consent page. Framing is refused, so another site cannot overlay the Allow button.
