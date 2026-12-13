@@ -129,6 +129,7 @@ module Models.Projects.Projects (
   UsageChunk (..),
   splitUsageIntoChunks,
   pendingUsageSubmissions,
+  lastRejections,
   recordUsageWindow,
   UsageTotals (..),
   -- Metered billing dimensions
@@ -1445,6 +1446,14 @@ pendingUsageSubmissions pid =
       ORDER BY status = 'failed', created_at ASC
       LIMIT 50
     |]
+
+
+-- | Each meter's newest rejected chunk's window end: about when the provider last refused it.
+lastRejections :: DB es => ProjectId -> Eff es [(MeterKind, UTCTime)]
+lastRejections pid =
+  EHasql.interp
+    [HI.sql| SELECT meter_kind, max(window_end) FROM projects.usage_report_submissions
+             WHERE project_id = #{pid} AND status = 'rejected' GROUP BY meter_kind |]
 
 
 -- | Per-window usage totals: row counts split between events (logs+spans) and
