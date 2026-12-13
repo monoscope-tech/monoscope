@@ -519,20 +519,12 @@ retryTransientLoop budgetMicros msg key label act = do
           Left e -> do
             elapsed <- subtract start <$> monotonicMicros
             let delayMicros = transientBackoffMicros attempt
-            if isTransientException e && elapsed + delayMicros <= budgetMicros
-              then do
-                Log.logAttention msg
-                  $ AE.object
-                    [ AEK.fromText key AE..= label
-                    , "attempt" AE..= attempt
-                    , "elapsed_us" AE..= elapsed
-                    , "budget_us" AE..= budgetMicros
-                    , "backoff_us" AE..= delayMicros
-                    , "error" AE..= show @Text e
-                    ]
-                sleepMicros delayMicros
-                go (attempt + 1)
-              else pure (Left e)
+                context = AE.object [AEK.fromText key AE..= label, "attempt" AE..= attempt, "elapsed_us" AE..= elapsed, "budget_us" AE..= budgetMicros, "backoff_us" AE..= delayMicros, "error" AE..= show @Text e]
+            -- A retry is expected while TimeFusion or a pooler restarts; only an error that outlasts the budget needs a person.
+            if
+              | not (isTransientException e) -> pure (Left e)
+              | elapsed + delayMicros <= budgetMicros -> Log.logWarn msg context >> sleepMicros delayMicros >> go (attempt + 1)
+              | otherwise -> Left e <$ Log.logAttention "Transient database error outlasted its retry budget" context
   go 1
 
 
