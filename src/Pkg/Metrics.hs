@@ -50,6 +50,8 @@ module Pkg.Metrics (
   apiKeyMissNotCached,
   apiKeysOverRequestLimit,
   apiKeyInvalidationListenerFailed,
+  mcpOAuthGrants,
+  mcpRelayCalls,
   drainFlushesCompleted,
   drainSpansFlushed,
   drainPatternsPersisted,
@@ -424,6 +426,18 @@ apiKeyMissNotCached = mkCounter "monoscope.api_key.cache.miss_not_cached" Nothin
 apiKeysOverRequestLimit :: Counter Int64
 apiKeysOverRequestLimit = mkCounter "monoscope.ingest.api_keys.over_request_limit" Nothing
 {-# NOINLINE apiKeysOverRequestLimit #-}
+
+
+-- | MCP OAuth grants members allowed, by @kind@: @project@ (a cloud project) or @relay@ (a self-hosted instance).
+mcpOAuthGrants :: Counter Int64
+mcpOAuthGrants = mkCounter "monoscope.mcp.oauth.grants" Nothing
+{-# NOINLINE mcpOAuthGrants #-}
+
+
+-- | MCP calls relayed to a self-hosted instance, by @outcome@: @relayed@, @unreachable@, @key_refused@ or @unsealable@.
+mcpRelayCalls :: Counter Int64
+mcpRelayCalls = mkCounter "monoscope.mcp.relay.calls" Nothing
+{-# NOINLINE mcpRelayCalls #-}
 
 
 -- | The API key invalidation listener lost its connection; until it reconnects, other

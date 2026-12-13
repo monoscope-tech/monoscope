@@ -71,6 +71,7 @@ import System.Timeout (timeout)
 import System.Tracing (NotInstrumented, inRootSpan, withSpan_)
 import System.Types (ATBackgroundCtx, effToServantHandler, runBackground)
 import Web.Auth qualified as Auth
+import Web.OAuth qualified as OAuth
 import Web.Routes qualified as Routes
 
 
@@ -667,6 +668,7 @@ mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Applicati
 mkServer logger env tp =
   privateByDefault
     . agentChangesRefused
+    . OAuth.mcpRelay env
     $ genericServeTWithContext
       (effToServantHandler env logger tp)
       -- OTLP/HTTP handlers injected here: Routes can't import OtlpServer
