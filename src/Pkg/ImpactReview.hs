@@ -3,6 +3,7 @@
 module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery) where
 
 import BackgroundJobs.Types qualified as Jobs
+import Control.Lens ((%~))
 import Control.Monad.Trans.Except (mapExceptT, throwE)
 import Data.Aeson qualified as AE
 import Data.Aeson.Types qualified as AET
@@ -24,6 +25,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as LLM
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.Wreq qualified as HTTP
+import Data.Generics.Product.Fields (field)
 import Data.List (partition)
 import Data.List.Extra (nubOrd)
 import Data.List.NonEmpty qualified as NE
@@ -631,13 +633,38 @@ enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.O
 -- a benchmark, demo, story or test-harness page, a stub server, or sessions the setup invented rather than
 -- created through the app. A decision model reads the script; when the answers do not settle it, the setup is kept.
 approveSetup :: (DB es, LLM.LLM :> es, Log.Log :> es, Reader AuthContext :> es, Time.Time :> es) => Reviews.ReviewRun -> Text -> Eff es (Maybe Text)
-approveSetup run setup
-  -- A warm workspace is never guaranteed (evicted, rebuilt for a new guest): Talstack's `cabal build --offline` found
-  -- no checkout of a git dependency and blocked every proof (2026-12-12). The guest reaches registries and GitHub.
-  | "--offline" `T.isInfixOf` setup = pure $ Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
-  | otherwise = do
-      config <- (.config) <$> ask @AuthContext
-      Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
+approveSetup run setup = case setupDefect setup of
+  Just defect -> pure $ Just defect
+  Nothing -> do
+    config <- (.config) <$> ask @AuthContext
+    Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
+
+
+-- | What breaks a setup whatever the app, both found in Talstack's on 2026-12-12: a warm workspace is never
+-- guaranteed, so @--offline@ misses a git dependency; and stub variables must be exported and outlive the app's
+-- env file, whose empty placeholders otherwise send logins to a relative 404.
+--
+-- >>> setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\n./app"
+-- Nothing
+-- >>> setupDefect "set -a; . .env; set +a\nset -a; eval \"$(proof-stub workos)\"; set +a\n. .venv/bin/activate\n./app"
+-- Nothing
+-- >>> isJust $ setupDefect "cabal build --offline"
+-- True
+-- >>> isJust $ setupDefect "eval \"$(proof-stub workos)\"\n./app"
+-- True
+-- >>> isJust $ setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\nset -a\n. /tmp/proof/env\nset +a\n./app"
+-- True
+setupDefect :: Text -> Maybe Text
+setupDefect setup
+  | "--offline" `T.isInfixOf` setup = Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
+  | T.null stub = Nothing
+  | lastAt "set -a" <= lastAt "set +a" = Just "It evals proof-stub outside set -a, so the app never sees the stub's variables; use `set -a; eval \"$(proof-stub …)\"; set +a`."
+  | any sourced (drop 1 $ T.lines stub) = Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
+  | otherwise = Nothing
+  where
+    (before, stub) = T.breakOn "proof-stub" setup
+    lastAt marker = T.length $ fst $ T.breakOnEnd marker before
+    sourced line = any (`T.isPrefixOf` T.stripStart line) [". ", "source "] && not ("activate" `T.isInfixOf` line)
 
 
 -- | The learned proof setup, mirrored to the project wiki so people and agents can read and correct it.
@@ -953,7 +980,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           Just setup
                             | browserReady
                             , not forked
-                            , maybe True (\r -> r.stage < 4 || r.setup /= setup) learned ->
+                            , maybe True (\r -> r.stage < 4 || r.setup /= setup) learned || isJust (setupDefect setup) ->
                                 approveSetup run setup >>= maybe keep \reason ->
                                   Left ("Monoscope's setup check rejected this setup. " <> reason <> " Record it again once it starts the repository's own app with logins it created.") <$ Reviews.recordSetupFailure lease setup reason
                           _ -> keep
@@ -999,7 +1026,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
             fmap join $ (if forked then pure Nothing else Reviews.proofRecipe run) >>= traverse \stored -> do
               changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) stored.revision pr.base.revision
               whenLeft_ changed $ Log.logAttention "Saved proof setup could not be compared" . (run.id,)
-              pure $ stored <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
+              pure $ (stored & field @"failure" %~ (setupDefect stored.setup <|>)) <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
           -- A push re-proves what the last review of this PR proved, with the scripts that worked.
           prior <-
             (if Reviews.setupOnly run then pure Nothing else Reviews.priorReview run) >>= traverse \earlier -> do
