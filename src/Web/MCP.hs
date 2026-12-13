@@ -140,7 +140,9 @@ agentExclusions = one ("submit_rrweb_event", "Browser session telemetry ingestio
 -- always wins on a name collision (none expected today, but cheap to enforce).
 allTools :: OpenApi -> (Projects.ProjectId -> Maybe Text -> Text -> ATBaseCtx (Either Text AE.Value)) -> Map Text (Tool Dispatch)
 allTools spec nlSearch =
-  Map.fromList [(tool.name, fmap (\op -> uncurry ViaComposite (compositeRoute op) (interpretComposite op)) tool) | tool <- Catalog.compositeTools] <> mkToolsFromOpenApi
+  Map.map (\t -> t{inputSchema = enforcedFormats t.inputSchema})
+    $ Map.fromList [(tool.name, fmap (\op -> uncurry ViaComposite (compositeRoute op) (interpretComposite op)) tool) | tool <- Catalog.compositeTools]
+    <> mkToolsFromOpenApi
   where
     -- The LLM tools spend the project's metered AI allowance, so they are writes, refused
     -- to the demo, viewers and read-only keys as any POST but a query is.
@@ -236,7 +238,7 @@ openApiTool spec p m op =
   Tool
     { name = maybe derivedName (.name) operation
     , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
-    , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc . over _Object (KM.insertWith (\_ old -> old) "type" "object")) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
+    , inputSchema = withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc . over _Object (KM.insertWith (\_ old -> old) "type" "object")) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
     , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq, outputSchema = documentedOutput}
     }
@@ -252,19 +254,6 @@ openApiTool spec p m op =
     -- Body fields come from derived schemas, which carry no per-field prose.
     documentFields defName = transform $ over (key "properties" . _Object) $ KM.mapWithKey \field ->
       over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
-    -- OpenAPI's int64/double are not JSON Schema formats, and its time pattern is spelled date-time there.
-    -- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
-    -- A documented default or range becomes schema, leaving the description to say what the value means.
-    enforcedFormats = transform $ over _Object \o ->
-      boundsFromDescription
-        $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
-        $ case KM.lookup "format" o >>= preview _String of
-          Just "yyyy-mm-ddThh:MM:ssZ" -> KM.insert "format" "date-time" o
-          Just f | f `elem` ["int64", "int32", "double", "float"] -> KM.delete "format" o
-          _ -> o
-    boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
-      (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
-      _ -> o
     operation = Map.lookup (m, p) apiOperations
     params = mapMaybe (preview OA._Inline) (op ^. OA.parameters)
     namesIn loc = [q ^. OA.name | q <- params, q ^. OA.in_ == loc]
@@ -361,7 +350,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("email", "Email of the person to add. An unknown email creates a user who can sign in with it. Give this or user_id.")
         , ("user_id", "Id of an existing user, from list_members of another project or a prior add_member. Give this or email.")
         , ("permission", "Role to grant: view (read only), edit (change monitors, dashboards, issues) or admin (also manage members, teams, keys and the project). Defaults to view.")
-        , ("MemberPatch.permission", "New role for the member: view, edit or admin.")
+        , ("MemberPatch.permission", "The member's new role; edit allows changing monitors, issues and dashboards, admin also manages members and keys.")
         , ("title", "Name shown in listings.")
         , ("MonitorAlertConfig.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
         , ("MonitorPatch.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
@@ -817,6 +806,23 @@ serve reg host pid env = do
                , "inputSchema" AE..= t.inputSchema
                , "annotations" AE..= AE.object ["title" AE..= toolTitle t.name, "readOnlyHint" AE..= readOnly, "destructiveHint" AE..= destructive, "idempotentHint" AE..= (readOnly || overwrites || method == H.methodDelete), "openWorldHint" AE..= openWorld]
                ]
+
+
+-- OpenAPI's int64/double are not JSON Schema formats, and its time pattern is spelled date-time there.
+-- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
+-- A documented default or range becomes schema, leaving the description to say what the value means.
+enforcedFormats :: AE.Value -> AE.Value
+enforcedFormats = transform $ over _Object \o ->
+  boundsFromDescription
+    $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
+    $ case KM.lookup "format" o >>= preview _String of
+      Just "yyyy-mm-ddThh:MM:ssZ" -> KM.insert "format" "date-time" o
+      Just f | f `elem` ["int64", "int32", "double", "float"] -> KM.delete "format" o
+      _ -> o
+  where
+    boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
+      (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
+      _ -> o
 
 
 -- | Output schemas for tools whose results are dynamic JSON rather than a typed response. Like the
