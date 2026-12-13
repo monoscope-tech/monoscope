@@ -223,6 +223,7 @@ data Routes mode = Routes
   , oauthRevoke :: mode :- "oauth" :> "revoke" :> ReqBody '[FormUrlEncoded] Form :> Post '[JSON] NoContent
   , aiCatalog :: mode :- ".well-known" :> "ai-catalog.json" :> Header "Host" Text :> Get '[JSON] AE.Value
   , openaiAppsChallenge :: mode :- ".well-known" :> "openai-apps-challenge" :> Get '[PlainText] Text
+  , museChallenge :: mode :- ".well-known" :> "muse-challenge" :> Capture "token" Text :> Get '[PlainText] Text
   , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
@@ -309,6 +310,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , aiCatalog = \host -> Reader.asks @AuthContext \ctx -> MCP.aiCatalog ctx.config host
         , -- Domain-verification token from OpenAI's plugin portal (public; it proves we control api.monoscope.tech)
           openaiAppsChallenge = pure "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
+        , -- Host-verification file from Muse's connector platform (public; challenge expires 2026-12-20)
+          museChallenge = \t -> if t == "d5d2752de0479f8906bea448083c3dc0bd5f7c7cf510e116879a8fa86663dfe8" then pure ("muse-challenge=" <> t) else Error.throwError err404
         , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
