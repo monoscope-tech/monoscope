@@ -124,8 +124,8 @@ spec = around withTestResources do
     -- (a schema search_path routes otel_logs_and_spans to) still verifies a project with none.
     tfOnly <- createTestProject tr "tf-only"
     db <- dbOne @_ @Text tr [sql|CREATE SCHEMA tf_only; CREATE TABLE tf_only.otel_logs_and_spans (project_id text, context___span_id text, timestamp timestamptz); INSERT INTO tf_only.otel_logs_and_spans VALUES (?, 'span-1', ?); SELECT current_database()|] (tfOnly.toText, eventTime)
-    host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
-    bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=tf_only'") OHasql.release \tfPool -> do
+    connInfo <- testConnInfo
+    bracket (mkHasqlPool 1 $ PGS.postgreSQLConnectionString (connInfo $ toString db) <> " options='-c search_path=tf_only'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
       Right tfVerified <- call tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}} $ Onboarding.checkIntegrationGet tfOnly (Just "Javascript")
       goldenHtml "onboarding-integration-verified" tfVerified

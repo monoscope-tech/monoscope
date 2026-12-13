@@ -338,8 +338,8 @@ spec = around withTestResources do
         [sql|CREATE SCHEMA audit_tf; CREATE TABLE audit_tf.otel_logs_and_spans (project_id text, timestamp timestamptz, message_size_bytes bigint); CREATE TABLE audit_tf.otel_metrics (LIKE audit_tf.otel_logs_and_spans);
                                  INSERT INTO audit_tf.otel_logs_and_spans SELECT ?, ? FROM generate_series(1, 1000); SELECT current_database()|]
         (pid.toText, addUTCTime (-3600) frozenTime)
-    host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
-    bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
+    connInfo <- testConnInfo
+    bracket (mkHasqlPool 1 $ PGS.postgreSQLConnectionString (connInfo $ toString db) <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
           tfOnly = tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}}
       opsMessages tfOnly BackgroundJobs.UsageAuditReport >>= (`shouldNotSatisfy` any (T.isInfixOf "audit-tf-only"))
