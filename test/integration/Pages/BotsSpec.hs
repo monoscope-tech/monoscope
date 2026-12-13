@@ -1933,12 +1933,12 @@ spec = around withTestResources do
 
   describe "Agent capabilities" do
     -- Dec 2026: a weekly "Monitoring gaps" run queried only its last hour, because run_query took no window.
-    it "agentQueries_takeASinceWindowCappedAtSevenDays" \tr -> do
+    it "agentQueries_takeASinceWindowOfAtMostSevenDays" \tr -> do
       apiKey <- createTestAPIKey tr testPid "since-window"
       for_ ([(3, "since-window-3d"), (10, "since-window-10d")] :: [(NominalDiffTime, Text)]) \(days, body) -> ingestLog tr apiKey body (addUTCTime (-days * 86400) frozenTime)
       let count since = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (AI.defaultAgenticConfig testPid) $ toolCall "count_query" $ ("query", AE.String "body has \"since-window\"") : map (("since",) . AE.String) (maybeToList since))
       traverse count ([Nothing, Just "7D", Just "30D", Just "soon"] :: [Maybe Text])
-        >>= (`shouldSatisfy` \case [hour, week, capped, bad] -> "matches 0" `T.isInfixOf` hour && all ("matches 1" `T.isInfixOf`) [week, capped] && "since" `T.isInfixOf` bad; _ -> False)
+        >>= (`shouldSatisfy` \case [hour, week, tooLong, bad] -> "matches 0" `T.isInfixOf` hour && "matches 1" `T.isInfixOf` week && "at most 7D" `T.isInfixOf` tooLong && "not a duration" `T.isInfixOf` bad; _ -> False)
     it "demoAgentAndBotReads_takeTheDemoSlot" \tr -> do
       none <- newQSem 0
       let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}

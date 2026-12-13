@@ -2021,12 +2021,16 @@ executeToolAt cursor config tc = do
           Left parseErr -> pure $ noRaw ("Error: Query parse failed - " <> show parseErr)
           Right queryAST -> do
             now <- Time.currentTime
-            -- An explicit window ending now, capped at 7 days, overrides the run's (usually the last hour).
-            case traverse (\s -> maybeToRight s $ parseSince now s) (getTextArg "since" args) of
+            -- An explicit window ends at the run's window end (or now) and stays inside a configured window;
+            -- without one it may reach back at most 7 days. Without since, the run's window (usually the last hour).
+            let (configFrom, configTo) = config.timeRange
+                anchor = fromMaybe now configTo
+            case traverse (\s -> maybeToRight s $ parseSince anchor s) (getTextArg "since" args) of
               Left s -> pure $ failed ("since '" <> s <> "' is not a duration like 30M, 6H or 7D")
+              Right (Just (from, _, _)) | isNothing configFrom, from < addUTCTime (-(7 * 86400)) anchor -> pure $ failed "since must be at most 7D"
               Right since -> do
                 let timeRange = case (since, config.timeRange) of
-                      (Just (from, to, _), _) -> (Just $ max from (addUTCTime (-(7 * 86400)) now), Just to)
+                      (Just (from, to, _), _) -> (Just $ maybe from (max from) configFrom, Just to)
                       (Nothing, (Nothing, Nothing)) -> (Just $ addUTCTime (-3600) now, Just now)
                       (Nothing, configured) -> configured
                 either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> Config.withDemoSlotEff config.projectId (selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing)
