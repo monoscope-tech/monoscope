@@ -3635,6 +3635,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just dying) "true"]
     (Media.setupReach (decodeUtf8 out) >>= (.failure)) `shouldSatisfy` any ("POSTMARKAPP_API_TOKEN" `T.isInfixOf`)
 
+  -- PR #1300's review, 2026-12-13: the setup started Postgres on a free port, but the command ran in a new shell
+  -- without the setup's exports, so its integration test dialled 5432.
+  it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do
+    writeFileText (bin </> "asciinema") "#!/bin/sh\nwhile [ \"$1\" != --command ]; do shift; done\nsh -c \"$2\"\n"
+    void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
+    let exporting = "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just exporting) "case $PATH in /opt/toolchain/bin:*) exit $((DB_PORT % 256));; esac"]
+    decodeUtf8 out `shouldSatisfy` T.isInfixOf "monoscope-proof-failed: exit 18"
+
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,
   -- would allocate gigabytes.
