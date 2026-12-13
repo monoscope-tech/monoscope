@@ -1,4 +1,4 @@
-module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit, clientDisconnects) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
@@ -32,7 +32,8 @@ import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
-import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Handler.Warp (InvalidRequest (ConnectionClosedByPeer), defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Internal (ResponseReceived (..))
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
@@ -379,6 +380,16 @@ optionsMiddleware app req respond =
     else app req respond
 
 
+-- | A client that leaves mid-response (navigation, a closed stream) ends its request; that is not a
+-- server failure, so it must not reach the tracing middleware as one. Only Warp's synchronous
+-- ConnectionClosedByPeer is absorbed; asynchronous exceptions still propagate.
+clientDisconnects :: Middleware
+clientDisconnects app req respond =
+  app req respond `Safe.catch` \case
+    ConnectionClosedByPeer -> pure ResponseReceived
+    other -> Safe.throwIO other
+
+
 runServer :: IOE :> es => LogBase.Logger -> AuthContext -> TracerProvider -> Eff es ()
 runServer appLogger env tp = do
   loggingMiddleware <- Logging.runLog (show env.config.environment) appLogger env.config.logLevel WaiLog.mkLogMiddleware
@@ -428,6 +439,7 @@ runServer appLogger env tp = do
           . heartbeatMiddleware
           . gzip compressionSettings
           . otelWaiMw
+          . clientDisconnects
           -- Behind the proxy the span's peer is the proxy; ingest reads the client from these ('deriveClientAddress').
           . (\app req respond -> traverse_ (\sp -> addAttributes sp $ HM.fromList [("http.request.header." <> decodeUtf8 (CI.foldedCase k), OA.toAttribute ([decodeUtf8 v] :: [Text])) | (k, v) <- requestHeaders req, k `elem` ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"]]) (Context.lookupSpan =<< requestContext req) >> app req respond)
           -- . loggingMiddleware

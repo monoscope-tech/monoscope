@@ -54,11 +54,11 @@ import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFina
 import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
 import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
+import Network.GRPC.Common.Protobuf (Proto (..))
 import Network.HTTP.Types (status200, statusCode)
+import Network.Socket qualified as NS
 import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
 import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
-import Network.GRPC.Common.Protobuf (Proto (..))
-import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import OpenTelemetry.Trace (SpanKind (Consumer))
 import OpenTelemetry.Trace.Core (SpanHot (hotName))
@@ -335,7 +335,7 @@ spec = do
               %~ (\resources -> resources <> map (PLF.resource .~ uncredentialed) resources)
           siblingTraces =
             createOtelSpanAtTime key "abc124" "def457" Nothing "GET /resource-only" frozenTime
-            & TSF.resourceSpans
+              & TSF.resourceSpans
               . traverse
               . PTF.resource
               .~ mkResource key [mkAttr "service.name" siblingService]
@@ -590,7 +590,13 @@ spec = do
               ]
               (mkResource key [])
               frozenTime
-            & TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse . PTF.endTimeUnixNano
+              & TSF.resourceSpans
+              . traverse
+              . PTF.scopeSpans
+              . traverse
+              . PTF.spans
+              . traverse
+              . PTF.endTimeUnixNano
               .~ toNanos (addUTCTime (-1) frozenTime)
       ingestSpanReq tr req
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
@@ -816,8 +822,12 @@ spec = do
       let apiKeyOf = T.justifyLeft 48 '0'
       for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
-      let legacy pid = dbExec tr [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
-                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |] (Only pid)
+      let legacy pid =
+            dbExec
+              tr
+              [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
+                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |]
+              (Only pid)
       legacy a
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
@@ -887,14 +897,23 @@ spec = do
       -- reset — an EMPTY SQLSTATE, as pgdog / datafusion-postgres send when resetting a backend
       -- mid-statement — instead of dead-lettering a batch the write path would accept. A real
       -- SQLSTATE stays poison: fail fast → DLQ.
-      let retryRead sqlState = do
+      let retryReadWithin budget t sqlState = do
             counter <- newIORef (0 :: Int)
-            res <- try @_ @SomeException $ runTestBg frozenTime tr $ Hasql.retryTransientEff 2_000_000 "read-gate" do
+            res <- try @_ @SomeException $ runTestBg frozenTime t $ Hasql.retryTransientEff budget "read-gate" do
               n <- atomicModifyIORef' counter \c -> (c + 1, c + 1)
               maybe (pure n) (throwIO . serverError) (sqlState n)
             (rightToMaybe res,) <$> readIORef counter
+          retryRead = retryReadWithin 2_000_000 tr
       retryRead (\n -> "" <$ guard (n < 3)) `shouldReturn` (Just 3, 3)
       retryRead (const $ Just "23505") `shouldReturn` (Nothing, 1)
+      -- Dec 2026: each TimeFusion restart logged hundreds of ERROR lines for retries that then succeeded.
+      -- A retry is a warning; only a budget the error outlasts needs a person.
+      let retriesIn = logsNamed "retryTransientEff: transient read error, retrying"
+          gaveUp = logsNamed "Transient database error outlasted its retry budget"
+      (_, recovered) <- withCapturedLogs tr \logged -> retryReadWithin 2_000_000 logged (\n -> "" <$ guard (n < 3))
+      (map (elem "warn" . (.lmDomain)) (retriesIn recovered), gaveUp recovered) `shouldBe` ([True, True], [])
+      (_, exhausted) <- withCapturedLogs tr \logged -> retryReadWithin 300_000 logged (const $ Just "")
+      map (elem "warn" . (.lmDomain)) (gaveUp exhausted) `shouldBe` [False]
       -- TimeFusion's PGWire answers an INSERT with TuplesOk; retryHasqlWrite swallows that into
       -- a 0-row success without reading back. That fabricated success made the 2026-06-12 loss
       -- silent; the under-persist cross-check below is what catches it now.
@@ -1193,13 +1212,16 @@ spec = do
       let messages = [("source-ack", "poison bytes")]
           poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
           unavailable = K.KafkaBadSpecification "delivery unavailable"
-          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
-            $ runErrorNoCallStack @K.KafkaError
-            $ runMockProducer broker
-            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
-                FlushProducer | failFlush -> throwError unavailable
-                other -> passthrough handlerEnv other)
-            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          settle failFlush attrs outcome =
+            runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+              $ runErrorNoCallStack @K.KafkaError
+              $ runMockProducer broker
+              $ interpose @KafkaProducer
+                ( \handlerEnv operation -> case operation of
+                    FlushProducer | failFlush -> throwError unavailable
+                    other -> passthrough handlerEnv other
+                )
+              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
