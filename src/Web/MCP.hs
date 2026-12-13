@@ -1132,23 +1132,22 @@ setupPage :: Wai.Request -> (Wai.Response -> IO Wai.ResponseReceived) -> ATBaseC
 setupPage req send = do
   url <- Reader.asks @AuthContext \ctx -> mcpResource ctx.config.hostUrl (decodeUtf8 <$> Wai.requestHeaderHost req)
   let wantsStream = any (\(k, v) -> k == H.hAccept && "text/event-stream" `BS.isInfixOf` v) (Wai.requestHeaders req)
-      snippet = pre_ [style_ "text-align:left;background:#f3f4f6;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all"] . toHtml
+      snippet = pre_ [class_ "mt-2 whitespace-pre-wrap break-all rounded-lg bg-fillWeak p-3 font-mono text-xs text-textStrong"] . toHtml
+      section title body = h2_ [class_ "mt-6 text-sm font-semibold text-textStrong"] title >> body
+      note = p_ [class_ "mt-1 text-sm text-textWeak"]
       page = plainPage_ "MCP server" do
-        h1_ [style_ "font-size:1.5rem"] "Monoscope MCP server"
-        p_ "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
+        h1_ [class_ "text-xl font-semibold text-textStrong"] "Monoscope MCP server"
+        p_ [class_ "mt-2 text-sm text-textWeak text-pretty"] "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
         snippet url
-        div_ [style_ "text-align:left"] do
-          h2_ [style_ "font-size:1.1rem"] "Claude"
-          p_ "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"
+        section "Claude" do
+          note "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"
           snippet $ "claude mcp add --transport http monoscope " <> url
-          h2_ [style_ "font-size:1.1rem"] "ChatGPT"
-          p_ "Settings → Apps → Advanced settings → enable Developer mode → Create app, paste the URL and choose OAuth."
-          h2_ [style_ "font-size:1.1rem"] "Cursor, VS Code and others"
-          snippet $ "{\"mcpServers\": {\"monoscope\": {\"url\": \"" <> url <> "\"}}}"
-          h2_ [style_ "font-size:1.1rem"] "With an API key"
-          p_ "Clients that cannot sign in can send a project API key (Settings → API keys) as a header:"
+        section "ChatGPT" $ note "Settings → Apps → Advanced settings → enable Developer mode → Create app, paste the URL and choose OAuth."
+        section "Cursor, VS Code and others" $ snippet $ "{\"mcpServers\": {\"monoscope\": {\"url\": \"" <> url <> "\"}}}"
+        section "With an API key" do
+          note "Clients that cannot sign in can send a project API key (Settings → API keys) as a header:"
           snippet "Authorization: Bearer <your API key>"
-        p_ $ a_ [href_ "https://monoscopehq.com/docs/ai/mcp/"] "Documentation"
+        a_ [href_ "https://monoscopehq.com/docs/ai/mcp/", class_ "link link-primary mt-6 inline-block text-sm"] "Documentation"
   liftIO
     $ send
       if not wantsStream && Wai.requestMethod req == H.methodGet
