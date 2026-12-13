@@ -872,6 +872,14 @@ spec = around withTestResources do
     length . lsPosts <$> lsAnswers 422 (addUTCTime 18000 frozenTime) `shouldReturn` 1
     lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected")]
     lsPosts <$> report tr pid (addUTCTime 21600 frozenTime) `shouldReturn` []
+    -- usageHold_rejectedMeterRetriedDaily (Engine/API Prod, LS sub 445873, rejected since April): each new
+    -- hourly chunk was sent, rejected and logged at attention again. Within a day of a rejection the meter's
+    -- new chunks wait, still owed; a day later one call settles them.
+    seedUsage tr pid (addUTCTime 22000 frozenTime) 7 0 0
+    lsPosts <$> lsAnswers 422 (addUTCTime 25200 frozenTime) `shouldReturn` []
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "pending")]
+    length . lsPosts <$> lsAnswers 422 (addUTCTime (16200 + 86400) frozenTime) `shouldReturn` 1
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "rejected")]
 
   -- "Engine/API Prod" (LS sub 445873) was left active = false, deleted_at IS NULL by a direct DB
   -- write while its subscription kept billing; once API-key lookup joined on projects.active its
