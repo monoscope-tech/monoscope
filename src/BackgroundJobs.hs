@@ -982,10 +982,10 @@ reportProjectUsage authCtx pid =
           rejectedAt <- if provider == Projects.LemonSqueezyProvider then Projects.lastRejections pid else pure []
           -- A Lemon Squeezy rejection answers for the meter's item until someone changes it: the meter's
           -- new chunks wait, still owed, and one call a day asks again (sub 445873 heard a 422 every hour).
-          let submitPending = for_ (NE.groupAllWith (.meter) pending) \rows -> case lookup (NE.head rows).meter rejectedAt of
+          let submitPending = for_ (NE.groupAllWith (.meter) pending) \rows -> case lookup (head rows).meter rejectedAt of
                 Just at
                   | diffUTCTime nowU at < 23 * 3600 ->
-                      Log.logInfo "Usage held: Lemon Squeezy rejected this meter within a day" ("project_id", pid.toText, "meter", show @Text (NE.head rows).meter, "chunks", length rows, "rejected_through", show at :: Text)
+                      Log.logInfo "Usage held: Lemon Squeezy rejected this meter within a day" ("project_id", pid.toText, "meter", show @Text (head rows).meter, "chunks", length rows, "rejected_through", show at :: Text)
                 _ -> submitMeter (toList rows)
               -- A Lemon Squeezy rejection answers for the meter's item, which the rest of its backlog
               -- shares: one call settles them all (sub 445873 spent 50 an hour hearing the same 422).
