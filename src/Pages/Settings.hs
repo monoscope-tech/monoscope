@@ -1213,7 +1213,6 @@ data Attributes = Attributes
   , productName :: Maybe Text
   , orderId :: Maybe Int
   , userEmail :: Text
-  , status :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Attributes
@@ -1357,8 +1356,6 @@ webhookPostH sigHeaderM rawBody = do
       when (rows == 0) $ Log.logInfo "LS upgrade made no plan transition" (show orderId :: Text, subItem.subscriptionId, plan)
       when (rows > 1) $ Log.logAttention "LS upgrade touched multiple rows" (show orderId :: Text, rows)
       pure "upgraded"
-    -- Failed dunning ends here, at status unpaid; Lemon Squeezy sends no cancellation or expiry for it.
-    Right LSSubscriptionUpdated | attrs.status == Just "unpaid" -> downgrade Projects.SubscriptionUnpaid
     Right LSSubscriptionUpdated -> do
       Log.logInfo "LS subscription_updated (no-op)" (ids, attrs.productName)
       pure "updated"
