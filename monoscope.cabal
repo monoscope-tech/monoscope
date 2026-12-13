@@ -925,6 +925,7 @@ test-suite integration-tests
     , hs-opentelemetry-exporter-otlp
     , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-instrumentation-wai
     , hs-opentelemetry-propagator-w3c
     , hs-opentelemetry-sdk
     , hspec

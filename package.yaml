@@ -207,6 +207,7 @@ tests:
       - silently
       - hs-opentelemetry-instrumentation-auto
       - hs-opentelemetry-instrumentation-hasql
+      - hs-opentelemetry-instrumentation-wai
       # HasqlGuardSpec captures the DB spans the pool emits.
       - hs-opentelemetry-api
       - hs-opentelemetry-sdk
