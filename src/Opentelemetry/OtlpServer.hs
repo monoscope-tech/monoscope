@@ -111,6 +111,7 @@ import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
 import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
+import Web.Auth (stripBearer)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
 import "monoscope-proto" Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
@@ -141,7 +142,6 @@ instance ParseMetadata OtlpRequestMetadata where
   parseMetadata metadata = do
     let findHeader name = find (\case CustomMetadata (AsciiHeader n) _ -> CI.mk n == CI.mk name; _ -> False) metadata
         extractValue (CustomMetadata _ value) = T.strip $ decodeUtf8 value
-        stripBearer v = fromMaybe v $ T.stripPrefix "Bearer " v
         apiKey = (stripBearer . extractValue <$> findHeader "authorization") <|> (extractValue <$> findHeader "x-api-key")
     pure $ OtlpRequestMetadata{apiKey}
 

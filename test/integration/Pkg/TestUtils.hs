@@ -17,6 +17,7 @@ module Pkg.TestUtils (
   renderedWidget,
   eventually,
   withSetup,
+  testConnInfo,
   withTestResources,
   telemetryDbExec,
   flushTelemetry,
@@ -410,15 +411,18 @@ withLocalSetup f = do
       finally (f pool cstr) (destroyAllResources pool) -- match withExternalDBSetup; no per-example leak
 
 
--- Test DB connection info, host configurable via DB_HOST env var
-testConnInfo :: String -> ConnectInfo
-testConnInfo dbName = defaultConnectInfo{connectUser = "postgres", connectPassword = "postgres", connectDatabase = dbName}
+-- The test Postgres comes from DB_HOST and DB_PORT alone, never DATABASE_URL: a local .env points that at production.
+testConnInfo :: IO (String -> ConnectInfo)
+testConnInfo = do
+  host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
+  port <- maybe (pure 5432) (\p -> maybe (fail $ "DB_PORT is not a port: " <> p) pure (readMaybe p)) =<< lookupEnv "DB_PORT"
+  pure \dbName -> defaultConnectInfo{connectHost = host, connectPort = port, connectUser = "postgres", connectPassword = "postgres", connectDatabase = dbName}
 
 
 -- External database setup using template database approach for better isolation and performance
 withExternalDBSetup :: (Pool Connection -> ByteString -> IO ()) -> IO ()
 withExternalDBSetup f = do
-  dbHost <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
+  connInfo <- testConnInfo
   -- The template name carries the migration set's fingerprint, so two checkouts
   -- with different migrations get different templates instead of dropping and
   -- rebuilding each other's forever. Before this, a branch that added a migration
@@ -426,8 +430,7 @@ withExternalDBSetup f = do
   -- every example in both died with `template database ... does not exist` — a
   -- failure that looks exactly like a broken change and is not one.
   migFingerprint <- migrationsFingerprint
-  let connInfo dbName = (testConnInfo dbName){connectHost = dbHost}
-      templateDbName = "monoscope_test_template_" <> migFingerprint
+  let templateDbName = "monoscope_test_template_" <> migFingerprint
 
   -- Create or update template database
   ensureTemplateDatabase connInfo templateDbName
@@ -461,13 +464,7 @@ withExternalDBSetup f = do
   -- Small per-test pool: under `parallel` many test DBs are live at once and the CI
   -- Postgres caps at 100 connections (3 pg + 3×2 hasql ≈ 9 per test).
   pool <- newPool (defaultPoolConfig (connect $ connInfo (toString testDbName)) close 60 3)
-  let cstr =
-        encodeUtf8
-          ( "host="
-              <> toText dbHost
-              <> " user=postgres password=postgres dbname="
-              <> testDbName
-          )
+  let cstr = PGS.postgreSQLConnectionString $ connInfo (toString testDbName)
 
   -- Run tests and cleanup
   finally (f pool cstr) $ do

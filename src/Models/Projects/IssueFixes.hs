@@ -1,9 +1,10 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
+import Data.ByteString qualified as BS
 import Data.Char (isHexDigit)
 import Data.Effectful.AgentArtifacts (RetainedFix, retainedFix)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
@@ -13,6 +14,7 @@ import Data.Effectful.CodeReview.Types qualified as Agent
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
 import Data.Time (addUTCTime, nominalDay, zonedTimeToUTC)
+import Data.UUID.V5 qualified as UUID5
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, (:>))
@@ -28,7 +30,7 @@ import Models.Projects.GitSync (GitHubCredentialId)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (ProjectId)
 import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (UUIDId)
+import Pkg.DeriveUtils (UUIDId (..))
 import Relude
 import System.Types (DB)
 import Utils (truncateText)
@@ -165,6 +167,18 @@ appCredential = [HI.sql|c.host = 'github' AND c.api_base IS NULL AND c.installat
 -- | Mapping @m@ covers issue @i@'s service: it names it, or is repository-wide (no service) and the issue has one.
 serviceMapped :: HI.Sql
 serviceMapped = [HI.sql|coalesce(m.service, i.service) = i.service|]
+
+
+-- | A run is named by its issue, base revision and agent image, so overlapping sweeps converge on one run while a
+-- retry on an unmoved base under a newer image is a new run: under the old name its setup no longer matched and
+-- 'createRun' refused it, re-selecting Talstack's issues every hour from 2026-12-11 without ever retrying them.
+--
+-- >>> import Data.UUID qualified as UUID
+-- >>> let Right base = mkRevision (T.replicate 40 "a"); name = runName (UUIDId UUID.nil) base . UUIDId . UUID.fromWords 0 0 0
+-- >>> (name 1 == name 1, name 1 == name 2)
+-- (True,False)
+runName :: IssueId -> Revision -> UUIDId "guest_image" -> FixId
+runName issue base image = UUIDId $ UUID5.generateNamed issue.unUUIDId $ BS.unpack $ encodeUtf8 $ revisionText base <> "/" <> image.toText
 
 
 createRun :: DB es => ProjectId -> FixId -> IssueId -> CodeMappingId -> Revision -> UUIDId "guest_image" -> Eff es (Maybe FixId)

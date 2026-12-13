@@ -77,6 +77,7 @@ import Data.Default (Default)
 import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
+import Data.OpenApi.Internal.Schema (GToSchema)
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -84,6 +85,7 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Error.Static (Error, throwError)
+import GHC.Generics (Rep)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
@@ -292,7 +294,7 @@ data DashboardData = DashboardData
   , widgets :: [RenderedWidget]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardData
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardData
 
 
 -- | One widget, flattened to what a non-browser renderer needs: what to draw,
@@ -319,7 +321,7 @@ data RenderedWidget = RenderedWidget
   -- ^ Group widgets nest a sub-grid; child layouts are relative to the parent.
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema RenderedWidget
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema RenderedWidget
 
 
 -- | Full dashboard view: summary + schema body/sha.
@@ -329,7 +331,7 @@ data DashboardFull = DashboardFull
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardFull
 
 
 data DashboardInput = DashboardInput
@@ -340,7 +342,7 @@ data DashboardInput = DashboardInput
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardInput
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardInput
 
 
 data DashboardPatch = DashboardPatch
@@ -351,7 +353,7 @@ data DashboardPatch = DashboardPatch
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardPatch
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardPatch
 
 
 -- | Upsert-by-file-path payload for `monoscope dashboards apply`.
@@ -363,7 +365,7 @@ data DashboardYAMLDoc = DashboardYAMLDoc
   , schema :: Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardYAMLDoc
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardYAMLDoc
 
 
 -- | x/y/w/h used by widget reorder endpoint.
@@ -486,7 +488,10 @@ data BulkFailure a = BulkFailure
   , error :: Text
   }
   deriving stock (Eq, Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema (BulkFailure a)
+  deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkFailure a)
+
+
+deriving via SnakeSchema (BulkFailure a) instance (GToSchema (Rep (BulkFailure a)), Typeable a) => ToSchema (BulkFailure a)
 
 
 data BulkResult a = BulkResult
@@ -494,7 +499,10 @@ data BulkResult a = BulkResult
   , failed :: [BulkFailure a]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema (BulkResult a)
+  deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkResult a)
+
+
+deriving via SnakeSchema (BulkResult a) instance (ToSchema (BulkFailure a), ToSchema [a], Typeable a) => ToSchema (BulkResult a)
 
 
 data UserRef = UserRef
@@ -568,7 +576,7 @@ data EndpointFull = EndpointFull
   , updatedAt :: UTCTime
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema EndpointFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema EndpointFull
 
 
 data LogPatternSummary = LogPatternSummary
@@ -646,7 +654,7 @@ data IssueApiFull = IssueApiFull
   , activity :: [IssueApiActivity]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema IssueApiFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema IssueApiFull
 
 
 data IncidentSummary = IncidentSummary

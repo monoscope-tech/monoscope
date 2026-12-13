@@ -157,6 +157,7 @@ data Routes mode = Routes
   , cookieProtected :: mode :- AuthProtect "optional-cookie-auth" :> Servant.NamedRoutes CookieProtectedRoutes
   , ping :: mode :- "ping" :> Get '[PlainText] Text
   , robots :: mode :- "robots.txt" :> Get '[PlainText] Text
+  , favicon :: mode :- "favicon.ico" :> Servant.Raw
   , status :: mode :- "status" :> Get '[JSON] Status
   , login :: mode :- "login" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QueryFlag "auth0_callback_failure" :> Header "Cookie" ByteString :> Get '[HTML] (PageCtx Auth.AuthPage)
   , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
@@ -221,6 +222,7 @@ data Routes mode = Routes
   , oauthToken :: mode :- "oauth" :> "token" :> ReqBody '[FormUrlEncoded] OAuth.TokenRequest :> Post '[JSON] (Headers '[Header "Cache-Control" Text] OAuth.TokenResponse)
   , oauthRevoke :: mode :- "oauth" :> "revoke" :> ReqBody '[FormUrlEncoded] Form :> Post '[JSON] NoContent
   , aiCatalog :: mode :- ".well-known" :> "ai-catalog.json" :> Header "Host" Text :> Get '[JSON] AE.Value
+  , openaiAppsChallenge :: mode :- ".well-known" :> "openai-apps-challenge" :> Get '[PlainText] Text
   , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
@@ -244,6 +246,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , -- The demo project and share links are public; crawlers walking their dashboards ran
           -- every widget query (SemrushBot: ~500 requests per 3h on deleted demo dashboards).
           robots = pure "User-agent: *\nDisallow: /p/\nDisallow: /share/\n"
+        , -- Connector directories and MCP clients show the server host's /favicon.ico.
+          favicon = Tagged \_ send -> send (Wai.responseFile H.ok200 [(H.hContentType, "image/x-icon"), (H.hCacheControl, "public, max-age=86400")] "./static/public/favicon.ico" Nothing)
         , status = statusH
         , login = Auth.loginPageH
         , loginStart = Auth.loginH
@@ -303,6 +307,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , oauthToken = OAuth.tokenH
         , oauthRevoke = OAuth.revokeH
         , aiCatalog = \host -> Reader.asks @AuthContext \ctx -> MCP.aiCatalog ctx.config host
+        , -- Domain-verification token from OpenAI's plugin portal (public; it proves we control api.monoscope.tech)
+          openaiAppsChallenge = pure "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
         , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec

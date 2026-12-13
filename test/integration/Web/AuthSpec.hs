@@ -378,6 +378,10 @@ spec = around withTestResources do
         policy r = (statusCode r.simpleStatus, L.lookup hCacheControl r.simpleHeaders, L.lookup hVary r.simpleHeaders)
     policy <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/repositories/services/x.css") `shouldReturn` (200, Just "private, no-store", Just "Cookie, Authorization")
     (\(_, cache, _) -> cache /= Just "private, no-store") . policy <$> fetch "/public/favicon.ico" `shouldReturn` True
+    -- rootFavicon_served: Claude's connector UI and directories read the MCP host's /favicon.ico, which 404'd.
+    (\r -> (statusCode r.simpleStatus, L.lookup hContentType r.simpleHeaders)) <$> fetch "/favicon.ico" `shouldReturn` (200, Just "image/x-icon")
+    -- OpenAI's domain check wants the bare token, not JSON.
+    (.simpleBody) <$> fetch "/.well-known/openai-apps-challenge" `shouldReturn` "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
     -- pages_refuseCrossSiteFraming: no page set a framing policy, so another site could overlay a
     -- signed-in (or basic-auth) page and steer clicks. Public share and status pages stay embeddable.
     let framing r = (L.lookup "Content-Security-Policy" r.simpleHeaders, L.lookup "X-Frame-Options" r.simpleHeaders)

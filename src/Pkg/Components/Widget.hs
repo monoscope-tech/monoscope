@@ -46,7 +46,7 @@ import NeatInterpolation
 import Pages.Charts.Charts qualified as Charts
 import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
 import Pkg.Components.TimePicker qualified as TimePicker
-import Pkg.DeriveUtils (JsonValueSchema (..), UUIDId (..), WrappedEnumSC (..))
+import Pkg.DeriveUtils (JsonValueSchema (..), SnakeSchema (..), UUIDId (..), WrappedEnumSC (..))
 import Pkg.Parser (ResultShape (..), ToQueryText (..), analysisShapes, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
@@ -88,6 +88,7 @@ data Layout = Layout
   deriving anyclass (Default, FromForm, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Layout
   deriving (FromHttpApiData) via JSONHttpApiData Layout
+  deriving (ToSchema) via SnakeSchema Layout
 
 
 -- | The kind of visualisation a widget renders.
@@ -137,7 +138,7 @@ data WidgetType
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.ConstructorTagModifier '[DAE.StripPrefix "WT", DAE.CamelToSnake]] WidgetType
-  deriving (Display, FromHttpApiData) via WrappedEnumSC 'Nothing "WT" WidgetType
+  deriving (Display, FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "WT" WidgetType
 
 
 -- | A view the explorer's query box switches between. Its wire spelling (URL @viz_type@, the
@@ -230,7 +231,7 @@ data SummarizeBy
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.ConstructorTagModifier '[DAE.StripPrefix "SB", DAE.CamelToSnake]] SummarizeBy
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "SB" SummarizeBy
+  deriving (FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "SB" SummarizeBy
 
 
 -- | Prefix shown before a stat's big number. The value itself is computed and

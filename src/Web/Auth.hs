@@ -22,6 +22,7 @@ module Web.Auth (
   demoGuestSessionId,
   principalRefusal,
   targetsDemoProject,
+  stripBearer,
   errorPageHtml,
   htmlServerError,
   servantRejection,
@@ -83,7 +84,8 @@ import Effectful.Reader.Static qualified
 import Effectful.Time (Time, currentTime, runTime)
 import Hasql.Interpolate qualified as HI
 import Log (Logger)
-import Lucid (Html, HtmlT, ToHtml (..), renderBS, term)
+import Log qualified
+import Lucid (Html, HtmlT, ToHtml (..), renderBS, renderText, term)
 import Lucid.Aria qualified as Aria
 import Lucid.Html5
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
@@ -129,12 +131,15 @@ basicAuthChallenge :: ServerError
 basicAuthChallenge = err401{errHeaders = [("WWW-Authenticate", "Basic realm=\"Monoscope\"")]}
 
 
--- | Drop the @Bearer @ scheme from an @Authorization@ value, if present.
+-- | Drop the @Bearer @ scheme from an @Authorization@ value, if present. The scheme is
+-- case-insensitive (RFC 6750 §2.1); ChatGPT sends @bearer@.
 --
--- >>> stripBearer "Bearer abc" == "abc" && stripBearer "abc" == "abc"
--- True
+-- >>> map stripBearer ["Bearer abc", "bearer abc", "BEARER abc", "abc", "Bearerabc", " Bearer  abc \n"]
+-- ["abc","abc","abc","abc","Bearerabc","abc"]
 stripBearer :: Text -> Text
-stripBearer t = fromMaybe t (T.stripPrefix "Bearer " t)
+stripBearer (T.strip -> t) = case T.splitAt 7 t of
+  (scheme, rest) | T.toLower scheme == "bearer " -> T.strip rest
+  _ -> t
 
 
 -- | The configured basic-auth user, if the header carries its credentials.
@@ -451,7 +456,9 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
     (Just pid, _) | pid == Projects.demoProjectId, ((.projectId) <$> authed) /= Just pid -> pure $ DemoReader pid
     (_, Just resolved) -> pure resolved
     -- A lapsed login session says why and how to recover; anything else stays generic.
-    _ ->
+    _ -> do
+      -- Why a client's credential was refused, without the credential: scheme, token shape, length.
+      whenJust (guard mcp *> mbAuth) \a -> runEffs $ Log.logInfo "mcp: credential refused" $ AE.object ["scheme" AE..= T.takeWhile (/= ' ') a, "oauth_token" AE..= (oauthTokenPrefix `T.isPrefixOf` stripBearer a), "length" AE..= T.length a]
       T.throwError . challenge . refusal =<< case UUID.fromText . stripBearer =<< mbAuth of
         Nothing -> pure $ maybe MissingAuthorization (const InvalidCredentials) mbAuth
         Just sid ->
@@ -522,19 +529,26 @@ logoutH = do
 -- | What @GET /logout@ (old links, bookmarks) shows: a GET must not sign anyone out, since any site can make a browser send one.
 logoutConfirmPage :: Html ()
 logoutConfirmPage = plainPage_ "Sign out" do
-  p_ [style_ "font-size:1.2rem"] "Sign out of Monoscope?"
-  signOutButton_ [style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Sign out"
-  a_ [href_ "/", style_ "display:block;margin-top:12px"] "Cancel"
+  h1_ [class_ "text-xl font-semibold text-textStrong"] "Sign out of Monoscope?"
+  div_ [class_ "mt-6 grid grid-cols-2 gap-3"] do
+    a_ [href_ "/", class_ "btn btn-ghost ring-1 ring-strokeWeak"] "Cancel"
+    signOutButton_ [class_ "btn btn-primary w-full"] "Sign out"
 
 
 -- | The bare centred page the auth flows show outside the app shell.
 plainPage_ :: Monad m => Text -> HtmlT m () -> HtmlT m ()
-plainPage_ title body = html_ do
+plainPage_ title body = html_ [lang_ "en"] do
   head_ do
     title_ $ toHtml $ "Monoscope - " <> title
     meta_ [charset_ "utf-8"]
     meta_ [name_ "viewport", content_ "width=device-width, initial-scale=1"]
-  body_ [style_ "font-family:system-ui;max-width:480px;margin:60px auto;padding:0 20px;text-align:center"] body
+    link_ [rel_ "stylesheet", href_ (assetUrl "/public/assets/css/tailwind.min.css")]
+    -- These pages have no session to read a theme from, so the OS preference picks it before the first paint.
+    script_ "document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'"
+  body_ [class_ "min-h-screen bg-bgBase text-textStrong antialiased"] do
+    main_ [class_ "mx-auto flex w-full max-w-md flex-col items-center px-4 py-12 sm:py-20"] do
+      a_ [href_ "/", class_ "mb-8"] $ toHtmlRaw $ renderText $ brandLogo_ "h-6"
+      div_ [class_ "w-full rounded-2xl bg-bgRaised p-6 shadow-sm ring-1 ring-strokeWeak sm:p-8"] body
 
 
 -- | The CLI's logout: it holds its session as a bearer, not a cookie, so 'logoutH' never saw it.
@@ -947,31 +961,35 @@ deviceApproveH formM = do
                 WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
         Nothing <$ when (updated == 0) gone
   addRespHeaders $ plainPage_ "Device Authorization" do
-    h1_ [style_ "font-size:1.5rem"] "Monoscope CLI"
+    h1_ [class_ "text-xl font-semibold text-textStrong"] "Monoscope CLI"
     case result of
-      Left err -> p_ [style_ "color:red;font-size:1.2rem"] (toHtml err)
-      Right (Just Nothing) -> p_ [style_ "color:green;font-size:1.2rem"] "Device authorized! You can close this tab."
+      Left err -> p_ [class_ "mt-2 text-sm text-textError"] (toHtml err)
+      Right (Just Nothing) -> p_ [class_ "mt-2 text-sm text-textSuccess"] "Device authorized! You can close this tab."
       Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
-        p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "?"
-        dl_ [style_ "display:grid;grid-template-columns:auto 1fr;gap:4px 12px;text-align:left;margin:16px 0"] do
-          let row k v = dt_ [style_ "color:#6b7280"] k >> dd_ [style_ "margin:0;word-break:break-all"] (toHtml $ fromMaybe "unknown" v)
+        p_ [class_ "mt-2 text-sm text-textWeak"] $ "Sign the Monoscope CLI in as " <> span_ [class_ "font-medium text-textStrong"] (toHtml (CI.original sess.user.email)) <> "?"
+        dl_ [class_ "mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-xl p-4 text-sm ring-1 ring-strokeWeak"] do
+          let row k v = dt_ [class_ "text-textWeak"] k >> dd_ [class_ "break-all text-textStrong"] (toHtml $ fromMaybe "unknown" v)
           row "Requested from" ip
           row "Program" agent
           row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
-        p_ [style_ "color:#b45309"] do
-          "Approve only if you just ran "
-          code_ "monoscope auth login"
-          " from this device and location. Anyone you approve gets access to your account."
-        form_ [method_ "POST", action_ "/device"] do
+        div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
+          faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
+          span_ do
+            "Approve only if you just ran "
+            code_ [class_ "font-mono"] "monoscope auth login"
+            " from this device and location. Anyone you approve gets access to your account."
+        form_ [method_ "POST", action_ "/device", class_ "mt-6"] do
           input_ [type_ "hidden", name_ "code", value_ userCode]
           input_ [type_ "hidden", name_ "confirm", value_ "true"]
-          button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Approve"
-        a_ [href_ "/", style_ "display:inline-block;margin-top:12px"] "Cancel"
+          button_ [type_ "submit", class_ "btn btn-primary w-full"] "Approve"
+        a_ [href_ "/", class_ "btn btn-ghost mt-2 w-full"] "Cancel"
       Right Nothing -> do
-        p_ [style_ "font-size:1.2rem"] $ "Sign the Monoscope CLI in as " <> toHtml (CI.original sess.user.email) <> "."
-        p_ [style_ "color:#b45309"] "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
-        form_ [method_ "POST", action_ "/device"] do
-          label_ [style_ "display:block;margin:16px 0"] do
+        p_ [class_ "mt-2 text-sm text-textWeak"] $ "Sign the Monoscope CLI in as " <> span_ [class_ "font-medium text-textStrong"] (toHtml (CI.original sess.user.email)) <> "."
+        div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
+          faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
+          span_ "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
+        form_ [method_ "POST", action_ "/device", class_ "mt-6"] do
+          label_ [class_ "block text-sm font-medium text-textStrong"] do
             "Code shown in your terminal"
-            input_ [name_ "code", required_ "", autocomplete_ "off", style_ "font-size:1.2rem;padding:8px;text-align:center;letter-spacing:0.2em;text-transform:uppercase;display:block;margin:8px auto 0"]
-          button_ [type_ "submit", style_ "padding:12px 32px;font-size:1rem;cursor:pointer;background:#2563eb;color:white;border:none;border-radius:6px"] "Continue"
+            input_ [name_ "code", required_ "", autocomplete_ "off", class_ "input mt-2 w-full text-center font-mono text-lg uppercase tracking-[0.2em]"]
+          button_ [type_ "submit", class_ "btn btn-primary mt-4 w-full"] "Continue"

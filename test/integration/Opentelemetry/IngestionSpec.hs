@@ -457,9 +457,10 @@ spec = do
       claimed <- totalsIn backDated
       (received.events, received.metrics, claimed.events, claimed.metrics) `shouldBe` (1, 1, 0, 0)
 
-    -- usageMeter_eventTimestampOutsideReceiptBand_isBilled: the meter prunes on the sender's timestamp, so
-    -- an OTLP log dated past the band and a Pub/Sub message dated a year ahead were stored but never billed.
-    it "usageMeter_eventTimestampOutsideReceiptBand_isBilled" \tr -> do
+    -- usageMeter_futureDatedBilled_pastRetentionNot: a Pub/Sub message dated a year ahead is billed when it
+    -- arrives. A log dated past the 7-day retention is not: bounding the count there is what lets TimeFusion
+    -- prune partitions, and unbounded counts timed out ~40 times an hour (2026-12-11), billing nothing.
+    it "usageMeter_futureDatedBilled_pastRetentionNot" \tr -> do
       unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
       pid <- createTestProject tr "usage-out-of-band"
       key <- createTestAPIKey tr pid "usage-out-of-band-key"
@@ -470,7 +471,7 @@ spec = do
       runTestBg frozenTime tr (processMessages [("future", msg, Just key)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["future"]) . fst)
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
       let eventsAround t = (.events) <$> runTestBg frozenTime tr (Telemetry.getUsageTotals pid (addUTCTime (-3600) t) (addUTCTime 3600 t))
-      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (1, 1)
+      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (0, 1)
 
     -- patternsOnAttributePath_runsOnTimeFusion (2026-12-12): the fallback bound the path as a
     -- text[] parameter, which TimeFusion read as NULL ("json_as_text … got Null"), so patterns over

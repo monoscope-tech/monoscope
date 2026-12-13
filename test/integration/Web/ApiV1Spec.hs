@@ -6,6 +6,7 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Lens (key, nth, _Array, _Bool, _Integer, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
+import Data.Char (isAlphaNum)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
 import Data.List qualified as List
@@ -157,6 +158,9 @@ spec = describe "API v1" do
     [p | p <- words "/events /metrics /metrics/catalog /schema /monitors /monitors/{monitor_id} /monitors/{monitor_id}/mute /monitors/{monitor_id}/unmute /monitors/{monitor_id}/resolve /monitors/{monitor_id}/toggle_active /monitors/{monitor_id}/yaml /monitors/apply /monitors/bulk /dashboards /dashboards/{dashboard_id} /dashboards/apply /dashboards/{dashboard_id}/duplicate /dashboards/{dashboard_id}/star /dashboards/{dashboard_id}/yaml /dashboards/{dashboard_id}/widgets /dashboards/{dashboard_id}/widgets/{widget_id} /dashboards/{dashboard_id}/widgets/order /dashboards/bulk /api_keys /api_keys/{key_id} /api_keys/{key_id}/activate /api_keys/{key_id}/deactivate /events/query /share /me /project /issues /issues/{issue_id} /issues/{issue_id}/ack /issues/{issue_id}/unack /issues/{issue_id}/archive /issues/{issue_id}/unarchive /issues/bulk /incidents /incidents/{incident_id} /endpoints /endpoints/{endpoint_id} /log_patterns /log_patterns/{pattern_id} /log_patterns/{pattern_id}/ack /log_patterns/bulk /teams /teams/{team_id} /teams/bulk /members /members/{user_id}", isNothing (specJson ^? key "paths" . key (AEK.fromText p))]
       `shouldBe` []
     [s | s <- words "LogResult TraceTreeEntry MetricsData Schema QueryMonitor", isNothing (at ("components.schemas." <> s))] `shouldBe` []
+    -- componentNames_areValidSchemaKeys: openapi3 named BulkAction (UUIDId "issue") as BulkAction_(UUIDId_"issue");
+    -- OpenAI rejects a $defs key like that, failing the whole MCP tool list for ChatGPT and the Responses API.
+    [n | Just o <- [at "components.schemas" ^? _Just . _Object], n <- AEK.toText <$> AEKM.keys o, T.any (\c -> not (isAlphaNum c || c `elem` ("._-" :: String))) n] `shouldBe` []
     -- Refusals are declared per route (Refuses), 400 and 401 once for the whole API, all with the ApiProblem body.
     let refusal p m c = at ("paths." <> p <> "." <> m <> ".responses." <> c <> ".content.application/json.schema.$ref") ^? _Just . _String
     [refusal p m c | (p, m, c) <- [("/monitors/{monitor_id}", "get", "404"), ("/teams", "post", "400"), ("/schema", "get", "401")]] `shouldBe` replicate 3 (Just "#/components/schemas/ApiProblemBody")
@@ -492,6 +496,9 @@ spec = describe "API v1" do
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
       (.active) <$> runB (ApiH.apiKeyDeactivate keyActor testPid key'.summary.id) `shouldReturn` False
+      -- apiKeyActivate_deactivatedKey_isNotFound: activation looked the key up among ACTIVE keys only, so it
+      -- 404'd on every key it could reactivate (2026-12-12, a revoked self-telemetry key had to be restored in SQL).
+      (.active) <$> runB (ApiH.apiKeyActivate keyActor testPid key'.summary.id) `shouldReturn` True
 
       me <- runB $ ApiH.apiMe testPid
       (me.projectId, me.project.id) `shouldBe` (testPid, testPid)
@@ -502,7 +509,7 @@ spec = describe "API v1" do
       -- left no audit entry, so a leaked key or an unexpected admin showed nothing on the audit page.
       map (\e -> (e.event, e.actorKind, e.actor))
         <$> runQueryEffect tr (Projects.projectActivity testPid [] (Just Projects.ASAudit) Nothing Nothing 100)
-        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
+        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_activated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
 
     it "tenant scoping: another project's resources are 404 by id and absent from listings" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -666,11 +673,30 @@ spec = describe "API v1" do
           gaps t =
             [k | k <- ["title", "description"], isNothing (t ^? key k . _String)]
               <> [h | h <- ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"], isNothing (t ^? key "annotations" . key h . _Bool)]
-              <> [p | (p, s) <- maybe [] AEKM.toList (t ^? key "inputSchema" . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              -- At any depth, body definitions included: reviewers score undocumented nested fields as missing inputs.
+              <> [p | schema <- ["inputSchema", "outputSchema"], (p, s) <- concatMap AEKM.toList (t ^.. key schema . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              <> ["outputSchema not an object" | Just root <- [t ^? key "outputSchema"], root ^? key "type" /= Just "object"]
+              -- Claude's directory review flags an untyped body and a tool without annotations.title.
+              <> ["body has no type" | Just body <- [t ^? key "inputSchema" . key "properties" . key "body"], isNothing (body ^? key "type")]
+              <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
+              <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
+      -- Every tool documents its result, and no integer argument advertises the Int64 range in place
+      -- of its documented one.
+      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` []
+      [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
+      -- Timestamps keep a format clients understand; a dashboard's widgets are typed, not opaque.
+      let tool n = fromMaybe AE.Null $ find (\t -> t ^? key "name" . _String == Just n) tools
+      tool "list_audit_events" ^? key "inputSchema" . key "properties" . key "before" . key "format" . _String `shouldBe` Just "date-time"
+      -- Composite tools get the same schema treatment as OpenAPI ones.
+      tool "find_error_patterns" ^? key "inputSchema" . key "properties" . key "limit" . key "default" . _Integer `shouldBe` Just 20
+      tool "get_dashboard_data" ^? key "outputSchema" . cosmos . key "RenderedWidget" . key "properties" . key "rows" . key "description" . _String `shouldSatisfy` maybe False ("epoch seconds" `T.isInfixOf`)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
-        `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
+        `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
+      -- OpenAI's tool review flags writes that reach outside Monoscope unless openWorldHint says so.
+      [t ^. key "name" . _String | t <- tools, t ^? key "annotations" . key "openWorldHint" == Just (AE.Bool True)]
+        `shouldBe` ["apply_monitor", "create_monitor", "create_share_link", "patch_monitor", "update_monitor"]
       -- Discovery: any GET but a client's event-stream probe gets setup steps (directory crawlers send no
       -- text/html: setupPage_crawlerWithoutAccept_got405); the card and catalog point at the endpoint.
       forM_ @[] [[("Accept", "text/html")], [], [("Accept", "*/*")]] \accept -> do
@@ -731,6 +757,8 @@ spec = describe "API v1" do
           refresh r = formPost "/oauth/token" [("grant_type", "refresh_token"), ("refresh_token", encodeUtf8 r), ("client_id", encodeUtf8 cid)]
       -- The token speaks MCP as the member, and is no credential anywhere else (RFC 8707 audience).
       mcpList [bearer access] `shouldReturn` 200
+      -- bearerScheme_caseInsensitive: ChatGPT sends "bearer"; RFC 6750 makes the scheme case-insensitive.
+      mcpList [("Authorization", encodeUtf8 $ "bearer " <> access)] `shouldReturn` 200
       status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
       -- Refresh rotates both secrets; a spent refresh token is refused.
       (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)
@@ -771,6 +799,14 @@ spec = describe "API v1" do
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])
       (isError created, created ^? key "result" . key "structuredContent" . key "summary" . key "handle" . _String) `shouldBe` (Just (AE.Bool False), Just teamHandle)
+      -- listAndNoContent_structuredObjects: list results came back as a bare array and deletes as
+      -- nothing, so neither had an outputSchema and a list's structuredContent was not an object.
+      let outputOf n = [t ^? key "outputSchema" | t <- tools, t ^? key "name" . _String == Just n]
+      (outputOf "list_teams" ^.. traverse . _Just . key "properties" . key "items" . key "type" . _Array . traverse . _String, outputOf "delete_team" ^.. traverse . _Just . key "properties" . key "ok" . key "type" . _String) `shouldBe` (["array", "null"], ["boolean"])
+      listed <- via app (toolCall "list_teams" [])
+      teamHandle `elem` (listed ^.. key "result" . key "structuredContent" . key "items" . _Array . traverse . key "handle" . _String) `shouldBe` True
+      deleted <- via app (toolCall "delete_team" ["team_id" AE..= (created ^? key "result" . key "structuredContent" . key "summary" . key "id" . _String)])
+      (deleted ^? key "result" . key "structuredContent", deleted ^.. key "result" . key "content" . _Array . traverse . key "text" . _String) `shouldBe` (Just (AE.object ["ok" AE..= True]), ["OK"])
 
     let specJson = AE.toJSON apiV1OpenApiSpec
     let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
