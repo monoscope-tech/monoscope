@@ -30,7 +30,7 @@ import Models.Projects.GitSync (GitHubCredentialId)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (ProjectId)
 import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (UUIDId)
+import Pkg.DeriveUtils (UUIDId (..))
 import Relude
 import System.Types (DB)
 import Utils (truncateText)
