@@ -659,7 +659,7 @@ setupDefect setup
   | "--offline" `T.isInfixOf` setup = Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
   | T.null stub = Nothing
   | lastAt "set -a" <= lastAt "set +a" = Just "It evals proof-stub outside set -a, so the app never sees the stub's variables; use `set -a; eval \"$(proof-stub …)\"; set +a`."
-  | any sourced (drop 1 $ T.lines stub) = Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
+  | any sourced (drop 1 $ lines stub) = Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
   | otherwise = Nothing
   where
     (before, stub) = T.breakOn "proof-stub" setup
