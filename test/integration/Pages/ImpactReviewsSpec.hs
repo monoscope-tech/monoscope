@@ -3544,6 +3544,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- setupApproval_refusesOffline (Talstack, 2026-12-12): refused before any judgement, even one that would approve it.
     runTestBg frozenTime tr (deciding (judged 0.1) $ Impact.approveSetup middle "cabal build exe:app --offline && ./app")
       `shouldReturn` Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
+    -- setupApproval_refusesEnvFileAfterStub (Talstack, 2026-12-13): .env.dist's empty WORKOS_* replaced the stub's, so logins 404ed.
+    runTestBg frozenTime tr (deciding (judged 0.1) $ Impact.approveSetup middle "set -a; eval \"$(proof-stub workos)\"; set +a\nset -a\n. /tmp/proof/env\nset +a\n./app")
+      `shouldReturn` Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
     saveReached 10 "patched app" Agent.AppAnswers 20 20
     progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)
