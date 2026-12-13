@@ -130,7 +130,7 @@ withCheckout store source action = do
       status <- withFileLock (mirror <> ".native.lock") Exclusive \_ -> do
         let cached args = git temporary (["--git-dir", mirror] <> args) access
             populate = do
-              cached ["init", "--bare", "--quiet"]
+              cached ["init", "--bare", "--quiet", HostGit.objectFormat request.head]
               available <- tryAny $ traverse_ (\revision -> cached ["cat-file", "-e", toString (revisionText revision) <> "^{commit}"]) [baseRevision, headRevision]
               -- A cache hit is not proof that this request still has source access.
               cached ["ls-remote", "--quiet", "--", sourcePath, "HEAD"]

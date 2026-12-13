@@ -164,7 +164,7 @@ payload action sha timestamp =
     , "repository" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]
     , "pull_request"
         AE..= AE.object
-          ["state" AE..= (if action == "closed" then "closed" else "open" :: Text), "draft" AE..= (action == "converted_to_draft"), "changed_files" AE..= (1 :: Int), "updated_at" AE..= timestamp, "base" AE..= AE.object ["sha" AE..= T.replicate 40 "d"], "head" AE..= AE.object ["sha" AE..= sha]]
+          ["state" AE..= (if action == "closed" then "closed" else "open" :: Text), "draft" AE..= (action == "converted_to_draft"), "changed_files" AE..= (1 :: Int), "updated_at" AE..= timestamp, "base" AE..= AE.object ["sha" AE..= T.replicate (T.length sha) "d"], "head" AE..= AE.object ["sha" AE..= sha]]
     ]
 
 
@@ -304,9 +304,13 @@ gitText repository = fmap (T.strip . decodeUtf8) . gitIn repository
 
 
 initRepo :: FilePath -> IO ()
-initRepo repository = do
+initRepo = initRepoWith "sha1"
+
+
+initRepoWith :: String -> FilePath -> IO ()
+initRepoWith format repository = do
   createDirectoryIfMissing True repository
-  traverse_ (gitIn repository) [["init", "--quiet"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["config", "core.autocrlf", "false"]]
+  traverse_ (gitIn repository) [["init", "--quiet", "--object-format=" <> format], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@example.invalid"], ["config", "core.autocrlf", "false"]]
 
 
 writeFiles :: FilePath -> [(FilePath, ByteString)] -> IO ()
@@ -2377,7 +2381,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         launched = directory </> "worker.log"
         git = gitText repository
     createDirectoryIfMissing True store.cacheDir
-    initRepo repository
+    initRepoWith "sha256" repository
     writeFileBS (directory </> "host-instructions.md") "Host-only instructions must not enter the prompt.\n"
     createFileLink (directory </> "host-instructions.md") (repository </> "AGENTS.override.md")
     createDirectoryIfMissing True $ repository </> ".agents/skills/linked"
@@ -3221,6 +3225,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = appConfig}) $ tryAny $ Impact.reviewPullRequest old.id
     routineRun `shouldReturn` Just Issues.RunCancelled
 
+  it "githubWebhook_sha256QueuesTheFullRevisionOnce" \tr -> do
+    setup tr
+    let headSha = T.replicate 64 "a"
+    for_ [41, 63, 65] \n -> deliver tr (payload "opened" (T.take n $ headSha <> "b") "2025-01-01T00:00:00Z") `shouldReturn` AE.object ["status" AE..= ("ignored" :: Text)]
+    replicateM_ 2 $ deliver tr (payload "opened" headSha "2025-01-01T00:00:00Z") `shouldReturn` AE.object ["status" AE..= ("ok" :: Text)]
+    [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    (run.revision, run.base, run.state) `shouldBe` (headSha, Just $ T.replicate 64 "d", Reviews.Queued)
+    dbOne @_ @Int tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id) `shouldReturn` 1
+
   -- GitHub deliveries could be counted in our own telemetry but not attributed (2026-11-26): each is now one span.
   it "githubWebhook_recordsEachDeliveryAsASpan" \tr -> do
     setup tr
@@ -3379,7 +3392,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
           runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare repository Workspace.buildSeconds) requestFile) >>= either (fail . toString . ((stage <> ": ") <>)) (maybe (fail "Workspace missing") (parse (\value -> (,) <$> (field "manifest" >=> field "identity" >=> field "base") value <*> field "outcome" value) . AE.toJSON))
         built start = AE.toJSON $ Workspace.Built start Nothing
-    initRepo repository
+    initRepoWith "sha256" repository
     original <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
     -- Like a compiler cache, the build keeps state in an ignored directory. At the second base it
     -- refuses to run unless that state came along, so a cold start fails this test.

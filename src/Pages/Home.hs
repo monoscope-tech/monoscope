@@ -25,6 +25,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.DashboardTemplates (askTemplates, loadDashboardFromVM, templateList, templateTab)
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException)
@@ -71,6 +72,7 @@ data HomeData = HomeData
   , monitorCount :: Int
   , activeIncidents :: Int
   , members :: [ProjectMembers.ProjectMemberVM]
+  , pendingGitHub :: Maybe GitSync.GitHubCredentialId
   , slack :: Maybe SlackConnectCard
   -- ^ Absent on servers with no Slack bot (self-hosted), where no channel can exist.
   }
@@ -98,6 +100,7 @@ homeGetH pid = do
   monitors <- filter (isNothing . (.deactivatedAt)) <$> Monitors.queryMonitorsAll pid
   activeIncidents <- length <$> Incidents.listEpisodes pid (Just Incidents.EpisodeActive) 50
   members <- ProjectMembers.selectActiveProjectMembers pid
+  pendingGitHub <- if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members then GitSync.pendingGitHubInstallation pid else pure Nothing
   recents <- Projects.recentViews sess.user.id pid
   appCtx <- ask @AuthContext
   let slackConfigured = not $ T.null appCtx.config.slackConnectBotToken
@@ -116,7 +119,7 @@ homeGetH pid = do
   addRespHeaders
     $ HomePage
     $ PageCtx bw{pageTitle = "Home", menuItem = Just "Home"}
-    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
+    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, pendingGitHub, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
   where
     -- Charts that render on their own: a widget needing its dashboard's variables or constants would only show an error here.
     homeWidget vm w = do
@@ -156,6 +159,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       connectAgent_
     askBox_
     statusBar_
+  whenJust d.pendingGitHub \cid -> div_ [class_ "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-strokeWeak p-4"] do
+    p_ [class_ "text-sm"] "GitHub is installed. Choose which repositories Monoscope can review."
+    a_ [href_ $ urls.repositoryConnectGet d.pid (Just cid), class_ "btn btn-sm btn-primary"] "Choose repositories for PR reviews"
   whenJust (mfilter (not . (.invited)) d.slack) slackConnectCard_
   alerts_
   let flagged kind = filter ((== kind) . (.kind)) d.highlights
