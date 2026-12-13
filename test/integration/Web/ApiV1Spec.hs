@@ -54,19 +54,21 @@ import Servant (NoContent (..), ResponseHeader (..), getResponse, lookupResponse
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
 import System.Environment (setEnv, unsetEnv)
 import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Server qualified as Server
 import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
+import UnliftIO.Exception qualified as UnliftIO
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
 import Web.Auth (resolveApiPrincipal)
 import Web.Auth qualified as Auth
 import Web.FormUrlEncoded qualified as Form
-import Web.OAuth qualified as OAuth
-import UnliftIO.Exception qualified as UnliftIO
 import Web.MCP qualified as MCP
+import Web.OAuth qualified as OAuth
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
 import Web.Routes qualified as Routes
@@ -733,11 +735,12 @@ spec = describe "API v1" do
           challenge = Just "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
           authReq redirect pkce = OAuth.AuthorizeRequest (Just "code") (Just cid) (Just redirect) (Just "st8") pkce (Just "S256") (Just "mcp") (Just $ Auth.mcpResource host Nothing)
           consentPage redirect = renderT . getResponse <$> runAuthHandler tr (OAuth.authorizeH (authReq redirect challenge))
-          decide pkce d = runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback pkce) <> Form.toForm ([("project_id", testPid.toText), ("decision", d)] :: [(Text, Text)])) <&> \h -> case lookupResponseHeader @"Location" h of
-            Header l -> l
-            _ -> ""
+          decide pkce d =
+            runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback pkce) <> Form.toForm ([("project_id", testPid.toText), ("decision", d)] :: [(Text, Text)])) <&> \h -> case lookupResponseHeader @"Location" h of
+              Header l -> l
+              _ -> ""
           param k url = join $ List.lookup k $ H.parseQueryText $ encodeUtf8 $ T.drop 1 $ T.dropWhile (/= '?') url
-      consentPage callback >>= (`shouldContainAll` ["Claude", "claude.ai", "name=\"project_id\"", testPid.toText])
+      consentPage callback >>= (`shouldContainAll` ["Claude", "claude.ai", "name=\"project_id\"", testPid.toText, "Use self-hosted", "name=\"instance_url\""])
       -- An unregistered redirect is an error page, never a redirect: no open redirect.
       consentPage "https://evil.test/cb" >>= (`shouldContainAll` ["does not match"])
       denied <- decide challenge "deny"
@@ -769,6 +772,56 @@ spec = describe "API v1" do
       -- Revoking either token ends the grant's session.
       fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 $ tokenField "refresh_token" rotated)] `shouldReturn` 200
       mcpList [bearer rotatedAccess] `shouldReturn` 401
+
+      -- Self-hosted (#1337): the instance must be a public https origin answering /api/v1/me to the key
+      -- (test/golden serves selfhosted.example.com 200 and stale.example.com 404); a refusal re-renders
+      -- the page with the reason and never the key.
+      let selfHosted url secret =
+            Servant.runHandler
+              $ effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider
+              $ atAuthToBase tr.trSessAndHeader
+              $ OAuth.authorizePostH
+              $ Form.toForm (authReq callback challenge)
+              <> Form.toForm ([("project_id", "self_hosted"), ("instance_url", url), ("api_key", secret), ("decision", "allow")] :: [(Text, Text)])
+          refused url = selfHosted url "sk-self" <&> either (\e -> (Servant.errHTTPCode e, decodeUtf8 @Text (Servant.errBody e))) (const (0, ""))
+      forM_ @[] [("http://selfhosted.example.com", "https address"), ("https://10.0.0.8", "private or local"), ("https://[fd00::1]", "private or local"), ("https://stale.example.com", "v0.6.20 or later")] \(url, why) ->
+        refused url >>= \(st, page) -> (st, why `T.isInfixOf` page, url `T.isInfixOf` page, "sk-self" `T.isInfixOf` page) `shouldBe` (422, True, True, False)
+      relayCode <-
+        selfHosted "https://SelfHosted.example.com/" "sk-self" >>= \case
+          Right h | Header l <- lookupResponseHeader @"Location" h, Just c <- param "code" l -> pure c
+          other -> fail $ "no relay code: " <> show (void other)
+      (_, relayTokens) <- formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 relayCode), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", verifier)]
+      let relayAccess = tokenField "access_token" relayTokens
+      -- The key is sealed at rest, and the grant names no cloud project.
+      dbQuery tr [sql|SELECT project_id IS NULL, relay_url, relay_key NOT LIKE '%sk-self%' FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` [(True, "https://selfhosted.example.com" :: Text, True)]
+      -- The relay dials what 'tenantManager' vets; here every name resolves to the loopback fake instance,
+      -- over plain http since a test cannot present a trusted certificate (the stored origin is https-only).
+      (tenant, _, _) <- Config.newProbeManagers (const $ Config.resolveHost "127.0.0.1") (const False)
+      seen <- newIORef []
+      instanceAnswer <- newIORef H.status200
+      let fakeInstance req respond = do
+            body <- Wai.strictRequestBody req
+            modifyIORef' seen ((Wai.rawPathInfo req, List.lookup "Authorization" (Wai.requestHeaders req), body) :)
+            answer <- readIORef instanceAnswer
+            respond $ Wai.responseLBS answer [(H.hContentType, "application/json"), ("Mcp-Session-Id", "sess-1"), ("Set-Cookie", "instance=1")] "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}"
+          server = Server.mkServer tr.trLogger tr.trATCtx{tenantManager = tenant} tr.trTracerProvider
+      Warp.testWithApplication (pure fakeInstance) \port -> do
+        dbExec tr [sql|UPDATE users.oauth_grants SET relay_url = ? WHERE relay_url IS NOT NULL|] (Only $ "http://instance.test:" <> show @Text port)
+        let relayed = request server H.methodPost "/api/v1/mcp" [json, bearer relayAccess] (AE.encode $ rpc "tools/list" [])
+        r <- relayed
+        (status r, WT.simpleBody r, List.lookup "Mcp-Session-Id" (WT.simpleHeaders r), List.lookup "Set-Cookie" (WT.simpleHeaders r))
+          `shouldBe` (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}", Just "sess-1", Nothing)
+        readIORef seen `shouldReturn` [("/api/v1/mcp", Just "Bearer sk-self", AE.encode $ rpc "tools/list" [])]
+        -- Only the MCP endpoint is relayed, and the token is no cloud credential.
+        status <$> request server H.methodGet "/api/v1/schema" [bearer relayAccess] "" `shouldReturn` 401
+        length <$> readIORef seen `shouldReturn` 1
+        -- An instance refusing its key ends the grant: the client is challenged to authorize again.
+        writeIORef instanceAnswer H.status401
+        refusedKey <- relayed
+        (status refusedKey, isJust $ List.lookup "WWW-Authenticate" (WT.simpleHeaders refusedKey)) `shouldBe` (401, True)
+        dbOne tr [sql|SELECT count(*) FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` (0 :: Int)
+        status <$> relayed `shouldReturn` 401
+        length <$> readIORef seen `shouldReturn` 2
 
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
