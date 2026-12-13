@@ -7,6 +7,7 @@
 set -u
 export HOME="${HOME:-/tmp}" TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 PROOF_MEDIA=/tmp/monoscope-proof-media
 mkdir -p "$PROOF_MEDIA"
+rm -f /tmp/monoscope-setup.env
 emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 -w0 "$3"; printf '\n::monoscope-%s-end::\n' "$1"; }
 command -v asciinema >/dev/null || exit 127
 if [ -n "${2:-}" ]; then
@@ -14,7 +15,12 @@ if [ -n "${2:-}" ]; then
   source_state() { git -c safe.directory='*' rev-parse HEAD 2>&1; git -c safe.directory='*' status --porcelain --untracked-files=no 2>&1; }
   before=$(source_state)
   SECONDS=0
-  if ! bash /tmp/monoscope-setup.sh > /tmp/monoscope-setup.log 2>&1; then
+  # The command runs in another shell, so what the setup exports (a database's port, a toolchain's PATH) is saved for it.
+  cat > /tmp/monoscope-setup-run.sh <<'SH'
+trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-setup.env' EXIT
+. /tmp/monoscope-setup.sh
+SH
+  if ! bash /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
     tail -c 1500 /tmp/monoscope-setup.log
     # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
     for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done
@@ -42,9 +48,10 @@ printf %s "$1" | base64 -d > /tmp/monoscope-proof.sh
 cat > /tmp/monoscope-proof-lib.sh <<'SH'
 run() { printf '\033[36m$ %s\033[0m\n' "$1"; local status=0; eval "$1" > /tmp/monoscope-run.out 2>&1 || status=$?; cat /tmp/monoscope-run.out; [ -z "$(tail -c 1 /tmp/monoscope-run.out)" ] || echo; printf '\033[90mexit %s\033[0m\n' "$status"; return "$status"; }
 SH
+(if [ -f /tmp/monoscope-setup.env ]; then . /tmp/monoscope-setup.env; fi
 asciinema rec --quiet --overwrite --cols 110 --rows 32 --idle-time-limit 2 \
   --command 'BASH_ENV=/tmp/monoscope-proof-lib.sh bash /tmp/monoscope-proof.sh; echo $? > /tmp/monoscope-proof.status' \
-  /tmp/monoscope-proof.cast </dev/null >/dev/null 2>/tmp/monoscope-proof.err || cat /tmp/monoscope-proof.err
+  /tmp/monoscope-proof.cast </dev/null >/dev/null 2>/tmp/monoscope-proof.err || cat /tmp/monoscope-proof.err)
 status=$(cat /tmp/monoscope-proof.status 2>/dev/null || echo 125)
 if [ -s /tmp/monoscope-proof.cast ] && [ "$(stat -c %s /tmp/monoscope-proof.cast)" -le 524288 ]; then
   emit cast "" /tmp/monoscope-proof.cast
