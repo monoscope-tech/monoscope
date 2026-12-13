@@ -814,6 +814,8 @@ spec = describe "API v1" do
         readIORef seen `shouldReturn` [("/api/v1/mcp", Just "Bearer sk-self", AE.encode $ rpc "tools/list" [])]
         -- Only the MCP endpoint is relayed, and the token is no cloud credential.
         status <$> request server H.methodGet "/api/v1/schema" [bearer relayAccess] "" `shouldReturn` 401
+        -- An oversized request is refused before it is read or sent.
+        status <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = H.methodPost, Wai.requestHeaders = [json, bearer relayAccess], Wai.requestBodyLength = Wai.KnownLength 1_100_000} "/api/v1/mcp")) server `shouldReturn` 413
         length <$> readIORef seen `shouldReturn` 1
         -- An instance refusing its key ends the grant: the client is challenged to authorize again.
         writeIORef instanceAnswer H.status401

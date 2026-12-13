@@ -21,8 +21,6 @@ module Web.OAuth (
   Consent,
   authorizeH,
   authorizePostH,
-  RelayRefusal (..),
-  relayOrigin,
   mcpRelay,
 ) where
 
@@ -53,7 +51,7 @@ import Lucid
 import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
-import Network.HTTP.Types (hAuthorization, renderSimpleQuery, status401, status502, statusCode)
+import Network.HTTP.Types (hAuthorization, renderSimpleQuery, status401, status413, status502, statusCode)
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Network.Wai qualified as Wai
 import Network.Wreq qualified as Wreq
@@ -542,7 +540,11 @@ mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe
       key <- MaybeT $ either (const $ Nothing <$ outcome "unsealable") (pure . Just) $ decryptSecret (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) sealed
       pure (sessId, origin, key)
     outcome o = Metrics.bump Metrics.mcpRelayCalls [("outcome", OA.toAttribute @Text o)]
-    forward (sessId, origin, key) = do
+    -- JSON-RPC requests are small: a body of unknown or over 1 MiB length is refused before it is read.
+    forward grant = case Wai.requestBodyLength req of
+      Wai.KnownLength n | n <= 1_048_576 -> relay grant
+      _ -> respond $ Wai.responseLBS status413 [] ""
+    relay (sessId, origin, key) = do
       body <- Wai.strictRequestBody req
       upstream <- HC.parseRequest $ toString $ origin <> mcpPath
       let sent = upstream{HC.method = Wai.requestMethod req, HC.requestHeaders = (hAuthorization, "Bearer " <> key) : filter ((`elem` ["Accept", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"]) . fst) (Wai.requestHeaders req), HC.requestBody = HC.RequestBodyLBS body, HC.redirectCount = 0}
@@ -557,5 +559,5 @@ mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe
               outcome "relayed"
               respond $ Wai.responseStream (HC.responseStatus res) (filter ((`elem` ["Content-Type", "Mcp-Session-Id", "Cache-Control"]) . fst) (HC.responseHeaders res)) \write flush ->
                 -- A body past 16 MiB ends there.
-                let pump left = HC.brRead (HC.responseBody res) >>= \c -> unless (BS.null c || BS.length c > left) (write (byteString c) >> flush >> pump (left - BS.length c))
+                let pump left = HC.brRead (HC.responseBody res) >>= \c -> unless (BS.null c || left <= 0) (write (byteString $ BS.take left c) >> flush >> pump (left - BS.length c))
                  in pump (16_777_216 :: Int)
