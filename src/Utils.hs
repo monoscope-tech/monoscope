@@ -106,7 +106,7 @@ module Utils (
   renderSummaryElements,
   summaryForDetailView,
   calculateCycleStartDate,
-  usageCountableDays,
+  retentionHorizon,
   usageSettleTime,
   usageWindowStart,
   -- Store-safe text and JSON for PG `jsonb` and TimeFusion ingest paths.
@@ -2035,12 +2035,12 @@ calculateCycleStartDate start current =
    in UTCTime cycleStartDay (timeOfDayToTime timeOfDay)
 
 
--- | Telemetry retention, in days. Usage cannot be counted past this — the rows
--- are deleted — so a billing window that reaches further back can never be
--- satisfied. Enforced infra-side (TimescaleDB/TimeFusion), not by the app, so
--- this mirrors that setting rather than controlling it.
-usageCountableDays :: Integer
-usageCountableDays = 7
+-- | The oldest telemetry still retained at @t@ (7 days). Usage cannot be counted past this — the
+-- rows are deleted — so a billing window that reaches further back can never be satisfied.
+-- Enforced infra-side (TimescaleDB/TimeFusion), not by the app, so this mirrors that setting
+-- rather than controlling it.
+retentionHorizon :: UTCTime -> UTCTime
+retentionHorizon = addUTCTime (-(7 * 86400))
 
 
 -- | How long a usage window waits for its rows to land before it is counted. Ingest runs
@@ -2071,7 +2071,7 @@ usageSettleTime = 900
 -- True
 usageWindowStart :: UTCTime -> UTCTime -> UTCTime -> UTCTime
 usageWindowStart lastReported cycleStart now =
-  lastReported `max` cycleStart `max` addUTCTime (negate . fromInteger $ usageCountableDays * 86400) now
+  lastReported `max` cycleStart `max` retentionHorizon now
 
 
 -- | Drop empty values for @key@ before a form is decoded.

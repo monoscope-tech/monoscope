@@ -3544,6 +3544,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- setupApproval_refusesOffline (Talstack, 2026-12-12): refused before any judgement, even one that would approve it.
     runTestBg frozenTime tr (deciding (judged 0.1) $ Impact.approveSetup middle "cabal build exe:app --offline && ./app")
       `shouldReturn` Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
+    -- setupApproval_refusesEnvFileAfterStub (Talstack, 2026-12-13): .env.dist's empty WORKOS_* replaced the stub's, so logins 404ed.
+    runTestBg frozenTime tr (deciding (judged 0.1) $ Impact.approveSetup middle "set -a; eval \"$(proof-stub workos)\"; set +a\nset -a\n. /tmp/proof/env\nset +a\n./app")
+      `shouldReturn` Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
     saveReached 10 "patched app" Agent.AppAnswers 20 20
     progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)
@@ -3634,6 +3637,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let dying = "mkdir -p /tmp/proof && echo 'Variable not found for: POSTMARKAPP_API_TOKEN' > /tmp/proof/app.log && echo 'app did not answer' && exit 1"
     (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just dying) "true"]
     (Media.setupReach (decodeUtf8 out) >>= (.failure)) `shouldSatisfy` any ("POSTMARKAPP_API_TOKEN" `T.isInfixOf`)
+
+  -- PR #1300's review, 2026-12-13: the setup started Postgres on a free port, but the command ran in a new shell
+  -- without the setup's exports, so its integration test dialled 5432.
+  it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do
+    writeFileText (bin </> "asciinema") "#!/bin/sh\nwhile [ \"$1\" != --command ]; do shift; done\nsh -c \"$2\"\n"
+    void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
+    let exporting = "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just exporting) "case $PATH in /opt/toolchain/bin:*) exit $((DB_PORT % 256));; esac"]
+    decodeUtf8 out `shouldSatisfy` T.isInfixOf "monoscope-proof-failed: exit 18"
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,
@@ -5243,6 +5255,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, finished_at = now(), created_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "x" "PR #792 already fixes it" (Just 792), addUTCTime (-120 * 3600) now, fid2)
     dbExec tr "UPDATE projects.issue_fix_runs SET created_at = ? WHERE id = ?" (addUTCTime (-120 * 3600) now, fid2)
     candidates `shouldReturn` []
+    -- autofixRetry_newImageOnUnmovedBaseIsANewRun (Talstack, 2026-12-11): under one name per base, the retry's setup
+    -- differed only by image, so createRun refused it and the sweep re-picked the issue hourly without retrying it.
+    let image = UUIDId . UUID.fromWords 96 0 0
+    for_ [1, 2] \n -> runQueryEffect tr (Fixes.createRun testPid (Fixes.runName issue base (image n)) issue mapping.id base (image n)) `shouldReturn` Just (Fixes.runName issue base (image n))
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"

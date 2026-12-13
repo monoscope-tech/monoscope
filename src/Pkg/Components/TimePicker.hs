@@ -1,5 +1,6 @@
 module Pkg.Components.TimePicker (
   defaultSince,
+  parseSince,
   parseTimeRange,
   parseTimeRangeWith,
   LiveDataMode (..),

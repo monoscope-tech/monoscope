@@ -140,7 +140,9 @@ agentExclusions = one ("submit_rrweb_event", "Browser session telemetry ingestio
 -- always wins on a name collision (none expected today, but cheap to enforce).
 allTools :: OpenApi -> (Projects.ProjectId -> Maybe Text -> Text -> ATBaseCtx (Either Text AE.Value)) -> Map Text (Tool Dispatch)
 allTools spec nlSearch =
-  Map.fromList [(tool.name, fmap (\op -> uncurry ViaComposite (compositeRoute op) (interpretComposite op)) tool) | tool <- Catalog.compositeTools] <> mkToolsFromOpenApi
+  Map.map (\t -> t{inputSchema = enforcedFormats t.inputSchema})
+    $ Map.fromList [(tool.name, fmap (\op -> uncurry ViaComposite (compositeRoute op) (interpretComposite op)) tool) | tool <- Catalog.compositeTools]
+    <> mkToolsFromOpenApi
   where
     -- The LLM tools spend the project's metered AI allowance, so they are writes, refused
     -- to the demo, viewers and read-only keys as any POST but a query is.
@@ -236,7 +238,7 @@ openApiTool spec p m op =
   Tool
     { name = maybe derivedName (.name) operation
     , description = fromMaybe (decodeUtf8 m <> " " <> p) ((op ^. OA.description) <|> (op ^. OA.summary) <|> fmap (.summary) operation)
-    , inputSchema = enforcedFormats $ withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc . over _Object (KM.insertWith (\_ old -> old) "type" "object")) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
+    , inputSchema = withDefinitions $ schemaObject (maybe id (KM.insert "body" . described bodyDoc . over _Object (KM.insertWith (\_ old -> old) "type" "object")) bodySchema $ KM.fromList [(AK.fromText (q ^. OA.name), paramSchemaJson q) | q <- params]) requireds
     , agentPolicy = Catalog.accessPolicy <$> (operation >>= (.access))
     , dispatch = ViaOpenApi OpenApiBinding{method = m, path = p, pathParams = namesIn OA.ParamPath, queryParams = namesIn OA.ParamQuery, bodyRequired = bodyReq, outputSchema = documentedOutput}
     }
@@ -252,19 +254,6 @@ openApiTool spec p m op =
     -- Body fields come from derived schemas, which carry no per-field prose.
     documentFields defName = transform $ over (key "properties" . _Object) $ KM.mapWithKey \field ->
       over _Object \prop -> if KM.member "description" prop then prop else maybe prop (\d -> KM.insert "description" (AE.String d) prop) (fieldDoc defName (AK.toText field))
-    -- OpenAPI's int64/double are not JSON Schema formats, and its time pattern is spelled date-time there.
-    -- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
-    -- A documented default or range becomes schema, leaving the description to say what the value means.
-    enforcedFormats = transform $ over _Object \o ->
-      boundsFromDescription
-        $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
-        $ case KM.lookup "format" o >>= preview _String of
-          Just "yyyy-mm-ddThh:MM:ssZ" -> KM.insert "format" "date-time" o
-          Just f | f `elem` ["int64", "int32", "double", "float"] -> KM.delete "format" o
-          _ -> o
-    boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
-      (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
-      _ -> o
     operation = Map.lookup (m, p) apiOperations
     params = mapMaybe (preview OA._Inline) (op ^. OA.parameters)
     namesIn loc = [q ^. OA.name | q <- params, q ^. OA.in_ == loc]
@@ -361,7 +350,7 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("email", "Email of the person to add. An unknown email creates a user who can sign in with it. Give this or user_id.")
         , ("user_id", "Id of an existing user, from list_members of another project or a prior add_member. Give this or email.")
         , ("permission", "Role to grant: view (read only), edit (change monitors, dashboards, issues) or admin (also manage members, teams, keys and the project). Defaults to view.")
-        , ("MemberPatch.permission", "New role for the member: view, edit or admin.")
+        , ("MemberPatch.permission", "The member's new role; edit allows changing monitors, issues and dashboards, admin also manages members and keys.")
         , ("title", "Name shown in listings.")
         , ("MonitorAlertConfig.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
         , ("MonitorPatch.title", "Monitor name, shown in alerts and listings; apply_monitor matches existing monitors by it.")
@@ -819,6 +808,23 @@ serve reg host pid env = do
                ]
 
 
+-- OpenAPI's int64/double are not JSON Schema formats, and its time pattern is spelled date-time there.
+-- An Int's minimum/maximum only restate the machine type, contradicting the documented range.
+-- A documented default or range becomes schema, leaving the description to say what the value means.
+enforcedFormats :: AE.Value -> AE.Value
+enforcedFormats = transform $ over _Object \o ->
+  boundsFromDescription
+    $ KM.filterWithKey (\k v -> not (k `elem` ["minimum", "maximum"] && maybe False ((>= 2147483647) . abs) (v ^? _Number)))
+    $ case KM.lookup "format" o >>= preview _String of
+      Just "yyyy-mm-ddThh:MM:ssZ" -> KM.insert "format" "date-time" o
+      Just f | f `elem` ["int64", "int32", "double", "float"] -> KM.delete "format" o
+      _ -> o
+  where
+    boundsFromDescription o = case (KM.lookup "type" o, KM.lookup "description" o >>= preview _String) of
+      (Just "integer", Just d) | (bounds@(_ : _), rest) <- schemaBounds d -> KM.insert "description" (AE.String rest) (foldr (\(k, n) -> KM.insertWith (\_ old -> old) k (AE.toJSON n)) o bounds)
+      _ -> o
+
+
 -- | Output schemas for tools whose results are dynamic JSON rather than a typed response. Like the
 -- derived ones they document rather than constrain: every type admits null and nothing is required.
 dynamicOutputs :: Map Text AE.Value
@@ -865,9 +871,27 @@ dynamicOutputs =
       ( "list_facets"
       , [aesonQQ|{"type": "object", "description": "One key per faceted field (a dotted path such as resource.service.name), each listing its most frequent values.", "properties": {
           "source": {"type": ["string", "null"], "description": "fallback when the values were computed live because no summary was cached; absent otherwise."}},
-          "additionalProperties": {"type": ["array", "string", "null"], "items": {"type": "object", "properties": {
+          "additionalProperties": {"type": ["array", "null"], "description": "The field's most frequent values, most frequent first.", "items": {"type": "object", "properties": {
             "value": {"type": ["string", "null"], "description": "A value the field took."},
             "count": {"type": ["integer", "null"], "description": "How many events had it in the window."}}}}}|]
+      )
+    ,
+      ( "upsert_dashboard_widget"
+      , [aesonQQ|{"type": "object", "description": "The widget as saved; other definition fields (axes, thresholds, columns, display options) appear when set.", "properties": {
+          "id": {"type": ["string", "null"], "description": "Widget id; pass it again to replace this widget, or to delete_dashboard_widget."},
+          "type": {"type": ["string", "null"], "description": "Widget kind, e.g. timeseries, stat, table, logs or top_list."},
+          "title": {"type": ["string", "null"], "description": "Title shown on the dashboard."},
+          "subtitle": {"type": ["string", "null"], "description": "Secondary line under the title."},
+          "query": {"type": ["string", "null"], "description": "The KQL query the widget runs."},
+          "sql": {"type": ["string", "null"], "description": "Raw SQL the widget runs instead of KQL, if set."},
+          "unit": {"type": ["string", "null"], "description": "Unit of the values, e.g. ms."},
+          "summarize_by": {"type": ["string", "null"], "description": "How a stat collapses its series: sum, max, min, count, mean, rate or last."},
+          "layout": {"type": ["object", "null"], "description": "Position and size in the 12-column grid.", "properties": {
+            "x": {"type": ["integer", "null"], "description": "Column of the left edge."},
+            "y": {"type": ["integer", "null"], "description": "Row of the top edge."},
+            "w": {"type": ["integer", "null"], "description": "Width in grid columns."},
+            "h": {"type": ["integer", "null"], "description": "Height in grid rows."}}},
+          "children": {"type": ["array", "null"], "description": "For a group widget, the widgets inside it.", "items": {"type": "object"}}}}|]
       )
     ,
       ( "get_event_context"
@@ -1108,23 +1132,22 @@ setupPage :: Wai.Request -> (Wai.Response -> IO Wai.ResponseReceived) -> ATBaseC
 setupPage req send = do
   url <- Reader.asks @AuthContext \ctx -> mcpResource ctx.config.hostUrl (decodeUtf8 <$> Wai.requestHeaderHost req)
   let wantsStream = any (\(k, v) -> k == H.hAccept && "text/event-stream" `BS.isInfixOf` v) (Wai.requestHeaders req)
-      snippet = pre_ [style_ "text-align:left;background:#f3f4f6;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all"] . toHtml
+      snippet = pre_ [class_ "mt-2 whitespace-pre-wrap break-all rounded-lg bg-fillWeak p-3 font-mono text-xs text-textStrong"] . toHtml
+      section title body = h2_ [class_ "mt-6 text-sm font-semibold text-textStrong"] title >> body
+      note = p_ [class_ "mt-1 text-sm text-textWeak"]
       page = plainPage_ "MCP server" do
-        h1_ [style_ "font-size:1.5rem"] "Monoscope MCP server"
-        p_ "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
+        h1_ [class_ "text-xl font-semibold text-textStrong"] "Monoscope MCP server"
+        p_ [class_ "mt-2 text-sm text-textWeak text-pretty"] "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
         snippet url
-        div_ [style_ "text-align:left"] do
-          h2_ [style_ "font-size:1.1rem"] "Claude"
-          p_ "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"
+        section "Claude" do
+          note "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"
           snippet $ "claude mcp add --transport http monoscope " <> url
-          h2_ [style_ "font-size:1.1rem"] "ChatGPT"
-          p_ "Settings → Apps → Advanced settings → enable Developer mode → Create app, paste the URL and choose OAuth."
-          h2_ [style_ "font-size:1.1rem"] "Cursor, VS Code and others"
-          snippet $ "{\"mcpServers\": {\"monoscope\": {\"url\": \"" <> url <> "\"}}}"
-          h2_ [style_ "font-size:1.1rem"] "With an API key"
-          p_ "Clients that cannot sign in can send a project API key (Settings → API keys) as a header:"
+        section "ChatGPT" $ note "Settings → Apps → Advanced settings → enable Developer mode → Create app, paste the URL and choose OAuth."
+        section "Cursor, VS Code and others" $ snippet $ "{\"mcpServers\": {\"monoscope\": {\"url\": \"" <> url <> "\"}}}"
+        section "With an API key" do
+          note "Clients that cannot sign in can send a project API key (Settings → API keys) as a header:"
           snippet "Authorization: Bearer <your API key>"
-        p_ $ a_ [href_ "https://monoscopehq.com/docs/ai/mcp/"] "Documentation"
+        a_ [href_ "https://monoscopehq.com/docs/ai/mcp/", class_ "link link-primary mt-6 inline-block text-sm"] "Documentation"
   liftIO
     $ send
       if not wantsStream && Wai.requestMethod req == H.methodGet

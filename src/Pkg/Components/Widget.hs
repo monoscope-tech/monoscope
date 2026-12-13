@@ -1245,7 +1245,8 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
               $ Utils.faSprite_ iconType "regular" ("w-3.5 h-3.5 " <> iconColor)
 
     -- Brand colour says it's a link; the underline waits for hover so it doesn't outweigh the title.
-    whenJust ctaM \(ctaTitle, uri) -> a_ [class_ "tap-target px-1 text-xs font-medium text-textBrand underline-offset-2 hover:underline", href_ uri] $ toHtml ctaTitle
+    -- A link without a query of its own takes the page's, so it opens in the same time range.
+    whenJust ctaM \(ctaTitle, uri) -> a_ [class_ "tap-target px-1 text-xs font-medium text-textBrand underline-offset-2 hover:underline", href_ uri, term "_" "on click if my.search is empty set my.search to location.search end"] $ toHtml ctaTitle
     whenJust ((,) "SQL" <$> Utils.nonEmptyT widget.sql <|> (,) "KQL" <$> Utils.nonEmptyT widget.query) \(label, query) -> do
       let popId = wId <> "-query-preview"
       div_

@@ -181,7 +181,7 @@ import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, storableJson, tokenFlow)
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, retentionHorizon, scrubNulText, storableJson, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -1250,14 +1250,18 @@ metricExemplars pid scope (lo, hi) limit = do
 -- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
 -- outside every window. Rows stored before TimeFusion stamped the column fall
 -- back to `timestamp`, as does a store that lacks the column, so this is safe to
--- deploy first. Never prune on `timestamp`: a sender can date a row anywhere.
+-- deploy first. Rows dated before the window's 'retentionHorizon' are not billed:
+-- retention deletes them anyway, and the bound is what lets TimeFusion prune date partitions
+-- (unbounded, a count read a project's whole history and timed out ~40 times an hour).
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
   stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
-  pure \s e -> case receiptFilter stamped s of
-    ByReceipt -> [HI.sql| ingested_at > #{s} AND ingested_at <= #{e}|]
-    ByReceiptOrLegacyTimestamp -> [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|]
-    ByTimestamp -> [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+  pure \s e ->
+    let retained = [HI.sql| AND timestamp > #{retentionHorizon s}|]
+     in case receiptFilter stamped s of
+          ByReceipt -> [HI.sql| ingested_at > #{s} AND ingested_at <= #{e}|] <> retained
+          ByReceiptOrLegacyTimestamp -> [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|] <> retained
+          ByTimestamp -> [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
 
 
 data ReceiptFilter = ByReceipt | ByReceiptOrLegacyTimestamp | ByTimestamp

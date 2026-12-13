@@ -496,6 +496,9 @@ spec = describe "API v1" do
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
       (.active) <$> runB (ApiH.apiKeyDeactivate keyActor testPid key'.summary.id) `shouldReturn` False
+      -- apiKeyActivate_deactivatedKey_isNotFound: activation looked the key up among ACTIVE keys only, so it
+      -- 404'd on every key it could reactivate (2026-12-12, a revoked self-telemetry key had to be restored in SQL).
+      (.active) <$> runB (ApiH.apiKeyActivate keyActor testPid key'.summary.id) `shouldReturn` True
 
       me <- runB $ ApiH.apiMe testPid
       (me.projectId, me.project.id) `shouldBe` (testPid, testPid)
@@ -506,7 +509,7 @@ spec = describe "API v1" do
       -- left no audit entry, so a leaked key or an unexpected admin showed nothing on the audit page.
       map (\e -> (e.event, e.actorKind, e.actor))
         <$> runQueryEffect tr (Projects.projectActivity testPid [] (Just Projects.ASAudit) Nothing Nothing 100)
-        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
+        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_activated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
 
     it "tenant scoping: another project's resources are 404 by id and absent from listings" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -678,14 +681,16 @@ spec = describe "API v1" do
               <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
               <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
       filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
-      -- Every tool documents its result (only a dashboard widget's definition stays opaque), and no
-      -- integer argument advertises the Int64 range in place of its documented one.
-      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` ["upsert_dashboard_widget"]
+      -- Every tool documents its result, and no integer argument advertises the Int64 range in place
+      -- of its documented one.
+      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` []
       [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
       (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
       -- Timestamps keep a format clients understand; a dashboard's widgets are typed, not opaque.
       let tool n = fromMaybe AE.Null $ find (\t -> t ^? key "name" . _String == Just n) tools
       tool "list_audit_events" ^? key "inputSchema" . key "properties" . key "before" . key "format" . _String `shouldBe` Just "date-time"
+      -- Composite tools get the same schema treatment as OpenAPI ones.
+      tool "find_error_patterns" ^? key "inputSchema" . key "properties" . key "limit" . key "default" . _Integer `shouldBe` Just 20
       tool "get_dashboard_data" ^? key "outputSchema" . cosmos . key "RenderedWidget" . key "properties" . key "rows" . key "description" . _String `shouldSatisfy` maybe False ("epoch seconds" `T.isInfixOf`)
       [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
         `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
