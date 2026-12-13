@@ -5255,6 +5255,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, finished_at = now(), created_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "x" "PR #792 already fixes it" (Just 792), addUTCTime (-120 * 3600) now, fid2)
     dbExec tr "UPDATE projects.issue_fix_runs SET created_at = ? WHERE id = ?" (addUTCTime (-120 * 3600) now, fid2)
     candidates `shouldReturn` []
+    -- autofixRetry_newImageOnUnmovedBaseIsANewRun (Talstack, 2026-12-11): under one name per base, the retry's setup
+    -- differed only by image, so createRun refused it and the sweep re-picked the issue hourly without retrying it.
+    let image = UUIDId . UUID.fromWords 96 0 0
+    for_ [1, 2] \n -> runQueryEffect tr (Fixes.createRun testPid (Fixes.runName issue base (image n)) issue mapping.id base (image n)) `shouldReturn` Just (Fixes.runName issue base (image n))
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"
