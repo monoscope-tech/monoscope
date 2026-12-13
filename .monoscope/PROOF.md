@@ -49,8 +49,10 @@ Prove a pure behaviour with the doctest or unit test the pull request adds, as t
 
 Integration tests and the running server need TimescaleDB with `timescaledb_toolkit` (migration 0001)
 and TimeFusion; `proof-service start postgres@16+timescaledb` and `proof-service start timefusion` provide
-both (TimeFusion brings its own MinIO). For an integration test, export `USE_EXTERNAL_DB=true`, the
-database's host and port, and `TIMEFUSION_PG_TEST_URL` from them before `cabal test integration-tests`.
+both (TimeFusion brings its own MinIO). The harness finds that Postgres through `DB_HOST` and `DB_PORT`
+only, never `DATABASE_URL`; the setup below writes both, with `TIMEFUSION_PG_TEST_URL`, to
+`/tmp/proof/test.env`, so an integration test runs as
+`run ". /tmp/proof/test.env && cabal test integration-tests --test-options='--match \"BillingSpec\"'"`.
 
 ## UI changes
 
@@ -60,6 +62,9 @@ Setup (unrecorded; it writes only under /tmp and the agent's home):
 db=$(proof-service start postgres@16+timescaledb)
 tf=$(proof-service start timefusion)
 psql "$db" -c 'create database monoscope'
+mkdir -p /tmp/proof
+hostport=${db#*@}; hostport=${hostport%%/*}
+printf 'export USE_EXTERNAL_DB=true DB_HOST=%s DB_PORT=%s TIMEFUSION_PG_TEST_URL=%s\n' "${hostport%:*}" "${hostport#*:}" "$tf" > /tmp/proof/test.env
 server=$(cabal list-bin exe:monoscope-server | tail -n 1)
 (DATABASE_URL="${db%/postgres}/monoscope" TIMEFUSION_PG_URL="$tf" PORT=8080 ENVIRONMENT=DEV \
   MIGRATE_AND_INITIALIZE_ON_START=True SHOW_DEMO_PROJECT=True ENABLE_BACKGROUND_JOBS=False ENABLE_KAFKA_SERVICE=False \

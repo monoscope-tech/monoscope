@@ -71,7 +71,7 @@ Integration tests use `USE_EXTERNAL_DB=true` for:
 
 ### Requirements
 
-- PostgreSQL running on `localhost:5432`
+- PostgreSQL at `DB_HOST`:`DB_PORT` (default `localhost:5432`; `DATABASE_URL` is never read)
 - User: `postgres`, Password: `postgres` (or set `EXTERNAL_DB_URL`)
 - TimescaleDB extension installed
 
