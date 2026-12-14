@@ -44,6 +44,7 @@ module Web.Auth (
   mcpResourceMetadata,
   isAppUrl,
   mcpPath,
+  mcpChallenge,
 ) where
 
 import Control.Error (note)
@@ -93,7 +94,7 @@ import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (craftSessionCookie, emptySessionCookie)
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (RequestHeaders, decodePathSegments, hAuthorization, hCookie, hUserAgent, methodGet, methodHead, methodPost, parseQueryText, renderSimpleQuery, urlEncode)
+import Network.HTTP.Types (HeaderName, RequestHeaders, decodePathSegments, hAuthorization, hCookie, hUserAgent, methodGet, methodHead, methodPost, parseQueryText, renderSimpleQuery, urlEncode)
 import Network.Wai (Request (queryString, rawPathInfo, rawQueryString, requestHeaderHost, requestHeaders, requestMethod))
 import Network.Wreq (FormParam ((:=)), defaults, header, responseBody)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper)
@@ -364,7 +365,7 @@ resolveApiPrincipal bearerToken pidM =
     oauthLike = oauthTokenPrefix `T.isPrefixOf` token
     oauth = do
       guard oauthLike
-      (sessId, pid) <- MaybeT $ EHasql.interpOne [HI.sql| SELECT session_id, project_id FROM users.oauth_grants WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() |]
+      (sessId, pid) <- MaybeT $ EHasql.interpOne [HI.sql| SELECT session_id, project_id FROM users.oauth_grants WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() AND project_id IS NOT NULL |]
       sessionPrincipal (Projects.PersistentSessionId sessId) pid
     sessionPrincipal sessId pid = do
       sess <- MaybeT $ Projects.getPersistentSession sessId
@@ -428,6 +429,11 @@ isAppUrl :: Text -> Text -> Text -> Bool
 isAppUrl path hostUrl u = u == onAppHost path hostUrl (Just $ hostOf u)
 
 
+-- | MCP clients start OAuth discovery from this challenge (RFC 9728).
+mcpChallenge :: Text -> Request -> (HeaderName, ByteString)
+mcpChallenge hostUrl req = ("WWW-Authenticate", encodeUtf8 $ "Bearer resource_metadata=\"" <> mcpResourceMetadata hostUrl (decodeUtf8 <$> requestHeaderHost req) <> "\", scope=\"" <> mcpScope <> "\"")
+
+
 hostOf :: Text -> Text
 hostOf = T.takeWhile (/= '/') . T.drop 3 . snd . T.breakOn "://"
 
@@ -446,9 +452,8 @@ apiKeyAuthHandler logger env = mkAuthHandler \req -> do
           & EHasql.runHasqlPool env.hasqlPool
           & Effectful.Reader.Static.runReader env
           & runEff
-      -- MCP clients start OAuth discovery from this challenge (RFC 9728).
       challenge e
-        | mcp && errHTTPCode e == 401 = e{errHeaders = ("WWW-Authenticate", encodeUtf8 $ "Bearer resource_metadata=\"" <> mcpResourceMetadata env.config.hostUrl (decodeUtf8 <$> requestHeaderHost req) <> "\", scope=\"" <> mcpScope <> "\"") : errHeaders e}
+        | mcp && errHTTPCode e == 401 = e{errHeaders = mcpChallenge env.config.hostUrl req : errHeaders e}
         | otherwise = e
   authed <- join <$> traverse (runEffs . (`resolveApiPrincipal` mbHeaderPid)) mbAuth
   principal <- case (mbHeaderPid, authed) of

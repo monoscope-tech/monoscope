@@ -227,6 +227,24 @@ spec = around withTestResources $ describe "Issues" do
     runTestBg frozenTime tr (Issues.selectIssueViews testPid) >>= traverse_ (call tr . IssuesPage.deleteViewPostH testPid . (.id))
     saved `shouldReturn` []
 
+  it "httpRegressions_compareRatesAndLatencyWithoutCustomMonitors" \tr -> do
+    key <- createTestAPIKey tr testPid "http"
+    let traffic route ago total failures duration = forM_ ([1 .. total] :: [Int]) \i -> do
+          tid <- T.replace "-" "" . DataUUID.toText <$> UUID.nextRandom
+          let attrs = [mkAttr "http.route" route, mkAttr "http.request.method" "GET", mkAttr "http.response.status_code" (if i <= failures then "503" else "200")]
+          ingestSpanReq tr
+            . withSpanDuration duration
+            $ mkSpanRequest tid (T.take 16 tid) Nothing ("GET " <> route) [] Nothing attrs (mkResource key []) (addUTCTime (-ago) frozenTime)
+        detect = runTestBg frozenTime tr $ BackgroundJobs.detectPerformanceIssues testPid >> Issues.liveHighlights testPid
+    traffic "/checkout" 5400 50 0 100_000_000
+    traffic "/checkout" 600 50 15 600_000_000
+    traffic "/stable" 5400 50 5 100_000_000
+    traffic "/stable" 600 100 10 100_000_000
+    traffic "/new" 600 50 50 900_000_000
+    void $ eventually detect ((== 2) . length)
+    highlights <- detect
+    sort (map (.title) highlights) `shouldBe` ["5xx rate rose on test-service · GET /checkout", "p95 latency rose on test-service · GET /checkout"]
+
   -- Seeded through ingestion: CI's detectors read TimeFusion, which a Postgres INSERT never reaches.
   it "detectors open performance, frontend and feedback issues with their evidence" \tr -> do
     apiKey <- createTestAPIKey tr testPid "detector-key"

@@ -1,4 +1,4 @@
-module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit, clientDisconnects) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
@@ -32,7 +32,7 @@ import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
 import Network.HTTP.Types.Header (hCacheControl, hVary)
 import Network.Wai
-import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Handler.Warp (InvalidRequest (ConnectionClosedByPeer), defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
@@ -41,7 +41,7 @@ import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware, requestContext)
 import OpenTelemetry.Trace (TracerProvider)
-import OpenTelemetry.Trace.Core (addAttributes)
+import OpenTelemetry.Trace.Core (SpanStatus (Ok), addAttributes, setStatus)
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (frontendBuild)
 import Pages.Replay (processReplayEvents)
@@ -71,6 +71,7 @@ import System.Timeout (timeout)
 import System.Tracing (NotInstrumented, inRootSpan, withSpan_)
 import System.Types (ATBackgroundCtx, effToServantHandler, runBackground)
 import Web.Auth qualified as Auth
+import Web.OAuth qualified as OAuth
 import Web.Routes qualified as Routes
 
 
@@ -379,6 +380,16 @@ optionsMiddleware app req respond =
     else app req respond
 
 
+-- | A client that leaves mid-response (navigation, a closed stream) is not a server failure. The request span
+-- is marked Ok, which outranks the Error the tracing middleware sets next, and the exception still reaches
+-- Warp: absorbing it would skip Warp's keep-alive bookkeeping ("keepAliveRef not filled").
+clientDisconnects :: Middleware
+clientDisconnects app req respond =
+  app req respond `Safe.catch` \e -> do
+    when (e == ConnectionClosedByPeer) $ traverse_ (`setStatus` Ok) (Context.lookupSpan =<< requestContext req)
+    Safe.throwIO e
+
+
 runServer :: IOE :> es => LogBase.Logger -> AuthContext -> TracerProvider -> Eff es ()
 runServer appLogger env tp = do
   loggingMiddleware <- Logging.runLog (show env.config.environment) appLogger env.config.logLevel WaiLog.mkLogMiddleware
@@ -428,6 +439,7 @@ runServer appLogger env tp = do
           . heartbeatMiddleware
           . gzip compressionSettings
           . otelWaiMw
+          . clientDisconnects
           -- Behind the proxy the span's peer is the proxy; ingest reads the client from these ('deriveClientAddress').
           . (\app req respond -> traverse_ (\sp -> addAttributes sp $ HM.fromList [("http.request.header." <> decodeUtf8 (CI.foldedCase k), OA.toAttribute ([decodeUtf8 v] :: [Text])) | (k, v) <- requestHeaders req, k `elem` ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"]]) (Context.lookupSpan =<< requestContext req) >> app req respond)
           -- . loggingMiddleware
@@ -656,6 +668,7 @@ mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Applicati
 mkServer logger env tp =
   privateByDefault
     . agentChangesRefused
+    . OAuth.mcpRelay env
     $ genericServeTWithContext
       (effToServantHandler env logger tp)
       -- OTLP/HTTP handlers injected here: Routes can't import OtlpServer

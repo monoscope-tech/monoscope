@@ -54,6 +54,7 @@ module Models.Projects.GitSync (
   GitHubCredentialId,
   credentialCreds,
   getGitHubCredentials,
+  pendingGitHubInstallation,
   getGitHubCredential,
   upsertGitHubCredential,
   saveTokenCredential,
@@ -457,6 +458,16 @@ credentialCreds c = mkGitCreds c.installationId c.accessToken
 -- | A project's grants, most recently granted first.
 getGitHubCredentials :: DB es => ProjectId -> Eff es [GitHubCredential]
 getGitHubCredentials pid = Hasql.interp (selectFrom @GitHubCredential <> [HI.sql| WHERE project_id = #{pid} ORDER BY created_at DESC |])
+
+
+pendingGitHubInstallation :: DB es => ProjectId -> Eff es (Maybe GitHubCredentialId)
+pendingGitHubInstallation pid =
+  fmap HI.getOneColumn
+    <$> Hasql.interpOne
+      [HI.sql| SELECT c.id FROM projects.git_credentials c
+      WHERE c.project_id = #{pid} AND c.installation_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM projects.repositories r WHERE r.project_id = #{pid} AND r.credential_id = c.id)
+      ORDER BY c.created_at DESC LIMIT 1 |]
 
 
 -- | One credential, with its PAT decrypted.

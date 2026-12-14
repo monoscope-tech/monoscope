@@ -99,7 +99,7 @@ module Models.Projects.ImpactReviews (
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
-import Data.Char (isAsciiUpper, isDigit, isHexDigit)
+import Data.Char (isAsciiUpper, isDigit)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..), VmShape (..))
 import Data.Effectful.CodeReview qualified as Agent
@@ -281,15 +281,15 @@ decodeEvent body = do
   unless (event.action `elem` ["opened", "synchronize", "reopened", "ready_for_review", "closed", "converted_to_draft"]) $ Left UnsupportedAction
   (owner, repo) <- repositoryName event.repository
   unless (event.number > 0) $ Left InvalidPayload
-  let revision = event.pullRequest.head.revision
-  unless (T.length revision == 40 && T.all isHexDigit revision) $ Left InvalidPayload
+  let pr = event.pullRequest
+  unless (T.length pr.head.revision == T.length pr.base.revision && all (isRight . Agent.mkRevision) [pr.head.revision, pr.base.revision]) $ Left InvalidPayload
   pure $ pullRequestEvent owner repo event.installation.id event.number event.pullRequest
 
 
 -- | The event a fetched pull request implies, as if GitHub had just delivered it. A pull request Monoscope
 -- opened for a verified fix, from a branch of the same repository, is ready for review as a draft.
 pullRequestEvent :: Text -> Text -> Int64 -> Int -> Git.PullRequest -> PullRequestEvent
-pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, mergeCommit = guarded (\sha -> T.length sha == 40 && T.all isHexDigit sha) . T.toLower =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, mergeCommit = fmap Agent.revisionText . rightToMaybe . Agent.mkRevision =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
   where
     fixBranch = any (Artifacts.fixBranchPrefix `T.isPrefixOf`) pr.head.ref && isJust pr.head.repo && pr.head.repo == pr.base.repo
 

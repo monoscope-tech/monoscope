@@ -320,6 +320,7 @@ extra-source-files:
     static/migrations/0310_proof_setup_tried.sql
     static/migrations/0311_drop_safety_net_reprocess_jobs.sql
     static/migrations/0312_review_dismissal.sql
+    static/migrations/0313_0_drop_telemetry_hypertables_singly.sql
     static/migrations/0313_drop_postgres_telemetry_tables.sql
     static/migrations/0314_sustained_monitor_state.sql
     static/migrations/0315_monitor_generation_identity.sql
@@ -343,6 +344,8 @@ extra-source-files:
     static/migrations/0336_mcp_oauth.sql
     static/migrations/0337_otel_monitor_code_agent_health.sql
     static/migrations/0338_otel_monitor_apis_schema_usage.sql
+    static/migrations/0339_pr_review_sha256.sql
+    static/migrations/0340_mcp_oauth_relay.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -925,6 +928,7 @@ test-suite integration-tests
     , hs-opentelemetry-exporter-otlp
     , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-instrumentation-wai
     , hs-opentelemetry-propagator-w3c
     , hs-opentelemetry-sdk
     , hspec

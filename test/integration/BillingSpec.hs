@@ -185,31 +185,12 @@ spec = around withTestResources do
   it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let screen target = renderT <$> call tr (Onboarding.onboardingGetH pid target)
-    void $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" Nothing)
+    screen Nothing >>= (`shouldNotSatisfy` T.isInfixOf "monitorErrors")
+    void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories")
     screen Nothing >>= (`shouldContainAll` ["Step 2 of 4", "Connect GitHub"])
     screen (Just Onboarding.QuickStart) >>= (`shouldContainAll` ["Step 1 of 4", "Acme"])
     void $ testServant tr $ Onboarding.onboardingFinishPostH pid
     screen Nothing >>= (`shouldContainAll` ["Step 4 of 4", "Please pick a plan"])
-
-  it "onboardingQuickStart_concurrentSubmissionsCreateOneMonitor" \tr0 -> do
-    (tr, pid) <- onboarded tr0
-    void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))
-    dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60 AND deactivated_at IS NULL" (Only pid) `shouldReturn` 1
-
-  it "onboardingQuickStart_countsHttp5xxResponsesInsteadOfSpanStatus" \tr0 -> do
-    (tr, pid) <- onboarded tr0
-    let start = void $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories" (Just True))
-    dbExec tr "ALTER TABLE monitors.query_monitors ADD CONSTRAINT reject_starter CHECK (check_interval_mins <> 60) NOT VALID" ()
-    tryAny start >>= (`shouldSatisfy` isLeft)
-    dbExec tr "ALTER TABLE monitors.query_monitors DROP CONSTRAINT reject_starter" ()
-    start
-    key <- createTestAPIKey tr pid "starter"
-    now <- getCurrentTime
-    for_ ["200", "404", "503"] \code ->
-      ingestSpanLinked tr key "cafebabe11223344cafebabe11223344" ("1234567890abc" <> code) Nothing "checkout" [("http.response.status_code", code)] now
-    advanceMinutes tr 1
-    void $ captureNotifs tr BJ.checkTriggeredQueryMonitors
-    dbOne @_ @Double tr "SELECT current_value FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60" (Only pid) `shouldReturn` 1
 
   it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
@@ -219,7 +200,7 @@ spec = around withTestResources do
       Onboarding.QuickStartStep{} -> pass
       other -> expectationFailure $ "expected QuickStartStep, got " <> show other
     -- Submitting QuickStart saves project name + region and routes to MonitorUrl
-    (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{monitorErrors = Nothing, projectName = "Acme Cloud", location = "eu", next = "url"}
+    (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{projectName = "Acme Cloud", location = "eu", next = "url"}
     lookupResponseHeader @"HX-Redirect" qsHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=MonitorUrl")
     -- Creating uptime checks also creates an internal status page
     created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["{\"url\":\"https://api.acme.com/health\",\"name\":\"Acme Health\",\"expectedStatus\":200}"]}
@@ -901,6 +882,14 @@ spec = around withTestResources do
     length . lsPosts <$> lsAnswers 422 (addUTCTime 18000 frozenTime) `shouldReturn` 1
     lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected")]
     lsPosts <$> report tr pid (addUTCTime 21600 frozenTime) `shouldReturn` []
+    -- usageHold_rejectedMeterRetriedDaily (Engine/API Prod, LS sub 445873, rejected since April): each new
+    -- hourly chunk was sent, rejected and logged at attention again. Within a day of a rejection the meter's
+    -- new chunks wait, still owed; a day later one call settles them.
+    seedUsage tr pid (addUTCTime 22000 frozenTime) 7 0 0
+    lsPosts <$> lsAnswers 422 (addUTCTime 25200 frozenTime) `shouldReturn` []
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "pending")]
+    length . lsPosts <$> lsAnswers 422 (addUTCTime (16200 + 86400) frozenTime) `shouldReturn` 1
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "rejected")]
 
   -- "Engine/API Prod" (LS sub 445873) was left active = false, deleted_at IS NULL by a direct DB
   -- write while its subscription kept billing; once API-key lookup joined on projects.active its

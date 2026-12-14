@@ -6,8 +6,9 @@ real app, and CLI and script behaviour in the terminal.
 ## When not to prove
 
 Record nothing when the diff shows the whole change: docs and the README, comments, formatting,
-`.github/` workflows, `docker-compose.yml` and other deployment config the VM never runs, and test-only
-changes the test run already checks. A recording that only prints the changed lines proves nothing.
+`.github/` workflows, `docker-compose.yml` and other deployment config the VM never runs. A recording
+that only prints the changed lines proves nothing. A change to tests is not skipped: re-run the specs it
+changes (see Haskell changes), on base and head, so the recording shows them run.
 
 ## Choosing the evidence
 

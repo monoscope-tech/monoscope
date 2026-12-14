@@ -887,14 +887,23 @@ spec = do
       -- reset — an EMPTY SQLSTATE, as pgdog / datafusion-postgres send when resetting a backend
       -- mid-statement — instead of dead-lettering a batch the write path would accept. A real
       -- SQLSTATE stays poison: fail fast → DLQ.
-      let retryRead sqlState = do
+      let retryReadWithin budget t sqlState = do
             counter <- newIORef (0 :: Int)
-            res <- try @_ @SomeException $ runTestBg frozenTime tr $ Hasql.retryTransientEff 2_000_000 "read-gate" do
+            res <- try @_ @SomeException $ runTestBg frozenTime t $ Hasql.retryTransientEff budget "read-gate" do
               n <- atomicModifyIORef' counter \c -> (c + 1, c + 1)
               maybe (pure n) (throwIO . serverError) (sqlState n)
             (rightToMaybe res,) <$> readIORef counter
+          retryRead = retryReadWithin 2_000_000 tr
       retryRead (\n -> "" <$ guard (n < 3)) `shouldReturn` (Just 3, 3)
       retryRead (const $ Just "23505") `shouldReturn` (Nothing, 1)
+      -- Dec 2026: each TimeFusion restart logged hundreds of ERROR lines for retries that then succeeded.
+      -- A retry is a warning; only a budget the error outlasts needs a person.
+      let retriesIn = logsNamed "retryTransientEff: transient read error, retrying"
+          gaveUp = logsNamed "Transient database error outlasted its retry budget"
+      (_, recovered) <- withCapturedLogs tr \logged -> retryReadWithin 2_000_000 logged (\n -> "" <$ guard (n < 3))
+      (map (elem "warn" . (.lmDomain)) (retriesIn recovered), gaveUp recovered) `shouldBe` ([True, True], [])
+      (_, exhausted) <- withCapturedLogs tr \logged -> retryReadWithin 300_000 logged (const $ Just "")
+      map (elem "warn" . (.lmDomain)) (gaveUp exhausted) `shouldBe` [False]
       -- TimeFusion's PGWire answers an INSERT with TuplesOk; retryHasqlWrite swallows that into
       -- a 0-row success without reading back. That fabricated success made the 2026-06-12 loss
       -- silent; the under-persist cross-check below is what catches it now.

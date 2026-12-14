@@ -4,6 +4,7 @@
 -- trades the code for tokens at 'tokenH'. Consent mints a persistent session pinned to one
 -- project, so an access token is that session: revoking it, its idle expiry and the member's
 -- current role all apply. Tokens are honoured only at the MCP endpoint ('Web.Auth.apiKeyAuthHandler').
+-- Consent may instead name the member's self-hosted instance: that grant's calls are relayed ('mcpRelay').
 module Web.OAuth (
   ProtectedResource,
   AuthServerMetadata,
@@ -20,35 +21,49 @@ module Web.OAuth (
   Consent,
   authorizeH,
   authorizePostH,
+  mcpRelay,
 ) where
 
+import Control.Exception.Safe qualified as Safe
+import Control.Lens ((.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Base64.Types qualified as B64T
+import Data.ByteString qualified as BS
+import Data.ByteString.Builder (byteString)
 import Data.CaseInsensitive qualified as CI
 import Data.Effectful.Hasql qualified as EHasql
 import Data.Effectful.UUID (UUIDEff, genUUID)
+import Data.Effectful.Wreq qualified as W
+import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Deriving.Aeson.Stock qualified as DAE
-import Effectful (Eff, (:>))
+import Effectful (Eff, IOE, runEff, (:>))
 import Effectful.Error.Static (throwError)
+import Effectful.Exception (throwIO, try)
 import Effectful.Reader.Static (asks)
 import Effectful.Time (currentTime)
 import Hasql.Interpolate qualified as HI
 import Lucid
+import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (renderSimpleQuery)
+import Network.HTTP.Client qualified as HC
+import Network.HTTP.Types (hAuthorization, renderSimpleQuery, status401, status413, status502, statusCode)
 import Network.URI (URI (..), URIAuth (..), parseURI)
+import Network.Wai qualified as Wai
+import Network.Wreq qualified as Wreq
+import OpenTelemetry.Attributes qualified as OA
+import Pkg.Metrics qualified as Metrics
 import Relude hiding (asks)
 import Servant (Header, Headers, NoContent (..), addHeader)
-import Servant.Server (ServerError (..), err302, err400, err401)
+import Servant.Server (ServerError (..), err302, err400, err401, err422)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
-import Utils (faSprite_)
-import Web.Auth (isAppUrl, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, tokenDigest)
+import Utils (faSprite_, safeScrapeUrl)
+import Web.Auth (isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, stripBearer, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
@@ -248,12 +263,12 @@ redirectTo :: EnvConfig -> Text -> Maybe Text -> [(Text, Text)] -> Text
 redirectTo cfg uri st params = uri <> bool "?" "&" ("?" `T.isInfixOf` uri) <> decodeUtf8 (renderSimpleQuery False [(encodeUtf8 k, encodeUtf8 v) | (k, v) <- params <> foldMap (one . ("state",)) st <> [("iss", issuerOf cfg)]])
 
 
--- | What the consent page shows: the request to allow, or why there is none.
+-- | What the consent page shows: the request to allow, or why there is none. @relay@ is a refused
+-- self-hosted attempt: the instance URL as entered (never the key) and why.
 data Consent
-  = Ask {request :: AuthorizeRequest, clientName :: Text, redirectHost :: Text, email :: Text, projects :: [Projects.Project]}
+  = Ask {request :: AuthorizeRequest, clientName :: Text, redirectHost :: Text, email :: Text, projects :: [Projects.Project], relay :: Maybe (Text, RelayRefusal)}
   | Unanswerable PageRefusal
   | SignInFirst
-  | NoProject
 
 
 instance ToHtml Consent where
@@ -262,10 +277,6 @@ instance ToHtml Consent where
     Unanswerable UnknownClient -> refusal "This MCP client is not registered with Monoscope. Remove the connector, add it again and retry."
     Unanswerable RedirectMismatch -> refusal "The redirect address does not match the client's registration."
     SignInFirst -> refusal "Sign in to Monoscope to connect an MCP client."
-    NoProject -> do
-      heading "Connect to Monoscope"
-      p_ [class_ "mt-2 text-sm text-textWeak"] "Create a project first, then connect again."
-      a_ [href_ "/p/new", class_ "btn btn-primary mt-6 w-full"] "Create a project"
     Ask{..} -> do
       heading $ "Connect " <> clientName <> " to Monoscope"
       p_ [class_ "mt-2 text-sm text-textWeak"] $ "Signed in as " >> span_ [class_ "font-medium text-textStrong"] (toHtml email)
@@ -274,10 +285,20 @@ instance ToHtml Consent where
         forM_ (Form.toListStable $ toForm request) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
         fieldset_ do
           legend_ [class_ "mb-2 text-sm font-medium text-textStrong"] "Project"
-          div_ [class_ "max-h-72 divide-y divide-strokeWeak overflow-y-auto rounded-xl ring-1 ring-strokeWeak"] do
-            forM_ (zip [0 :: Int ..] projects) \(i, pr) -> label_ [class_ "flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-fillHover has-[:checked]:bg-fillSelected"] do
-              input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ pr.id.toText, required_ ""] <> [checked_ | i == 0]
-              span_ [class_ "truncate text-sm"] $ toHtml pr.title
+          if null projects
+            then p_ [class_ "text-sm text-textWeak"] $ "No cloud project yet. " >> a_ [href_ "/p/new", class_ "link"] "Create a project" >> " or use a self-hosted instance."
+            else div_ [class_ "max-h-72 divide-y divide-strokeWeak overflow-y-auto rounded-xl ring-1 ring-strokeWeak"] do
+              forM_ (zip [0 :: Int ..] projects) \(i, pr) -> label_ [class_ "flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-fillHover has-[:checked]:bg-fillSelected"] do
+                input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ pr.id.toText, required_ ""] <> [checked_ | i == 0, isNothing relay]
+                span_ [class_ "truncate text-sm"] $ toHtml pr.title
+          div_ [class_ "group mt-3 rounded-xl px-3 py-2.5 ring-1 ring-strokeWeak has-[:checked]:bg-fillSelected"] do
+            label_ [class_ "flex cursor-pointer items-center gap-3"] do
+              input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ "self_hosted", required_ ""] <> [checked_ | null projects || isJust relay]
+              span_ [class_ "text-sm"] "Use self-hosted"
+            div_ [class_ "mt-3 hidden space-y-2 group-has-[:checked]:block"] do
+              input_ [type_ "url", name_ "instance_url", value_ (maybe "" fst relay), placeholder_ "https://monoscope.example.com", class_ "input input-sm w-full", autocomplete_ "off", term "aria-label" "Instance URL"]
+              input_ [type_ "password", name_ "api_key", placeholder_ "API key from that instance", class_ "input input-sm w-full", autocomplete_ "off", term "aria-label" "API key"]
+              whenJust relay \(_, why) -> p_ [class_ "text-sm text-textError", role_ "alert"] $ toHtml $ relayMessage why
         div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
           faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
           span_ $ "You will be sent back to " <> toHtml redirectHost <> ". Allow only if you started this connection."
@@ -295,19 +316,26 @@ instance ToHtml Consent where
 authorizeH :: AuthorizeRequest -> ATAuthCtx (Headers '[Header "Content-Security-Policy" Text, Header "X-Frame-Options" Text] Consent)
 authorizeH req = do
   sess <- Projects.getSession
-  let projects = V.toList sess.persistentSession.projects.getProjects
   consent <-
     validate req <&> \case
       Left (Unredirectable refusal) -> Right $ Unanswerable refusal
       Left (BackToClient url) -> Left url
       Right a
         | Projects.isDemoGuest sess.user -> Right SignInFirst
-        | null projects -> Right NoProject
-        | otherwise -> Right Ask{request = req, clientName = a.clientName, redirectHost = maybe a.redirectUri (toText . (.uriRegName)) (parseURI (toString a.redirectUri) >>= (.uriAuthority)), email = CI.original sess.user.email, projects}
+        | otherwise -> Right $ consentFor sess req a Nothing
   either (\url -> throwError err302{errHeaders = [("Location", encodeUtf8 url)]}) (pure . addHeader "frame-ancestors 'none'" . addHeader "DENY") consent
 
 
--- | Allow mints the session and a ten-minute code; Deny answers @access_denied@. Either way the client hears back.
+consentFor :: Projects.Session -> AuthorizeRequest -> Authorization -> Maybe (Text, RelayRefusal) -> Consent
+consentFor sess req a relay = Ask{request = req, clientName = a.clientName, redirectHost = maybe a.redirectUri (toText . (.uriRegName)) (parseURI (toString a.redirectUri) >>= (.uriAuthority)), email = CI.original sess.user.email, projects = V.toList sess.persistentSession.projects.getProjects, relay}
+
+
+-- | What a grant answers for: one of the member's projects, or a self-hosted origin and its sealed key.
+data GrantTarget = CloudProject Projects.ProjectId | Relay Text Text
+
+
+-- | Allow mints the session and a ten-minute code; Deny answers @access_denied@. Either way the client
+-- hears back, except that a self-hosted instance that fails its check re-renders the page saying why.
 authorizePostH :: Form -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 authorizePostH form = do
   req <- either (const $ throwError err400) pure $ fromForm form
@@ -318,17 +346,79 @@ authorizePostH form = do
     Left (Unredirectable _) -> throwError err400
     Right a -> do
       let back = pure . flip addHeader NoContent . redirectTo cfg a.redirectUri a.state
-          chosen = parseMaybe "project_id" form & either (const Nothing) (>>= \pid -> find ((== pid) . (.id)) sess.persistentSession.projects.getProjects)
-      case (parseMaybe @Text "decision" form, chosen) of
-        (Right (Just "allow"), Just project) | not (Projects.isDemoGuest sess.user) -> do
-          sessId <- Projects.newSession sess.user.id
-          code <- newToken "msc_"
-          grantId <- genUUID
-          EHasql.interpExecute_
-            [HI.sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, redirect_uri, code_challenge, code_hash, code_expires_at)
-                     VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{project.id}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
-          back [("code", code)]
-        _ -> back $ errorParams AccessDenied
+          field k = join $ rightToMaybe $ parseMaybe @Text k form
+          instanceUrl = fold $ field "instance_url"
+          refused why = throwError err422{errBody = renderBS $ toHtml $ consentFor sess req a (Just (instanceUrl, why)), errHeaders = [("Content-Type", "text/html; charset=utf-8"), ("Content-Security-Policy", "frame-ancestors 'none'"), ("X-Frame-Options", "DENY")]}
+      target <- case field "project_id" of
+        _ | field "decision" /= Just "allow" || Projects.isDemoGuest sess.user -> pure Nothing
+        Just "self_hosted" -> connectRelay instanceUrl (fold $ field "api_key") >>= either refused (pure . Just . uncurry Relay)
+        choice -> pure $ CloudProject <$> mfilter (\pid -> any ((== pid) . (.id)) sess.persistentSession.projects.getProjects) (Projects.projectIdFromText =<< choice)
+      issued <- forM target \t -> do
+        let (projectId, relayUrl, relayKey) = case t of
+              CloudProject pid -> (Just pid, Nothing, Nothing)
+              Relay origin key -> (Nothing, Just origin, Just key)
+        sessId <- Projects.newSession sess.user.id
+        code <- newToken "msc_"
+        grantId <- genUUID
+        EHasql.interpExecute_
+          [HI.sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, relay_url, relay_key, redirect_uri, code_challenge, code_hash, code_expires_at)
+                   VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{projectId}, #{relayUrl}, #{relayKey}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
+        Metrics.bump Metrics.mcpOAuthGrants [("kind", OA.toAttribute @Text $ maybe "project" (const "relay") relayUrl)]
+        pure code
+      back $ maybe (errorParams AccessDenied) (one . ("code",)) issued
+
+
+-- | Why a self-hosted instance was not connected.
+data RelayRefusal = NotHttpsOrigin | InternalHost | KeyRefused | TooOld | Unreachable
+  deriving stock (Eq, Show)
+
+
+relayMessage :: RelayRefusal -> Text
+relayMessage = \case
+  NotHttpsOrigin -> "Enter the instance's https address without a path, such as https://monoscope.example.com."
+  InternalHost -> "That address is private or local. Monoscope cloud can only reach a public https instance."
+  KeyRefused -> "The instance refused this API key. Create one in the instance's project settings, under API keys."
+  TooOld -> "The instance did not answer /api/v1/me. It may be too old: it must serve /api/v1/mcp (Monoscope v0.6.20 or later)."
+  Unreachable -> "Could not reach the instance. It must be public and serve https with a valid certificate."
+
+
+-- | A self-hosted instance as an https origin whose literal host is not internal. The name is vetted
+-- again on every connect by 'tenantManager', which refuses internal answers and dials the address it vetted.
+--
+-- >>> map relayOrigin ["https://Monoscope.Example.com/", " https://monoscope.example.com:8443 "]
+-- [Right "https://monoscope.example.com",Right "https://monoscope.example.com:8443"]
+-- >>> map relayOrigin ["http://monoscope.example.com", "https://user:pw@monoscope.example.com", "https://monoscope.example.com/app", "https://monoscope.example.com/?x=1", "https://monoscope.example.com/#x", "monoscope.example.com", "https://"]
+-- [Left NotHttpsOrigin,Left NotHttpsOrigin,Left NotHttpsOrigin,Left NotHttpsOrigin,Left NotHttpsOrigin,Left NotHttpsOrigin,Left NotHttpsOrigin]
+-- >>> map relayOrigin ["https://127.0.0.1", "https://localhost", "https://10.1.2.3", "https://172.16.0.1", "https://192.168.1.1", "https://100.64.0.1", "https://169.254.169.254", "https://224.0.0.1", "https://0.0.0.0", "https://2130706433"]
+-- [Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost]
+-- >>> map relayOrigin ["https://[::1]", "https://[::]", "https://[fd00::1]", "https://[fe80::1]", "https://[ff02::1]", "https://[::ffff:10.0.0.1]", "https://[2606:4700::1111]"]
+-- [Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Left InternalHost,Right "https://[2606:4700::1111]"]
+relayOrigin :: Text -> Either RelayRefusal Text
+relayOrigin raw = do
+  let u = T.strip raw
+  uri <- maybeToRight NotHttpsOrigin $ parseURI $ toString u
+  auth <- maybeToRight NotHttpsOrigin uri.uriAuthority
+  unless (uri.uriScheme == "https:" && null auth.uriUserInfo && not (null auth.uriRegName) && uri.uriPath `elem` ["", "/"] && null uri.uriQuery && null uri.uriFragment) $ Left NotHttpsOrigin
+  unless (safeScrapeUrl u) $ Left InternalHost
+  pure $ "https://" <> T.toLower (toText auth.uriRegName) <> toText auth.uriPort
+
+
+-- | The instance must accept the key at @/api/v1/me@, served since the release that added @/api/v1/mcp@;
+-- then the key is sealed for storage. Yields the origin and the sealed key.
+connectRelay :: Text -> Text -> ATAuthCtx (Either RelayRefusal (Text, Text))
+connectRelay rawUrl rawKey = runExceptT do
+  origin <- hoistEither $ relayOrigin rawUrl
+  let key = T.strip rawKey
+  when (T.null key) $ hoistEither $ Left KeyRefused
+  ctx <- lift $ asks @AuthContext id
+  let opts = Wreq.defaults & Wreq.manager .~ Right ctx.tenantManager & Wreq.header "Authorization" .~ ["Bearer " <> encodeUtf8 key] & Wreq.checkResponse ?~ (\_ _ -> pass)
+  answer <- lift $ try @HC.HttpException $ W.getWith opts $ toString $ origin <> "/api/v1/me"
+  hoistEither case (^. Wreq.responseStatus . Wreq.statusCode) <$> answer of
+    Right 200 -> Right ()
+    Right s | s `elem` [401, 403] -> Left KeyRefused
+    Right 404 -> Left TooOld
+    _ -> Left Unreachable
+  lift $ (origin,) <$> (encryptSecret (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) (encodeUtf8 key) >>= either throwIO pure)
 
 
 -- | 244 random bits behind a prefix that says what the secret is.
@@ -429,3 +519,45 @@ errorParams e = let (_, code, description) = oauthError e in [("error", code), (
 
 refuse :: OAuthError -> ServerError
 refuse e = let (base, _, _) = oauthError e in base{errBody = AE.encode (Map.fromList (errorParams e)), errHeaders = [("Content-Type", "application/json"), ("Cache-Control", "no-store")]}
+
+
+-- | An MCP call bearing a relay grant's token goes to that grant's instance, at its MCP endpoint only,
+-- with the instance's key in place of the token; anything else passes through. 'tenantManager' dials
+-- only a public address it vetted on that very connect (no DNS rebinding), follows no redirect and
+-- gives up after 30s. Bodies are never logged. An instance refusing its key ends the grant, so the
+-- client authorizes again rather than refreshing into the same refusal.
+mcpRelay :: AuthContext -> Wai.Middleware
+mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe (app req respond) forward
+  where
+    relayToken = guard (decodeUtf8 (Wai.rawPathInfo req) `elem` ([mcpPath, mcpPath <> "/"] :: [Text])) *> mfilter (oauthTokenPrefix `T.isPrefixOf`) (stripBearer . decodeUtf8 <$> L.lookup hAuthorization (Wai.requestHeaders req))
+    db :: Eff '[EHasql.Hasql, IOE] a -> IO a
+    db = runEff . EHasql.runHasqlPool ctx.hasqlPool
+    -- The grant's session must still resolve (idle limit, active member), as for a cloud grant.
+    grantOf t = db $ runMaybeT do
+      (sessId, origin, sealed) <- MaybeT $ EHasql.interpOne @(UUID.UUID, Text, Text) [HI.sql| SELECT session_id, relay_url, relay_key FROM users.oauth_grants WHERE access_hash = #{tokenDigest t} AND access_expires_at > now() AND relay_url IS NOT NULL |]
+      _ <- MaybeT $ Projects.getPersistentSession $ Projects.PersistentSessionId sessId
+      -- Unsealable only after the encryption secret changed: counted, then the client is challenged.
+      key <- MaybeT $ either (const $ Nothing <$ outcome "unsealable") (pure . Just) $ decryptSecret (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) sealed
+      pure (sessId, origin, key)
+    outcome o = Metrics.bump Metrics.mcpRelayCalls [("outcome", OA.toAttribute @Text o)]
+    -- JSON-RPC requests are small: a body of unknown or over 1 MiB length is refused before it is read.
+    forward grant = case Wai.requestBodyLength req of
+      Wai.KnownLength n | n <= 1_048_576 -> relay grant
+      _ -> respond $ Wai.responseLBS status413 [] ""
+    relay (sessId, origin, key) = do
+      body <- Wai.strictRequestBody req
+      upstream <- HC.parseRequest $ toString $ origin <> mcpPath
+      let sent = upstream{HC.method = Wai.requestMethod req, HC.requestHeaders = (hAuthorization, "Bearer " <> key) : filter ((`elem` ["Accept", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"]) . fst) (Wai.requestHeaders req), HC.requestBody = HC.RequestBodyLBS body, HC.redirectCount = 0}
+      Safe.bracket (Safe.try @_ @HC.HttpException $ HC.responseOpen sent ctx.tenantManager) (traverse_ HC.responseClose) \case
+        Left _ -> outcome "unreachable" >> respond (Wai.responseLBS status502 [("Content-Type", "text/plain")] "The self-hosted Monoscope instance could not be reached.")
+        Right res
+          | statusCode (HC.responseStatus res) == 401 -> do
+              outcome "key_refused"
+              db $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sessId} |]
+              respond $ Wai.responseLBS status401 [mcpChallenge ctx.config.hostUrl req] ""
+          | otherwise -> do
+              outcome "relayed"
+              respond $ Wai.responseStream (HC.responseStatus res) (filter ((`elem` ["Content-Type", "Mcp-Session-Id", "Cache-Control"]) . fst) (HC.responseHeaders res)) \write flush ->
+                -- A body past 16 MiB ends there.
+                let pump left = HC.brRead (HC.responseBody res) >>= \c -> unless (BS.null c || left <= 0) (write (byteString $ BS.take left c) >> flush >> pump (left - BS.length c))
+                 in pump (16_777_216 :: Int)

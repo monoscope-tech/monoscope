@@ -25,6 +25,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.DashboardTemplates (askTemplates, loadDashboardFromVM, templateList, templateTab)
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException)
@@ -72,6 +73,7 @@ data HomeData = HomeData
   , monitorCount :: Int
   , activeIncidents :: Int
   , members :: [ProjectMembers.ProjectMemberVM]
+  , pendingGitHub :: Maybe GitSync.GitHubCredentialId
   , slack :: Maybe SlackConnectCard
   -- ^ Absent on servers with no Slack bot (self-hosted), where no channel can exist.
   }
@@ -99,6 +101,7 @@ homeGetH pid = do
   monitors <- filter (isNothing . (.deactivatedAt)) <$> Monitors.queryMonitorsAll pid
   activeIncidents <- length <$> Incidents.listEpisodes pid (Just Incidents.EpisodeActive) 50
   members <- ProjectMembers.selectActiveProjectMembers pid
+  pendingGitHub <- if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members then GitSync.pendingGitHubInstallation pid else pure Nothing
   recents <- Projects.recentViews sess.user.id pid
   appCtx <- ask @AuthContext
   let slackConfigured = not $ T.null appCtx.config.slackConnectBotToken
@@ -117,7 +120,7 @@ homeGetH pid = do
   addRespHeaders
     $ HomePage
     $ PageCtx bw{pageTitle = "Home", menuItem = Just "Home"}
-    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
+    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, pendingGitHub, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
   where
     -- Charts that render on their own: a widget needing its dashboard's variables or constants would only show an error here.
     homeWidget vm w = do
@@ -157,6 +160,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       connectAgent_
     askBox_
     statusBar_
+  whenJust d.pendingGitHub \cid -> div_ [class_ "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-strokeWeak p-4"] do
+    p_ [class_ "text-sm"] "GitHub is installed. Choose which repositories Monoscope can review."
+    a_ [href_ $ urls.repositoryConnectGet d.pid (Just cid), class_ "btn btn-sm btn-primary"] "Choose repositories for PR reviews"
   whenJust (mfilter (not . (.invited)) d.slack) slackConnectCard_
   alerts_
   let flagged kind = filter ((== kind) . (.kind)) d.highlights
@@ -300,7 +306,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       stat_ (issuesListUrl d.pid) d.openIssueCount "Open issues" ""
       stat_ (issuesListUrl d.pid) d.newIssueCount "New today" (bool "" "text-textError" (d.newIssueCount > 0))
       stat_ (issuesListUrl d.pid) (length d.resolved) "Resolved today" (bool "" "text-textSuccess" (not $ null d.resolved))
-      stat_ (urls.aiRoutinesGet d.pid) (length d.highlights) "Flagged by AI" ""
+      stat_ (urls.aiRoutinesGet d.pid) (length $ filter (isJust . (.conversationId)) d.highlights) "Flagged by AI" ""
       case length d.routines of
         0 -> a_ ([href_ $ urls.aiRoutinesGet d.pid, class_ "col-span-2 sm:col-span-1 flex flex-col justify-center gap-0.5 surface-raised px-4 py-3 hover:bg-fillWeak transition-colors"] <> navTabAttrs) do
           span_ [class_ "inline-flex items-center gap-1.5 text-sm font-medium text-textStrong"] $ faSprite_ "sparkles" "regular" "w-3.5 h-3.5 text-iconBrand" >> "Set up a routine"
@@ -432,7 +438,7 @@ highlightCard_ pid now h = homeCard_ div_ [id_ $ "highlight-" <> h.id.toText] do
         Issues.HKIssue -> (ErrorBadge, "Flagged issue")
         Issues.HKImprovement -> (SuccessBadge, "Improvement")
         Issues.HKInsight -> (NeutralBadge, "Insight")
-  cardMeta_ (Just tone) label "AI" do
+  cardMeta_ (Just tone) label (maybe "Auto" (const "AI") h.conversationId) do
     highlightSource_ pid h
     span_ [class_ "ml-auto shrink-0 pe-6"] $ toHtml $ agoText now h.updatedAt
   highlightTitle_ "text-[15px] leading-snug" h
@@ -448,7 +454,7 @@ highlightTitle_ size h = maybe title (\l -> a_ [href_ l, class_ "hover:underline
 
 highlightSource_ :: Projects.ProjectId -> Issues.HomeHighlight -> Html ()
 highlightSource_ pid h = span_ [class_ "inline-flex min-w-0 items-center gap-1"] do
-  faSprite_ "sparkles" "regular" "w-3 h-3 shrink-0"
+  faSprite_ (maybe "chart-line" (const "sparkles") h.conversationId) "regular" "w-3 h-3 shrink-0"
   maybe (span_ [class_ "truncate"] $ toHtml h.source) (\c -> a_ [href_ $ threadUrl pid c, class_ "truncate hover:text-textBrand"] $ toHtml h.source) h.conversationId
 
 

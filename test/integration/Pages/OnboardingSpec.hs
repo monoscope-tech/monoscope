@@ -62,7 +62,7 @@ spec = around withTestResources $ describe "Onboarding" do
     dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
     let title = dbOne @_ @Text tr [sql|SELECT title FROM projects.projects WHERE id = ?|] (Only pid)
         completedSteps = dbOne @_ @Int tr [sql|SELECT coalesce(array_length(onboarding_steps_completed, 1), 0)::int FROM projects.projects WHERE id = ?|] (Only pid)
-        quickStart name = Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm name "usa" "url" (Just True))
+        quickStart name = Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm name "usa" "url")
     setRole tr pid ProjectMembers.PView
     httpStatus tr (void $ quickStart "Renamed by a viewer") `shouldReturn` 403
     httpStatus tr (void $ Onboarding.onboardingFinishPostH pid) `shouldReturn` 403
@@ -74,7 +74,7 @@ spec = around withTestResources $ describe "Onboarding" do
     setRole tr pid ProjectMembers.PEdit
     replicateM_ 2 $ httpStatus tr (void $ quickStart "Renamed by an editor") `shouldReturn` 200
     title `shouldReturn` "Renamed by an editor"
-    dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND check_interval_mins = 60 AND deactivated_at IS NULL" (Only pid) `shouldReturn` 1
+    dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND deactivated_at IS NULL" (Only pid) `shouldReturn` 0
 
   -- The same audit: discover-urls is an outbound fetch the caller chooses, so it must refuse
   -- the share-nothing demo guest and a viewer before any request leaves the host.

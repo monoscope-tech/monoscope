@@ -51,7 +51,6 @@ import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
-import Data.Effectful.UUID qualified as UUIDEff
 import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W (defaults, getWith, responseBody)
 import Data.Text qualified as T
@@ -72,8 +71,6 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
 import Models.Apis.Integrations (getDiscordDataByProjectId, getProjectSlackData)
-import Models.Apis.MonitorDefinitions qualified as Monitor
-import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Apis.Uptime qualified as Uptime
 import Models.Projects.Activation qualified as Activation
@@ -94,7 +91,6 @@ import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
 import Servant (ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
 import Utils (LoadingSize (..), LoadingType (..), faSprite_, loadingIndicator_, lookupValueText, safeScrapeUrl)
@@ -139,7 +135,7 @@ onboardingGetH pid stepM = do
             loc = let l = q "location" in if T.null l then "usa" else l
             suggestedUrl = ("https://" <>) <$> Discovery.inferWorkDomain email
         existingUptimes <- PromCfg.configsByProjectId pid PromCfg.CKUptime
-        pure $ QuickStartStep pid suggestedName loc (length existingUptimes) (Projects.isOnboarding project.paymentPlan && show QuickStart `notElem` project.onboardingStepsCompleted) suggestedUrl
+        pure $ QuickStartStep pid suggestedName loc (length existingUptimes) suggestedUrl
       resume
         | not (Projects.isOnboarding project.paymentPlan) = QuickStart
         | show Alerts `elem` project.onboardingStepsCompleted = Pricing
@@ -208,27 +204,9 @@ onboardingQuickStartPostH pid form = do
   let cleanTitle = let t = T.strip form.projectName in if T.null t then project.title else t
       cleanLoc = let l = T.strip form.location in if l `elem` ["usa", "eu", "asia"] then l else "usa"
       answers = HI.AsJsonb $ AE.object ["location" AE..= cleanLoc, "companyName" AE..= cleanTitle]
-  starter <-
-    if form.monitorErrors == Just True && Projects.isOnboarding project.paymentPlan
-      then do
-        let input = def{Monitor.title = "HTTP server errors", Monitor.query = "attributes.http.response.status_code >= 500 | summarize count()", Monitor.alertThreshold = 5, Monitor.timeWindowMins = 60, Monitor.checkIntervalMins = 60}
-        now <- Time.currentTime
-        mid <- Monitors.QueryMonitorId <$> UUIDEff.genUUID
-        case Monitor.monitorFromInput pid now mid Nothing input of
-          Left err -> do
-            Log.logAttention "Starter monitor could not compile" (pid, err)
-            pure $ Just $ Left "Create an HTTP error monitor from Monitors after setup."
-          Right monitor -> do
-            breach <- Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) True monitor
-            pure $ Just $ maybe (Right monitor) (Left . Monitors.monitorLimitMessage) breach
-      else pure Nothing
-  created <- Hasql.transaction TxS.ReadCommitted TxS.Write do
+  Hasql.transaction TxS.ReadCommitted TxS.Write do
     Hasql.executeTx [HI.sql|UPDATE projects.projects SET title = #{cleanTitle}, questions = COALESCE(questions, '{}'::jsonb) || #{answers} WHERE id = #{pid}|]
-    firstSave <- HI.getRowsAffected <$> Hasql.queryTx (Projects.completeOnboardingStepSql pid (show QuickStart))
-    let selected = starter <* guard (firstSave == 1)
-    whenJust (selected >>= rightToMaybe) $ Hasql.executeTx . Monitors.queryMonitorUpsertSql
-    pure selected
-  whenJust created $ either (addErrorToast "Monitor not saved" . Just) (const $ Activation.recordActivationMilestone pid Activation.MonitorCreated)
+    Hasql.executeTx (Projects.completeOnboardingStepSql pid (show QuickStart))
   dest <- case form.next of
     "auto" -> do
       hasGitHub <- any (isJust . (.installationId)) <$> GitSync.getGitHubCredentials pid
@@ -374,7 +352,6 @@ data QuickStartForm = QuickStartForm
   { projectName :: Text
   , location :: Text
   , next :: Text
-  , monitorErrors :: Maybe Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
@@ -521,7 +498,6 @@ data OnboardingStepData
       , projectName :: Text
       , location :: Text
       , uptimeCount :: Int
-      , offerMonitor :: Bool
       , suggestedUrl :: Maybe Text
       }
   | InstrumentHubStep
@@ -595,7 +571,7 @@ instance ToHtml OnboardingGet where
   toHtml (OnboardingGet (PageCtx bwconf stepData)) = toHtml $ PageCtx bwconf $ renderStep stepData
     where
       renderStep = \case
-        QuickStartStep{..} -> step1ProjectUptimePage stepPid projectName location uptimeCount offerMonitor suggestedUrl
+        QuickStartStep{..} -> step1ProjectUptimePage stepPid projectName location uptimeCount suggestedUrl
         InstrumentHubStep{..} -> step2InstrumentPage stepPid repositoryCount apiKey hostUrl initialTab hasGitHub repositories latestRun
         AlertsStep{..} -> step3AlertsPage stepPid projectTitle alertsPhone alertsEmails alertsEnableFreetier slackUrl discordUrl hasSlack hasDiscord
         CompleteStep{..} -> onboardingCompleteBody stepPid
@@ -749,8 +725,8 @@ onboardingStepWrapperOf_ total step title prevUrl content =
 
 
 -- | Step 1 of 4: Project settings + optional 10-second AI Uptime Discovery
-step1ProjectUptimePage :: Projects.ProjectId -> Text -> Text -> Int -> Bool -> Maybe Text -> Html ()
-step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount offerMonitor suggestedUrlM =
+step1ProjectUptimePage :: Projects.ProjectId -> Text -> Text -> Int -> Maybe Text -> Html ()
+step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount suggestedUrlM =
   onboardingStepWrapperOf_ 4 1 "Set up your project" "" do
     div_ [class_ "flex flex-col gap-8 mt-4"] do
       form_
@@ -769,10 +745,6 @@ step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount offerMonitor su
                 div_ [class_ "inline-flex items-center gap-2.5"] do
                   input_ $ [class_ "radio radio-primary radio-sm", type_ "radio", name_ "location", value_ val, id_ $ "loc-" <> val, required_ "required"] <> [checked_ | val == selectedLoc]
                   label_ [class_ "text-textStrong text-sm cursor-pointer", Lucid.for_ $ "loc-" <> val] $ toHtml lbl
-
-          when offerMonitor $ label_ [class_ "flex items-start gap-3 text-sm text-textStrong cursor-pointer"] do
-            input_ [type_ "checkbox", name_ "monitorErrors", value_ "true", checked_, class_ "checkbox checkbox-sm checkbox-primary"]
-            "Monitor HTTP errors hourly and alert when at least 5 requests return a 5xx response."
 
       -- Optional 10-second AI Uptime Discovery (auto-detects domain & app/api subdomains from work email)
       section_ [class_ "p-4 bg-fillWeak border border-strokeWeak rounded-xl space-y-3", Aria.label_ "Instant uptime monitoring"] do
@@ -1248,7 +1220,7 @@ step3AlertsPage pid _title phone notifyEmails enableFreetier slackUrl discordUrl
     div_ [class_ "flex flex-col w-full gap-8 mt-4"] do
       -- Group 1: Real-time chat channels (12px intra-group gap, aligned px-4 py-3 edges)
       div_ [class_ "flex flex-col gap-3"] do
-        p_ [class_ "text-sm text-textWeak"] "Connect Slack or Discord for real-time incident alerts and automated PR updates."
+        p_ [class_ "text-sm text-textWeak"] "Once you send enough HTTP traffic, Home flags rising error rates and slower responses. Connect Slack or Discord for incident alerts and PR updates."
         div_ [class_ "w-full gap-3 grid grid-cols-1 md:grid-cols-2"] do
           compactChannelCard_ "Slack" "/public/assets/svgs/slack.svg" hasSlack slackUrl
           compactChannelCard_ "Discord" "/public/assets/svgs/discord.svg" hasDiscord discordUrl
