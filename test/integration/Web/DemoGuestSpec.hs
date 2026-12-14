@@ -174,7 +174,10 @@ spec = around withTestResources $ describe "Shared demo guest" do
       shared pid `shouldReturn` before
     -- guestInvite_opensNonDemoProject: the guest's session id is public, so an invite elsewhere made
     -- that project anyone's; outside the demo its membership is ignored and the project never resolves.
-    httpStatus guest (void $ Projects.sessionAndProject other) `shouldReturn` 302
+    -- The test fixtures seed the guest as sudo, which resolves any project; production's guest is not.
+    dbExec tr [sql|UPDATE users.users SET is_sudo = false WHERE id = ?|] (Only guestId)
+    plainGuest <- asDemoGuest tr
+    httpStatus plainGuest (void $ Projects.sessionAndProject other) `shouldReturn` 302
     did <- newDash other
     qid <- seedQuery other
     setRole tr other ProjectMembers.PView
