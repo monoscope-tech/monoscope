@@ -1,6 +1,6 @@
 {
   "devDependencies": {
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/typography": "^0.5.20",
     "autoprefixer": "^10.7.1",
     "daisyui": "^5.8.3",
