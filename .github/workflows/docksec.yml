@@ -45,7 +45,7 @@ jobs:
         # upload would fail every time, turning a routine fork contribution into a red
         # required check. Skip it there instead of forcing a failure.
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v3
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v3
         with:
           sarif_file: docksec-results
           category: docksec
