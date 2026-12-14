@@ -264,7 +264,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
         then div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl surface-raised px-4 py-3 text-sm shadow-[0_0_0_1px_var(--color-strokeWeak)]"] do
           span_ [class_ "inline-flex items-center gap-2 font-medium text-textStrong"]
             $ if d.monitorCount == 0
-              then faSprite_ "bell-slash" "regular" "w-4 h-4 text-iconNeutral" >> "Nothing is being watched yet."
+              then faSprite_ "bell-slash" "regular" "w-4 h-4 text-iconNeutral" >> "No custom monitors yet."
               else faSprite_ "circle-check" "regular" "w-4 h-4 text-iconSuccess" >> "All clear. No monitors are firing."
           when (d.monitorCount > 0) $ span_ [class_ "text-textWeak"] $ toHtml $ countNoun d.monitorCount "monitor" <> " watching" <> bool "" (" · " <> countNoun d.activeIncidents "active incident") (d.activeIncidents > 0)
           when (d.monitorCount == 0) $ a_ ([href_ $ (urls.monitors d.pid).listGet Nothing Nothing, class_ "ms-auto text-textBrand hover:underline"] <> navTabAttrs) "Create a monitor"
