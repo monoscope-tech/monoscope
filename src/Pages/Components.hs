@@ -452,7 +452,7 @@ systemsPricing pid critical isCurrent trialEligible useStripe =
       pricingContent_
         "Bring your own storage"
         "Business plan"
-        (priceDisplay_ [term "hx-live:text" "(v => v <= 1e8 ? 199 : 199 + (v - 1e8) / 1e6)(+q('#price_range').value)"] "199" "/per month")
+        (priceDisplay_ [term "hx-live:text" "(v => v <= 2e7 ? 199 : 199 + (v - 2e7) / 1e6)(+q('#price_range').value)"] "199" "/per month")
         (pricingCta_ pid "SystemsPricing" "bg-fillStrong text-textInverse-strong" critical isCurrent trialEligible useStripe)
         ["Own and control all your data", "Save all your data to any S3-compatible bucket", "Unlimited data retention period", "Query years of data via monoscope", "No extra cost for data retention"]
         (span_ [] $ "Everything in " >> span_ [class_ "text-textBrand"] "bring nothing" >> " plus...")
