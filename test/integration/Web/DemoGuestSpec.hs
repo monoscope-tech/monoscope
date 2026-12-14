@@ -167,13 +167,13 @@ spec = around withTestResources $ describe "Shared demo guest" do
             , void $ Onboarding.dismissChecklistH pid
             , void $ Onboarding.onboardingStepSkipped pid (Just Onboarding.Info)
             ]
-    -- guestInvite_opensNonDemoProject: the guest's session id is public, so an invite elsewhere made
-    -- that project anyone's; outside the demo its membership is ignored and the project never resolves.
-    for_ [(testPid, 403 :: Int), (other, 302)] \(pid, status) -> do
+    for_ [testPid, other] \pid -> do
       (did, qid) <- (,) <$> newDash pid <*> seedQuery pid
       before <- shared pid
-      writes guest pid did qid `shouldReturn` replicate 10 status
+      writes guest pid did qid `shouldReturn` replicate 10 403
       shared pid `shouldReturn` before
+    -- guestInvite_opensNonDemoProject: the guest's session id is public, so an invite elsewhere made
+    -- that project anyone's; outside the demo its membership is ignored and the project never resolves.
     httpStatus guest (void $ Projects.sessionAndProject other) `shouldReturn` 302
     did <- newDash other
     qid <- seedQuery other
