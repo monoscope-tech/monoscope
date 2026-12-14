@@ -169,7 +169,7 @@ spec = around withTestResources $ describe "Shared demo guest" do
             ]
     -- guestInvite_opensNonDemoProject: the guest's session id is public, so an invite elsewhere made
     -- that project anyone's; outside the demo its membership is ignored and the project never resolves.
-    for_ [(testPid, 403), (other, 302)] \(pid, status) -> do
+    for_ [(testPid, 403 :: Int), (other, 302)] \(pid, status) -> do
       (did, qid) <- (,) <$> newDash pid <*> seedQuery pid
       before <- shared pid
       writes guest pid did qid `shouldReturn` replicate 10 status
