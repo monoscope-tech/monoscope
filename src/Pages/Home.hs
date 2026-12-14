@@ -119,7 +119,7 @@ homeGetH pid = do
     if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members && not (Projects.isDemoGuest sess.user)
       then do
         connection <- GitSync.githubConnection pid
-        let fresh = project.createdAt >= addUTCTime (-7 * 86400) now
+        let fresh = project.createdAt >= addUTCTime (-(7 * 86400)) now
         case connection of
           GitSync.Installed cid -> pure $ Just $ ChooseRepositories cid
           GitSync.NoInstallation | not fresh -> pure Nothing

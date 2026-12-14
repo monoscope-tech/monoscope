@@ -105,6 +105,7 @@ test.describe("Onboarding flow", () => {
     const agent = page.getByText("Use a coding agent", { exact: true });
     await agent.click();
     await expect(guide).toBeVisible();
+    await guide.getByText("Preview prompt", { exact: true }).filter({ visible: true }).click();
     await guide.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect.poll(() => guide.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
     await page.getByRole("button", { name: "Back to selection" }).click();

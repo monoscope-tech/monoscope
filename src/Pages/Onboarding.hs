@@ -736,7 +736,7 @@ checkIntegrationGet pid languageM = act do
               [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(name, 'Log'), duration, timestamp
                  FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-600) now}
                  AND timestamp <= #{now} AND ^{Activation.appEvent} ORDER BY timestamp DESC LIMIT 5 |]
-        pure $ AppActivity pid <$> nonEmpty events
+        pure $ viaNonEmpty (AppActivity pid) events
       else
         if recorded
           then pure $ Just Verified
@@ -1031,8 +1031,8 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
             $ details_ [hxGet_ $ urls.repositoryTokenGet pid, hxTrigger_ "toggle once", hxSelect_ "#repository-token-content", hxTarget_ "find div", hxSwap_ "innerHTML", class_ "space-y-3"] do
               summary_ [class_ "cursor-pointer text-sm text-textBrand hover:underline"] "GitLab, Bitbucket or another host"
               div_ [class_ "text-sm text-textWeak"] "Loading connection form…"
-          unless picking do
-            if null repos
+          unless picking
+            $ if null repos
               then h2_ [class_ "text-lg font-semibold text-textStrong"] "Other ways to send data"
               else p_ [class_ "text-sm text-textWeak"] "Run your app locally to see your first trace without waiting for a deployment."
           div_ [class_ "space-y-2"] do
