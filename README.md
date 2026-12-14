@@ -47,14 +47,14 @@ Monoscope is an open-source observability platform that stores your telemetry da
 
 ## Cloud vs Self-hosted
 
-In both options, you bring your own S3 buckets—your data stays yours.
+Self-hosted, your data stays in your S3 bucket. On Cloud, it is stored for you, or in your own S3 bucket on the $199/month plan.
 
 | | Cloud | Self-hosted |
 |---|---|---|
-| **Storage** | Your S3 buckets | Your S3 buckets |
+| **Storage** | Managed by us, or your S3 bucket ($199/month plan) | Your S3 buckets |
 | **Compute** | Managed by us | You manage |
-| **Auth & SSO** | Built-in | DIY |
-| **Alert channels** | Slack, PagerDuty, etc. | Basic email |
+| **Auth** | Built-in (SSO on Enterprise) | Basic auth (SSO on Enterprise) |
+| **Alert channels** | Email, Slack, Discord, PagerDuty, phone | Same, with your own Slack/Discord/SMTP/Twilio credentials |
 | **Pricing** | [Usage-based](https://monoscopehq.com/pricing) | Free (AGPL-3.0) |
 
 → [Start free on Cloud](https://monoscopehq.com) or continue below to self-host.
