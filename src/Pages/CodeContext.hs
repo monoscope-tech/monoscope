@@ -52,7 +52,6 @@ import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.IssueFixes qualified as IssueFixes
-import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
@@ -1492,9 +1491,8 @@ credentialRepos repositoryM cred = do
             pure $ Right repos
 
 
-data RepositoryConnectForm = RepositoryConnectForm
-  { setupRepo :: Maybe Text
-  , repoFullName :: [Text]
+newtype RepositoryConnectForm = RepositoryConnectForm
+  { repoFullName :: [Text]
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
@@ -1526,7 +1524,7 @@ repositoryConnectPage projectId cid = do
   selectedAccount <- codeContextCredential projectId cid
   repositories <- maybe (pure $ Right []) (credentialRepos Nothing) selectedAccount
   let credential = find (\account -> Just account.id == ((.id) <$> selectedAccount)) accounts
-  hasData <- if Projects.isOnboarding project.paymentPlan then Activation.reachedMilestone projectId Activation.IngestVerified else pure False
+  hasData <- if Projects.isOnboarding project.paymentPlan then Activation.reachedMilestone projectId Activation.AppTraffic else pure False
   pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, hasData, onboarding = Projects.isOnboarding project.paymentPlan, accounts, credential, repositories, selected = [], connectionError = Nothing}
 
 
@@ -1534,12 +1532,9 @@ repositoryConnectPostH :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId
 repositoryConnectPostH pid cid form = do
   requireReviewWrite pid
   page <- repositoryConnectPage pid cid
-  let selected = maybe (ordNub form.repoFullName) one form.setupRepo
+  let selected = ordNub form.repoFullName
   result <- runExceptT do
     account <- hoistEither $ maybeToRight "Choose an account connected to this project." page.content.credential
-    when (isJust form.setupRepo && not (page.content.onboarding && isJust account.installationId && null form.repoFullName))
-      $ hoistEither
-      $ Left "Choose a single GitHub App repository during onboarding."
     available <- hoistEither page.content.repositories
     when (null selected) $ hoistEither $ Left "Select at least one repository."
     repositories <- forM selected \name ->
@@ -1550,19 +1545,11 @@ repositoryConnectPostH pid cid form = do
       unless (any ((== connected.id) . (.id)) existing) $ lift do
         ctx <- Effectful.Reader.Static.ask @AuthContext
         liftIO $ withResource ctx.jobsPool \jobsConn -> Jobs.enqueueJob jobsConn "background_jobs" $ Jobs.AnalyzeRepository pid connected.id
-      when (isJust form.setupRepo && not page.content.hasData) do
-        lift (OI.createRun pid (Just connected.id) repository.fullName repository.defaultBranch "auto" "") >>= \case
-          Right _ -> pass
-          Left refusal ->
-            hoistEither $ Left $ "Repository linked. " <> case refusal of
-              OI.RunInProgress -> "A setup request is already in progress."
-              OI.UnpaidPrUsed -> "Your free setup PR has already been used."
-              OI.UnpaidDailyLimit -> "You’ve reached the daily setup limit."
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
       let linkedApp = isJust (page.content.credential >>= (.installationId))
-          nextStep = if linkedApp && (isJust form.setupRepo || page.content.hasData) then Projects.Alerts else Projects.AutoInstrument
+          nextStep = if linkedApp && page.content.hasData then Projects.Alerts else Projects.AutoInstrument
       finishRepositoryConnection page nextStep (urls.repositoriesGet pid Nothing Nothing)
       addRespHeaders page
 
@@ -1621,16 +1608,23 @@ instance ToHtml RepositoryConnectGet where
                 then do
                   morphPostForm_ connectionUrl "repository-connect-content" "setup-indicator" do
                     if page.hasData
-                      then p_ [class_ "text-sm text-textSuccess"] "Data received. Link your service’s repository."
-                      else p_ [class_ "text-sm text-textWeak"] "Link one repository and let Monoscope prepare an OpenTelemetry pull request. You review and deploy it."
+                      then p_ [id_ "repository-data-received", class_ "text-sm text-textSuccess"] "Data received. Connect your service’s repository."
+                      else p_ [class_ "text-sm text-textWeak"] "Connect the repository that runs your app. Choose how to send data in the next panel."
                     when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".setup-choice"]
                     div_ [class_ "max-h-96 overflow-y-auto c-scroll space-y-2"] $ forM_ repositories \repository ->
-                      button_ [type_ "submit", name_ (if page.hasData then "repoFullName" else "setupRepo"), value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak text-left text-sm", term "data-filter" (T.toLower repository.fullName)] do
-                        span_ [class_ "break-all font-medium"] $ toHtml repository.fullName
-                        span_ [class_ "text-textBrand"] $ if page.hasData then "Link repository" else "Link and request setup PR"
+                      button_ [type_ "submit", name_ "repoFullName", value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak text-left text-sm cursor-pointer", term "data-filter" (T.toLower repository.fullName)] do
+                        span_ [class_ "flex items-center gap-2 min-w-0 font-medium text-textStrong"] do
+                          faSprite_ "code-branch" "regular" "size-4 shrink-0 text-iconNeutral"
+                          span_ [class_ "break-all"] $ toHtml repository.fullName
+                          when repository.private $ span_ [title_ "Private repository"] do
+                            faSprite_ "lock" "regular" "size-3.5 text-iconNeutral"
+                            span_ [class_ "sr-only"] "Private"
+                        span_ [class_ "btn btn-primary btn-sm min-h-10 gap-2 max-sm:w-full"] do
+                          "Connect repository"
+                          faSprite_ "arrow-right" "regular" "size-3.5"
                     htmxIndicator_ "setup-indicator" LdXS
                   details_ [class_ "space-y-3"] do
-                    summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Link multiple repositories or set up manually"
+                    summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Connect multiple repositories"
                     connectOnly
                 else connectOnly
           whenJust account.installationId $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl

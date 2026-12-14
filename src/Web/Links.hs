@@ -648,6 +648,7 @@ data ProjectsRoutes' mode = ProjectsRoutes'
   , onboardingInfoPost :: mode :- "p" :> ProjectId :> "onboarding" :> "info" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingInfoForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingConfPost :: mode :- "p" :> ProjectId :> "onboarding" :> "survey" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingConfForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingPhoneEmailsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "phone-emails" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Post '[HTML] (RespHeaders (Opaque "Onboarding.OnboardingPhoneEmailsPost"))
+  , onboardingPromptCopied :: mode :- "p" :> ProjectId :> "onboarding" :> "prompt-copied" :> PostNoContent
   , onboardingIntegrationCheck :: mode :- "p" :> ProjectId :> "onboarding" :> "integration-check" :> QPT "language" :> Action 'GET (Opaque "Onboarding.NoEventsYet") (Opaque "Onboarding.IntegrationCheck")
   , onboardingDismissChecklist :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "onboarding" :> "dismiss-checklist" :> Unrefusable 'POST (Opaque "Onboarding.ChecklistDismissed")
   , onboardingSkipped :: mode :- "p" :> ProjectId :> "onboarding" :> "skip" :> LenientQP "step" Projects.OnboardingStep :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")

@@ -195,6 +195,7 @@ createRun pid repoId repoFullName branch targetKind rootPath = Hasql.transaction
                  RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
                            detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
                            verified_event_at, error_summary, error_log, created_at, updated_at |]
+      Hasql.executeTx [HI.sql|INSERT INTO projects.activation_milestones (project_id, milestone) VALUES (#{pid}, #{Activation.SetupPrRequested}) ON CONFLICT DO NOTHING|]
       Jobs.queueJobTx Jobs.WakeNow $ Jobs.OnboardingInstrument pid run.id
       pure $ Right run
 
@@ -219,7 +220,7 @@ pendingSetup pid =
              FROM projects.onboarding_instrument_runs s
              JOIN projects.repositories r ON r.id = s.repository_id AND r.project_id = s.project_id
              WHERE s.project_id = #{pid}
-               AND NOT EXISTS (SELECT FROM projects.activation_milestones WHERE project_id = #{pid} AND milestone = #{Activation.IngestVerified})
+               AND NOT EXISTS (SELECT FROM projects.activation_milestones WHERE project_id = #{pid} AND milestone = #{Activation.AppTraffic})
              ORDER BY s.created_at DESC LIMIT 1 |]
 
 

@@ -724,6 +724,7 @@ projectsServer =
     , onboardingInfoPost = Onboarding.onboardingInfoPostH
     , onboardingConfPost = Onboarding.onboardingConfPostH
     , onboardingPhoneEmailsPost = Onboarding.phoneEmailPostH
+    , onboardingPromptCopied = Onboarding.promptCopiedH
     , onboardingIntegrationCheck = Onboarding.checkIntegrationGet
     , onboardingPricingUpdate = CreateProject.pricingUpdateH
     , onboardingDismissChecklist = Onboarding.dismissChecklistH

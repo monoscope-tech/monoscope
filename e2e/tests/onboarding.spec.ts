@@ -45,8 +45,9 @@ test.describe("Onboarding flow", () => {
     await page.getByRole("button", { name: /Proceed/i }).click();
 
     await expect(page.getByText("Step 2 of 4")).toBeVisible();
-    await expect(page.getByText("Connect your code")).toBeVisible();
+    await expect(page.getByText("Connect your application")).toBeVisible();
     await expect(page.locator("#panel-github")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "What happens next" })).toBeVisible();
     const setupUrl = page.url();
     const otherHost = page.getByText("GitLab, Bitbucket or another host");
     await otherHost.click();
@@ -60,11 +61,18 @@ test.describe("Onboarding flow", () => {
     await page.getByText("API key and test event").click();
     await expect(page.locator("#api-key-display")).toBeVisible();
     await page.getByText("Use a coding agent", { exact: true }).click();
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await expect(page.locator("#prompt-src-backend")).toBeHidden();
+    await page.getByRole("button", { name: "Copy setup prompt" }).click();
+    await expect.poll(() => page.evaluate(async () => {
+      const prompt = await navigator.clipboard.readText();
+      return prompt.includes("MONOSCOPE_API_KEY") && prompt === document.getElementById("prompt-src-backend")?.textContent;
+    })).toBe(true);
     await page.locator('.ai-target-pill[data-target="kubernetes"]').click();
     await expect(page.locator("#ai-target-kubernetes")).toBeVisible();
     await expect(page.locator("#quick-cmd-kubernetes")).toContainText("helm upgrade --install monoscope-otel");
 
-    await page.getByText("How PR reviews work").click();
+    await page.getByText("How setup works").click();
     await expect(page.locator("#panel-github")).toBeVisible();
 
     await page.getByRole("link", { name: "Continue to alerts" }).click();
@@ -79,7 +87,7 @@ test.describe("Onboarding flow", () => {
   test("the first SDK guide loads on selection and cannot replace a later framework", async ({ page, baseURL }) => {
     await asDemoAdmin(page, baseURL!);
     await page.goto(`${ONBOARDING_URL}?step=AutoInstrument`, { waitUntil: "domcontentloaded" });
-    await page.getByText("Browse setup guides").click();
+    await page.getByText("Set up manually with an SDK").click();
     await page.getByText("Javascript", { exact: true }).click();
     const title = page.locator("#m-fw-content-js #mainArticle h1");
     await expect(title).toContainText(/Express/i);
@@ -104,7 +112,7 @@ test.describe("Onboarding flow", () => {
     await expect(guide).toHaveJSProperty("scrollTop", 0);
     await page.getByRole("button", { name: "Back to selection" }).click();
     await expect(page.locator("#m-lang-js")).toBeHidden();
-    await page.getByText("Browse setup guides").click();
+    await page.getByText("Set up manually with an SDK").click();
     for (let i = 0; i < 2; i++) {
       await page.getByText("Javascript", { exact: true }).click();
       await expect(page.locator("#docs-panel")).toBeVisible();

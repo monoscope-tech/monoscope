@@ -71,6 +71,7 @@ spec = around withTestResources $ describe "Onboarding" do
         completedSteps = dbOne @_ @Int tr [sql|SELECT coalesce(array_length(onboarding_steps_completed, 1), 0)::int FROM projects.projects WHERE id = ?|] (Only pid)
         quickStart name = Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm name "usa" "url")
     setRole tr pid ProjectMembers.PView
+    httpStatus tr (void $ Onboarding.promptCopiedH pid) `shouldReturn` 403
     httpStatus tr (void $ quickStart "Renamed by a viewer") `shouldReturn` 403
     httpStatus tr (void $ Onboarding.onboardingFinishPostH pid) `shouldReturn` 403
     -- onboardingInfoPostH/onboardingConfPostH: the step forms had the same membership-only gate.

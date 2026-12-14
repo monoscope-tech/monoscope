@@ -36,6 +36,7 @@ import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.Projects qualified as Projects
@@ -118,9 +119,24 @@ spec = around withTestResources do
 
     apiKey <- createTestAPIKey tr pid "integration-test-key"
     eventTime <- getCurrentTime
+    Hasql.setTestTime tr.trTestClock (addUTCTime 2 eventTime)
+    ingestTrace tr apiKey "monoscope.onboarding.verify" (addUTCTime (-3) eventTime)
+    (_, probe) <- checked (Just "onboarding")
+    renderT probe `shouldSatisfy` T.isInfixOf "Waiting for your first event"
     ingestTrace tr apiKey "onboarding-first-span" eventTime
     -- The first verification carries the project's one-time ad activation instead of a toast.
-    (verifiedHeaders, verified) <- checked (Just "Javascript")
+    (verifiedHeaders, preview) <- checked (Just "onboarding")
+    renderT preview `shouldContainAll` ["Trace received", "test-service", "onboarding-first-span", "100.0 ms"]
+    ingestTrace tr apiKey "GET /orders" (addUTCTime 1 eventTime)
+    (repeatHeaders, stream) <- checked (Just "onboarding")
+    renderT stream `shouldContainAll` ["GET /orders", "onboarding-first-span", "app-activity"]
+    trigger repeatHeaders `shouldBe` Header ("{}" :: Text)
+    offline <- createTestProject tr "closed onboarding"
+    offlineKey <- createTestAPIKey tr offline "offline"
+    ingestTrace tr offlineKey "GET /offline" eventTime
+    runQueryEffect tr $ Activation.captureTraffic (addUTCTime 1 eventTime)
+    runQueryEffect tr (Activation.reachedMilestone offline Activation.AppTraffic) `shouldReturn` True
+    (_, verified) <- checked (Just "Javascript")
     (verified, trigger verifiedHeaders, redirect verifiedHeaders) `shouldBe` (Onboarding.Verified, Header ("{\"adConversion\":{\"value\":[{\"id\":\"" <> pid.toText <> "\",\"name\":\"activated\"}]}}" :: Text), noRedirect)
     goldenHtml "onboarding-integration-verified" verified
     -- TF-only deployments write no Postgres telemetry: an event behind the "timefusion" pool
@@ -141,14 +157,14 @@ spec = around withTestResources do
     events <- call tr $ Log.logExplorerDataH pid def{Log.query = Just "span_name == \"onboarding-first-span\"", Log.from = Just (around' (-60)), Log.to = Just (around' 60)}
     V.length events.logsData `shouldBe` 1
 
-    -- The activation funnel: only the four privacy-safe milestones, reached through public handlers.
+    replicateM_ 2 $ void $ runAuthHandler tr $ Onboarding.promptCopiedH pid
     _ <- testServant tr $ Dashboards.dashboardsPostH pid Dashboards.DashboardForm{file = "", teams = [], title = "First dashboard", fileDir = Nothing, copyWidgetId = Nothing, sourceDashboardId = Nothing, widgetJson = Nothing}
     _ <- testServant tr $ Monitors.alertUpsertPostH pid firstMonitor
     dbExec tr [sql|UPDATE projects.teams SET notify_emails = ARRAY['activation@example.com'] WHERE project_id = ? AND is_everyone AND deleted_at IS NULL|] (Only pid)
     (testNotifications, _) <- testServantWithNotifications tr $ Settings.notificationsTestPostH pid Settings.TestForm{Settings.issueType = "runtime_exception", Settings.channel = Settings.TCEmail, Settings.teamId = Nothing}
     length testNotifications `shouldBe` 1
     dbQuery tr [sql|SELECT milestone FROM projects.activation_milestones WHERE project_id = ? ORDER BY milestone|] (Only pid)
-      `shouldReturn` map Only ["dashboard_created", "ingest_verified", "monitor_created", "notification_test_sent" :: Text]
+      `shouldReturn` map Only ["app_traffic", "dashboard_created", "ingest_verified", "monitor_created", "notification_test_sent", "prompt_copied" :: Text]
 
     -- Steps were once recorded by a read-modify-write of the whole array, discarding a step
     -- completed in between; a pricing write must keep it. The conversion service failing must
@@ -205,9 +221,9 @@ spec = around withTestResources do
     (tr, pid) <- onboarded tr0
     let screen = renderT <$> call tr (Onboarding.onboardingGetH pid (Just Onboarding.AutoInstrument))
     Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "northwind" (Just 987654) Nothing
-    screen >>= (`shouldContainAll` ["Step 2 of 4", "Choose repositories", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
+    screen >>= (`shouldContainAll` ["Step 2 of 4", "Connect your application", "What happens next", "Run your app locally", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
     void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "northwind/checkout" "checkout" True "main")
-    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Start setup agent"])
+    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Copy setup prompt", "Let Monoscope set it up", "Request setup PR", "Waiting for your first event"])
 
   it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
     (tr, pid) <- onboarded tr0

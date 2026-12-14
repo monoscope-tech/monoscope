@@ -20,6 +20,7 @@ module Pages.Onboarding (
   onboardingConfPostH,
   phoneEmailPostH,
   checkIntegrationGet,
+  promptCopiedH,
   onboardingStepSkipped,
   dismissChecklistH,
   proxyLandingH,
@@ -57,7 +58,7 @@ import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W (defaults, getWith, responseBody)
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime)
 import Data.Vector qualified as V (Vector, fromList, (!?))
 import Database.PostgreSQL.Simple.Newtypes (getAeson)
 import Effectful (Eff, (:>))
@@ -91,11 +92,11 @@ import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
-import Servant (ServerError, err404, err502)
+import Servant (NoContent (..), ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done, redirectCS)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
-import Utils (LoadingSize (..), LoadingType (..), faSprite_, loadingIndicator_, lookupValueText, safeScrapeUrl)
+import Utils (LoadingSize (..), LoadingType (..), faSprite_, getDurationNSMS, loadingIndicator_, lookupValueText, safeScrapeUrl)
 import Web.Auth (mcpPath)
 import Web.FormUrlEncoded
 import Web.Links
@@ -128,6 +129,7 @@ onboardingWithAccountH pid stepM preferred = do
         pure
           $ InstrumentHubStep
             { stepPid = pid
+            , inOnboarding = Projects.isOnboarding project.paymentPlan || pid == Projects.demoProjectId
             , repositoryCount = length repos
             , apiKey = apiKey
             , hostUrl = host
@@ -519,6 +521,7 @@ data OnboardingStepData
       }
   | InstrumentHubStep
       { stepPid :: Projects.ProjectId
+      , inOnboarding :: Bool
       , repositoryCount :: Int
       , apiKey :: Text
       , hostUrl :: Text
@@ -589,7 +592,7 @@ instance ToHtml OnboardingGet where
     where
       renderStep = \case
         QuickStartStep{..} -> step1ProjectUptimePage stepPid projectName location uptimeCount suggestedUrl
-        InstrumentHubStep{..} -> step2InstrumentPage stepPid repositoryCount apiKey hostUrl initialTab repositorySetup repositories latestRun
+        InstrumentHubStep{..} -> step2InstrumentPage stepPid inOnboarding repositoryCount apiKey hostUrl initialTab repositorySetup repositories latestRun
         AlertsStep{..} -> step3AlertsPage stepPid pendingSetup alertsPhone alertsEmails alertsEnableFreetier slackUrl discordUrl hasSlack hasDiscord
         CompleteStep{..} -> onboardingCompleteBody stepPid
         SurveyStep{..} -> onboardingConfigBody stepPid location functionality
@@ -615,6 +618,7 @@ data ChecklistDismissed = ChecklistDismissed
 data IntegrationCheck
   = AwaitingEvents Projects.ProjectId Text
   | Verified
+  | AppActivity Projects.ProjectId (NonEmpty (Text, Text, Maybe Int64, UTCTime))
   | ProceedToPricing Projects.ProjectId
   deriving stock (Eq, Show)
 
@@ -625,6 +629,15 @@ instance ToHtml IntegrationCheck where
     Verified -> div_ [class_ "flex items-center gap-2 text-textSuccess"] do
       span_ "verified"
       faSprite_ "circle-check" "regular" "h-4 w-4"
+    AppActivity pid events ->
+      div_ ([id_ "app-activity", class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4 space-y-3", role_ "status"] <> if length events < 5 then pollActivity pid "onboarding" else []) do
+        div_ [class_ "flex items-center gap-2 font-medium text-textSuccess"] do
+          faSprite_ "circle-check" "solid" "size-4"
+          if any (\(_, _, latency, _) -> isJust latency) events then "Trace received" else "Event received"
+        forM_ events \(service, operation, latency, _) -> div_ [class_ "flex flex-wrap items-center gap-2 text-sm"] do
+          span_ [class_ "break-all text-textWeak"] $ toHtml service
+          code_ [class_ "break-all text-textStrong"] $ toHtml operation
+          forM_ latency $ span_ [class_ "ml-auto tabular-nums text-textStrong"] . toHtml . getDurationNSMS . fromIntegral
     ProceedToPricing _ -> mempty
   toHtmlRaw = toHtml
 
@@ -635,6 +648,7 @@ instance Outcome IntegrationCheck where
     ProceedToPricing pid -> Just $ stepUrl pid Pricing
     AwaitingEvents{} -> Nothing
     Verified -> Nothing
+    AppActivity{} -> Nothing
 
 
 data InvalidAlertPhone = InvalidAlertPhone
@@ -699,24 +713,47 @@ phoneEmailPostH pid form = do
   addRespHeaders $ OnboardingPhoneEmailsPost pid (V.fromList $ ordNub $ form.emails <> memberEmails) appCtx.config.enableFreetier
 
 
+promptCopiedH :: Projects.ProjectId -> ATAuthCtx NoContent
+promptCopiedH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  Activation.recordActivationMilestone pid Activation.PromptCopied
+  pure NoContent
+
+
 checkIntegrationGet :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (ActionResult NoEventsYet IntegrationCheck)
 checkIntegrationGet pid languageM = act do
   void $ Projects.sessionAndProject pid
-  appCtx <- ask @AuthContext
   now <- Time.currentTime
-  -- A project that ingested once needs no scan. Otherwise only recent rows answer: an unbounded
-  -- LIMIT 1 planned every file the project ever wrote, ~78 GB per poll on prod (2026-11-25).
-  seen <-
-    Activation.reachedMilestone pid Activation.IngestVerified
-      ||^ (isJust @Text <$> Hasql.withHasqlTimefusion (Hasql.interpOne [HI.sql|SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-86400) now} LIMIT 1|]))
-  if not seen
-    then pure $ maybeToRight NoEventsYet $ AwaitingEvents pid <$> languageM
-    else do
+  let live = languageM == Just "onboarding"
+  recorded <- Activation.reachedMilestone pid $ if live then Activation.AppTraffic else Activation.IngestVerified
+  -- Keep the live window short. Unbounded scans plan the entire project history.
+  event <-
+    if live
+      then do
+        events <-
+          Hasql.withHasqlTimefusion
+            $ Hasql.interp
+              [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(name, 'Log'), duration, timestamp
+                 FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-600) now}
+                 AND timestamp <= #{now} AND ^{Activation.appEvent} ORDER BY timestamp DESC LIMIT 5 |]
+        pure $ AppActivity pid <$> nonEmpty events
+      else
+        if recorded
+          then pure $ Just Verified
+          else Hasql.withHasqlTimefusion $ fmap (const Verified) <$> Hasql.interpOne @Text [HI.sql|SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-86400) now} LIMIT 1|]
+  case event of
+    Nothing | recorded -> pure $ Right Verified
+    Nothing -> pure $ maybeToRight NoEventsYet $ AwaitingEvents pid <$> languageM
+    Just received | live && recorded -> pure $ Right received
+    Just received -> do
+      case received of
+        AppActivity _ events -> Activation.recordTraffic pid $ L.view L._4 $ last events
+        _ -> pass
       markStepCompleted pid $ show Integration
       Activation.recordActivationMilestones Activation.IngestVerified Nothing [pid] >>= traverse_ \p -> do
         insertJob $ AdConversion $ Activated p
         addTriggerEvent "adConversion" $ AE.object ["name" AE..= ("activated" :: Text), "id" AE..= p]
-      pure $ Right $ maybe (ProceedToPricing pid) (const Verified) languageM
+      pure $ Right $ maybe (ProceedToPricing pid) (const received) languageM
 
 
 onboardingInfoPostH :: Projects.ProjectId -> OnboardingInfoForm -> ATAuthCtx (RespHeaders (Done OnboardingStepPost))
@@ -931,6 +968,7 @@ renderCreatedUptimes CreatedUptimesHtml{..} = do
 -- in the same split-screen layout with pure-CSS Tier-1 switching.
 step2InstrumentPage
   :: Projects.ProjectId
+  -> Bool
   -> Int
   -> Text
   -> Text
@@ -939,14 +977,24 @@ step2InstrumentPage
   -> [GitSync.Repository]
   -> Maybe OI.InstrumentRun
   -> Html ()
-step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup repos latestRunM = do
+step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repositorySetup repos latestRunM = do
+  let useAgent = initialTab /= TabGitHub || (not (null repos) && isNothing latestRunM)
+      continueButton :: Html ()
+      continueButton = a_ [href_ $ if inOnboarding then stepUrl pid Alerts else urls.homeGet pid, class_ "btn gap-2 group-has-[#app-activity]/pg:btn-primary"] do
+        faSprite_ "circle-check" "solid" "hidden group-has-[#app-activity]/pg:block size-4"
+        if inOnboarding then "Continue to alerts" else "Return to Home"
+        faSprite_ "arrow-right" "regular" "size-3.5"
+      repoNames = T.intercalate ", " [r.owner <> "/" <> r.repo | r <- repos]
   div_ [class_ "w-full flex flex-col md:flex-row min-h-screen md:h-screen md:overflow-hidden group/pg group/hub"] do
     div_ [class_ "w-full md:w-1/2 bg-bgRaised md:h-full flex flex-col"] do
       div_ [class_ "flex-1 overflow-y-auto pt-16 md:pt-24 px-4 md:px-6 lg:px-10 pb-24 md:pb-8"] $ div_ [class_ "@container/setup mx-auto max-w-2xl space-y-5"] do
-        stepIndicatorOf 4 2 (if null repos then "Connect your code" else "Set up monitoring") (stepUrl pid QuickStart)
+        let title = if null repos then "Connect your application" else "Start sending data"
+        if inOnboarding
+          then stepIndicatorOf 4 2 title (stepUrl pid QuickStart)
+          else h1_ [class_ "text-textStrong text-xl md:text-4xl"] $ toHtml @Text title
         when (repositoryCount > 0) $ div_ [class_ "flex flex-wrap items-center gap-2 text-sm"] do
           faSprite_ "circle-check" "solid" "size-4 text-textSuccess"
-          a_ [href_ $ urls.repositoriesGet pid Nothing Nothing, target_ "_blank", rel_ "noopener", class_ "text-textBrand hover:underline"]
+          span_ [class_ "text-textSuccess"]
             $ toHtml
             $ show repositoryCount
             <> if repositoryCount == 1 then " repository connected" else " repositories connected"
@@ -955,36 +1003,45 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
         when (null repos) $ div_ [class_ "space-y-4"] do
           case repositorySetup of
             InstallGitHub -> do
-              p_ [class_ "text-sm text-textWeak"] "Connect the repository that runs your app. Monoscope can prepare a pull request to send traces and logs."
+              p_ [class_ "text-sm text-textWeak"] "Connect your code for PR reviews, then use your coding agent or ask Monoscope to add monitoring."
               a_ [href_ $ urls.githubAppInstall pid (Just "onboarding"), class_ "btn btn-primary gap-2 h-11 px-5 max-sm:w-full"] do
                 faSprite_ "github" "solid" "size-4"
                 "Connect GitHub"
             PickRepositories account -> do
-              h2_ [class_ "text-lg font-semibold text-textStrong"] "Choose repositories"
-              p_ [class_ "text-sm text-textWeak"] "GitHub is authorized. Choose the code that runs your service."
+              p_ [class_ "flex items-center gap-2 text-sm text-textWeak"] do
+                faSprite_ "github" "solid" "size-4"
+                "GitHub authorized"
+                faSprite_ "circle-check" "solid" "size-4 text-textSuccess"
               div_ [hxGet_ $ urls.repositoryConnectGet pid account, hxTrigger_ "load", hxSelect_ "#repository-connect-content", hxSwap_ "outerHTML", class_ "text-sm text-textWeak", role_ "status"] "Loading repositories…"
           details_ [hxGet_ $ urls.repositoryTokenGet pid, hxTrigger_ "toggle once", hxSelect_ "#repository-token-content", hxTarget_ "find div", hxSwap_ "innerHTML", class_ "space-y-3"] do
             summary_ [class_ "cursor-pointer text-sm text-textBrand hover:underline"] "GitLab, Bitbucket or another host"
             div_ [class_ "text-sm text-textWeak"] "Loading connection form…"
           label_ [class_ "inline-flex items-center gap-2 text-sm text-textBrand cursor-pointer hover:underline md:has-[:checked]:hidden has-[:focus-visible]:outline"] do
-            panelInput_ (initialTab == TabGitHub) "inst-tab-github"
-            "How PR reviews work"
+            panelInput_ (not useAgent) "inst-tab-github"
+            "How setup works"
             faSprite_ "chevron-right" "regular" "size-3"
 
         section_ [class_ "border-t border-strokeWeak pt-5 space-y-3"] do
-          h2_ [class_ "text-lg font-semibold text-textStrong"] "Send traces and logs"
-          p_ [class_ "text-sm text-textWeak"] "Add OpenTelemetry to see slow requests and errors in production."
+          if null repos
+            then h2_ [class_ "text-lg font-semibold text-textStrong"] "Other ways to send data"
+            else p_ [class_ "text-sm text-textWeak"] "Run your app locally to see your first trace without waiting for a deployment."
           div_ [class_ "space-y-2"] do
-            unless (null repos) $ setupOption_ (initialTab == TabGitHub) "inst-tab-github" do
-              faSprite_ "github" "solid" "size-4"
-              "Set up with a pull request"
-            setupOption_ (initialTab == TabAI || initialTab == TabCLI) "inst-tab-ai" do
+            setupOption_ useAgent "inst-tab-ai" do
               faSprite_ "sparkles" "regular" "size-4 text-textBrand"
-              "Use a coding agent"
+              div_ [class_ "space-y-1 py-1"] do
+                span_ "Use a coding agent"
+                unless (null repos) do
+                  span_ [class_ "ml-2 text-xs text-textBrand"] "Recommended"
+                  p_ [class_ "text-xs font-normal text-textWeak"] "Copy a prompt into Claude Code, Cursor or Codex."
+            unless (null repos) $ setupOption_ (not useAgent) "inst-tab-github" do
+              faSprite_ "github" "solid" "size-4"
+              div_ [class_ "space-y-1 py-1"] do
+                span_ "Let Monoscope set it up"
+                p_ [class_ "text-xs font-normal text-textWeak"] "Get a pull request to review and deploy."
             details_ [class_ "group/sdk"] do
               summary_ [class_ "list-none flex items-center gap-3 min-h-11 px-4 text-sm font-medium text-textStrong cursor-pointer rounded-lg border border-strokeWeak hover:bg-fillWeak"] do
                 faSprite_ "code" "regular" "size-4"
-                "Browse setup guides"
+                "Set up manually with an SDK"
                 faSprite_ "chevron-right" "regular" "size-3 ml-auto group-open/sdk:rotate-90"
               forM_ integrationGroups \grp -> div_ [class_ "mt-4"] do
                 div_ [class_ "text-textWeak text-sm font-medium mb-2"] $ toHtml grp.name
@@ -994,8 +1051,6 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
                       div_ [class_ "flex items-center gap-2 text-sm min-w-0"] do
                         img_ [class_ "h-5 w-5 shrink-0", alt_ "", src_ $ "/public/assets/svgs/" <> l.slug <> ".svg"]
                         span_ [class_ "truncate text-textStrong"] $ toHtml l.label
-                      div_ [class_ "hidden group-has-[:checked]/li:block text-sm"]
-                        $ integrationPoller_ pid (T.replace "#" "sharp" l.label)
 
         div_ [class_ "border-t border-strokeWeak pt-2 divide-y divide-strokeWeak"] do
           tool_ "link" "MCP and integrations" do
@@ -1007,10 +1062,8 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
             dialogTrigger_ "telemetrygen-modal" [class_ "text-textBrand underline font-medium cursor-pointer"] "Send a test event with the CLI"
 
       div_ [class_ "flex items-center justify-between gap-3 fixed bottom-0 inset-x-0 md:static shrink-0 z-10 bg-bgRaised border-t border-strokeWeak px-4 md:px-6 lg:px-10 py-3"] do
-        a_ [href_ $ stepUrl pid Alerts, class_ "btn border border-strokeWeak bg-bgBase text-textStrong gap-2"] do
-          "Continue to alerts"
-          faSprite_ "arrow-right" "regular" "size-3.5"
-        a_ [href_ $ stepUrl pid Pricing, class_ "text-sm text-textBrand underline"] "Skip alerts"
+        continueButton
+        when inOnboarding $ a_ [href_ $ stepUrl pid Pricing, class_ "text-sm text-textBrand underline"] "Skip alerts"
 
     -- Right half: Monoscope native bg-bgBase full-height panel
     div_ [class_ "w-full md:w-1/2 md:h-full overflow-hidden md:border-l border-weak", id_ "docs-panel"] do
@@ -1026,15 +1079,15 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
 
       div_ [id_ "guide-content", class_ "w-full md:h-full overflow-y-auto bg-bgBase"] do
         -- ── PANEL 1: AI Agent Prompt (Claude Code / Cursor / Codex) ──
-        section_ [id_ "panel-ai", class_ "hidden group-has-[#inst-tab-ai:checked]/pg:block max-w-2xl mx-auto space-y-6 px-6 py-8 md:px-8 lg:px-10 md:pt-24 md:pb-12"] do
+        section_ [id_ "panel-ai", class_ "hidden group-has-[#inst-tab-ai:checked]/pg:block max-w-2xl mx-auto space-y-6 px-6 py-8 md:px-8 lg:px-10 md:pt-24 md:pb-6"] do
           div_ [class_ "flex items-center gap-3.5"] do
             div_ [class_ "flex items-center -space-x-2 shrink-0", Aria.hidden_ "true"] do
               forM_ (["brand-claude", "brand-cursor", "brand-openai"] :: [Text]) \b ->
                 span_ [class_ "inline-flex size-9 items-center justify-center rounded-full bg-bgRaised border border-strokeWeak ring-2 ring-bgBase text-textStrong"]
                   $ faSprite_ b "solid" "size-4"
             div_ [class_ "min-w-0"] do
-              h2_ [class_ "text-lg font-semibold text-textStrong"] "Instrument with an AI coding agent"
-              p_ [class_ "text-xs text-textWeak mt-0.5"] "Works in Claude Code, Cursor, and Codex — installs OTel and verifies a live span."
+              h2_ [class_ "text-lg font-semibold text-textStrong"] "Run your app locally"
+              p_ [class_ "text-xs text-textWeak mt-0.5"] "Paste the prompt into a trusted coding agent in your project folder."
 
           -- Segmented target selector with comfortable breathing room (wraps cleanly if narrow, never clips)
           div_ [class_ "flex flex-wrap items-center rounded-xl border border-strokeWeak bg-bgRaised p-1.5 gap-1", id_ "ai-target-pills", role_ "tablist"] do
@@ -1048,27 +1101,35 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
                   faSprite_ t.icon "regular" "size-3.5 shrink-0"
                   span_ $ toHtml t.label
 
-          -- Step 1: One-line skills install
-          div_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised p-5 space-y-2.5"] do
-            div_ [class_ "flex items-center justify-between gap-2"] do
-              div_ [class_ "flex items-center gap-2"] do
-                span_ [class_ "inline-flex size-5 items-center justify-center rounded-full bg-fillBrand-weak text-[11px] font-semibold tabular-nums text-textBrand"] "1"
-                span_ [class_ "text-xs font-medium text-textStrong"] "Add Monoscope skills"
-              span_ [class_ "text-[11px] text-textWeak"] "Optional · improves accuracy"
-            copyField_ "ai-skills-cmd" "npx skills add monoscope-tech/skills"
-
-          -- Step 2: Copy & paste tailored prompt
           forM_ aiTargets \t ->
             div_ [id_ $ "ai-target-" <> t.slug, class_ $ "hidden space-y-4 " <> t.showClass] do
               div_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised overflow-hidden"] do
-                div_ [class_ "flex items-center justify-between gap-3 px-5 py-3.5 border-b border-strokeWeak bg-fillWeak/40"] do
-                  div_ [class_ "flex items-center gap-2 min-w-0"] do
-                    span_ [class_ "inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-fillBrand-weak text-[11px] font-semibold tabular-nums text-textBrand"] "2"
-                    span_ [class_ "text-xs font-medium text-textStrong truncate"] $ toHtml $ "Paste prompt · " <> t.label
-                  copyButton_ "btn btn-xs btn-primary rounded-md gap-1.5 font-medium shrink-0 active:scale-[0.96] transition-transform" "size-3" ("#prompt-src-" <> t.slug <> ".textContent") []
-
-                pre_ [id_ $ "prompt-src-" <> t.slug, class_ "max-h-64 overflow-y-auto p-5 font-mono text-xs leading-relaxed text-textStrong/90 bg-bgBase/40 whitespace-pre-wrap break-words select-all"]
-                  $ toHtml (t.prompt pid host apiKey)
+                div_ [class_ "p-5 space-y-3"] do
+                  unless (null repos) $ p_ [class_ "text-sm font-medium break-all"] $ toHtml repoNames
+                  button_
+                    [ type_ "button"
+                    , class_ "btn btn-primary w-full gap-2"
+                    , hxPost_ $ urls.projects.onboardingPromptCopied pid
+                    , hxTrigger_ "copied"
+                    , hxSwap_ "none"
+                    , [__|on click
+                       set source to the first <pre/> in my parentElement then call navigator.clipboard.writeText(source.textContent)
+                       send copied to me
+                       send successToast(value:['Setup prompt copied']) to <body/>
+                     catch error
+                       set preview to the first <details/> in my parentElement then set preview.open to true
+                     end|]
+                    ]
+                    do
+                      faSprite_ "copy" "regular" "size-4"
+                      "Copy setup prompt"
+                  p_ [class_ "text-xs text-textWeak"] "Includes your project API key. Keep it private."
+                  details_ [class_ "space-y-2"] do
+                    summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Preview prompt"
+                    pre_ [id_ $ "prompt-src-" <> t.slug, class_ "max-h-64 overflow-y-auto font-mono text-xs leading-relaxed whitespace-pre-wrap break-words select-all"] do
+                      unless (null repos) $ toHtml $ "Work in the current checkout. Confirm it matches a connected repository (" <> repoNames <> ") before editing.\n"
+                      toHtml $ "If supported, configure the Monoscope MCP server at " <> host <> mcpPath <> " for this workspace. Use interactive sign-in, never the ingestion key. Do not commit credentials or deploy changes.\n"
+                      toHtml $ t.prompt pid host apiKey
 
                 div_ [class_ "px-5 py-4 border-t border-strokeWeak bg-bgRaised space-y-2"] do
                   p_ [class_ "text-[11px] font-medium uppercase tracking-wider text-textWeak"] "What your agent will do"
@@ -1086,45 +1147,40 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
                   pre_ [id_ $ "quick-cmd-" <> t.slug, class_ "overflow-x-auto rounded-lg bg-bgBase border border-strokeWeak p-3.5 font-mono text-xs text-textStrong whitespace-pre"]
                     $ toHtml (qc.body host apiKey)
 
-          -- Compact live ingestion listener
-          div_ [class_ "flex items-center justify-between gap-3 rounded-xl border border-strokeWeak bg-bgRaised px-5 py-3.5", role_ "status", Aria.live_ "polite"] do
-            div_ [class_ "flex items-center gap-2.5"] do
-              span_ [class_ "relative flex size-2", Aria.hidden_ "true"] do
-                span_ [class_ "absolute inline-flex h-full w-full animate-ping rounded-full bg-fillBrand-strong opacity-60"] mempty
-                span_ [class_ "relative inline-flex size-2 rounded-full bg-fillBrand-strong"] mempty
-              span_ [class_ "text-xs font-medium text-textStrong"] "Listening for your first span or log"
-            integrationPoller_ pid "onboarding"
+        div_ [id_ "live-preview", class_ "group-has-[#inst-tab-github:checked]/pg:hidden max-w-2xl mx-auto space-y-3 px-6 md:px-8 lg:px-10 pb-6 group-has-[input[id^=m-lang]:checked]/pg:pt-4"] do
+          integrationPoller_ pid "onboarding"
+          div_ [class_ "hidden max-md:group-has-[#app-activity]/pg:block"] continueButton
 
         -- ── PANEL 2: GitHub Auto-PR (Setup Agent / pi-durable) ──
         section_ [id_ "panel-github", class_ "hidden group-has-[#inst-tab-github:checked]/pg:block max-w-2xl mx-auto space-y-6 px-6 py-8 md:px-8 lg:px-10 md:pt-24 md:pb-12"] do
           if null repos
             then do
-              div_ [class_ "space-y-2"] do
-                h2_ [class_ "text-2xl font-semibold text-textStrong"] "Your first pull request"
-                p_ [class_ "text-sm text-textWeak"] "Monoscope reviews new pull requests in the repositories you choose."
-              div_ [class_ "rounded-xl border border-strokeWeak overflow-hidden text-sm"] do
-                div_ [class_ "flex items-center gap-2 bg-bgRaised px-5 py-3 border-b border-strokeWeak text-textWeak"] do
-                  faSprite_ "github" "solid" "size-4"
-                  "Example pull request"
-                div_ [class_ "space-y-4 p-5"] do
-                  p_ [class_ "text-lg font-semibold text-textStrong"] "Retry failed payments"
-                  div_ [class_ "flex items-start gap-3"] do
-                    faSprite_ "code-branch" "regular" "size-4 mt-0.5 text-textBrand shrink-0"
-                    div_ [class_ "space-y-1"] do
-                      p_ [class_ "font-medium text-textStrong"] "Impact review"
-                      p_ [class_ "text-textWeak"] "A timeout could trigger a second charge. Check that retries reuse the original payment ID."
-                  div_ [class_ "border-t border-strokeWeak pt-4 space-y-2"] do
-                    p_ [class_ "text-textWeak"] "Comment on the PR to request a Proof recording."
-                    code_ [class_ "inline-block rounded-md bg-fillBrand-weak text-textBrand px-2 py-1"] "@monoscope prove it"
-              dl_ [class_ "space-y-5 text-sm"] do
-                forM_ ([("bug", "Auto Fix", "Once a service is linked to its code, Monoscope can propose a fix for a production issue."), ("chart-line", "Auto Improve", "On Mondays, get a suggested improvement when production data supports one.")] :: [(Text, Text, Text)]) \(icon, title, detail) -> div_ [class_ "space-y-1"] do
-                  dt_ [class_ "flex items-center gap-3 font-medium text-textStrong"] do
-                    faSprite_ icon "regular" "size-4 text-iconNeutral"
-                    toHtml title
-                  dd_ [class_ "pl-7 text-textWeak"] $ toHtml detail
+              h2_ [class_ "text-2xl font-semibold text-textStrong"] "What happens next"
+              div_ [class_ "hidden group-has-[#repository-data-received]/pg:block space-y-3"] do
+                p_ [class_ "font-medium text-textSuccess"] "Your project has received data"
+                p_ [class_ "text-sm text-textWeak"] "Connect the repository for this service to enable pull request reviews. No setup PR is needed."
+              ol_ [class_ "group-has-[#repository-data-received]/pg:hidden"] do
+                let steps =
+                      [ ("Connect your repository", "Choose the repository that runs your service.")
+                      , ("Use your coding agent", "Copy a prompt tailored to your project, or ask Monoscope to prepare a setup PR.")
+                      , ("Run your app locally", "Your agent adds OpenTelemetry and makes a request. If you chose a PR, review and deploy it first.")
+                      , ("See your first traces and logs", "Make a request to your app. Open Monoscope to see where it spent time and what went wrong.")
+                      ]
+                        :: [(Text, Text)]
+                forM_ (zip [1 :: Int ..] steps) \(n, (title, detail)) ->
+                  li_ [class_ "flex gap-4 group/step"] do
+                    div_ [class_ "flex flex-col items-center", Aria.hidden_ "true"] do
+                      span_ [class_ "size-8 flex items-center justify-center rounded-full bg-bgRaised border border-strokeWeak text-sm font-medium text-textStrong"] $ toHtml (show @Text n)
+                      span_ [class_ "w-px flex-1 bg-strokeWeak group-last/step:hidden"] mempty
+                    div_ [class_ "pt-1 pb-7 group-last/step:pb-0 space-y-1"] do
+                      h3_ [class_ "font-medium text-textStrong"] $ toHtml title
+                      p_ [class_ "text-sm text-textWeak"] $ toHtml detail
+              p_ [class_ "border-t border-strokeWeak pt-5 text-sm text-textWeak"] do
+                "On your next pull request, Monoscope can review the impact of your changes. To request a Proof recording, comment "
+                code_ [class_ "text-textBrand"] "@monoscope prove it"
             else do
               h2_ [class_ "text-2xl font-semibold text-textStrong"] "Add OpenTelemetry"
-              p_ [class_ "text-sm text-textWeak"] "The setup agent prepares a pull request for you to review before merging."
+              p_ [class_ "text-sm text-textWeak"] "Monoscope will prepare a pull request. Review, merge and deploy it to start sending data."
               form_
                 [ class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4 space-y-3"
                 , hxPost_ $ urls.projects.onboardingStartInstrumentPost pid
@@ -1134,7 +1190,6 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
                 do
                   div_ [class_ "flex items-center justify-between gap-2"] do
                     label_ [Lucid.for_ "repoFullName", class_ "text-xs font-medium text-textStrong"] "Target repository"
-                    a_ [href_ $ urls.repositoryConnectGet pid Nothing, class_ "text-xs text-textBrand hover:underline"] "Manage repos →"
                   div_ [class_ "flex flex-col sm:flex-row gap-2"] do
                     select_ [id_ "repoFullName", name_ "repoFullName", class_ "select select-sm h-10 w-full min-w-0 flex-1 bg-bgBase border-strokeWeak text-sm"] do
                       forM_ repos \r ->
@@ -1142,7 +1197,7 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
                          in option_ [value_ full] $ toHtml full
                     button_ [type_ "submit", class_ "btn btn-primary h-10 shrink-0 rounded-lg text-sm font-medium gap-2 cursor-pointer"] do
                       faSprite_ "sparkles" "regular" "size-3.5"
-                      span_ "Start setup agent"
+                      span_ "Request setup PR"
                   div_ [id_ "service-roots", hxGet_ (urls.projects.onboardingServiceRootsGet pid Nothing), hxTrigger_ "load, change from:#repoFullName", hxInclude_ "#repoFullName", hxSwap_ "innerHTML"] mempty
 
               div_ [id_ "setup-agent-panel"] $ renderAgentProgress_ pid latestRunM
@@ -1458,11 +1513,11 @@ aiTargets =
       ( \pid host apiKey ->
           unlines
             [ "Instrument this backend service with OpenTelemetry for Monoscope (project " <> pid.toText <> "):"
-            , "1. Add Monoscope skills if not installed: npx skills add monoscope-tech/skills"
+            , "1. Inspect the project and find the local development command."
             , "2. Detect the language/framework and install the standard OpenTelemetry auto-instrumentation SDK."
             , "3. Export traces and logs via OTLP/HTTP to " <> host <> "/v1/traces (and /v1/logs) with header \"x-api-key\" read from MONOSCOPE_API_KEY (never hardcode secrets in git)."
-            , "4. Run the app locally with OTEL_EXPORTER_OTLP_ENDPOINT=" <> host <> " and MONOSCOPE_API_KEY=" <> apiKey <> " to emit a real test request."
-            , "5. Verify the span arrived using `monoscope logs --since 5m` (or MCP) before finishing."
+            , "4. Run the app locally with OTEL_EXPORTER_OTLP_ENDPOINT=" <> host <> " and MONOSCOPE_API_KEY='" <> apiKey <> "'. Exercise a safe read-only endpoint and report the route and service name."
+            , "5. Verify the request arrived in this project using Monoscope MCP or the CLI. If sign-in is needed, ask me to sign in. Report any verification failure."
             ]
       )
       Nothing
@@ -1821,17 +1876,21 @@ integrationsPage pid apikey =
             $ integrationPoller_ pid (T.replace "#" "sharp" l.label)
 
 
+pollActivity :: Projects.ProjectId -> Text -> [Attribute]
+pollActivity pid language = [hxGet_ $ urls.projects.onboardingIntegrationCheck pid (Just language), hxSwap_ "outerHTML", hxTrigger_ "intersect delay:5s"]
+
+
 integrationPoller_ :: Projects.ProjectId -> Text -> Html ()
 integrationPoller_ pid language =
   div_
-    [ class_ "flex items-center gap-1 shrink-0"
-    , hxGet_ $ urls.projects.onboardingIntegrationCheck pid (Just language)
-    , hxSwap_ "outerHTML"
-    , hxTrigger_ "intersect delay:5s"
-    ]
-    do
-      span_ [class_ "text-textStrong hidden md:inline text-xs"] "waiting"
-      faSprite_ "spinner" "regular" "h-4 w-4 animate-spin shrink-0"
+    (class_ "flex items-center gap-1 shrink-0" : pollActivity pid language)
+    if language == "onboarding"
+      then div_ [class_ "flex items-center gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4 text-sm w-full", role_ "status"] do
+        faSprite_ "spinner" "regular" "size-4 animate-spin text-textBrand"
+        "Waiting for your first event"
+      else do
+        span_ [class_ "text-textStrong hidden md:inline text-xs"] "waiting"
+        faSprite_ "spinner" "regular" "h-4 w-4 animate-spin shrink-0"
 
 
 onboardingStepWrapper_ :: Int -> Text -> Text -> Html () -> Html ()

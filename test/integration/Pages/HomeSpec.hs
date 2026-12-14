@@ -5,7 +5,7 @@ import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as EHasql
 import Data.Effectful.Wreq (runHTTPRecordWith)
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (addUTCTime, getCurrentTime)
 import Data.UUID qualified as UUID
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
@@ -37,6 +37,7 @@ spec = around withTestResources $ describe "Home screen" do
     pid <- createTestProject tr "Team"
     let home = renderT <$> call tr (Home.homeGetH pid)
         prompt = "Choose repositories for PR reviews"
+    home >>= (`shouldContainAll` ["Connect your application"])
     Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "team" (Just 987654) Nothing
     setRole tr pid ProjectMembers.PView
     home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
@@ -44,10 +45,23 @@ spec = around withTestResources $ describe "Home screen" do
     home >>= (`shouldContainAll` [prompt, urls.repositoryConnectGet pid (Just account.id)])
     Just repo <- runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
     home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    home >>= (`shouldContainAll` ["Start sending data"])
     Right _ <- runQueryEffect tr $ OI.createRun pid (Just repo.id) "team/checkout" "main" "auto" ""
     home >>= (`shouldContainAll` ["team/checkout linked", "View setup progress"])
     runQueryEffect tr $ Activation.recordActivationMilestone pid Activation.IngestVerified
+    home >>= (`shouldContainAll` ["View setup progress"])
+    now <- getCurrentTime
+    let traffic offset = runQueryEffect tr $ Activation.recordTraffic pid (addUTCTime offset now)
+    traffic 0
+    home >>= (`shouldContainAll` ["Explore live requests"])
     home >>= (`shouldNotSatisfy` T.isInfixOf "View setup progress")
+    traffic (2 * 86400)
+    runQueryEffect tr (Activation.reachedMilestone pid Activation.ReturnedNextDay) `shouldReturn` False
+    traffic 86400
+    dbOne @_ @Bool tr "SELECT activated_in_seven_days AND setup_pr_requested_at IS NOT NULL AND returned_next_day_at IS NOT NULL FROM projects.activation_funnel WHERE project_id = ?" (Only pid)
+      `shouldReturn` True
+    dbExec tr "DELETE FROM projects.git_credentials WHERE id = ?" (Only account.id)
+    home >>= (`shouldContainAll` ["Your app is sending data", "Connect GitHub"])
 
   it "home_warningUsesTheLatestTriggerAcrossSeverityLevels" \tr -> do
     let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 906

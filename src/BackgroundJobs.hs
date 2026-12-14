@@ -1483,6 +1483,7 @@ runHourlyJob scheduledTime hour = do
       )
   metricProjects <- Telemetry.projectsWithRecentMetrics oneHourAgo
   let activeProjects = ordNub $ mapMaybe Projects.projectIdFromText spanProjects <> metricProjects
+  tryStep "application-traffic" $ Activation.captureTraffic scheduledTime
 
   Log.logTrace "Projects with new data in the last hour window" ("count", AE.toJSON $ length activeProjects)
   -- Projects that never run the onboarding check activate here. The milestone is recorded first, so a

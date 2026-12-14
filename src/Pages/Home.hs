@@ -1,3 +1,5 @@
+{-# LANGUAGE OrPatterns #-}
+
 -- | A project's Home: the first page after login. It answers "what needs me today?" from across
 -- the platform — an AI ask box, the golden signals, today's new issues beside today's
 -- improvements, what AI routines flagged, charts from starred dashboards, and a direct line to
@@ -23,6 +25,7 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.DashboardTemplates (askTemplates, loadDashboardFromVM, templateList, templateTab)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -31,7 +34,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException)
 import Pages.AIThreads (promptField_, threadUrl)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), apiCatalogUrl, mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), apiCatalogUrl, mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), agoText, copyButton_, logExplorerUrl, toneCls)
 import Pages.Dashboards (dashboardUrl)
 import Pages.Issues (issueDetailUrl, issuePreview_, issuesListUrl, renderIssueTitle_, severityTone)
@@ -56,6 +59,15 @@ newtype HomeGet = HomePage (PageCtx HomeData)
   deriving (ToHtml) via (PageCtx HomeData)
 
 
+data SetupAction
+  = ChooseRepositories GitSync.GitHubCredentialId
+  | CheckSetup OI.PendingSetup
+  | ConnectApplication
+  | ConnectGitHub
+  | SendData
+  | ExploreTraffic
+
+
 data HomeData = HomeData
   { pid :: Projects.ProjectId
   , firstName :: Text
@@ -75,8 +87,7 @@ data HomeData = HomeData
   , monitorCount :: Int
   , activeIncidents :: Int
   , members :: [ProjectMembers.ProjectMemberVM]
-  , pendingSetup :: Maybe OI.PendingSetup
-  , pendingGitHub :: Maybe GitSync.GitHubCredentialId
+  , setup :: Maybe SetupAction
   , slack :: Maybe SlackConnectCard
   -- ^ Absent on servers with no Slack bot (self-hosted), where no channel can exist.
   }
@@ -104,10 +115,23 @@ homeGetH pid = do
   monitors <- filter (isNothing . (.deactivatedAt)) <$> Monitors.queryMonitorsAll pid
   activeIncidents <- length <$> Incidents.listEpisodes pid (Just Incidents.EpisodeActive) 50
   members <- ProjectMembers.selectActiveProjectMembers pid
-  (pendingGitHub, pendingSetup) <-
-    if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members
-      then (,) <$> GitSync.pendingGitHubInstallation pid <*> OI.pendingSetup pid
-      else pure (Nothing, Nothing)
+  setup <-
+    if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members && not (Projects.isDemoGuest sess.user)
+      then do
+        connection <- GitSync.githubConnection pid
+        let fresh = project.createdAt >= addUTCTime (-7 * 86400) now
+        case connection of
+          GitSync.Installed cid -> pure $ Just $ ChooseRepositories cid
+          GitSync.NoInstallation | not fresh -> pure Nothing
+          _ -> do
+            traffic <- Activation.reachedMilestone pid Activation.AppTraffic
+            case (connection, traffic) of
+              (GitSync.Linked, False) -> do
+                pending <- OI.pendingSetup pid
+                pure $ (CheckSetup <$> pending) <|> (guard fresh $> SendData)
+              (GitSync.Linked, True) -> pure $ guard fresh $> ExploreTraffic
+              _ -> pure $ Just $ if traffic then ConnectGitHub else ConnectApplication
+      else pure Nothing
   recents <- Projects.recentViews sess.user.id pid
   appCtx <- ask @AuthContext
   let slackConfigured = not $ T.null appCtx.config.slackConnectBotToken
@@ -126,7 +150,7 @@ homeGetH pid = do
   addRespHeaders
     $ HomePage
     $ PageCtx bw{pageTitle = "Home", menuItem = Just "Home"}
-    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, pendingGitHub, pendingSetup, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
+    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, setup, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
   where
     -- Charts that render on their own: a widget needing its dashboard's variables or constants would only show an error here.
     homeWidget vm w = do
@@ -166,10 +190,18 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       connectAgent_
     askBox_
     statusBar_
-  forM_ d.pendingSetup $ setupNotice_ (Just d.pid)
-  whenJust d.pendingGitHub \cid -> div_ [class_ "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-strokeWeak p-4"] do
-    p_ [class_ "text-sm"] "GitHub is installed. Choose which repositories Monoscope can review."
-    a_ [href_ $ urls.repositoryConnectGet d.pid (Just cid), class_ "btn btn-sm btn-primary"] "Choose repositories for PR reviews"
+  forM_ d.setup \action -> do
+    let prompt :: Text -> Text -> Text -> Html ()
+        prompt message label url = div_ [class_ "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-strokeWeak p-4"] do
+          p_ [class_ "text-sm"] $ toHtml message
+          a_ [href_ url, class_ "btn btn-sm btn-primary"] $ toHtml label
+    case action of
+      ChooseRepositories cid -> prompt "GitHub is installed. Choose which repositories Monoscope can review." "Choose repositories for PR reviews" (urls.repositoryConnectGet d.pid (Just cid))
+      CheckSetup run -> setupNotice_ (Just d.pid) run
+      ConnectApplication -> prompt "Connect a repository and send your first request with your coding agent." "Connect your application" (stepUrl d.pid Projects.AutoInstrument)
+      ConnectGitHub -> prompt "Your app is sending data. Connect its repository for pull request reviews." "Connect GitHub" (urls.githubAppInstall d.pid (Just "code"))
+      SendData -> prompt "Your repository is connected. Run your app locally to see your first request." "Start sending data" (stepUrl d.pid Projects.Instrument)
+      ExploreTraffic -> prompt "Your repository is connected and Monoscope has received application data." "Explore live requests" (logExplorerUrl d.pid)
   whenJust (mfilter (not . (.invited)) d.slack) slackConnectCard_
   alerts_
   let flagged kind = filter ((== kind) . (.kind)) d.highlights
@@ -178,7 +210,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
   div_ [class_ "grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-10"] do
     column_ "Today's issues" (d.newIssueCount + length (flagged Issues.HKIssue)) (Just ("All issues", issuesListUrl d.pid))
       $ if null issueCards
-        then quiet_ "circle-check" "Nothing new broke in the last 24 hours."
+        then case d.setup of
+          (Just ConnectApplication; Just SendData; Just CheckSetup{}) -> quiet_ "code" "Waiting for your first app event."
+          _ -> quiet_ "circle-check" "Nothing new broke in the last 24 hours."
         else sequence_ (take 5 issueCards)
     column_ "Today's improvements" (length d.resolved + length (flagged Issues.HKImprovement)) Nothing
       $ if null improvementCards
