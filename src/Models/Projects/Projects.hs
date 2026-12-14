@@ -46,6 +46,7 @@ module Models.Projects.Projects (
   updateProjectPricing,
   updateProjectBilling,
   completeOnboardingStep,
+  completeOnboardingStepSql,
   PlanName (..),
   PlanChange (..),
   PlanTransition,
@@ -1063,9 +1064,12 @@ data OnboardingStep = QuickStart | AutoInstrument | MonitorUrl | Instrument | Al
 -- | Mark an onboarding step complete, idempotently and atomically.
 -- The single statement prevents concurrent requests from losing another completed step.
 completeOnboardingStep :: DB es => ProjectId -> Text -> Eff es Int64
-completeOnboardingStep pid step =
-  EHasql.interpExecute
-    [HI.sql| UPDATE projects.projects
+completeOnboardingStep pid step = EHasql.interpExecute $ completeOnboardingStepSql pid step
+
+
+completeOnboardingStepSql :: ProjectId -> Text -> HI.Sql
+completeOnboardingStepSql pid step =
+  [HI.sql| UPDATE projects.projects
              SET onboarding_steps_completed = array_append(onboarding_steps_completed, #{step})
              WHERE id = #{pid} AND NOT (#{step} = ANY(onboarding_steps_completed)) |]
 

@@ -998,7 +998,12 @@ instance ToHtml StatusPages where
           { health = case p.visibility of Uptime.VPublic -> (NeutralBadge, "globe", "Public"); Uptime.VInternal -> (NeutralBadge, "lock", "Internal")
           , title = a_ [href_ ((urls.monitors d.pid).statusPageGet p.id), class_ "truncate font-medium text-textStrong hover:text-textBrand"] $ toHtml p.title
           , details =
-              [ if Failing `elem` map (checkState d.now) (pageChecks p d.checks) then tonePill_ ErrorBadge "Incident" else tonePill_ SuccessBadge "Operational"
+              [ case map (checkState d.now) (pageChecks p d.checks) of
+                  states
+                    | Failing `elem` states -> tonePill_ ErrorBadge "Incident"
+                    | Pending `elem` states -> statePill_ Pending
+                    | Operational `elem` states -> statePill_ Operational
+                    | otherwise -> tonePill_ NeutralBadge "No active checks"
               , toHtml $ countNoun (V.length p.checkIds) "component"
               , bool mempty (a_ [href_ (hostPath d.host ("/status/" <> p.slug)), target_ "_blank", class_ "text-textBrand hover:underline"] $ toHtml $ "/status/" <> p.slug) (p.visibility == Uptime.VPublic)
               ]

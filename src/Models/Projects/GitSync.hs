@@ -54,7 +54,8 @@ module Models.Projects.GitSync (
   GitHubCredentialId,
   credentialCreds,
   getGitHubCredentials,
-  pendingGitHubInstallation,
+  GitHubConnection (..),
+  githubConnection,
   getGitHubCredential,
   upsertGitHubCredential,
   saveTokenCredential,
@@ -460,14 +461,21 @@ getGitHubCredentials :: DB es => ProjectId -> Eff es [GitHubCredential]
 getGitHubCredentials pid = Hasql.interp (selectFrom @GitHubCredential <> [HI.sql| WHERE project_id = #{pid} ORDER BY created_at DESC |])
 
 
-pendingGitHubInstallation :: DB es => ProjectId -> Eff es (Maybe GitHubCredentialId)
-pendingGitHubInstallation pid =
-  fmap HI.getOneColumn
-    <$> Hasql.interpOne
-      [HI.sql| SELECT c.id FROM projects.git_credentials c
-      WHERE c.project_id = #{pid} AND c.installation_id IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM projects.repositories r WHERE r.project_id = #{pid} AND r.credential_id = c.id)
-      ORDER BY c.created_at DESC LIMIT 1 |]
+data GitHubConnection = NoInstallation | Installed GitHubCredentialId | Linked
+  deriving stock (Eq, Show)
+
+
+githubConnection :: DB es => ProjectId -> Eff es GitHubConnection
+githubConnection pid = do
+  account <-
+    Hasql.interpOne
+      [HI.sql| SELECT c.id, EXISTS (SELECT 1 FROM projects.repositories r WHERE r.project_id = c.project_id AND r.credential_id = c.id) AS linked
+             FROM projects.git_credentials c WHERE c.project_id = #{pid} AND c.installation_id IS NOT NULL
+             ORDER BY linked DESC, c.created_at DESC LIMIT 1 |]
+  pure case account of
+    Nothing -> NoInstallation
+    Just (cid, False) -> Installed cid
+    Just (_, True) -> Linked
 
 
 -- | One credential, with its PAT decrypted.

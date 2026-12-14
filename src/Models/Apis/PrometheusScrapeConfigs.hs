@@ -5,6 +5,7 @@ module Models.Apis.PrometheusScrapeConfigs (
   updateConfig,
   UptimeSpec (..),
   insertUptime,
+  ensureUptime,
   updateUptime,
   HttpMethod (..),
   methodName,
@@ -225,14 +226,20 @@ updateConfig pid cid name url interval authHeader extraLabels =
 
 -- | Inserts nothing (0 rows) once the project holds @cap@ checks.
 insertUptime :: DB es => Int -> Projects.ProjectId -> UptimeSpec -> Eff es Int64
-insertUptime cap pid u =
-  Hasql.interpExecute
-    ( [HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |]
-        <> uptimeCols
-        <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
-        <> uptimeVals u
-        <> [HI.sql| WHERE (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime') < #{cap}|]
-    )
+insertUptime cap pid u = Hasql.interpExecute $ insertUptimeSql cap pid u
+
+
+ensureUptime :: DB es => Int -> Projects.ProjectId -> UptimeSpec -> Eff es ()
+ensureUptime cap pid u = Hasql.interpExecute_ $ insertUptimeSql cap pid u <> [HI.sql| AND NOT EXISTS (SELECT 1 FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime' AND url = #{u.url}) ON CONFLICT (project_id, name) DO NOTHING |]
+
+
+insertUptimeSql :: Int -> Projects.ProjectId -> UptimeSpec -> HI.Sql
+insertUptimeSql cap pid u =
+  [HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |]
+    <> uptimeCols
+    <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
+    <> uptimeVals u
+    <> [HI.sql| WHERE (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime') < #{cap}|]
 
 
 -- | Edit an uptime check in place; history is keyed by id, so it carries over.

@@ -10,6 +10,7 @@ module Pkg.OnboardingDiscovery (
   probeCandidateUrls,
   discoverEndpoints,
   rankEndpoints,
+  maxSuggestions,
   healthPath,
   extractUrlsFromText,
 ) where
@@ -216,6 +217,10 @@ healthPath :: ProbeResult -> Bool
 healthPath p = any (`T.isInfixOf` T.toLower p.path) ["health", "ready", "status", "ping", "live"] && any (`T.isInfixOf` T.toLower p.contentType) ["json", "text/plain"]
 
 
+maxSuggestions :: Int
+maxSuggestions = 4
+
+
 -- | Ranks health checks first, then the entered URL, skipping SPA catch-all duplicates of the root page.
 --
 -- >>> let p u pt st ct body = ProbeResult u pt (Just st) (Just 45) ct body Nothing
@@ -240,7 +245,7 @@ rankEndpoints isHealth entered probes =
             | otherwise -> 3
         , fromMaybe 9999 p.latencyMs
         )
-      ordered = take 4 $ sortOn score distinct
+      ordered = take maxSuggestions $ sortOn score distinct
       host = maybe "Service" (toText . uriRegName) (parseURI (toString entered) >>= uriAuthority)
    in zipWith (toSuggestion host) [0 :: Int ..] ordered
   where

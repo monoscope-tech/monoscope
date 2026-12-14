@@ -21,6 +21,8 @@ module Models.Projects.OnboardingInstrument (
   createRun,
   getRun,
   latestRunForProject,
+  PendingSetup (..),
+  pendingSetup,
   updateRunProgress,
   queuePublication,
   completeRun,
@@ -36,6 +38,7 @@ import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction.Sessions qualified as TxS
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync (RepositoryId)
 import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
 import Models.Projects.Projects qualified as Projects
@@ -192,6 +195,7 @@ createRun pid repoId repoFullName branch targetKind rootPath = Hasql.transaction
                  RETURNING id, project_id, repository_id, repo_full_name, branch, target_kind, root_path, status,
                            detected_stack, phases, diff_preview, suggested_urls, pr_url, pr_number,
                            verified_event_at, error_summary, error_log, created_at, updated_at |]
+      Hasql.executeTx [HI.sql|INSERT INTO projects.activation_milestones (project_id, milestone) VALUES (#{pid}, #{Activation.SetupPrRequested}) ON CONFLICT DO NOTHING|]
       Jobs.queueJobTx Jobs.WakeNow $ Jobs.OnboardingInstrument pid run.id
       pure $ Right run
 
@@ -202,6 +206,22 @@ getRun pid rid = selectRun pid $ Just rid
 
 latestRunForProject :: DB es => Projects.ProjectId -> Eff es (Maybe InstrumentRun)
 latestRunForProject pid = selectRun pid Nothing
+
+
+data PendingSetup = PendingSetup Text RunStatus (Maybe Text)
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
+pendingSetup :: DB es => Projects.ProjectId -> Eff es (Maybe PendingSetup)
+pendingSetup pid =
+  Hasql.interpOne
+    [HI.sql| SELECT s.repo_full_name, s.status, s.pr_url
+             FROM projects.onboarding_instrument_runs s
+             JOIN projects.repositories r ON r.id = s.repository_id AND r.project_id = s.project_id
+             WHERE s.project_id = #{pid}
+               AND NOT EXISTS (SELECT FROM projects.activation_milestones WHERE project_id = #{pid} AND milestone = #{Activation.AppTraffic})
+             ORDER BY s.created_at DESC LIMIT 1 |]
 
 
 selectRun :: DB es => Projects.ProjectId -> Maybe RunId -> Eff es (Maybe InstrumentRun)

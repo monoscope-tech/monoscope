@@ -9,6 +9,7 @@
 -- this module exists.
 module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
 
+import BackgroundJobs (enqueueAIRoutine)
 import BackgroundJobs.Types qualified as Jobs
 import Commonmark qualified as Markdown
 import Commonmark.Extensions (HasWikilinks (..), TitlePosition (..), gfmExtensions, wikilinksSpec)
@@ -36,6 +37,7 @@ import Data.Yaml qualified as Yaml
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Exception (trySync)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -44,6 +46,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxInclude_, hxIndicator_, hxPost_, hxPushUrl_, hxSelect_, hxSwap_, hxTarget_, hxTrigger_)
 import Lucid.Hyperscript (__)
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.AgentUsage qualified as Usage
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.GitSync qualified as GitSync
@@ -57,7 +60,7 @@ import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.Header qualified as Header
 import Network.Wai qualified as Wai
 import Numeric (showFFloat)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..))
@@ -1497,6 +1500,8 @@ newtype RepositoryConnectForm = RepositoryConnectForm
 
 data RepositoryConnectGet = RepositoryConnectGet
   { projectId :: Projects.ProjectId
+  , hasData :: Bool
+  , onboarding :: Bool
   , accounts :: [GitSync.GitHubCredential]
   , credential :: Maybe GitSync.GitHubCredential
   , repositories :: Either Text [Git.GitRepo]
@@ -1514,12 +1519,13 @@ repositoryConnectGetH pid cid = do
 
 repositoryConnectPage :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> ATAuthCtx (PageCtx RepositoryConnectGet)
 repositoryConnectPage projectId cid = do
-  (_, _, bw) <- mkPageCtx projectId
+  (_, project, bw) <- mkPageCtx projectId
   accounts <- codeContextCredentials projectId
   selectedAccount <- codeContextCredential projectId cid
   repositories <- maybe (pure $ Right []) (credentialRepos Nothing) selectedAccount
   let credential = find (\account -> Just account.id == ((.id) <$> selectedAccount)) accounts
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, accounts, credential, repositories, selected = [], connectionError = Nothing}
+  hasData <- if Projects.isOnboarding project.paymentPlan then Activation.reachedMilestone projectId Activation.AppTraffic else pure False
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, hasData, onboarding = Projects.isOnboarding project.paymentPlan, accounts, credential, repositories, selected = [], connectionError = Nothing}
 
 
 repositoryConnectPostH :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> RepositoryConnectForm -> ATAuthCtx (RespHeaders (PageCtx RepositoryConnectGet))
@@ -1542,17 +1548,39 @@ repositoryConnectPostH pid cid form = do
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
-      addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoriesGet pid Nothing Nothing
+      let linkedApp = isJust (page.content.credential >>= (.installationId))
+          nextStep = if linkedApp && page.content.hasData then Projects.Alerts else Projects.AutoInstrument
+      finishRepositoryConnection page nextStep (urls.repositoriesGet pid Nothing Nothing)
       addRespHeaders page
+
+
+finishRepositoryConnection :: PageCtx a -> Projects.OnboardingStep -> Text -> ATAuthCtx ()
+finishRepositoryConnection page nextStep destination = do
+  let onboarding = mfilter (Projects.isOnboarding . (.paymentPlan)) page.conf.currProject
+  routineResult <- trySync $ for_ onboarding \project -> do
+    ctx <- Effectful.Reader.Static.ask @AuthContext
+    whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+  case routineResult of
+    Left err -> do
+      Log.logAttention "Auto Improve setup failed" ((.id) <$> onboarding, displayException err)
+      addErrorToast "Repository access saved, but Auto Improve needs attention" (Just "Check your project routines.")
+    Right () -> addSuccessToast "Repository access saved" (Just "We’re checking for services and configuration files.")
+  redirectCS $ maybe destination (\project -> stepUrl project.id nextStep) onboarding
+
+
+repositorySetupNote_ :: Monad m => Projects.ProjectId -> HtmlT m ()
+repositorySetupNote_ pid = do
+  p_ [class_ "text-sm text-textWeak"] "Connecting also enables Auto Improve. Each Monday it checks production data for a code improvement and reports its findings without changing your code."
+  a_ [href_ $ stepUrl pid Projects.AutoInstrument, class_ "text-sm text-textBrand hover:underline"] "Back to project setup"
 
 
 instance ToHtml RepositoryConnectGet where
   toHtml page = repoSubPage_ "Connect repositories" "Choose repositories to add. Monoscope analyzes their services and enables source context, PR reviews, and dashboard and monitor sync where setup is clear. This can post reviews and open configuration PRs. You can disable each capability at any time." do
+    when page.onboarding $ repositorySetupNote_ page.projectId
     let connectionUrl = urls.repositoryConnectGet page.projectId ((.id) <$> page.credential)
     div_ [id_ "repository-connect-content", class_ "space-y-5 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
-      unless (null page.accounts) $ form_
-        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ "true", hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
+      unless (null page.accounts || page.onboarding && length page.accounts == 1 && isJust page.credential) $ form_
+        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ (if page.onboarding then "false" else "true"), hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
         do
           formSelectField_ FieldSm "Repository account" "credentialId" True do
             option_ ([value_ "", disabled_ "disabled"] <> [selected_ "selected" | isNothing page.credential]) "Choose an account"
@@ -1567,20 +1595,50 @@ instance ToHtml RepositoryConnectGet where
               p_ [class_ "text-sm text-textError"] "Could not load repositories. Retry, or ask an administrator to check this connection."
               a_ ([id_ "repository-connect-retry", href_ connectionUrl, hxGet_ connectionUrl, class_ "btn btn-sm btn-ghost"] <> morphTarget_ "repository-connect-content") "Retry"
             Right [] -> p_ [role_ "status", class_ "text-sm text-textWeak"] "No repositories are available to this account. Grant repository access or connect another account."
-            Right repositories -> morphPostForm_ connectionUrl "repository-connect-content" "repository-connect-indicator" do
-              when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".repository-choice"]
-              div_ [class_ "max-h-96 overflow-y-auto c-scroll rounded-xl border border-strokeWeak divide-y divide-strokeWeak"] $ forM_ repositories \repository ->
-                label_ [class_ "repository-choice flex min-h-11 cursor-pointer items-center gap-3 p-3 hover:bg-fillWeak has-[:checked]:bg-fillBrand-weak", term "data-filter" (T.toLower repository.fullName)] do
-                  input_ ([type_ "checkbox", name_ "repoFullName", value_ repository.fullName, class_ "checkbox checkbox-sm shrink-0"] <> [checked_ | repository.fullName `elem` page.selected])
-                  span_ [class_ "min-w-0 flex-1 text-sm text-textStrong break-all"] $ toHtml repository.fullName
-                  when repository.private $ span_ [class_ "text-xs text-textWeak shrink-0"] "Private"
-              submitBtn_ "repository-connect-indicator" "Connect selected repositories"
-          whenJust account.installationId $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
-      div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
-        a_ [href_ (urls.githubAppInstall page.projectId (Just "code")), class_ "btn btn-sm btn-outline gap-2"] do
-          faSprite_ "github" "regular" "h-4 w-4"
-          if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
-        a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
+            Right repositories -> do
+              let connectOnly = morphPostForm_ connectionUrl "repository-connect-content" "repository-connect-indicator" do
+                    when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".repository-choice"]
+                    div_ [class_ "max-h-96 overflow-y-auto c-scroll rounded-xl border border-strokeWeak divide-y divide-strokeWeak"] $ forM_ repositories \repository ->
+                      label_ [class_ "repository-choice flex min-h-11 cursor-pointer items-center gap-3 p-3 hover:bg-fillWeak has-[:checked]:bg-fillBrand-weak", term "data-filter" (T.toLower repository.fullName)] do
+                        input_ ([type_ "checkbox", name_ "repoFullName", value_ repository.fullName, class_ "checkbox checkbox-sm shrink-0"] <> [checked_ | repository.fullName `elem` page.selected])
+                        span_ [class_ "min-w-0 flex-1 text-sm text-textStrong break-all"] $ toHtml repository.fullName
+                        when repository.private $ span_ [class_ "text-xs text-textWeak shrink-0"] "Private"
+                    submitBtn_ "repository-connect-indicator" "Connect selected repositories"
+              if page.onboarding && isJust account.installationId
+                then do
+                  morphPostForm_ connectionUrl "repository-connect-content" "setup-indicator" do
+                    when page.hasData $ p_ [id_ "repository-data-received", class_ "text-sm text-textSuccess"] "Data received. Select a repository to continue to alerts."
+                    when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".setup-choice"]
+                    div_ [class_ "max-h-96 overflow-y-auto c-scroll space-y-2"] $ forM_ repositories \repository ->
+                      button_ [type_ "submit", name_ "repoFullName", value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak hover:border-strokeBrand-strong focus-visible:outline-2 focus-visible:outline-strokeBrand-strong text-left text-sm cursor-pointer", term "data-filter" (T.toLower repository.fullName)] do
+                        span_ [class_ "flex items-center gap-2 min-w-0 font-medium text-textStrong"] do
+                          faSprite_ "code-branch" "regular" "size-4 shrink-0 text-iconNeutral"
+                          span_ [class_ "break-all"] $ toHtml repository.fullName
+                          when repository.private $ span_ [title_ "Private repository"] do
+                            faSprite_ "lock" "regular" "size-3.5 text-iconNeutral"
+                            span_ [class_ "sr-only"] "Private"
+                        span_ [class_ "btn btn-primary btn-sm min-h-10 gap-2 max-sm:w-full"] do
+                          "Select repository"
+                          faSprite_ "arrow-right" "regular" "size-3.5"
+                    htmxIndicator_ "setup-indicator" LdXS
+                  p_ [class_ "text-sm text-textWeak"] "Selecting a repository links it to this project without changing your code."
+                  details_ [class_ "space-y-3"] do
+                    summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Connect multiple repositories"
+                    connectOnly
+                else connectOnly
+      let accountOptions :: Monad m => HtmlT m () -> HtmlT m ()
+          accountOptions content
+            | page.onboarding && isJust page.credential = details_ [class_ "space-y-3"] do
+                summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Can’t find your repository?"
+                content
+            | otherwise = content
+      accountOptions do
+        whenJust (page.credential >>= (.installationId)) $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
+        div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
+          a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code")), class_ "btn btn-sm btn-outline gap-2"] do
+            faSprite_ "github" "regular" "h-4 w-4"
+            if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
+          unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
   toHtmlRaw = toHtml
 
 
@@ -1597,6 +1655,7 @@ data RepositoryTokenForm = RepositoryTokenForm
 
 data RepositoryTokenGet = RepositoryTokenGet
   { projectId :: Projects.ProjectId
+  , onboarding :: Bool
   , host :: Git.GitHost
   , apiBase :: Maybe Text
   , repoFullName :: Text
@@ -1608,8 +1667,8 @@ data RepositoryTokenGet = RepositoryTokenGet
 repositoryTokenPage :: Projects.ProjectId -> ATAuthCtx (PageCtx RepositoryTokenGet)
 repositoryTokenPage pid = do
   requireReviewWrite pid
-  (_, _, bw) <- mkPageCtx pid
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid Git.GitHub Nothing "" Nothing
+  (_, project, bw) <- mkPageCtx pid
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid (Projects.isOnboarding project.paymentPlan) Git.GitHub Nothing "" Nothing
 
 
 repositoryTokenGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx RepositoryTokenGet))
@@ -1650,13 +1709,13 @@ repositoryTokenPostH pid form = do
   case result of
     Left err -> addRespHeaders safePage{content = (safePage.content :: RepositoryTokenGet){connectionError = Just err}}
     Right repository -> do
-      addSuccessToast "Repository connected" (Just "We’re analyzing its services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoryGet pid repository.id
+      finishRepositoryConnection page Projects.AutoInstrument (urls.repositoryGet pid repository.id)
       addRespHeaders safePage
 
 
 instance ToHtml RepositoryTokenGet where
   toHtml page = repoSubPage_ "Connect with a token" "Monoscope analyzes this repository and configures source context and configuration sync where supported. Automatic PR reviews require the GitHub App. You can disable each capability later." do
+    when page.onboarding $ repositorySetupNote_ page.projectId
     div_ [id_ "repository-token-content", class_ "space-y-4 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       whenJust page.connectionError $ p_ [role_ "alert", class_ "text-sm text-textError break-words"] . toHtml
       morphPostForm_ (urls.repositoryTokenPost page.projectId) "repository-token-content" "repository-token-indicator" do

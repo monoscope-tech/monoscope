@@ -55,6 +55,7 @@ import Pages.CodeContext qualified as PageCodeContext
 import Pages.Components (stackTrace_)
 import Pages.Dashboards qualified as DashboardPage
 import Pages.GitSync qualified as GitSyncPage
+import Pages.Onboarding qualified as Onboarding
 import Pkg.Git qualified as Git
 import Pkg.TestUtils
 import Servant (ServerError (..), err404, getHeaders, getResponse)
@@ -464,7 +465,7 @@ spec = do
         renderT forged `shouldSatisfy` T.isInfixOf "missing, expired, or already used"
         runQueryEffect tr (GitSync.getGitHubCredentials testPid) >>= (`shouldSatisfy` null)
         (installState, authorizePage) <- runAuthHandler configured do
-          initialState <- GitSync.createInstallationAttempt session (GitSync.InstallationAttempt testPid GitSync.InstallCode GitSync.InstallApp)
+          initialState <- GitSync.createInstallationAttempt session (GitSync.InstallationAttempt testPid GitSync.InstallOnboarding GitSync.InstallApp)
           response <- withUnavailableRepositoryAPI $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just $ UUID.toText initialState) Nothing
           pure (initialState, getResponse response)
         renderT authorizePage `shouldSatisfy` T.isInfixOf "https://github.com/login/oauth/authorize?client_id=fixture-client"
@@ -472,10 +473,11 @@ spec = do
         Just (HI.OneColumn nonce) <- runQueryEffect tr $ Hasql.interpOne @(HI.OneColumn UUID.UUID) [HI.sql| SELECT id FROM projects.github_installation_attempts WHERE project_id = #{testPid} AND session_id = #{session} AND installation_id = 42 |]
         nonce `shouldNotBe` installState
         verified <- renderT <$> call configured (provider $ GitSyncPage.githubAppCallbackH (Just 999999) Nothing (Just $ UUID.toText nonce) (Just "private-code"))
-        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/repositories/connect")
+        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/onboarding/repositories")
         for_ ["private-user-token", "private-code", "fixture-secret"] \secret -> verified `shouldNotSatisfy` T.isInfixOf secret
         [bound] <- runQueryEffect tr $ GitSync.getGitHubCredentials testPid
         bound.installationId `shouldBe` Just 42
+        verified `shouldSatisfy` T.isInfixOf bound.id.toText
         replay <- call configured $ withUnavailableRepositoryAPI $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just $ UUID.toText nonce) (Just "private-code")
         renderT replay `shouldSatisfy` T.isInfixOf "missing, expired, or already used"
         runQueryEffect tr (GitSync.getGitSyncs testPid) >>= (`shouldSatisfy` null)
@@ -556,6 +558,17 @@ spec = do
         _ <- testServant tr $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just victim.toText) Nothing
         syncState `shouldReturn` syncs
         mappingIds `shouldReturn` seeded
+
+      it "repositoryPicker_tokenConnectionReturnsToOnboardingWithoutOfferingAGitHubSetupPR" \tr -> do
+        pid <- createTestProject tr "Northwind"
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
+        let form = PageCodeContext.RepositoryTokenForm Git.GitLab Nothing "team/checkout" "fixture-token" Nothing
+        (response, _) <- testServant tr $ getOnly Nothing "{\"path_with_namespace\":\"team/checkout\",\"visibility\":\"private\",\"default_branch\":\"stable\"}" $ PageCodeContext.repositoryTokenPostH pid form
+        getHeaders response `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> pid.toText <> "/onboarding?step=AutoInstrument"))
+        hub <- renderT <$> call tr (Onboarding.onboardingGetH pid (Just Projects.AutoInstrument))
+        hub `shouldContainAll` ["1 repository connected", "Connect GitHub", "Automatic PR reviews require the GitHub App"]
+        hub `shouldNotSatisfy` T.isInfixOf "Request setup PR"
+        dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only pid) `shouldReturn` 1
 
       it "repositoryTokenConnection_checksAccessOnEveryHostWithoutEnablingSyncAndRequiresExplicitReplacement" \tr -> do
         let form = PageCodeContext.RepositoryTokenForm Git.GitHub Nothing "team/checkout" "fixture-token" Nothing
@@ -699,6 +712,23 @@ spec = do
         denied <- call tr $ PageCodeContext.repositoryConnectPostH testPid (Just foreignAccount.id) (connectForm ["team/catalog"])
         denied.content.connectionError `shouldSatisfy` isJust
         runQueryEffect tr (GitSync.getRepositories otherPid) >>= (`shouldSatisfy` null)
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only otherPid)
+        onboardingPicker <- call tr $ PageCodeContext.repositoryConnectGetH otherPid (Just foreignAccount.id)
+        renderT onboardingPicker.content `shouldContainAll` ["Select repository", "Connect multiple repositories", "Selecting a repository"]
+        replicateM_ 2 do
+          (onboarded, _) <- testServant tr $ PageCodeContext.repositoryConnectPostH otherPid (Just foreignAccount.id) (connectForm ["team/checkout"])
+          getHeaders onboarded `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=AutoInstrument"))
+        dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only otherPid) `shouldReturn` 1
+        runQueryEffect tr (OI.latestRunForProject otherPid) >>= (`shouldSatisfy` isNothing)
+        let request = Onboarding.onboardingStartInstrumentPostH otherPid (Onboarding.StartInstrumentForm "team/checkout" (Just "trunk") Nothing Nothing)
+        (queued, _) <- testServant tr request
+        getHeaders queued `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=Alerts"))
+        Just run <- runQueryEffect tr $ OI.latestRunForProject otherPid
+        (run.repoFullName, run.branch) `shouldBe` ("team/checkout", "trunk")
+        retry <- call tr request
+        retry.statusRefusal `shouldBe` Just OI.RunInProgress
+        alerts <- renderT <$> call tr (Onboarding.onboardingGetH otherPid (Just Projects.Alerts))
+        alerts `shouldSatisfy` T.isInfixOf "team/checkout"
         Cache.insert tr.trATCtx.repoListCache account.id []
         emptyPicker <- call tr $ PageCodeContext.repositoryConnectGetH testPid (Just account.id)
         emptyPicker.content.repositories `shouldBe` Right []

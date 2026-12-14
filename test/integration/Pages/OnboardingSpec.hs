@@ -1,12 +1,15 @@
 module Pages.OnboardingSpec (spec) where
 
 import Data.Effectful.LLM qualified as ELLM
+import Data.Text qualified as T
 import Effectful.Dispatch.Dynamic (interpose, send)
+import Models.Apis.Uptime qualified as Health
 import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
 import Pages.Onboarding qualified as Onboarding
+import Pages.Uptime qualified as Uptime
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
 import Pkg.TestUtils
@@ -19,6 +22,34 @@ import Web.I18n qualified as I18n
 
 spec :: Spec
 spec = around withTestResources $ describe "Onboarding" do
+  it "onboardingUptime_retriesReuseTheCheckWithoutFabricatingProbeResults" \tr -> do
+    pid <- createTestProject tr "Shop"
+    let create = Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
+    replicateM_ 2 do
+      confirmation <- renderT <$> call tr create
+      confirmation `shouldNotSatisfy` T.isInfixOf "href="
+      confirmation `shouldContainAll` ["Store Status", "Internal only"]
+    resumed <- renderT <$> call tr (Onboarding.onboardingGetH pid (Just Projects.QuickStart))
+    resumed `shouldNotSatisfy` T.isInfixOf ("/p/" <> pid.toText <> "/monitors/")
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.check_results WHERE project_id = ?|] (Only pid) `shouldReturn` 0
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.prometheus_scrape_configs WHERE project_id = ? AND kind = 'uptime' AND expected_status = 204|] (Only pid) `shouldReturn` 1
+    dbOne @_ @Int tr [sql|SELECT cardinality(check_ids) FROM apis.status_pages WHERE project_id = ?|] (Only pid) `shouldReturn` 1
+
+    invalid <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["bad", "{\"url\":\"https://example.com/error\",\"name\":\"error\",\"expectedStatus\":404}"] Nothing)
+    invalid.createdChecks `shouldBe` []
+    renderT invalid `shouldContainAll` ["Discover endpoints again"]
+    conflict <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com/other\",\"name\":\"Shop\",\"expectedStatus\":200}"] Nothing)
+    renderT conflict `shouldContainAll` ["already in use"]
+    renderT conflict `shouldNotSatisfy` T.isInfixOf "href="
+    pages <- renderT <$> call tr (Uptime.statusPagesGetH pid)
+    pages `shouldContainAll` ["Store Status", "Awaiting first result"]
+
+  it "onboardingUptime_keepsNewChecksOffExistingPublicPages" \tr -> do
+    pid <- createTestProject tr "Shop"
+    Right _ <- call tr $ Uptime.statusPagePostH pid (Uptime.StatusPageForm "Public" "shop" Nothing Health.VPublic [])
+    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
+    (.visibility) <$> created.createdStatusPage `shouldBe` Just Health.VInternal
+
   -- 2026-11 audit: quick-start and finish were gated at membership, so a read-only viewer
   -- renamed the project and marked onboarding steps complete.
   -- instrumentationPlan_usesTheConfiguredModelAndKey: the plan call passed its system prompt as the
@@ -35,10 +66,12 @@ spec = around withTestResources $ describe "Onboarding" do
 
   it "onboardingWrites_requireTheEditorRole" \tr -> do
     pid <- createTestProject tr "Acme Shop"
+    dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
     let title = dbOne @_ @Text tr [sql|SELECT title FROM projects.projects WHERE id = ?|] (Only pid)
         completedSteps = dbOne @_ @Int tr [sql|SELECT coalesce(array_length(onboarding_steps_completed, 1), 0)::int FROM projects.projects WHERE id = ?|] (Only pid)
         quickStart name = Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm name "usa" "url")
     setRole tr pid ProjectMembers.PView
+    httpStatus tr (void $ Onboarding.promptCopiedH pid) `shouldReturn` 403
     httpStatus tr (void $ quickStart "Renamed by a viewer") `shouldReturn` 403
     httpStatus tr (void $ Onboarding.onboardingFinishPostH pid) `shouldReturn` 403
     -- onboardingInfoPostH/onboardingConfPostH: the step forms had the same membership-only gate.
@@ -47,8 +80,9 @@ spec = around withTestResources $ describe "Onboarding" do
     (,) <$> title <*> completedSteps `shouldReturn` ("Acme Shop", 0)
 
     setRole tr pid ProjectMembers.PEdit
-    httpStatus tr (void $ quickStart "Renamed by an editor") `shouldReturn` 200
+    replicateM_ 2 $ httpStatus tr (void $ quickStart "Renamed by an editor") `shouldReturn` 200
     title `shouldReturn` "Renamed by an editor"
+    dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND deactivated_at IS NULL" (Only pid) `shouldReturn` 0
 
   -- The same audit: discover-urls is an outbound fetch the caller chooses, so it must refuse
   -- the share-nothing demo guest and a viewer before any request leaves the host.

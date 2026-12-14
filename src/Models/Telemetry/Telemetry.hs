@@ -11,6 +11,8 @@ module Models.Telemetry.Telemetry (
   adjacentHashEvent,
   EventStep (..),
   PerfCandidate (..),
+  HttpComparison (..),
+  httpComparisons,
   selectPerfCandidates,
   spanAndRootNames,
   selectClickSpans,
@@ -873,6 +875,41 @@ data PerfCandidate = PerfCandidate
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
+
+
+data HttpComparison = HttpComparison
+  { service :: Text
+  , method :: Text
+  , route :: Text
+  , previousRequests :: Double
+  , requests :: Double
+  , previousFailures :: Double
+  , failures :: Double
+  , previousP95 :: Double
+  , p95 :: Double
+  }
+  deriving stock (Generic)
+  deriving anyclass (HI.DecodeRow)
+
+
+-- Compare adjacent hours by route template. Never group by a raw URL.
+httpComparisons :: DB es => Projects.ProjectId -> UTCTime -> Eff es [HttpComparison]
+httpComparisons pid now = do
+  let cutoff = addUTCTime (-3600) now
+  Hasql.interp
+    [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(attributes___http___request___method, ''), coalesce(attributes___http___route, ''),
+                    count(*) FILTER (WHERE timestamp < #{cutoff})::double precision,
+                    count(*) FILTER (WHERE timestamp >= #{cutoff})::double precision,
+                    count(*) FILTER (WHERE timestamp < #{cutoff} AND attributes___http___response___status_code >= 500)::double precision,
+                    count(*) FILTER (WHERE timestamp >= #{cutoff} AND attributes___http___response___status_code >= 500)::double precision,
+                    (approx_percentile_cont(duration, 0.95) FILTER (WHERE timestamp < #{cutoff}) / 1e6)::double precision,
+                    (approx_percentile_cont(duration, 0.95) FILTER (WHERE timestamp >= #{cutoff}) / 1e6)::double precision
+             FROM otel_logs_and_spans
+             WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-7200) now} AND timestamp < #{now}
+               AND kind = 'server' AND attributes___http___response___status_code BETWEEN 100 AND 599 AND duration IS NOT NULL
+             GROUP BY 1, 2, 3
+             HAVING count(*) FILTER (WHERE timestamp < #{cutoff}) >= 50 AND count(*) FILTER (WHERE timestamp >= #{cutoff}) >= 50
+             ORDER BY count(*) DESC LIMIT 500 |]
 
 
 -- | N+1 candidates: the same query run at least 5 times under one parent span in one

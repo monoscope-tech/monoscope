@@ -346,6 +346,7 @@ extra-source-files:
     static/migrations/0338_otel_monitor_apis_schema_usage.sql
     static/migrations/0339_pr_review_sha256.sql
     static/migrations/0340_mcp_oauth_relay.sql
+    static/migrations/0341_project_activation.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

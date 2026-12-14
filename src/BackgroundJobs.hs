@@ -158,7 +158,7 @@ import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
 import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
-import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, toXXHash, truncateHour, usageSettleTime, usageWindowStart)
+import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', toXXHash, truncateHour, usageSettleTime, usageWindowStart)
 import Web.Links
 
 
@@ -1483,6 +1483,7 @@ runHourlyJob scheduledTime hour = do
       )
   metricProjects <- Telemetry.projectsWithRecentMetrics oneHourAgo
   let activeProjects = ordNub $ mapMaybe Projects.projectIdFromText spanProjects <> metricProjects
+  tryStep "application-traffic" $ Activation.captureTraffic scheduledTime
 
   Log.logTrace "Projects with new data in the last hour window" ("count", AE.toJSON $ length activeProjects)
   -- Projects that never run the onboarding check activate here. The milestone is recorded first, so a
@@ -5690,7 +5691,7 @@ detectErrorSpikes pid = do
   Log.logTrace "Finished error spike detection" pid
 
 
--- | Open (or fold into the open) performance issues for the last hour's database spans.
+-- | Open (or fold into the open) performance issues for database spans and highlight HTTP regressions.
 -- One issue per query shape: candidates are grouped by kind and normalised query, and
 -- the costliest trace of each group is kept as the sample evidence.
 detectPerformanceIssues :: Projects.ProjectId -> ATBackgroundCtx ()
@@ -5715,6 +5716,34 @@ detectPerformanceIssues pid = do
           , traceId = c.traceId
           , observedAt = c.at
           }
+
+  comparisons <- tfRead $ Telemetry.httpComparisons pid now
+  let flags = take 5 $ concatMap (httpHighlights pid now) comparisons
+  unless (null flags) $ Hasql.transaction TxS.ReadCommitted TxS.Write $ traverse_ (Issues.upsertHighlightTx pid Nothing) flags
+
+
+httpHighlights :: Projects.ProjectId -> UTCTime -> Telemetry.HttpComparison -> [Issues.NewHighlight]
+httpHighlights pid now h =
+  [flag "5xx rate" (percent before) (percent after) | after - before > 3 * standardError]
+    <> [flag "p95 latency" (ms h.previousP95) (ms h.p95) | h.p95 >= 2 * h.previousP95, h.p95 - h.previousP95 >= 100]
+  where
+    before = h.previousFailures / h.previousRequests
+    after = h.failures / h.requests
+    -- Pooled two-proportion test so traffic growth alone cannot trigger a finding.
+    pooled = (h.failures + h.previousFailures) / (h.requests + h.previousRequests)
+    standardError = sqrt (pooled * (1 - pooled) * (1 / h.requests + 1 / h.previousRequests))
+    ms n = showFFloat' 0 n <> " ms"
+    percent n = showFFloat' 2 (100 * n) <> "%"
+    target = T.intercalate " · " $ filter (not . T.null) [h.service, T.strip (h.method <> " " <> h.route)]
+    flag metric old new =
+      Issues.NewHighlight
+        Issues.HKIssue
+        (metric <> " rose on " <> if T.null target then "HTTP requests" else target)
+        (old <> " → " <> new <> " over the last hour compared with the previous hour (" <> showFFloat' 0 h.requests <> " requests).")
+        (Just url)
+        "HTTP monitoring"
+    query = T.intercalate " and " $ "kind == \"server\"" : [key <> " == " <> decodeUtf8 (AE.encode val) | (key, val) <- [("resource.service.name", h.service), ("attributes.http.request.method", h.method), ("attributes.http.route", h.route)], not (T.null val)]
+    url = (urls.logExplorer pid).logExplorerGet (Just query) Nothing Nothing (Just $ formatUTC $ addUTCTime (-7200) now) (Just $ formatUTC now) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
 
 -- | One feedback issue per @user.feedback@ span or log in the last hour (plus a margin the

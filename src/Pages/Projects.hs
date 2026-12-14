@@ -1649,7 +1649,9 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
         auditPlan ("Free" :: Text)
         handleOnboarding
         void $ ProjectMembers.deactivateNonOwnerMembers pid
-        Right () <$ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+        unless (Projects.isOnboarding project.paymentPlan || Projects.isFreeTier project.paymentPlan)
+          $ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+        pure $ Right ()
   forM written \() ->
     if Projects.isOnboarding project.paymentPlan || isOnboarding == Just True
       then pure $ PricingOnboarded pid
