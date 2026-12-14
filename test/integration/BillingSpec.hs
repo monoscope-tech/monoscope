@@ -221,7 +221,7 @@ spec = around withTestResources do
     (tr, pid) <- onboarded tr0
     let screen = renderT <$> call tr (Onboarding.onboardingGetH pid (Just Onboarding.AutoInstrument))
     Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "northwind" (Just 987654) Nothing
-    screen >>= (`shouldContainAll` ["Step 2 of 4", "Connect your application", "What happens next", "Run your app locally", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
+    screen >>= (`shouldContainAll` ["Step 2 of 4", "Which repository runs your app?", "Choose a repository to continue", "Once you select a repository", "Auto Fix", "Auto Improve", "Continue without a repository", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
     void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "northwind/checkout" "checkout" True "main")
     screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Copy setup prompt", "Let Monoscope set it up", "Request setup PR", "Waiting for your first event"])
 

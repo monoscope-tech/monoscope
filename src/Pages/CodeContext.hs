@@ -1607,12 +1607,10 @@ instance ToHtml RepositoryConnectGet where
               if page.onboarding && isJust account.installationId
                 then do
                   morphPostForm_ connectionUrl "repository-connect-content" "setup-indicator" do
-                    if page.hasData
-                      then p_ [id_ "repository-data-received", class_ "text-sm text-textSuccess"] "Data received. Connect your service’s repository."
-                      else p_ [class_ "text-sm text-textWeak"] "Connect the repository that runs your app. Choose how to send data in the next panel."
+                    when page.hasData $ p_ [id_ "repository-data-received", class_ "text-sm text-textSuccess"] "Data received. Select a repository to continue to alerts."
                     when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".setup-choice"]
                     div_ [class_ "max-h-96 overflow-y-auto c-scroll space-y-2"] $ forM_ repositories \repository ->
-                      button_ [type_ "submit", name_ "repoFullName", value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak text-left text-sm cursor-pointer", term "data-filter" (T.toLower repository.fullName)] do
+                      button_ [type_ "submit", name_ "repoFullName", value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak hover:border-strokeBrand-strong focus-visible:outline-2 focus-visible:outline-strokeBrand-strong text-left text-sm cursor-pointer", term "data-filter" (T.toLower repository.fullName)] do
                         span_ [class_ "flex items-center gap-2 min-w-0 font-medium text-textStrong"] do
                           faSprite_ "code-branch" "regular" "size-4 shrink-0 text-iconNeutral"
                           span_ [class_ "break-all"] $ toHtml repository.fullName
@@ -1620,19 +1618,27 @@ instance ToHtml RepositoryConnectGet where
                             faSprite_ "lock" "regular" "size-3.5 text-iconNeutral"
                             span_ [class_ "sr-only"] "Private"
                         span_ [class_ "btn btn-primary btn-sm min-h-10 gap-2 max-sm:w-full"] do
-                          "Connect repository"
+                          "Select repository"
                           faSprite_ "arrow-right" "regular" "size-3.5"
                     htmxIndicator_ "setup-indicator" LdXS
+                  p_ [class_ "text-sm text-textWeak"] "Selecting a repository links it to this project without changing your code."
                   details_ [class_ "space-y-3"] do
                     summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Connect multiple repositories"
                     connectOnly
                 else connectOnly
-          whenJust account.installationId $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
-      div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
-        a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code")), class_ "btn btn-sm btn-outline gap-2"] do
-          faSprite_ "github" "regular" "h-4 w-4"
-          if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
-        unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
+      let accountOptions :: Monad m => HtmlT m () -> HtmlT m ()
+          accountOptions content
+            | page.onboarding && isJust page.credential = details_ [class_ "space-y-3"] do
+                summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Can’t find your repository?"
+                content
+            | otherwise = content
+      accountOptions do
+        whenJust (page.credential >>= (.installationId)) $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
+        div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
+          a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code")), class_ "btn btn-sm btn-outline gap-2"] do
+            faSprite_ "github" "regular" "h-4 w-4"
+            if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
+          unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
   toHtmlRaw = toHtml
 
 

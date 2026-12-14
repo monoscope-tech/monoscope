@@ -714,7 +714,7 @@ spec = do
         runQueryEffect tr (GitSync.getRepositories otherPid) >>= (`shouldSatisfy` null)
         dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only otherPid)
         onboardingPicker <- call tr $ PageCodeContext.repositoryConnectGetH otherPid (Just foreignAccount.id)
-        renderT onboardingPicker.content `shouldContainAll` ["Connect repository", "Connect multiple repositories", "Choose how to send data"]
+        renderT onboardingPicker.content `shouldContainAll` ["Select repository", "Connect multiple repositories", "Selecting a repository"]
         replicateM_ 2 do
           (onboarded, _) <- testServant tr $ PageCodeContext.repositoryConnectPostH otherPid (Just foreignAccount.id) (connectForm ["team/checkout"])
           getHeaders onboarded `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=AutoInstrument"))

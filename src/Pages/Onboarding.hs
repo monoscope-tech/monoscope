@@ -979,6 +979,10 @@ step2InstrumentPage
   -> Html ()
 step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repositorySetup repos latestRunM = do
   let useAgent = initialTab /= TabGitHub || (not (null repos) && isNothing latestRunM)
+      picking =
+        null repos && initialTab == TabGitHub && case repositorySetup of
+          PickRepositories{} -> True
+          InstallGitHub -> False
       continueButton :: Html ()
       continueButton = a_ [href_ $ if inOnboarding then stepUrl pid Alerts else urls.homeGet pid, class_ "btn gap-2 group-has-[#app-activity]/pg:btn-primary"] do
         faSprite_ "circle-check" "solid" "hidden group-has-[#app-activity]/pg:block size-4"
@@ -988,7 +992,10 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
   div_ [class_ "w-full flex flex-col md:flex-row min-h-screen md:h-screen md:overflow-hidden group/pg group/hub"] do
     div_ [class_ "w-full md:w-1/2 bg-bgRaised md:h-full flex flex-col"] do
       div_ [class_ "flex-1 overflow-y-auto pt-16 md:pt-24 px-4 md:px-6 lg:px-10 pb-24 md:pb-8"] $ div_ [class_ "@container/setup mx-auto max-w-2xl space-y-5"] do
-        let title = if null repos then "Connect your application" else "Start sending data"
+        let title
+              | picking = "Which repository runs your app?"
+              | null repos = "Connect your application"
+              | otherwise = "Start sending data"
         if inOnboarding
           then stepIndicatorOf 4 2 title (stepUrl pid QuickStart)
           else h1_ [class_ "text-textStrong text-xl md:text-4xl"] $ toHtml @Text title
@@ -1008,23 +1015,26 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
                 faSprite_ "github" "solid" "size-4"
                 "Connect GitHub"
             PickRepositories account -> do
-              p_ [class_ "flex items-center gap-2 text-sm text-textWeak"] do
+              p_ [class_ "flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-textWeak"] do
                 faSprite_ "github" "solid" "size-4"
-                "GitHub authorized"
-                faSprite_ "circle-check" "solid" "size-4 text-textSuccess"
+                "GitHub connected"
+                span_ [class_ "hidden sm:inline", Aria.hidden_ "true"] "·"
+                span_ [class_ "max-sm:w-full font-medium text-textStrong"] "Choose a repository to continue"
               div_ [hxGet_ $ urls.repositoryConnectGet pid account, hxTrigger_ "load", hxSelect_ "#repository-connect-content", hxSwap_ "outerHTML", class_ "text-sm text-textWeak", role_ "status"] "Loading repositories…"
-          details_ [hxGet_ $ urls.repositoryTokenGet pid, hxTrigger_ "toggle once", hxSelect_ "#repository-token-content", hxTarget_ "find div", hxSwap_ "innerHTML", class_ "space-y-3"] do
-            summary_ [class_ "cursor-pointer text-sm text-textBrand hover:underline"] "GitLab, Bitbucket or another host"
-            div_ [class_ "text-sm text-textWeak"] "Loading connection form…"
           label_ [class_ "inline-flex items-center gap-2 text-sm text-textBrand cursor-pointer hover:underline md:has-[:checked]:hidden has-[:focus-visible]:outline"] do
             panelInput_ (not useAgent) "inst-tab-github"
             "How setup works"
             faSprite_ "chevron-right" "regular" "size-3"
 
-        section_ [class_ "border-t border-strokeWeak pt-5 space-y-3"] do
-          if null repos
-            then h2_ [class_ "text-lg font-semibold text-textStrong"] "Other ways to send data"
-            else p_ [class_ "text-sm text-textWeak"] "Run your app locally to see your first trace without waiting for a deployment."
+        (if picking then tool_ "code" "Other ways to connect your app" else id) do
+          when (null repos)
+            $ details_ [hxGet_ $ urls.repositoryTokenGet pid, hxTrigger_ "toggle once", hxSelect_ "#repository-token-content", hxTarget_ "find div", hxSwap_ "innerHTML", class_ "space-y-3"] do
+              summary_ [class_ "cursor-pointer text-sm text-textBrand hover:underline"] "GitLab, Bitbucket or another host"
+              div_ [class_ "text-sm text-textWeak"] "Loading connection form…"
+          unless picking do
+            if null repos
+              then h2_ [class_ "text-lg font-semibold text-textStrong"] "Other ways to send data"
+              else p_ [class_ "text-sm text-textWeak"] "Run your app locally to see your first trace without waiting for a deployment."
           div_ [class_ "space-y-2"] do
             setupOption_ useAgent "inst-tab-ai" do
               faSprite_ "sparkles" "regular" "size-4 text-textBrand"
@@ -1062,8 +1072,13 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
             dialogTrigger_ "telemetrygen-modal" [class_ "text-textBrand underline font-medium cursor-pointer"] "Send a test event with the CLI"
 
       div_ [class_ "flex items-center justify-between gap-3 fixed bottom-0 inset-x-0 md:static shrink-0 z-10 bg-bgRaised border-t border-strokeWeak px-4 md:px-6 lg:px-10 py-3"] do
-        continueButton
-        when inOnboarding $ a_ [href_ $ stepUrl pid Pricing, class_ "text-sm text-textBrand underline"] "Skip alerts"
+        if picking && inOnboarding
+          then do
+            a_ [href_ $ stepUrl pid Alerts, class_ "text-sm text-textWeak hover:underline group-has-[#app-activity]/pg:hidden"] "Continue without a repository"
+            div_ [class_ "hidden group-has-[#app-activity]/pg:block"] continueButton
+          else do
+            continueButton
+            when inOnboarding $ a_ [href_ $ stepUrl pid Pricing, class_ "text-sm text-textBrand underline"] "Skip alerts"
 
     -- Right half: Monoscope native bg-bgBase full-height panel
     div_ [class_ "w-full md:w-1/2 md:h-full overflow-hidden md:border-l border-weak", id_ "docs-panel"] do
@@ -1155,29 +1170,24 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
         section_ [id_ "panel-github", class_ "hidden group-has-[#inst-tab-github:checked]/pg:block max-w-2xl mx-auto space-y-6 px-6 py-8 md:px-8 lg:px-10 md:pt-24 md:pb-12"] do
           if null repos
             then do
-              h2_ [class_ "text-2xl font-semibold text-textStrong"] "What happens next"
-              div_ [class_ "hidden group-has-[#repository-data-received]/pg:block space-y-3"] do
-                p_ [class_ "font-medium text-textSuccess"] "Your project has received data"
-                p_ [class_ "text-sm text-textWeak"] "Connect the repository for this service to enable pull request reviews. No setup PR is needed."
-              ol_ [class_ "group-has-[#repository-data-received]/pg:hidden"] do
-                let steps =
-                      [ ("Connect your repository", "Choose the repository that runs your service.")
-                      , ("Use your coding agent", "Copy a prompt tailored to your project, or ask Monoscope to prepare a setup PR.")
-                      , ("Run your app locally", "Your agent adds OpenTelemetry and makes a request. If you chose a PR, review and deploy it first.")
-                      , ("See your first traces and logs", "Make a request to your app. Open Monoscope to see where it spent time and what went wrong.")
-                      ]
-                        :: [(Text, Text)]
-                forM_ (zip [1 :: Int ..] steps) \(n, (title, detail)) ->
-                  li_ [class_ "flex gap-4 group/step"] do
-                    div_ [class_ "flex flex-col items-center", Aria.hidden_ "true"] do
-                      span_ [class_ "size-8 flex items-center justify-center rounded-full bg-bgRaised border border-strokeWeak text-sm font-medium text-textStrong"] $ toHtml (show @Text n)
-                      span_ [class_ "w-px flex-1 bg-strokeWeak group-last/step:hidden"] mempty
-                    div_ [class_ "pt-1 pb-7 group-last/step:pb-0 space-y-1"] do
-                      h3_ [class_ "font-medium text-textStrong"] $ toHtml title
+              h2_ [class_ "text-2xl font-semibold text-textStrong"] $ if picking then "Once you select a repository" else "What happens next"
+              let benefit :: Text -> Text -> Text -> Html ()
+                  benefit icon heading detail = div_ [class_ "flex items-start gap-4"] do
+                    faSprite_ icon "regular" "size-5 mt-1 shrink-0 text-textBrand"
+                    div_ [class_ "space-y-1"] do
+                      h3_ [class_ "font-medium text-textStrong"] $ toHtml heading
                       p_ [class_ "text-sm text-textWeak"] $ toHtml detail
+              benefit "code-branch" "Get automatic PR reviews" "Monoscope reviews your pull requests and explains how changes could affect production."
+              benefit "bug" "Auto Fix" "When Monoscope traces a production error to your code, it can open a pull request with a proposed fix."
+              benefit "sparkles" "Auto Improve" "Every Monday, Monoscope checks production data for a way to improve performance or reliability."
+              div_ [class_ "group-has-[#repository-data-received]/pg:hidden"]
+                $ benefit "chart-line" "Start sending data" "Use your coding agent to see traces locally, or ask Monoscope to prepare a setup PR."
+              div_ [class_ "hidden group-has-[#repository-data-received]/pg:block"]
+                $ benefit "circle-check" "Your app is already sending data" "You’ll go straight to alert settings."
               p_ [class_ "border-t border-strokeWeak pt-5 text-sm text-textWeak"] do
-                "On your next pull request, Monoscope can review the impact of your changes. To request a Proof recording, comment "
+                "To request a Proof recording, comment "
                 code_ [class_ "text-textBrand"] "@monoscope prove it"
+                " on a pull request."
             else do
               h2_ [class_ "text-2xl font-semibold text-textStrong"] "Add OpenTelemetry"
               p_ [class_ "text-sm text-textWeak"] "Monoscope will prepare a pull request. Review, merge and deploy it to start sending data."
