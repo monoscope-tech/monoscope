@@ -712,6 +712,7 @@ projectsServer =
     , manageSubscriptionGet = ManageMembers.manageSubGetH
     , stripeCheckout = ManageMembers.stripeCheckoutInitH
     , onboading = \pid -> Onboarding.onboardingGetH pid . (rightToMaybe =<<)
+    , onboardingRepositories = \pid -> Onboarding.onboardingWithAccountH pid (Just Projects.AutoInstrument)
     , onboardingQuickStartPost = Onboarding.onboardingQuickStartPostH
     , onboardingDiscoverUrlsPost = Onboarding.onboardingDiscoverUrlsPostH
     , onboardingCreateUptimesPost = Onboarding.onboardingCreateUptimesPostH
@@ -1290,6 +1291,7 @@ type instance Opaque "Metrics.RelatedMetrics" = Metrics.RelatedMetrics
 type instance Opaque1 "NavigationResponse" = NavigationResponse
 type instance Opaque "Onboarding.ChecklistDismissed" = Onboarding.ChecklistDismissed
 type instance Opaque "Onboarding.IntegrationCheck" = Onboarding.IntegrationCheck
+type instance Opaque "Onboarding.InvalidAlertPhone" = Onboarding.InvalidAlertPhone
 type instance Opaque "Onboarding.NoEventsYet" = Onboarding.NoEventsYet
 type instance Opaque "Onboarding.NotifChannelForm" = Onboarding.NotifChannelForm
 type instance Opaque "Onboarding.OnboardingConfForm" = Onboarding.OnboardingConfForm

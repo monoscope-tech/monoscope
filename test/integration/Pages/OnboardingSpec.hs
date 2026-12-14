@@ -1,6 +1,7 @@
 module Pages.OnboardingSpec (spec) where
 
 import Data.Effectful.LLM qualified as ELLM
+import Data.Text qualified as T
 import Effectful.Dispatch.Dynamic (interpose, send)
 import Models.Apis.Uptime qualified as Health
 import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
@@ -24,7 +25,12 @@ spec = around withTestResources $ describe "Onboarding" do
   it "onboardingUptime_retriesReuseTheCheckWithoutFabricatingProbeResults" \tr -> do
     pid <- createTestProject tr "Shop"
     let create = Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
-    replicateM_ 2 $ httpStatus tr (void create) `shouldReturn` 200
+    replicateM_ 2 do
+      confirmation <- renderT <$> call tr create
+      confirmation `shouldNotSatisfy` T.isInfixOf "href="
+      confirmation `shouldContainAll` ["Store Status", "Internal only"]
+    resumed <- renderT <$> call tr (Onboarding.onboardingGetH pid (Just Projects.QuickStart))
+    resumed `shouldNotSatisfy` T.isInfixOf ("/p/" <> pid.toText <> "/monitors/")
     dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.check_results WHERE project_id = ?|] (Only pid) `shouldReturn` 0
     dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.prometheus_scrape_configs WHERE project_id = ? AND kind = 'uptime' AND expected_status = 204|] (Only pid) `shouldReturn` 1
     dbOne @_ @Int tr [sql|SELECT cardinality(check_ids) FROM apis.status_pages WHERE project_id = ?|] (Only pid) `shouldReturn` 1
@@ -33,7 +39,8 @@ spec = around withTestResources $ describe "Onboarding" do
     invalid.createdChecks `shouldBe` []
     renderT invalid `shouldContainAll` ["Discover endpoints again"]
     conflict <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com/other\",\"name\":\"Shop\",\"expectedStatus\":200}"] Nothing)
-    renderT conflict `shouldContainAll` ["already in use", "Manage uptime checks"]
+    renderT conflict `shouldContainAll` ["already in use"]
+    renderT conflict `shouldNotSatisfy` T.isInfixOf "href="
     pages <- renderT <$> call tr (Uptime.statusPagesGetH pid)
     pages `shouldContainAll` ["Store Status", "Awaiting first result"]
 

@@ -1575,7 +1575,7 @@ instance ToHtml RepositoryConnectGet where
     let connectionUrl = urls.repositoryConnectGet page.projectId ((.id) <$> page.credential)
     div_ [id_ "repository-connect-content", class_ "space-y-5 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       unless (null page.accounts) $ form_
-        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ "true", hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
+        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ (if page.onboarding then "false" else "true"), hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
         do
           formSelectField_ FieldSm "Repository account" "credentialId" True do
             option_ ([value_ "", disabled_ "disabled"] <> [selected_ "selected" | isNothing page.credential]) "Choose an account"
@@ -1600,10 +1600,10 @@ instance ToHtml RepositoryConnectGet where
               submitBtn_ "repository-connect-indicator" "Connect selected repositories"
           whenJust account.installationId $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
       div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
-        a_ [href_ (urls.githubAppInstall page.projectId (Just "code")), class_ "btn btn-sm btn-outline gap-2"] do
+        a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code")), class_ "btn btn-sm btn-outline gap-2"] do
           faSprite_ "github" "regular" "h-4 w-4"
           if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
-        a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
+        unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
   toHtmlRaw = toHtml
 
 

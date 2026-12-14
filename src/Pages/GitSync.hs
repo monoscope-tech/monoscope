@@ -54,7 +54,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import OpenTelemetry.Attributes qualified as Otel
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), callout_, colorChip_, connectionBadge_, copyButton_, copyField_, disclosure_, formField_, formSelectField_, headerRow_, morphPostAttrs_, sectionLabel_, submitBtn_)
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
@@ -741,7 +741,7 @@ data RepoSelectForm = RepoSelectForm
 
 -- | Where connecting a GitHub account goes next: on to GitHub or back into the project, or a
 -- failure with a way back to the project (or to the project list when the attempt names none).
-data GitHubConnect = Continue Text Text | ConnectFailed (Maybe Projects.ProjectId) ConnectFailure
+data GitHubConnect = Continue Text Text | ConnectFailed (Maybe (Projects.ProjectId, GitSync.InstallDest)) ConnectFailure
 
 
 data ConnectFailure = AppNotConfigured | AttemptMissing | AuthorizationFailed GitSync.InstallationError | ConnectionIncomplete
@@ -755,14 +755,18 @@ instance ToHtml GitHubConnect where
       meta_ [httpEquiv_ "refresh", content_ ("0;url=" <> url)]
       p_ [class_ "text-textWeak mb-4"] $ toHtml msg
       a_ [href_ url, class_ "text-textBrand underline"] "Continue"
-    ConnectFailed pidM failure -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
+    ConnectFailed origin failure -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
       h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
       p_ [role_ "alert", class_ "text-sm text-textError"] $ toHtml @Text case failure of
         AppNotConfigured -> "GitHub user authorization is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET from the GitHub App's settings page (Client secrets → Generate a new client secret), add <HOST_URL>/github/callback as the App's callback URL, then restart Monoscope."
         AttemptMissing -> "This connection request is missing, expired, or already used. Return to Repositories and connect the account again."
         AuthorizationFailed err -> GitSync.installationErrorMessage err
-        ConnectionIncomplete -> "GitHub did not complete the connection. Return to Repositories and try again."
-      a_ [href_ (maybe urls.projects.listGet (\pid -> urls.repositoryConnectGet pid Nothing) pidM), class_ "btn btn-sm btn-ghost"] $ if isJust pidM then "Back to repository connections" else "Back to projects"
+        ConnectionIncomplete -> "GitHub did not complete the connection. Go back and try again."
+      let (url, label) = case origin of
+            Just (pid, GitSync.InstallOnboarding) -> (stepUrl pid Projects.AutoInstrument, "Back to project setup")
+            Just (pid, _) -> (urls.repositoryConnectGet pid Nothing, "Back to repository connections")
+            Nothing -> (urls.projects.listGet, "Back to projects")
+      a_ [href_ url, class_ "btn btn-sm btn-ghost"] $ toHtml @Text label
   toHtmlRaw = toHtml
 
 
@@ -773,15 +777,16 @@ githubAppInstallH pid toM = do
   ctx <- ask @Config.AuthContext
   session <- Projects.getSession
   (_, _, bw) <- mkPageCtx pid
+  let dest = case toM of
+        Just "code" -> GitSync.InstallCode
+        Just "onboarding" -> GitSync.InstallOnboarding
+        _ -> GitSync.InstallSync
+      shell = if dest == GitSync.InstallOnboarding then bw{currProject = Nothing, hideNavbar = True} else bw
   addRespHeaders
-    . PageCtx bw{pageTitle = "Connect GitHub"}
+    . PageCtx shell{pageTitle = "Connect GitHub"}
     =<< if any T.null [ctx.config.githubClientId, ctx.config.githubClientSecret]
-      then pure $ ConnectFailed (Just pid) AppNotConfigured
+      then pure $ ConnectFailed (Just (pid, dest)) AppNotConfigured
       else do
-        let dest = case toM of
-              Just "code" -> GitSync.InstallCode
-              Just "onboarding" -> GitSync.InstallOnboarding
-              _ -> GitSync.InstallSync
         nonce <- GitSync.createInstallationAttempt session.persistentSession.id (GitSync.InstallationAttempt pid dest GitSync.InstallApp)
         pure $ Continue "Continue to GitHub to choose the account and repositories." $ "https://github.com/apps/" <> ctx.config.githubAppName <> "/installations/new?state=" <> UUID.toText nonce
 
@@ -801,17 +806,19 @@ githubAppCallbackH instIdM _setupAction stateM codeM = do
       case (installation, codeM) of
         (Just iid, Just code) ->
           GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid >>= \case
-            Left err -> pure $ ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
+            Left err -> pure $ ConnectFailed (Just (attempt.projectId, attempt.destination)) (AuthorizationFailed err)
             Right () -> do
-              account <-
+              destination <-
                 if attempt.destination == GitSync.InstallOnboarding
-                  then find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
-                  else pure Nothing
-              pure $ Continue "GitHub account verified. Continuing setup." $ urls.repositoryConnectGet attempt.projectId ((.id) <$> account)
+                  then do
+                    account <- find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
+                    pure $ urls.projects.onboardingRepositories attempt.projectId ((.id) <$> account)
+                  else pure $ urls.repositoryConnectGet attempt.projectId Nothing
+              pure $ Continue "GitHub account verified. Continuing setup." destination
         (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> do
           nonce <- GitSync.createInstallationAttempt session.persistentSession.id attempt{GitSync.step = GitSync.AuthorizeApp iid}
           pure $ Continue "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped callback <> "&state=" <> UUID.toText nonce
-        _ -> pure $ ConnectFailed (Just attempt.projectId) ConnectionIncomplete
+        _ -> pure $ ConnectFailed (Just (attempt.projectId, attempt.destination)) ConnectionIncomplete
   addRespHeaders $ PageCtx (def :: BWConfig){sessM = Just session, pageTitle = "Connect GitHub", config = ctx.config} content
 
 

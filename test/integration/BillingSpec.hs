@@ -36,6 +36,7 @@ import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultRequest)
@@ -54,6 +55,7 @@ import Pages.Projects qualified as CreateProject
 import Pages.Replay qualified as Replay
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (mkHasqlPool)
+import Pkg.Git qualified as Git
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
@@ -67,12 +69,13 @@ import Servant.API.UVerb (matchUnion)
 import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
-import System.Types (Done (..), RespHeaders)
+import System.Types (Done (..), RespHeaders, atAuthToBaseTest)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
 import Web.Auth qualified as Auth
 import Web.I18n qualified as I18n
+import Web.Links (CookieProtectedRoutes (..), urls)
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
@@ -181,6 +184,30 @@ spec = around withTestResources do
     pricing "46" >>= (`shouldSatisfy` isRight)
     (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
+
+  it "onboardingFree_doesNotEmailNewUsersThatTheirSubscriptionWasCancelled" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    notices <- newIORef []
+    void $ runAsBaseRecordingHTTP tr $ atAuthToBaseTest notices tr.trSessAndHeader $ CreateProject.pricingUpdateH pid def
+    (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    sent <- readIORef notices
+    [email.subject | EmailNotification email <- sent, "Plan downgraded" `T.isInfixOf` email.subject] `shouldBe` []
+
+  it "onboardingAlerts_savesEmailAndPhoneTogetherAndKeepsInvalidInputOnTheForm" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let submit phone = call tr (Onboarding.onboardingAlertsPostH pid (Onboarding.NotifChannelForm phone ["alerts@example.com"]))
+    submit "+1 202 555 0145" `shouldReturn` Right (Onboarding.OnboardingStepPost pid Onboarding.Pricing)
+    Onboarding.OnboardingGet (PageCtx _ (Onboarding.AlertsStep{alertsPhone, alertsEmails})) <- call tr (Onboarding.onboardingGetH pid (Just Onboarding.Alerts))
+    (alertsPhone, V.toList alertsEmails) `shouldBe` ("+12025550145", ["alerts@example.com"])
+    submit "invalid" `shouldReturn` Left Onboarding.InvalidAlertPhone
+
+  it "onboardingRepo_resumesAnInstallationAtItsPickerBeforeOfferingSetupPRs" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let screen = renderT <$> call tr (Onboarding.onboardingGetH pid (Just Onboarding.AutoInstrument))
+    Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "northwind" (Just 987654) Nothing
+    screen >>= (`shouldContainAll` ["Step 2 of 4", "Choose repositories", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
+    void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "northwind/checkout" "checkout" True "main")
+    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Start setup agent"])
 
   it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
     (tr, pid) <- onboarded tr0

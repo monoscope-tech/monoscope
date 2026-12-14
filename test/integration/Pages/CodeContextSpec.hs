@@ -473,7 +473,7 @@ spec = do
         Just (HI.OneColumn nonce) <- runQueryEffect tr $ Hasql.interpOne @(HI.OneColumn UUID.UUID) [HI.sql| SELECT id FROM projects.github_installation_attempts WHERE project_id = #{testPid} AND session_id = #{session} AND installation_id = 42 |]
         nonce `shouldNotBe` installState
         verified <- renderT <$> call configured (provider $ GitSyncPage.githubAppCallbackH (Just 999999) Nothing (Just $ UUID.toText nonce) (Just "private-code"))
-        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/repositories/connect")
+        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/onboarding/repositories")
         for_ ["private-user-token", "private-code", "fixture-secret"] \secret -> verified `shouldNotSatisfy` T.isInfixOf secret
         [bound] <- runQueryEffect tr $ GitSync.getGitHubCredentials testPid
         bound.installationId `shouldBe` Just 42

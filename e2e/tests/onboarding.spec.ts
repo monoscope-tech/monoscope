@@ -45,22 +45,29 @@ test.describe("Onboarding flow", () => {
     await page.getByRole("button", { name: /Proceed/i }).click();
 
     await expect(page.getByText("Step 2 of 4")).toBeVisible();
-    await expect(page.getByText("Connect code and send data")).toBeVisible();
+    await expect(page.getByText("Connect your code")).toBeVisible();
     await expect(page.locator("#panel-github")).toBeVisible();
-    await page.getByText("Connect MCP or other integrations").click();
+    const setupUrl = page.url();
+    const otherHost = page.getByText("GitLab, Bitbucket or another host");
+    await otherHost.click();
+    await expect(page.locator("#repository-token-content")).toBeVisible();
+    await expect(page).toHaveURL(setupUrl);
+    await expect(page.getByText("Step 2 of 4")).toBeVisible();
+    await otherHost.click();
+    await page.getByText("MCP and integrations").click();
     await expect(page.getByRole("link", { name: "Open all integrations" })).toHaveAttribute("href", /settings\/integrations/);
     await expect(page.locator("#api-key-display")).toBeHidden();
-    await page.getByText("Show API key and send a test event").click();
+    await page.getByText("API key and test event").click();
     await expect(page.locator("#api-key-display")).toBeVisible();
-    await page.locator("#inst-tab-ai").check();
+    await page.getByText("Use a coding agent", { exact: true }).click();
     await page.locator('.ai-target-pill[data-target="kubernetes"]').click();
     await expect(page.locator("#ai-target-kubernetes")).toBeVisible();
     await expect(page.locator("#quick-cmd-kubernetes")).toContainText("helm upgrade --install monoscope-otel");
 
-    await page.locator("#inst-tab-github").check();
+    await page.getByText("How PR reviews work").click();
     await expect(page.locator("#panel-github")).toBeVisible();
 
-    await page.getByRole("link", { name: "Proceed to alerts" }).click();
+    await page.getByRole("link", { name: "Continue to alerts" }).click();
     await expect(page.getByText("Step 3 of 4")).toBeVisible();
     await expect(page.getByText("How should we notify you about issues?")).toBeVisible();
 
@@ -69,14 +76,37 @@ test.describe("Onboarding flow", () => {
     await expect(page.locator("#freePricing")).toBeVisible();
   });
 
+  test("the first SDK guide loads on selection and cannot replace a later framework", async ({ page, baseURL }) => {
+    await asDemoAdmin(page, baseURL!);
+    await page.goto(`${ONBOARDING_URL}?step=AutoInstrument`, { waitUntil: "domcontentloaded" });
+    await page.getByText("Browse setup guides").click();
+    await page.getByText("Javascript", { exact: true }).click();
+    const title = page.locator("#m-fw-content-js #mainArticle h1");
+    await expect(title).toContainText(/Express/i);
+    await page.locator("#m-guide-js").getByText("Fastify", { exact: true }).click();
+    await expect(title).toContainText(/Fastify/i);
+  });
+
   test("mobile setup exposes repository access and can reopen the same guide", async ({ page, baseURL }) => {
     await asDemoAdmin(page, baseURL!);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${ONBOARDING_URL}?step=AutoInstrument`, { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("link", { name: "Connect GitHub", exact: true })).toBeInViewport();
-    await expect(page.getByRole("link", { name: "Proceed to alerts" })).toBeInViewport();
+    await expect(page.getByRole("link", { name: "Continue to alerts" })).toBeInViewport();
+    const guide = page.locator("#guide-content");
+    const agent = page.getByText("Use a coding agent", { exact: true });
+    await agent.click();
+    await expect(guide).toBeVisible();
+    await guide.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect.poll(() => guide.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await page.getByRole("button", { name: "Back to selection" }).click();
+    await agent.click();
+    await expect(guide).toHaveJSProperty("scrollTop", 0);
+    await page.getByRole("button", { name: "Back to selection" }).click();
+    await expect(page.locator("#m-lang-js")).toBeHidden();
+    await page.getByText("Browse setup guides").click();
     for (let i = 0; i < 2; i++) {
-      await page.locator("#m-lang-js").click();
+      await page.getByText("Javascript", { exact: true }).click();
       await expect(page.locator("#docs-panel")).toBeVisible();
       await page.getByRole("button", { name: "Back to selection" }).click();
       await expect(page.locator("#docs-panel")).toBeHidden();

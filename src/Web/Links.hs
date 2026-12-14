@@ -636,6 +636,7 @@ data ProjectsRoutes' mode = ProjectsRoutes'
   , notificationsTestHistoryGet :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "history" :> Get '[HTML] (RespHeaders (Opaque "Settings.NotificationTestHistoryGet"))
   , -- Onboarding routes
     onboading :: mode :- "p" :> ProjectId :> "onboarding" :> LenientQP "step" Projects.OnboardingStep :> Get '[HTML] (RespHeaders (Opaque "Onboarding.OnboardingGet"))
+  , onboardingRepositories :: mode :- "p" :> ProjectId :> "onboarding" :> "repositories" :> QueryParam "credentialId" (UUIDId "github_credential") :> Get '[HTML] (RespHeaders (Opaque "Onboarding.OnboardingGet"))
   , onboardingQuickStartPost :: mode :- "p" :> ProjectId :> "onboarding" :> "quick-start" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.QuickStartForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingRedirect")
   , onboardingDiscoverUrlsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "discover-urls" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.DiscoverUrlForm") :> Post '[HTML] (RespHeaders (Opaque "Onboarding.DiscoveredEndpointsHtml"))
   , onboardingCreateUptimesPost :: mode :- "p" :> ProjectId :> "onboarding" :> "create-uptimes" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.CreateUptimesForm") :> Post '[HTML] (RespHeaders (Opaque "Onboarding.CreatedUptimesHtml"))
@@ -643,7 +644,7 @@ data ProjectsRoutes' mode = ProjectsRoutes'
   , onboardingInstrumentStatusGet :: mode :- "p" :> ProjectId :> "onboarding" :> "auto-instrument" :> "status" :> QueryParam "runId" (UUIDId "onboarding_instrument_run") :> Get '[HTML] (RespHeaders (Opaque "Onboarding.InstrumentStatusHtml"))
   , onboardingServiceRootsGet :: mode :- "p" :> ProjectId :> "onboarding" :> "auto-instrument" :> "services" :> QueryParam "repoFullName" Text :> Get '[HTML] (RespHeaders (Opaque "Onboarding.ServiceRootsHtml"))
   , onboardingFinishPost :: mode :- "p" :> ProjectId :> "onboarding" :> "finish" :> Unrefusable 'POST (Opaque "Onboarding.OnboardingRedirect")
-  , onboardingAlertsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "alerts" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingRedirect")
+  , onboardingAlertsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "alerts" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Action 'POST (Opaque "Onboarding.InvalidAlertPhone") (Opaque "Onboarding.OnboardingStepPost")
   , onboardingInfoPost :: mode :- "p" :> ProjectId :> "onboarding" :> "info" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingInfoForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingConfPost :: mode :- "p" :> ProjectId :> "onboarding" :> "survey" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingConfForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingPhoneEmailsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "phone-emails" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Post '[HTML] (RespHeaders (Opaque "Onboarding.OnboardingPhoneEmailsPost"))
