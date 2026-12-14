@@ -6,6 +6,7 @@
 module Pages.Onboarding (
   onboardingGetH,
   onboardingWithAccountH,
+  setupNotice_,
   OnboardingStep (..),
   onboardingQuickStartPostH,
   onboardingDiscoverUrlsPostH,
@@ -92,7 +93,7 @@ import Pkg.OnboardingInstrument qualified as Instrument
 import Relude hiding (ask)
 import Servant (ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done)
+import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done, redirectCS)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
 import Utils (LoadingSize (..), LoadingType (..), faSprite_, loadingIndicator_, lookupValueText, safeScrapeUrl)
 import Web.Auth (mcpPath)
@@ -156,10 +157,10 @@ onboardingWithAccountH pid stepM preferred = do
     Instrument -> loadInstrumentData TabAI
     AutoInstrument -> loadInstrumentData TabGitHub
     Alerts -> do
-      ((hasSlack, hasDiscord), everyoneTeamM) <-
+      ((hasSlack, hasDiscord), (everyoneTeamM, pendingSetup)) <-
         concurrently
           (concurrently (isJust <$> getProjectSlackData pid) (isJust <$> getDiscordDataByProjectId pid))
-          (ProjectMembers.getEveryoneTeam pid)
+          (concurrently (ProjectMembers.getEveryoneTeam pid) (OI.pendingSetup pid))
       let userEmail = CI.original sess.user.email
           phone = fromMaybe "" $ everyoneTeamM >>= (V.!? 0) . (.phone_numbers)
           existingEmails = maybe mempty (.notify_emails) everyoneTeamM
@@ -167,7 +168,7 @@ onboardingWithAccountH pid stepM preferred = do
       pure
         $ AlertsStep
           { stepPid = pid
-          , projectTitle = project.title
+          , pendingSetup = pendingSetup
           , userEmail = userEmail
           , alertsPhone = phone
           , alertsEmails = emails
@@ -299,14 +300,16 @@ onboardingCreateUptimesPostH pid form = do
 
 onboardingStartInstrumentPostH :: Projects.ProjectId -> StartInstrumentForm -> ATAuthCtx (RespHeaders InstrumentStatusHtml)
 onboardingStartInstrumentPostH pid form = do
-  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   repos <- GitSync.getRepositories pid
   let repoM = find (\r -> r.owner <> "/" <> r.repo == T.strip form.repoFullName) repos
       branch = fromMaybe "main" $ mfilter (not . T.null . T.strip) form.branch
       targetKind = fromMaybe "auto" $ mfilter (not . T.null . T.strip) form.targetKind
       rootPath = maybe "" (T.dropAround (== '/') . T.strip) form.rootPath
   OI.createRun pid ((.id) <$> repoM) (T.strip form.repoFullName) branch targetKind rootPath >>= \case
-    Right run -> addRespHeaders (InstrumentStatusHtml pid (Just run) Nothing)
+    Right run -> do
+      when (Projects.isOnboarding project.paymentPlan) $ redirectCS $ stepUrl pid Alerts
+      addRespHeaders (InstrumentStatusHtml pid (Just run) Nothing)
     Left refusal -> OI.latestRunForProject pid >>= \runM -> addRespHeaders $ InstrumentStatusHtml pid runM (Just refusal)
 
 
@@ -526,7 +529,7 @@ data OnboardingStepData
       }
   | AlertsStep
       { stepPid :: Projects.ProjectId
-      , projectTitle :: Text
+      , pendingSetup :: Maybe OI.PendingSetup
       , userEmail :: Text
       , alertsPhone :: Text
       , alertsEmails :: V.Vector Text
@@ -587,7 +590,7 @@ instance ToHtml OnboardingGet where
       renderStep = \case
         QuickStartStep{..} -> step1ProjectUptimePage stepPid projectName location uptimeCount suggestedUrl
         InstrumentHubStep{..} -> step2InstrumentPage stepPid repositoryCount apiKey hostUrl initialTab repositorySetup repositories latestRun
-        AlertsStep{..} -> step3AlertsPage stepPid projectTitle alertsPhone alertsEmails alertsEnableFreetier slackUrl discordUrl hasSlack hasDiscord
+        AlertsStep{..} -> step3AlertsPage stepPid pendingSetup alertsPhone alertsEmails alertsEnableFreetier slackUrl discordUrl hasSlack hasDiscord
         CompleteStep{..} -> onboardingCompleteBody stepPid
         SurveyStep{..} -> onboardingConfigBody stepPid location functionality
         NotifChannelStep{..} -> notifChannelsWithUrls slackUrl discordUrl stepPid phoneNumber emails hasDiscord hasSlack
@@ -952,13 +955,13 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
         when (null repos) $ div_ [class_ "space-y-4"] do
           case repositorySetup of
             InstallGitHub -> do
-              p_ [class_ "text-sm text-textWeak"] "Select repositories for pull request reviews and suggested fixes."
+              p_ [class_ "text-sm text-textWeak"] "Connect the repository that runs your app. Monoscope can prepare a pull request to send traces and logs."
               a_ [href_ $ urls.githubAppInstall pid (Just "onboarding"), class_ "btn btn-primary gap-2 h-11 px-5 max-sm:w-full"] do
                 faSprite_ "github" "solid" "size-4"
                 "Connect GitHub"
             PickRepositories account -> do
               h2_ [class_ "text-lg font-semibold text-textStrong"] "Choose repositories"
-              p_ [class_ "text-sm text-textWeak"] "GitHub is authorized. Select repositories for PR reviews, suggested fixes and weekly improvements. Monoscope can open configuration PRs."
+              p_ [class_ "text-sm text-textWeak"] "GitHub is authorized. Choose the code that runs your service."
               div_ [hxGet_ $ urls.repositoryConnectGet pid account, hxTrigger_ "load", hxSelect_ "#repository-connect-content", hxSwap_ "outerHTML", class_ "text-sm text-textWeak", role_ "status"] "Loading repositories…"
           details_ [hxGet_ $ urls.repositoryTokenGet pid, hxTrigger_ "toggle once", hxSelect_ "#repository-token-content", hxTarget_ "find div", hxSwap_ "innerHTML", class_ "space-y-3"] do
             summary_ [class_ "cursor-pointer text-sm text-textBrand hover:underline"] "GitLab, Bitbucket or another host"
@@ -1247,11 +1250,24 @@ step2InstrumentPage pid repositoryCount apiKey host initialTab repositorySetup r
       _ -> ""
 
 
+setupNotice_ :: Maybe Projects.ProjectId -> OI.PendingSetup -> Html ()
+setupNotice_ homePid (OI.PendingSetup repo status prUrl) = div_ [class_ "rounded-lg border border-strokeWeak p-4 space-y-1 text-sm"] do
+  p_ [class_ "font-medium break-all"] $ toHtml $ repo <> " linked"
+  p_ [class_ "text-textWeak"] case status of
+    OI.RunFailed -> "Setup failed. Return to setup to try again."
+    OI.RunCompleted -> "Review and deploy the setup PR, then send a request to your app."
+    _ -> "The setup agent is working in the background. Review and deploy its PR to start sending data."
+  forM_ homePid \pid -> case prUrl of
+    Just url -> a_ [href_ url, target_ "_blank", rel_ "noopener", class_ "text-textBrand hover:underline"] "Review setup PR"
+    Nothing -> a_ [href_ $ stepUrl pid AutoInstrument, class_ "text-textBrand hover:underline"] "View setup progress"
+
+
 -- | Step 3 of 4: Alerts & Continue to Plan Picker (native style + better-layout fixes)
-step3AlertsPage :: Projects.ProjectId -> Text -> Text -> V.Vector Text -> Bool -> Text -> Text -> Bool -> Bool -> Html ()
-step3AlertsPage pid _title phone notifyEmails enableFreetier slackUrl discordUrl hasSlack hasDiscord =
+step3AlertsPage :: Projects.ProjectId -> Maybe OI.PendingSetup -> Text -> V.Vector Text -> Bool -> Text -> Text -> Bool -> Bool -> Html ()
+step3AlertsPage pid pendingSetup phone notifyEmails enableFreetier slackUrl discordUrl hasSlack hasDiscord =
   onboardingStepWrapperOf_ 4 3 "How should we notify you about issues?" (stepUrl pid AutoInstrument) do
     div_ [class_ "flex flex-col w-full gap-8 mt-4"] do
+      forM_ pendingSetup $ setupNotice_ Nothing
       -- Group 1: Real-time chat channels (12px intra-group gap, aligned px-4 py-3 edges)
       div_ [class_ "flex flex-col gap-3"] do
         p_ [class_ "text-sm text-textWeak"] "Once you send enough HTTP traffic, Home flags rising error rates and slower responses. Connect Slack or Discord for incident alerts and PR updates."

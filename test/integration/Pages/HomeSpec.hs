@@ -12,7 +12,9 @@ import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync qualified as GitSync
+import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.BodyWrapper (PageCtx (..))
@@ -40,8 +42,12 @@ spec = around withTestResources $ describe "Home screen" do
     home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
     setRole tr pid ProjectMembers.PEdit
     home >>= (`shouldContainAll` [prompt, urls.repositoryConnectGet pid (Just account.id)])
-    void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
+    Just repo <- runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
     home >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    Right _ <- runQueryEffect tr $ OI.createRun pid (Just repo.id) "team/checkout" "main" "auto" ""
+    home >>= (`shouldContainAll` ["team/checkout linked", "View setup progress"])
+    runQueryEffect tr $ Activation.recordActivationMilestone pid Activation.IngestVerified
+    home >>= (`shouldNotSatisfy` T.isInfixOf "View setup progress")
 
   it "home_warningUsesTheLatestTriggerAcrossSeverityLevels" \tr -> do
     let mid = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 906

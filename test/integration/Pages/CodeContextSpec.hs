@@ -665,7 +665,7 @@ spec = do
         sameAccount.id `shouldBe` account.id
         for_ (["Team/Checkout", "team/checkout"] :: [Text]) \name -> do
           Cache.insert tr.trATCtx.repoListCache account.id [Git.GitRepo name "checkout" True "main"]
-          void $ testServant tr $ PageCodeContext.repositoryConnectPostH testPid (Just account.id) (PageCodeContext.RepositoryConnectForm [name])
+          void $ testServant tr $ PageCodeContext.repositoryConnectPostH testPid (Just account.id) (PageCodeContext.RepositoryConnectForm Nothing [name])
         map (\r -> (r.owner, r.repo)) <$> runQueryEffect tr (GitSync.getRepositories testPid) `shouldReturn` [("team", "checkout")]
         for_ ([("Team", "Checkout"), ("team", "checkout")] :: [(Text, Text)]) \(owner, repo) ->
           void $ call tr $ GitSyncPage.gitSyncSettingsPostH testPid GitSyncPage.GitSyncForm{host = Just Git.GitHub, apiBase = Nothing, owner, repo, branch = "main", accessToken = "fixture-token", webhookSecret = Just "fixture-secret", pathPrefix = Nothing}
@@ -687,7 +687,7 @@ spec = do
 
       it "repositoryPicker_connectsCodebasesWithoutEnablingCapabilitiesAndRejectsUnavailableSelections" \tr -> do
         let repositories = [Git.GitRepo "team/checkout" "checkout" True "trunk", Git.GitRepo "team/catalog" "catalog" False "main"]
-            connectForm = PageCodeContext.RepositoryConnectForm
+            connectForm = PageCodeContext.RepositoryConnectForm Nothing
         account <- appAccount tr "team"
         Cache.insert tr.trATCtx.repoListCache account.id repositories
         -- Listing through the host (a token exchange plus a listing) made a 0.2s page take 1.5s;
@@ -713,10 +713,22 @@ spec = do
         denied.content.connectionError `shouldSatisfy` isJust
         runQueryEffect tr (GitSync.getRepositories otherPid) >>= (`shouldSatisfy` null)
         dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only otherPid)
+        onboardingPicker <- call tr $ PageCodeContext.repositoryConnectGetH otherPid (Just foreignAccount.id)
+        renderT onboardingPicker.content `shouldSatisfy` T.isInfixOf "Link and request setup PR"
         replicateM_ 2 do
           (onboarded, _) <- testServant tr $ PageCodeContext.repositoryConnectPostH otherPid (Just foreignAccount.id) (connectForm ["team/checkout"])
           getHeaders onboarded `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=AutoInstrument"))
         dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only otherPid) `shouldReturn` 1
+        let request = PageCodeContext.repositoryConnectPostH otherPid (Just foreignAccount.id) (PageCodeContext.RepositoryConnectForm (Just "team/checkout") [])
+        runQueryEffect tr (OI.latestRunForProject otherPid) >>= (`shouldSatisfy` isNothing)
+        (queued, _) <- testServant tr request
+        getHeaders queued `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=Alerts"))
+        Just run <- runQueryEffect tr $ OI.latestRunForProject otherPid
+        (run.repoFullName, run.branch) `shouldBe` ("team/checkout", "trunk")
+        retry <- call tr request
+        retry.content.connectionError `shouldSatisfy` isJust
+        alerts <- renderT <$> call tr (Onboarding.onboardingGetH otherPid (Just Projects.Alerts))
+        alerts `shouldSatisfy` T.isInfixOf "team/checkout"
         Cache.insert tr.trATCtx.repoListCache account.id []
         emptyPicker <- call tr $ PageCodeContext.repositoryConnectGetH testPid (Just account.id)
         emptyPicker.content.repositories `shouldBe` Right []
