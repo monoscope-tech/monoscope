@@ -96,7 +96,7 @@ import Servant (NoContent (..), ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done, redirectCS)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
-import Utils (LoadingSize (..), LoadingType (..), faSprite_, getDurationNSMS, loadingIndicator_, lookupValueText, safeScrapeUrl)
+import Utils (LoadingSize (..), LoadingType (..), encodeText, faSprite_, getDurationNSMS, loadingIndicator_, lookupValueText, safeScrapeUrl, toUriStr)
 import Web.Auth (mcpPath)
 import Web.FormUrlEncoded
 import Web.Links
@@ -615,10 +615,22 @@ data ChecklistDismissed = ChecklistDismissed
   deriving anyclass (Outcome)
 
 
+data RecentEvent = RecentEvent
+  { service :: Text
+  , operation :: Text
+  , latency :: Maybe Int64
+  , timestamp :: UTCTime
+  , traceId :: Maybe Text
+  }
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
 data IntegrationCheck
   = AwaitingEvents Projects.ProjectId Text
   | Verified
-  | AppActivity Projects.ProjectId (NonEmpty (Text, Text, Maybe Int64, UTCTime))
+  | AppActivity Projects.ProjectId (NonEmpty RecentEvent)
+  | EarlierActivity Projects.ProjectId
   | ProceedToPricing Projects.ProjectId
   deriving stock (Eq, Show)
 
@@ -631,14 +643,27 @@ instance ToHtml IntegrationCheck where
       faSprite_ "circle-check" "regular" "h-4 w-4"
     AppActivity pid events ->
       div_ ([id_ "app-activity", class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4 space-y-3", role_ "status"] <> if length events < 5 then pollActivity pid "onboarding" else []) do
+        let latestTrace = listToMaybe $ mapMaybe (.traceId) $ toList events
         div_ [class_ "flex items-center gap-2 font-medium text-textSuccess"] do
           faSprite_ "circle-check" "solid" "size-4"
-          if any (\(_, _, latency, _) -> isJust latency) events then "Trace received" else "Event received"
-        forM_ events \(service, operation, latency, _) -> div_ [class_ "flex flex-wrap items-center gap-2 text-sm"] do
-          span_ [class_ "break-all text-textWeak"] $ toHtml service
-          code_ [class_ "break-all text-textStrong"] $ toHtml operation
-          forM_ latency $ span_ [class_ "ml-auto tabular-nums text-textStrong"] . toHtml . getDurationNSMS . fromIntegral
+          if isJust latestTrace then "Trace received" else "Event received"
+        forM_ events \event -> div_ [class_ "flex flex-wrap items-center gap-2 text-sm"] do
+          span_ [class_ "break-all text-textWeak"] $ toHtml event.service
+          code_ [class_ "break-all text-textStrong"] $ toHtml event.operation
+          forM_ event.latency $ span_ [class_ "ml-auto tabular-nums text-textStrong"] . toHtml . getDurationNSMS . fromIntegral
+        case latestTrace of
+          Just tid -> do
+            p_ [class_ "text-sm text-textWeak"] "Expand the latest trace to see where time went and read related logs."
+            activityLink pid (Just tid) "Inspect trace"
+          Nothing -> activityLink pid Nothing "Explore logs"
+    EarlierActivity pid -> div_ ([id_ "app-activity", class_ "space-y-2 text-sm", role_ "status"] <> pollActivity pid "onboarding") do
+      p_ "Your app has sent data. Make another request to see it here."
+      activityLink pid Nothing "Open Explorer"
     ProceedToPricing _ -> mempty
+    where
+      activityLink pid mTrace label =
+        let query = maybe "" (\tid -> "?query=" <> toUriStr ("trace_id == " <> encodeText (tid :: Text))) mTrace
+         in externalLink_ [href_ $ logExplorerUrl pid <> query, target_ "_blank", rel_ "noopener"] label
   toHtmlRaw = toHtml
 
 
@@ -649,6 +674,7 @@ instance Outcome IntegrationCheck where
     AwaitingEvents{} -> Nothing
     Verified -> Nothing
     AppActivity{} -> Nothing
+    EarlierActivity{} -> Nothing
 
 
 data InvalidAlertPhone = InvalidAlertPhone
@@ -733,7 +759,7 @@ checkIntegrationGet pid languageM = act do
         events <-
           Hasql.withHasqlTimefusion
             $ Hasql.interp
-              [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(name, 'Log'), duration, timestamp
+              [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(name, 'Log'), duration, timestamp, nullif(context___trace_id, '')
                  FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-600) now}
                  AND timestamp <= #{now} AND ^{Activation.appEvent} ORDER BY timestamp DESC LIMIT 5 |]
         pure $ viaNonEmpty (AppActivity pid) events
@@ -742,12 +768,12 @@ checkIntegrationGet pid languageM = act do
           then pure $ Just Verified
           else Hasql.withHasqlTimefusion $ fmap (const Verified) <$> Hasql.interpOne @Text [HI.sql|SELECT context___span_id FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-86400) now} LIMIT 1|]
   case event of
-    Nothing | recorded -> pure $ Right Verified
+    Nothing | recorded -> pure $ Right $ if live then EarlierActivity pid else Verified
     Nothing -> pure $ maybeToRight NoEventsYet $ AwaitingEvents pid <$> languageM
     Just received | live && recorded -> pure $ Right received
     Just received -> do
       case received of
-        AppActivity _ events -> Activation.recordTraffic pid $ L.view L._4 $ last events
+        AppActivity _ events -> Activation.recordTraffic pid (last events).timestamp
         _ -> pass
       markStepCompleted pid $ show Integration
       Activation.recordActivationMilestones Activation.IngestVerified Nothing [pid] >>= traverse_ \p -> do
