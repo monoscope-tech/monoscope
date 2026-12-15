@@ -1,4 +1,4 @@
-SELECT p.id, p.title, p.created_at, p.payment_plan, f.prompt_copied_at, f.setup_pr_requested_at,
+SELECT p.id, p.created_at, f.prompt_copied_at, f.setup_pr_requested_at,
        f.first_traffic_at, f.github_linked_at, f.returned_next_day_at, f.activated_in_seven_days,
        coalesce(g.installed, false) AS installed, coalesce(g.linked, false) AS linked,
        setup.status, setup.pr_url IS NOT NULL AS ready, setup.updated_at AS setup_changed,

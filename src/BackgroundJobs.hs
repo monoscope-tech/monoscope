@@ -287,9 +287,9 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       for_ (zip [0 ..] pids) \(i, pid) -> enqueueAt authCtx (addUTCTime (fromIntegral @Int $ i * 15) now) [SlackConnectSync pid True]
     AnnounceNewProject userId projectId fullName stack foundUsFrom -> announceNewProject authCtx userId projectId fullName stack foundUsFrom
     SyncProjectContacts pid -> whenJustM (Projects.projectById pid) \project ->
-      unless (T.null authCtx.config.convertkitApiKey) $ do
+      for_ (Config.hostedKitKey authCtx.config) \kitKey -> do
         users <- Projects.usersByProjectId pid
-        forM_ users \user -> addConvertKitUserOrganization authCtx.config.convertkitApiKey (CI.original user.email) pid.toText project.title project.paymentPlan
+        forM_ users \user -> addConvertKitUserOrganization kitKey (CI.original user.email) pid.toText project.title project.paymentPlan
     CreatedProjectSuccessfully userId projectId reciever projectTitle ->
       whenJustM (Projects.userById userId) \user ->
         renderAndSend reciever (ET.projectCreatedEmail user.firstName projectTitle (projectUrl authCtx projectId))
@@ -1483,7 +1483,7 @@ runHourlyJob scheduledTime hour = do
       )
   metricProjects <- Telemetry.projectsWithRecentMetrics oneHourAgo
   let activeProjects = ordNub $ mapMaybe Projects.projectIdFromText spanProjects <> metricProjects
-  tryStep "application-traffic" $ Activation.captureTraffic scheduledTime
+  when (Config.hostedActivation ctx.config) $ tryStep "application-traffic" $ Activation.captureTraffic scheduledTime
 
   Log.logTrace "Projects with new data in the last hour window" ("count", AE.toJSON $ length activeProjects)
   -- Projects that never run the onboarding check activate here. The milestone is recorded first, so a

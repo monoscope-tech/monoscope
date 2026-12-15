@@ -1,8 +1,5 @@
-import sqlite3
-import tempfile
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import patch
 
 import activation as a
@@ -42,61 +39,64 @@ class Activation(unittest.TestCase):
         self.assertIsNone(next_action(dict(traffic=True), legacy=True))
         self.assertEqual(next_action(linked, legacy=True), 'instrument')
 
+
+class Delivery(unittest.TestCase):
+    def setUp(self):
+        conn = a.connect("ACTIVATION_TEST_URL")
+        self.addCleanup(conn.close)
+        conn.autocommit = False
+        self.db = conn.cursor()
+        self.db.execute("DELETE FROM projects.activation_deliveries WHERE subscriber=19")
+        self.addCleanup(conn.rollback)
+
+    def test_only_one_worker_claims_each_interval(self):
+        self.db.execute("DELETE FROM projects.activation_refresh")
+        self.assertTrue(a.claim(self.db))
+        self.assertFalse(a.claim(self.db))
+        self.db.execute("UPDATE projects.activation_refresh SET started_at=now()-interval '16 minutes'")
+        self.assertTrue(a.claim(self.db))
+
     def test_recheck_before_recovery_and_deduplicate_uncertain_delivery(self):
-        with tempfile.TemporaryDirectory() as d:
-            folder = Path(d)
-            (folder/'cutover').write_text(NOW.isoformat())
-            def run():
-                a.run(folder, send=True, recover=True)
-            def lookup(path):
-                return dict(sequence=dict(active=False)) if path.startswith('sequences/') else dict(subscriber=OWNER)
-            with (patch.object(a.kit, 'api', side_effect=lookup),
-                  patch.object(a.kit, 'sequences', return_value={'start': {'id': 42}}),
-                  patch.object(a, 'scan', side_effect=lambda *_: ([PROJECT.copy()], {PROJECT['recipient']: OWNER})),
-                  patch.object(a, 'projects', return_value=[PROJECT.copy()]),
-                  patch.object(a, 'traffic', return_value=True) as traffic,
-                  patch.object(a.kit, 'enroll', side_effect=TimeoutError) as send):
+        def run():
+            a.send(self.db, None, [PROJECT], NOW, NOW, True)
+
+        def lookup(path):
+            return dict(sequence=dict(active=False)) if path.startswith('sequences/') else dict(subscriber=OWNER)
+
+        with (patch.object(a.kit, 'api', side_effect=lookup),
+              patch.object(a.kit, 'sequences', return_value={'start': {'id': 42}}),
+              patch.object(a.kit, 'subscribers', return_value={PROJECT['recipient']: OWNER}),
+              patch.object(a, 'projects', return_value=[PROJECT.copy()]),
+              patch.object(a, 'traffic', return_value=True) as traffic,
+              patch.object(a.kit, 'enroll', side_effect=TimeoutError) as send):
+            run()
+            send.assert_not_called()
+            traffic.return_value = False
+            with self.assertRaises(TimeoutError):
                 run()
-                send.assert_not_called()
-                page = (folder/'index.html').read_text()
-                self.assertNotIn(PROJECT['recipient'], page)
-                self.assertNotIn(PROJECT['title'], page)
-                traffic.return_value = False
-                with self.assertRaises(TimeoutError):
-                    run()
-                run()
-                send.assert_called_once_with(42, OWNER['id'])
-                with sqlite3.connect(folder/'delivery.sqlite') as db:
-                    self.assertEqual(db.execute('SELECT confirmed FROM deliveries').fetchall(), [(0,)])
+            run()
+            send.assert_called_once_with(42, OWNER['id'])
+            self.db.execute("SELECT confirmed FROM projects.activation_deliveries WHERE subscriber=19")
+            self.assertEqual(self.db.fetchall(), [(False,)])
 
     def test_welcome_skips_progressed_and_unsubscribed_signups(self):
         new = dict(OWNER, added_at=NOW.isoformat())
-        with (tempfile.TemporaryDirectory() as d,
-              patch.object(a.kit, 'sequences', return_value={'welcome': {'id': 42}}),
-              patch.object(a.kit, 'api') as lookup, patch.object(a, 'scan') as scan,
+        with (patch.object(a.kit, 'sequences', return_value={'welcome': {'id': 42}}),
+              patch.object(a.kit, 'api') as lookup,
+              patch.object(a.kit, 'subscribers', return_value={PROJECT['recipient']: new}),
               patch.object(a.kit, 'enroll') as send):
-            folder = Path(d)
-            (folder/'cutover').write_text((NOW-a.DAY).isoformat())
-            scan.return_value = ([dict(PROJECT, installed=True)], {PROJECT['recipient']: new})
             lookup.return_value = dict(sequence=dict(active=False), subscriber=new)
-            a.run(folder, send=True)
+            a.send(self.db, None, [dict(PROJECT, installed=True)], NOW, NOW-a.DAY, False)
             send.assert_not_called()
-            scan.return_value = ([], {PROJECT['recipient']: new})
             lookup.return_value['subscriber'] = dict(new, state='cancelled')
-            a.run(folder, send=True)
+            a.send(self.db, None, [], NOW, NOW-a.DAY, False)
             send.assert_not_called()
             lookup.return_value['subscriber'] = new
-            a.run(folder, send=True)
-            a.run(folder, send=True)
+            for _ in range(2):
+                a.send(self.db, None, [], NOW, NOW-a.DAY, False)
             send.assert_called_once_with(42, new['id'])
 
     def test_active_fixed_drip_blocks_cutover(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(a.kit, 'api', return_value=dict(sequence=dict(active=True))):
-            folder = Path(d)
-            (folder/'cutover').write_text(NOW.isoformat())
-            with self.assertRaises(SystemExit):
-                a.run(folder, send=True)
-
-
-if __name__ == '__main__':
-    unittest.main()
+        with patch.object(a.kit, 'api', return_value=dict(sequence=dict(active=True))):
+            with self.assertRaisesRegex(RuntimeError, 'Legacy'):
+                a.send(self.db, None, [], NOW, NOW, False)

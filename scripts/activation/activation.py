@@ -1,51 +1,40 @@
-"""Generate a private activation report. Delivery requires an explicit cutover and --send."""
-import argparse
-import fcntl
-import json
+"""One refresh of the hosted activation dashboard and optional Kit delivery."""
 import os
-import sqlite3
-import subprocess
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlsplit
-from uuid import UUID
+from urllib.request import Request, urlopen
 
+import psycopg2
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest, ExportLogsServiceResponse
 import kit
 
-ROOT = Path(__file__).parent
+PAST3 = "87576849-4941-49d3-a15d-680fef88a1a8"
 DAY = timedelta(days=1)
+COHORT = Path(__file__).with_name("projects.sql").read_text()
 
 
-def query(sql, source="DATABASE_URL"):
-    db = urlsplit(os.environ[source])
-    env = dict(PATH=os.environ["PATH"], PGHOST=db.hostname, PGPORT=str(db.port or 5432),
-               PGUSER=unquote(db.username), PGPASSWORD=unquote(db.password or ""),
-               PGDATABASE=unquote(db.path[1:]), PGCONNECT_TIMEOUT="8",
-               PGSSLMODE=dict(parse_qsl(db.query)).get("sslmode", "prefer"))
-    return subprocess.run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1"], env=env, text=True,
-                          input="BEGIN READ ONLY; SET LOCAL statement_timeout='15s'; " + sql + "; ROLLBACK;",
-                          capture_output=True, check=True, timeout=25).stdout.strip()
+def connect(key):
+    db = psycopg2.connect(os.environ[key], connect_timeout=8, options="-c statement_timeout=15000")
+    db.autocommit = True
+    return db
 
 
-def projects():
-    sql = (ROOT / "projects.sql").read_text()
-    return json.loads(query(f"SELECT coalesce(json_agg(p),'[]') FROM ({sql}) p"))
+def projects(db):
+    db.execute(f"SELECT coalesce(json_agg(p),'[]') FROM ({COHORT}) p")
+    return db.fetchone()[0]
 
 
-def traffic(p):
+def traffic(tf, p):
     if p["first_traffic_at"]:
         return True
-    # The hourly milestone may lag the next email. TimeFusion includes unflushed data
-    # on single-project reads. A query failure aborts delivery.
-    pid = UUID(p["id"])
-    sql = f"""SELECT 1 FROM otel_logs_and_spans WHERE project_id='{pid}'
+    tf.execute("""SELECT 1 FROM otel_logs_and_spans WHERE project_id=%s
               AND timestamp >= now()-interval '30 days' AND timestamp <= now()
               AND kind IN ('server','client','producer','consumer','log')
               AND coalesce(name,'') <> 'monoscope.onboarding.verify'
-              AND coalesce(resource___service___name,'') <> 'telemetrygen' LIMIT 1"""
-    return query(sql, "TIMEFUSION_PG_URL") == "1"
+              AND coalesce(resource___service___name,'') <> 'telemetrygen' LIMIT 1""", (p["id"],))
+    return tf.fetchone() is not None
 
 
 def stage(p):
@@ -95,95 +84,133 @@ def plan(p, subscriber, history, now, cutover, recover):
     return action, "Recovery" if legacy else "Next step"
 
 
-def scan(now, cutover):
-    members = kit.subscribers((now - 31 * DAY).isoformat(), cutover)
-    rows = projects()
-    counts = Counter(p["recipient"] for p in rows)
+def snapshot(rows, now):
+    def counts(group):
+        return dict(projects=len(group), linked=sum(p["linked"] for p in group),
+                    traffic=sum(p["traffic"] for p in group),
+                    both=sum(p["linked"] and p["traffic"] for p in group))
+
+    def week(i):
+        return counts([p for p in rows if i*7*DAY <= now-time(p["created_at"]) < (i+1)*7*DAY])
+
+    yield dict(event="summary", **counts(rows),
+               **{prefix+k:v for prefix,i in [("week_",0),("prior_",1)] for k,v in week(i).items()},
+               installed=sum(p["installed"] for p in rows),
+               choose=sum(stage(p)=="choose" for p in rows),
+               ready=sum(stage(p)=="review" for p in rows),
+               instrument=sum(stage(p)=="instrument" for p in rows),
+               neither=sum(not p["linked"] and not p["traffic"] for p in rows),
+               returned=sum(bool(p["returned_next_day_at"]) for p in rows),
+               seven=sum(p["activated_in_seven_days"] for p in rows))
     for p in rows:
-        p["traffic"] = traffic(p)
-        if counts[p["recipient"]] > 1:
-            p["recipient"] = None
-    return rows, members
+        yield dict(event="project", project=p["id"], created=p["created_at"][:10],
+                   stage={"choose":"Choose repository", "start":"Connect GitHub", "github":"Connect GitHub",
+                          "verify":"Verify app data", "review":"Review setup PR", "waiting":"PR in progress",
+                          "instrument":"Add telemetry", "explore":"Explore traces"}[stage(p)],
+                   github="Linked" if p["linked"] else "Installed" if p["installed"] else "No",
+                   data="Yes" if p["traffic"] else "No")
+
+
+def publish(rows, now, key):
+    payload = ExportLogsServiceRequest()
+    resource = payload.resource_logs.add()
+    resource.resource.attributes.add(key="service.name").value.string_value = "monoscope-activation"
+    scope = resource.scope_logs.add()
+    for row in snapshot(rows, now):
+        record = scope.log_records.add(time_unix_nano=int(now.timestamp()*1e9))
+        record.body.string_value = "activation." + row["event"]
+        for k, v in row.items():
+            value = record.attributes.add(key=k).value
+            if isinstance(v, int):
+                value.int_value = v
+            else:
+                value.string_value = v
+    req = Request("https://app.monoscope.tech/v1/logs", payload.SerializeToString(),
+                  {"User-Agent":"Monoscope-Activation/1.0", "x-api-key":key, "Content-Type":"application/x-protobuf"})
+    with urlopen(req, timeout=30) as response:
+        if ExportLogsServiceResponse.FromString(response.read()).partial_success.rejected_log_records:
+            raise RuntimeError("Activation snapshot rejected")
 
 
 def history(db, sid):
-    return {action: time(stamp) for action, stamp in db.execute(
-        "SELECT action,stamp FROM deliveries WHERE subscriber=?", (sid,))}
+    db.execute("SELECT action,stamp FROM projects.activation_deliveries WHERE subscriber=%s", (sid,))
+    return dict(db.fetchall())
 
 
 def deliver(db, sid, action, sequence, now):
-    # Commit the reservation before external I/O. Timeout is ambiguous, never retry it blindly.
-    with db:
-        inserted = db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?,?,0)",
-                              (sid, action, now.isoformat())).rowcount
-    if inserted:
+    # Autocommit the reservation before Kit. Never repeat an ambiguous timeout.
+    db.execute("""INSERT INTO projects.activation_deliveries (subscriber,action,stamp)
+                  VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", (sid, action, now))
+    if db.rowcount:
         kit.enroll(sequence, sid)
-        with db:
-            db.execute("UPDATE deliveries SET confirmed=1 WHERE subscriber=? AND action=?", (sid, action))
+        db.execute("UPDATE projects.activation_deliveries SET confirmed=true WHERE subscriber=%s AND action=%s",
+                   (sid, action))
 
 
-def run(folder, send=False, recover=False):
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / ".lock").open("a") as lock, closing(sqlite3.connect(folder / "delivery.sqlite")) as db:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        refresh(db, folder, send, recover)
-
-
-def refresh(db, folder, send, recover):
-    from report import render
-    now = datetime.now(timezone.utc)
-    config = folder / "cutover"
-    if send and (not config.exists() or kit.api(f"sequences/{kit.LEGACY}")["sequence"]["active"]):
-        raise SystemExit("Delivery requires a cutover timestamp and paused legacy sequence.")
-    cutover = time(config.read_text().strip()) if config.exists() else now
-    sequences = kit.sequences() if send else {}
-    db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
-        subscriber INTEGER, action TEXT, stamp TEXT, confirmed INTEGER, PRIMARY KEY(subscriber,action))""")
-    rows, members = scan(now, max(cutover, now - 15 * DAY).isoformat() if send else None)
+def send(db, tf, rows, now, cutover, recover):
+    if kit.api(f"sequences/{kit.LEGACY}")["sequence"]["active"]:
+        raise RuntimeError("Legacy sequence still active")
+    sequences = kit.sequences()
+    members = kit.subscribers((now - 31 * DAY).isoformat(), max(cutover, now - 15 * DAY).isoformat())
+    counts = Counter(p["recipient"] for p in rows)
+    progressed = {p["recipient"] for p in rows if stage(p) != "start"}
+    for address, sub in members.items():
+        if address in progressed or counts[address] > 1:
+            continue
+        if time(sub["added_at"]) >= max(cutover, now - DAY) and not history(db, sub["id"]):
+            live = kit.api(f"subscribers/{sub['id']}")["subscriber"]
+            if live["state"] == "active" and live["email_address"].lower() == address:
+                deliver(db, sub["id"], "welcome", sequences["welcome"]["id"], now)
     for p in rows:
         sub = members.get(p["recipient"])
-        prior = history(db, sub["id"]) if sub else {}
-        action, reason = plan(p, sub, prior, now, cutover, recover)
-        p.update(stage=stage(p), reason=reason, action=action)
-    if send:
-        progressed = {p["recipient"] for p in rows if p["stage"] != "start"}
-        for address, sub in members.items():
-            if address in progressed:
-                continue
-            if time(sub["added_at"]) >= max(cutover, now - DAY) and not history(db, sub["id"]):
-                live = kit.api(f"subscribers/{sub['id']}")["subscriber"]
-                if live["state"] == "active" and live["email_address"].lower() == sub["email_address"].lower():
-                    deliver(db, sub["id"], "welcome", sequences["welcome"]["id"], now)
-        for p in rows:
-            if not p["action"]:
-                continue
-            current = next((r for r in projects() if r["id"] == p["id"]), None)
-            if not current or current["recipient"] != p["recipient"]:
-                p.update(action=None, reason="Ownership changed")
-                continue
-            sub = members[p["recipient"]]
-            live = kit.api(f"subscribers/{sub['id']}")["subscriber"]
-            if live["email_address"].lower() != p["recipient"] or live["state"] != "active":
-                p.update(action=None, reason="Subscription changed")
-                continue
-            current["traffic"] = traffic(current)
-            action, reason = plan(current, sub, history(db, sub["id"]), now, cutover, recover)
-            p.update(current, stage=stage(current), reason=reason)
-            if action == p["action"]:
-                deliver(db, sub["id"], action, sequences[action]["id"], now)
-                p.update(reason="Enrolled", action=None)
-            else:
-                p.update(reason="Progress changed", action=None)
-    render(folder, rows, now, send, db.execute("SELECT COUNT(*) FROM deliveries WHERE NOT confirmed").fetchone()[0])
-    print("Projects", len(rows), "stages", dict(Counter(p["stage"] for p in rows)),
-          "eligibility", dict(Counter(p["reason"] for p in rows)))
+        if not sub or counts[p["recipient"]] != 1:
+            continue
+        prior = history(db, sub["id"])
+        action, _ = plan(p, sub, prior, now, cutover, recover)
+        if not action:
+            continue
+        live = kit.api(f"subscribers/{sub['id']}")["subscriber"]
+        if live["email_address"].lower() != p["recipient"] or live["state"] != "active":
+            continue
+        current = next((r for r in projects(db) if r["id"] == p["id"]), None)
+        if not current or current["recipient"] != p["recipient"]:
+            continue
+        current["traffic"] = traffic(tf, current)
+        if plan(current, sub, prior, now, cutover, recover)[0] == action:
+            deliver(db, sub["id"], action, sequences[action]["id"], now)
+
+
+def claim(db):
+    # Session locks cannot survive transaction pooling. Claim the interval atomically.
+    db.execute("""INSERT INTO projects.activation_refresh (started_at) VALUES (now())
+                  ON CONFLICT (singleton) DO UPDATE SET started_at=now()
+                  WHERE projects.activation_refresh.started_at <= now()-interval '15 minutes'""")
+    return bool(db.rowcount)
+
+
+def hosted():
+    if (os.getenv("HOST_URL") != "https://app.monoscope.tech/" or
+            os.getenv("ENABLE_HOSTED_ACTIVATION","").lower() != "true" or
+            os.getenv("ENVIRONMENT","").lower() != "prod"):
+        return
+    key = os.environ["TELEMETRY_API_KEY"]
+    with closing(connect("DATABASE_URL")) as conn, conn.cursor() as db:
+        db.execute("""SELECT 1
+                      FROM projects.project_api_keys WHERE project_id=%s AND key_prefix=%s
+                      AND key_scope='ingest' AND active AND deleted_at IS NULL""", (PAST3, key))
+        if not db.fetchone():
+            raise RuntimeError("Expected Past3 ingest key")
+        if not claim(db):
+            return
+        with closing(connect("TIMEFUSION_PG_URL")) as tfconn, tfconn.cursor() as tf:
+            now = datetime.now(timezone.utc)
+            rows = projects(db)
+            for p in rows:
+                p["traffic"] = traffic(tf, p)
+            publish(rows, now, key)
+            if cutover := os.getenv("ACTIVATION_CUTOVER"):
+                send(db, tf, rows, now, time(cutover), os.getenv("ACTIVATION_RECOVER") == "true")
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
-    parser.add_argument("--send", action="store_true")
-    parser.add_argument("--recover", action="store_true")
-    args = parser.parse_args()
-    run(args.folder, args.send, args.recover)
+    hosted()

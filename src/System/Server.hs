@@ -61,11 +61,13 @@ import System.Config (
   DeploymentEnv (Dev),
   EnvConfig (..),
   getAppContext,
+  hostedActivation,
  )
-import System.Exit (ExitCode (ExitFailure))
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.Logging qualified as Logging
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), Signal, installHandler, sigINT, sigTERM, sigUSR2)
+import System.Process.Typed (proc, runProcess)
 import System.TimeManager (TimeoutThread)
 import System.Timeout (timeout)
 import System.Tracing (NotInstrumented, inRootSpan, withSpan_)
@@ -479,6 +481,12 @@ runServer appLogger env tp = do
         [ fiber "error-decay" $ BackgroundJobs.runErrorDecayFiber appLogger env tp
         , fiber "session-backfill" $ BackgroundJobs.runSessionBackfillTimer appLogger env tp
         ]
+          <> [ fiber "hosted-activation" $ forever do
+                 result <- timeout (10 * 60_000_000) $ runProcess $ proc "python3" ["-B", "scripts/activation/activation.py"]
+                 unless (result == Just ExitSuccess) $ logExc "hosted-activation" "activation refresh failed or timed out"
+                 threadDelay (15 * 60_000_000)
+             | hostedActivation env.config
+             ]
   let consumerOnly = env.config.consumerOnly -- CONSUMER_ONLY: queue consumers + schema-learning workers; skip Warp/gRPC/odd-jobs/global-timers
   -- Live Tail splits across two roles, and one process can hold both. Matching needs the
   -- subscription cache wherever telemetry is processed; delivery needs the side-topic
