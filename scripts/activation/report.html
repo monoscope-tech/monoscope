@@ -1,0 +1,60 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monoscope · Activation</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111316;color:#eff1f4;font:15px/1.53 system-ui;font-variant-numeric:tabular-nums}
+main,header{width:min(1120px,94%);margin:auto}header,.row,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:24px 0;border-bottom:1px solid #34383e}header b{font:21px monospace}small,footer,th,p{color:#adb6c2}h1{font-size:clamp(28px,4vw,40px);font-weight:550;letter-spacing:-.04em;margin:28px 0 8px}h2{font-weight:550;margin:30px 0 12px}
+.row p{margin:0 0 20px}button,input,select{border:1px solid #41464e;background:#1a1d22;color:inherit;padding:9px 13px;border-radius:7px;font:inherit;max-width:100%}button,select,summary{cursor:pointer}button:hover,button[aria-pressed=true]{background:#243c65;border-color:#78a9ff}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}#metrics div{background:#1b1e23;padding:17px;border-radius:9px}strong{font-size:32px;display:block;font-weight:550}#metrics div:last-child strong,.yes{color:#62dab7}
+#bars button{display:grid;grid-template-columns:165px auto 42px;align-items:center;gap:14px;width:100%;margin:5px 0;text-align:left;background:transparent;border-color:transparent;padding:5px 0}
+#bars button:hover,#bars button[aria-pressed=true]{color:#8fbbff}meter{width:100%;height:18px}meter::-webkit-meter-bar{background:#282e36;border:0}meter::-webkit-meter-optimum-value{background:#619afa}
+.filters{justify-content:flex-start;margin:12px 0}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:left;padding:12px;border-bottom:1px solid #34383e}th{font-size:13px;font-weight:500}td:first-child{max-width:260px;overflow:hidden;text-overflow:ellipsis}a,summary{color:#91bcff}summary{padding:13px 0}details{border-bottom:1px solid #34383e}article{background:white;color:#192233;border-radius:10px;padding:24px;max-width:660px;margin:12px auto;overflow-wrap:anywhere}article p,article small{color:#293544}article a{color:#1956cc}article strong{display:inline;font-size:inherit;font-weight:650}footer{margin:28px 0 68px}#status{color:#fac67a}
+@media(max-width:720px){#metrics{grid-template-columns:repeat(2,1fr)}#bars button{grid-template-columns:135px auto 30px;gap:7px}body{font-size:14px}.filters input{width:100%}small{display:block}}
+</style>
+<header><b>{···}monoscope</b><small>Internal · @stamp · <span id="status">@mode</span></small></header>
+<main><div class="row"><div><h1>Project activation</h1><p>Activation means a linked GitHub repository and real application traffic.</p></div>
+<select id="windowDays" aria-label="Signup window"><option value="30">Last 30 days</option><option value="14">Last 14 days</option><option value="7">Last 7 days</option></select></div>
+<section id="metrics"></section>
+<p id="cohort"></p><h2>Where setup stands</h2><div id="bars"></div>
+<h2>Project follow-up</h2><div class="filters"><input type="search" id="search" placeholder="Find a project or ID" aria-label="Find a project or ID"><select id="actions" aria-label="Filter by eligibility"><option value="">All projects</option><option value="eligible">Eligible only</option><option value="Recovery">Recovery only</option></select><button id="reset">Clear filters</button><small id="count" aria-live="polite"></small></div>
+<div class="scroll"><table><thead><tr><th>Project</th><th>Created</th><th>GitHub</th><th>Data</th><th>Setup</th><th>Next action</th><th>Email</th></tr></thead><tbody id="projects"></tbody></table></div>
+<p>Filters apply to the table. Click a stage to narrow the list. “Check usage” means some usage was recorded without a confirmed application event. @pending delivery reservations need review.</p>
+<h2>Message previews</h2><p>Sample name, without Kit’s shared header and footer. Each eligible owner receives at most one message per day.</p>
+@messages
+<footer>Rolling 30-day snapshot. Live connections and traffic can predate milestone tracking. Seven-day activation only includes projects created after tracking began with a full observation window. Next-day return measures traffic on the following UTC day.</footer></main>
+<script>
+const [stamp,all]=@snapshot, labels={start:'Connect app',choose:'Choose repository',instrument:'Send first request',waiting:'Setup running',review:'Review setup PR',github:'Link GitHub',verify:'Check usage',explore:'Explore data'};
+const el=id=>document.getElementById(id),age=r=>(Date.parse(stamp)-Date.parse(r.created_at))/86400000;
+let stage='',rows=[];
+function add(parent,tag,text){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+function render(){
+ rows=all.filter(r=>age(r)<=Number(el('windowDays').value));
+ const total=f=>rows.filter(f).length;
+ el('metrics').replaceChildren();
+ for(const [name,value] of [['Projects',rows.length],['Repository linked',total(r=>r.linked)],['Sending data',total(r=>r.traffic)],['Activated',total(r=>r.linked&&r.traffic)]]){
+ const card=add(el('metrics'),'div',name);add(card,'strong',value)}
+ const mature=rows.filter(r=>age(r)>=7&&Date.parse(r.created_at)>=Date.parse('2026-12-14T21:53:00Z'));
+ el('cohort').textContent=(mature.length?'Activated within 7 days · '+mature.filter(r=>r.activated_in_seven_days).length+' of '+mature.length:'No tracked cohort has had seven full days yet.')+'   ·   '+total(r=>r.prompt_copied_at)+' prompts copied   ·   '+total(r=>r.setup_pr_requested_at)+' PRs requested   ·   '+total(r=>r.returned_next_day_at)+' projects with next-day traffic';
+ el('bars').replaceChildren();
+ for(const [k,v] of Object.entries(labels)){
+ const n=total(r=>r.stage===k),b=add(el('bars'),'button',v);b.setAttribute('aria-pressed',stage===k);
+ const m=add(b,'meter','');m.max=rows.length||1;m.value=n;m.setAttribute('aria-label',v);add(b,'span',n);
+ b.onclick=()=>{stage=stage===k?'':k;render()}}
+ table()
+}
+function table(){
+ const term=el('search').value.toLowerCase(),filter=el('actions').value,tbody=el('projects');tbody.replaceChildren();
+ for(const r of rows){
+ if(stage&&r.stage!==stage||!(r.title+' '+r.id).toLowerCase().includes(term)||(filter==='eligible'?!r.action:filter&&r.reason!==filter))continue;
+ const tr=add(tbody,'tr',''),td=add(tr,'td','');td.title=r.id;add(td,'span',r.title);add(td,'small',' · '+r.id.slice(0,8));
+ add(tr,'td',r.created_at.slice(0,10));add(tr,'td',r.linked?'Linked':r.installed?'Authorized':'—');
+ add(tr,'td',r.traffic?'Received':'—').className=r.traffic?'yes':'';
+ add(tr,'td',r.prompt_copied_at&&r.setup_pr_requested_at?'Agent + PR':r.prompt_copied_at?'Agent':r.setup_pr_requested_at?'PR':'—');
+ const next=add(tr,'td','');if(el(r.stage)){const a=add(next,'a',labels[r.stage]);a.href='#'+r.stage;a.onclick=()=>el(r.stage).open=true}else next.textContent=labels[r.stage];
+ add(tr,'td',r.reason).className=r.action?'yes':''
+ }
+ el('count').textContent=tbody.children.length+' of '+rows.length+' projects'
+}
+el('windowDays').onchange=render;el('search').oninput=table;el('actions').onchange=table;
+el('reset').onclick=()=>{stage='';el('search').value='';el('actions').value='';render()};render()
+</script></html>

@@ -126,11 +126,15 @@ spec = around withTestResources do
     ingestTrace tr apiKey "onboarding-first-span" eventTime
     -- The first verification carries the project's one-time ad activation instead of a toast.
     (verifiedHeaders, preview) <- checked (Just "onboarding")
-    renderT preview `shouldContainAll` ["Trace received", "test-service", "onboarding-first-span", "100.0 ms"]
+    renderT preview `shouldContainAll` ["Trace received", "test-service", "onboarding-first-span", "100.0 ms", "Inspect trace", "log_explorer?query=", "trace_id", "target=\"_blank\""]
     ingestTrace tr apiKey "GET /orders" (addUTCTime 1 eventTime)
     (repeatHeaders, stream) <- checked (Just "onboarding")
     renderT stream `shouldContainAll` ["GET /orders", "onboarding-first-span", "app-activity"]
     trigger repeatHeaders `shouldBe` Header ("{}" :: Text)
+    Hasql.setTestTime tr.trTestClock (addUTCTime 610 eventTime)
+    (_, earlier) <- checked (Just "onboarding")
+    renderT earlier `shouldContainAll` ["Your app has sent data", "Open Explorer", "hx-trigger", "app-activity"]
+    Hasql.setTestTime tr.trTestClock (addUTCTime 2 eventTime)
     offline <- createTestProject tr "closed onboarding"
     offlineKey <- createTestAPIKey tr offline "offline"
     ingestTrace tr offlineKey "GET /offline" eventTime
