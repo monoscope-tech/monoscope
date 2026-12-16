@@ -1,3 +1,5 @@
+{-# LANGUAGE OrPatterns #-}
+
 module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
@@ -1477,9 +1479,9 @@ awaitingInput_ widget missing =
     outline cls = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> cls, Aria.hidden_ "true"]
     -- Static, not 'chartSkeleton_': nothing is loading yet.
     ghost = case widget.wType of
-      WTStat -> pass
-      t | t `elem` [WTTable, WTTopList, WTLogs, WTList] -> outline "flex-col justify-end" $ forM_ @[] [70, 45, 85, 60, 35 :: Int] \w -> div_ [class_ "h-2 rounded-full bg-fillWeak", style_ $ "width:" <> show w <> "%"] ""
-      _ -> outline "items-end" $ forM_ @[] [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50 :: Int] \h -> div_ [class_ "flex-1 rounded-t-sm bg-fillWeak", style_ $ "height:" <> show h <> "%"] ""
+      (WTTable; WTTopList; WTLogs; WTList) -> outline "flex-col justify-end" $ forM_ @[] [70, 45, 85, 60, 35 :: Int] \w -> div_ [class_ "h-2 rounded-full bg-fillWeak", style_ $ "width:" <> show w <> "%"] ""
+      (WTTimeseries; WTTimeseriesLine; WTTimeseriesStat; WTDistribution; WTDayBars) -> outline "items-end" $ forM_ @[] [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50 :: Int] \h -> div_ [class_ "flex-1 rounded-t-sm bg-fillWeak", style_ $ "height:" <> show h <> "%"] ""
+      (WTGroup; WTStat; WTGeomap; WTFunnel; WTTreeMap; WTPieChart; WTAnomalies; WTFlamegraph; WTServiceMap; WTHeatmap; WTRetention; WTSankey) -> pass
     outcome = case widget.wType of
       WTFunnel -> "draw this funnel"
       WTRetention -> "draw this retention grid"
