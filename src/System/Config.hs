@@ -122,6 +122,9 @@ data EnvConfig = EnvConfig
   , smtpSender :: Text
   , googleServiceAccountB64 :: TL.Text
   , enableHostedActivation :: Bool
+  , activationCutover :: Maybe Text
+  , activationRecover :: Bool
+  , kitApiKey :: Text
   , convertkitApiKey :: Text
   , convertkitApiSecret :: Text
   , enableBackgroundJobs :: Bool

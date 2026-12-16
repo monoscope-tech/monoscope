@@ -391,6 +391,7 @@ extra-source-files:
     static/public/dashboards/timefusion.yaml
     static/public/dashboards/uptime.yaml
     static/model_prices.json
+    src/Pkg/ActivationEmails.json
     src/Data/Effectful/CodeReview/proof.sh
 
 source-repository head
@@ -517,6 +518,7 @@ library
       Pkg.ExtractionWorker
       Pkg.GenAI
       Pkg.Git
+      Pkg.HostedActivation
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail
@@ -1117,6 +1119,7 @@ test-suite test-dev
       Pkg.ExtractionWorker
       Pkg.GenAI
       Pkg.Git
+      Pkg.HostedActivation
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail

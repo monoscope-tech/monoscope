@@ -15,8 +15,6 @@ The dashboard runs without ACTIVATION_CUTOVER. Keep that value unset until deliv
 
 ## Verification
 
-Run the following against an empty disposable local database with the projects schema and migration 0342 applied. Tests roll back their changes. The image generates OTLP types from the repository protos. Outside the image install psycopg2-binary and opentelemetry-proto in a virtual environment.
+The Haskell server schedules Pkg.HostedActivation.refresh. The worker uses the application and TimeFusion pools, the HTTP effect for Kit and Monoscope’s native OTLP log pipeline. Each Kit sequence must match its approved message in src/Pkg/ActivationEmails.json.
 
-```sh
-ACTIVATION_TEST_URL=postgresql://localhost/activation_test python3 -B -m unittest discover -s scripts/activation
-```
+Run the onboarding examples through the test watcher using `echo '--match "onboarding"' > .test-args`. Check the activation dashboard for one row per project and compare the latest counts with the cohort before enabling delivery.

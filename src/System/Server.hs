@@ -48,6 +48,7 @@ import Pages.Replay (processReplayEvents)
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
+import Pkg.HostedActivation qualified as HostedActivation
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
 import Pkg.Queue qualified as Queue
@@ -63,11 +64,10 @@ import System.Config (
   getAppContext,
   hostedActivation,
  )
-import System.Exit (ExitCode (ExitFailure, ExitSuccess))
+import System.Exit (ExitCode (ExitFailure))
 import System.Logging qualified as Logging
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), Signal, installHandler, sigINT, sigTERM, sigUSR2)
-import System.Process.Typed (proc, runProcess)
 import System.TimeManager (TimeoutThread)
 import System.Timeout (timeout)
 import System.Tracing (NotInstrumented, inRootSpan, withSpan_)
@@ -482,8 +482,10 @@ runServer appLogger env tp = do
         , fiber "session-backfill" $ BackgroundJobs.runSessionBackfillTimer appLogger env tp
         ]
           <> [ fiber "hosted-activation" $ forever do
-                 result <- timeout (10 * 60_000_000) $ runProcess $ proc "python3" ["-B", "scripts/activation/activation.py"]
-                 unless (result == Just ExitSuccess) $ logExc "hosted-activation" "activation refresh failed or timed out"
+                 result <- Safe.tryAny $ timeout (10 * 60_000_000) $ runBackground appLogger env tp HostedActivation.refresh
+                 case result of
+                   Right (Just ()) -> pass
+                   _ -> logExc "hosted-activation" "activation refresh failed or timed out"
                  threadDelay (15 * 60_000_000)
              | hostedActivation env.config
              ]

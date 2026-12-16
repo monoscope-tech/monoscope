@@ -12,6 +12,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
+import Data.Aeson.Key qualified as AEKey
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
@@ -57,6 +58,7 @@ import Pages.Replay qualified as Replay
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.Git qualified as Git
+import Pkg.HostedActivation qualified as Hosted
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
@@ -70,7 +72,7 @@ import Servant.API.UVerb (matchUnion)
 import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
-import System.Types (Done (..), RespHeaders, atAuthToBaseTest)
+import System.Types (ATBackgroundCtx, Done (..), RespHeaders, atAuthToBaseTest)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
@@ -83,6 +85,69 @@ import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
 spec :: Spec
 spec = around withTestResources do
+  it "hosted onboarding verifies Kit messages and rechecks subscription before enrollment" \tr -> do
+    let past3 = "87576849-4941-49d3-a15d-680fef88a1a8" :: Text
+        token = T.replicate 48 "A"
+        cfg = tr.trATCtx.config{Config.environment = Config.Prod, Config.hostUrl = "https://app.monoscope.tech/", Config.enableHostedActivation = True, Config.telemetryApiKey = token, Config.activationCutover = Just (toText $ iso8601Show $ addUTCTime (-3600) frozenTime), Config.kitApiKey = "test"}
+        hosted = tr{trATCtx = tr.trATCtx{Config.config = cfg}}
+    dbExec tr "INSERT INTO projects.projects (id,title,payment_plan,active) VALUES (?::uuid,'past3','Open Source',true)" (Only past3)
+    dbExec tr "INSERT INTO projects.project_api_keys (id,project_id,title,key_prefix,key_scope) VALUES (gen_random_uuid(),?::uuid,'activation',?,'ingest')" (past3, token)
+    Right templates <- AE.eitherDecodeFileStrict @(AEKM.KeyMap AE.Object) "src/Pkg/ActivationEmails.json"
+    let items = zip [1 :: Int ..] (AEKM.toList templates)
+        page :: AEKey.Key -> [AE.Value] -> AE.Value
+        page field xs = AE.object [field AE..= xs, "pagination" AE..= AE.object ["has_next_page" AE..= False]]
+        sequenceRow (i, (name, _)) = AE.object ["name" AE..= ("Monoscope activation / " <> AEKey.toText name), "active" AE..= True, "repeat" AE..= False, "id" AE..= i]
+        message fields = AE.Object $ fields <> AEKM.fromList [("delay_value", AE.Number 0), ("email_template_id", AE.Number 3340052), ("published", AE.Bool True)]
+        subscriber status = AE.object ["id" AE..= (19 :: Int), "email_address" AE..= ("owner@example.test" :: Text), "state" AE..= (status :: Text), "added_at" AE..= frozenTime]
+        endpoints status =
+          [ ("sequences/1551852", AE.object ["sequence" AE..= AE.object ["active" AE..= False]])
+          , ("sequences", page "sequences" (map sequenceRow items))
+          , ("sequences/1551852/subscribers", page "subscribers" [])
+          , ("forms/5502985/subscribers", page "subscribers" [subscriber "active"])
+          , ("subscribers/19", AE.object ["subscriber" AE..= subscriber status])
+          ]
+            <> [("sequences/" <> show i <> "/emails", AE.object ["emails" AE..= ([message fields] :: [AE.Value])]) | (i, (_, fields)) <- items]
+        run delta status = do
+          let fixture _ url = pure $ AE.encode <$> (L.stripPrefix "https://api.kit.com/v4/" url >>= (\path -> lookup path (endpoints status)))
+          (requests, ()) <- runTestBgRecordingHTTP (addUTCTime delta frozenTime) hosted $ withHTTPResponses fixture Hosted.refresh
+          pure [url | (url, _) <- requests, "/subscribers/19" `T.isSuffixOf` url, "/sequences/" `T.isInfixOf` url]
+    run 0 "cancelled" `shouldReturn` []
+    length <$> run 901 "active" `shouldReturn` 1
+    run 1802 "active" `shouldReturn` []
+    dbOne @_ @Bool tr "SELECT confirmed FROM projects.activation_deliveries WHERE subscriber=? AND action='welcome'" (Only (19 :: Int)) `shouldReturn` True
+
+  it "onboarding activation uses real traffic and reserves each email once across workers" \tr -> do
+    let run :: ATBackgroundCtx a -> IO a
+        run = runTestBackground frozenTime tr.trATCtx
+        ago n = addUTCTime (-(86400 * n)) frozenTime
+        address = "member@example.test"
+        owner = Hosted.Subscriber 19 address "active" (ago 6)
+        next = Hosted.eligible frozenTime (ago 7) False owner []
+    pid <- createTestProject tr "activation"
+    dbExec tr "UPDATE projects.projects SET created_at=? WHERE id=?" (ago 6, pid)
+    run (traverse Hosted.claim [frozenTime, frozenTime, addUTCTime 901 frozenTime]) `shouldReturn` [True, False, True]
+    run (replicateM 2 $ Hosted.reserve 19 Hosted.Choose frozenTime) `shouldReturn` [True, False]
+    dbOne @_ @Bool tr "SELECT confirmed FROM projects.activation_deliveries WHERE subscriber=?" (Only (19 :: Int)) `shouldReturn` False
+    let current = run (Hosted.cohort frozenTime) >>= maybe (fail "Project absent from cohort") pure . find (\p -> p.pid == pid)
+    p <- current
+    let starting = p{Hosted.recipient = Just address}
+        installed = starting{Hosted.installed = True}
+        linked = installed{Hosted.linked = True}
+    map next [starting, installed, linked, linked{Hosted.prompt = Just frozenTime}, linked{Hosted.pending = True}, linked{Hosted.ready = Just frozenTime}, starting{Hosted.usage = True}]
+      `shouldBe` [Just Hosted.Start, Just Hosted.Choose, Just Hosted.Instrument, Nothing, Nothing, Just Hosted.Review, Nothing]
+    Hosted.eligible frozenTime (ago 7) False owner{Hosted.state = "cancelled"} [] starting `shouldBe` Nothing
+    Hosted.eligible frozenTime frozenTime True owner [] starting `shouldBe` Just Hosted.Start
+    Hosted.eligible frozenTime frozenTime True owner [("welcome", ago 2)] starting `shouldBe` Nothing
+    Hosted.eligible frozenTime (ago 7) False owner [("welcome", frozenTime)] starting `shouldBe` Nothing
+    apiKey <- createTestAPIKey tr pid "activation"
+    ingestTrace tr apiKey "GET /orders" (ago 1)
+    live <- current
+    Hosted.stage live `shouldBe` Hosted.Github
+    Hosted.stage live{Hosted.linked = True} `shouldBe` Hosted.Explore
+    let cfg = tr.trATCtx.config{Config.hostUrl = "https://app.monoscope.tech/", Config.environment = Config.Prod, Config.enableHostedActivation = True, Config.convertkitApiKey = ""}
+    Config.hostedKitKey cfg `shouldBe` Nothing
+    runTestBackground frozenTime tr.trATCtx{Config.config = cfg{Config.hostUrl = "https://self.example/"}} Hosted.refresh
+
   it "onboarding walks one project from profile to its first event, a plan and every activation milestone" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step s = call tr (Onboarding.onboardingGetH pid (Just s)) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d

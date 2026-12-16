@@ -304,14 +304,4 @@ ENV GIT_HASH=$GIT_HASH
 ENV GIT_COMMIT_DATE=$GIT_COMMIT_DATE
 COPY --from=server --chown=monoscope:monoscope /opt/monoscope /opt/monoscope
 
-FROM ${RUNTIME_IMAGE} AS activation-proto
-RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
-COPY proto/opentelemetry /proto/opentelemetry
-RUN mkdir /generated && protoc -I/proto --python_out=/generated /proto/opentelemetry/proto/*/v1/*.proto /proto/opentelemetry/proto/collector/logs/v1/logs_service.proto
-
 FROM server AS production
-USER 0
-RUN apt-get update && apt-get install -y --no-install-recommends python3-psycopg2 python3-protobuf && rm -rf /var/lib/apt/lists/*
-USER 1000:1000
-COPY --from=activation-proto /generated ./scripts/activation/
-COPY scripts/activation/activation.py scripts/activation/kit.py scripts/activation/messages.py scripts/activation/projects.sql ./scripts/activation/
