@@ -2212,7 +2212,7 @@ renderTableWithDataAndParams widget headers dataRows params = do
         _ -> Nothing
       sections = bool [(Nothing, toList dataRows)] [(Just (getRowValue 0 (head g)), toList g) | g <- NE.groupBy ((==) `on` getRowValue 0) (toList dataRows)] grouped
 
-  table_ [class_ "dashboard-table table table-sm w-full relative [&_:is(th,td):first-child]:pl-4 [&_:is(th,td):last-child]:pr-4 [&_td]:border-b [&_td]:border-strokeWeak/50 [&_tr:last-child_td]:border-b-0", id_ tableId, style_ minWidth] do
+  table_ [class_ $ bool "" "dashboard-table-stacks " (length visible > 2) <> "dashboard-table table table-sm w-full relative [&_:is(th,td):first-child]:pl-4 [&_:is(th,td):last-child]:pr-4 [&_td]:border-b [&_td]:border-strokeWeak/50 [&_tr:last-child_td]:border-b-0", id_ tableId, style_ minWidth] do
     colgroup_ $ forM_ colWidths $ col_ . foldMap (\w -> [style_ $ "width: " <> w]) . snd
     unless (widget.wType == WTTopList) $ sortableTableHead_ widget columns (param "table-sort")
     tbody_ [] $ forM_ sections \(section, rows) -> do
