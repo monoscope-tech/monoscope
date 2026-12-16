@@ -1435,19 +1435,20 @@ withCardFrame flexCol widget extraAction body = do
         body
 
 
--- | What a widget shows while a picker its query needs is empty: which ones, and a way to them.
--- Pickers change the URL and fire @update-query@ without re-rendering the page, so the panel asks
--- the widget endpoint again then and swaps in what it returns: the chart once all are set.
+-- | What a widget shows while a picker its query needs is empty: a dashed slot with a faint outline
+-- of the widget's shape, and a chip per missing picker that focuses it. Pickers change the URL and
+-- fire @update-query@ without re-rendering the page, so the panel asks the widget endpoint again
+-- then and swaps in what it returns: the chart once all are set.
 --
 -- >>> let says w t = T.isInfixOf t . toStrict . renderText . awaitingInput_ (def :: Widget){wType = w} . fromList
--- >>> says WTFunnel "Choose Step 1, Step 2 and Step 3 to draw this funnel" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
+-- >>> says WTFunnel "aria-label=\"Choose Step 3\"" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
 -- True
--- >>> says WTLogs "Choose Person to list these events" [("person", "Person")]
+-- >>> says WTLogs "to list these events" [("person", "Person")]
 -- True
 awaitingInput_ :: Widget -> NonEmpty (Text, Text) -> Html ()
-awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
+awaitingInput_ widget missing =
   div_
-    [ class_ "h-full flex items-center justify-center p-3"
+    [ class_ "h-full p-2"
     , data_ "widget-state" "awaiting-input"
     , hxGet_ $ widgetFetchUrl widget
     , hxTrigger_ "update-query from:window"
@@ -1456,16 +1457,29 @@ awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
     , hxSwap_ "outerHTML"
     , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
     ]
-    $ emptyState_
-      def{icon = Just "sliders", size = ESCompact, action = ESCustom pickFirst}
-      ("Choose " <> joinAnd (toList $ snd <$> missing) <> " to " <> outcome)
-      "It runs once they're set, from the pickers above."
+    $ div_ [class_ "relative h-full flex items-center-safe justify-center-safe overflow-hidden rounded-xl border border-dashed border-strokeWeak [container-type:size]"] do
+      ghost
+      p_ [class_ "relative flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 px-3 py-1 text-sm text-textWeak"] do
+        faSprite_ "sliders" "regular" "h-3.5 w-3.5 text-iconNeutral"
+        "Choose"
+        forM_ missing \(key, title) ->
+          button_
+            [ type_ "button"
+            , class_ "px-2 py-0.5 rounded-md border border-strokeBrand-weak bg-fillBrand-weak text-textBrand font-medium cursor-pointer hover:border-strokeBrand-strong"
+            , data_ "key" key
+            , Aria.label_ $ "Choose " <> title
+            , onclick_ "document.querySelector('.dash-variable:has([name=' + CSS.escape(this.dataset.key) + ']) .tagify__input')?.focus()"
+            ]
+            $ toHtml title
+        toHtml $ "to " <> outcome
   where
     bordered = maybeToMonoid widget.id <> "_bordered"
-    joinAnd = \case
-      [] -> ""
-      [x] -> x
-      xs -> T.intercalate ", " (fromMaybe [] $ viaNonEmpty init xs) <> " and " <> fromMaybe "" (viaNonEmpty last xs)
+    outline cls = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> cls, Aria.hidden_ "true"]
+    -- Static, not 'chartSkeleton_': nothing is loading yet.
+    ghost = case widget.wType of
+      WTStat -> pass
+      t | t `elem` [WTTable, WTTopList, WTLogs, WTList] -> outline "flex-col justify-end" $ forM_ @[] [70, 45, 85, 60, 35 :: Int] \w -> div_ [class_ "h-2 rounded-full bg-fillWeak", style_ $ "width:" <> show w <> "%"] ""
+      _ -> outline "items-end" $ forM_ @[] [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50 :: Int] \h -> div_ [class_ "flex-1 rounded-t-sm bg-fillWeak", style_ $ "height:" <> show h <> "%"] ""
     outcome = case widget.wType of
       WTFunnel -> "draw this funnel"
       WTRetention -> "draw this retention grid"
@@ -1475,10 +1489,6 @@ awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
       WTTopList -> "fill this list"
       WTLogs -> "list these events"
       _ -> "draw this chart"
-    pickFirst =
-      button_
-        [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", data_ "key" firstKey, onclick_ "document.querySelector('.dash-variable:has([name=' + CSS.escape(this.dataset.key) + ']) .tagify__input')?.focus()"]
-        $ toHtml ("Choose " <> firstTitle)
 
 
 -- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
