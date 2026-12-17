@@ -1,3 +1,5 @@
+{-# LANGUAGE OrPatterns #-}
+
 module Models.Projects.Projects (
   OnboardingStep (..),
   -- Users
@@ -597,7 +599,7 @@ data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int,
 
 planLimits :: Text -> PlanLimits
 planLimits plan = case parsePlan plan of
-  Paid -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
+  (Paid; OpenSource) -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
   Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, uptimeChecks = 20}
   Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, uptimeChecks = 20}
 
@@ -1843,9 +1845,11 @@ setMeterSubItemId pid kind sid =
 -- 'isFreeTier'/'isOnboarding' call sites (ingestion hot path, several Pages) can
 -- migrate onto 'Plan' incrementally. See docs/design-notes/billing-plan-types.md.
 --
--- >>> map parsePlan ["ONBOARDING", "onboarding", "Free", "FREE", "Startup"]
--- [Onboarding,Onboarding,Free,Free,Paid]
-data Plan = Onboarding | Free | Paid
+-- The self-hosted Open Source edition has paid limits but no billing provider: it is never billed.
+--
+-- >>> map parsePlan ["ONBOARDING", "onboarding", "Free", "FREE", "Startup", "Open Source"]
+-- [Onboarding,Onboarding,Free,Free,Paid,OpenSource]
+data Plan = Onboarding | Free | OpenSource | Paid
   deriving stock (Eq, Generic, Show)
   deriving anyclass (NFData)
 
@@ -1854,16 +1858,18 @@ parsePlan :: Text -> Plan
 parsePlan t
   | isOnboarding t = Onboarding
   | isFreeTier t = Free
+  | T.toLower t == "open source" = OpenSource
   | otherwise = Paid
 
 
--- | >>> map (isPaidPlan . parsePlan) ["Startup", "Free", "ONBOARDING"]
--- [True,False,False]
+-- | Paid limits and features, whether or not anyone is billed for them.
+--
+-- >>> map (isPaidPlan . parsePlan) ["Startup", "Free", "ONBOARDING", "Open Source"]
+-- [True,False,False,True]
 isPaidPlan :: Plan -> Bool
 isPaidPlan = \case
-  Paid -> True
-  Free -> False
-  Onboarding -> False
+  (Paid; OpenSource) -> True
+  (Free; Onboarding) -> False
 
 
 downgradeToFreeBySubId :: Text -> DowngradeReason -> PlanTransition

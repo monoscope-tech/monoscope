@@ -934,7 +934,7 @@ reportProjectUsage authCtx pid =
             Log.logInfo "Counting usage" ("project_id", pid.toText, "window_start", show wStart :: Text, "window_end", show nowU :: Text)
             (wStart,) <$> Telemetry.getUsageTotals pid wStart nowU
       -- The demo project carries a paid plan to show paid features, but nobody is billed for it.
-      case (Projects.isPaidPlan (Projects.parsePlan project.paymentPlan) && pid /= Projects.demoProjectId, nonEmptyT project.firstSubItemId) of
+      case (Projects.parsePlan project.paymentPlan == Projects.Paid && pid /= Projects.demoProjectId, nonEmptyT project.firstSubItemId) of
         -- Unbilled plans still record daily_usage: free-tier limits and the billing page read it.
         -- Floored at 00:00 UTC: a first run (or a long gap) would otherwise land weeks of usage
         -- in one window ending today and cap a project that is under today's limit.

@@ -935,6 +935,16 @@ spec = around withTestResources do
     runAt 3600
     sum . map (\(e, _, _) -> e) <$> dailyUsage tr pid `shouldReturn` 3
 
+  -- "Open Source" parsed as a paid plan, so with no subscription item every hourly run skipped
+  -- the project at attention and recorded no usage (prod dogfood project, ~25 a day).
+  it "the self-hosted Open Source edition records usage like Free and is never billed" \tr -> do
+    pid <- createTestProject tr "report-usage"
+    setBilling tr pid "Open Source" Nothing Nothing frozenTime
+    let noon = addUTCTime (12 * 3600) frozenTime
+    seedUsage tr pid (addUTCTime (-60) noon) 3 0 0
+    report tr pid noon `shouldReturn` []
+    map (\(e, _, _) -> e) <$> dailyUsage tr pid `shouldReturn` [3]
+
   it "Stripe metering bills a replay-only window and AI usage in micro-dollars, each on its own meter" \tr -> do
     let paid seed = do
           pid <- createTestProject tr "report-usage"
