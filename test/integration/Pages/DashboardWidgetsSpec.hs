@@ -155,17 +155,17 @@ allWidgetTypes :: [Widget.WidgetType]
 allWidgetTypes = [minBound .. maxBound]
 
 
-dashboardList :: TestResources -> Maybe Text -> IO Dashboards.DashboardsGet
-dashboardList tr copyWidget = call tr $ Dashboards.dashboardsGetH testPid Nothing (Just "true") Nothing copyWidget Nothing Nothing (Dashboards.DashboardFilters [])
+dashboardList :: TestResources -> Projects.ProjectId -> Maybe Text -> IO Dashboards.DashboardsGet
+dashboardList tr pid copyWidget = call tr $ Dashboards.dashboardsGetH pid Nothing (Just "true") Nothing copyWidget Nothing Nothing (Dashboards.DashboardFilters [])
 
 
 -- | Create a dashboard and hand back its id, deleting any other first: the test UUID
 -- interpreter restarts per request, so a second create would mint the same id.
-newDashboard :: TestResources -> Text -> Text -> IO DashboardModel.DashboardId
-newDashboard tr file title = do
-  let ids = dashboardList tr Nothing <&> \case Dashboards.DashboardsGetSlim d -> V.toList d.dashboards; Dashboards.DashboardsGet (PageCtx _ d) -> V.toList d.dashboards
-  ids >>= traverse_ \d -> testServant tr $ Dashboards.dashboardDeleteH testPid d.id
-  _ <- testServant tr $ Dashboards.dashboardsPostH testPid Dashboards.DashboardForm{Dashboards.title = title, Dashboards.file = file, Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
+newDashboard :: TestResources -> Projects.ProjectId -> Text -> Text -> IO DashboardModel.DashboardId
+newDashboard tr pid file title = do
+  let ids = dashboardList tr pid Nothing <&> \case Dashboards.DashboardsGetSlim d -> V.toList d.dashboards; Dashboards.DashboardsGet (PageCtx _ d) -> V.toList d.dashboards
+  ids >>= traverse_ \d -> testServant tr $ Dashboards.dashboardDeleteH pid d.id
+  _ <- testServant tr $ Dashboards.dashboardsPostH pid Dashboards.DashboardForm{Dashboards.title = title, Dashboards.file = file, Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
   ids >>= \case
     [d] -> pure d.id
     ds -> fail $ "expected one dashboard, got " <> show (length ds)
@@ -220,7 +220,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     foreignPid <- createTestProject tr "widget-post-boundary"
     assertNonMemberDenied tr foreignPid (Widget.widgetPostH foreignPid Nothing Nothing Nothing (def :: Widget.Widget))
   it "canvas: every widget type survives add, edit, move, resize, drop and reload" \tr -> do
-    dashId <- newDashboard tr "overview.yaml" "Widget Lifecycle"
+    dashId <- newDashboard tr testPid "overview.yaml" "Widget Lifecycle"
     (_, PageCtx bw page) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
     V.null bw.serviceOptions `shouldBe` True
     -- Every drag persists through this form; htmx swallows a transport error and a throw out of
@@ -259,12 +259,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
 
   -- The editor adopts the saved widget from the PUT body; an empty body left it off the grid.
   it "dashboardWidgetPut_returnsWidgetMarkup" \tr -> do
-    dashId <- newDashboard tr "overview.yaml" "Widget Body"
+    dashId <- newDashboard tr testPid "overview.yaml" "Widget Body"
     body <- renderT . Done . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid dashId Nothing Nothing (widgetOf Widget.WTStat "Body Check"))
     ("data-widget=" `T.isInfixOf` body, "Body Check" `T.isInfixOf` body) `shouldBe` (True, True)
 
   it "tabs and groups: every write lands on the canvas it addresses; the list counts them" \tr -> do
-    dashId <- newDashboard tr "overview.yaml" "Tabbed"
+    dashId <- newDashboard tr testPid "overview.yaml" "Tabbed"
     let yaml = void . testServant tr . Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm
         -- The base runner mints real UUIDs, so separate writes get distinct widget ids.
         write :: ATAuthCtx a -> IO ()
@@ -303,9 +303,9 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     map (.title) . foldMap (fold . (.children)) <$> storedWidgets tr dashId `shouldReturn` [Just "Renamed Inner"]
 
     -- The list counted only root widgets, so a tabbed template (root `widgets: []`) showed 0.
-    _ <- newDashboard tr "_overview.yaml" "Tabbed Count"
-    list <- dashboardList tr Nothing
-    picker <- dashboardList tr (Just "metric-widget")
+    _ <- newDashboard tr testPid "_overview.yaml" "Tabbed Count"
+    list <- dashboardList tr testPid Nothing
+    picker <- dashboardList tr testPid (Just "metric-widget")
     case list of
       Dashboards.DashboardsGetSlim d -> length (filter ((/= Widget.WTGroup) . (.wType)) $ foldMap DashboardModel.allWidgets $ V.toList d.dashboards >>= maybeToList . loadDashboardFromVM d.dashTemplates) `shouldSatisfy` (> 20)
       Dashboards.DashboardsGet _ -> expectationFailure "embedded list rendered a full page"
@@ -314,7 +314,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     goldenHtml "dashboard-list" do toHtml list; toHtml picker
 
   it "add-to-dashboard picker: a searchable list that copies from the source; a new dashboard starts with the picked widget" \tr -> do
-    dashId <- newDashboard tr "" "Picker Source"
+    dashId <- newDashboard tr testPid "" "Picker Source"
     addWidgets tr dashId [(widgetOf Widget.WTStat "Source Stat"){Widget.id = Just "src-stat"}]
     picker <- renderT <$> call tr (Dashboards.dashboardsGetH testPid Nothing (Just "true") Nothing (Just "src-stat") (Just dashId) Nothing (Dashboards.DashboardFilters []))
     picker `shouldContainAll` ["id=\"dashboard-picker\"", "hx-live:hidden", "This dashboard", "1 widget", "/widgets/src-stat/duplicate?source_dashboard_id=" <> dashId.toText]
@@ -324,12 +324,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     void $ testServant tr $ Dashboards.dashboardDeleteH testPid dashId
     let chart = widgetOf Widget.WTTimeseries "From Explorer"
     void $ testServant tr $ Dashboards.dashboardsPostH testPid Dashboards.DashboardForm{Dashboards.title = "Fresh", Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Just "visualization-widget", Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Just (decodeUtf8 $ AE.encode chart)}
-    fresh <- dashboardList tr Nothing <&> \case Dashboards.DashboardsGetSlim d -> V.toList d.dashboards; Dashboards.DashboardsGet (PageCtx _ d) -> V.toList d.dashboards
+    fresh <- dashboardList tr testPid Nothing <&> \case Dashboards.DashboardsGetSlim d -> V.toList d.dashboards; Dashboards.DashboardsGet (PageCtx _ d) -> V.toList d.dashboards
     map (.title) fresh `shouldBe` ["Fresh"]
     map (.title) . concat <$> traverse (storedWidgets tr . (.id)) fresh `shouldReturn` [Just "From Explorer"]
     -- A widget that will not decode is refused before anything is written, not dropped from a new, empty dashboard.
     void $ testServant tr $ Dashboards.dashboardsPostH testPid Dashboards.DashboardForm{Dashboards.title = "Broken", Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Just "{not json"}
-    (dashboardList tr Nothing <&> \case Dashboards.DashboardsGetSlim d -> map (.title) (V.toList d.dashboards); Dashboards.DashboardsGet (PageCtx _ d) -> map (.title) (V.toList d.dashboards)) `shouldReturn` ["Fresh"]
+    (dashboardList tr testPid Nothing <&> \case Dashboards.DashboardsGetSlim d -> map (.title) (V.toList d.dashboards); Dashboards.DashboardsGet (PageCtx _ d) -> map (.title) (V.toList d.dashboards)) `shouldReturn` ["Fresh"]
 
   it "rendering: every widget type is a canvas grid item; tables, fetch URLs, PNGs and wire tags hold" \tr -> do
     -- The canvas serializer (widgets.ts buildWidgetOrder) selects `.grid-stack-item`, keys on
@@ -505,7 +505,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       LBS.take 8 (Servant.getResponse response) `shouldBe` "\137PNG\r\n\26\n"
 
   it "saved views: save, scope by tab, override, concurrent writes, reject bad names and other projects" \tr -> do
-    did <- newDashboard tr "rum.yaml" "Shared views"
+    did <- newDashboard tr testPid "rum.yaml" "Shared views"
     other <- createTestProject tr "Other saved views"
     let form = either (fail . toString) pure . urlDecodeAsForm @Dashboards.DashboardViewForm
         views = fmap (V.toList . (.savedViews) . fst) . runAuthHandler tr $ Dashboards.getDashAndVM testPid did Nothing
@@ -553,7 +553,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     [Map.lookup "service" v.variables | v <- updated, v.name == "View 1"] `shouldSatisfy` (`elem` ([[Just "worker"], [Just "billing"]] :: [[Maybe Text]]))
 
     -- Service Overview scopes its filters per tab; clearing them is an action, not a saved view.
-    ovId <- newDashboard tr "_overview.yaml" "Overview views"
+    ovId <- newDashboard tr testPid "_overview.yaml" "Overview views"
     ovBars <- forM ([("overview", []), ("service", ["service"]), ("logs", ["service"]), ("databases", ["database"]), ("infra", [])] :: [(Text, [Text])]) \(slug, keys) -> do
       tab <- getTab tr ovId slug Nothing [("var-service", Just "api"), ("var-database", Just "postgresql")]
       let Dashboards.DashboardGet _ _ ov _ _ = tabDashboard tab
@@ -569,7 +569,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
 
   it "migrations repair legacy warning thresholds and move RUM segments into saved views" \tr -> do
     let migrate file = withResource tr.trPool \conn -> void . PG.execute_ conn . Query =<< readFileBS file
-    dashId <- newDashboard tr "" "Legacy warning thresholds"
+    dashId <- newDashboard tr testPid "" "Legacy warning thresholds"
     let legacy = "{\"widgets\":[{\"type\":\"stat\",\"arning_threshold\":7,\"query\":\"arning_threshold\"},{\"type\":\"group\",\"children\":[{\"type\":\"stat\",\"warning_threshold\":9,\"arning_threshold\":4},{\"type\":\"stat\",\"arning_threshold\":null}]}],\"tabs\":[{\"name\":\"Nested\",\"widgets\":[{\"type\":\"stat\",\"arning_threshold\":3}]}]}" :: Text
         expected = "{\"widgets\":[{\"type\":\"stat\",\"warning_threshold\":7,\"query\":\"arning_threshold\"},{\"type\":\"group\",\"children\":[{\"type\":\"stat\",\"warning_threshold\":9},{\"type\":\"stat\",\"warning_threshold\":null}]}],\"tabs\":[{\"name\":\"Nested\",\"widgets\":[{\"type\":\"stat\",\"warning_threshold\":3}]}]}"
     dbExec tr "UPDATE projects.dashboards SET schema = ?::jsonb WHERE id = ?" (legacy, dashId)
@@ -581,7 +581,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       AE.eitherDecode @DashboardModel.Dashboard (AE.encode actual) `shouldSatisfy` isRight
 
     -- Saved dashboards kept the template's icon names the sprite never had; nested ones too.
-    iconDash <- newDashboard tr "" "Legacy icon names"
+    iconDash <- newDashboard tr testPid "" "Legacy icon names"
     dbExec tr "UPDATE projects.dashboards SET schema = ?::jsonb WHERE id = ?" ("{\"widgets\":[{\"type\":\"stat\",\"icon\":\"smile\",\"query\":\"icon: smile\"},{\"type\":\"group\",\"children\":[{\"type\":\"stat\",\"icon\":\"cpu\"},{\"type\":\"stat\",\"icon\":\"layers\"}]}]}" :: Text, iconDash)
     replicateM_ 2 $ migrate "static/migrations/0265_dashboard_icon_names.sql"
     -- The query text mentioning `icon: smile` is a string's content, and stays as written.
@@ -599,7 +599,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (rows :: [(Projects.ProjectId, Text, AE.Value)]) `shouldMatchList` [(testPid, "Safari", AE.object ["browser" AE..= ("Safari" :: Text), "errors" AE..= ("true" :: Text)]), (pid, "Safari", AE.object ["browser" AE..= ("Safari" :: Text), "errors" AE..= ("false" :: Text)])]
 
   it "widget editor: starts on a chart and edits thresholds and monitors in place" \tr -> do
-    dashId <- newDashboard tr "overview.yaml" "Widget Display Thresholds"
+    dashId <- newDashboard tr testPid "overview.yaml" "Widget Display Thresholds"
     newEditor <- call tr $ Dashboards.dashboardWidgetNewGetH testPid dashId Nothing Nothing Nothing
     addWidgets tr dashId [(widgetOf Widget.WTTimeseries "Thresholded"){Widget.alertThreshold = Just 10, Widget.warningThreshold = Just 7, Widget.unit = Just "requests/s"}, widgetOf Widget.WTTable "Rows", (widgetOf Widget.WTTimeseries "SQL Chart"){Widget.query = Nothing, Widget.sql = Just "SELECT 1"}]
     stored <- storedWidgets tr dashId
@@ -830,7 +830,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     traverse (httpStatus tr . widgetGet) [signed, signed{Widget.defaultSort = Widget.mkSqlOrder "(SELECT 1)"}, signed{Widget.dbSource = Just Hasql.SqlTimefusion}] `shouldReturn` [200, 403, 403]
     setRole tr testPid ProjectMembers.PAdmin
 
-    dashId <- newDashboard tr "overview.yaml" "Widget authority"
+    dashId <- newDashboard tr testPid "overview.yaml" "Widget authority"
     Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
     let asGuest = tr{trSessAndHeader = guest}
         yaml = Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm
@@ -870,7 +870,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
   -- SQL signed. copySql_storedDashboardId_staysData: a child's stored dashboard id was spliced into
   -- the Copy SQL script.
   it "chart SQL stays scoped: literal table names, read-only Postgres, unsigned placeholders, remote files, stored ids" \tr -> do
-    dashId <- newDashboard tr "" "Scoped SQL"
+    dashId <- newDashboard tr testPid "" "Scoped SQL"
     Right guest <- runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
     let remote = Just "http://127.0.0.1:1/dashboard.yaml"
     sequence [httpStatus tr{trSessAndHeader = guest} (Dashboards.dashboardGetH testPid dashId remote Nothing Nothing Nothing Nothing []), httpStatus tr{trSessAndHeader = guest} (Dashboards.dashboardTabGetH testPid dashId "main" remote Nothing Nothing Nothing Nothing [])] `shouldReturn` [403, 403]
@@ -1050,8 +1050,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- project's TimeFusion containers outlive a run (e2e seeds e2e-duplicate-container there), which
     -- failed this table on a second local sign-off.
     tablePid <- createTestProject tr' "Container table API"
-    void $ testServant tr' $ Dashboards.dashboardsPostH tablePid Dashboards.DashboardForm{Dashboards.title = "Container table API", Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
-    dashId <- UUIDId <$> dbOne @_ @UUID.UUID tr' [sql|SELECT id FROM projects.dashboards WHERE project_id = ?|] (Only tablePid)
+    dashId <- newDashboard tr' tablePid "" "Container table API"
     void $ toBaseServantResponse tr' $ Api.apiDashboardWidgetUpsert tablePid dashId containers{Widget.id = Just "containers", Widget.dbSource = Just Hasql.SqlTimefusion}
     tableKey <- createTestAPIKey tr' tablePid "container-table"
     for_
@@ -1106,7 +1105,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     template <- decodeUtf8 <$> readFileBS "static/public/dashboards/endpoint-stats.yaml"
     (T.isInfixOf "{{const-endpointFilter}}" template, T.isInfixOf "kind" template) `shouldBe` (True, False)
 
-    dashId <- newDashboard tr "endpoint-stats.yaml" "Endpoint Analytics"
+    dashId <- newDashboard tr testPid "endpoint-stats.yaml" "Endpoint Analytics"
     let endpoint :: Bool -> Text -> Text -> Text -> Text -> Endpoints.Endpoint
         endpoint outgoing host method hash path = (def :: Endpoints.Endpoint){Endpoints.projectId = testPid, Endpoints.host = host, Endpoints.method = method, Endpoints.urlPath = path, Endpoints.hash = hash, Endpoints.outgoing = outgoing}
         routelift = endpoint True "integrations.routelift.com" "POST"
@@ -1181,7 +1180,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (md.error, V.toList (V.take 2 <$> md.dataText)) `shouldBe` (Nothing, [V.fromList ["Deadlock found when trying to get lock; try restarting transaction", "update orders set x = ?"]])
 
     -- Sidebar navigation targets #main-content, so it must get the full page, not a tab fragment.
-    rumId <- newDashboard tr "rum.yaml" "RUM sidebar navigation"
+    rumId <- newDashboard tr testPid "rum.yaml" "RUM sidebar navigation"
     call tr (Dashboards.dashboardTabGetH testPid rumId "overview" Nothing Nothing Nothing (Just "24H") (Just "div#main-content") []) >>= \case
       NavigationFull _ -> pass
       NavigationPartial _ _ -> expectationFailure "sidebar navigation returned a tab fragment, blanking the page"
@@ -1381,12 +1380,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
   -- Regression 2026-11-14: the assistant added "Top 10 endpoints" twice through the API; with no ids
   -- both fell back to the same title slug, one DOM id and one edit key, so the second never loaded.
   it "widgets saved without an id get distinct ids, even when their titles slug alike" \tr -> do
-    dashId <- newDashboard tr "" "Same titles"
+    dashId <- newDashboard tr testPid "" "Same titles"
     for_ ["Errors", "errors", "Errors"] \title -> void $ toBaseServantResponse tr $ Api.apiDashboardWidgetUpsert testPid dashId (widgetOf Widget.WTTimeseries title)
     map (.id) <$> storedWidgets tr dashId `shouldReturn` [Just "errors", Just "errors-2", Just "errors-3"]
 
   it "dashboard switcher and sidebar flyout: list the project's dashboards, Overview then starred first and marked, linking each" \tr -> do
-    alpha <- newDashboard tr "" "Alpha"
+    alpha <- newDashboard tr testPid "" "Alpha"
     _ <- testServant tr $ Dashboards.dashboardsPostH testPid Dashboards.DashboardForm{Dashboards.title = "Beta", Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
     _ <- runAuthHandler tr $ Dashboards.entrypointRedirectGetH DashboardModel.overviewTemplate testPid []
     -- An unstarred Overview still leads a starred Beta.
@@ -1407,7 +1406,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     renderT <$> call tr (BodyWrapper.navSearchGetH testPid (Just "dashboards") (Just "zz-none")) >>= (`shouldSatisfy` T.isInfixOf "No matching dashboards")
     renderT <$> call tr (BodyWrapper.navSearchGetH testPid (Just "issues") (Just "zz-none")) >>= (`shouldSatisfy` T.isInfixOf "No matching issues")
     -- The page's title opens it on demand; the tab strip, not a breadcrumb suffix, names the tab.
-    overview <- newDashboard tr "_overview.yaml" "Overview"
+    overview <- newDashboard tr testPid "_overview.yaml" "Overview"
     page <- renderT <$> getTab tr overview "service" Nothing []
     page `shouldContainAll` ["popovertarget=\"page-title-switcher\"", "/dashboards/" <> overview.toText <> "/switcher", "id=\"dashboards-modal\"", "id=\"projectsContainer\""]
     page `shouldNotSatisfy` T.isInfixOf "pageTitleSuffixText"
@@ -1492,7 +1491,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       >>= (`shouldMatchList` ([("Real User Monitoring", False, True), ("Real User Monitoring (Customized)", True, False)] :: [(Text, Bool, Bool)]))
     -- Creating from a built-in template in the gallery makes the same editable copy
     -- (last: newDashboard clears the project's dashboards).
-    galleryId <- newDashboard tr "endpoint-stats.yaml" "My endpoints"
+    galleryId <- newDashboard tr testPid "endpoint-stats.yaml" "My endpoints"
     (galleryVm, gallery) <- runAuthHandler tr $ Dashboards.getDashAndVM testPid galleryId Nothing
     (galleryVm.baseTemplate, gallery.file, gallery.readOnly) `shouldBe` (Nothing, Just "endpoint-stats.yaml", Nothing)
 
