@@ -956,8 +956,9 @@ fixedUTCTime = UTCTime (fromGregorian 2020 1 1) (secondsToDiffTime 0)
 
 -- | How many points a chart wants across its x-axis. Line charts carry roughly
 -- twice what a bar chart can render legibly before the bars turn into a smear —
--- the same split Datadog applies to its line vs bar defaults.
-data BinDensity = BarDensity | LineDensity
+-- the same split Datadog applies to its line vs bar defaults. A stat tile's sparkline is a
+-- trend, not a reading: ~60 points, or its few pixels draw per-bucket noise.
+data BinDensity = BarDensity | LineDensity | SparkDensity
   deriving stock (Eq, Generic, Show)
   deriving anyclass (Default) -- first constructor = BarDensity
 
@@ -965,11 +966,12 @@ data BinDensity = BarDensity | LineDensity
 -- | @"line"@ is the ECharts chart type the frontend already sends; everything
 -- else (bar, stat, distribution…) reads at bar density.
 --
--- >>> (binDensityFor (Just "line"), binDensityFor (Just "bar"), binDensityFor Nothing)
--- (LineDensity,BarDensity,BarDensity)
+-- >>> (binDensityFor (Just "line"), binDensityFor (Just "spark"), binDensityFor (Just "bar"), binDensityFor Nothing)
+-- (LineDensity,SparkDensity,BarDensity,BarDensity)
 binDensityFor :: Maybe Text -> BinDensity
 binDensityFor = \case
   Just "line" -> LineDensity
+  Just "spark" -> SparkDensity
   _ -> BarDensity
 
 
@@ -980,7 +982,7 @@ instance FromHttpApiData BinDensity where
 
 
 instance ToHttpApiData BinDensity where
-  toQueryParam = \case BarDensity -> "bar"; LineDensity -> "line"
+  toQueryParam = \case BarDensity -> "bar"; LineDensity -> "line"; SparkDensity -> "spark"
 
 
 -- | Nice bucket widths, as @time_bucket@-ready PostgreSQL intervals.
@@ -1039,7 +1041,7 @@ calculateAutoBinWidth density (startM, endM) currentTime =
     -- Missing bounds default to the 14-day window the UI defaults to, ending now.
     startTime = fromMaybe (addUTCTime (-(14 * 24 * 60 * 60)) currentTime) startM
     seconds = realToFrac (diffUTCTime (fromMaybe currentTime endM) startTime) :: Double
-    ideal = max 1 $ seconds / case density of BarDensity -> 150; LineDensity -> 300
+    ideal = max 1 $ seconds / case density of BarDensity -> 150; LineDensity -> 300; SparkDensity -> 60
 
 
 -- | The bucket a @bin_auto@ resolves to: the density-targeted width for the range.

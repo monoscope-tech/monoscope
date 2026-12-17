@@ -102,6 +102,9 @@ tabs:
           - type: stat
             title: P75 page load
             icon: gauge
+            description: "Graded on the Largest Contentful Paint bands: good under 2.5s, poor from 4s."
+            warning_threshold: 2500
+            alert_threshold: 4000
             query: *app
             sql: |
               SELECT (approx_percentile(0.75, percentile_agg(duration)) / 1000000)::float FROM otel_logs_and_spans WHERE {{query_ast_filters}} AND {{pageview_filter}} AND duration IS NOT NULL

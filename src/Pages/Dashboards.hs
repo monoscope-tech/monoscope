@@ -145,7 +145,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -860,7 +860,7 @@ widgetMetrics :: WidgetData es => Projects.ProjectId -> (Maybe Text, Maybe Text,
 widgetMetrics pid pageRange allParams widget =
   -- Bin at the density the widget renders at, so a server-prefilled chart and the
   -- browser's later /chart_data refetch agree on bucket width (and on cache key).
-  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ binDensityFor $ Just $ Widget.mapWidgetTypeToChartType widget.wType) allParams
+  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ Widget.widgetBinDensity widget.wType) allParams
   where
     (sinceStr, fromDStr, toDStr) = ownWindow widget pageRange
     (shapedQuery, dataType) = Widget.chartQuery widget

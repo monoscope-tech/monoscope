@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
+module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetBinDensity, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception.Safe qualified as Safe
@@ -46,10 +46,10 @@ import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import NeatInterpolation
 import Pages.Charts.Charts qualified as Charts
-import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_, toneCls, toneDot_)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.DeriveUtils (JsonValueSchema (..), SnakeSchema (..), UUIDId (..), WrappedEnumSC (..))
-import Pkg.Parser (ResultShape (..), ToQueryText (..), analysisShapes, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
+import Pkg.Parser (BinDensity (..), ResultShape (..), ToQueryText (..), analysisShapes, binDensityFor, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
 import Relude
@@ -60,7 +60,7 @@ import Text.Printf (printf)
 import Text.Slugify (slugify)
 import Utils
 import Web.FormUrlEncoded (FromForm)
-import Web.HttpApiData (FromHttpApiData (..))
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import Web.Links
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 
@@ -1671,11 +1671,18 @@ renderTable widget = do
 --
 -- >>> "Value\">—</strong>" `T.isInfixOf` toStrict (renderText $ renderStatContent (def :: Widget){eager = Just True} Nothing)
 -- True
+--
+-- A plain stat with thresholds grades its value (higher is worse), in words as well as colour:
+--
+-- >>> let grade v = statGrade (def :: Widget){wType = WTStat, warningThreshold = Just 2500, alertThreshold = Just 4000, dataset = Just (def :: WidgetDataset){value = Just v}}
+-- >>> map (fmap snd . grade) [800, 3000, 4000]
+-- [Just "Good",Just "Needs improvement",Just "Poor"]
 renderStatContent :: Widget -> Maybe Text -> Html ()
 renderStatContent widget valueM = do
   let chartId = maybeToMonoid widget.id
       statContentId = chartId <> "_stat"
       hasData = or widget.eager || isJust (widget.dataset >>= (.value))
+      (_, _, gradeTxt, _) = maybe ("", "", "text-textStrong", "") (toneCls . fst) (statGrade widget)
   div_
     [ id_ statContentId
     , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
@@ -1688,18 +1695,35 @@ renderStatContent widget valueM = do
     , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
     ]
     $ div_ [class_ "flex flex-col gap-1"] do
-      strong_ [class_ "text-textStrong text-lg font-semibold tabular-nums", id_ $ chartId <> "Value"]
-        $ if hasData then toHtml (fromMaybe "—" valueM) else span_ [class_ "skeleton-shimmer inline-block h-[0.9em] w-[4em] rounded-md align-middle", role_ "status", Aria.label_ "Loading"] ""
+      div_ [class_ "flex flex-wrap items-baseline gap-x-2"] do
+        strong_ [class_ $ "text-lg font-semibold tabular-nums " <> gradeTxt, id_ $ chartId <> "Value"]
+          $ if hasData then toHtml (fromMaybe "—" valueM) else span_ [class_ "skeleton-shimmer inline-block h-[0.9em] w-[4em] rounded-md align-middle", role_ "status", Aria.label_ "Loading"] ""
+        whenJust (statGrade widget) $ span_ [class_ "text-xs text-textWeak"] . uncurry toneDot_
       div_ [class_ "stat-label inline-flex gap-1 items-center text-xs"] do
         whenJust widget.icon \icon -> Utils.faSprite_ icon "regular" "stat-icon w-4 h-4 text-iconBrand"
         toHtml $ maybeToMonoid widget.title
         descIcon_ widget.description " text-iconNeutral"
 
 
+-- | A plain stat's value against its thresholds. A sparkline stat's headline is filled client-side,
+-- so only a 'WTStat' (server-rendered) is graded.
+statGrade :: Widget -> Maybe (BadgeColor, Text)
+statGrade w = do
+  guard $ w.wType == WTStat && (isJust w.alertThreshold || isJust w.warningThreshold)
+  v <- w.dataset >>= (.value)
+  pure
+    if
+      | any (v >=) w.alertThreshold -> (ErrorBadge, "Poor")
+      | any (v >=) w.warningThreshold -> (WarningBadge, "Needs improvement")
+      | otherwise -> (SuccessBadge, "Good")
+
+
 renderChart :: Html () -> Widget -> Html ()
 renderChart actions widget = do
   -- A heatmap's unit labels its buckets; its cells, and so its headline, are counts.
   let unit = bool (fromMaybe "" widget.unit) "" (widget.wType == WTHeatmap)
+      -- The headline drops a unit its title already names: "146" over "Sessions", not "146 sessions".
+      headUnit = bool unit "" ((viaNonEmpty last . words . T.toLower =<< widget.title) == Just (T.toLower unit))
       -- Summing latencies or percentages ("5.3s" of p99s) means nothing; unless asked, those headline their peak.
       summarize = fromMaybe (bool SBSum SBMax (isJust (unitNanos unit) || unit == "%")) widget.summarizeBy
       summed = summarize == SBSum
@@ -1707,7 +1731,7 @@ renderChart actions widget = do
       chartId = maybeToMonoid widget.id
       isTimeseriesStat = widget.wType == WTTimeseriesStat
       -- A plain stat's value is its query's one result, not a sum over bins: always shown.
-      fallback = guard (widget.wType == WTStat || summed) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value unit
+      fallback = guard (widget.wType == WTStat || summed) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value headUnit
       valueM =
         ( do
             guard isTimeseriesStat
@@ -1715,7 +1739,7 @@ renderChart actions widget = do
             stats <- dataset.stats
             value <- statScalar summarize dataset.from dataset.to stats
             let prefix = summarizeByPrefix summarize
-            pure $ prefix <> memptyIfFalse (not $ T.null prefix) " " <> formatStatValue widget.decimals value unit
+            pure $ prefix <> memptyIfFalse (not $ T.null prefix) " " <> formatStatValue widget.decimals value headUnit
         )
           <|> fallback
       chartConfig =
@@ -1723,6 +1747,7 @@ renderChart actions widget = do
           [ "chartId" AE..= chartId
           , "echartOpt" AE..= encodeText (widgetToECharts widget)
           , "chartType" AE..= mapWidgetTypeToChartType widget.wType
+          , "binDensity" AE..= toQueryParam (widgetBinDensity widget.wType)
           , "widgetType" AE..= widget.wType
           , "query" AE..= fst (chartQuery widget)
           , "querySQL" AE..= maybeToMonoid widget.sql
@@ -1737,6 +1762,7 @@ renderChart actions widget = do
           , "summarizeByPrefix" AE..= summarizeByPrefix summarize
           , "legendPosition" AE..= fromMaybe "bottom" widget.legendPosition
           , "unit" AE..= unit
+          , "headlineUnit" AE..= headUnit
           , "decimals" AE..= widget.decimals
           , "alertThreshold" AE..= widget.alertThreshold
           , "seriesIntent" AE..= widget.seriesIntent
@@ -2134,6 +2160,16 @@ createSeries widgetType colIdx name =
 -- "graph"
 -- >>> mapWidgetTypeToChartType WTGeomap
 -- "map"
+-- | How finely a widget's @bin_auto@ buckets its range: a stat's sparkline wants a trend, every
+-- other chart the density of how it draws.
+--
+-- >>> map widgetBinDensity [WTTimeseriesStat, WTTimeseriesLine, WTTimeseries]
+-- [SparkDensity,LineDensity,BarDensity]
+widgetBinDensity :: WidgetType -> BinDensity
+widgetBinDensity WTTimeseriesStat = SparkDensity
+widgetBinDensity t = binDensityFor $ Just $ mapWidgetTypeToChartType t
+
+
 mapWidgetTypeToChartType :: WidgetType -> Text
 mapWidgetTypeToChartType WTTimeseriesLine = "line"
 mapWidgetTypeToChartType WTTimeseriesStat = "line"
@@ -2201,7 +2237,9 @@ renderTableWithDataAndParams widget headers dataRows params = do
       texts = sortOn (Down . widestOf) $ filter (not . alignsRight) visible
       flexFields = map (.field) $ case filter ((> 40) . widestOf) texts of [] -> take 1 texts; long -> long
       chPad n v = "calc(" <> show n <> "ch + var(" <> v <> "))"
-      colWidths = [(c, c.width <|> (chPad (widestOf c) (bool "--col-pad" "--bar-pad" (Just c.field == barField)) <$ guard (c.field `notElem` flexFields))) | c <- visible]
+      -- A top list is its ranking: the bar takes a fixed share rather than its number's width.
+      colWidths = [(c, c.width <|> ("45%" <$ guard (widget.wType == WTTopList && isBar c)) <|> (chPad (widestOf c) (bool "--col-pad" "--bar-pad" (isBar c)) <$ guard (c.field `notElem` flexFields))) | c <- visible]
+      isBar c = Just c.field == barField
       -- Narrower than every fixed column plus ~12ch per text column, the table scrolls rather
       -- than crush its labels to a letter per line.
       minWidth = "--table-min: calc(" <> T.intercalate " + " [fromMaybe (chPad (min 12 $ widestOf c) "--col-pad") w | (c, w) <- colWidths] <> ")"
