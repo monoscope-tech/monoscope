@@ -795,15 +795,6 @@ runWorkspaceTest respond respondRegression respondPrune respondMaintenance = int
   RunRegression options requestFile -> pure $ respondRegression options requestFile
 
 
--- | Runs a host step within its budget; a failure names the step and its cause.
-bounded :: Text -> Int -> IO a -> IO (Either Text a)
-bounded step seconds act =
-  tryAny (Timeout.timeout (seconds * 1000000) act) <&> \case
-    Right (Just a) -> Right a
-    Right Nothing -> Left $ step <> " timed out after " <> show seconds <> "s"
-    Left e -> Left $ step <> " failed: " <> toText (displayException e)
-
-
 runWorkspaceReal :: IOE :> es => Eff (Workspace ': es) a -> Eff es a
 runWorkspaceReal = interpret $ \env -> \case
   MaintainWorkspaces config -> liftIO $ bounded "Workspace maintenance" 420 $ maintain =<< decode @MaintenanceOptions =<< readBounded config 65536
@@ -829,7 +820,7 @@ runWorkspaceReal = interpret $ \env -> \case
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ leaseWorkspace options request (tryAny . unlift . action)
     case outcome of
-      Left failure -> pure $ Left $ "Workspace preparation or integrity verification failed: " <> toText (displayException failure)
+      Left failure -> pure $ Left $ failed "Workspace preparation or integrity verification" failure
       Right result -> Right <$> either throwIO pure result
   RunRegression options requestFile -> liftIO do
     outcome <- tryAny $ Timeout.timeout (420 * 1000000) do
@@ -839,6 +830,16 @@ runWorkspaceReal = interpret $ \env -> \case
       Right (Just result) -> Right result
       Left failure -> Left $ fromMaybe RegressionUnavailable $ fromException failure
       _ -> Left RegressionUnavailable
+  where
+    -- A host step within its budget; a failure names the step and its cause.
+    bounded :: Text -> Int -> IO a -> IO (Either Text a)
+    bounded step seconds act =
+      tryAny (Timeout.timeout (seconds * 1000000) act) <&> \case
+        Right (Just a) -> Right a
+        Right Nothing -> Left $ step <> " timed out after " <> show seconds <> "s"
+        Left e -> Left $ failed step e
+    failed :: Text -> SomeException -> Text
+    failed step e = step <> " failed: " <> toText (displayException e)
 
 
 maintain :: MaintenanceOptions -> IO MaintenanceReport
