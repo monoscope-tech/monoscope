@@ -524,7 +524,7 @@ selectLogTable pid typedAST queryText cursorM dateRange projectedColsByUser sour
         $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
     let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)
         paged = case result of
-          Left e -> Left $ show e
+          Left e -> Left $ Hasql.failureMessage e
           Right logItemsV
             | queryComponents.hasCountOver ->
                 let count = fromMaybe 0 do

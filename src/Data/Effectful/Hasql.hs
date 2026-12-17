@@ -9,6 +9,7 @@ module Data.Effectful.Hasql (
   isTransientHasqlError,
   isTransientException,
   isQueryCanceledException,
+  failureMessage,
   isStatementRefusal,
   transientBackoffMicros,
   retryTransientLoop,
@@ -279,13 +280,31 @@ isQueryCanceledException :: SomeException -> Bool
 isQueryCanceledException = maybe False ((== Just "57014") . serverErrorCode . Ann.exception) . fromException @(Ann.AnnotatedException HasqlException)
 
 
--- | SQLSTATE of a failed statement, if the error carries one — the nested walk
+-- | The server's refusal of a failed statement, if the error carries one — the nested walk
 -- shared by the by-code predicates below (Nothing for connection/acquisition faults).
-serverErrorCode :: HasqlException -> Maybe Text
-serverErrorCode (HasqlException ue) = case ue of
-  SessionUsageError (StatementSessionError _ _ _ _ _ (ServerStatementError (ServerError code _ _ _ _))) -> Just code
-  SessionUsageError (ScriptSessionError _ (ServerError code _ _ _ _)) -> Just code
+serverError :: HasqlException -> Maybe ServerError
+serverError (HasqlException ue) = case ue of
+  SessionUsageError (StatementSessionError _ _ _ _ _ (ServerStatementError err)) -> Just err
+  SessionUsageError (ScriptSessionError _ err) -> Just err
   _ -> Nothing
+
+
+serverErrorCode :: HasqlException -> Maybe Text
+serverErrorCode = fmap (\(ServerError code _ _ _ _) -> code) . serverError
+
+
+-- | Why a read failed, in words a caller can act on: the server's message, else the exception
+-- without its annotations, whose display opens with "! AnnotatedException !".
+--
+-- >>> let refused = HasqlException (SessionUsageError (ScriptSessionError "select 1" (ServerError "57014" "canceling statement\ndue to statement timeout" Nothing Nothing Nothing)))
+-- >>> failureMessage (toException (Ann.AnnotatedException [] refused))
+-- "canceling statement due to statement timeout"
+-- >>> failureMessage (toException (Ann.AnnotatedException [] (ErrorCall "boom")))
+-- "boom"
+failureMessage :: SomeException -> Text
+failureMessage e = maybe (toText $ displayException inner) (\(ServerError _ msg _ _ _) -> unwords (words msg)) (serverError =<< fromException inner)
+  where
+    inner = maybe e Ann.exception (fromException @(Ann.AnnotatedException SomeException) e)
 
 
 -- | Deadlock detected (SQLSTATE 40P01) — safe to retry the whole transaction.
