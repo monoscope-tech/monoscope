@@ -956,7 +956,7 @@ foreignDiscordChannels _ _ [] = pure Nothing
 foreignDiscordChannels token pid ids =
   getDiscordDataByProjectId pid
     >>= maybe (pure $ Just []) (getDiscordChannels token . (.guildId))
-    <&> maybe (Just DiscordUnverifiable) \owned -> ForeignDiscordChannels <$> nonEmpty (filter (`notElem` map (.channelId) owned) ids)
+    <&> maybe (Just DiscordUnverifiable) \owned -> viaNonEmpty ForeignDiscordChannels (filter (`notElem` map (.channelId) owned) ids)
 
 
 -- | Shared (d.title, d.id::text) dashboard lookup; each caller supplies the
