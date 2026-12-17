@@ -795,16 +795,25 @@ runWorkspaceTest respond respondRegression respondPrune respondMaintenance = int
   RunRegression options requestFile -> pure $ respondRegression options requestFile
 
 
+-- | A 420 s host step's result, its failure naming the cause: a bare "could not complete" left production's
+-- maintenance failures undiagnosable (2026-12-17).
+boundedStep :: Text -> Either SomeException (Maybe a) -> Either Text a
+boundedStep step = \case
+  Right (Just a) -> Right a
+  Right Nothing -> Left $ step <> " timed out after 420s"
+  Left e -> Left $ step <> " failed: " <> toText (displayException e)
+
+
 runWorkspaceReal :: IOE :> es => Eff (Workspace ': es) a -> Eff es a
 runWorkspaceReal = interpret $ \env -> \case
   MaintainWorkspaces config -> liftIO do
     outcome <- tryAny $ Timeout.timeout (420 * 1000000) $ maintain =<< decode @MaintenanceOptions =<< readBounded config 65536
-    pure $ case outcome of Right (Just report) -> Right report; _ -> Left "Workspace maintenance could not complete"
+    pure $ boundedStep "Workspace maintenance" outcome
   PruneWorkspaces options requestFile -> liftIO do
     outcome <- tryAny $ Timeout.timeout (420 * 1000000) do
       request <- decode @PruneRequest =<< readBounded requestFile 65536
       withOwner request.ownerPid $ prune RetainUnarchived options request
-    pure $ case outcome of Right (Just result) -> Right result; _ -> Left "Checkpoint pruning could not complete"
+    pure $ boundedStep "Checkpoint pruning" outcome
   RunWorkspace options operation requestFile -> liftIO do
     let budget = case operation of Prepare _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
     outcome <- tryAny $ Timeout.timeout (budget * 1000000) do

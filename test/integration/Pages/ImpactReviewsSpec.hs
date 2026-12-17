@@ -2011,6 +2011,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
       rejected `shouldSatisfy` isLeft
       readIORef entered `shouldReturn` False
 
+  -- workspaceMaintenance_failure_namesItsCause: every failure logged only "could not complete", so
+  -- production's maintenance failures on 2026-12-15..17 could not be diagnosed.
+  it "names the cause when workspace maintenance fails" \_ ->
+    either ("/missing-maintenance" `T.isInfixOf`) (const False) <$> runEff (Workspace.runWorkspaceReal $ Workspace.maintainWorkspaces "/missing-maintenance") `shouldReturn` True
+
   it "reuses native Haskell build checkpoints without mutating relocated baselines" \tr -> do
     profile <- profileImage "impact-review-worker/.guest-monoscope"
     withTemp "native-profile" \directory -> do
