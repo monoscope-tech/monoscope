@@ -108,6 +108,8 @@ import Models.Projects.ProjectApiKeys qualified as Secrets
 import Models.Projects.ProjectMembers (activeMembership)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), responseStatus)
+import Network.HTTP.Types (statusCode)
 import Network.Wreq (FormParam ((:=)))
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (UUIDId, enumLit, liveProjectSql, refineText)
@@ -925,20 +927,25 @@ data Channel = Channel
     via AE.CustomJSON '[AE.OmitNothingFields, AE.FieldLabelModifier '[AE.StripPrefix "channel", AE.CamelToSnake]] Channel
 
 
-getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es [Channel]
-getDiscordChannels token guildId = do
-  r <- HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")
-  either (\err -> [] <$ Log.logAttention ("Error decoding discord channels response: " <> toText err) ()) pure $ Aeson.eitherDecode (r ^. Wreq.responseBody)
+-- | @Left@ names why Discord gave no list. A 429 is routine: Discord limits this route per guild, and a
+-- burst of page loads trips it (2026-12-17), so it must not fail the page that asked.
+getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es (Either Text [Channel])
+getDiscordChannels token guildId =
+  Exception.try (HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")) >>= \case
+    Left (HttpExceptionRequest _ (StatusCodeException r _)) | statusCode (responseStatus r) == 429 -> Left "rate_limited" <$ Log.logInfo "Discord rate-limited the channel list" guildId
+    Left err -> Left "unreachable" <$ Log.logAttention "Discord channel list failed" (guildId, show @Text err)
+    Right r -> either (\err -> Left "undecodable" <$ Log.logAttention "Error decoding discord channels response" (guildId, err)) (pure . Right) $ Aeson.eitherDecode (r ^. Wreq.responseBody)
 
 
 -- | The submitted channel ids that are not channels of the project's installed guild (all of them
 -- without an install). Alerts post with the operator's bot token, so an unbound id would reach any
--- guild the bot belongs to.
-foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es [Text]
-foreignDiscordChannels _ _ [] = pure []
-foreignDiscordChannels token pid ids = do
-  owned <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (map (.channelId)) . getDiscordChannels token . (.guildId))
-  pure $ filter (`notElem` owned) ids
+-- guild the bot belongs to. @Left@ when Discord could not list the guild's channels to check against.
+foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es (Either Text [Text])
+foreignDiscordChannels _ _ [] = pure $ Right []
+foreignDiscordChannels token pid ids =
+  getDiscordDataByProjectId pid
+    >>= maybe (pure $ Right []) (fmap (fmap (map (.channelId))) . getDiscordChannels token . (.guildId))
+    <&> fmap \owned -> filter (`notElem` owned) ids
 
 
 -- | Shared (d.title, d.id::text) dashboard lookup; each caller supplies the

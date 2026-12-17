@@ -350,6 +350,10 @@ spec = describe "Monitoring" do
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Widget Monitor Lifecycle"
       void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing}
       monitorId <- widgetMonitor testPid >>= maybe (fail "the widget monitor was not saved") (\m -> m.id <$ (m.alertConfig.title `shouldBe` "Checkout failures · Renamed Dashboard"))
+      -- monitorOverview_discordRateLimit_stillRenders: a 429 on Discord's channel list escaped and 500'd the page (2026-12-17).
+      setupDiscordData tr testPid "G_RATE_LIMITED"
+      renderT <$> call tr (Alerts.unifiedMonitorOverviewH testPid monitorId.toText) >>= (`shouldSatisfy` T.isInfixOf "Checkout failures")
+      setupDiscordData tr testPid "G_MONITOR_SIM"
       -- An explorer edit of a widget monitor keeps the derived title, not the form's stale hidden one.
       void $ testServant tr $ Alerts.alertUpsertPostH testPid alertForm{Alerts.unit = Just "events", Alerts.alertId = Just monitorId.toText, Alerts.recipientEmails = [], Alerts.recipientEmailAll = Nothing, Alerts.title = "Stale hidden title", Alerts.severity = "Error", Alerts.subject = "Checkout errors", Alerts.message = "A checkout request failed", Alerts.query = "name == \"checkout\"", Alerts.since = "1h", Alerts.from = "", Alerts.to = "", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h", Alerts.source = Just "widget", Alerts.vizType = Just "timeseries", Alerts.widgetId = Just widgetId, Alerts.dashboardId = Just dashboardId.toText, Alerts.environment = Nothing, Alerts.service = Nothing}
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Renamed Dashboard"

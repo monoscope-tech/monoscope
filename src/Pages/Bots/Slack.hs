@@ -2062,17 +2062,21 @@ getSlackChannelInfo token channelId = do
     Left err -> Nothing <$ Log.logAttention "Error decoding Slack conversations.info" (AE.object ["error" AE..= err, "channel" AE..= channelId])
 
 
+-- | A webhook-only install has no bot token: answered as Slack would, without asking. Errors that mean the
+-- install lost its access are the user's to fix from settings, so they are not logged as incidents.
 getSlackChannels :: (HTTP :> es, Log.Log :> es) => Text -> Text -> Eff es (Maybe SlackChannelsResponse)
+getSlackChannels "" _ = pure $ Just SlackChannelsResponse{ok = False, channels = Nothing, error = Just "not_authed", needed = Nothing, provided = Nothing}
 getSlackChannels token team_id = do
   let opts = defaults & authHeader "Bearer" token & Wreq.params .~ [("team_id", team_id), ("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "1000")]
   r <- getWith opts "https://slack.com/api/conversations.list"
   let resBody = r ^. responseBody
+      lostAccess = (`elem` map (Just @Text) ["not_authed", "invalid_auth", "token_revoked", "account_inactive", "missing_scope"])
   case AE.eitherDecode resBody of
     Right val ->
       Just val
         <$ unless
           val.ok
-          ( Log.logAttention "Slack conversations.list returned ok=false"
+          ( (if lostAccess val.error then Log.logInfo else Log.logAttention) "Slack conversations.list returned ok=false"
               $ AE.object ["error" AE..= val.error, "needed" AE..= val.needed, "provided" AE..= val.provided, "team_id" AE..= team_id]
           )
     Left err -> Nothing <$ Log.logAttention "Error decoding Slack channels response" (AE.object ["error" AE..= err, "body" AE..= decodeUtf8 @Text (toStrict resBody)])

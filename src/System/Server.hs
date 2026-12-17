@@ -3,7 +3,7 @@ module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (.
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, mapConcurrently_, race, waitAnyCatch)
+import Control.Concurrent.Async (Async, AsyncCancelled, async, cancel, mapConcurrently_, race, waitAnyCatch)
 import Control.Concurrent.STM (check)
 import Control.Exception.Safe qualified as Safe
 import Data.Aeson qualified as AE
@@ -455,7 +455,8 @@ runServer appLogger env tp = do
         if env.config.replayBatchSize == 0
           then max 1 (env.config.messagesPerPubsubPullBatch `div` 2)
           else env.config.replayBatchSize
-  let logExc = logException (show env.config.environment) appLogger env.config.logLevel
+  let logAt = logException (show env.config.environment) appLogger env.config.logLevel
+      logExc = logAt LogAttention
   -- Extraction worker shard fibers. Each shard runs `processEagerBatch` per
   -- batch inside its own `runBackground` effect stack. The error-decay fiber
   -- owns propagateMergedCounts/updateOccurrenceCounts on a 1-minute tick.
@@ -530,7 +531,7 @@ runServer appLogger env tp = do
               -- The exception is logged here because `awaitShutdown` discards fiber results,
               -- so an unlogged Warp death is a silent crash-loop (2026-08-04 incident: healthy
               -- replicas dropped their listener every ~10-50min with nothing in the logs).
-              guard (not consumerOnly) $> ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> logExc "warp" ("runSettings threw: " <> show e))
+              guard (not consumerOnly) $> ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> unless (isJust $ Safe.fromException @AsyncCancelled e) (logExc "warp" ("runSettings threw: " <> show e)))
             , guard env.config.enablePubsubService $> fiber "pubsub" (Queue.pubsubService appLogger env tp env.config.requestPubsubTopics processMessages)
             , guard (not consumerOnly && env.config.enableBackgroundJobs) $> fiber "background-jobs" bgJobWorker
             , guard (not consumerOnly && env.config.enableOtlpGrpcService) $> fiber "otlp-grpc" (OtlpServer.runServer appLogger env tp)
@@ -573,7 +574,7 @@ runServer appLogger env tp = do
   -- The hard-exit watchdog calls exitImmediately (_exit), which under ghcid
   -- (`make live-reload`) would kill the whole `cabal repl` process on every
   -- reload's interrupt-driven teardown. Only arm it in deployed envs.
-  liftIO $ awaitShutdown (logExc "shutdown") (env.config.environment /= Dev) ShutdownPlan{services, workers = extractionFibers, drainWorkers = drainExtraction appLogger env tp}
+  liftIO $ awaitShutdown (`logAt` "shutdown") (env.config.environment /= Dev) ShutdownPlan{services, workers = extractionFibers, drainWorkers = drainExtraction appLogger env tp}
 
 
 -- | Wall-clock budget for tearing every service fiber down once shutdown
@@ -620,7 +621,7 @@ data ShutdownPlan f a = ShutdownPlan
 -- listener — as an orphaned thread with its socket still bound. The next
 -- reload's `otlp-grpc` fiber then failed to bind port 4317 ("Address already
 -- in use") and, being wrapped in 'supervise', retried that failure forever.
-awaitShutdown :: (Text -> IO ()) -> Bool -> ShutdownPlan IO a -> IO ()
+awaitShutdown :: (LogLevel -> Text -> IO ()) -> Bool -> ShutdownPlan IO a -> IO ()
 awaitShutdown logEnd hardExit plan = do
   owned <- newIORef ShutdownPlan{services = [], workers = [], drainWorkers = plan.drainWorkers}
   stop <- newEmptyMVar
@@ -656,10 +657,11 @@ awaitShutdown logEnd hardExit plan = do
           launch plan.services (\child running -> running{services = child : running.services})
           running <- readIORef owned
           Safe.tryAsync (restore $ race (takeMVar stop) (waitAnyCatch $ running.services <> running.workers)) >>= \case
-            Left (e :: SomeException) -> logEnd ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
-            Right (Left ()) -> logEnd "SIGINT/SIGTERM received; shutting down"
-            Right (Right (_, Right _)) -> logEnd "a service fiber exited cleanly; shutting down"
-            Right (Right (_, Left e)) -> logEnd ("a service fiber died: " <> show e <> "; shutting down")
+            Left (e :: SomeException) -> logEnd LogAttention ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
+            -- Every deploy and scale-down sends SIGTERM: routine, so it must not file an issue.
+            Right (Left ()) -> logEnd LogInfo "SIGINT/SIGTERM received; shutting down"
+            Right (Right (_, Right _)) -> logEnd LogAttention "a service fiber exited cleanly; shutting down"
+            Right (Right (_, Left e)) -> logEnd LogAttention ("a service fiber died: " <> show e <> "; shutting down")
       )
         `Safe.finally` teardown
 
@@ -719,7 +721,7 @@ agentChangesRefused app req respond
 -- | Called while extraction workers and their pools are still alive.
 drainExtraction :: LogBase.Logger -> AuthContext -> TracerProvider -> IO ()
 drainExtraction logger env tp = do
-  let logEnd = logException (show env.config.environment) logger env.config.logLevel "shutdown"
+  let logEnd = logException (show env.config.environment) logger env.config.logLevel LogAttention "shutdown"
       worker = env.extractionWorker
       wait = atomically $ ExtractionWorker.allQueuesDrained worker >>= check
       within label budget action = MaybeT do
@@ -775,10 +777,10 @@ cpuProfileCycler enabled = forever do
   threadDelay (14 * 60_000_000)
 
 
-logException :: Text -> LogBase.Logger -> LogLevel -> Text -> Text -> IO ()
-logException envTxt logger logLevel name msg =
+logException :: Text -> LogBase.Logger -> LogLevel -> LogLevel -> Text -> Text -> IO ()
+logException envTxt logger logLevel level name msg =
   runLogT envTxt logger logLevel
-    $ LogBase.logAttention ("Service thread " <> name) msg
+    $ LogBase.logMessage level ("Service thread " <> name) (AE.toJSON msg)
 
 
 -- | Supervisor: restarts on crash with 1s delay. Rethrows async exceptions for

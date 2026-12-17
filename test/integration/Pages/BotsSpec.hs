@@ -159,6 +159,12 @@ spec = around withTestResources do
   -- The production interpreter sends through the HTTP effect, so it is observable here: a
   -- channel that refuses the bot (Discord 403) neither throws nor stops the fan-out behind it.
   describe "Notify production" do
+    -- slackChannels_webhookOnlyInstall_doesNotCallSlack: every monitor page asked Slack with an empty token and
+    -- filed "conversations.list returned ok=false" (not_authed) as an incident each time.
+    it "lists no Slack channels for a webhook-only install without calling Slack" \tr -> do
+      (requests, listed) <- runTestBgRecordingHTTP frozenTime tr $ SlackPage.getSlackChannels "" "T_WEBHOOK_ONLY"
+      (requests, (.error) <$> listed) `shouldBe` ([], Just (Just "not_authed"))
+
     it "delivers Discord, WhatsApp and PagerDuty through HTTP; a refused Discord channel is contained" \tr -> do
       let refuseDiscord _ url = Nothing <$ when ("discord.com" `T.isInfixOf` toText url) (throwIO $ HttpExceptionRequest defaultRequest $ StatusCodeException ((mockResponse "" $> ()){responseStatus = status403}) "")
           fanOut =

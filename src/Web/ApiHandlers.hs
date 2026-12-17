@@ -1378,7 +1378,11 @@ phonesE164 ns = case Notify.partitionPhones ns of
 
 
 assertDiscordChannelsOwned :: Projects.ProjectId -> [Text] -> ATBaseCtx ()
-assertDiscordChannelsOwned pid ids = ask @AuthContext >>= \ctx -> foreignDiscordChannels ctx.config.discordBotToken pid ids >>= \unbound -> unless (null unbound) $ refuse $ InvalidRequest $ "Not a channel of this project's Discord server: " <> T.intercalate ", " unbound
+assertDiscordChannelsOwned pid ids =
+  ask @AuthContext >>= \ctx ->
+    foreignDiscordChannels ctx.config.discordBotToken pid ids >>= \case
+      Left reason -> refuse $ InvalidRequest $ "Discord could not confirm the channels (" <> reason <> "); try again in a moment."
+      Right unbound -> unless (null unbound) $ refuse $ InvalidRequest $ "Not a channel of this project's Discord server: " <> T.intercalate ", " unbound
 
 
 apiTeamCreate :: Projects.ProjectId -> TeamInput -> ATBaseCtx TeamFull
