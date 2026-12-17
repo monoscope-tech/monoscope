@@ -1705,17 +1705,17 @@ renderStatContent widget valueM = do
         descIcon_ widget.description " text-iconNeutral"
 
 
--- | A plain stat's value against its thresholds. A sparkline stat's headline is filled client-side,
--- so only a 'WTStat' (server-rendered) is graded.
+-- | A plain stat's value graded as its monitor would read it ('Monitors.monitorStatus'). A sparkline
+-- stat's headline is filled client-side, so only a 'WTStat' (server-rendered) is graded.
 statGrade :: Widget -> Maybe (BadgeColor, Text)
 statGrade w = do
-  guard $ w.wType == WTStat && (isJust w.alertThreshold || isJust w.warningThreshold)
+  guard $ w.wType == WTStat
+  alert <- w.alertThreshold
   v <- w.dataset >>= (.value)
-  pure
-    if
-      | any (v >=) w.alertThreshold -> (ErrorBadge, "Poor")
-      | any (v >=) w.warningThreshold -> (WarningBadge, "Needs improvement")
-      | otherwise -> (SuccessBadge, "Good")
+  pure case Monitors.monitorStatus False w.warningThreshold alert Nothing Nothing Monitors.MSNormal v of
+    Monitors.MSNormal -> (SuccessBadge, "Good")
+    Monitors.MSWarning -> (WarningBadge, "Needs improvement")
+    Monitors.MSAlerting -> (ErrorBadge, "Poor")
 
 
 renderChart :: Html () -> Widget -> Html ()
