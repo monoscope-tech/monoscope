@@ -1671,12 +1671,6 @@ renderTable widget = do
 --
 -- >>> "Value\">—</strong>" `T.isInfixOf` toStrict (renderText $ renderStatContent (def :: Widget){eager = Just True} Nothing)
 -- True
---
--- A plain stat with thresholds grades its value (higher is worse), in words as well as colour:
---
--- >>> let grade v = statGrade (def :: Widget){wType = WTStat, warningThreshold = Just 2500, alertThreshold = Just 4000, dataset = Just (def :: WidgetDataset){value = Just v}}
--- >>> map (fmap snd . grade) [800, 3000, 4000]
--- [Just "Good",Just "Needs improvement",Just "Poor"]
 renderStatContent :: Widget -> Maybe Text -> Html ()
 renderStatContent widget valueM = do
   let chartId = maybeToMonoid widget.id
@@ -1705,14 +1699,18 @@ renderStatContent widget valueM = do
         descIcon_ widget.description " text-iconNeutral"
 
 
--- | A plain stat's value graded as its monitor would read it ('Monitors.monitorStatus'). A sparkline
--- stat's headline is filled client-side, so only a 'WTStat' (server-rendered) is graded.
+-- | A plain stat's value graded, in words as well as colour. A linked monitor's own verdict wins (it
+-- knows its direction); thresholds declared on the widget read higher-is-worse, as 'Monitors.monitorStatus'
+-- does. A sparkline stat's headline is filled client-side, so only a 'WTStat' is graded.
+--
+-- >>> let grade st v = snd <$> statGrade (def :: Widget){wType = WTStat, warningThreshold = Just 2500, alertThreshold = Just 4000, alertStatus = st, dataset = Just (def :: WidgetDataset){value = Just v}}
+-- >>> (map (grade Nothing) [800, 3000, 4000], grade (Just Monitors.MSAlerting) 800)
+-- ([Just "Good",Just "Needs improvement",Just "Poor"],Just "Poor")
 statGrade :: Widget -> Maybe (BadgeColor, Text)
 statGrade w = do
   guard $ w.wType == WTStat
-  alert <- w.alertThreshold
-  v <- w.dataset >>= (.value)
-  pure case Monitors.monitorStatus False w.warningThreshold alert Nothing Nothing Monitors.MSNormal v of
+  status <- w.alertStatus <|> ((\alert -> Monitors.monitorStatus False w.warningThreshold alert Nothing Nothing Monitors.MSNormal) <$> w.alertThreshold <*> (w.dataset >>= (.value)))
+  pure case status of
     Monitors.MSNormal -> (SuccessBadge, "Good")
     Monitors.MSWarning -> (WarningBadge, "Needs improvement")
     Monitors.MSAlerting -> (ErrorBadge, "Poor")
