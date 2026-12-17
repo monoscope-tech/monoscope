@@ -213,6 +213,13 @@ spec = describe "Monitoring" do
       upsert alertForm{Alerts.alertId = Just (UUID.toText templated), Alerts.alertThreshold = 1, Alerts.query = "name == \"edsl-a\" and (\"{{var-app}}\" == \"\" or resource.service.name == \"{{var-app}}\")", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}
       void $ captureNotifs tr checkTriggeredQueryMonitors
       ((.currentValue) &&& (.currentStatus)) <$> fetchMonitor tr (Monitors.QueryMonitorId templated) `shouldReturn` (3, Monitors.MSAlerting)
+      -- A monitor counted its own alert events (body "<title>: alerting", level ERROR), so one whose
+      -- query matched its title grew by one per check and never recovered (prod "Proof worker canaries failed").
+      let selfFed = UUID.fromWords 0 0 7 4
+      upsert alertForm{Alerts.alertId = Just (UUID.toText selfFed), Alerts.title = "edsl-self canaries failed", Alerts.alertThreshold = 1, Alerts.query = "\"edsl-self\"", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}
+      ingestTrace tr apiKey "edsl-self" now
+      for_ [now, addUTCTime 90 now] \at -> runTestBg at tr checkTriggeredQueryMonitors
+      ((.currentValue) &&& (.currentStatus)) <$> fetchMonitor tr (Monitors.QueryMonitorId selfFed) `shouldReturn` (1, Monitors.MSAlerting)
 
     -- Monitor queries and bulk actions were keyed on monitor id alone, so a user on one
     -- project could mute/deactivate/resolve/delete or toggle another tenant's monitors.
