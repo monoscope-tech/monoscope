@@ -3827,6 +3827,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
         unverifiedComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) unverifiedLead
     unverifiedComment `shouldNotSatisfy` T.isInfixOf "<img src=\"https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png"
     unverifiedComment `shouldSatisfy` T.isInfixOf "[Watch recording]("
+    -- Talstack (24 PRs): blocked claims linked a recording of a setup that never started the app.
+    let blockedLead = result{Impact.claims = Just [Impact.Claim (Just False) "Payroll dashboard renders" Impact.Blocked "Postgres would not start in the VM." ["proof-2"]]}
+    Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) blockedLead `shouldNotSatisfy` T.isInfixOf "[Watch recording]("
+    -- Talstack #823 stacked nine full-width stills: two pairs show side by side, the rest fold away.
+    let manyShots = [Impact.ProofLink "proof-1" side "r" (Just 0) "" "" "" (Just True) (Just [Impact.Shot ("Step " <> show n) ("/s" <> show n) (Just 2160) | n <- [1 .. 4 :: Int]]) Nothing Nothing | side <- [Agent.Base, Agent.Head]]
+        manyComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) uiProof{Impact.findings = [], Impact.proofs = Just manyShots}
+    (T.count "<table>" manyComment, T.count "<table>" (snd $ T.breakOn "More screenshots (2)" manyComment)) `shouldBe` (4, 2)
+    -- A low-risk review whose claims all held leads with the proof and folds the rubric away.
+    let lowRisk = uiProof{Impact.findings = [], Impact.assessments = Just [Impact.Assessment d (if d == Impact.Verification then Impact.Fair else Impact.Good) ["Only the receipt page was recorded" | d == Impact.Verification] | d <- universe]}
+    Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) lowRisk `shouldSatisfy` T.isInfixOf "<details><summary>Merge-risk details</summary>\n\n| Check | Verdict | Risk |"
     -- Progress preview prefers a browser recording over a CLI recording.
     let progressBoth = Impact.renderProgress "https://app.monoscope.tech" (T.replicate 40 "d") (T.replicate 40 "a") [Reviews.ClaimProgress "CLI retry check" (Reviews.Proved "proof-2"), Reviews.ClaimProgress "Receipt UI check" (Reviews.Proved "proof-1")] (fold uiProof.proofs)
     progressBoth `shouldSatisfy` T.isInfixOf "proof-1-head.gif"
