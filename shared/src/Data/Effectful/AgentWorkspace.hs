@@ -795,28 +795,24 @@ runWorkspaceTest respond respondRegression respondPrune respondMaintenance = int
   RunRegression options requestFile -> pure $ respondRegression options requestFile
 
 
--- | A 420 s host step's result, its failure naming the cause: a bare "could not complete" left production's
--- maintenance failures undiagnosable (2026-12-17).
-boundedStep :: Text -> Either SomeException (Maybe a) -> Either Text a
-boundedStep step = \case
-  Right (Just a) -> Right a
-  Right Nothing -> Left $ step <> " timed out after 420s"
-  Left e -> Left $ step <> " failed: " <> toText (displayException e)
+-- | Runs a host step within its budget; a failure names the step and its cause.
+bounded :: Text -> Int -> IO a -> IO (Either Text a)
+bounded step seconds act =
+  tryAny (Timeout.timeout (seconds * 1000000) act) <&> \case
+    Right (Just a) -> Right a
+    Right Nothing -> Left $ step <> " timed out after " <> show seconds <> "s"
+    Left e -> Left $ step <> " failed: " <> toText (displayException e)
 
 
 runWorkspaceReal :: IOE :> es => Eff (Workspace ': es) a -> Eff es a
 runWorkspaceReal = interpret $ \env -> \case
-  MaintainWorkspaces config -> liftIO do
-    outcome <- tryAny $ Timeout.timeout (420 * 1000000) $ maintain =<< decode @MaintenanceOptions =<< readBounded config 65536
-    pure $ boundedStep "Workspace maintenance" outcome
-  PruneWorkspaces options requestFile -> liftIO do
-    outcome <- tryAny $ Timeout.timeout (420 * 1000000) do
-      request <- decode @PruneRequest =<< readBounded requestFile 65536
-      withOwner request.ownerPid $ prune RetainUnarchived options request
-    pure $ boundedStep "Checkpoint pruning" outcome
+  MaintainWorkspaces config -> liftIO $ bounded "Workspace maintenance" 420 $ maintain =<< decode @MaintenanceOptions =<< readBounded config 65536
+  PruneWorkspaces options requestFile -> liftIO $ bounded "Checkpoint pruning" 420 do
+    request <- decode @PruneRequest =<< readBounded requestFile 65536
+    withOwner request.ownerPid $ prune RetainUnarchived options request
   RunWorkspace options operation requestFile -> liftIO do
     let budget = case operation of Prepare _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
-    outcome <- tryAny $ Timeout.timeout (budget * 1000000) do
+    bounded "Workspace preparation or integrity verification" budget do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ case operation of
         Lookup -> do
@@ -828,16 +824,12 @@ runWorkspaceReal = interpret $ \env -> \case
             left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
             fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare checkout left) request
         (Archive; Restore) -> lookupWorkspace options operation request
-    pure $ case outcome of
-      Right (Just prepared) -> Right prepared
-      Right Nothing -> Left "Workspace preparation timed out"
-      Left failure -> Left $ "Workspace preparation or integrity verification failed: " <> toText (displayException failure)
   WithWorkspace options requestFile action -> localSeqUnliftIO env $ \unlift -> liftIO do
     outcome <- tryAny do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ leaseWorkspace options request (tryAny . unlift . action)
     case outcome of
-      Left _ -> pure $ Left "Workspace preparation or integrity verification failed"
+      Left failure -> pure $ Left $ "Workspace preparation or integrity verification failed: " <> toText (displayException failure)
       Right result -> Right <$> either throwIO pure result
   RunRegression options requestFile -> liftIO do
     outcome <- tryAny $ Timeout.timeout (420 * 1000000) do
