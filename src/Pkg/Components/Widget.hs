@@ -2158,16 +2158,6 @@ createSeries widgetType colIdx name =
 -- "graph"
 -- >>> mapWidgetTypeToChartType WTGeomap
 -- "map"
--- | How finely a widget's @bin_auto@ buckets its range: a stat's sparkline wants a trend, every
--- other chart the density of how it draws.
---
--- >>> map widgetBinDensity [WTTimeseriesStat, WTTimeseriesLine, WTTimeseries]
--- [SparkDensity,LineDensity,BarDensity]
-widgetBinDensity :: WidgetType -> BinDensity
-widgetBinDensity WTTimeseriesStat = SparkDensity
-widgetBinDensity t = binDensityFor $ Just $ mapWidgetTypeToChartType t
-
-
 mapWidgetTypeToChartType :: WidgetType -> Text
 mapWidgetTypeToChartType WTTimeseriesLine = "line"
 mapWidgetTypeToChartType WTTimeseriesStat = "line"
@@ -2179,6 +2169,16 @@ mapWidgetTypeToChartType WTFunnel = "funnel" -- web-components/src/analytics.ts,
 mapWidgetTypeToChartType WTRetention = "retention"
 mapWidgetTypeToChartType WTSankey = "sankey"
 mapWidgetTypeToChartType _ = "bar"
+
+
+-- | How finely a widget's @bin_auto@ buckets its range: a stat's sparkline wants a trend, every
+-- other chart the density of how it draws.
+--
+-- >>> map widgetBinDensity [WTTimeseriesStat, WTTimeseriesLine, WTTimeseries]
+-- [SparkDensity,LineDensity,BarDensity]
+widgetBinDensity :: WidgetType -> BinDensity
+widgetBinDensity WTTimeseriesStat = SparkDensity
+widgetBinDensity t = binDensityFor $ Just $ mapWidgetTypeToChartType t
 
 
 -- | The chart for a monitor's query in its saved view, chosen as the explorer chooses ('vizFor').
