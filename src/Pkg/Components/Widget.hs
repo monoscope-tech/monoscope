@@ -1476,11 +1476,11 @@ awaitingInput_ widget missing =
         toHtml $ "to " <> outcome
   where
     bordered = maybeToMonoid widget.id <> "_bordered"
-    outline cls = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> cls, Aria.hidden_ "true"]
     -- Static, not 'chartSkeleton_': nothing is loading yet.
+    outline layout mark prop = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> layout, Aria.hidden_ "true"] . mapM_ @[] @_ @Int \n -> div_ [class_ $ mark <> " bg-fillWeak", style_ $ prop <> ":" <> show n <> "%"] ""
     ghost = case widget.wType of
-      (WTTable; WTTopList; WTLogs; WTList) -> outline "flex-col justify-end" $ forM_ @[] [70, 45, 85, 60, 35 :: Int] \w -> div_ [class_ "h-2 rounded-full bg-fillWeak", style_ $ "width:" <> show w <> "%"] ""
-      (WTTimeseries; WTTimeseriesLine; WTTimeseriesStat; WTDistribution; WTDayBars) -> outline "items-end" $ forM_ @[] [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50 :: Int] \h -> div_ [class_ "flex-1 rounded-t-sm bg-fillWeak", style_ $ "height:" <> show h <> "%"] ""
+      (WTTable; WTTopList; WTLogs; WTList) -> outline "flex-col justify-end" "h-2 rounded-full" "width" [70, 45, 85, 60, 35]
+      (WTTimeseries; WTTimeseriesLine; WTTimeseriesStat; WTDistribution; WTDayBars) -> outline "items-end" "flex-1 rounded-t-sm" "height" [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50]
       (WTGroup; WTStat; WTGeomap; WTFunnel; WTTreeMap; WTPieChart; WTAnomalies; WTFlamegraph; WTServiceMap; WTHeatmap; WTRetention; WTSankey) -> pass
     outcome = case widget.wType of
       WTFunnel -> "draw this funnel"
@@ -1682,7 +1682,7 @@ renderStatContent widget valueM = do
   let chartId = maybeToMonoid widget.id
       statContentId = chartId <> "_stat"
       hasData = or widget.eager || isJust (widget.dataset >>= (.value))
-      (_, _, gradeTxt, _) = maybe ("", "", "text-textStrong", "") (toneCls . fst) (statGrade widget)
+      grade = statGrade widget
   div_
     [ id_ statContentId
     , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
@@ -1696,9 +1696,9 @@ renderStatContent widget valueM = do
     ]
     $ div_ [class_ "flex flex-col gap-1"] do
       div_ [class_ "flex flex-wrap items-baseline gap-x-2"] do
-        strong_ [class_ $ "text-lg font-semibold tabular-nums " <> gradeTxt, id_ $ chartId <> "Value"]
+        strong_ [class_ $ "text-lg font-semibold tabular-nums " <> maybe "text-textStrong" ((\(_, _, txt, _) -> txt) . toneCls . fst) grade, id_ $ chartId <> "Value"]
           $ if hasData then toHtml (fromMaybe "—" valueM) else span_ [class_ "skeleton-shimmer inline-block h-[0.9em] w-[4em] rounded-md align-middle", role_ "status", Aria.label_ "Loading"] ""
-        whenJust (statGrade widget) $ span_ [class_ "text-xs text-textWeak"] . uncurry toneDot_
+        whenJust grade $ span_ [class_ "text-xs text-textWeak"] . uncurry toneDot_
       div_ [class_ "stat-label inline-flex gap-1 items-center text-xs"] do
         whenJust widget.icon \icon -> Utils.faSprite_ icon "regular" "stat-icon w-4 h-4 text-iconBrand"
         toHtml $ maybeToMonoid widget.title
