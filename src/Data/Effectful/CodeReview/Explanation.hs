@@ -378,10 +378,13 @@ changedRegions a b = clusters $ S.fromList [(cx, cy) | cy <- [0 .. (h - 1) `div`
        in (24 * x0, 24 * y0, min (w - 1) (24 * x1 + 23), min (h - 1) (24 * y1 + 23))
 
 
--- | The setup outcome proof.sh reports on its marker line; a failed setup's log tail is what came before it.
+-- | The setup outcome proof.sh reports on its marker line; a failed setup's log tail is what came before it, and so
+-- is that of one whose app answered 5xx (Talstack #808), which only ran.
 --
 -- >>> setupReach "building\nmonoscope-setup-reached: 0 12\nmonoscope-proof-failed: setup exited nonzero\n"
 -- Just (SetupReach {stage = SetupFailed, seconds = 12, roles = [], failure = Just "building"})
+-- >>> (.failure) =<< setupReach "monoscope-setup-app: http://127.0.0.1:3000 answered HTTP 500\nKeyError: SECRET\nmonoscope-setup-reached: 1 9\n"
+-- Just "monoscope-setup-app: http://127.0.0.1:3000 answered HTTP 500\nKeyError: SECRET"
 -- >>> setupReach "monoscope-setup-reached: 3 41 admin,member\n::monoscope-cast::\n"
 -- Just (SetupReach {stage = SessionsReady, seconds = 41, roles = ["admin","member"], failure = Nothing})
 -- >>> setupReach "monoscope-setup-reached: 9 1\n"
@@ -398,7 +401,7 @@ setupReach output = case T.breakOnEnd marker output of
     level : took : more
       | Just stage <- find ((== readMaybe (toString level)) . Just . fromEnum) [minBound .. maxBound]
       , Just seconds <- readMaybe (toString took) ->
-          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 4000 $ T.dropEnd (T.length marker) through)}
+          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed || "monoscope-setup-app: " `T.isInfixOf` through) $> T.strip (T.takeEnd 4000 $ T.dropEnd (T.length marker) through)}
     _ -> Nothing
   where
     marker = "monoscope-setup-reached: "

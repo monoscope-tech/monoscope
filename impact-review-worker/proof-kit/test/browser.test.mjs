@@ -12,6 +12,9 @@ const page = `<title>Board</title><main><div id="card" style="width:400px;height
 const app = createServer((req, res) => {
   const signedIn = /sid=good/.test(req.headers.cookie ?? '') || req.headers.authorization === 'Bearer good';
   if (req.url === '/login') return res.end('<title>Login</title><form>Sign in</form>');
+  if (req.url === '/noisy') return res.setHeader('content-type', 'text/html').end(`<title>Noisy</title><script>console.error("'#cycleDropdown' is null")</script>
+    <main><div id="lazy" class="htmx-request" style="width:400px">Loading</div></main>
+    <script>setTimeout(() => { lazy.classList.remove('htmx-request'); lazy.innerHTML = '<p id="late">Learning analytics</p>'; }, 400)</script>`);
   if (!signedIn && req.url === '/') return res.writeHead(302, { location: '/login' }).end();
   if (!signedIn && req.url === '/gated') return res.writeHead(404, { 'content-type': 'text/html' }).end('<title>Not found</title><p>Looks like this page took a wrong turn.</p>');
   res.setHeader('content-type', 'text/html').end(page);
@@ -133,4 +136,42 @@ test('a warming app gets another probe before recording', async t => {
   });
   t.after(r.cleanup);
   assert.equal(r.code, 0, r.stdout);
+});
+
+// Talstack #808: the app answered 500 on both revisions and the recording blamed the pull request.
+test('an app answering 500 is retried, and one that stays broken exits 11', async t => {
+  let probes = 0;
+  const broken = createServer((req, res) => (++probes < 3 || req.url === '/down' ? res.writeHead(500).end('boom') : res.setHeader('content-type', 'text/html').end(page)));
+  await new Promise(done => broken.listen(0, '127.0.0.1', done));
+  t.after(() => broken.close());
+  const base = `http://127.0.0.1:${broken.address().port}`;
+  const recovered = await proof(['run', 'SCRIPT'], { appUrl: `${base}/`, script: 'export default async () => {};' });
+  t.after(recovered.cleanup);
+  assert.equal(recovered.code, 0, recovered.stdout);
+  const down = await proof(['run', 'SCRIPT'], { appUrl: `${base}/down`, script: 'export default async () => {};' });
+  t.after(down.cleanup);
+  assert.equal(down.code, 11, down.stdout);
+  assert.match(down.stdout, /^monoscope-environment-failed: 11 .*returned HTTP 500/m);
+});
+
+// Talstack #810 bundled four claims in one recording and one failing chart check sank the rest; #836 fixed a console error.
+test('claims run independently, wait for htmx to settle and see console errors', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin', '--console-panel'], { sessions: { admin: 'Cookie: sid=good' }, script: `export default async ({ page, claim, check, waitIdle, expectNoConsoleErrors }) => {
+    await page.goto('/noisy');
+    await claim('Console stays clean', async () => expectNoConsoleErrors('no console errors'));
+    await claim('Analytics card loads', async () => {
+      check('settled', await waitIdle({ timeout: 2000 }));
+      check('card shown', await page.locator('#late').isVisible());
+      check('panel shows the error', await page.getByText("'#cycleDropdown' is null").count() === 1);
+    });
+    await claim('Export button exists', async () => { throw new Error('no Export button'); });
+  };` });
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /^FAIL no console errors: '#cycleDropdown' is null$/m);
+  assert.match(r.stdout, /^CLAIM_FAIL Console stays clean$/m);
+  assert.match(r.stdout, /^CLAIM_PASS Analytics card loads$/m);
+  assert.match(r.stdout, /^CLAIM_FAIL Export button exists$/m);
+  assert.match(r.stdout, /^console errors \(1\):/m);
+  assert.match(r.read('chapters.tsv'), /Console stays clean\n.*Analytics card loads\n.*Export button exists\n$/);
+  r.cleanup();
 });

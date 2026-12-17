@@ -3722,6 +3722,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just dying) "true"]
     (Media.setupReach (decodeUtf8 out) >>= (.failure)) `shouldSatisfy` any ("POSTMARKAPP_API_TOKEN" `T.isInfixOf`)
 
+  -- Talstack #808: the app answered 500 on both revisions and setup was graded as reaching it.
+  it "proofSetup_appAnswering500_onlyRanAndReturnsItsLogs" \_ -> withTemp "proof-setup-500" \bin -> do
+    whenJustM (findExecutable "true") \true -> createFileLink true (bin </> "asciinema")
+    let broken = "mkdir -p /tmp/proof && echo 'KeyError: SESSION_SECRET' > /tmp/proof/app.log && (python3 -c 'import http.server as h, os, threading\nclass H(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(500); s.end_headers()\nthreading.Timer(20, os._exit, [0]).start()\nh.HTTPServer((\"127.0.0.1\", 47311), H).serve_forever()' &) && until curl -s -o /dev/null 127.0.0.1:47311; do sleep 0.1; done && echo http://127.0.0.1:47311/ > /tmp/proof/app-url"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just broken) "true"]
+    let reach = Media.setupReach (decodeUtf8 out)
+    (.stage) <$> reach `shouldBe` Just Agent.SetupRan
+    (reach >>= (.failure)) `shouldSatisfy` any (\failure -> all (`T.isInfixOf` failure) ["answered HTTP 500", "SESSION_SECRET"])
+
   -- PR #1300's review, 2026-12-13: the setup started Postgres on a free port, but the command ran in a new shell
   -- without the setup's exports, so its integration test dialled 5432.
   it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do

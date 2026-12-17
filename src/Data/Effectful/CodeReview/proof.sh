@@ -8,6 +8,8 @@ set -u
 export HOME="${HOME:-/tmp}" TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 PROOF_MEDIA=/tmp/monoscope-proof-media
 mkdir -p "$PROOF_MEDIA"
 rm -f /tmp/monoscope-setup.env
+# Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
+app_logs() { for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done; }
 emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 -w0 "$3"; printf '\n::monoscope-%s-end::\n' "$1"; }
 command -v asciinema >/dev/null || exit 127
 if [ -n "${2:-}" ]; then
@@ -22,17 +24,18 @@ trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-
 SH
   if ! bash /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
     tail -c 1500 /tmp/monoscope-setup.log
-    # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
-    for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done
+    app_logs
     echo "monoscope-setup-reached: 0 $SECONDS"
     echo "monoscope-proof-failed: setup exited nonzero"
     exit 1
   fi
   # How far the setup got, for the host to keep the best one: 1 ran, 2 the app at /tmp/proof/app-url
-  # answers, 3 it answers and /tmp/proof/sessions holds a login per role (file name = role).
+  # answers below 500, 3 it answers and /tmp/proof/sessions holds a login per role (file name = role).
   took=$SECONDS stage=1 roles=
   url=$(head -n 1 /tmp/proof/app-url 2>/dev/null)
-  if [ -n "$url" ] && curl -s -o /dev/null --max-time 10 "$url"; then
+  code=$([ -n "$url" ] && curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url")
+  if [ "${code:-000}" -ge 500 ]; then echo "monoscope-setup-app: $url answered HTTP $code"; app_logs; fi
+  if [ "${code:-000}" != 000 ] && [ "$code" -lt 500 ]; then
     stage=2
     roles=$(find /tmp/proof/sessions -maxdepth 1 -type f -size +0 -printf '%f,' 2>/dev/null)
     [ -n "$roles" ] && stage=3

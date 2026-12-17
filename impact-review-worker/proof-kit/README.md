@@ -8,7 +8,7 @@ what it needs itself (its Chromium lives at `/opt/proof-kit/browsers`).
 ## proof-browser
 
 ```sh
-proof-browser run proof.mjs [--as admin] [--width 1280]
+proof-browser run proof.mjs [--as admin] [--width 1280] [--console-panel]
 proof-browser smoke
 ```
 
@@ -36,6 +36,14 @@ export default async ({ page, as, shot, chapter, check }) => {
 - `chapter(text)` marks a step at the current second of the video.
 - `check(name, ok)` prints `PASS`/`FAIL name`. A thrown error prints the page's ARIA snapshot and
   counts as a failure.
+- `claim(name, async () => …)` runs one claim of several in a recording: it starts a chapter, turns a
+  thrown error into a failed check, prints `CLAIM_PASS`/`CLAIM_FAIL name`, and lets the next claim run.
+- `waitIdle({ timeout })` waits for network idle and for no `.htmx-request`, `.htmx-settling`,
+  `.htmx-swapping` or `[aria-busy="true"]` for 200 ms; `false` when it timed out. Call it before
+  asserting on lazily loaded content.
+- `consoleErrors()`, `clearConsoleErrors()` and `expectNoConsoleErrors(name)` read the page's
+  `console.error` and uncaught errors, which a run also lists at its end. `--console-panel` shows them
+  in a panel at the bottom right of the video.
 
 ## Media contract
 
@@ -49,8 +57,8 @@ Written to `$PROOF_MEDIA` (default `/tmp/monoscope-proof-media`), which the host
 | `page.tsv` | `title<TAB>url` of the last page, URL without its scheme, for the browser frame |
 
 Exit codes, decided after every still and the video are saved: `0` every check passed, `1` a check
-failed or the script threw, `10` Chromium did not launch, `11` `/tmp/proof/app-url` is missing or not
-answering, `12` a session file is missing or the app answered 401 or landed on a login page.
+failed or the script threw, `10` Chromium did not launch, `11` `/tmp/proof/app-url` is missing, not
+answering or answering 5xx, `12` a session file is missing or the app answered 401 or landed on a login page.
 
 `smoke` opens the app URL as each role in `/tmp/proof/sessions`, saves `/tmp/proof/smoke/<role>.png`
 (outside `$PROOF_MEDIA`, so a setup's smoke never becomes a proof still) and ends with one line:
