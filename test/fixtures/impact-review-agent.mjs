@@ -116,6 +116,11 @@ if (process.argv.includes('--skip-submission')) {
   process.stdout.write(JSON.stringify({ tag: 'Result', contents: draft }) + '\n');
   process.exit(0);
 }
+if (request.prompt.includes('@monoscope prove it:')) {
+  process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
+  assert.match(JSON.parse((await input.next()).value).Left, /Proof was requested/);
+  draft.claims = [{ missingData: false, title: 'Checkout retries', status: 'unverified', summary: 'The test toolchain is unavailable.', proofKeys: [] }];
+}
 for (const contents of [
   { ...draft, findings: draft.findings.map((finding) => ({ ...finding, location: { path: 'unrelated.hs', line: 1, side: 'head' } })) },
   { ...draft, findings: draft.findings.map((finding) => ({ ...finding, evidenceKeys: ['invented'] })) },

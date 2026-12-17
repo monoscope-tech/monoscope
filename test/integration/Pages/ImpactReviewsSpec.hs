@@ -4473,7 +4473,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- askedProof_postsANewComment (#826): an ask's answer lands below it, not in the review comment far above.
     dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}, run.id)
     askRequests <- review fakeAgent
-    (askRequests `shouldSatisfy` reaches "/issues/7/comments") >> (askRequests `shouldNotSatisfy` reaches "/issues/comments/99")
+    sentTo "/issues/7/comments" askRequests `shouldSatisfy` T.isInfixOf "Preparing proof for this PR"
+    sentTo "/issues/comments/99" askRequests `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
     -- savedProofSetup_followsItsProofMd: a saved setup is offered until .monoscope/PROOF.md changes after it.
     -- Already tried by a setup-only run, so finishing a review does not queue another for this version.
     dbExec tr "INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, setup_tried_at) VALUES (?, 'impact-org', 'checkout', 'make serve &', ?, ?, now())" (reviewPid, T.replicate 40 "e", run.id)
@@ -4506,11 +4507,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "DELETE FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only reviewPid)
     -- askedProof_updatesOneCommentLive: each proof step edits the comment the ask created, and the
     -- finished review replaces it there rather than posting a second one.
+    dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = NULL WHERE id = ?" (Only run.id)
     liveRequests <- review $ fakeAgentWith ["--prove-live"]
     let sent suffix = [body | (url, body) <- liveRequests, suffix `T.isSuffixOf` url]
     liveBodies <- traverse (either fail pure . (AE.eitherDecode >=> AET.parseEither (field "body"))) (sent "/issues/7/comments" <> sent "/issues/comments/99")
     length (sent "/issues/7/comments") `shouldBe` 1
-    map (\body -> (T.isInfixOf "*Pending*" body, T.isInfixOf "*Running*" body, T.isInfixOf "still running" body)) liveBodies `shouldBe` [(True, False, True), (True, True, True), (True, False, True), (False, False, False)]
+    map (\body -> (T.isInfixOf "*Pending*" body, T.isInfixOf "*Running*" body, T.isInfixOf "still running" body)) liveBodies `shouldBe` [(False, False, True), (True, False, True), (True, True, True), (True, False, True), (False, False, False)]
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL, progress_comment_id = NULL, proof_progress = '[]' WHERE id = ?" (Only run.id)
     let rejectedPublication = withHTTPResponses \_ endpoint -> if "/issues/comments/99" `T.isSuffixOf` toText endpoint then throwIO $ userError "Publication transport interrupted" else pure Nothing
         sentBody recorded = do
