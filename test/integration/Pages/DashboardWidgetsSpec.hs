@@ -1046,10 +1046,14 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     let usage name cpu peak mem pct restarts = V.fromList [AE.String name, AE.String name, AE.toJSON (1 :: Double), AE.toJSON (cpu :: Double), AE.toJSON (peak :: Double), AE.toJSON (mem :: Double), AE.toJSON (pct :: Maybe Double), AE.toJSON (restarts :: Double)]
     onBoth samples Nothing (snd $ Widget.tableQuery containers Nothing) (V.fromList [usage "web" 0.5 0.75 300 (Just 75) 3, usage "worker" 0.1 0.1 100 Nothing 0])
 
-    -- Through the dashboard JSON API, with a client sort that cannot inject SQL.
-    dashId <- newDashboard tr' "" "Container table API"
-    void $ toBaseServantResponse tr' $ Api.apiDashboardWidgetUpsert testPid dashId containers{Widget.id = Just "containers", Widget.dbSource = Just Hasql.SqlTimefusion}
-    tableKey <- createTestAPIKey tr' testPid "container-table"
+    -- Through the dashboard JSON API, with a client sort that cannot inject SQL. Its own project: the demo
+    -- project's TimeFusion containers outlive a run (e2e seeds e2e-duplicate-container there), which
+    -- failed this table on a second local sign-off.
+    tablePid <- createTestProject tr' "Container table API"
+    void $ testServant tr' $ Dashboards.dashboardsPostH tablePid Dashboards.DashboardForm{Dashboards.title = "Container table API", Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
+    dashId <- UUIDId <$> dbOne @_ @UUID.UUID tr' [sql|SELECT id FROM projects.dashboards WHERE project_id = ?|] (Only tablePid)
+    void $ toBaseServantResponse tr' $ Api.apiDashboardWidgetUpsert tablePid dashId containers{Widget.id = Just "containers", Widget.dbSource = Just Hasql.SqlTimefusion}
+    tableKey <- createTestAPIKey tr' tablePid "container-table"
     for_
       [ (name, metric, value, stamp)
       | (name, cpu, memory, stamp) <- [("backend" :: Text, 0.25, 400, now), ("frontend", 0.5, 800, now), ("expired", 0.9, 900, addUTCTime (-48 * 3600) now)]
@@ -1059,7 +1063,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     let backend = ["backend", "backend", "1", "0.250", "0.250", "400", "", "0"]
         frontend = ["frontend", "frontend", "1", "0.500", "0.500", "800", "", "0"]
     for_ [(Nothing :: Maybe Text, [frontend, backend]), (Just "+container", [backend, frontend]), (Just "-container", [frontend, backend]), (Just "-container; SELECT 1", [frontend, backend])] \(sortParam, expected) -> do
-      result <- toBaseServantResponse tr' $ Dashboards.apiDashboardData testPid dashId Nothing (Just "containers") (Just "24h") Nothing Nothing [("table-sort", sortParam)]
+      result <- toBaseServantResponse tr' $ Dashboards.apiDashboardData tablePid dashId Nothing (Just "containers") (Just "24h") Nothing Nothing [("table-sort", sortParam)]
       -- Numbers by value: a numeric's scale prints per store (0.250 on Postgres, 0.2500000000 on TimeFusion).
       let byValue = map (map \t -> maybe t show (readMaybe @Double (toString t)))
       [(w.error, byValue w.textRows, w.columns) | w <- result.widgets :: [ApiTypes.RenderedWidget]] `shouldBe` [(Nothing, byValue expected, ["Container", "Service", "Pods", "CPU", "CPU peak", "Memory", "% of limit", "Restarts"])]
