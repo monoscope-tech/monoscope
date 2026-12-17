@@ -18,7 +18,7 @@
 </span>
 <a href="/p/<uuid>/dashboards/<uuid>" class="font-medium text-textStrong hover:text-textBrand hover:underline underline-offset-2">Tabbed Count</a>
 <button id="star-btn-<uuid>" class="inline-flex h-6 w-6 items-center justify-center rounded leading-none cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 [&amp;:hover&gt;svg]:text-iconWarning" aria-label="Add dashboard to favorites" data-tippy-content="Add to favorites" data-hx-post="/p/<uuid>/dashboards/<uuid>/star" data-hx-target="#star-btn-<uuid>" data-hx-swap="outerHTML">
-<svg class="icon w-4 h-4 text-iconNeutral" width="1em" height="1em" viewBox="0 0 576 512">
+<svg class="icon w-4 h-4 text-iconNeutral hover-only:opacity-0 hover-only:in-[.itemsListItem:hover]:opacity-100 in-focus-visible:opacity-100" width="1em" height="1em" viewBox="0 0 576 512">
 <g>
 <path d="M287.9 0c9.2 0 17.6 5.2 21.6 13.5l68.6 141.3 153.2 22.6c9 1.3 16.5 7.6 19.3 16.3s.5 18.1-5.9 24.5L433.6 328.4l26.2 155.6c1.5 9-2.2 18.1-9.7 23.5s-17.3 6-25.3 1.7l-137-73.2L151 509.1c-8.1 4.3-17.9 3.7-25.3-1.7s-11.2-14.5-9.7-23.5l26.2-155.6L31.1 218.2c-6.5-6.4-8.7-15.9-5.9-24.5s10.3-14.9 19.3-16.3l153.2-22.6L266.3 13.5C270.4 5.2 278.7 0 287.9 0zm0 79L235.4 187.2c-3.5 7.1-10.2 12.1-18.1 13.3L99 217.9 184.9 303c5.5 5.5 8.1 13.3 6.8 21L171.4 443.7l105.2-56.2c7.1-3.8 15.6-3.8 22.6 0l105.2 56.2L384.2 324.1c-1.3-7.7 1.2-15.5 6.8-21l85.9-85.1L358.6 200.5c-7.8-1.2-14.6-6.1-18.1-13.3L287.9 79z" />
 </g>
@@ -41,14 +41,25 @@
 </span>
 </div>
 <div class="w-48 max-md:hidden">
-<span class="badge badge-sm badge-neutral mr-1">@everyone</span>
+<span class="flex flex-wrap items-center gap-1">
+<span class="inline-flex items-center gap-1.5 text-xs text-textWeak">
+<svg class="icon h-3 w-3 text-iconNeutral" width="1em" height="1em" viewBox="0 0 640 640">
+<g>
+<path d="M320 256C355.3 256 384 227.3 384 192C384 156.7 355.3 128 320 128C284.7 128 256 156.7 256 192C256 227.3 284.7 256 320 256zM320 80C381.9 80 432 130.1 432 192C432 253.9 381.9 304 320 304C258.1 304 208 253.9 208 192C208 130.1 258.1 80 320 80zM296 400C238.6 400 192 446.6 192 504L192 520C192 533.3 181.3 544 168 544C154.7 544 144 533.3 144 520L144 504C144 420.1 212.1 352 296 352L344 352C427.9 352 496 420.1 496 504L496 520C496 533.3 485.3 544 472 544C458.7 544 448 533.3 448 520L448 504C448 446.6 401.4 400 344 400L296 400zM431.4 306.8C443.1 295.5 453 282.4 460.8 268C466.7 270.6 473.2 272 480 272C506.5 272 528 250.5 528 224C528 197.5 506.5 176 480 176L479.2 176C477.6 159.4 473.4 143.6 467.1 128.9C471.3 128.3 475.7 128 480 128C533 128 576 171 576 224C576 277 533 320 480 320C462.3 320 445.7 315.2 431.4 306.8zM160 128C164.4 128 168.7 128.3 172.9 128.9C166.6 143.6 162.4 159.5 160.8 176L160 176C133.5 176 112 197.5 112 224C112 250.5 133.5 272 160 272C166.8 272 173.3 270.6 179.2 268C187 282.4 196.9 295.5 208.6 306.8C194.4 315.2 177.8 320 160 320C107 320 64 277 64 224C64 171 107 128 160 128zM149.3 368C134.2 384.3 121.8 403 112.8 423.6C74.8 439.1 48 476.4 48 520C48 533.3 37.3 544 24 544C10.7 544 0 533.3 0 520C0 436.9 66.6 369.4 149.3 368zM527.2 423.6C518.2 403 505.7 384.2 490.7 368C573.4 369.4 640 436.9 640 520C640 533.3 629.3 544 616 544C602.7 544 592 533.3 592 520C592 476.4 565.2 439.1 527.2 423.6z" />
+</g>
+</svg>@everyone</span>
+</span>
 </div>
 <div class="w-48 max-md:hidden">
-<a class="badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary" data-hx-get="/p/<uuid>/dashboards?tag=overview" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">overview</a>
-<a class="badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary" data-hx-get="/p/<uuid>/dashboards?tag=http" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">http</a>
-<a class="badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary" data-hx-get="/p/<uuid>/dashboards?tag=logs" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">logs</a>
-<a class="badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary" data-hx-get="/p/<uuid>/dashboards?tag=traces" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">traces</a>
-<a class="badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary" data-hx-get="/p/<uuid>/dashboards?tag=events" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">events</a>
+<span class="flex items-center gap-1">
+<a class="badge badge-sm badge-neutral gap-1.5 cursor-pointer hover:border-strokeStrong whitespace-nowrap" data-hx-get="/p/<uuid>/dashboards?tag=overview" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">
+<span class="size-1.5 shrink-0 rounded-full bg-lime-400" aria-hidden="true">
+</span>overview</a>
+<a class="badge badge-sm badge-neutral gap-1.5 cursor-pointer hover:border-strokeStrong whitespace-nowrap" data-hx-get="/p/<uuid>/dashboards?tag=http" data-hx-target="#dashboardsTableContainer" data-hx-select="#dashboardsTableContainer" data-hx-swap="outerHTML" data-hx-push-url="true">
+<span class="size-1.5 shrink-0 rounded-full bg-blue-400" aria-hidden="true">
+</span>http</a>
+<span class="text-xs text-textWeak tabular-nums" data-tippy-content="logs, traces, events">+3</span>
+</span>
 </div>
 <div class="w-24 max-md:hidden">
 <span class="flex items-center gap-1.5 text-textWeak" data-tippy-content="89 widgets">

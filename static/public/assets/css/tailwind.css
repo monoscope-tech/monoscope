@@ -2615,8 +2615,8 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
 .dashboard-table th > div > span {
   min-width: 0;
 }
-/* A narrow table widget stacks each row: the label on its own line, then its metrics,
-   each named by its column (the hidden header's job). */
+/* A narrow table widget with more than a label and one value stacks each row: the label on
+   its own line, then its metrics, each named by its column (the hidden header's job). */
 .dashboard-table-wrap {
   container: dtable / inline-size;
 }
@@ -2632,16 +2632,16 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
   }
 }
 @container dtable (max-width: 30rem) {
-  .dashboard-table,
-  .dashboard-table tbody {
+  .dashboard-table-stacks,
+  .dashboard-table-stacks tbody {
     display: block;
     min-width: 0;
   }
-  .dashboard-table colgroup {
+  .dashboard-table-stacks colgroup {
     display: none;
   }
   /* Out of sight but still the table's column headers, for assistive tech. */
-  .dashboard-table thead {
+  .dashboard-table-stacks thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -2649,24 +2649,24 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .dashboard-table tbody tr {
+  .dashboard-table-stacks tbody tr {
     display: flex;
     flex-wrap: wrap;
     gap: 0.125rem 0.75rem;
     padding: 0.5rem 1rem;
     border-bottom: 1px solid color-mix(in oklch, var(--color-strokeWeak) 50%, transparent);
   }
-  .dashboard-table tbody :is(td, th) {
+  .dashboard-table-stacks tbody :is(td, th) {
     display: flex;
     align-items: baseline;
     gap: 0.25rem;
     padding: 0 !important;
     border: 0 !important;
   }
-  .dashboard-table tbody :is(td:first-child, th) {
+  .dashboard-table-stacks tbody :is(td:first-child, th) {
     flex-basis: 100%;
   }
-  .dashboard-table td:not(:first-child)::before {
+  .dashboard-table-stacks td:not(:first-child)::before {
     content: attr(data-label);
     color: var(--color-textWeak);
   }

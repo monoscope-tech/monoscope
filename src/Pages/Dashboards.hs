@@ -145,7 +145,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -860,7 +860,7 @@ widgetMetrics :: WidgetData es => Projects.ProjectId -> (Maybe Text, Maybe Text,
 widgetMetrics pid pageRange allParams widget =
   -- Bin at the density the widget renders at, so a server-prefilled chart and the
   -- browser's later /chart_data refetch agree on bucket width (and on cache key).
-  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ binDensityFor $ Just $ Widget.mapWidgetTypeToChartType widget.wType) allParams
+  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ Widget.widgetBinDensity widget.wType) allParams
   where
     (sinceStr, fromDStr, toDStr) = ownWindow widget pageRange
     (shapedQuery, dataType) = Widget.chartQuery widget
@@ -1802,7 +1802,7 @@ starButton_ pid dashId isStarred =
     ]
     $ faSprite_ "star" (if isStarred then "solid" else "regular")
     $ "w-4 h-4 "
-    <> if isStarred then "text-iconWarning" else "text-iconNeutral"
+    <> if isStarred then "text-iconWarning" else "text-iconNeutral hover-only:opacity-0 hover-only:in-[.itemsListItem:hover]:opacity-100 in-focus-visible:opacity-100"
 
 
 data DashboardNew = DashboardNew
@@ -2014,9 +2014,18 @@ dashboardsGet_ dg
                 forM_ (V.toList dash.tags) $ span_ [class_ "badge badge-sm badge-neutral"] . toHtml
 
             renderModifiedCol dash = span_ [class_ "text-xs text-textWeak tabular-nums", data_ "tippy-content" "Last modified date"] $ Components.localTimeFmt_ "MMM d, h:mm aaa" dash.updatedAt
-            renderTeamsCol dash = forM_ (getTeams dash) \team -> span_ [class_ "badge badge-sm badge-neutral mr-1"] $ toHtml $ "@" <> team.handle
-            renderTagsCol dash = forM_ (V.toList dash.tags) \tag ->
-              a_ ([class_ "badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary"] <> Components.swapTarget_ "dashboardsTableContainer" (dashboardsListUrl dg.projectId <> "?tag=" <> toUriStr tag)) $ toHtml tag
+            renderTeamsCol dash = span_ [class_ "flex flex-wrap items-center gap-1"] $ forM_ (getTeams dash) \team ->
+              if team.is_everyone
+                then span_ [class_ "inline-flex items-center gap-1.5 text-xs text-textWeak"] $ faSprite_ "users" "regular" "h-3 w-3 text-iconNeutral" >> toHtml ("@" <> team.handle)
+                else span_ [class_ "badge badge-sm badge-neutral"] $ toHtml $ "@" <> team.handle
+            -- Two tags keep every row one line; the dot is the tag's hashed series colour, so a tag reads the same in every row.
+            renderTagsCol dash = span_ [class_ "flex items-center gap-1"] do
+              let (shown, rest) = splitAt 2 $ V.toList dash.tags
+              forM_ shown \tag ->
+                a_ ([class_ "badge badge-sm badge-neutral gap-1.5 cursor-pointer hover:border-strokeStrong whitespace-nowrap"] <> Components.swapTarget_ "dashboardsTableContainer" (dashboardsListUrl dg.projectId <> "?tag=" <> toUriStr tag)) do
+                  span_ [class_ $ "size-1.5 shrink-0 rounded-full " <> Utils.serviceFillColor tag, Aria.hidden_ "true"] ""
+                  toHtml tag
+              unless (null rest) $ span_ [class_ "text-xs text-textWeak tabular-nums", data_ "tippy-content" $ T.intercalate ", " rest] $ toHtml $ "+" <> show @Text (length rest)
 
             renderWidgetsCol dash = do
               let count = getWidgetCount dash

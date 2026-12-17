@@ -698,11 +698,11 @@ const setStatValue = (widgetData: WidGetData, stats: ChartDataResponse['stats'],
   // textContent (not innerHTML): values are plain text, and the max/min prefix is a literal "<"/">".
   if ((stats.count ?? 0) > 0) {
     // A heatmap's unit labels its buckets; its cells, and so its headline, are counts.
-    const formatted = widgetData.chartType === 'heatmap' ? formatNumber(Number(stats.sum)) : formatStatValue(statScalar(stats, widgetData.summarizeBy, from, to), widgetData.unit || '', widgetData.decimals);
+    const formatted = widgetData.chartType === 'heatmap' ? formatNumber(Number(stats.sum)) : formatStatValue(statScalar(stats, widgetData.summarizeBy, from, to), widgetData.headlineUnit ?? widgetData.unit ?? '', widgetData.decimals);
     value.textContent = widgetData.summarizeByPrefix ? `${widgetData.summarizeByPrefix} ${formatted}` : formatted;
   } else {
     // No error rows is zero errors, not missing data.
-    value.textContent = widgetData.seriesIntent === 'error' ? formatStatValue(0, widgetData.unit || '', widgetData.decimals) : NO_DATA_VALUE;
+    value.textContent = widgetData.seriesIntent === 'error' ? formatStatValue(0, widgetData.headlineUnit ?? widgetData.unit ?? '', widgetData.decimals) : NO_DATA_VALUE;
   }
   value.classList.remove('hidden');
 };
@@ -719,13 +719,14 @@ export const chartDataUrl = ({
   sqlSig,
   pid,
   chartType,
+  binDensity,
   dbSource,
   timeFrom,
   timeTo,
   dashboardId,
   widgetType,
   scope,
-}: Pick<WidGetData, 'chartId' | 'query' | 'querySQL' | 'rollupSQL' | 'rollupFrom' | 'sqlSig' | 'pid' | 'chartType' | 'dbSource' | 'timeFrom' | 'timeTo' | 'dashboardId' | 'widgetType' | 'scope'>): string => {
+}: Pick<WidGetData, 'chartId' | 'query' | 'querySQL' | 'rollupSQL' | 'rollupFrom' | 'sqlSig' | 'pid' | 'chartType' | 'binDensity' | 'dbSource' | 'timeFrom' | 'timeTo' | 'dashboardId' | 'widgetType' | 'scope'>): string => {
   const params = new URLSearchParams(window.location.search);
   params.set('pid', pid);
   if (dashboardId) params.set('dashboard_id', dashboardId);
@@ -744,9 +745,8 @@ export const chartDataUrl = ({
     const defaultWindow = document.querySelector<HTMLElement>('[data-default-window]')?.dataset.defaultWindow;
     if (defaultWindow) params.set('since', defaultWindow);
   }
-  // Lets the server size bin_auto buckets for how this widget renders: a line
-  // chart carries twice the points a bar chart can show legibly.
-  if (chartType) params.set('chart_type', chartType);
+  // Lets the server size bin_auto buckets for how this widget renders (Widget.widgetBinDensity).
+  if (binDensity ?? chartType) params.set('chart_type', binDensity ?? chartType);
   // SQL widgets can explicitly target Postgres. Leaving this out makes the
   // server select TimeFusion by default, where application rollup tables do
   // not exist.
@@ -1061,6 +1061,7 @@ declare global {
 
 type WidGetData = {
   chartType: string;
+  binDensity?: string;
   decimals?: number | null;
   opt: Record<string, any>;
   chartId: string;
@@ -1080,6 +1081,7 @@ type WidGetData = {
   queryAST: string;
   legendPosition?: string;
   unit?: string;
+  headlineUnit?: string;
   alertThreshold?: number | null;
   seriesIntent?: string | null;
   warningThreshold?: number | null;
