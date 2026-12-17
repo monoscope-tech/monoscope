@@ -659,7 +659,7 @@ refuse =
   throwError . problem Servant.err400 . \case
     KqlInvalid err -> ApiProblem PInvalidQuery ("Invalid query: " <> err) Nothing Nothing Nothing
     KqlUnknownField col raw -> ApiProblem PUnknownField ("Unknown field \"" <> col <> "\"") (Just col) (Just $ "quote it as \"" <> col <> "\" to search text, or use 'field == value' for equality") (Just raw)
-    KqlFailed raw -> ApiProblem PQueryFailed (summary raw) Nothing Nothing (Just raw)
+    KqlFailed raw -> ApiProblem PQueryFailed (summary raw) Nothing ("narrow the time range or add a filter" <$ guard ("statement timeout" `T.isInfixOf` raw)) (Just raw)
     ExpandMissingKey -> ApiProblem PRequired "Missing key" (Just "key") Nothing Nothing
     ExpandUnknownKind -> ApiProblem PInvalidValue "kind must be session or pattern" (Just "kind") Nothing Nothing
   where

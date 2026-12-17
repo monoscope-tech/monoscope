@@ -56,7 +56,7 @@ import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Config qualified as Config
 import System.Environment (setEnv, unsetEnv)
-import System.IO.Error (userError)
+import System.IO.Error (IOError, userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Server qualified as Server
 import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
@@ -574,6 +574,10 @@ spec = describe "API v1" do
       ingestLog tr apiKey marker (addUTCTime (-30) frozenTime)
       let bodyIs q = V.length . (.logsData) <$> runB (ApiH.apiEventsQuery Log.queryEvents testPid (body :: ApiT.EventsQuery){ApiT.query = Just q})
       (,) <$> bodyIs ("body == \"" <> marker <> "\"") <*> bodyIs ("body in (\"" <> marker <> "\", \"other\")") `shouldReturn` (1, 1)
+      -- A query the store refused answered "! AnnotatedException !", the first line of the
+      -- annotated exception's display, so API and MCP callers never learned why.
+      runB (ApiH.apiEventsQuery Log.queryEvents testPid (body :: ApiT.EventsQuery){ApiT.query = Just "duration > \"abc\""}) `shouldThrow` \(e :: IOError) ->
+        let shown = show @Text e in not ("AnnotatedException" `T.isInfixOf` shown) && "abc" `T.isInfixOf` shown
 
       issues <- runB $ ApiH.apiIssuesList testPid Nothing Nothing Nothing Nothing Nothing
       (issues.perPage > 0, issues.totalCount >= 0) `shouldBe` (True, True)
