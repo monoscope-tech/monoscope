@@ -54,6 +54,14 @@ Wiki revisions retain the actual writing attempt and shared run.
 Usage distinguishes model calls, missing receipts, verifier checks, workspace allocations and retained media.
 Cost estimates remain separate from customer charges.
 
+## GitHub App registration
+
+Connecting a repository installs the configured App. All installations inherit its event subscriptions. Changing the installation URL cannot request additional webhook events.
+
+For a new self-hosted registration, run `python3 scripts/github-app.py https://monoscope.example YOUR_ORG` with the public Monoscope URL. Omit the organization for a personal registration. Open the printed [prefilled GitHub form](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-using-url-parameters), choose a unique name and set a webhook secret in GitHub. Set the App slug, ID, webhook secret, private key and OAuth credentials from this registration in the corresponding variables in `.env.example`. Keep secrets out of registration URLs.
+
+For an existing registration, edit **Permissions & events** and save changes. Keep push and PR events, including review summaries, inline comments and review threads. Resolving or reopening a thread does not request another fix. Verify a public App with `gh api apps/monoscope-bot --jq '{events,permissions}'` using its actual slug.
+
 ## Pull request triggers and proof
 
 Each linked repository chooses when reviews run: **Ready pull requests** (the default), **Drafts and ready pull requests**, or **Only when asked**.
