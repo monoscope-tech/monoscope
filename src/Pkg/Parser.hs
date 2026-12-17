@@ -608,7 +608,10 @@ sqlFromQueryComponents sqlCfg qc =
     -- recency filter; without it time_bucket groups across all history and max
     -- returns the all-time peak bucket.
     alertSince mins = timestampCol <> " >= NOW() - INTERVAL '" <> show @Text @Int mins <> " minutes'"
-    alertTimeFilter = alertSince sqlCfg.alertLookbackMins
+    -- A monitor reads telemetry, not monitor output: its own alert event (level ERROR, body
+    -- "<title>: alerting") kept any monitor matching its title or level alerting forever.
+    -- `kind` is a rollup dimension, so this keeps rollup-served monitors off the raw table.
+    alertTimeFilter = alertSince sqlCfg.alertLookbackMins <> memptyIfFalse (fromTable == "otel_logs_and_spans") " AND kind <> 'alert'"
     -- One reading over the window the monitor was configured with ("include rows
     -- from the last N minutes", already applied by 'alertTimeFilter'). The chart's
     -- time bucket is deliberately dropped: it exists to draw a series, and taking
