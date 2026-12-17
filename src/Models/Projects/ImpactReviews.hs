@@ -94,6 +94,7 @@ module Models.Projects.ImpactReviews (
   advance,
   recordProgress,
   progressComment,
+  lastPublished,
   setProgressComment,
 ) where
 
@@ -428,9 +429,7 @@ receiveEvent request event =
       -- An ask on a running review only waits in its request: releaseRun reruns the review for it once it finishes.
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
-      result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
-      -- An ask answers below itself, so it does not reuse the comment an earlier review of this head updated.
-      progress_comment_id = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.progress_comment_id END
+      result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
     WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id
@@ -650,8 +649,7 @@ releaseRun lease@(Lease run _) = void $ withLease lease do
   Hasql.executeTx
     [HI.sql|WITH queued AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
-        result = CASE WHEN request->>'command' = 'setup' THEN result END,
-        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
+        result = CASE WHEN request->>'command' = 'setup' THEN result END
       WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
@@ -1159,6 +1157,17 @@ recordProgress lease@(Lease run _) event =
     next <$ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = #{Aeson next} WHERE id = #{run.id}|]
 
 
+-- | The latest earlier finished review of this pull request with a result, which a stopped run's comment keeps showing.
+lastPublished :: DB es => ReviewRun -> Eff es (Maybe ReviewRun)
+lastPublished run =
+  fmap join
+    . traverse (getRun . HI.getOneColumn)
+    =<< Hasql.interpOne
+      [HI.sql|SELECT p.id FROM projects.pr_review_runs p WHERE p.thread_id = #{run.threadId} AND p.id <> #{run.id}
+        AND p.state = #{Completed} AND p.result IS NOT NULL AND p.request->>'command' IS DISTINCT FROM 'setup'
+        ORDER BY p.finished_at DESC NULLS LAST LIMIT 1|]
+
+
 -- | The comment a run still owns: a newer run of the pull request takes it over by updating it or finishing.
 progressComment :: DB es => ReviewRun -> Eff es (Maybe Int64)
 progressComment run =
@@ -1166,7 +1175,7 @@ progressComment run =
     <$> Hasql.interpOne
       [HI.sql|SELECT r.progress_comment_id FROM projects.pr_review_runs r WHERE r.id = #{run.id}
     AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs n WHERE n.thread_id = r.thread_id AND n.created_at > r.created_at
-      AND (n.progress_comment_id = r.progress_comment_id OR n.state = #{Completed}))|]
+      AND n.request->>'command' IS DISTINCT FROM 'setup' AND (n.progress_comment_id = r.progress_comment_id OR n.state = #{Completed}))|]
 
 
 setProgressComment :: DB es => Lease -> Int64 -> Eff es ()
