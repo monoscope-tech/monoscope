@@ -3295,17 +3295,30 @@ spec = around withTestResources $ describe "Production impact reviews" do
     record "node proof.mjs" 0
     record "node broken-proof.mjs" 1
     let claim = AE.object ["title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt shows Retried once." :: Text), "proofKeys" AE..= (["proof-1"] :: [Text])]
-    dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value])], old.id)
+        oldProofs = [Impact.ProofLink "proof-1" side (if side == Agent.Base then T.replicate 40 "d" else revision) (Just $ if side == Agent.Base then 1 else 0) "/gif" "/mp4" "/cast" (Just False) Nothing Nothing Nothing | side <- [Agent.Base, Agent.Head]]
+        carried = "proof-1@" <> T.take 8 revision
+    dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value]), "proofs" AE..= oldProofs], old.id)
     runQueryEffect tr $ Reviews.releaseRun oldLease
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
     Just new <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
     -- More dashboard queries than the evidence cap: the agent is told, and the PR comment is not.
     dbExec tr "INSERT INTO projects.dashboards (project_id, created_by, title, schema) VALUES (?, (SELECT id FROM users.users LIMIT 1), 'Capped', ?)" (testPid, Aeson $ AE.object ["widgets" AE..= [AE.object ["query" AE..= ("| take " <> show @Text n)] | n <- [1 .. 21 :: Int]]])
     prompt <- newIORef ""
-    void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") next 1) $ repositoryReview (\request _ _ _ -> writeIORef prompt request.prompt $> Left "stop") $ tryAny $ Impact.reviewPullRequest new.id
-    readIORef prompt >>= (`shouldContainAll` ["An earlier review of this pull request, at " <> revision, "node proof.mjs", "The receipt shows Retried once.", "\"evidenceLimitReached\":[\"dashboard queries\"]"])
-    -- Only scripts that passed on the head are offered, and the old run's proof keys are not citable.
-    readIORef prompt >>= (`shouldNotSatisfy` \p -> any (`T.isInfixOf` p) ["broken-proof.mjs", "proof-1"])
+    let compared = withHTTPResponses \_ endpoint -> pure if "/compare/" `T.isInfixOf` toText endpoint then Just $ AE.encode $ AE.object ["files" AE..= ([AE.object ["filename" AE..= ("README.md" :: Text), "status" AE..= ("modified" :: Text)]] :: [AE.Value])] else Nothing
+        reviewNew agent = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") next 1) $ compared $ agent $ tryAny $ Impact.reviewPullRequest new.id
+    void $ reviewNew $ repositoryReview \request _ _ _ -> writeIORef prompt request.prompt $> Left "stop"
+    readIORef prompt >>= (`shouldContainAll` ["An earlier review of this pull request, at " <> revision, "node proof.mjs", "The receipt shows Retried once.", "\"evidenceLimitReached\":[\"dashboard queries\"]", carried, "Files changed since then: README.md"])
+    -- Only scripts that passed on the head are offered.
+    readIORef prompt >>= (`shouldNotSatisfy` T.isInfixOf "broken-proof.mjs")
+    -- carriedClaim_citesTheEarlierRecordingAndNamesItsCommit: a claim whose code did not change is not recorded again.
+    let draft = AE.object ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "summary" AE..= ("Adds a retry count to the receipt." :: Text), "assessments" AE..= ([AE.object ["dimension" AE..= d, "grade" AE..= Impact.Good, "gaps" AE..= ([] :: [Text])] | d <- universe @Impact.Dimension] :: [AE.Value]), "claims" AE..= ([AE.object ["missingData" AE..= False, "title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt still shows Retried once." :: Text), "proofKeys" AE..= ([carried] :: [Text])]] :: [AE.Value])]
+    void $ reviewNew $ interpose @Agent.CodeReview \env -> \case
+      Agent.ReviewRepository _ _ _ _ _ _ _ _ _ check -> localSeqUnliftIO env \unlift -> (decodeUtf8 (AE.encode draft) <$) <$> unlift (check draft)
+      operation -> pure $ refuse operation
+    Just reviewed <- runQueryEffect tr $ Reviews.getRun new.id
+    stored <- maybe (fail "no result") (either fail pure . AET.parseEither AE.parseJSON) reviewed.result
+    (map (.proofKeys) (fold stored.claims), map (.key) (fold stored.proofs)) `shouldBe` ([[carried]], [carried, carried])
+    Impact.renderReview "https://app.monoscope.tech" reviewed (Impact.GitHubComment True "/run" Nothing) stored `shouldSatisfy` T.isInfixOf ("The receipt still shows Retried once. · tested at <code>" <> T.take 8 revision <> "</code>")
 
   it "reviewTriggers_draftsFollowTheModeAndMembersCanAskInEveryMode" \tr -> do
     setup tr

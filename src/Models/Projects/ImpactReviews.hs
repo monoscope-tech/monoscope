@@ -87,6 +87,7 @@ module Models.Projects.ImpactReviews (
   recordSetupFailure,
   PriorReview (..),
   priorReview,
+  carriedKey,
   proofSides,
   proofFile,
   ClaimState (..),
@@ -1039,19 +1040,30 @@ data ProofRecipe = ProofRecipe {setup :: Text, revision :: Text, stage :: Int16,
   deriving anyclass (HI.DecodeRow)
 
 
--- | The latest earlier review of this pull request: its claims (without their proof keys) and the
--- scripts whose head recording passed, so a review of a new push re-proves them the same way.
-data PriorReview = PriorReview {revision :: Text, claims :: AE.Value, scripts :: AE.Value}
+-- | The latest earlier review of this pull request: its claims, the scripts whose head recording passed, so a
+-- review of a new push re-proves them the same way, and its recorded proofs, which a claim whose code did not
+-- change carries over. Their keys gain @\@<revision>@ ('carriedKey'), so they never collide with this review's own.
+data PriorReview = PriorReview {revision :: Text, base :: Maybe Text, claims :: AE.Value, scripts :: AE.Value, proofs :: AE.Value}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
+
+
+-- | A proof key as a later review cites it; one carried before keeps the revision it was recorded at.
+--
+-- >>> map (carriedKey "abcdef0123") ["proof-1", "proof-2@1234abcd"]
+-- ["proof-1@abcdef01","proof-2@1234abcd"]
+carriedKey :: Text -> Text -> Text
+carriedKey revision key = if "@" `T.isInfixOf` key then key else key <> "@" <> T.take 8 revision
 
 
 priorReview :: DB es => ReviewRun -> Eff es (Maybe PriorReview)
 priorReview run =
   Hasql.interpOne
-    [HI.sql|SELECT p.revision,
-      coalesce((SELECT jsonb_agg(c - 'proofKeys') FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.result->'claims') = 'array' THEN p.result->'claims' ELSE '[]' END) c), '[]'),
-      coalesce((SELECT jsonb_agg(DISTINCT s.script) FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.side = 'head' AND s.exit_code = 0 AND s.script IS NOT NULL), '[]')
+    [HI.sql|SELECT p.revision, p.base,
+      coalesce((SELECT jsonb_agg(jsonb_set(c, '{proofKeys}', coalesce((SELECT jsonb_agg(CASE WHEN k LIKE '%@%' THEN k ELSE k || '@' || left(p.revision, 8) END) FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c->'proofKeys') = 'array' THEN c->'proofKeys' ELSE '[]' END) k), '[]')))
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.result->'claims') = 'array' THEN p.result->'claims' ELSE '[]' END) c), '[]'),
+      coalesce((SELECT jsonb_agg(DISTINCT s.script) FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.side = 'head' AND s.exit_code = 0 AND s.script IS NOT NULL), '[]'),
+      CASE WHEN p.dismissed_by IS NULL AND jsonb_typeof(p.result->'proofs') = 'array' THEN p.result->'proofs' ELSE '[]' END
     FROM projects.pr_review_runs p JOIN projects.pr_review_runs r ON r.id = #{run.id}
     WHERE p.thread_id = r.thread_id AND p.revision <> r.revision AND p.created_at < r.created_at
       AND (jsonb_typeof(p.result->'claims') = 'array' OR EXISTS (SELECT 1 FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.script IS NOT NULL))
