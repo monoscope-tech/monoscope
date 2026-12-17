@@ -86,6 +86,7 @@ module Pkg.Git (
   CommentThread (..),
   CommentAuthor (..),
   publishPullRequestComment,
+  CommentTarget (..),
   reactToComment,
   canWrite,
   ConfigurationPullRequest (..),
@@ -715,6 +716,8 @@ newtype CommentAuthor = CommentAuthor {login :: Text}
 
 -- | A pull request's conversation, or the review comments attached to diff lines.
 data CommentThread = Conversation | Inline
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data Visibility = Public | Private | Internal
@@ -809,7 +812,7 @@ advanced c = c.status `elem` ["ahead", "identical"]
 
 
 listPullRequestComments :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int -> Eff es (Either Text [PullRequestComment])
-listPullRequestComments conn repo thread number = paginate 100 \page -> githubJson conn repo ((case thread of Conversation -> "/issues/"; Inline -> "/pulls/") <> show number <> "/comments?per_page=100&page=" <> show page)
+listPullRequestComments conn repo thread number = paginate 100 \page -> githubJson conn repo (commentResource thread <> show number <> "/comments?per_page=100&page=" <> show page)
 
 
 githubJson :: (AE.FromJSON a, W.HTTP :> es) => GitConn -> RepoRef -> Text -> Eff es (Either Text a)
@@ -841,11 +844,19 @@ canWrite conn repo login
   | otherwise = fmap ((`elem` ["admin", "maintain", "write"]) . (.permission)) <$> githubJson @CollaboratorPermission conn repo ("/collaborators/" <> login <> "/permission")
 
 
--- | Acknowledge a comment with a reaction, e.g. @eyes@ when an ask is queued.
-reactToComment :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> Text -> Eff es (Either Text ())
-reactToComment conn repo commentId content
+data CommentTarget = Comment CommentThread Int64 | SubmittedReview Int64
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+reactToComment :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int64 -> Text -> Eff es (Either Text ())
+reactToComment conn repo thread cid content
   | conn.host /= GitHub = pure $ Left "Pull request reviews require GitHub"
-  | otherwise = void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show commentId <> "/reactions")) (AE.object ["content" AE..= content]))
+  | otherwise = void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo $ commentResource thread <> "comments/" <> show cid <> "/reactions") (AE.object ["content" AE..= content]))
+
+
+commentResource :: CommentThread -> Text
+commentResource = \case Conversation -> "/issues/"; Inline -> "/pulls/"
 
 
 data ConfigurationPullRequest = ConfigurationPullRequest

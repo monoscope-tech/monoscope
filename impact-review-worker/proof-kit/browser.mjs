@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
 // Guest commands run with a reset environment, so the kit finds its own browsers.
@@ -19,8 +20,19 @@ async function appUrl() {
   let url;
   try { url = readFileSync(join(proofDir, 'app-url'), 'utf8').split('\n')[0].trim(); } catch {}
   if (!url) throw new Fatal(11, `no app URL in ${proofDir}/app-url`);
-  try { await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10000) }); } catch { throw new Fatal(11, `${url} is not answering`); }
-  return url;
+  const deadline = AbortSignal.timeout(10000);
+  for (let delay = 100; ; delay = Math.min(delay * 2, 1000)) {
+    try {
+      const response = await fetch(url, { redirect: 'manual', signal: deadline });
+      await response.body?.cancel();
+      if (![502, 503, 504].includes(response.status)) return url;
+    } catch (error) {
+      if (!['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET'].includes(error.cause?.code)) break;
+    }
+    if (deadline.aborted) break;
+    await sleep(delay, undefined, { signal: deadline }).catch(() => {});
+  }
+  throw new Fatal(11, `${url} is not answering`);
 }
 
 async function launch() {

@@ -57,11 +57,13 @@ Cost estimates remain separate from customer charges.
 ## Pull request triggers and proof
 
 Each linked repository chooses when reviews run: **Ready pull requests** (the default), **Drafts and ready pull requests**, or **Only when asked**.
-In every mode, an owner, member or collaborator can comment `@monoscope review`, `@monoscope test` or `@monoscope prove it`.
-Text after the command is passed to the agent as an untrusted focus note.
-Monoscope reacts with 👀 when it queues the ask. An ask for a head that is already under review joins that review and records no new proof.
-The GitHub App must subscribe to `issue_comment` events and hold `pull_requests: write` to react.
-Automatic runs skip pull requests that change only documentation, tests or CI. An ask always reviews.
+In every mode, a repository writer can ask for a review or proof in the conversation, in a submitted review or on a line of code. Use `@monoscope review`, `@Monoscope prove it` or `@monoscope-bot please verify this`. Add a focus after the command. Monoscope acknowledges comments with 👀 and replies to review summaries in the conversation. A request on a queued revision updates the queued work. A new comment during a review requests a follow-up run even if it repeats the same words. If several arrive while the review runs, the latest one supplies the focus.
+
+Automatic runs skip changes limited to documentation or tests. An explicit proof request asks for a recording or an explanation of what blocked it.
+
+For a Monoscope fix, describe the change and include `@monoscope update`. Monoscope takes the entire comment and file location as untrusted input. Auto Fix must still be authorized. The worker revises the fix from its original base and repeats regression testing, independent review and artifact verification. It replaces the bot commit on the same branch with a Git lease pinned to the previous verified commit. Pushing your own changes prevents that replacement.
+
+Subscribe the GitHub App to `pull_request`, `issue_comment`, `pull_request_review` and `pull_request_review_comment`. Keep `pull_requests: write` for replies and `contents: write` for fix publication. A review can have an empty summary and still contain inline requests. Check both event types in the App’s recent deliveries when investigating a missed mention.
 
 `record_proof {claim, command}` replays one bash command under asciinema in fresh verifier VMs, on the base and the head.
 
@@ -73,7 +75,9 @@ Signed links at `/p/<project>/reviews/<review>/proofs/<file>` serve the media, s
 A UI proof's browser recording is drawn inside a browser window, titled and addressed from the `page.tsv` the proof writes, and its preview is an animated WebP cut from that framed video.
 `plan_proofs {claims}` lists the claims before they are recorded. The review comment then updates in place as each goes from pending to running to recorded (`projects.pr_review_runs.proof_progress`), and the finished review replaces that comment. Progress updates are best effort and skipped when publication is not allowed.
 One recording can prove several planned claims (`record_proof`'s `covers`), so a review can check up to twelve. Anything a recording shows broken that the PR does not claim to change is reported as a "New issue found while testing" callout. The comment's footer asks "Did the proof get it right?"; its signed Yes and No links record `pr_review_runs.rating`.
-A saved proof setup is offered only while `.monoscope/PROOF.md` is unchanged since the revision it was recorded at.
+For a browser command with no setup, the worker can reuse a browser-ready setup from the same project and repository. It skips this fallback on forks, setup-only runs, a failed setup or an unavailable comparison, and when files under `.monoscope/` changed. An explicit setup takes precedence.
+
+Workspace preparation looks for independent services up to two directories below the root. Node projects use the lockfile’s package manager. Python services with uv and Rust services with Cargo use locked dependencies. Go modules compile tests without running test cases. The prepared build is a cache. Each proof still has to build the checked-out revision and start the services it needs.
 `make ship` retags the worker image and leaves the restart to a transient unit on the worker host, which waits until no review or workspace build is running (at most 50 minutes), so a deploy never kills a review.
 A claim graded `matches` or `differs` must cite a recorded proof key. The model cannot claim a recording that does not exist.
 The guest image needs `asciinema`, and a writable `/dev/shm` (mounted by `guest-init.sh`). The worker image needs `agg` and `ffmpeg`.

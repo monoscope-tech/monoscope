@@ -24,13 +24,13 @@ while IFS= read -r dir; do
     if [ -f pnpm-lock.yaml ]; then try pnpm install --frozen-lockfile; run=(pnpm run)
     elif [ -f yarn.lock ]; then
       if [ -f .yarnrc.yml ]; then try yarn install --immutable; else try yarn install --frozen-lockfile; fi; run=(yarn run)
-    elif [ -f package-lock.json ]; then try npm ci; run=(npm run)
+    elif [ -f package-lock.json ]; then try npm ci --prefer-offline --no-audit --no-fund; run=(npm run)
     elif [ "$dir" = . ] && has npm; then try npm install; run=(npm run)
     else exit
     fi
     grep -q '"build":' package.json && try "${run[@]}" build
   )
-done < <(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -exec dirname {} \; | sort)
+done < <(find . -maxdepth 3 \( -name node_modules -o -name vendor -o -name .venv \) -prune -o -name package.json -exec dirname {} \; | sort)
 
 if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; then
   # Template Haskell often embeds built assets (Talstack hashes its Tailwind output), so build them first.
@@ -49,22 +49,32 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
 elif [ -f stack.yaml ] && has stack; then try stack build --test --no-run-tests --fast
 fi
 
-[ -f Cargo.toml ] && has cargo && try cargo test --no-run --locked
-[ -f go.mod ] && has go && try go test -run '^$' ./...
+# Independent services in a monorepo. A workspace member without its own lock uses its parent's cache.
+warm_service() {
+  [ -f Cargo.toml ] && { [ "$1" = . ] || [ -f Cargo.lock ]; } && has cargo && try cargo test --no-run --locked
+  [ -f go.mod ] && has go && try go test -run '^$' ./...
 
-if [ -f uv.lock ] && has uv; then try uv sync --all-extras
-elif [ -f poetry.lock ] && has poetry; then try poetry install --no-interaction
-elif has python3 && { [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f setup.py ]; }; then
-  try python3 -m venv .venv
-  [ -f requirements.txt ] && try .venv/bin/pip install -r requirements.txt
-  [ -f requirements-dev.txt ] && try .venv/bin/pip install -r requirements-dev.txt
-  { [ -f pyproject.toml ] || [ -f setup.py ]; } && try .venv/bin/pip install -e .
-fi
+  if [ -f uv.lock ] && has uv; then try uv sync --locked --all-extras
+  elif [ -f poetry.lock ] && has poetry; then try poetry install --no-interaction
+  elif { [ "$1" = . ] || [ -f requirements.txt ]; } && has python3 && { [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f setup.py ]; }; then
+    try python3 -m venv .venv
+    [ -f requirements.txt ] && try .venv/bin/pip install -r requirements.txt
+    [ -f requirements-dev.txt ] && try .venv/bin/pip install -r requirements-dev.txt
+    { [ -f pyproject.toml ] || [ -f setup.py ]; } && try .venv/bin/pip install -e .
+  fi
 
-if [ -f pom.xml ] && has mvn; then try mvn -q -B test-compile
-elif { [ -f build.gradle ] || [ -f build.gradle.kts ]; }; then
-  if [ -x ./gradlew ]; then try ./gradlew --no-daemon testClasses; elif has gradle; then try gradle --no-daemon testClasses; fi
-fi
+  if [ -f pom.xml ] && has mvn; then try mvn -q -B test-compile
+  elif { [ -f build.gradle ] || [ -f build.gradle.kts ]; }; then
+    if [ -x ./gradlew ]; then try ./gradlew --no-daemon testClasses; elif has gradle; then try gradle --no-daemon testClasses; fi
+  fi
 
-[ -f Gemfile ] && has bundle && try bundle install
+  [ -f Gemfile ] && has bundle && try bundle install
+}
+
+warm_service .
+while IFS= read -r dir; do
+  (cd "$dir" && warm_service "$dir")
+done < <(find . -maxdepth 3 \( -name vendor -o -name node_modules -o -name .venv -o -name target -o -name .git \) -prune -o \
+  \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name Gemfile \) \
+  -exec dirname {} \; | sort -u | grep -v '^\.$')
 exit 0

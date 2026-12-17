@@ -693,7 +693,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     -- replays it on both revisions and keeps only what asciinema recorded.
                     recordProof request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
                       Left _ -> pure $ Left "Tool arguments do not match the host contract"
-                      Right proof -> do
+                      Right supplied -> do
+                        let fallback = guard ("proof-browser " `T.isInfixOf` supplied.shellCommand) *> hooks.browserSetup
+                            proof = supplied{setup = supplied.setup <|> fallback} :: ProofArgs
                         taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
                         if taken >= proofBudget
                           then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
