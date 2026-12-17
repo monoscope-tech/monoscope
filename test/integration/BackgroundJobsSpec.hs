@@ -6,6 +6,7 @@ module BackgroundJobsSpec (spec) where
 
 import BackgroundJobs qualified
 import Codec.Compression.GZip qualified as GZip
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Concurrent.STM (check)
 import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO, uninterruptibleMask_)
@@ -32,6 +33,7 @@ import Effectful (runEff)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Ki qualified
+import Log (LogLevel (..))
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
@@ -53,9 +55,9 @@ import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parse
 import Pkg.TestUtils
 import Servant qualified
 import System.Config qualified as Config
-import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
-import System.Server qualified as Server
 import System.Environment (setEnv, unsetEnv)
+import System.Posix.Signals (Handler (Ignore), installHandler, raiseSignal, sigINT, sigTERM)
+import System.Server qualified as Server
 import System.Timeout qualified as Timeout
 import UnliftIO.Async (cancel, concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, finally, tryAny)
@@ -90,7 +92,7 @@ spec = around withTestResources do
       (traverse_ \(signal, previous) -> void $ installHandler signal previous Nothing)
       \_ ->
         Server.awaitShutdown
-          (const pass)
+          (\_ _ -> pass)
           False
           Server.ShutdownPlan
             { services = [takeMVar entered]
@@ -99,13 +101,21 @@ spec = around withTestResources do
             }
     readIORef events `shouldReturn` ["drain finished", "worker stopped"]
 
+  it "serverShutdown_sigtermIsRoutineNotAttention" \_ -> do
+    logged <- newIORef ([] :: [(LogLevel, Text)])
+    Server.awaitShutdown
+      (\level msg -> modifyIORef' logged (<> [(level, msg)]))
+      False
+      Server.ShutdownPlan{services = [raiseSignal sigTERM >> forever (threadDelay maxBound)], workers = [], drainWorkers = pass}
+    readIORef logged `shouldReturn` [(LogInfo, "SIGINT/SIGTERM received; shutting down")]
+
   it "serverStartup_failureRetiresAlreadyStartedWorkers" \_ -> do
     release <- newEmptyMVar
     escaped <- newEmptyMVar
     outcome <-
       tryAny
         $ Server.awaitShutdown
-          (const pass)
+          (\_ _ -> pass)
           False
           Server.ShutdownPlan
             { workers = [takeMVar release >> putMVar escaped ()]
@@ -128,7 +138,7 @@ spec = around withTestResources do
             }
     Timeout.timeout
       5_000_000
-      ( withAsync (Server.awaitShutdown (const pass) False plan) \server -> do
+      ( withAsync (Server.awaitShutdown (\_ _ -> pass) False plan) \server -> do
           takeMVar entered `shouldReturn` Unmasked
           cancel server
           takeMVar stopped
@@ -408,7 +418,8 @@ spec = around withTestResources do
     -- returns; JQAll would block in the general runner and claim the job.
     let longOnly = tr.trATCtx{Config.config = tr.trATCtx.config{Config.jobQueues = Config.JQLong}}
     bracket_ (setEnv "IMPACT_REVIEW_VM_SLOTS" "0,0,0") (unsetEnv "IMPACT_REVIEW_VM_SLOTS")
-      $ Timeout.timeout 5_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger longOnly tr.trTracerProvider) `shouldReturn` Just ()
+      $ Timeout.timeout 5_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger longOnly tr.trTracerProvider)
+      `shouldReturn` Just ()
     dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'ExpireShareEvents' AND status = 'queued'|] () `shouldReturn` 1
 
   -- A session lock taken and released by separate pool checkouts only worked while both landed on

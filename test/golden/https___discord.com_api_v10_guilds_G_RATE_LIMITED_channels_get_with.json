@@ -1,0 +1,1 @@
+{"originalRequest": "", "respBody": "{\"message\": \"You are being rate limited.\", \"retry_after\": 0.5, \"global\": false}", "responseEarlyHints": [], "responseHeaders": [["Content-Type", "application/json"], ["Retry-After", "1"]], "statusCode": 429, "statusMessage": "Too Many Requests", "thrown": true}

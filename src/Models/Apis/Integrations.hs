@@ -13,6 +13,7 @@ module Models.Apis.Integrations (
   Channel (..),
   getDiscordChannels,
   foreignDiscordChannels,
+  DiscordChannelRefusal (..),
   getProjectSlackData,
   updateSlackDefaultChannel,
   getDashboardsForDiscord,
@@ -108,6 +109,8 @@ import Models.Projects.ProjectApiKeys qualified as Secrets
 import Models.Projects.ProjectMembers (activeMembership)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), responseStatus)
+import Network.HTTP.Types (statusCode)
 import Network.Wreq (FormParam ((:=)))
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (UUIDId, enumLit, liveProjectSql, refineText)
@@ -115,7 +118,7 @@ import Pkg.Slack (SlackTokenLifetime (..), SlackUserGrant (..), slackEvidenceSco
 import Pkg.Slack qualified as Slack
 import Relude
 import System.Config (EnvConfig (..))
-import System.Types (DB)
+import System.Types (DB, Refusal (..))
 import Text.Slugify (slugify)
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
@@ -925,20 +928,35 @@ data Channel = Channel
     via AE.CustomJSON '[AE.OmitNothingFields, AE.FieldLabelModifier '[AE.StripPrefix "channel", AE.CamelToSnake]] Channel
 
 
-getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es [Channel]
-getDiscordChannels token guildId = do
-  r <- HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")
-  either (\err -> [] <$ Log.logAttention ("Error decoding discord channels response: " <> toText err) ()) pure $ Aeson.eitherDecode (r ^. Wreq.responseBody)
+-- | 'Nothing' when Discord gave no list; the cause is logged here. A 429 is routine: Discord limits this
+-- route per guild and a burst of page loads trips it (2026-12-17), so it must not fail the page that asked.
+getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es (Maybe [Channel])
+getDiscordChannels token guildId =
+  Exception.try (HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")) >>= \case
+    Left (HttpExceptionRequest _ (StatusCodeException r _)) | statusCode (responseStatus r) == 429 -> Nothing <$ Log.logInfo "Discord rate-limited the channel list" guildId
+    Left err -> Nothing <$ Log.logAttention "Discord channel list failed" (guildId, show @Text err)
+    Right r -> either (\err -> Nothing <$ Log.logAttention "Error decoding discord channels response" (guildId, err)) (pure . Just) $ Aeson.eitherDecode (r ^. Wreq.responseBody)
+
+
+data DiscordChannelRefusal = DiscordUnverifiable | ForeignDiscordChannels (NonEmpty Text)
+  deriving stock (Eq, Show)
+
+
+instance Refusal DiscordChannelRefusal where
+  refusalMessage = \case
+    DiscordUnverifiable -> "Discord could not confirm the channels; try again in a moment."
+    ForeignDiscordChannels ids -> "Not a channel of this project's Discord server: " <> T.intercalate ", " (toList ids)
 
 
 -- | The submitted channel ids that are not channels of the project's installed guild (all of them
 -- without an install). Alerts post with the operator's bot token, so an unbound id would reach any
--- guild the bot belongs to.
-foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es [Text]
-foreignDiscordChannels _ _ [] = pure []
-foreignDiscordChannels token pid ids = do
-  owned <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (map (.channelId)) . getDiscordChannels token . (.guildId))
-  pure $ filter (`notElem` owned) ids
+-- guild the bot belongs to. An unlistable guild refuses the save rather than trusting the ids.
+foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es (Maybe DiscordChannelRefusal)
+foreignDiscordChannels _ _ [] = pure Nothing
+foreignDiscordChannels token pid ids =
+  getDiscordDataByProjectId pid
+    >>= maybe (pure $ Just []) (getDiscordChannels token . (.guildId))
+    <&> maybe (Just DiscordUnverifiable) \owned -> viaNonEmpty ForeignDiscordChannels (filter (`notElem` map (.channelId) owned) ids)
 
 
 -- | Shared (d.title, d.id::text) dashboard lookup; each caller supplies the
