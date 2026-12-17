@@ -3352,23 +3352,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- askWhileReviewing_rerunsBelowTheAsk (PR #1179): an ask while the head's review runs was dropped into it.
     -- It now waits in the request and, once that review finishes, reruns the head below the ask.
     Just running <- runQueryEffect tr $ Reviews.getRun asked.id
-    Just _ <- runQueryEffect tr $ Reviews.claimRun (slots 100) running
+    Just activeLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) running
     void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope prove it"
     queued `shouldReturn` 2
     joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
     (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
     runQueryEffect tr $ Reviews.queueSetupRun True running
-    replicateM_ 2 $ runQueryEffect tr $ Reviews.queueJoinedAsk running
+    replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun activeLease
     queued `shouldReturn` 3
     dbOne tr "SELECT state || coalesce(progress_comment_id::text, '') FROM projects.pr_review_runs WHERE id = ?" (Only asked.id) `shouldReturn` ("queued" :: Text)
-    -- A second identical command from another comment during a proof still needs an answer.
+    -- A second identical command must survive even when the proof it joined fails.
     Just proving <- runQueryEffect tr $ Reviews.getRun asked.id
     let repeated = withKey "comment" (AE.object ["id" AE..= (57 :: Int), "body" AE..= ("@Monoscope prove it!" :: Text), "author_association" AE..= ("MEMBER" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]) $ commentPayload "MEMBER" ""
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'reviewing' WHERE id = ?" (Only asked.id)
+    Just proofLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) proving
     void $ deliverEvent tr "issue_comment" (api "write") repeated
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed' WHERE id = ?" (Only asked.id)
-    runQueryEffect tr $ Reviews.queueJoinedAsk proving
+    runQueryEffect tr $ Reviews.recordFailure proofLease "Agent stopped before recording"
+    replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun proofLease
     queued `shouldReturn` 4
     -- A closed pull request gets a reason instead of a queued reaction.
     (closedCalls, _) <- deliverEvent tr "issue_comment" (\url -> if "/pulls/7" `T.isSuffixOf` url then pure $ Just $ AE.object ["head" AE..= AE.object ["sha" AE..= sha "c"], "base" AE..= AE.object ["sha" AE..= sha "0"], "state" AE..= ("closed" :: Text), "draft" AE..= False, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:04:00Z" :: Text)] else api "write" url) $ commentPayload "MEMBER" "@monoscope review"

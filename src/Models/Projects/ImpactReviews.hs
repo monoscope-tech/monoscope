@@ -40,7 +40,6 @@ module Models.Projects.ImpactReviews (
   latestRuns,
   retryRun,
   queueSetupRun,
-  queueJoinedAsk,
   markSetupTried,
   setupOnly,
   proofRequested,
@@ -426,7 +425,7 @@ receiveEvent request event =
     INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, base)
     SELECT id, #{event.revision}, CASE WHEN queue THEN #{Queued} ELSE #{Superseded} END, #{request}, #{event.base} FROM decided WHERE stop OR queue
     ON CONFLICT (thread_id, revision) DO UPDATE SET request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = EXCLUDED.base,
-      -- An ask on a running review only waits in its request: queueJoinedAsk reruns the review for it once it finishes.
+      -- An ask on a running review only waits in its request: releaseRun reruns the review for it once it finishes.
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
@@ -552,8 +551,9 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   -- Concurrent claims would each count the others' leases as free; the lock makes them take turns,
   -- and read committed gives the counting statement a snapshot taken after the lock.
   void $ Hasql.queryTx @[Text] [HI.sql|SELECT pg_advisory_xact_lock(hashtextextended('pr_review_admission', 0))::text|]
-  fmap (Lease run . HI.getOneColumn)
-    <$> Hasql.queryTx @(Maybe (HI.OneColumn (UUIDId "review_lease")))
+  -- An ask can replace the queued request between the job lookup and this claim.
+  fmap (\(token, request, result) -> Lease run{request, result} token)
+    <$> Hasql.queryTx @(Maybe (UUIDId "review_lease", Maybe Ask, Maybe AE.Value))
       [HI.sql|WITH busy AS (
     SELECT count(*) FILTER (WHERE o.project_id = #{run.projectId}) >= 2 OR count(*) FILTER (WHERE o.lease_node = #{slots.node}) >= #{fromIntegral @Int @Int64 slots.agents} AS saturated
     FROM projects.pr_review_threads o WHERE o.id <> #{run.threadId} AND o.lease_until > now()
@@ -577,7 +577,7 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     RETURNING t.id, t.lease_token
   ), claimed AS (
     UPDATE projects.pr_review_runs SET state = #{Reviewing}, error = NULL
-    WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING id
+    WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING request, result
   ), deferred AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
     -- Another run's lease is rechecked each minute: a superseded or finished holder releases it early.
@@ -588,7 +588,7 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     WHERE r.id = #{run.id} AND t.latest_revision = r.revision AND (t.lease_until > now() OR (SELECT saturated FROM busy) OR (SELECT pending FROM building))
       AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}) AND NOT EXISTS (SELECT 1 FROM claimed)
     RETURNING id
-  ) SELECT lease_token FROM leased WHERE EXISTS (SELECT 1 FROM claimed)|]
+  ) SELECT lease_token, request, result FROM leased CROSS JOIN claimed|]
 
 
 currentRun :: DB es => Lease -> Eff es Bool
@@ -637,15 +637,23 @@ recordFailure lease@(Lease run _) err = void $ withLease lease $ Hasql.executeTx
 
 
 releaseRun :: DB es => Lease -> Eff es ()
-releaseRun (Lease run owner) =
-  Hasql.interpExecute_
+releaseRun lease@(Lease run _) = void $ withLease lease do
+  Hasql.executeTx
     [HI.sql|WITH released AS (UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL
-    WHERE id = #{run.threadId} AND lease_owner = #{run.id} AND lease_token = #{owner} RETURNING latest_revision)
+    WHERE id = #{run.threadId} RETURNING latest_revision)
     UPDATE projects.pr_review_runs SET state = CASE
       WHEN revision <> (SELECT latest_revision FROM released) THEN #{Superseded}
       WHEN state = #{Reviewing} THEN #{Incomplete} ELSE state END,
       error = coalesce(error, CASE WHEN state = #{Reviewing} THEN 'Review interrupted before publication; rerun when ready' ELSE NULL END)
-    WHERE id = #{run.id} AND EXISTS (SELECT 1 FROM released)|]
+    WHERE id = #{run.id}|]
+  -- A new request may have joined an attempt that failed. Only the worker releasing this lease can queue it.
+  Hasql.executeTx
+    [HI.sql|WITH queued AS (
+      UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
+        result = CASE WHEN request->>'command' = 'setup' THEN result END,
+        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
+      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id
+    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 
 repositorySettings :: DB es => ProjectId -> Eff es [ReviewSettings]
@@ -711,21 +719,8 @@ queueSetupRun revalidate run =
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
     ), queued AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing}, error = NULL
-      -- A request that changed since @run@ was read is a joined ask, which queueJoinedAsk answers instead.
+      -- A request that changed since @run@ was read is a joined ask, which releaseRun answers instead.
       WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id
-    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
-
-
--- | A run whose request changed while it was reviewing (@run@ is its claim-time copy) was asked for
--- again: it is queued to answer that ask below it; queueSetupRun leaves such a run alone.
-queueJoinedAsk :: DB es => ReviewRun -> Eff es ()
-queueJoinedAsk run =
-  Hasql.interpExecute_
-    [HI.sql|WITH queued AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
-        result = CASE WHEN request->>'command' = 'setup' THEN result END,
-        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
-      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 

@@ -793,10 +793,10 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
     Reviews.Superseded -> retire run
     (Reviews.Queued; Reviews.Reviewing; Reviews.Incomplete) -> review run
   where
-    review run
-      | run.revision /= run.latestRevision = Reviews.supersedeRun run >> retire run
-      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` run)) (traverse_ Reviews.releaseRun) $ \claimed ->
-          for_ claimed \lease ->
+    review pending
+      | pending.revision /= pending.latestRevision = Reviews.supersedeRun pending >> retire pending
+      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` pending)) (traverse_ Reviews.releaseRun) $ \claimed ->
+          for_ claimed \lease@(Reviews.leasedRun -> run) ->
             Issues.getEventRoutine run.projectId Issues.EventPullRequest >>= \case
               Nothing -> do
                 Reviews.recordFailure lease Reviews.routineMissingError
@@ -852,7 +852,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                         current <- Reviews.getRun run.id
                         case current of
                           -- Closing the routine run needs the run completed, so a joined ask requeues it afterwards.
-                          Just completed | completed.state == Reviews.Completed -> completeReview completed{Reviews.request = run.request} execution.id execution.startedAt >> Reviews.queueJoinedAsk run
+                          Just completed | completed.state == Reviews.Completed -> completeReview completed{Reviews.request = run.request} execution.id execution.startedAt
                           _ -> whenM (Reviews.ownsRun lease) do
                             finish $ Issues.CancelledResult $ Just "The PR changed or review authorization was withdrawn before publication."
                             stopProgress run "The pull request changed or review authorization was withdrawn before publication."
