@@ -108,7 +108,7 @@ import Servant (Header, Headers, NoContent (..), addHeader, noHeader)
 import Servant qualified
 import Servant.Server (Handler, ServerError (..), err302, err401)
 import Servant.Server.Experimental.Auth (AuthHandler, mkAuthHandler)
-import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config (AuthContext (..), EnvConfig (..), hostedKitKey)
 import System.Logging qualified as Logging
 import System.Tracing (NotInstrumented)
 import System.Types (ATAuthCtx, ATBaseCtx, ApiPrincipal (..), DB, RespHeaders, addRespHeaders)
@@ -755,7 +755,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
     unless (verified == Just (AE.Bool True) || isNothing verified && envCfg.config.auth0TrustMissingEmailVerified)
       $ hoistEither (Left ("unverified email" :: Text))
     lift do
-      (sessId, signin) <- authorizeUserAndPersist (Just envCfg.config.convertkitApiKey) False (field "given_name") (field "family_name") (field "picture") (field "email")
+      (sessId, signin) <- authorizeUserAndPersist (hostedKitKey envCfg.config) False (field "given_name") (field "family_name") (field "picture") (field "email")
       (sessId,) <$> case signin of
         Existing _ -> pure Nothing
         Created uid -> AdConversions.recordSignup uid $ catMaybes [(hCookie,) <$> cookieM, (hUserAgent,) <$> userAgentM, ("CF-IPCountry",) <$> countryM]

@@ -48,6 +48,7 @@ import Pages.Replay (processReplayEvents)
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
+import Pkg.HostedActivation qualified as HostedActivation
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
 import Pkg.Queue qualified as Queue
@@ -61,6 +62,7 @@ import System.Config (
   DeploymentEnv (Dev),
   EnvConfig (..),
   getAppContext,
+  hostedActivation,
  )
 import System.Exit (ExitCode (ExitFailure))
 import System.Logging qualified as Logging
@@ -479,6 +481,14 @@ runServer appLogger env tp = do
         [ fiber "error-decay" $ BackgroundJobs.runErrorDecayFiber appLogger env tp
         , fiber "session-backfill" $ BackgroundJobs.runSessionBackfillTimer appLogger env tp
         ]
+          <> [ fiber "hosted-activation" $ forever do
+                 result <- Safe.tryAny $ timeout (10 * 60_000_000) $ runBackground appLogger env tp HostedActivation.refresh
+                 case result of
+                   Right (Just ()) -> pass
+                   _ -> logExc "hosted-activation" "activation refresh failed or timed out"
+                 threadDelay (15 * 60_000_000)
+             | hostedActivation env.config
+             ]
   let consumerOnly = env.config.consumerOnly -- CONSUMER_ONLY: queue consumers + schema-learning workers; skip Warp/gRPC/odd-jobs/global-timers
   -- Live Tail splits across two roles, and one process can hold both. Matching needs the
   -- subscription cache wherever telemetry is processed; delivery needs the side-topic

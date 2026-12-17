@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), JobQueues (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), hostedActivation, hostedKitKey, AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), JobQueues (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
@@ -121,6 +121,10 @@ data EnvConfig = EnvConfig
   , smtpPassword :: Text
   , smtpSender :: Text
   , googleServiceAccountB64 :: TL.Text
+  , enableHostedActivation :: Bool
+  , activationCutover :: Maybe Text
+  , activationRecover :: Bool
+  , kitApiKey :: Text
   , convertkitApiKey :: Text
   , convertkitApiSecret :: Text
   , enableBackgroundJobs :: Bool
@@ -357,6 +361,20 @@ data EnvConfig = EnvConfig
 -- field-by-field allowlist would silently leak the next secret someone adds.
 instance Show EnvConfig where
   showsPrec _ _ = showString "EnvConfig{redacted}"
+
+
+-- | The project plan does not identify a hosted deployment.
+--
+-- >>> let cloud = (defConfig :: EnvConfig) {hostUrl = "https://app.monoscope.tech/"}
+-- >>> let enabled = cloud {enableHostedActivation = True}
+-- >>> map hostedActivation [cloud, enabled, enabled {environment = Dev}, enabled {hostUrl = "https://self.example/"}]
+-- [False,True,False,False]
+hostedActivation :: EnvConfig -> Bool
+hostedActivation cfg = cfg.enableHostedActivation && cfg.environment == Prod && cfg.hostUrl == "https://app.monoscope.tech/"
+
+
+hostedKitKey :: EnvConfig -> Maybe Text
+hostedKitKey cfg = cfg.convertkitApiKey <$ guard (hostedActivation cfg && not (T.null cfg.convertkitApiKey))
 
 
 -- | An unset ENVIRONMENT is production: Dev opens the public @/dev@ routes, so it must be asked for.
