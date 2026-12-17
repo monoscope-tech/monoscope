@@ -108,7 +108,7 @@ spec = around withTestResources $ describe "Product analytics" do
     did <- dbOne tr "SELECT id FROM projects.dashboards WHERE project_id = ? AND base_template = 'product-analytics.yaml'" (Only pid)
     let tab slug ps = renderT <$> call tr (Dashboards.dashboardTabGetH pid did slug Nothing Nothing Nothing (Just "7D") Nothing ps)
         funnelUrl = "/p/" <> pid.toText <> "/dashboards/" <> did.toText <> "/tab/funnel"
-        prompt = "Choose Step 1, Step 2 and Step 3"
+        prompt = ["aria-label=\"Choose Step " <> n <> "\"" | n <- ["1", "2", "3"]]
     overview <- tab "overview" []
     overview `shouldNotSatisfy` T.isInfixOf "name=\"step1\""
     overview `shouldNotSatisfy` T.isInfixOf ("role=\"tab\" href=\"" <> funnelUrl)
@@ -116,9 +116,9 @@ spec = around withTestResources $ describe "Product analytics" do
     overview `shouldSatisfy` T.isInfixOf ("data-href=\"" <> funnelUrl <> "\"")
     -- Like a person's profile, the funnel joins the tab strip once its first step is picked.
     tab "overview" [("var-step1", Just "/")] >>= (`shouldContainAll` ["role=\"tab\" href=\"" <> funnelUrl, "Funnel · /"])
-    tab "funnel" [] >>= (`shouldSatisfy` T.isInfixOf prompt)
+    tab "funnel" [] >>= (`shouldContainAll` prompt)
     tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
-    tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf prompt)
+    tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf "aria-label=\"Choose Step ")
     tab "overview" [] >>= (`shouldNotSatisfy` T.isInfixOf "/tab/profile")
     tab "overview" [("var-person", Just "u1")] >>= (`shouldSatisfy` T.isInfixOf "/tab/profile")
     -- Pickers don't re-render the page: the panel asks /widget again, which runs it once all are set.
