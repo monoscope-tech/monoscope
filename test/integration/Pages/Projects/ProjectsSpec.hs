@@ -246,10 +246,15 @@ spec = around withTestResources do
     -- unchecked and alerts posted to them with the operator's bot token, reaching any guild it is in.
     let discordTeam ids = team{Pages.teamHandle = "discord-team", Pages.discordChannels = ids}
         saveDiscordTeam ids = call tr (Pages.manageTeamPostH testPid (discordTeam ids) Nothing)
-    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.ForeignDiscordChannels ["1111"])
+    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.DiscordChannels $ Integrations.ForeignDiscordChannels $ one "1111")
     dbExec tr [sql|INSERT INTO apis.discord (project_id, guild_id) VALUES (?, 'G_TEAM_GUILD')|] (Only testPid)
-    traverse saveDiscordTeam [["1111", "2222"], ["1111"]] `shouldReturn` [Left (Pages.ForeignDiscordChannels ["2222"]), Right (Pages.TeamCreated testPid)]
+    traverse saveDiscordTeam [["1111", "2222"], ["1111"]] `shouldReturn` [Left (Pages.DiscordChannels $ Integrations.ForeignDiscordChannels $ one "2222"), Right (Pages.TeamCreated testPid)]
     (toBaseServantResponse tr (ApiH.apiTeamCreate testPid $ ApiT.TeamInput "api" "api-discord" Nothing Nothing Nothing Nothing (Just ["2222"]) Nothing Nothing) >>= evaluateWHNF_) `shouldThrow` anyException
+    -- teamModal_discordRateLimited_keepsSavedChannels: with Discord's list unavailable the resolved field
+    -- rendered empty, so saving the modal erased the team's channels; an unconfirmable save is refused.
+    dbExec tr [sql|UPDATE apis.discord SET guild_id = 'G_RATE_LIMITED' WHERE project_id = ?|] (Only testPid)
+    renderT <$> call tr (Pages.teamGetH testPid "discord-team" Nothing) >>= (`shouldContainAll` ["&quot;name&quot;:&quot;1111&quot;,&quot;value&quot;:&quot;1111&quot;"])
+    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.DiscordChannels Integrations.DiscordUnverifiable)
 
     -- `INSERT … ON CONFLICT DO NOTHING RETURNING id` returns no row for an existing email, and
     -- the invite handler `error`ed on that: two people inviting one new address was a 500.

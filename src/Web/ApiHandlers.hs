@@ -160,7 +160,7 @@ import Relude hiding (ask, id)
 import Servant (Capture', Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam', ReqBody, ReqBody', Required, ServerT, StdMethod (POST), Strict, UVerb, Union, addHeader, (:-), (:>))
 import Servant.OpenApi (HasOpenApi (..), toOpenApi)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATBaseCtx, ApiPrincipal (..))
+import System.Types (ATBaseCtx, ApiPrincipal (..), Refusal (..))
 import Utils (hostPath)
 import Web.ApiTypes hiding (count)
 import Web.FacetsFallback (facetsFallback)
@@ -1378,11 +1378,7 @@ phonesE164 ns = case Notify.partitionPhones ns of
 
 
 assertDiscordChannelsOwned :: Projects.ProjectId -> [Text] -> ATBaseCtx ()
-assertDiscordChannelsOwned pid ids =
-  ask @AuthContext >>= \ctx ->
-    foreignDiscordChannels ctx.config.discordBotToken pid ids >>= \case
-      Left reason -> refuse $ InvalidRequest $ "Discord could not confirm the channels (" <> reason <> "); try again in a moment."
-      Right unbound -> unless (null unbound) $ refuse $ InvalidRequest $ "Not a channel of this project's Discord server: " <> T.intercalate ", " unbound
+assertDiscordChannelsOwned pid ids = ask @AuthContext >>= \ctx -> foreignDiscordChannels ctx.config.discordBotToken pid ids >>= traverse_ (refuse . InvalidRequest . refusalMessage)
 
 
 apiTeamCreate :: Projects.ProjectId -> TeamInput -> ATBaseCtx TeamFull

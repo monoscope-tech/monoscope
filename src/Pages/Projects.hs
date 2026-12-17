@@ -93,7 +93,7 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
-import Models.Apis.Integrations (SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
+import Models.Apis.Integrations (DiscordChannelRefusal, SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
 import Models.Apis.Integrations qualified as Integrations
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamMemberVM (..), TeamVM (..))
@@ -468,7 +468,7 @@ teamPageData pid = do
   appCtx <- ask @AuthContext
   projMembers <- V.fromList <$> ProjectMembers.selectActiveProjectMembers pid
   channels <- fromRight [] <$> (getProjectSlackData pid >>= resolveSlackChannels)
-  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (fromRight []) . Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
+  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (fromMaybe []) . Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
   pure (projMembers, channels, discordChannels)
 
 
@@ -833,8 +833,7 @@ data TeamRejection
   | HandleInvalidChars
   | HandleNotLowercaseStart
   | InvalidTeamEmail Text
-  | ForeignDiscordChannels [Text]
-  | DiscordUnverifiable Text
+  | DiscordChannels DiscordChannelRefusal
   deriving stock (Eq, Show)
 
 
@@ -852,8 +851,7 @@ instance Refusal TeamRejection where
     HandleInvalidChars -> "Handle must be lowercase, no spaces, and hyphens only"
     HandleNotLowercaseStart -> "Handle must start with a lowercase letter"
     InvalidTeamEmail email -> "Invalid email format: " <> email
-    ForeignDiscordChannels ids -> "Not a channel of this project's Discord server: " <> T.intercalate ", " ids
-    DiscordUnverifiable reason -> "Discord could not confirm the channels (" <> reason <> "); try again in a moment."
+    DiscordChannels refusal -> refusalMessage refusal
 
 
 -- | The page a team save lands on: the team itself when edited from its own view.
@@ -915,8 +913,7 @@ manageTeamPostH pid form tmView = act do
   case (V.all (`V.elem` validMemberIds) form.teamMembers, validateTeamDetails form.teamName form.teamHandle form.notifEmails, form.teamId) of
     (False, _, _) -> pure $ Left NonMemberInTeam
     (_, Left e, _) -> pure $ Left e
-    _ | Left reason <- unbound -> pure $ Left $ DiscordUnverifiable reason
-    _ | Right ids@(_ : _) <- unbound -> pure $ Left $ ForeignDiscordChannels ids
+    _ | Just refusal <- unbound -> pure $ Left $ DiscordChannels refusal
     (_, _, Just tid) -> do
       _ <- ProjectMembers.updateTeam pid tid teamDetails
       saved $ TeamUpdated pid (form.teamHandle <$ tmView)
@@ -1749,7 +1746,11 @@ teamModal pid team projMembers slackChans discordChans isInTeamView = do
       -- Tagify whitelists: members by user id and by email, channels by id.
       whiteList = encodeText $ (\x -> AE.object ["name" AE..= (x.first_name <> " " <> x.last_name), "email" AE..= x.email, "value" AE..= x.userId]) <$> projMembers
       emailWhiteList = encodeText $ (\x -> AE.object ["name" AE..= x.email, "value" AE..= x.email]) <$> projMembers
-      (channelWhiteList, discordWhiteList) = (encodeText $ map channelJSON slackChans, encodeText $ map channelJSON discordChans)
+      -- Saved ids stay in the whitelist under their raw id when the provider could not list them (rate
+      -- limit, lost access, deleted channel): resolving against a list without them empties the field,
+      -- and saving the modal would then erase the team's channels.
+      withSaved saved chans = encodeText $ map channelJSON chans <> [AE.object ["name" AE..= c, "value" AE..= c] | c <- maybe [] (toList . saved) team, c `notElem` map (.channelId) chans]
+      (channelWhiteList, discordWhiteList) = (withSaved (.slack_channels) slackChans, withSaved (.discord_channels) discordChans)
       name = maybe "" (.name) team
       handle = maybe "" (.handle) team
       description = maybe "" (.description) team
