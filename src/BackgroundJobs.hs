@@ -4988,11 +4988,11 @@ evaluateCronMonitors = do
 evaluateCronMonitor :: UTCTime -> Monitors.CronMonitor -> ATBackgroundCtx ()
 evaluateCronMonitor now m = do
   let since = max (addUTCTime (-86400) now) (fromMaybe m.createdAt m.lastCheckinAt)
-  spans <- tfRead $ Telemetry.selectNamedRecords m.projectId "cron.checkin" since now
+  spans <- tfRead $ Telemetry.selectNamedRecords m.projectId "cron.checkin" (Just m.slug) since now
   let attr = Telemetry.spanAttr
       -- No status means the run finished; in_progress and anything unknown are not completions.
       completion c = case attr "monitor.status" c of Nothing -> Just Monitors.CSOk; Just "ok" -> Just Monitors.CSOk; Just "error" -> Just Monitors.CSError; Just _ -> Nothing
-      latest = viaNonEmpty last $ sortWith fst [(c.timestamp, st) | c <- spans, attr "monitor.slug" c == Just m.slug, maybe True (c.timestamp >) m.lastCheckinAt, Just st <- [completion c]]
+      latest = viaNonEmpty last $ sortWith fst [(c.timestamp, st) | c <- spans, maybe True (c.timestamp >) m.lastCheckinAt, Just st <- [completion c]]
       lastSeen = (fst <$> latest) <|> m.lastCheckinAt
       expectedBy = Monitors.cronExpectedBy m lastSeen
       open failure = do
@@ -5751,7 +5751,7 @@ httpHighlights pid now h =
 detectFeedback :: Projects.ProjectId -> ATBackgroundCtx ()
 detectFeedback pid = do
   now <- Time.currentTime
-  records <- tfRead $ Telemetry.selectNamedRecords pid "user.feedback" (addUTCTime (-3900) now) now
+  records <- tfRead $ Telemetry.selectNamedRecords pid "user.feedback" Nothing (addUTCTime (-3900) now) now
   forM_ records \r -> do
     let attr k = Telemetry.spanAttr k r
         bodyText = (^? AL._String) =<< unAesonTextMaybe r.body

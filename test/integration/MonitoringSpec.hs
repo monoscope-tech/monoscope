@@ -18,15 +18,17 @@ import Data.Effectful.Notify qualified as Notify
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (partition)
 import Data.Map.Strict qualified as Map
+import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (UTCTime (..), addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi (uuid)
+import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
-import Database.PostgreSQL.Simple.Types (Query (..))
+import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -607,6 +609,28 @@ spec = describe "Monitoring" do
       eventually heartbeatStatus (== Just (Just Monitors.CSOk)) `shouldReturn` Just (Just Monitors.CSOk)
       ownRun $ throwIO $ ErrorCall "heartbeat failed"
       eventually heartbeatStatus (== Just (Just Monitors.CSError)) `shouldReturn` Just (Just Monitors.CSError)
+
+    -- cronEvaluation_busyProject_seesTheNewestCheckin: check-ins were read oldest-first under a 5000-row cap,
+    -- so once a project emitted more than that in a day (past3's error-decay) the newest run was cut off and
+    -- "Daily job scheduling" alerted missed every night from 2026-12-07 until ~07:40. Noise on both sides of
+    -- the run: neither oldest- nor newest-first alone survives it, only filtering to the monitor's slug.
+    it "cron monitors see the newest check-in on a project with more than 5000 a day" \tr -> do
+      pid <- createTestProject tr "busy-cron"
+      apiKey <- createTestAPIKey tr pid "cron-key"
+      void $ call tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "daily-job" "Daily job" 86400 3600))
+      checkinAt <- (\t -> t{utctDayTime = fromIntegral @Int (floor $ utctDayTime t) - 120}) <$> getCurrentTime
+      ids <- replicateM 10002 UUIDV4.nextRandom
+      let noiseAt n = addUTCTime (if n <= 5001 then fromIntegral n / 2 - 3600 else fromIntegral (n - 5001) / 100) checkinAt
+          noise = [(i, pid, noiseAt n, noiseAt n, noiseAt n, "cron.checkin" :: Text, "{\"monitor\":{\"slug\":\"error-decay\"}}" :: Text, PGArray ([] :: [Text])) | (n, i) <- zip [1 :: Int ..] ids]
+      withResource tr.trATCtx.timefusionPgPool \conn ->
+        void $ PGS.executeMany conn [sql|INSERT INTO otel_logs_and_spans (id, project_id, timestamp, start_time, date, name, attributes, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)|] noise
+      ingestSessionEvent tr apiKey "cron.checkin" [("monitor.slug", "daily-job"), ("monitor.status", "ok")] Nothing checkinAt
+      let dailyCheckin = do
+            now <- getCurrentTime
+            [daily] <- filter ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+            runTestBg now tr (Jobs.evaluateCronMonitor now daily{Monitors.lastCheckinAt = Just (addUTCTime (-7200) checkinAt)})
+            fmap (.lastCheckinAt) . find ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+      eventually dailyCheckin (== Just (Just checkinAt)) `shouldReturn` Just (Just checkinAt)
 
     it "sustainedThreshold_unchangedApplyAndGenerationMigrationPreserveQualification" \tr -> do
       -- Classify schema additions in queryMonitorUpsertSql before updating this partition.
