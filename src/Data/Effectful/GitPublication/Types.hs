@@ -39,6 +39,7 @@ data Authorization = Authorization
   , title :: Text
   , description :: Text
   , labels :: [Text]
+  , revisionOf :: Maybe (Word64, Revision, Text)
   , stage :: Stage
   }
   deriving stock (Eq, Generic)

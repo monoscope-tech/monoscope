@@ -17,7 +17,7 @@ import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
 import Models.Projects.GitSync qualified as GitSync
-import Models.Projects.IssueFixes (CompletedFix, completedFixContents)
+import Models.Projects.IssueFixes (CompletedFix, Feedback (..), completedFeedback, completedFixContents)
 import Network.HTTP.Client (Manager)
 import Pkg.Git qualified as Git
 import Relude
@@ -28,7 +28,7 @@ import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
 
 -- No Generic/FromJSON or exported fields: only an authorized completed DB read
 -- can supply the capability needed to prepare a publication request.
-data Request = Request {artifacts :: Agent.ArtifactRequest, explanation :: Agent.Explanation, target :: Text, visibility :: Visibility, description :: Text, repo :: Text, issue :: Artifacts.FixedIssue}
+data Request = Request {artifacts :: Agent.ArtifactRequest, explanation :: Agent.Explanation, target :: Text, visibility :: Visibility, description :: Text, repo :: Text, issue :: Artifacts.FixedIssue, feedback :: Maybe Feedback}
 
 
 instance AE.ToJSON Request where
@@ -42,7 +42,7 @@ requestFor issue completed target visibility origin = do
   repo <- maybeToRight InvalidRequest $ T.stripPrefix "https://github.com/" artifacts.repository >>= T.stripSuffix ".git"
   description <- first (const InvalidRequest) $ Artifacts.publicationDescription issue artifacts.result explanation origin
   case T.splitOn "/" repo of
-    [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure Request{artifacts, explanation, target, visibility, description, repo, issue}
+    [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure Request{artifacts, explanation, target, visibility, description, repo, issue, feedback = completedFeedback completed}
     _ -> Left InvalidRequest
 
 
@@ -140,9 +140,9 @@ publication request = contextFor request Complete
 
 
 contextFor :: Request -> Stage -> Authorization
-contextFor Request{artifacts, explanation, target, visibility, description, repo, issue} stage =
+contextFor Request{artifacts, explanation, target, visibility, description, repo, issue, feedback} stage =
   let result = artifacts.result
-   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (Artifacts.fixBranch result) target repo visibility (Artifacts.publicationTitle issue.service result.summary) (T.strip $ T.replace "\r\n" "\n" description) [Artifacts.severityLabel issue] stage
+   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (maybe (Artifacts.fixBranch result) (.branch) feedback) target repo visibility (Artifacts.publicationTitle issue.service result.summary) (T.strip $ T.replace "\r\n" "\n" description) [Artifacts.severityLabel issue] ((\f -> (fromIntegral f.number, f.head, f.marker)) <$> feedback) stage
 
 
 validReceipt :: Request -> Receipt -> Bool

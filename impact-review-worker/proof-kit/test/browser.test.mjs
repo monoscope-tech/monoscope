@@ -118,3 +118,19 @@ test('smoke saves a still per role and reports the first rejected login', async 
   assert.match(bad.stdout, /^proof-browser-smoke: failed 12 member's session was rejected/m);
   bad.cleanup();
 });
+
+test('a warming app gets another probe before recording', async t => {
+  let probes = 0;
+  const warming = createServer((req, res) => {
+    if (++probes === 1) return req.socket.destroy();
+    res.setHeader('content-type', 'text/html').end(page);
+  });
+  await new Promise(done => warming.listen(0, '127.0.0.1', done));
+  t.after(() => warming.close());
+  const r = await proof(['run', 'SCRIPT'], {
+    appUrl: `http://127.0.0.1:${warming.address().port}/`,
+    script: "export default async ({ page, check }) => { await page.goto('/'); check('loaded', await page.title() === 'Board'); };",
+  });
+  t.after(r.cleanup);
+  assert.equal(r.code, 0, r.stdout);
+});

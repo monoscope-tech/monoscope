@@ -363,7 +363,10 @@ instance AE.FromJSON FixSummary where
 -- Error "Visual explanation must be nonblank, bounded and free of control characters"
 data FixBlocker = FixBlocker {rootCause :: Text, blocker :: Text, duplicateOf :: Maybe Word64}
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (AE.ToJSON)
+
+
+instance AE.ToJSON FixBlocker where
+  toJSON = AE.genericToJSON AE.defaultOptions{AE.omitNothingFields = True}
 
 
 instance AE.FromJSON FixBlocker where

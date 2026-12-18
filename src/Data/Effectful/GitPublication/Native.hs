@@ -10,7 +10,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum, isAscii, isHexDigit)
 import Data.Conduit.Combinators qualified as CC
-import Data.Effectful.AgentArtifacts (fixMarker, ownsBody)
+import Data.Effectful.AgentArtifacts (appendedBody, fixBranchPrefix, fixMarker, ownsBody)
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, readPrivateArtifact, withVerifiedArtifacts)
 import Data.Effectful.CodeReview.Types (ArtifactRequest (..), Explanation (..), FixResult (..), revisionText, validExplanation)
 import Data.Effectful.GitPublication.Types
@@ -133,7 +133,29 @@ publish store executable credential artifacts explanation context authorize = do
           permit Discover
           access
           matches <- concat <$> (pages (endpoint <> "/pulls?state=all&head=" <> encoded (T.takeWhile (/= '/') context.repo <> ":" <> context.branch) <> "&per_page=100") :: ExceptT Failure IO [[Git.PullNumber]])
-          existing <- case matches of [] -> pure Nothing; [pr] -> Just <$> fetch pr.number; _ -> throwE PullRequestChanged
+          existing <- case (context.revisionOf, matches) of
+            (Nothing, []) -> pure Nothing
+            (Nothing, [pr]) -> Just <$> fetch pr.number
+            (Just (number, oldHead, marker), [listed]) -> do
+              ensure PullRequestChanged $ listed.number == number && fixBranchPrefix `T.isPrefixOf` context.branch
+              current <- api @Git.PublicationPullRequest "GET" (endpoint <> "/pulls/" <> show number) Nothing
+              let body = normalized $ fromMaybe "" current.body
+                  newHead = revisionText result.head
+              if current.head.sha == newHead && ownsBody context.description body
+                then Just <$> checked current
+                else do
+                  ensure PullRequestChanged $ current.number == number && current.state == Open && current.head.ref == context.branch && current.base.ref == context.targetBranch && marker `elem` lines body
+                  ensure IdentityChanged $ all @[] ((== T.toCaseFold context.repo) . T.toCaseFold) [current.head.repo.fullName, current.base.repo.fullName]
+                  -- Only replace the exact verified bot candidate. A retry after the push only refreshes the description.
+                  unless (current.head.sha == newHead) do
+                    ensure SourceChanged $ current.head.sha == revisionText oldHead
+                    guardRemote Branch
+                    let ref = "refs/heads/" <> toString context.branch
+                    void $ git PushFailed checkout (HostGit.GitHub $ Just token) ["push", "--porcelain", "--force-with-lease=" <> ref <> ":" <> toString (revisionText oldHead), toString artifacts.repository, toString newHead <> ":" <> ref]
+                  guardRemote Create
+                  let updated = T.intercalate "\n\n" $ filter (not . T.null) [context.description, appendedBody body]
+                  Just <$> (api "PATCH" (endpoint <> "/pulls/" <> show number) (Just $ AE.object ["body" AE..= updated]) >>= checked)
+            _ -> throwE PullRequestChanged
           ensure StateChanged $ case journal.state of Prepared -> True; Draft n -> fmap (.number) existing == Just n; Finished n -> fmap (.number) existing == Just n
           pr <- case existing of
             Just found -> pure found

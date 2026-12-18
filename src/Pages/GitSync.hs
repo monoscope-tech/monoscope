@@ -96,7 +96,7 @@ data GitSyncForm = GitSyncForm
 -- Each GitHub delivery is one @github.webhook@ span naming what arrived and what became of it, so
 -- "did GitHub reach us for this PR" is a query over our own telemetry.
 gitWebhookPostH :: Git.GitHost -> Maybe Text -> Git.WebhookReq -> ATBaseCtx AE.Value
-gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_request", "issue_comment" :: Text] = Tracing.withSpan "github.webhook" deliveryAttrs \sp -> do
+gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment" :: Text] = Tracing.withSpan "github.webhook" deliveryAttrs \sp -> do
   ctx <- ask @Config.AuthContext
   let secret = ctx.config.githubAppWebhookSecret
       outcome o = Tracing.addAttribute sp "monoscope.webhook.outcome" (Otel.toAttribute (o :: Text))
@@ -106,7 +106,7 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_reque
     else case Git.verifyWebhook Git.GitHub (Just secret) req of
       Left _ -> outcome "signature_invalid" >> throwError err401{errBody = "Invalid GitHub signature"}
       Right ()
-        | req.event == Just "issue_comment" -> case ImpactReviews.decodeComment req.body of
+        | req.event /= Just "pull_request" -> case ImpactReviews.decodeComment req.body of
             Left err -> status "ignored" <$ (outcome "ignored" >> Log.logTrace "Ignoring GitHub comment" err)
             Right request ->
               ImpactReview.requestReview request >>= \case

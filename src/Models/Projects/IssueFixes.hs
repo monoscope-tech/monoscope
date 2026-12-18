@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
@@ -48,7 +48,12 @@ checkpointContents :: Checkpoint -> (Agent.FixResult, Agent.KnowledgeSnapshot)
 checkpointContents (Checkpoint result investigation) = (result, investigation)
 
 
-data Setup = Setup {mappingId :: CodeMappingId, credentialId :: GitHubCredentialId, installationId :: Int64, owner :: Text, repo :: Text, service :: Text, base :: Revision, imageBuildId :: UUIDId "guest_image"}
+data Feedback = Feedback {number :: Int, branch :: Text, head :: Revision, marker :: Text, login :: Text, body :: Text}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data Setup = Setup {mappingId :: CodeMappingId, credentialId :: GitHubCredentialId, installationId :: Int64, owner :: Text, repo :: Text, service :: Text, base :: Revision, imageBuildId :: UUIDId "guest_image", feedback :: Maybe Feedback}
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (HI.DecodeValue) via Aeson Setup
@@ -182,11 +187,15 @@ runName issue base image = UUIDId $ UUID5.generateNamed issue.unUUIDId $ BS.unpa
 
 
 createRun :: DB es => ProjectId -> FixId -> IssueId -> CodeMappingId -> Revision -> UUIDId "guest_image" -> Eff es (Maybe FixId)
-createRun pid fid issue mapping base image =
+createRun = createRevision Nothing
+
+
+createRevision :: DB es => Maybe Feedback -> ProjectId -> FixId -> IssueId -> CodeMappingId -> Revision -> UUIDId "guest_image" -> Eff es (Maybe FixId)
+createRevision feedback pid fid issue mapping base image =
   Hasql.interpOne
     [HI.sql|INSERT INTO projects.issue_fix_runs (id, project_id, issue_id, setup, billing_provider, customer_id)
     SELECT #{fid}, p.id, i.id, jsonb_build_object('mappingId', m.id, 'credentialId', c.id, 'installationId', c.installation_id, 'owner', m.owner, 'repo', m.repo,
-      'service', i.service, 'base', #{base}, 'imageBuildId', #{image}), p.billing_provider, p.customer_id
+      'service', i.service, 'base', #{base}, 'imageBuildId', #{image}) || coalesce(#{fmap (Aeson . AE.object . pure . ("feedback" AE..=)) feedback}::jsonb, '{}'::jsonb), p.billing_provider, p.customer_id
     FROM projects.projects p JOIN apis.issues i ON i.project_id = p.id
     JOIN projects.code_mappings m ON m.project_id = p.id AND ^{serviceMapped}
     JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = p.id
@@ -438,11 +447,15 @@ completedExplanation pid fid =
 
 
 -- Only current authorized reads of a completed, retained result issue this proof.
-data CompletedFix = CompletedFix Agent.ArtifactRequest Agent.Explanation
+data CompletedFix = CompletedFix Agent.ArtifactRequest Agent.Explanation (Maybe Feedback)
+
+
+completedFeedback :: CompletedFix -> Maybe Feedback
+completedFeedback (CompletedFix _ _ feedback) = feedback
 
 
 completedFixContents :: CompletedFix -> (Agent.ArtifactRequest, Agent.Explanation)
-completedFixContents (CompletedFix artifacts explanation) = (artifacts, explanation)
+completedFixContents (CompletedFix artifacts explanation _) = (artifacts, explanation)
 
 
 publicationForUser :: DB es => ProjectId -> FixId -> Projects.UserId -> Eff es (Maybe CompletedFix)
@@ -460,7 +473,7 @@ publicationForUser pid fid user = do
       pure $ case current of
         Right (Just run) | approved == Just True && validExplanation result explanation -> do
           artifacts <- artifactRequest ("https://github.com/" <> run.setup.owner <> "/" <> run.setup.repo <> ".git") run result
-          pure $ CompletedFix artifacts explanation
+          pure $ CompletedFix artifacts explanation run.setup.feedback
         _ -> Nothing
 
 

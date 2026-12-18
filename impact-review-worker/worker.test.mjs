@@ -413,3 +413,24 @@ test('config documents survive a failing upstream: retried, then the last good c
   assert.equal(fetched.length, 3);
   await rm(dir, { recursive: true, force: true });
 });
+
+test('prepare warms nested services with their own lockfiles and skips vendored projects', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ['uv', 'cargo', 'go', 'npm']) {
+    await writeFile(join(root, name), '#!/bin/sh\necho "${PWD##*/} $@" >> "$HOME/calls"\n', { mode: 0o755 });
+  }
+  for (const [service, files] of Object.entries({
+    'apps/web': ['package.json', 'package-lock.json'], 'services/api': ['uv.lock', 'pyproject.toml'],
+    'services/jobs': ['go.mod'], 'tools/client': ['Cargo.toml', 'Cargo.lock'], 'vendor/dependency': ['go.mod'],
+  })) {
+    await mkdir(join(root, service), { recursive: true });
+    for (const file of files) await writeFile(join(root, service, file), '{}');
+  }
+  await exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {
+    cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
+  });
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').sort(), [
+    'api sync --locked --all-extras', 'client test --no-run --locked', "jobs test -run ^$ ./...", 'web ci --prefer-offline --no-audit --no-fund',
+  ]);
+});

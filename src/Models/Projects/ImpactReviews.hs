@@ -40,9 +40,9 @@ module Models.Projects.ImpactReviews (
   latestRuns,
   retryRun,
   queueSetupRun,
-  queueJoinedAsk,
   markSetupTried,
   setupOnly,
+  proofRequested,
   supersedeRun,
   startAttempt,
   recordUsage,
@@ -106,6 +106,7 @@ import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), reviewSeconds)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
+import Data.List (lookup)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
@@ -225,21 +226,21 @@ data PullRequestEvent = PullRequestEvent
 
 -- | Setup: a setup-only run that builds the repository's proof setup and leaves the pull request's review alone.
 -- Dismiss and Restore set the latest finished review's proof aside, or take it back, without a new run.
-data Command = Review | Prove | Setup | Dismiss | Restore
+data Command = Update | Review | Prove | Setup | Dismiss | Restore
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Command
 
 
 -- | A request for a review: a member's @\@monoscope@ comment, or Monoscope's own for the fix pull requests
 -- it opens. Its focus is untrusted guidance for the agent.
-data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text}
+data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text, source :: Maybe Git.CommentTarget}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (HI.DecodeValue, HI.EncodeValue) via Aeson Ask
 
 
 -- | A verified ask whose head revision is still unknown: comment deliveries carry no PR head.
-data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, commentId :: Int64, ask :: Ask}
+data CommentRequest = CommentRequest {owner :: Text, repo :: Text, installationId :: Int64, number :: Int, target :: Git.CommentTarget, ask :: Ask}
 
 
 newtype Repository = Repository {fullName :: Text}
@@ -305,7 +306,7 @@ data CommentUser = CommentUser {login :: Text, type_ :: Text}
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "type_" "type"]] CommentUser
 
 
-data Comment = Comment {id :: Int64, body :: Text, authorAssociation :: Text, user :: CommentUser}
+data Comment = Comment {id :: Int64, body :: Maybe Text, path :: Maybe Text, line :: Maybe Int, authorAssociation :: Text, user :: CommentUser}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake Comment
 
@@ -315,7 +316,7 @@ data CommentIssue = CommentIssue {number :: Int, pullRequest :: Maybe AE.Value}
   deriving (AE.FromJSON) via DAE.Snake CommentIssue
 
 
-data CommentEvent = CommentEvent {action :: Text, repository :: Repository, installation :: Git.GitHubObjectId, issue :: CommentIssue, comment :: Comment}
+data CommentEvent = CommentEvent {action :: Text, repository :: Repository, installation :: Git.GitHubObjectId, issue :: Maybe CommentIssue, pullRequest :: Maybe CommentIssue, comment :: Maybe Comment, review :: Maybe Comment}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake CommentEvent
 
@@ -333,13 +334,21 @@ decodeComment :: ByteString -> Either EventDecodeError CommentRequest
 decodeComment body = do
   event <- first (const InvalidPayload) $ AE.eitherDecodeStrict @CommentEvent body
   (owner, repo) <- repositoryName event.repository
-  let comment = event.comment
-  unless (event.issue.number > 0) $ Left InvalidPayload
-  unless (event.action == "created") $ Left UnsupportedAction
-  unless (isJust event.issue.pullRequest) $ Left NotAnAsk
+  (number, comment, target) <- case (event.issue, event.pullRequest, event.comment, event.review) of
+    (Just issue, Nothing, Just c, Nothing) -> do
+      unless (isJust issue.pullRequest) $ Left NotAnAsk
+      pure (issue.number, c, Git.Comment Git.Conversation c.id)
+    (Nothing, Just pr, Just c, Nothing) -> pure (pr.number, c, Git.Comment Git.Inline c.id)
+    (Nothing, Just pr, Nothing, Just c) -> pure (pr.number, c, Git.SubmittedReview c.id)
+    _ -> Left InvalidPayload
+  unless (number > 0) $ Left InvalidPayload
+  unless (event.action == case target of Git.SubmittedReview{} -> "submitted"; _ -> "created") $ Left UnsupportedAction
   unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` trustedAssociations) $ Left UntrustedAuthor
-  (command, focus) <- maybeToRight NotAnAsk $ parseAsk comment.body
-  pure CommentRequest{owner, repo, installationId = event.installation.id, number = event.issue.number, commentId = comment.id, ask = Ask{login = comment.user.login, command, focus}}
+  bodyText <- maybeToRight NotAnAsk comment.body
+  (command, note) <- maybeToRight NotAnAsk $ parseAsk bodyText
+  let location = foldMap (\path -> path <> foldMap ((":" <>) . show) comment.line <> "\n") comment.path
+      focus = if command == Update then Just $ T.take 8000 $ location <> bodyText else note
+  pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target}}
 
 
 -- | GitHub's @author_association@ values of people who can push to the repository.
@@ -350,23 +359,38 @@ trustedAssociations = ["OWNER", "MEMBER", "COLLABORATOR"]
 -- | The first @\@monoscope@ command in a comment, and any focus written after it.
 --
 -- >>> map parseAsk ["@monoscope review", "@Monoscope TEST", "Thanks! @monoscope prove it, and check the empty state on mobile", "@monoscope prove", "email me@monoscope.dev", "@monoscope reviewer", "@monoscope setup"]
--- [Just (Review,Nothing),Just (Prove,Nothing),Just (Prove,Just "and check the empty state on mobile"),Nothing,Nothing,Nothing,Just (Setup,Nothing)]
+-- [Just (Review,Nothing),Just (Prove,Nothing),Just (Prove,Just "and check the empty state on mobile"),Just (Prove,Nothing),Nothing,Nothing,Just (Setup,Nothing)]
+-- >>> map parseAsk ["@Monoscope, can you prove it?", "@monoscope-bot[bot] please verify this", "@monoscope-botany prove", "@monoscope update at call site"]
+-- [Just (Prove,Nothing),Just (Prove,Nothing),Nothing,Just (Update,Just "at call site")]
 -- >>> map parseAsk ["@monoscope dismiss: the base was broken", "@monoscope restore", "@monoscope restore this proof"]
 -- [Just (Dismiss,Just "the base was broken"),Just (Restore,Nothing),Just (Restore,Just "this proof")]
 parseAsk :: Text -> Maybe (Command, Maybe Text)
-parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" body
+parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ prose Nothing $ lines body
   where
-    prefixCI word text = T.toLower (T.take (T.length word) text) == word
+    prose _ [] = []
+    prose fence (row : rest)
+      | Just close <- fence = prose (if close `T.isPrefixOf` trimmed then Nothing else fence) rest
+      | Just start <- find (`T.isPrefixOf` trimmed) ["```", "~~~"] = prose (Just start) rest
+      | ">" `T.isPrefixOf` trimmed = prose Nothing rest
+      | otherwise = row : prose Nothing rest
+      where
+        trimmed = T.stripStart row
     command (before, after) = do
       guard $ T.null before || T.last before `elem` [' ', '\n', '\t', '(']
-      guard $ prefixCI "@monoscope " after
-      let rest = T.drop (T.length "@monoscope ") after
-      asum
-        [ (c, focus) <$ guard (prefixCI word rest && maybe True ((`elem` [' ', ',', '.', ':', '!', '\n']) . fst) (T.uncons remainder))
-        | (word, c) <- [("review", Review), ("test", Prove), ("prove it", Prove), ("setup", Setup), ("dismiss", Dismiss), ("restore", Restore)]
-        , let remainder = T.drop (T.length word) rest
-              focus = guarded (not . T.null) $ T.take 500 $ T.strip $ T.dropWhile (`elem` [',', ':', '-', '.', ' ']) $ T.takeWhile (/= '\n') remainder
-        ]
+      let (name, suffix) = T.break (`elem` (" ,:\t\r\n" :: String)) after
+      guard $ T.toLower name `elem` ["@monoscope", "@monoscope-bot", "@monoscope-bot[bot]"]
+      let next = T.dropWhile (`elem` (" ,:.!?\t\r\n" :: String))
+          word = T.break (`elem` (" ,:.!?\t\r\n" :: String)) . next
+          (firstWord, following) = word suffix
+          (secondWord, afterSecond) = word following
+          (action, trailing)
+            | T.toLower firstWord `elem` ["can", "could", "would"] && T.toLower secondWord == "you" = word afterSecond
+            | otherwise = (firstWord, following)
+          (verb, rest) = if T.toLower action == "please" then word trailing else (action, trailing)
+      c <- lookup (T.toLower verb) $ [(v, Update) | v <- ["update", "fix", "change", "apply", "implement", "address", "revise"]] <> [("review", Review), ("test", Prove), ("prove", Prove), ("proof", Prove), ("verify", Prove), ("setup", Setup), ("dismiss", Dismiss), ("restore", Restore)]
+      let (pronoun, more) = word rest
+          note = if c == Prove && T.toLower pronoun `elem` ["it", "this"] then more else rest
+      pure (c, guarded (not . T.null) $ T.take 500 $ T.strip $ next note)
 
 
 -- | Grant resolution, receipt, and odd-job insertion are one statement. An
@@ -401,7 +425,7 @@ receiveEvent request event =
     INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, base)
     SELECT id, #{event.revision}, CASE WHEN queue THEN #{Queued} ELSE #{Superseded} END, #{request}, #{event.base} FROM decided WHERE stop OR queue
     ON CONFLICT (thread_id, revision) DO UPDATE SET request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = EXCLUDED.base,
-      -- An ask on a running review only waits in its request: queueJoinedAsk reruns the review for it once it finishes.
+      -- An ask on a running review only waits in its request: releaseRun reruns the review for it once it finishes.
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL,
@@ -454,11 +478,11 @@ receiveEvent request event =
 
 
 -- | Whether a review of the pull request was ever asked for, by a member or by Monoscope for its fix.
-askedFor :: DB es => Text -> Text -> Int -> Eff es Bool
-askedFor owner repo number =
+askedFor :: DB es => ProjectId -> Text -> Text -> Int -> Text -> Eff es Bool
+askedFor pid owner repo number revision =
   Hasql.interpScalar
     [HI.sql|SELECT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-    WHERE t.owner = #{owner} AND t.repo = #{repo} AND t.number = #{number} AND r.request IS NOT NULL)|]
+    WHERE t.owner = #{owner} AND t.repo = #{repo} AND t.number = #{number} AND t.project_id = #{pid} AND r.revision = #{revision} AND r.request IS NOT NULL)|]
 
 
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
@@ -527,8 +551,9 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   -- Concurrent claims would each count the others' leases as free; the lock makes them take turns,
   -- and read committed gives the counting statement a snapshot taken after the lock.
   void $ Hasql.queryTx @[Text] [HI.sql|SELECT pg_advisory_xact_lock(hashtextextended('pr_review_admission', 0))::text|]
-  fmap (Lease run . HI.getOneColumn)
-    <$> Hasql.queryTx @(Maybe (HI.OneColumn (UUIDId "review_lease")))
+  -- An ask can replace the queued request between the job lookup and this claim.
+  fmap (\(token, request, result) -> Lease run{request, result} token)
+    <$> Hasql.queryTx @(Maybe (UUIDId "review_lease", Maybe Ask, Maybe AE.Value))
       [HI.sql|WITH busy AS (
     SELECT count(*) FILTER (WHERE o.project_id = #{run.projectId}) >= 2 OR count(*) FILTER (WHERE o.lease_node = #{slots.node}) >= #{fromIntegral @Int @Int64 slots.agents} AS saturated
     FROM projects.pr_review_threads o WHERE o.id <> #{run.threadId} AND o.lease_until > now()
@@ -552,7 +577,7 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     RETURNING t.id, t.lease_token
   ), claimed AS (
     UPDATE projects.pr_review_runs SET state = #{Reviewing}, error = NULL
-    WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING id
+    WHERE id = #{run.id} AND thread_id IN (SELECT id FROM leased) RETURNING request, result
   ), deferred AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
     -- Another run's lease is rechecked each minute: a superseded or finished holder releases it early.
@@ -563,7 +588,7 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     WHERE r.id = #{run.id} AND t.latest_revision = r.revision AND (t.lease_until > now() OR (SELECT saturated FROM busy) OR (SELECT pending FROM building))
       AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}) AND NOT EXISTS (SELECT 1 FROM claimed)
     RETURNING id
-  ) SELECT lease_token FROM leased WHERE EXISTS (SELECT 1 FROM claimed)|]
+  ) SELECT lease_token, request, result FROM leased CROSS JOIN claimed|]
 
 
 currentRun :: DB es => Lease -> Eff es Bool
@@ -612,15 +637,23 @@ recordFailure lease@(Lease run _) err = void $ withLease lease $ Hasql.executeTx
 
 
 releaseRun :: DB es => Lease -> Eff es ()
-releaseRun (Lease run owner) =
-  Hasql.interpExecute_
+releaseRun lease@(Lease run _) = void $ withLease lease do
+  Hasql.executeTx
     [HI.sql|WITH released AS (UPDATE projects.pr_review_threads SET lease_owner = NULL, lease_token = NULL, lease_until = NULL
-    WHERE id = #{run.threadId} AND lease_owner = #{run.id} AND lease_token = #{owner} RETURNING latest_revision)
+    WHERE id = #{run.threadId} RETURNING latest_revision)
     UPDATE projects.pr_review_runs SET state = CASE
       WHEN revision <> (SELECT latest_revision FROM released) THEN #{Superseded}
       WHEN state = #{Reviewing} THEN #{Incomplete} ELSE state END,
       error = coalesce(error, CASE WHEN state = #{Reviewing} THEN 'Review interrupted before publication; rerun when ready' ELSE NULL END)
-    WHERE id = #{run.id} AND EXISTS (SELECT 1 FROM released)|]
+    WHERE id = #{run.id}|]
+  -- A new request may have joined an attempt that failed. Only the worker releasing this lease can queue it.
+  Hasql.executeTx
+    [HI.sql|WITH queued AS (
+      UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
+        result = CASE WHEN request->>'command' = 'setup' THEN result END,
+        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
+      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id
+    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 
 repositorySettings :: DB es => ProjectId -> Eff es [ReviewSettings]
@@ -685,22 +718,9 @@ queueSetupRun revalidate run =
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
     ), queued AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing}, error = NULL
-      -- A request that changed since @run@ was read is a joined ask, which queueJoinedAsk answers instead.
-      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT DISTINCT FROM #{run.request}::jsonb AND EXISTS (SELECT 1 FROM needed) RETURNING id
-    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
-
-
--- | A run whose request changed while it was reviewing (@run@ is its claim-time copy) was asked for
--- again: it is queued to answer that ask below it; queueSetupRun leaves such a run alone.
-queueJoinedAsk :: DB es => ReviewRun -> Eff es ()
-queueJoinedAsk run =
-  Hasql.interpExecute_
-    [HI.sql|WITH queued AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
-        result = CASE WHEN request->>'command' = 'setup' THEN result END,
-        progress_comment_id = CASE WHEN request->>'command' = 'setup' THEN progress_comment_id END
-      WHERE id = #{run.id} AND state = #{Completed} AND request IS NOT NULL AND request IS DISTINCT FROM #{run.request}::jsonb RETURNING id
+      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing}, error = NULL
+      -- A request that changed since @run@ was read is a joined ask, which releaseRun answers instead.
+      WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id
     ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
 
 
@@ -711,6 +731,10 @@ markSetupTried lease@(Lease run _) = void $ withCurrentRun lease $ Hasql.execute
 -- | A setup-only run: it builds the repository's proof setup and publishes nothing to the pull request.
 setupOnly :: ReviewRun -> Bool
 setupOnly run = ((.command) <$> run.request) == Just Setup
+
+
+proofRequested :: ReviewRun -> Bool
+proofRequested run = ((.command) <$> run.request) == Just Prove
 
 
 -- | Why a review stopped before starting: its project had no active review routine.
