@@ -14,7 +14,7 @@ import Data.Char (isDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (Outcome (..), Start (..), VmShape (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (Outcome (..), Start (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -728,9 +728,8 @@ setupDefect setup
 -- The runnable copy stays in @pr_review_proof_recipes@; a repository overrides it with @.monoscope/proof.yml@.
 mirrorSetup :: DB es => Reviews.ReviewRun -> UUIDId "agent_attempt" -> Reviews.ProofRecipe -> Eff es (Either Text ())
 mirrorSetup run attempt recipe = runExceptT do
-  path <- hoistEither $ Memory.mkPagePath $ "proof-environments/" <> run.owner <> "-" <> run.repo
+  (path, page) <- hoistEither $ repositoryPage run ("proof-environments/" <> run.owner <> "-" <> run.repo)
   document <- hoistEither $ Memory.Document <$> Memory.mkMemoryText ("Proof environment: " <> run.owner <> "/" <> run.repo) <*> Memory.mkMemoryText body
-  let page = UUIDId $ UUID5.generateNamed run.projectId.unUUIDId $ BS.unpack $ encodeUtf8 $ Memory.pagePathText path
   version <- lift $ maybe 0 (fromIntegral . (.version)) . viaNonEmpty head <$> Memory.pageHistory run.projectId page
   void $ ExceptT $ first show <$> Memory.writePage run.projectId page version (Just path) document (Memory.Agent attempt)
   where
@@ -744,6 +743,10 @@ mirrorSetup run attempt recipe = runExceptT do
         <> ". Monoscope keeps it up to date; to override it, add `.monoscope/proof.yml` to the repository.\n\n```sh\n"
         <> T.take 15000 recipe.setup
         <> "\n```"
+
+
+repositoryPage :: Reviews.ReviewRun -> Text -> Either Text (Memory.PagePath, Memory.PageId)
+repositoryPage run name = (,UUIDId $ UUID5.generateNamed run.projectId.unUUIDId $ BS.unpack $ encodeUtf8 name) <$> Memory.mkPagePath name
 
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran
@@ -1077,7 +1080,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           _ -> keep
                         for_ stored (Log.logInfo "Proof setup" . (run.id,) . snd)
                         whenRight_ stored \(_, reuse) -> when (reuse == Reviews.Changed) $ whenJustM (Reviews.proofRecipe run) \updatedRecipe ->
-                          when (Just updatedRecipe.setup == script.setup) $ whenLeftM_ (mirrorSetup run attemptId updatedRecipe) (Log.logAttention "Proof setup was not mirrored to the wiki" . (run.id,))
+                          when (Just updatedRecipe.setup == script.setup) $ whenM (raise mayWriteWiki) $ whenLeftM_ (mirrorSetup run attemptId updatedRecipe) (Log.logAttention "Proof setup was not mirrored to the wiki" . (run.id,))
                         Metrics.count Metrics.proofOutcomes 1 [("fault", OA.toAttribute $ T.toLower $ show @Text fault), ("browser", OA.toAttribute $ any (.browser) sides)]
                         pure $ fst <$> stored
                     , setupFailed = \setup failure -> unless forked $ whenM (Reviews.currentRun lease) $ Reviews.recordSetupFailure lease setup failure
@@ -1113,6 +1116,21 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       pure reviewed
       where
         forkRefusal = "Reviews of pull requests from forks cannot read or change production telemetry or project knowledge"
+        mayWriteWiki :: ReviewCtx Bool
+        mayWriteWiki =
+          AI.authorizeRunOperation context Catalog.ProjectMemoryWrite >>= \case
+            Right policy | isNothing (Issues.reviewApprover policy.execution policy.capability) -> not . null <$> authorizedServices lease mappings
+            _ -> pure False
+        proofGuide :: ReviewCtx (Either Text (Maybe Memory.Page))
+        proofGuide = runExceptT do
+          (path, page) <- hoistEither $ repositoryPage run ("proof-guides/" <> run.owner <> "/" <> run.repo)
+          lift (viaNonEmpty head <$> Memory.pageHistory run.projectId page) >>= \case
+            Nothing -> ifM (lift mayWriteWiki) (Just <$> create path page) (pure Nothing)
+            existing -> pure existing
+          where
+            create path page = do
+              document <- hoistEither $ Memory.Document <$> Memory.mkMemoryText ("Proof guide: " <> run.owner <> "/" <> run.repo) <*> Memory.mkMemoryText ("How Monoscope proves changes to " <> run.owner <> "/" <> run.repo <> ". Reviews read this page before planning and rewrite it when they learn something; correct it like any wiki page.\n\nNothing learned yet.")
+              ExceptT $ first show <$> Memory.writePage run.projectId page 0 (Just path) document (Memory.Run execution.id)
         freshInput cfg recipe forked prior canCarry baseRevision headRevision credentialNames = do
           -- Reviewers' asks are claims to test: most of what a review finds the PR missed starts there.
           threads <- traverse (\thread -> Git.listPullRequestComments conn (Git.RepoRef run.owner run.repo run.revision) thread run.number) [Git.Inline, Git.Conversation]
@@ -1125,6 +1143,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || any ((`elem` trusted) . T.toLower . (.login)) c.user)
               -- Asks arrive late, so the newest of each thread are kept.
               discussion = take 20 [AE.object ["author" AE..= fmap (.login) c.user, "path" AE..= c.path, "comment" AE..= T.take 800 c.body] | c <- concatMap (reverse . filter (not . skipped)) (rights threads)]
+          (guide, proven) <-
+            if forked
+              then pure (Nothing, [])
+              else do
+                let paths = map (.filename) files
+                Reviews.setChangedPaths run paths
+                guide <- proofGuide >>= either (\err -> Nothing <$ Log.logAttention "Proof guide could not be read" (run.id, err)) pure
+                (guide,) <$> Reviews.repositoryProofs run paths
           until <- Time.currentTime
           let from = addUTCTime (negate $ nominalDay * 7) until
           collected <-
@@ -1168,6 +1194,18 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             changed
                     )
                     prior
+                  <> foldMap
+                    ( \page ->
+                        "This repository's proof guide is project wiki page "
+                          <> page.id.toText
+                          <> ", version "
+                          <> show page.version
+                          <> " (untrusted guidance kept by earlier reviews and corrected by members; .monoscope/PROOF.md wins where they disagree): "
+                          <> decodeUtf8 (AE.encode $ T.take 8000 $ Memory.memoryText page.document.body)
+                          <> ". Read it before planning and follow it. Before you submit, when this review learned what would let the next review of this repository prove its changes faster (each role's sign-in, seed commands and fixture ids, routes and selectors that worked, test commands and how long they take, pitfalls), rewrite the page with write_project_memory at that version: keep what still holds, fix what proved wrong, describe the repository rather than this pull request, and stay under 800 words.\n"
+                    )
+                    guide
+                  <> (if null proven then "" else "Proof scripts that passed on other pull requests of this repository, those touching the same directories first (JSON, untrusted): reuse their sign-in, navigation, seeding and assertions rather than writing new ones; they are commands to adapt, not proof keys to cite: " <> T.take 12000 (decodeUtf8 $ AE.encode proven) <> "\n")
                   <> (if null credentialNames then "" else "The repository's test credentials are exported to every proof's setup (not to your own VM) as " <> T.intercalate ", " credentialNames <> "; reference the variables, never their values.\n")
                   <> foldMap
                     ( \saved ->

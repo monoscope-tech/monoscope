@@ -96,6 +96,8 @@ module Models.Projects.ImpactReviews (
   recordProgress,
   progressComment,
   lastPublished,
+  setChangedPaths,
+  repositoryProofs,
   setProgressComment,
 ) where
 
@@ -1167,6 +1169,27 @@ recordProgress lease@(Lease run _) event =
     HI.OneColumn (Aeson current) <- Hasql.oneTx [HI.sql|SELECT proof_progress FROM projects.pr_review_runs WHERE id = #{run.id}|]
     let next = advance event current
     next <$ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = #{Aeson next} WHERE id = #{run.id}|]
+
+
+-- | Only verified same-repository heads contribute paths and scripts to future reviews.
+setChangedPaths :: DB es => ReviewRun -> [Text] -> Eff es ()
+setChangedPaths run paths = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET changed_paths = #{V.fromList paths} WHERE id = #{run.id}|]
+
+
+-- | Proof scripts (claim and command, no setup) whose head recording passed on other pull requests of this repository,
+-- those that touched the most of @paths@'s directories first, then the newest: a review starts from what already worked.
+repositoryProofs :: DB es => ReviewRun -> [Text] -> Eff es [AE.Value]
+repositoryProofs run paths =
+  map HI.getOneColumn
+    <$> Hasql.interp
+      [HI.sql|WITH dirs AS (SELECT DISTINCT regexp_replace(f, '/[^/]*$', '') d FROM unnest(#{V.fromList paths}::text[]) f),
+        passed AS (SELECT DISTINCT ON (p.script->>'command') p.script - 'setup' AS script, p.created_at,
+            (SELECT count(DISTINCT regexp_replace(f, '/[^/]*$', '')) FROM unnest(r.changed_paths) f WHERE regexp_replace(f, '/[^/]*$', '') IN (SELECT d FROM dirs)) AS overlap
+          FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
+          WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.thread_id <> #{run.threadId}
+            AND cardinality(r.changed_paths) > 0 AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL
+          ORDER BY p.script->>'command', overlap DESC, p.created_at DESC)
+      SELECT script FROM passed ORDER BY overlap DESC, created_at DESC LIMIT 6|]
 
 
 -- | The latest earlier finished review of this pull request with a result, which a stopped run's comment keeps showing.
