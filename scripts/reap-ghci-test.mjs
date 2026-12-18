@@ -24,7 +24,7 @@ const orphan = async (pids, cwd, argv0, args) => {
 
 // reapGhci_flagsInResponseFile_isReaped: cabal starts GHCi with its flags in `@…/ghciNNNN-0.rsp`, so matching
 // `--interactive` on the command line missed a 33 GB orphan that filled swap and hung Docker (2026-12-18).
-test('an orphaned GHCi whose flags sit in a response file is reaped; a watcher naming ghc in its arguments is not', async () => {
+test('an orphaned GHCi is reaped and, flags in a response file, counted against GHCI_MAX; a watcher naming ghc is not', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'reap-ghci-')));
   const cwd = join(root, 'checkout');
   mkdirSync(cwd);
@@ -36,6 +36,10 @@ test('an orphaned GHCi whose flags sit in a response file is reaped; a watcher n
     const { stdout } = await run('bash', [script, root], { env: { ...process.env, DRY_RUN: '1' } });
     assert.match(stdout, new RegExp(`in ${cwd}: ${ghci} `));
     assert.doesNotMatch(stdout, new RegExp(`: ${watcher} `));
+    // Only the response file says it is interactive, so only it can put its checkout in GHCI_MAX's refusal.
+    const refused = await run('bash', [script, root], { env: { ...process.env, DRY_RUN: '1', GHCI_MAX: '1' } }).then(() => null, e => e);
+    assert.equal(refused?.code, 1);
+    assert.match(refused.stderr, new RegExp(`\\d+ ${cwd}\\n`));
   } finally {
     for (const pid of pids) await run('kill', [pid]).catch(() => {});
     rmSync(root, { recursive: true, force: true });

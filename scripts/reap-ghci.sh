@@ -10,8 +10,9 @@ root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 tree() { local c; for c in $(pgrep -P "$1"); do tree "$c"; done; echo "$1"; }
 # A GHCi that cabal starts keeps its flags in a response file (`ghc-9.x … @…/ghciNNNN-0.rsp`), off its command line.
 ghci() {
-  local a; [[ $1 == *--interactive* ]] && return 0
-  for a in $1; do [[ $a == @* ]] && grep -qx -- --interactive "${a#@}" 2>/dev/null && return 0; done
+  local a args; [[ $1 == *--interactive* ]] && return 0
+  read -ra args <<<"$1"
+  for a in "${args[@]}"; do [[ $a == @* ]] && grep -qx -- --interactive "${a#@}" 2>/dev/null && return 0; done
   return 1
 }
 victims=()
