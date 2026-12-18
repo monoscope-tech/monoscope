@@ -3157,8 +3157,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = 99 WHERE id = ?" (Only new.id)
     fst <$> runReview next old Test.id >>= (`shouldBe` []) . progressEdits
     -- A merge before the proofs finish stops the comment too.
+    -- stoppedReview_keepsTheLastFinishedReview: the one comment keeps the earlier review under the stop notice.
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), result = ? WHERE id = ?" (Aeson $ AE.toJSON $ Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing (Just "Adds retries to payment capture.") Nothing Nothing Nothing Nothing Nothing Nothing, old.id)
+    -- A setup run publishes nothing, so finishing one (sharing the comment) does not take the comment over.
+    dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, progress_comment_id, finished_at) SELECT thread_id, ?, 'completed', ?, 99, now() FROM projects.pr_review_runs WHERE id = ?" (T.replicate 40 "c", Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, new.id)
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
-    fst <$> runReview next new Test.id >>= (`shouldSatisfy` any (T.isInfixOf "closed")) . progressEdits
+    fst <$> runReview next new Test.id >>= (`shouldSatisfy` any (\body -> all (`T.isInfixOf` body) ["closed", "Adds retries to payment capture."])) . progressEdits
 
   -- Proofs of apps behind Stripe or Auth0 need the repository's test-mode keys: write-only, encrypted, replaceable, removable.
   it "testCredentials_areEncryptedWriteOnlyAndRemovable" \tr -> do
@@ -3361,7 +3365,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.queueSetupRun True running
     replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun activeLease
     queued `shouldReturn` 3
-    dbOne tr "SELECT state || coalesce(progress_comment_id::text, '') FROM projects.pr_review_runs WHERE id = ?" (Only asked.id) `shouldReturn` ("queued" :: Text)
+    -- The requeued ask keeps writing to the review's one comment.
+    dbOne tr "SELECT state || coalesce(progress_comment_id::text, '') FROM projects.pr_review_runs WHERE id = ?" (Only asked.id) `shouldReturn` ("queued99" :: Text)
     -- A second identical command must survive even when the proof it joined fails.
     Just proving <- runQueryEffect tr $ Reviews.getRun asked.id
     let repeated = withKey "comment" (AE.object ["id" AE..= (57 :: Int), "body" AE..= ("@Monoscope prove it!" :: Text), "author_association" AE..= ("MEMBER" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]) $ commentPayload "MEMBER" ""
@@ -3671,10 +3676,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4
     builds `shouldReturn` 1 -- the first base's build finished above; this base queues its own
-    -- askOnReviewedHead_answersInANewComment: an ask on a head that already has a progress comment answers below itself.
+    -- askOnReviewedHead_keepsItsComment (Talstack #721: twelve comments): an ask on a reviewed head reruns in the same comment.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 55 WHERE revision = ?" (Only $ T.replicate 40 "7")
     void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}) (event 7)
-    dbQuery tr "SELECT state, progress_comment_id FROM projects.pr_review_runs WHERE revision = ?" (Only $ T.replicate 40 "7") `shouldReturn` [("queued" :: Text, Nothing :: Maybe Int64)]
+    dbQuery tr "SELECT state, progress_comment_id FROM projects.pr_review_runs WHERE revision = ?" (Only $ T.replicate 40 "7") `shouldReturn` [("queued" :: Text, Just 55 :: Maybe Int64)]
     -- dismissal_setsTheLatestFinishedReviewAside: @monoscope dismiss names who set the latest finished review aside
     -- and rates its proof down; restore takes both back; a pull request with no finished review has nothing to dismiss.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() + interval '1 hour', result = '{}' WHERE id = ?" (Only middle.id)
@@ -4480,10 +4485,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     misconfigured `shouldSatisfy` isRight
     fmap (.error) <$> runQueryEffect tr (Reviews.getRun run.id) `shouldReturn` Just (Just "GITHUB_APP_ID must be numeric")
     void $ review fakeAgent
-    -- askedProof_postsANewComment (#826): an ask's answer lands below it, not in the review comment far above.
+    -- askedProof_updatesTheReviewComment (Talstack #721 got twelve comments): an ask reruns in the pull request's one comment.
     dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}, run.id)
     askRequests <- review fakeAgent
-    sentTo "/issues/7/comments" askRequests `shouldSatisfy` T.isInfixOf "Preparing proof for this PR"
+    askRequests `shouldNotSatisfy` posts "/issues/7/comments"
     sentTo "/issues/comments/99" askRequests `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
     -- savedProofSetup_followsItsProofMd: a saved setup is offered until .monoscope/PROOF.md changes after it.
     -- Already tried by a setup-only run, so finishing a review does not queue another for this version.
@@ -4515,13 +4520,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.pr_review_settings SET trusted_bots = '{claude[bot]}' WHERE project_id = ?" (Only reviewPid)
     void $ review $ discussion . fakeAgentWith ["--expect-discussion"]
     dbExec tr "DELETE FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only reviewPid)
-    -- askedProof_updatesOneCommentLive: each proof step edits the comment the ask created, and the
+    -- askedProof_updatesOneCommentLive: each proof step edits the review's comment, and the
     -- finished review replaces it there rather than posting a second one.
     dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = NULL WHERE id = ?" (Only run.id)
     liveRequests <- review $ fakeAgentWith ["--prove-live"]
     let sent suffix = [body | (url, body) <- liveRequests, suffix `T.isSuffixOf` url]
     liveBodies <- traverse (either fail pure . (AE.eitherDecode >=> AET.parseEither (field "body"))) (sent "/issues/7/comments" <> sent "/issues/comments/99")
-    length (sent "/issues/7/comments") `shouldBe` 1
+    length (sent "/issues/7/comments") `shouldBe` 0
     map (\body -> (T.isInfixOf "*Pending*" body, T.isInfixOf "*Running*" body, T.isInfixOf "still running" body)) liveBodies `shouldBe` [(False, False, True), (True, False, True), (True, True, True), (True, False, True), (False, False, False)]
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL, progress_comment_id = NULL, proof_progress = '[]' WHERE id = ?" (Only run.id)
     let rejectedPublication = withHTTPResponses \_ endpoint -> if "/issues/comments/99" `T.isSuffixOf` toText endpoint then throwIO $ userError "Publication transport interrupted" else pure Nothing

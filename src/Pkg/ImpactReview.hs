@@ -504,7 +504,7 @@ requestReview request = runErrorNoCallStack @Text do
             Log.logInfo "No finished review to dismiss or restore" (request.owner, request.repo, request.number)
             acknowledge "confused" "I couldn’t find a completed review for this request."
           Just run -> do
-            orThrow =<< redrawReview conn ref{Git.ref = run.revision} run
+            orThrow =<< redrawReview conn ref{Git.ref = run.revision} "" run
             acknowledge "+1" "I updated the review."
   if not writer
     then reply "This request needs write access to the repository. A maintainer can ask me to run it."
@@ -558,18 +558,18 @@ requestReview request = runErrorNoCallStack @Text do
         guardM $ lift $ Fixes.queueJob pid routine.requestedBy next
 
 
--- | Redraws a finished review's comment from its stored result, as a dismissal changes its headline.
--- It edits the review's own comment at the request of a member with write access, like the "Review
--- stopped" edit, so it skips the routine's publication grant that a new review's comment goes through.
-redrawReview :: (DB es, HTTP.HTTP :> es, Reader AuthContext :> es) => Git.GitConn -> Git.RepoRef -> Reviews.ReviewRun -> Eff es (Either Text ())
-redrawReview conn ref run = runErrorNoCallStack @Text do
+-- | Redraws a finished review's comment from its stored result, under @notice@, as a dismissal changes its
+-- headline or a later run stops. It edits the review's own comment at the request of a member with write access,
+-- like the "Review stopped" edit, so it skips the routine's publication grant that a new review's comment goes through.
+redrawReview :: (DB es, HTTP.HTTP :> es, Reader AuthContext :> es) => Git.GitConn -> Git.RepoRef -> Text -> Reviews.ReviewRun -> Eff es (Either Text ())
+redrawReview conn ref notice run = runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
   result <- either (throwError . toText) pure . AET.parseEither AE.parseJSON =<< maybe (throwError @Text "The review has no result to redraw") pure run.result
   cid <- maybe (throwError @Text "The review has no comment to redraw") pure run.commentId
   includeEvidence <- any (.includeEvidence) <$> Reviews.runSettings run
   -- Runs finished before their address was kept link to the repository's review settings instead.
   let runUrl = fromMaybe (hostPath ctx.config.hostUrl (urls.codeMappingsSettings run.projectId Nothing)) run.reviewUrl
-  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.config.apiKeyEncryptionSecretKey run)} result)
+  void $ either throwError pure =<< Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n" <> notice <> renderReview ctx.config.hostUrl run GitHubComment{includeEvidence, runUrl, rate = Just (ratingLink ctx.config.hostUrl ctx.config.apiKeyEncryptionSecretKey run)} result)
 
 
 -- | The signed "Did the proof get it right?" link for one answer.
@@ -867,10 +867,19 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           $ if latest.latestRevision /= run.revision
             then "A newer commit, " <> T.take 8 latest.latestRevision <> ", replaced this review before its proofs finished."
             else "The pull request was closed, merged or moved out of review before the proofs finished."
-    -- A review that stops for good says so in its progress comment instead of leaving it running.
+    -- A review that stops for good says so in its progress comment instead of leaving it running; the pull
+    -- request's one comment keeps the last finished review under that notice rather than losing it.
     stopProgress :: Reviews.ReviewRun -> Text -> ATBackgroundCtx ()
     stopProgress run reason = unless (Reviews.setupOnly run) $ whenJustM (Reviews.progressComment run) \cid -> whenRightM_ (reviewConnection (runRepository run)) \(_, _, _, conn) -> do
-      stopped <- Git.publishPullRequestComment conn (Git.RepoRef run.owner run.repo run.revision) run.number (Just cid) (reviewMarker run <> "\n#### Review stopped\n\n" <> plain reason <> "\n\nComment `@monoscope review` to run it again.")
+      let ref = Git.RepoRef run.owner run.repo run.revision
+          again = "Comment `@monoscope review` to run it again."
+          plainStopped = void <$> Git.publishPullRequestComment conn ref run.number (Just cid) (reviewMarker run <> "\n#### Review stopped\n\n" <> plain reason <> "\n\n" <> again)
+      previous <- Reviews.lastPublished run
+      stopped <- case previous of
+        Just earlier ->
+          redrawReview conn ref ("> [!NOTE]\n> **The review of `" <> T.take 8 run.revision <> "` stopped:** " <> plain reason <> " " <> again <> " Below is the last finished review, of `" <> T.take 8 earlier.revision <> "`.\n\n") earlier{Reviews.commentId = Just cid}
+            >>= either (const plainStopped) (pure . Right)
+        Nothing -> plainStopped
       whenLeft_ stopped $ Log.logAttention "Proof progress comment failed" . (run.id,)
 
     completeReview :: Reviews.ReviewRun -> UUIDId "ai_routine_run" -> UTCTime -> ATBackgroundCtx ()
@@ -1237,8 +1246,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   (Catalog.WriteWiki{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
               cid <- require $ first toText $ AET.parseEither AE.parseJSON response
               Reviews.finishRun lease (Just (cid, runUrl))
-    -- Where a run writes: its progress comment while it still exists; else an ask answers below itself
-    -- in a new comment, and a pushed revision updates the latest review.
+    -- Where a run writes: its progress comment while it still exists, else the latest review. One living comment per
+    -- pull request: answering each ask below itself left Talstack #721 with twelve, four stuck "still running".
     reviewComment :: Reviews.ReviewRun -> Git.GitConn -> Git.RepoRef -> ReviewCtx (Maybe Int64)
     reviewComment run conn ref = do
       cfg <- (.config) <$> ask @AuthContext
@@ -1246,7 +1255,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       appId <- maybe (throwError $ ReviewStopped "GITHUB_APP_ID must be numeric") pure $ readMaybe @Int64 $ toString cfg.githubAppId
       progress <- Reviews.progressComment run
       let ours = [c.id | c <- comments, fmap (.id) c.performedViaGithubApp == Just appId, reviewMarker run `T.isInfixOf` c.body]
-      pure $ find (`elem` ours) progress <|> if isJust run.request then Nothing else viaNonEmpty last ours
+      pure $ find (`elem` ours) progress <|> viaNonEmpty last ours
 
     -- Bookkeeping, so the PR author can watch claims get proved: a failed update is logged and the
     -- review goes on. Every update happens inside the agent's run, before the finished review replaces it.
