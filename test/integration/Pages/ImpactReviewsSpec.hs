@@ -3638,6 +3638,25 @@ spec = around withTestResources $ describe "Production impact reviews" do
     outcome Workspace.Lookup `shouldReturn` Just Workspace.Cached
     partials `shouldReturn` []
 
+  it "workspaceQueue_skipsObsoleteBuildsOnlyAfterTheLastDependentReviewCloses" \tr -> do
+    setup tr
+    app <- githubApp tr
+    let event n prState = void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision (T.replicate 40 "b") frozenTime prState Nothing
+    event 7 Reviews.Open
+    [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    event 8 Reviews.Open
+    event 7 Reviews.Closed
+    let busy = interpose @Agent.CodeReview \_ -> \case
+          Agent.PrepareRepository{} -> pure $ Right Nothing
+          operation -> pure $ refuse operation
+        prepare = do
+          dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareReviewWorkspace'" ()
+          void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (const $ pure Nothing) $ busy $ Impact.prepareReviewWorkspace run.id
+          dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ? AND run_at = ?" (Aeson $ AE.toJSON $ Jobs.PrepareReviewWorkspace run.id, addUTCTime 30 frozenTime)
+    prepare `shouldReturn` (1 :: Int)
+    event 8 Reviews.Closed
+    prepare `shouldReturn` 0
+
   it "admission_capsReviewsPerProjectAndHostAndSavesProofRecipes" \tr -> do
     setup tr
     let eventAt base n = Reviews.PullRequestEvent "impact-org" "checkout" 987654 n (T.replicate 40 (show n)) base frozenTime Reviews.Open Nothing
@@ -5243,8 +5262,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     base <- commit repository [("app.sh", "true\n")]
     writeFileBS script "true\n"
     request <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) base (Just $ UUIDId pinned)
-    prepared <- runEff $ Agent.runCodeReviewReal (Just store) (Right $ Just host) Nothing [] $ Agent.prepareRepository (Just $ UUIDId pinned) (Checkout.Fetch testPid (toText repository) base base "")
-    void $ either (fail . toString) pure prepared
+    let prepare = runEff $ Agent.runCodeReviewReal (Just store) (Right $ Just host) Nothing [] $ Agent.prepareRepository (Just $ UUIDId pinned) (Checkout.Fetch testPid (toText repository) base base "")
+    (a, b) <- concurrently prepare prepare
+    [a, b] `shouldMatchList` [Right Nothing, Right $ Just (Workspace.Built Workspace.Cold Nothing, Nothing)]
+    prepare `shouldReturn` Right (Just (Workspace.Cached, Nothing))
     Workspace.leaseWorkspace (Workspace.Options store.cacheDir host.image bridge script Nothing Nothing) request (pure . isJust) `shouldReturn` True
 
   -- 2026-11-19: every fix run whose regression could not be admitted ended "Saved progress was lost", discarding its root cause.
