@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), copySnapshot, mkFingerprint, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -1028,7 +1028,7 @@ recoverStages root remoteFile pid = do
                   else do
                     canonical content
                     listDirectory content
-              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
+              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json", "baseline.qcow2.verified"]) files
               for_ files \file -> do
                 status <- Posix.getSymbolicLinkStatus $ content </> file
                 ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
@@ -1132,7 +1132,7 @@ prune archivePolicy options request = do
           canonical entry
           Posix.getSymbolicLinkStatus entry >>= ensure . Posix.isDirectory
           names <- listDirectory entry
-          ensure $ all (`elem` ["manifest.json", "baseline.qcow2", "last-used.json"]) names
+          ensure $ all (`elem` ["manifest.json", "baseline.qcow2", "last-used.json", "baseline.qcow2.verified"]) names
           manifest <- decode @Manifest =<< readBounded (entry </> "manifest.json") 65536
           ensure $ manifest.identity.projectId == request.projectId && identityKey manifest.identity == key
           stamp <- tryIOError $ readBounded (entry </> "last-used.json") 65536
@@ -1848,13 +1848,24 @@ restoreSnapshot rpc image sandbox snapshot destination = do
   rpc $ Resume (sandbox, destination)
 
 
+-- | A private copy of a checkpoint, checked against its digest. Hashing a 10 GB checkpoint takes 34 s on the worker
+-- (copying it, 2 s), and every check side used to copy and re-hash it; a captured checkpoint never changes, so it is
+-- hashed once and a @.verified@ note beside it lets a later copy of the same file (same inode, size and modification
+-- time before and after the copy, same expected digest) skip the hash.
 copySnapshot :: Snapshot -> FilePath -> IO ()
 copySnapshot snapshot destination = do
   canonical snapshot.path
+  let note = snapshot.path <> ".verified"
+      identity = (\status -> show @Text (Posix.fileID status, Posix.fileSize status, Posix.modificationTimeHiRes status) <> " " <> digestText snapshot.sha256) <$> Posix.getFileStatus snapshot.path
+  before <- identity
+  known <- (== Right before) . fmap decodeUtf8 <$> tryIOError (readFileBS note)
   withFile snapshot.path $ \source _ -> withBinaryFile destination WriteMode $ \target -> LBS.hPut target =<< LBS.hGetContents source
   Posix.setFileMode destination 0o600
-  copied <- fingerprint destination
-  ensure $ copied.sha256 == snapshot.sha256
+  ensure . (== before) =<< identity
+  unless known do
+    copied <- fingerprint destination
+    ensure $ copied.sha256 == snapshot.sha256
+    void $ tryIOError $ writeFileText note before
 
 
 fingerprint :: FilePath -> IO FileFingerprint

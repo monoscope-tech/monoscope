@@ -3763,6 +3763,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, _, tui) <- either (fail . toString) pure =<< Media.renderProof "{\"version\":2,\"width\":20,\"height\":4}\n[0.2,\"o\",\"\\u001b[2Jtop\"]\n" "{\"version\":2,\"width\":20,\"height\":4}\n[0.2,\"o\",\"\\u001b[2Jtop\"]\n"
     isNothing tui `shouldBe` True
 
+  -- Hashing a 10 GB checkpoint took 34 s on the worker for every check side; an unchanged one is hashed once, and a
+  -- changed one (its modification time moves) is hashed again and refused.
+  it "copySnapshot_hashesAnUnchangedCheckpointOnce" \_ -> withTemp "snapshot-copy" \directory -> do
+    let source = directory </> "baseline.qcow2"
+    writeFileBS source "checkpoint bytes"
+    digest <- maybe (fail "digest") pure $ Workspace.mkFingerprint (sha256 "checkpoint bytes")
+    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "first.qcow2")
+    (,) <$> readFileBS (directory </> "first.qcow2") <*> doesFileExist (source <> ".verified") `shouldReturn` ("checkpoint bytes", True)
+    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "second.qcow2")
+    writeFileBS source "tampered bytes!"
+    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "third.qcow2") `shouldThrow` anyException
+
   -- Code the setup starts can write to proof.sh's stdout before proof.sh reports how far the setup got.
   it "setupReach_forgedEarlyMarker_isIgnored" \_ ->
     (.stage) <$> Media.setupReach "monoscope-setup-reached: 4 1 admin\nmonoscope-setup-reached: 1 0\n" `shouldBe` Just Agent.SetupRan
