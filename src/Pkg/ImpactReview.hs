@@ -616,7 +616,7 @@ replyOnPr repository@(_, owner, repo) number message =
 -- repository start warm; a no-op when that checkpoint already exists. The first build of a
 -- repository is cold; later ones start from its latest build and compile incrementally.
 prepareReviewWorkspace :: Reviews.ReviewId -> ATBackgroundCtx ()
-prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> prepareRevision (Jobs.PrepareReviewWorkspace rid) (runRepository run) \conn ->
+prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> whenM (Reviews.workspaceNeeded run) $ prepareRevision (Jobs.PrepareReviewWorkspace rid) (runRepository run) \conn ->
   -- Runs queued before the base was recorded look it up.
   maybe ((.base.revision) <$> (either throwError pure =<< Git.getPullRequest conn (Git.RepoRef run.owner run.repo run.revision) run.number)) pure run.base
 
@@ -764,22 +764,23 @@ prepareWorkspace :: Text -> Maybe (UUIDId "guest_image") -> Jobs.BgJobs -> (Proj
 prepareWorkspace kind image job repository fetch = do
   started <- liftIO getMonotonicTime
   result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository image >>= either throwError pure
-  let outcome = fst <$> result
-  for_ (rightToMaybe result >>= snd) \cache ->
+  let outcome = fmap fst <$> result
+  for_ (join (rightToMaybe result) >>= snd) \cache ->
     Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes])
   ended <- liftIO getMonotonicTime
   Metrics.recordMs Metrics.workspacePrepareHist ((ended - started) * 1000)
     . one
     . ("outcome",)
     . OA.toAttribute @Text
-    $ either (const "failed") (\case Workspace.Cached -> "cached"; Workspace.Restored -> "restored"; Workspace.Built Workspace.Cold _ -> "cold"; Workspace.Built Workspace.Warm _ -> "warm"; Workspace.Built (Workspace.ColdAfterWarm _) _ -> "cold_after_warm"; Workspace.Unfinished _ -> "unfinished") outcome
+    $ either (const "failed") (maybe "deferred" \case Workspace.Cached -> "cached"; Workspace.Restored -> "restored"; Workspace.Built Workspace.Cold _ -> "cold"; Workspace.Built Workspace.Warm _ -> "warm"; Workspace.Built (Workspace.ColdAfterWarm _) _ -> "cold_after_warm"; Workspace.Unfinished _ -> "unfinished") outcome
   case outcome of
     Left err -> Log.logAttention (kind <> " workspace preparation failed") (repository, err)
-    Right (Workspace.Built (Workspace.ColdAfterWarm why) _) -> Log.logAttention (kind <> " workspace built cold after its warm start failed") (repository, why)
-    Right (Workspace.Unfinished n)
+    Right Nothing -> Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 30 now) job
+    Right (Just (Workspace.Built (Workspace.ColdAfterWarm why) _)) -> Log.logAttention (kind <> " workspace built cold after its warm start failed") (repository, why)
+    Right (Just (Workspace.Unfinished n))
       | n < 4 -> Log.logInfo (kind <> " workspace build ran out of time; resuming") (repository, n) >> Jobs.scheduleJob Jobs.WakeNow job
       | otherwise -> Log.logAttention (kind <> " workspace build did not finish in four budgets") (repository, n)
-    Right prepared -> Log.logInfo (kind <> " workspace ready") (repository, prepared)
+    Right (Just prepared) -> Log.logInfo (kind <> " workspace ready") (repository, prepared)
 
 
 -- | The bounded label 'Metrics.reviewFailures' counts a failure under, from its logged detail.

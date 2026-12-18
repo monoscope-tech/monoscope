@@ -21,6 +21,7 @@ module Models.Projects.ImpactReviews (
   EventDecodeError (..),
   recordFailure,
   getRun,
+  workspaceNeeded,
   claimRun,
   Lease,
   leasedRun,
@@ -490,6 +491,16 @@ askedFor pid owner repo number revision =
 
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
 getRun rid = listToMaybe <$> selectRuns Nothing (Just rid)
+
+
+-- A queued build can outlive its original review and still serve another PR on that base.
+workspaceNeeded :: DB es => ReviewRun -> Eff es Bool
+workspaceNeeded run =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (
+      SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+      WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo}
+        AND r.state = #{Queued} AND r.revision = t.latest_revision AND (r.id = #{run.id} OR r.base = #{run.base}))|]
 
 
 selectRuns :: DB es => Maybe ProjectId -> Maybe ReviewId -> Eff es [ReviewRun]
