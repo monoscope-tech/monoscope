@@ -981,7 +981,15 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) stored.revision pr.base.revision
           whenLeft_ changed $ Log.logAttention "Saved proof setup could not be compared" . (run.id,)
           pure $ (stored & field @"failure" %~ (setupDefect stored.setup <|>)) <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
-      initial <- maybe (freshInput cfg recipe forked baseRevision headRevision (map fst credentials)) (pure . (.input)) saved
+      -- A push re-proves what the last review of this PR proved, with the scripts that worked; a claim whose code
+      -- did not change cites that review's recording instead (Blacksmith's "tested commit"), when GitHub can compare the
+      -- heads and the merge base is the same (a rebase changes what "before" shows). The model judges which files a recording exercises.
+      prior <-
+        (if Reviews.setupOnly run then pure Nothing else Reviews.priorReview run) >>= traverse \earlier -> do
+          changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) earlier.revision pr.head.revision
+          pure (earlier, rightToMaybe changed)
+      let carried = [p & field @"key" %~ Reviews.carriedKey earlier.revision | Just (earlier, Just _) <- [prior], earlier.base == Just pr.base.revision, AE.Success earlierProofs <- [AE.fromJSON @[ProofLink] earlier.proofs], p <- earlierProofs]
+      initial <- maybe (freshInput cfg recipe forked prior (not $ null carried) baseRevision headRevision (map fst credentials)) (pure . (.input)) saved
       unless (initial.base == baseRevision && initial.head == headRevision) $ throwError $ ReviewFailure "Review source changed while awaiting continuation"
       let evidence = initial.evidence
           (model, effort) = LLM.modelAndEffort initial.model
@@ -1074,7 +1082,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                     }
                   ( \value -> do
                       queried <- State.gets @ReviewMemory (Map.elems . (.evidence))
-                      recorded <- recordedProofs
+                      recorded <- (<> carried) <$> recordedProofs
                       let checked = do
                             candidate <- validateDraft (concatMap changedLines initial.files) (map (\item -> (item.key, item.kind)) $ evidence <> queried) recorded value
                             when (Reviews.proofRequested run && null candidate.claims) $ Left "Proof was requested. Record it or explain the blocker in an unverified claim."
@@ -1090,7 +1098,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           queryGaps =
             ["A production query reached its result limit." | any (maybe False (.limitReached) . (.queryResult)) queried]
               <> ["A production query truncated oversized fields." | any (maybe False (.fieldsTruncated) . (.queryResult)) queried]
-          validated = validateResult initial.files allEvidence (initial.coverage <> queryGaps) (emptyResult NoFinding (foldMap (.findings) draft) from until){coverage = maybe ["No mapped service is available for production investigation."] (.coverage) draft, evidence = allEvidence, knowledge = Just notes, summary = (.summary) <$> draft, assessments = (.assessments) <$> draft, claims = guarded (not . null) . (.claims) =<< draft, proofs = guarded (not . null) links, issues = guarded (not . null) =<< (.issues) =<< draft, noProofNeeded = (.noProofNeeded) =<< draft, substitutions = guarded (not . null) =<< (.substitutions) =<< draft}
+          validated = validateResult initial.files allEvidence (initial.coverage <> queryGaps) (emptyResult NoFinding (foldMap (.findings) draft) from until){coverage = maybe ["No mapped service is available for production investigation."] (.coverage) draft, evidence = allEvidence, knowledge = Just notes, summary = (.summary) <$> draft, assessments = (.assessments) <$> draft, claims = guarded (not . null) . (.claims) =<< draft, proofs = guarded (not . null) $ links <> [p | p <- carried, p.key `elem` foldMap (\d -> foldMap (.proofKeys) d.claims <> foldMap (foldMap (.proofKeys)) d.issues) draft], issues = guarded (not . null) =<< (.issues) =<< draft, noProofNeeded = (.noProofNeeded) =<< draft, substitutions = guarded (not . null) =<< (.substitutions) =<< draft}
           reviewed = fromRight (emptyResult CoverageUnknown [] from until){coverage = initial.coverage <> queryGaps <> ["The model review did not produce verifiable findings; rerun the review."], evidence = allEvidence} validated
       whenLeft_ validated $ \err -> Log.logAttention "Production impact model validation failed" (run.id, err)
       requireActive lease execution
@@ -1098,12 +1106,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       pure reviewed
       where
         forkRefusal = "Reviews of pull requests from forks cannot read or change production telemetry or project knowledge"
-        freshInput cfg recipe forked baseRevision headRevision credentialNames = do
-          -- A push re-proves what the last review of this PR proved, with the scripts that worked.
-          prior <-
-            (if Reviews.setupOnly run then pure Nothing else Reviews.priorReview run) >>= traverse \earlier -> do
-              changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) earlier.revision pr.head.revision
-              pure (earlier, rightToMaybe changed)
+        freshInput cfg recipe forked prior canCarry baseRevision headRevision credentialNames = do
           -- Reviewers' asks are claims to test: most of what a review finds the PR missed starts there.
           threads <- traverse (\thread -> Git.listPullRequestComments conn (Git.RepoRef run.owner run.repo run.revision) thread run.number) [Git.Inline, Git.Conversation]
           for_ (lefts threads) $ Log.logAttention "Pull request discussion could not be read" . (run.id,)
@@ -1142,8 +1145,18 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           <> T.take 6000 (decodeUtf8 $ AE.encode earlier.claims)
                           <> ". These recordings of it passed on its head, each with its claim, command and setup (JSON): "
                           <> T.take 12000 (decodeUtf8 $ AE.encode earlier.scripts)
-                          <> maybe ". GitHub could not compare that revision with this one." (\since -> ". Files changed since then: " <> T.take 3000 (T.intercalate ", " since) <> ".") changed
-                          <> " Prove the same claims again so the PR author sees whether they still hold, reusing a script unchanged when the code it exercises did not change; plan new claims only for what the new commits change. Cite only proof keys you record in this review.\n"
+                          <> maybe
+                            ". GitHub could not compare that revision with this one, so prove the same claims again, reusing a script unchanged when it still applies; plan new claims only for what the new commits change. Cite only proof keys you record in this review.\n"
+                            ( \since ->
+                                ". Files changed since then: "
+                                  <> T.take 3000 (T.intercalate ", " since)
+                                  <> if canCarry
+                                    then ". A matching claim whose recording exercises none of those files still holds: report it again citing its earlier proof key (the key@revision above) instead of recording it, and the author sees the commit it was tested at. Record again the claims whose code changed, reusing a script unchanged when it still applies, and plan new claims only for what the new commits change.\n"
+                                    else
+                                      (if earlier.base /= Just pr.base.revision then ". The pull request's merge base moved since then, so prove the claims again against the new base" else ". Prove the same claims again")
+                                        <> ", reusing a script unchanged when it still applies; plan new claims only for what the new commits change. Cite only proof keys you record in this review.\n"
+                            )
+                            changed
                     )
                     prior
                   <> (if null credentialNames then "" else "The repository's test credentials are exported to every proof's setup (not to your own VM) as " <> T.intercalate ", " credentialNames <> "; reference the variables, never their values.\n")
@@ -1522,10 +1535,11 @@ renderReview host run audience result =
         <> concat
           [ (c <> " " <> T.toLower (show claim.status) <> ": " <> clean claim.title)
               : ("  observed: " <> clean claim.summary)
-              : [ "  " <> kind <> " \"" <> clean name <> "\" (" <> sideName p.side <> "): " <> url
-                | p <- sidesOf claim
-                , (kind, name, url) <- [("image", shot.label, shot.url) | shot <- fold p.shots] <> [("recording", "full video", p.video) | p.side == Agent.Head]
-                ]
+              : ["  tested commit " <> p.revision | Just p <- [testedHead claim]]
+                <> [ "  " <> kind <> " \"" <> clean name <> "\" (" <> sideName p.side <> "): " <> url
+                   | p <- sidesOf claim
+                   , (kind, name, url) <- [("image", shot.label, shot.url) | shot <- fold p.shots] <> [("recording", "full video", p.video) | p.side == Agent.Head]
+                   ]
           | (c, claim) <- zip (map (("c" <>) . show @Text @Int) [1 ..]) (fold result.claims)
           ]
         <> concat [["issue: " <> clean i.title, "  observed: " <> clean i.summary] | i <- fold result.issues]
@@ -1585,12 +1599,13 @@ renderReview host run audience result =
                 | github && c.status `elem` [Matches, Differs] && not (null (sidesOf c)) && k `notElem` seen ->
                     (k : seen, (c, True) : acc)
               _ -> (seen, (c, False) : acc)
-            bullets = ["- " <> icon 16 c.status <> " " <> plain c.title <> claimWatch c | (c, False) <- embeddable]
+            bullets = ["- " <> icon 16 c.status <> " " <> plain c.title <> testedAt c <> claimWatch c | (c, False) <- embeddable]
             expandables =
               [ "<details><summary>"
                   <> icon 16 c.status
                   <> " "
                   <> plain c.title
+                  <> testedAt c
                   <> "</summary>\n\n"
                   <> T.intercalate "\n\n" (plain c.summary : foldMap media (nonEmpty $ sidesOf c))
                   <> "\n\n</details>"
@@ -1601,7 +1616,7 @@ renderReview host run audience result =
                 <> T.intercalate " · " [show n <> " " <> bool plural singular (n == 1) | (status, singular, plural) <- [(Matches, "match", "match"), (Differs, "differs", "differ"), (Blocked, "blocked", "blocked"), (Skipped, "skipped", "skipped"), (Unverified, "not verified", "not verified")], let n = length (filter ((== status) . (.status)) rest), n > 0]
          in ["### " <> maybe (icon 20 lead.status) (const dismissedIcon) run.dismissedBy <> " " <> plain lead.title]
               <> ["**Dismissed** by " <> plain who <> " · this proof no longer counts for the pull request." | Just who <- [run.dismissedBy]]
-              <> [plain lead.summary <> bool (claimWatch lead) "" proved]
+              <> [plain lead.summary <> testedAt lead <> bool (claimWatch lead) "" proved]
               <> (if proved then foldMap media (nonEmpty $ sidesOf lead) else [])
               <> ( if null rest
                      then []
@@ -1614,6 +1629,9 @@ renderReview host run audience result =
     -- A recording Monoscope's environment could not run, or that a blocked claim set aside, shows nothing of the pull request.
     watch keys = foldMap (\p -> " · [Watch recording](" <> p.video <> ")") $ find (\p -> p.side == Agent.Head && p.fault /= Just Agent.Ours && p.key `elem` take 1 keys) (fold result.proofs)
     claimWatch c = bool (watch c.proofKeys) "" (c.status == Blocked)
+    -- A claim carried over from an earlier review's recording names the commit it was tested at.
+    testedHead c = find (\p -> p.side == Agent.Head && p.revision /= run.revision) (sidesOf c)
+    testedAt c = foldMap (\p -> " · tested at " <> (if github then "<code>" <> T.take 8 p.revision <> "</code>" else "`" <> T.take 8 p.revision <> "`")) (testedHead c)
     callout tag = T.intercalate "\n" . map (\line -> if T.null line then ">" else "> " <> line) . (["[!" <> tag <> "]" | github] <>)
     media sides =
       let pr = find ((== Agent.Head) . (.side)) sides
