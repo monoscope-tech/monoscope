@@ -13,7 +13,7 @@ try() {
 }
 has() { command -v "$1" >/dev/null; }
 
-# Keep plain cabal/cargo commands on the same build directory across boots.
+# dist-newstyle and target live on the private disk saved alongside this checkpoint.
 if [ -d /run/proof-cache ]; then
   for output in dist-newstyle target; do
     if [ ! -e "$output" ] && [ ! -L "$output" ] && git -c safe.directory='*' check-ignore -q "$output"; then

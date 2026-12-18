@@ -67,10 +67,10 @@ function backing(path, image, parent) {
 
 let vm, delta, temporary, resolved, cache, clean, preparing;
 delete process.env.PROOF_CACHE_DISK;
-async function attach(base) {
+async function attach(base, source) {
   if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
   try {
-    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'));
+    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), source);
     process.env.PROOF_CACHE_DISK = cache.path.replaceAll(',', ',,');
   } catch (error) {
     console.error('cache disk unavailable', error.code);
@@ -100,7 +100,7 @@ try {
         case 'AttachCache':
           if (vm) throw new Error('Already running');
           preparing = true;
-          await attach(contents);
+          await attach(...contents);
           break;
         case 'PublishCache':
           result = !!clean && await publishDisk(cache).catch(() => false);
@@ -188,7 +188,7 @@ try {
             result = (await vm.checkpoint(contents)).toJSON();
             if (cache) {
               result.cacheBytes = statSync(cache.path).blocks * 512;
-              result.cacheHit = cache.inode !== undefined;
+              result.cacheHit = cache.hit;
             }
           } else {
             if (contents !== delta.disk || (await vm.exec(['/bin/sh', '-c', 'sync && sync'])).exitCode !== 0) throw new Error('Cannot flush head');
@@ -196,7 +196,7 @@ try {
             result = { ...delta.data, createdAt: new Date().toISOString(), name: 'head', diskFile: basename(contents) };
             VmCheckpoint.writeTrailer(contents, result);
           }
-          if (cache && !preparing && !await publishDisk({ path: cache.path, base: join(dirname(contents), 'cache.ext4') })) {
+          if (cache && !await publishDisk({ path: cache.path, retain: preparing, base: join(dirname(contents), 'cache.ext4') })) {
             throw new Error('Checkpoint cache already exists');
           }
           break;

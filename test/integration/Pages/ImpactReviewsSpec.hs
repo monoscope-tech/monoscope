@@ -3535,11 +3535,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     next <- commit repository [("app.sh", "v2\n")]
     headRevision <- either (fail . show) pure $ Workspace.mkRevision next
     request <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) original Nothing
+    -- A private build keeps its compiler output with the checkpoint even when it cannot promote.
+    let workspaces = store.cacheDir </> toString testPid.toText </> "workspaces"
+    [entry] <- filterM (doesFileExist . (</> "baseline.qcow2") . (workspaces </>)) =<< listDirectory workspaces
+    let checkpointDisk = workspaces </> entry </> "cache.ext4"
+    writeFileBS checkpointDisk "private"
+    Posix.setFileMode checkpointDisk 0o400
     Workspace.leaseWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) request \case
       Nothing -> fail "No lease"
       Just held -> do
         let prepared = AE.toJSON held.prepared
         parse (field "path") prepared `shouldReturn` held.resumePath
+        readFileBS (takeDirectory held.resumePath </> "cache.ext4") `shouldReturn` "private"
         buildId <- parse (field "manifest" >=> field "identity" >=> field "imageBuildId") prepared
         void $ Workspace.prepareHead (Workspace.RegressionOptions directory repository (toText image) bridge 120 Workspace.Standard) scriptFile buildId held headRevision directory
         info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", directory </> "head.qcow2"]
