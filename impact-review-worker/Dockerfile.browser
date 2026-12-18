@@ -16,6 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash git ripgre
     libvips-dev libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
     librdkafka-dev libsnappy-dev libgrpc-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev \
   && rm -rf /var/lib/apt/lists/*
+# Test suites that boot their own database (tmp-postgres, pytest-postgresql, embedded-postgres) look for
+# initdb and postgres on PATH: 19 Talstack reviews failed "initdb unavailable" with the client alone.
+RUN mkdir -p /etc/postgresql-common && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf \
+  && apt-get update && apt-get install -y --no-install-recommends postgresql postgresql-contrib && rm -rf /var/lib/apt/lists/* \
+  && ln -s /usr/lib/postgresql/*/bin/initdb /usr/lib/postgresql/*/bin/postgres /usr/lib/postgresql/*/bin/pg_ctl /usr/local/bin/ && initdb --version
 # A seed cabal store: GHC 9.12.2's compiled Hackage packages from CI's dependency image. Store entries
 # are keyed by package, version and flags, so any repository on this compiler reuses each one its plan
 # picks and builds the rest from Hackage; nothing in the guest refers to the project it came from.
