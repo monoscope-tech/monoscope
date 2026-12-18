@@ -16,10 +16,11 @@ say() { echo "worker-follow: $*"; }
 canaries() {
   local cache status=0
   cache=$(mktemp -d -p /mnt/ephemeral monoscope-canaries.XXXXXX)
+  # Keep /tmp and the checkpoint cache on XFS so the worker can reflink private disks.
   chown 1000:1000 "$cache" # the worker image runs as uid 1000
   docker run --rm --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" --memory 32g --cpus 16 \
-    --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src="$cache",dst=/canary-cache \
-    -e CANARY_CACHE=/canary-cache -e XDG_CACHE_HOME=/canary-cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest || status=$?
+    --mount type=bind,src="$2",dst=/guest,readonly --mount type=bind,src="$cache",dst=/tmp \
+    -e CANARY_CACHE=/tmp/cache -e XDG_CACHE_HOME=/tmp/cache --entrypoint bash "$1" /opt/monoscope/impact-review-worker/canaries/run.sh /guest || status=$?
   rm -rf "$cache"
   return "$status"
 }

@@ -36,9 +36,15 @@ for canary in "$@"; do
     # Each canary gets its own services, as each gets its own VM.
     (cd "$repo" && PORT=$port PROOF_SERVICES=$work/$canary-services bash "$work/$canary.sh") > "$work/$canary.log" 2>&1 && ok=1 || ok=
   else
-    printf '{"projectId":"%s","repository":"%s","base":"%s"}\n' "$(node -p 'crypto.randomUUID()')" "$repo" "$(git -C "$repo" rev-parse HEAD)" > "$work/$canary.json"
+    project=$(node -p 'crypto.randomUUID()')
+    cache=${CANARY_CACHE:-$work/cache}
+    printf '{"projectId":"%s","repository":"%s","base":"%s"}\n' "$project" "$repo" "$(git -C "$repo" rev-parse HEAD)" > "$work/$canary.json"
     "${IMPACT_REVIEW_NATIVE_CLI:-monoscope}" workspace prepare --request "$work/$canary.json" --checkout "$repo" --script "$work/$canary.sh" \
-      --image "$guest" --cache "${CANARY_CACHE:-$work/cache}" --bridge "$here/../sandbox.mjs" > "$work/$canary.log" 2>&1 && ok=1 || ok=
+      --image "$guest" --cache "$cache" --bridge "$here/../sandbox.mjs" > "$work/$canary.log" 2>&1 && ok=1 || ok=
+    if [ -n "$ok" ] && [ "${PROOF_CACHE_DRIVES:-}" = 1 ] && ! compgen -G "$cache/$project/workspaces/*/cache.ext4" >/dev/null; then
+      echo "missing private checkpoint cache" >> "$work/$canary.log"
+      ok=
+    fi
   fi
   [ -z "$ok" ] || break
   done
