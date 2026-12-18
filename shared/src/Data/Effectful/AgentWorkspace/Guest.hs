@@ -213,7 +213,8 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
       case start of
         ResumeSession saved -> do
           unless (saved.revision == revision && saved.image == image.buildId && saved.baseline == (AgentWorkspace.checkpointSummary <$> leased)) $ failure "Suspended guest inputs differ from the current workspace"
-          AgentWorkspace.restoreSnapshot rpc image.buildId sandbox saved.disk (temporary </> "resumed.qcow2")
+          AgentWorkspace.verifySnapshot saved.disk
+          rpc @() $ Resume (sandbox, saved.disk.path)
           rpc (GetIdentity ()) >>= writeIORef vmIdentity . Just
           void $ run "/" $ "/bin/sh" :| ["-c", "tar -C /run -xf /var/lib/monoscope-agent/run.tar"]
         Fresh setup -> do
