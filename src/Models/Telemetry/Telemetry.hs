@@ -966,9 +966,8 @@ selectClickSpans pid from to =
   Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name IN ('click', 'dead_click') AND attributes___session___id IS NOT NULL ORDER BY timestamp LIMIT 20000 |]
 
 
--- | The newest 5000 spans or logs with this name in @[from, to)@, optionally one cron monitor's (@monitor.slug@):
--- cron check-ins, user feedback. Filtered here, not after the cap: a busy project's other check-ins hid its
--- daily job's run (2026-12-07..18).
+-- | The newest 5000 spans or logs with this name in @[from, to)@, optionally one cron monitor's (@monitor.slug@).
+-- The slug filters before the cap: filtered after it, a busy project's other check-ins hide a monitor's run.
 selectNamedRecords :: DB es => Projects.ProjectId -> Text -> Maybe Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
 selectNamedRecords pid name slug from to =
   Hasql.interp

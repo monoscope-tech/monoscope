@@ -4992,7 +4992,7 @@ evaluateCronMonitor now m = do
   let attr = Telemetry.spanAttr
       -- No status means the run finished; in_progress and anything unknown are not completions.
       completion c = case attr "monitor.status" c of Nothing -> Just Monitors.CSOk; Just "ok" -> Just Monitors.CSOk; Just "error" -> Just Monitors.CSError; Just _ -> Nothing
-      latest = viaNonEmpty last $ sortWith fst [(c.timestamp, st) | c <- spans, attr "monitor.slug" c == Just m.slug, maybe True (c.timestamp >) m.lastCheckinAt, Just st <- [completion c]]
+      latest = viaNonEmpty last $ sortWith fst [(c.timestamp, st) | c <- spans, maybe True (c.timestamp >) m.lastCheckinAt, Just st <- [completion c]]
       lastSeen = (fst <$> latest) <|> m.lastCheckinAt
       expectedBy = Monitors.cronExpectedBy m lastSeen
       open failure = do
