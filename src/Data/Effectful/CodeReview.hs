@@ -232,7 +232,7 @@ data CodeReview :: Effect where
   -- | Makes the workspace checkpoint at the request's base available on this host: already here,
   -- restored from object storage, or built (warm from the repository's latest build when one exists).
   -- Runs outside any review's budget.
-  PrepareRepository :: Checkout.Fetch -> CodeReview m (Either Text (Workspace.Outcome, Maybe Workspace.CacheReport))
+  PrepareRepository :: Maybe (UUIDId "guest_image") -> Checkout.Fetch -> CodeReview m (Either Text (Workspace.Outcome, Maybe Workspace.CacheReport))
   -- | The configured guest image's build, which a fix run pins before its first check.
   ResolveImage :: CodeReview m (Either Text (UUIDId "guest_image"))
   AdmitRegression :: SessionIdentity m (UUIDId "agent_attempt") -> AdmissionRequest -> (KnowledgeRequest -> m (Either Text AE.Value)) -> (ModelCall -> m ()) -> (ModelUsage -> m ()) -> (AllocationReceipt -> m ()) -> CodeReview m (Either Text AdmissionDecision)
@@ -344,12 +344,12 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
     case mode of
       BoundedPatch -> launch (SourcePatchTask request) $ callbacks Nothing Nothing $ DraftText validateText
       CheckoutHarness -> launch (SourceTask request) $ callbacks (Just $ unlift . recordAllocation) (Just $ unlift . recordCheck) $ StructuredDraft validateValue
-  PrepareRepository request -> liftIO case (artifactStore, hostConfig) of
+  PrepareRepository image request -> liftIO case (artifactStore, hostConfig) of
     (Just store, Right (Just host))
       | Just configured <- host.workspace -> withSystemTempDirectory "monoscope-prepare-request" \directory -> runExceptT do
           let requestFile = directory </> "request.json"
               run operation = ExceptT $ runEff $ Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir host.image host.bridge configured.script configured.dependencyArchive configured.remote) operation requestFile
-          liftIO . writeFileLBS requestFile . AE.encode =<< except (Workspace.mkRequest request.projectId request.repository request.base Nothing)
+          liftIO . writeFileLBS requestFile . AE.encode =<< except (Workspace.mkRequest request.projectId request.repository request.base image)
           -- A checkpoint already on this host needs no checkout.
           prepared <-
             run Workspace.Lookup >>= \case
@@ -1073,7 +1073,7 @@ runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondEx
   FixRepository _ request _ _ _ _ _ _ _ _ check -> case respondFix request of
     Left message -> pure $ Left message
     Right outcome -> localSeqUnliftIO env $ \unlift -> sequenceA <$> traverse (\result -> (>>= matchingReview result) <$> unlift (check result)) outcome
-  PrepareRepository _ -> pure $ Right (Workspace.Cached, Nothing)
+  PrepareRepository _ _ -> pure $ Right (Workspace.Cached, Nothing)
   ResolveImage -> pure $ Right $ UUIDId UUID.nil
   AdmitRegression _ request _ _ _ _ -> pure $ respondAdmission request
   ReviewVerifiedFix _ request verified _ _ _ _ -> pure $ respondReview request >>= reviewOutcome request verified

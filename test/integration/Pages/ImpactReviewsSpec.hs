@@ -2851,7 +2851,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             , "installation" AE..= AE.object ["id" AE..= installation]
             , "repository" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]
             , "pull_request" AE..= AE.object ["number" AE..= (7 :: Int)]
-            , "comment" AE..= AE.object ["id" AE..= (63 :: Int), "path" AE..= ("runtime.sh" :: Text), "line" AE..= (4 :: Int), "body" AE..= ("Use SQL instead.\n@monoscope update at call site" :: Text), "author_association" AE..= ("MEMBER" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]
+            , "comment" AE..= AE.object ["id" AE..= (63 :: Int), "path" AE..= ("runtime.sh" :: Text), "line" AE..= (4 :: Int), "body" AE..= ("Use SQL instead.\n@monoscope update at call site" :: Text), "author_association" AE..= ("CONTRIBUTOR" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]
             ]
         remoteRef name sha = AE.object ["sha" AE..= sha, "ref" AE..= (name :: Text), "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]]
         feedbackPr sha = withKey "body" (AE.String $ Artifacts.fixMarker result manifest) $ withKey "head" (remoteRef (Artifacts.fixBranch result) sha) $ withKey "base" (remoteRef mapping.ref $ Fixes.revisionText base) $ pullRequestAt (Fixes.revisionText base) sha 1
@@ -3382,17 +3382,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliver tr $ payload "synchronize" (sha "c") "2025-01-01T00:02:00Z"
     queued `shouldReturn` 1
     runQueryEffect tr (Reviews.latestRuns testPid) >>= (`shouldSatisfy` all ((== sha "c") . (.latestRevision)))
-    -- Contributors and ordinary comments queue nothing and call no GitHub API.
-    for_ @[] [("CONTRIBUTOR", "@monoscope prove it"), ("MEMBER", "> @Monoscope update this\nI disagree."), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
+    -- Ordinary comments queue nothing and call no GitHub API.
+    for_ @[] [("CONTRIBUTOR", "> @Monoscope update this\nI disagree."), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
       deliverEvent tr "issue_comment" (api "write") (commentPayload association body) `shouldReturn` ([], AE.object ["status" AE..= ("ignored" :: Text)])
-    -- Org membership is not write access. Explain why the request cannot run.
-    (readOnly, _) <- deliverEvent tr "issue_comment" (api "read") $ commentPayload "MEMBER" "@monoscope review"
+    -- Association is not write access. Explain why the request cannot run.
+    (readOnly, _) <- deliverEvent tr "issue_comment" (api "read") $ commentPayload "CONTRIBUTOR" "@monoscope review"
     map fst readOnly `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
     queued `shouldReturn` 1
     -- A member's ask reviews the draft head even though this mode never runs on its own.
     (calls, response) <- deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope prove it, and check the empty state"
     response `shouldBe` AE.object ["status" AE..= ("ok" :: Text)]
     map fst calls `shouldSatisfy` any ("/issues/comments/55/reactions" `T.isSuffixOf`)
+    map snd calls `shouldSatisfy` any (T.isInfixOf "Request queued for `cccccccc`" . decodeUtf8)
     queued `shouldReturn` 2
     asked <- maybe (fail "asked run missing") pure . find ((== sha "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
     asked.request `shouldBe` Just Reviews.Ask{login = "ada", source = Just (Git.Comment Git.Conversation 55), command = Reviews.Prove, focus = Just "and check the empty state"}
@@ -3519,15 +3520,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
         scriptFile = directory </> "prepare.sh"
         requestFile = directory </> "request.json"
         prepareAt stage base = do
-          writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
-          runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare Workspace.PrivateBuild repository Workspace.buildSeconds) requestFile) >>= either (fail . toString . ((stage <> ": ") <>)) (maybe (fail "Workspace missing") (parse (\value -> (,) <$> (field "manifest" >=> field "identity" >=> field "base") value <*> field "outcome" value) . AE.toJSON))
+          let requestPath = directory </> toString stage <> ".json"
+          writeFileLBS requestPath $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
+          runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) (Workspace.Prepare Workspace.PrivateBuild repository Workspace.buildSeconds) requestPath) >>= either (fail . toString . ((stage <> ": ") <>)) (maybe (fail "Workspace missing") (parse (\value -> (,) <$> (field "manifest" >=> field "identity" >=> field "base") value <*> field "outcome" value) . AE.toJSON))
         built start = AE.toJSON $ Workspace.Built start Nothing
     initRepoWith "sha256" repository
     original <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
     -- Like a compiler cache, the build keeps state in an ignored directory. At the second base it
     -- refuses to run unless that state came along, so a cold start fails this test.
-    writeFileBS scriptFile "set -eu\nif [ \"$(cat app.sh)\" = v2 ]; then test -s build/runs; fi\nmkdir -p build\necho run >> build/runs\n"
-    prepareAt "cold" original `shouldReturn` (original :: Text, built Workspace.Cold)
+    writeFileBS scriptFile "set -eu\nif [ \"$(cat app.sh)\" = v2 ]; then test -s build/runs; elif [ \"$(cat app.sh)\" = v1 ]; then test ! -f build/runs; sleep 1; fi\nmkdir -p build\necho run >> build/runs\n"
+    -- A second request waiting for this base must reuse the first build, even if both missed the initial lookup.
+    (a, b) <- concurrently (prepareAt "cold" original) (prepareAt "duplicate" original)
+    [a, b] `shouldMatchList` [(original :: Text, built Workspace.Cold), (original, AE.toJSON Workspace.Cached)]
     next <- commit repository [("app.sh", "v2\n")]
     headRevision <- either (fail . show) pure $ Workspace.mkRevision next
     request <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) original Nothing
@@ -5220,6 +5224,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     resolve Nothing `shouldReturn` Workspace.ImageId rebuilt
     resolve (Just $ Workspace.ImageId pinned) `shouldReturn` Workspace.ImageId pinned
     resolve (Just $ Workspace.ImageId $ UUID.fromWords 96 0x4000 0x80000000 78) `shouldReturn` Workspace.ImageId rebuilt
+    -- A revision must warm the guest the retained fix will actually lease.
+    store <- storeIn directory
+    let repository = directory </> "repository"
+        script = directory </> "prepare.sh"
+        host = Guest.Host (toText current) bridge [] (Just $ Guest.Workspace script Nothing Nothing) Workspace.Standard
+    initRepo repository
+    base <- commit repository [("app.sh", "true\n")]
+    writeFileBS script "true\n"
+    request <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) base (Just $ UUIDId pinned)
+    prepared <- runEff $ Agent.runCodeReviewReal (Just store) (Right $ Just host) Nothing [] $ Agent.prepareRepository (Just $ UUIDId pinned) (Checkout.Fetch testPid (toText repository) base base "")
+    void $ either (fail . toString) pure prepared
+    Workspace.leaseWorkspace (Workspace.Options store.cacheDir host.image bridge script Nothing Nothing) request (pure . isJust) `shouldReturn` True
 
   -- 2026-11-19: every fix run whose regression could not be admitted ended "Saved progress was lost", discarding its root cause.
   -- 2026-11-27: a verified candidate the peer review blocked could not submit Unfixed either, so it ended without a submission.
