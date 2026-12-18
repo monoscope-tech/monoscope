@@ -14,7 +14,7 @@ import Data.Char (isDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (Outcome (..), Start (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), Outcome (..), Start (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -754,7 +754,10 @@ repositoryPage run name = (,UUIDId $ UUID5.generateNamed run.projectId.unUUIDId 
 prepareWorkspace :: Text -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
 prepareWorkspace kind job repository fetch = do
   started <- liftIO getMonotonicTime
-  outcome <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository >>= either throwError pure
+  result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository >>= either throwError pure
+  let outcome = fst <$> result
+  for_ (rightToMaybe result >>= snd) \cache ->
+    Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes])
   ended <- liftIO getMonotonicTime
   Metrics.recordMs Metrics.workspacePrepareHist ((ended - started) * 1000)
     . one
@@ -1057,7 +1060,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       unless (receipt.revision == case receipt.side of Agent.Base -> pr.base.revision; Agent.Head -> pr.head.revision) $ throwError $ ReviewFailure "Check receipt references another revision"
                       unlessM (Reviews.recordCheck run receipt) $ throwError $ ReviewFailure "Check receipt conflicts with recorded execution"
                       enlargeAfterOutOfMemory run.projectId run.owner run.repo receipt
-                      for_ receipt.restoreMs \ms -> Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
+                      for_ receipt.restoreMs \ms -> do
+                        Log.logInfo "Sandbox restore" $ AE.object ["sandbox.restore_ms" AE..= ms, "sandbox.restore_bytes_copied" AE..= receipt.restoreBytesCopied, "side" AE..= receipt.side]
+                        Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
                   )
                   Agent.ProofHooks
                     { browserSetup = do

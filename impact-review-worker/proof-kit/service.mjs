@@ -3,9 +3,9 @@
 // free port, waits until it accepts connections and prints its URL. A second call prints the running URL.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -122,22 +122,77 @@ async function install(spec, mise) {
 
 export const binaries = async (spec, { mise = defaults.mise } = {}) => join((await install(spec, mise)).prefix, 'bin');
 
-export async function start(spec, { root = defaults.root, mise = defaults.mise } = {}) {
+const templates = process.env.PROOF_PG_TEMPLATES ?? join(homedir(), '.cache', 'proof-pg');
+function templatePath(spec, bin, key) {
+  if (parse(spec).name !== 'postgres') throw new Error('only postgres supports templates');
+  const version = execFileSync(join(bin, 'postgres'), ['--version'], { encoding: 'utf8' });
+  return join(templates, createHash('sha256').update(JSON.stringify([spec, version, arch, key])).digest('hex'));
+}
+
+function clone(source, destination) {
+  execFileSync('cp', [...(process.platform === 'linux' ? ['--reflink=auto'] : []), '-a', source, destination]);
+}
+
+async function snapshot(spec, { template }) {
+  const dir = join(defaults.root, parse(spec).key), data = join(dir, 'data');
+  const state = JSON.parse(readFileSync(join(dir, 'state.json')));
+  if (state.spec !== spec || state.boot !== bootId() || !running(state.pid)) throw new Error('start this postgres first');
+  const target = templatePath(spec, state.bin, template);
+  execFileSync(join(state.bin, 'pg_ctl'), ['-D', data, 'stop', '-m', 'fast', '-w'], { stdio: 'pipe' });
+  rmSync(join(dir, 'state.json'));
+  if (existsSync(join(data, 'postmaster.pid')) || readdirSync(join(data, 'pg_tblspc')).length || realpathSync(join(data, 'pg_wal')) !== join(realpathSync(data), 'pg_wal')) throw new Error('PGDATA is not self-contained');
+  return saveTemplate(target, path => clone(data, path));
+}
+
+async function warm(spec) {
+  const { service, prefix, env } = await install(spec, defaults.mise);
+  const bin = join(prefix, 'bin');
+  return saveTemplate(templatePath(spec, bin), path => {
+    for (const [command, ...args] of service.init(bin, path)) execFileSync(command, args, { env, stdio: 'pipe' });
+  });
+}
+
+function saveTemplate(target, populate) {
+  mkdirSync(templates, { recursive: true, mode: 0o700 });
+  if (!existsSync(target)) {
+    const stage = mkdtempSync(join(templates, '.snapshot-'));
+    try {
+      populate(join(stage, 'data'));
+      renameSync(join(stage, 'data'), target);
+    } finally { rmSync(stage, { recursive: true, force: true }); }
+  }
+  utimesSync(target, new Date(), new Date());
+  const entries = readdirSync(templates).filter(name => /^[a-f0-9]{64}$/.test(name)).map(name => join(templates, name));
+  for (const old of entries.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs).slice(3)) rmSync(old, { recursive: true });
+  return target;
+}
+
+export async function start(spec, { root = defaults.root, mise = defaults.mise, template } = {}) {
+  const started = performance.now();
   const { key } = parse(spec);
   const dir = join(root, key), state = join(dir, 'state.json');
   // A workspace checkpoint keeps the state file but not the process, so a state from another boot is stale.
   if (existsSync(state)) {
     const last = JSON.parse(readFileSync(state, 'utf8'));
-    if (last.boot === bootId() && running(last.pid) && await accepts(last.port)) return last.url;
+    if (last.boot === bootId() && running(last.pid) && await accepts(last.port)) {
+      if (last.spec !== spec || last.template !== template) throw new Error('a different service version or template is running');
+      return last.url;
+    }
   }
   const { name, service, addons, env, prefix } = await install(spec, mise);
   const bin = join(prefix, 'bin');
   const data = join(dir, 'data'), log = join(dir, 'log');
   rmSync(dir, { recursive: true, force: true });
-  mkdirSync(data, { recursive: true });
+  const source = (name === 'postgres' || template) && templatePath(spec, bin, template);
+  const hit = !!source && existsSync(join(source, 'PG_VERSION'));
+  if (hit) {
+    mkdirSync(dir, { recursive: true });
+    clone(source, data);
+    utimesSync(source, new Date(), new Date());
+  } else mkdirSync(data, { recursive: true });
   const out = openSync(log, 'a'), port = await freePort();
   const runEnv = { ...env, ...(typeof service.env === 'function' ? await service.env({ prefix, data, port: String(port) }) : service.env) };
-  for (const [command, ...args] of service.init?.(bin, data) ?? []) execFileSync(command, args, { env: runEnv, stdio: ['ignore', out, out] });
+  if (!hit) for (const [command, ...args] of service.init?.(bin, data) ?? []) execFileSync(command, args, { env: runEnv, stdio: ['ignore', out, out] });
   const [command, ...args] = [...service.run(bin, data, String(port)), ...addons.flatMap(addon => addon.args ?? [])];
   const child = spawn(command, args, { env: runEnv, detached: true, stdio: ['ignore', out, out] });
   child.unref();
@@ -146,17 +201,18 @@ export async function start(spec, { root = defaults.root, mise = defaults.mise }
     throw new Error(`${name} did not start; last log lines:\n${readFileSync(log, 'utf8').split('\n').slice(-20).join('\n')}`);
   }
   const url = service.url(port);
-  writeFileSync(state, JSON.stringify({ url, port, pid: child.pid, boot: bootId() }));
+  writeFileSync(state, JSON.stringify({ url, port, pid: child.pid, boot: bootId(), spec, bin, template }));
+  if (source) console.error(JSON.stringify({ 'sandbox.pg_template.hit': hit, 'sandbox.pg_template.ready_ms': Math.round(performance.now() - started) }));
   return url;
 }
 
 if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, spec] = process.argv.slice(2), run = { start, bin: binaries }[command];
-  if (!run || !spec) {
-    console.error(`usage: proof-service start|bin <${Object.keys(services).join('|')}>[@version][+addon], e.g. postgres@16+timescaledb; bin prints the binaries' directory without starting it`);
+  const [command, spec, flag, template, ...extra] = process.argv.slice(2), run = { __proto__: null, start, bin: binaries, snapshot, warm }[command];
+  if (!run || !spec || extra.length || (flag && (flag !== '--template' || !template || !['start', 'snapshot'].includes(command))) || (command === 'snapshot' && !template)) {
+    console.error(`usage: proof-service start|bin|warm|snapshot <${Object.keys(services).join('|')}>[@version][+addon] [--template key], e.g. postgres@16+timescaledb; bin prints the binaries' directory without starting it`);
     process.exit(2);
   }
   if (process.getuid?.() === 0) { console.error('proof-service: run as the agent account, not root'); process.exit(2); }
-  try { console.log(await run(spec)); }
+  try { console.log(await run(spec, { template })); }
   catch (error) { console.error(`proof-service: ${error.message}`); process.exit(1); }
 }
