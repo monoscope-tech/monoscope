@@ -233,6 +233,7 @@ data CheckReceipt = CheckReceipt
   , logBytes :: Word32
   , logSha256 :: Text
   , workspace :: Maybe WorkspaceFingerprint
+  , restoreMs :: Maybe Word64
   }
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)

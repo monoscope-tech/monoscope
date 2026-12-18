@@ -825,8 +825,8 @@ triggerLabel = \case
 
 
 -- | One repository's review settings as form fields; a repository without saved settings shows the defaults.
-reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
-reviewSettingsFields_ owner repo settings environment = do
+reviewSettingsFields_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+reviewSettingsFields_ pid owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
   let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
@@ -837,13 +837,13 @@ reviewSettingsFields_ owner repo settings environment = do
   let saved = any (.credentials) environment
   formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = Just (owner <> "-" <> repo <> "-credentials"), hint = Just $ if saved then "Saved and encrypted. Enter KEY=value lines to replace them." else "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
   when saved $ formCheckbox_ FieldSm "Remove saved test credentials" "removeCredentials" [value_ "true"]
-  environmentStatus_ environment
+  environmentStatus_ pid environment
 
 
 -- | How far a repository's proof environment has got, so a reader sees why its proofs do or do not run.
 -- Monoscope learns it from setup runs; nothing here needs configuring.
-environmentStatus_ :: Monad m => Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
-environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
+environmentStatus_ :: Monad m => Projects.ProjectId -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+environmentStatus_ pid environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
   span_ [class_ "font-medium text-textStrong"] "Proof environment"
   uncurry (`colorChip_` "flask") $ case (.stage) =<< environment of
     Nothing -> (NeutralBadge, "Not learned yet; the next review sets it up")
@@ -856,6 +856,8 @@ environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-c
     for_ env.setupSeconds \seconds -> span_ $ toHtml @Text $ show seconds <> " s to start"
     for_ env.revision \revision -> span_ [class_ "font-mono"] $ toHtml $ "at " <> T.take 7 revision
     when env.large $ span_ "12 GiB checks"
+    -- Reviews keep the guide in the wiki; a repository that wants it versioned copies it to .monoscope/PROOF.md.
+    a_ [class_ "link", href_ $ urls.projectWikiGet pid ["proof-guides", env.owner, env.repo] Nothing Nothing Nothing False, title_ "What reviews learned about proving this repository's changes. Copy it to .monoscope/PROOF.md to keep it in the repository."] "Proof guide"
     for_ env.failure \failure -> details_ [class_ "basis-full"] do
       summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
       pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
@@ -1118,7 +1120,7 @@ instance ToHtml RepositoryGet where
                 ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic pull request reviews currently support GitHub.com. Source context and configuration sync remain available for this host.", True)
           readiness
           when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ post (urls.repositoryReviewsPost pid rid) [class_ "grid items-end gap-3 sm:grid-cols-2"] do
-            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings page.proofEnvironment
+            reviewSettingsFields_ pid repository.owner repository.repo page.reviewSettings page.proofEnvironment
             button_ [type_ "submit", class_ $ "btn btn-sm mb-1 justify-self-start sm:col-span-2 " <> bool "btn-primary" "btn-outline" blocked] "Save review settings"
             when blocked $ p_ [class_ "text-xs text-textWeak sm:col-span-2"] "Saved settings take effect once setup is complete."
           div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
@@ -1371,13 +1373,13 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
         if canEdit
           then form_ ([class_ "flex flex-wrap items-end gap-3 rounded-lg border border-strokeWeak p-3", hxPost_ (maybe (urls.impactReviewSettingsPost pid) (urls.repositoryReviewsPost pid . (.id)) repositoryM), hxTarget_ "#code-mappings-content"] <> scopedSwap) $ do
             span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml (settings.owner <> "/" <> settings.repo)
-            reviewSettingsFields_ settings.owner settings.repo (Just settings) (environmentOf settings)
+            reviewSettingsFields_ pid settings.owner settings.repo (Just settings) (environmentOf settings)
             button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Save review settings"
           else div_ [class_ "space-y-1 rounded-lg border border-strokeWeak p-3"] do
             p_ [class_ "text-sm font-medium text-textStrong break-all"] $ toHtml $ settings.owner <> "/" <> settings.repo
             colorChip_ NeutralBadge "code-branch" $ triggerLabel settings.trigger
             p_ [class_ "text-xs text-textWeak"] $ if settings.includeEvidence then "Production evidence: aggregates and links" else "Production evidence: links only"
-            environmentStatus_ (environmentOf settings)
+            environmentStatus_ pid (environmentOf settings)
   where
     sample = fromMaybe "" sampleM
     editorUrl = maybe (urls.codeMappingsEditor pid Nothing Nothing) (\r -> urls.repositorySourceGet pid r.id Nothing Nothing) repositoryM

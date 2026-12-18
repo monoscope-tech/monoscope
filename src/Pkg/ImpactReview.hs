@@ -1057,6 +1057,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       unless (receipt.revision == case receipt.side of Agent.Base -> pr.base.revision; Agent.Head -> pr.head.revision) $ throwError $ ReviewFailure "Check receipt references another revision"
                       unlessM (Reviews.recordCheck run receipt) $ throwError $ ReviewFailure "Check receipt conflicts with recorded execution"
                       enlargeAfterOutOfMemory run.projectId run.owner run.repo receipt
+                      for_ receipt.restoreMs \ms -> Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
                   )
                   Agent.ProofHooks
                     { browserSetup = do
@@ -1249,8 +1250,15 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           proven = tally Matches + tally Differs
       for_ (universe @ClaimStatus) \status -> when (tally status > 0) $ Metrics.count Metrics.reviewClaims (tally status) [("status", OA.toAttribute $ T.toLower $ show @Text status), ("project_id", OA.toAttribute run.projectId.toText)]
       recipe <- Reviews.proofRecipe run
+      -- How fast proofs began and what the review reused or taught, so the proof guide and cross-PR reuse are measured.
+      (firstRecording, reused) <- Reviews.proofSpeed run
+      guideEdits <- whenRight 0 (repositoryPage run ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> length . filter (\v -> v.updatedAt >= run.createdAt && case v.author of Memory.Agent _ -> True; (Memory.Member _; Memory.Conversation _; Memory.Run _) -> False) <$> Memory.pageHistory run.projectId page
+      let carried = length $ filter (any ("@" `T.isInfixOf`) . (.proofKeys)) claims
+          project = ("project_id", OA.toAttribute run.projectId.toText)
+      for_ firstRecording \seconds -> Metrics.recordMs Metrics.reviewFirstRecordingHist seconds [project]
+      for_ ([("carried_claim", carried), ("reused_script", fromIntegral reused), ("guide_edit", guideEdits)] :: [(Text, Int)]) \(kind, n) -> when (n > 0) $ Metrics.count Metrics.reviewLearning n [("kind", OA.toAttribute kind), project]
       Log.logInfo "Impact review finished"
-        $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe)]
+        $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe), "first_recording_seconds" AE..= firstRecording, "carried_claims" AE..= carried, "reused_scripts" AE..= reused, "guide_edits" AE..= guideEdits]
       when (not (null claims) && tally Blocked == length claims)
         $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
       -- A repository that proved something and has now had its claims blocked twice in a row regressed: flagged once,

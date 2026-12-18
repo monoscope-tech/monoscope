@@ -2571,7 +2571,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         call = Agent.ModelCall{id = uid 99, attemptId = request.attemptId, provider = "fixture", model = "fixture"}
         usage = Agent.ModelUsage{id = uid 50, attemptId = request.attemptId, callId = Just call.id, provider = "fixture", model = "fixture", responseId = Nothing, inputTokens = 7, outputTokens = 3, cacheReadTokens = 0, cacheWriteTokens = 0, costNanousd = Nothing, pricing = AE.Null, succeeded = False}
         phase = Agent.PhaseReceipt{id = uid 5, attemptId = request.attemptId, step = Fixes.RestartReproduction}
-        check = Agent.CheckReceipt{id = uid 60, attemptId = request.attemptId, checkId = uid 61, side = Agent.Base, revision, imageBuildId = "fixture", scriptSha256 = T.replicate 64 "a", regression = Nothing, status = Agent.Failed, exitCode = Just 1, durationMs = 1, cpus = 2, memoryMiB = 1024, logBytes = 0, logSha256 = T.replicate 64 "b", workspace = Nothing}
+        check = Agent.CheckReceipt{id = uid 60, attemptId = request.attemptId, checkId = uid 61, side = Agent.Base, revision, imageBuildId = "fixture", scriptSha256 = T.replicate 64 "a", regression = Nothing, status = Agent.Failed, exitCode = Just 1, durationMs = 1, cpus = 2, memoryMiB = 1024, logBytes = 0, logSha256 = T.replicate 64 "b", workspace = Nothing, restoreMs = Nothing}
         allocation = AE.object ["id" AE..= (uid 70 :: UUIDId "agent_allocation"), "attemptId" AE..= request.attemptId, "durationMs" AE..= (10 :: Int), "cpus" AE..= (2 :: Int), "memoryMiB" AE..= (1024 :: Int), "outcome" AE..= ("released" :: Text)]
         outbox = directory </> "fixes" </> toString request.runId.toText
         path identifier = outbox </> toString identifier <> ".json"
@@ -2691,7 +2691,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         result = Agent.FixResult{projectId = testPid, runId = uid 1, issueId = uid 2, attemptId = uid 3, candidateId, base, head = candidateRevision, patchSha256 = sha256 patch, bundleSha256 = sha256 bundle, rootCause = "Runtime drops retry token <code> --> & test", checkId = uid 5, regressionSha256 = sha256 frozen, summary = "Preserve retry tokens"}
         baselineLog = "retry token lost\n\nliteral <code> --> & test\n" <> BS.pack [0, 255] :: ByteString
         candidateLog = "regression-passed\n" :: ByteString
-        baseline = Agent.CheckReceipt{id = uid 6, attemptId = result.attemptId, checkId = result.checkId, side = Agent.Base, revision = Fixes.revisionText base, imageBuildId = (uid 8 :: UUIDId "image").toText, scriptSha256 = sha256 script, regression = Just $ Agent.InjectedTest result.regressionSha256, status = Agent.Failed, exitCode = Just 1, durationMs = 10, cpus = 2, memoryMiB = 1024, logBytes = fromIntegral $ BS.length baselineLog, logSha256 = sha256 baselineLog, workspace = Nothing}
+        baseline = Agent.CheckReceipt{id = uid 6, attemptId = result.attemptId, checkId = result.checkId, side = Agent.Base, revision = Fixes.revisionText base, imageBuildId = (uid 8 :: UUIDId "image").toText, scriptSha256 = sha256 script, regression = Just $ Agent.InjectedTest result.regressionSha256, status = Agent.Failed, exitCode = Just 1, durationMs = 10, cpus = 2, memoryMiB = 1024, logBytes = fromIntegral $ BS.length baselineLog, logSha256 = sha256 baselineLog, workspace = Nothing, restoreMs = Nothing}
         candidate = baseline{Agent.id = uid 7, Agent.side = Agent.Head, Agent.revision = Fixes.revisionText candidateRevision, Agent.regression = Just $ Agent.RetainedTest result.regressionSha256, Agent.status = Agent.Passed, Agent.exitCode = Just 0, Agent.logBytes = fromIntegral $ BS.length candidateLog, Agent.logSha256 = sha256 candidateLog}
         request = Agent.ArtifactRequest remoteRepository result baseline candidate
         row (receipt :: Agent.CheckReceipt) disposition = AE.object ["id" AE..= receipt.id, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "configuredResources" AE..= AE.object ["cpus" AE..= receipt.cpus, "memoryMiB" AE..= receipt.memoryMiB], "durationMs" AE..= (9.5 :: Double), "logBytes" AE..= receipt.logBytes, "logSha256" AE..= receipt.logSha256, "sourceBefore" AE..= sha256 "source", "sourceAfter" AE..= sha256 "source", "testFilesSha256" AE..= sha256 test, "testPatchDisposition" AE..= (disposition :: Text)]
@@ -3177,6 +3177,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
     fst <$> runReview next new Test.id >>= (`shouldSatisfy` any (\body -> all (`T.isInfixOf` body) ["closed", "Adds retries to payment capture."])) . progressEdits
 
+  -- Most repositories never write a .monoscope/PROOF.md: the one reviews keep is a click away, to read or copy into the repository.
+  it "proofGuide_isLinkedFromTheRepositorysProofEnvironment" \tr -> do
+    setup tr
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_SECRET_KEY=sk_test_1") Nothing Nothing)
+    rendered <- renderT <$> Test.call tr (CodeContextPage.codeMappingsEditorGetH testPid Nothing Nothing)
+    rendered `shouldSatisfy` T.isInfixOf ("href=\"/p/" <> testPid.toText <> "/wiki/proof-guides/impact-org/checkout\"")
+
   -- Proofs of apps behind Stripe or Auth0 need the repository's test-mode keys: write-only, encrypted, replaceable, removable.
   it "testCredentials_areEncryptedWriteOnlyAndRemovable" \tr -> do
     setup tr
@@ -3211,7 +3218,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         outOfMemory = interpose @Agent.CodeReview \env -> \case
           Agent.ReviewRepository _ request _ _ _ _ _ recordCheck _ _ -> localSeqUnliftIO env \unlift -> do
             modifyIORef' shapes (<> [request.shape])
-            unlift $ recordCheck Agent.CheckReceipt{id = UUIDId request.runId.unUUIDId, attemptId = request.attemptId, checkId = UUIDId $ UUID.fromWords 44 0 1 0, side = Agent.Base, revision = base, imageBuildId = "fixture", scriptSha256 = T.replicate 64 "a", regression = Nothing, status = Agent.OutOfMemory, exitCode = Just 101, durationMs = 1, cpus = 4, memoryMiB = 6144, logBytes = 0, logSha256 = T.replicate 64 "b", workspace = Nothing}
+            unlift $ recordCheck Agent.CheckReceipt{id = UUIDId request.runId.unUUIDId, attemptId = request.attemptId, checkId = UUIDId $ UUID.fromWords 44 0 1 0, side = Agent.Base, revision = base, imageBuildId = "fixture", scriptSha256 = T.replicate 64 "a", regression = Nothing, status = Agent.OutOfMemory, exitCode = Just 101, durationMs = 1, cpus = 4, memoryMiB = 6144, logBytes = 0, logSha256 = T.replicate 64 "b", workspace = Nothing, restoreMs = Nothing}
             pure $ Left "stop"
           operation -> pure $ refuse operation
         review at run = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi files [] pass (pullRequestAt base at 1) $ outOfMemory $ tryAny $ Impact.reviewPullRequest run.id
@@ -4846,7 +4853,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (fmap (.id) <<$>> runQueryEffect tr (Fixes.getRun otherPid fid)) `shouldReturn` Right Nothing
     let load = runQueryEffect tr (Fixes.getRun testPid fid) >>= either (fail . show) (maybe (fail "fix run missing") pure)
         candidate = Fixes.Candidate candidateRevision "The source drops the retry token."
-        check = Agent.CheckReceipt (uid 3) (uid 4) (uid 5) Agent.Base (Fixes.revisionText base) image.toText (T.replicate 64 "d") (Just $ Agent.InjectedTest $ T.replicate 64 "a") Agent.Failed (Just 1) 10 2 1024 20 (T.replicate 64 "e") (Just workspace)
+        check = Agent.CheckReceipt (uid 3) (uid 4) (uid 5) Agent.Base (Fixes.revisionText base) image.toText (T.replicate 64 "d") (Just $ Agent.InjectedTest $ T.replicate 64 "a") Agent.Failed (Just 1) 10 2 1024 20 (T.replicate 64 "e") (Just workspace) Nothing
         record run n step = runQueryEffect tr $ Fixes.recordStep testPid fid run.version (uid n) step
         accept run n step = record run n step >>= either (fail . show) pure
         reject run n step err = record run n step >>= (`shouldBe` Left err) . fmap (.version)

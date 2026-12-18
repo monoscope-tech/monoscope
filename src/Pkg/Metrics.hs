@@ -15,6 +15,9 @@ module Pkg.Metrics (
   reviewClaims,
   gitSyncHist,
   workspacePrepareHist,
+  reviewFirstRecordingHist,
+  reviewLearning,
+  checkRestoreHist,
   bump,
   recordMs,
   timed,
@@ -210,6 +213,30 @@ workspacePrepareHist =
   unsafePerformIO
     $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.workspace.prepare.duration" (Just "ms") Nothing defaultAdvisoryParameters
 {-# NOINLINE workspacePrepareHist #-}
+
+
+-- | Seconds from a review's start to its first recorded proof, by @project_id@: how fast proofs begin.
+reviewFirstRecordingHist :: Histogram
+reviewFirstRecordingHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.first_recording.duration" (Just "s") Nothing defaultAdvisoryParameters
+{-# NOINLINE reviewFirstRecordingHist #-}
+
+
+-- | What a finished review reused or taught, by @kind@ (carried_claim, reused_script, guide_edit) and @project_id@.
+reviewLearning :: Counter Int64
+reviewLearning =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.learning" Nothing (Just "Claims carried, scripts reused and proof-guide edits in finished impact reviews") defaultAdvisoryParameters
+{-# NOINLINE reviewLearning #-}
+
+
+-- | Wall-time of copying a prepared checkpoint for one check side, by @side@: what resuming in place would save.
+checkRestoreHist :: Histogram
+checkRestoreHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.check.restore.duration" (Just "ms") Nothing defaultAdvisoryParameters
+{-# NOINLINE checkRestoreHist #-}
 
 
 -- | Add one to a counter. Attributes must be bounded-cardinality; see 'gitApiErrors'.
