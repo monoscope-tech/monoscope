@@ -378,7 +378,7 @@ prepare_frontend() {
   export CI_FRONTEND_PREPARED=true
 }
 
-release_tests() { node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs scripts/kill-live-reload-test.mjs; }
+release_tests() { node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs scripts/kill-live-reload-test.mjs scripts/reap-ghci-test.mjs; }
 
 run_body() { # <check>
   # Prune stale Proto.* generated files left in shared dist-newstyle from before the monoscope-proto
