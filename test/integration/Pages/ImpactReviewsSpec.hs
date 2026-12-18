@@ -2017,6 +2017,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       mismatched <- Guest.withGuest Workspace.Parent host Nothing repository changed (Guest.ResumeSession restored) Nothing (UUIDId UUID.nil) (const $ pure ()) (const $ pure ()) $ const $ writeIORef entered True
       mismatched `shouldSatisfy` isLeft
       readIORef entered `shouldReturn` False
+      Posix.setFileMode disk 0o600
       writeFileBS disk "corrupted checkpoint"
       rejected <- open (Guest.ResumeSession restored) $ const $ writeIORef entered True
       rejected `shouldSatisfy` isLeft
@@ -2086,7 +2087,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
       map (T.isInfixOf "Compiling Main") outputTails `shouldBe` [False, True]
       parse (field "report" >=> field "workspace") result `shouldReturn` fingerprint
       let manifestPath = takeDirectory checkpoint </> "manifest.json"
-      void $ readProcessStdout_ $ proc "qemu-img" ["rebase", "-u", "-F", "raw", "-b", "/old-monoscope-host/rootfs.ext4", checkpoint]
+      Posix.setFileMode checkpoint 0o600
+      void $ readProcessStdout_ $ proc "qemu-img" ["rebase", "-u", "-F", "raw", "-b", "/old-monoscope-host/objects/" <> toString imageId <> "/rootfs.ext4", checkpoint]
       relocatedBytes <- readFileBS checkpoint
       let relocatedHash = sha256 relocatedBytes
           relocatedManifest = withKey "bytes" (AE.toJSON $ BS.length relocatedBytes) $ withKey "sha256" (AE.String relocatedHash) manifest
@@ -2105,7 +2107,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           immutable <- liftIO $ parse (field "prepared" >=> field "path") frame
           mutable <- liftIO $ parse (field "resumePath") frame
           liftIO do
-            immutable `shouldNotBe` (mutable :: FilePath)
+            immutable `shouldBe` (mutable :: FilePath)
             sha256 <$> readFileBS immutable `shouldReturn` relocatedHash
             removeFile checkpoint
             writeFileLBS request $ AE.encode $ regression immutable relocatedHash
@@ -2388,6 +2390,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       writeFileLBS manifestPath $ AE.encode $ withKey "sha256" (AE.String "invalid-digest") manifest
       isLeft <$> lookupPrepared original options `shouldReturn` True
       writeFileBS manifestPath retainedManifest
+      Posix.setFileMode checkpoint 0o600
       writeFileBS checkpoint "broken checkpoint"
       isLeft <$> lookupPrepared original options `shouldReturn` True
 
@@ -3523,9 +3526,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
     writeFileBS scriptFile "set -eu\nif [ \"$(cat app.sh)\" = v2 ]; then test -s build/runs; fi\nmkdir -p build\necho run >> build/runs\n"
     prepareAt "cold" original `shouldReturn` (original :: Text, built Workspace.Cold)
     next <- commit repository [("app.sh", "v2\n")]
+    headRevision <- either (fail . show) pure $ Workspace.mkRevision next
+    request <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) original Nothing
+    Workspace.leaseWorkspace (Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing) request \case
+      Nothing -> fail "No lease"
+      Just held -> do
+        let prepared = AE.toJSON held.prepared
+        parse (field "path") prepared `shouldReturn` held.resumePath
+        buildId <- parse (field "manifest" >=> field "identity" >=> field "imageBuildId") prepared
+        void $ Workspace.prepareHead (Workspace.RegressionOptions directory repository (toText image) bridge 120 Workspace.Standard) scriptFile buildId held headRevision directory
+        info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", directory </> "head.qcow2"]
+        either fail pure (AE.eitherDecode info) >>= parse (field "backing-filename") >>= (`shouldBe` held.resumePath)
     prepareAt "warm" next `shouldReturn` (next, built Workspace.Warm)
     -- A damaged ancestor is forgotten and the build retries cold rather than failing.
-    void $ readProcessStdout_ $ proc "sh" ["-c", "find \"$0\" -name baseline.qcow2 -exec sh -c 'printf corrupt > \"$1\"' _ {} \\;", store.cacheDir]
+    void $ readProcessStdout_ $ proc "sh" ["-c", "find \"$0\" -name baseline.qcow2 -exec sh -c 'chmod u+w \"$1\" && printf corrupt > \"$1\"' _ {} \\;", store.cacheDir]
     third <- commit repository [("app.sh", "v3\n")]
     (fallbackBase, fallback) <- prepareAt "fallback" third
     fallbackBase `shouldBe` third
@@ -3763,17 +3777,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, _, tui) <- either (fail . toString) pure =<< Media.renderProof "{\"version\":2,\"width\":20,\"height\":4}\n[0.2,\"o\",\"\\u001b[2Jtop\"]\n" "{\"version\":2,\"width\":20,\"height\":4}\n[0.2,\"o\",\"\\u001b[2Jtop\"]\n"
     isNothing tui `shouldBe` True
 
-  -- Hashing a 10 GB checkpoint took 34 s on the worker for every check side; an unchanged one is hashed once, and a
-  -- changed one (its modification time moves) is hashed again and refused.
-  it "copySnapshot_hashesAnUnchangedCheckpointOnce" \_ -> withTemp "snapshot-copy" \directory -> do
+  it "verifySnapshot_rejectsChangesAfterFirstUse" \_ -> withTemp "snapshot" \directory -> do
     let source = directory </> "baseline.qcow2"
     writeFileBS source "checkpoint bytes"
     digest <- maybe (fail "digest") pure $ Workspace.mkFingerprint (sha256 "checkpoint bytes")
-    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "first.qcow2")
-    (,) <$> readFileBS (directory </> "first.qcow2") <*> doesFileExist (source <> ".verified") `shouldReturn` ("checkpoint bytes", True)
-    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "second.qcow2")
+    let verify = Workspace.verifySnapshot (Workspace.Snapshot source digest)
+    verify
+    doesFileExist (source <> ".verified") `shouldReturn` True
+    verify
+    Posix.setFileMode source 0o600
     writeFileBS source "tampered bytes!"
-    Workspace.copySnapshot (Workspace.Snapshot source digest) (directory </> "third.qcow2") `shouldThrow` anyException
+    verify `shouldThrow` anyException
 
   -- Code the setup starts can write to proof.sh's stdout before proof.sh reports how far the setup got.
   it "setupReach_forgedEarlyMarker_isIgnored" \_ ->

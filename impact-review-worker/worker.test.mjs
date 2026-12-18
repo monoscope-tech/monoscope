@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -226,7 +226,7 @@ test('sandbox bridge loads its real SDK imports and answers without creating a V
 
 
 test('resolving a guest preserves earlier resolutions and unregistered cached images', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'impact-image-store-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'impact-image-store-')));
   const env = { ...process.env, GONDOLIN_IMAGE_STORE: join(root, 'images'), GONDOLIN_SESSIONS_DIR: join(root, 'sessions') };
   const objectsDir = join(root, 'images', 'objects');
   try {
@@ -262,6 +262,18 @@ test('resolving a guest preserves earlier resolutions and unregistered cached im
     assert.equal(r1.buildId, old);
     assert.equal(r2.buildId, current);
     assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
+
+    try { await exec('qemu-img', ['--version']); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const { VmCheckpoint } = await import('@earendil-works/gondolin');
+    const disk = join(root, 'baseline.qcow2');
+    for (const backing of [join(r2.assetDir, 'rootfs.ext4'), '/etc/hosts']) {
+      await exec('qemu-img', ['create', '-u', '-f', 'qcow2', '-F', 'raw', '-b', backing, disk, '1M']);
+      VmCheckpoint.writeTrailer(disk, { version: 1, guestAssetBuildId: current });
+      const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], { timeout: 10000, env });
+      bridge.child.stdin.end([{ tag: 'Resolve', contents: current }, { tag: 'InspectCheckpoint', contents: disk }].map(x => JSON.stringify(x) + '\n').join(''));
+      const result = JSON.parse((await bridge).stdout.trim().split('\n')[1]);
+      assert.equal(result.Right?.guestAssetBuildId, backing === '/etc/hosts' ? undefined : current);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

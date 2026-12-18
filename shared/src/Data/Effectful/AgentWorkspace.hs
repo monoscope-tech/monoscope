@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), copySnapshot, mkFingerprint, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -499,6 +499,8 @@ data Command result where
   Checkpoint :: FilePath -> Command CheckpointData
   InspectCheckpoint :: FilePath -> Command CheckpointData
   Resume :: (Sandbox, FilePath) -> Command ()
+  BuildHead :: (Sandbox, FilePath, FilePath) -> Command ()
+  ResumeHead :: (Sandbox, FilePath, FilePath) -> Command ()
   GetIdentity :: () -> Command (UUIDId "agent_allocation")
   ExecuteLogged :: LoggedCommand -> Command LogExit
   Close :: () -> Command ()
@@ -1323,7 +1325,7 @@ verifyArtifactRegression options request = do
           privateWrite logPath ""
           -- A side's setup can build the head before it runs; a change to a widely imported Haskell module
           -- rebuilds much of the project even from a warm workspace.
-          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox pool options.bridge \rpc -> do
+          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSandbox pool options.bridge \rpc -> do
             image <- resolvePinned rpc options.image $ Just request.imageBuildId
             ensure $ image.buildId == request.imageBuildId
             let Resources{cpus, memoryMiB} = shapeResources options.shape
@@ -1331,14 +1333,16 @@ verifyArtifactRegression options request = do
             case baselineFor side of
               Pristine -> rpc @() $ Create sandbox
               PreparedCheckpoint snapshot -> do
-                let mutable = private </> "resume.qcow2"
-                copying <- getMonotonicTimeNSec
-                copySnapshot snapshot mutable
-                copied <- getMonotonicTimeNSec
-                change $ \measured -> measured{restoreMs = Just $ fromIntegral (copied - copying) / 1000000}
-                checkpoint <- rpc @CheckpointData $ InspectCheckpoint mutable
-                ensure $ checkpoint.guestAssetBuildId == request.imageBuildId
-                rpc @() $ Resume (sandbox, mutable)
+                startedRestore <- getMonotonicTimeNSec
+                verifySnapshot snapshot
+                resume <- case request.workspace of
+                  PreparedCheckpoint base | base.path /= snapshot.path -> do
+                    verifySnapshot base
+                    pure $ ResumeHead (sandbox, snapshot.path, base.path)
+                  _ -> pure $ Resume (sandbox, snapshot.path)
+                ready <- getMonotonicTimeNSec
+                change $ \measured -> measured{restoreMs = Just $ fromIntegral (ready - startedRestore) / 1000000}
+                rpc @() resume
             UUIDId allocation <- rpc $ GetIdentity ()
             let vm = UUID.toText allocation
             change $ \measured -> measured{vmId = Just vm}
@@ -1544,8 +1548,6 @@ lookupWorkspace options operation request = do
             liftIO $ ensure $ response.gorObjectInfo.oiSize == fromIntegral archived.bytes
             runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral archived.bytes + 1) .| CC.sinkHandle handle
           Posix.setFileMode disk 0o600
-          measured <- fingerprint disk
-          ensure $ measured == FileFingerprint archived.sha256 archived.bytes
           writeFileLBS (temporary </> "manifest.json") $ AE.encode (archived :: Manifest){assetDir = image.assetDir}
           Posix.setFileMode (temporary </> "manifest.json") 0o600
           restored <- maybe (invalidBecause "the downloaded checkpoint does not load") pure =<< loadWorkspace target image temporary (rpc . InspectCheckpoint)
@@ -1615,7 +1617,10 @@ lookupWorkspace options operation request = do
                   -- The ancestor's .git was writable by its build script, so it is replaced by the host's
                   -- checkout before root runs git. A failed warm start forgets the ancestor and retries cold.
                   Just snapshot -> handleAny (\failure -> removePathForcibly latestPointer >> throwIO (WarmStartFailed $ toText $ displayException failure)) do
-                    restoreSnapshot rpc image.buildId sandbox snapshot (source </> "ancestor.qcow2")
+                    verifySnapshot snapshot
+                    let pinned = temporary </> "ancestor.qcow2"
+                    locked $ Posix.createLink snapshot.path pinned
+                    rpc @() $ Resume (sandbox, pinned)
                     void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g reset --quiet --hard; g clean -fdq"]
                 void $ execute Nothing False $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
                 tracked <- git ["-C", clean, "ls-files", "-z"]
@@ -1647,7 +1652,8 @@ lookupWorkspace options operation request = do
                 ensure $ revision == baseText && before == after
                 checkpoint <- rpc @CheckpointData $ Checkpoint $ temporary </> "baseline.qcow2"
                 ensure $ checkpoint.guestAssetBuildId == image.buildId
-                measured <- fingerprint $ temporary </> "baseline.qcow2"
+                for_ ancestor $ const $ Posix.removeLink (temporary </> "ancestor.qcow2")
+                measured <- sealSnapshot $ temporary </> "baseline.qcow2"
                 ended <- getMonotonicTimeNSec
                 let manifest = Manifest 1 identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
@@ -1692,8 +1698,8 @@ lookupWorkspace options operation request = do
           ensure $ manifest.identity == identity && manifest.assetDir == image.assetDir
           let path = directory </> "baseline.qcow2"
           canonical directory
-          measured <- fingerprint path
-          ensure $ measured.sha256 == manifest.sha256 && measured.bytes == manifest.bytes
+          verifySnapshot $ Snapshot path manifest.sha256
+          ensure . (== manifest.bytes) . fromIntegral . Posix.fileSize =<< Posix.getFileStatus path
           checkpoint <- inspect path
           ensure $ checkpoint.guestAssetBuildId == identity.imageBuildId
           publish (directory </> "last-used.json") =<< getCurrentTime
@@ -1725,10 +1731,9 @@ leaseWorkspace options request action = do
           Posix.setFileMode parent 0o700
           bracketOnError (createTempDirectory parent ".lease-") removePathForcibly \directory -> bracketOnError (lockFile (directory </> "held.lock") Exclusive) unlockFile \held -> do
             let immutable = directory </> "baseline.qcow2"
-                mutable = directory </> "resume.qcow2"
             Posix.createLink value.path immutable
-            copySnapshot (Snapshot immutable value.manifest.sha256) mutable
-            pure (Leased value{path = immutable} mutable, held)
+            rememberSnapshot (Snapshot immutable value.manifest.sha256)
+            pure (Leased value{path = immutable} immutable, held)
     )
     (\prepared -> withProjectLock root request.projectId $ for_ prepared \(leased, held) -> removePathForcibly (takeDirectory leased.resumePath) >> unlockFile held)
     (action . fmap fst)
@@ -1801,20 +1806,19 @@ prepareHead options script image leased revision directory
   | otherwise = withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
       resolved <- resolvePinned rpc options.image $ Just image
       ensure $ resolved.buildId == image
-      let mutable = directory </> "head-resume.qcow2"
+      let headPath = directory </> "head.qcow2"
           run cwd argv = do
             result <- rpc @Execution $ Execute $ GuestCommand argv cwd True
             unless (result.exitCode == 0) $ throwIO $ userError $ "Head build step failed: " <> toString (T.takeEnd 600 result.stdout)
           git args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
-      copySnapshot (Snapshot leased.prepared.path leased.prepared.manifest.sha256) mutable
       let Resources{cpus, memoryMiB} = shapeResources options.shape
-      rpc @() $ Resume (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
+      rpc @() $ BuildHead (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), leased.resumePath, headPath)
       for_ ["/workspace", "/checkout/.git"] \path -> run (Just "/") $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
       traverse_ (run (Just "/") . git) [["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision], ["checkout", "--quiet", "--detach", revisionText revision]]
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"
       run (Just "/") $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
       run (Just "/workspace") $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
-      PreparedCheckpoint <$> captureSnapshot rpc image (directory </> "head.qcow2")
+      PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
 
 -- | The guest a pinned run needs: the configured one, or the previous build a guest rebuild keeps
@@ -1832,40 +1836,43 @@ captureSnapshot rpc image path = do
   checkpoint <- rpc $ Checkpoint path
   ensure $ checkpoint.guestAssetBuildId == image
   canonical path
-  Posix.setFileMode path 0o600
-  measured <- fingerprint path
+  measured <- sealSnapshot path
   sync path
   sync $ takeDirectory path
   pure $ Snapshot path measured.sha256
 
 
--- | Resume a verified private copy; the retained disk remains immutable.
-restoreSnapshot :: RPC -> ImageId -> Sandbox -> Snapshot -> FilePath -> IO ()
-restoreSnapshot rpc image sandbox snapshot destination = do
-  copySnapshot snapshot destination
-  checkpoint <- rpc $ InspectCheckpoint destination
-  ensure $ checkpoint.guestAssetBuildId == image
-  rpc $ Resume (sandbox, destination)
+sealSnapshot :: FilePath -> IO FileFingerprint
+sealSnapshot path = do
+  Posix.setFileMode path 0o444
+  measured <- fingerprint path
+  rememberSnapshot (Snapshot path measured.sha256)
+  pure measured
 
 
--- | A private copy of a checkpoint, checked against its digest. Hashing a 10 GB checkpoint takes 34 s on the worker
--- (copying it, 2 s), and every check side used to copy and re-hash it; a captured checkpoint never changes, so it is
--- hashed once and a @.verified@ note beside it lets a later copy of the same file (same inode, size and modification
--- time before and after the copy, same expected digest) skip the hash.
-copySnapshot :: Snapshot -> FilePath -> IO ()
-copySnapshot snapshot destination = do
+snapshotStamp :: Snapshot -> IO Text
+snapshotStamp snapshot = do
+  status <- Posix.getSymbolicLinkStatus snapshot.path
+  ensure $ Posix.isRegularFile status
+  pure $ show @Text (Posix.deviceID status, Posix.fileID status, Posix.fileSize status, Posix.modificationTimeHiRes status) <> " " <> digestText snapshot.sha256
+
+
+rememberSnapshot :: Snapshot -> IO ()
+rememberSnapshot snapshot = publish (snapshot.path <> ".verified") =<< snapshotStamp snapshot
+
+
+-- A lease hard-links a verified inode. Its parent directory and the note are host-only.
+verifySnapshot :: Snapshot -> IO ()
+verifySnapshot snapshot = do
   canonical snapshot.path
-  let note = snapshot.path <> ".verified"
-      identity = (\status -> show @Text (Posix.fileID status, Posix.fileSize status, Posix.modificationTimeHiRes status) <> " " <> digestText snapshot.sha256) <$> Posix.getFileStatus snapshot.path
-  before <- identity
-  known <- (== Right before) . fmap decodeUtf8 <$> tryIOError (readFileBS note)
-  withFile snapshot.path $ \source _ -> withBinaryFile destination WriteMode $ \target -> LBS.hPut target =<< LBS.hGetContents source
-  Posix.setFileMode destination 0o600
-  ensure . (== before) =<< identity
-  unless known do
-    copied <- fingerprint destination
-    ensure $ copied.sha256 == snapshot.sha256
-    void $ tryIOError $ writeFileText note before
+  before <- snapshotStamp snapshot
+  known <- tryIOError $ readBounded (snapshot.path <> ".verified") 1024
+  unless ((rightToMaybe known >>= AE.decodeStrict) == Just before) do
+    measured <- fingerprint snapshot.path
+    ensure $ measured.sha256 == snapshot.sha256
+    ensure . (== before) =<< snapshotStamp snapshot
+    Posix.setFileMode snapshot.path 0o444
+    publish (snapshot.path <> ".verified") before
 
 
 fingerprint :: FilePath -> IO FileFingerprint
