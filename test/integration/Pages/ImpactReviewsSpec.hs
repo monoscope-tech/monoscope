@@ -3158,7 +3158,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fst <$> runReview next old Test.id >>= (`shouldBe` []) . progressEdits
     -- A merge before the proofs finish stops the comment too.
     -- stoppedReview_keepsTheLastFinishedReview: the one comment keeps the earlier review under the stop notice.
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), result = ? WHERE id = ?" (Aeson $ AE.toJSON $ Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing (Just "Adds retries to payment capture.") Nothing Nothing Nothing Nothing Nothing Nothing, old.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), result = ? WHERE id = ?" (Aeson $ AE.toJSON $ Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing (Just "Adds retries to payment capture.") Nothing Nothing Nothing Nothing Nothing Nothing Nothing, old.id)
     -- A setup run publishes nothing, so finishing one (sharing the comment) does not take the comment over.
     dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, progress_comment_id, finished_at) SELECT thread_id, ?, 'completed', ?, 99, now() FROM projects.pr_review_runs WHERE id = ?" (T.replicate 40 "c", Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, new.id)
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
@@ -3577,13 +3577,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A node admits up to its agent slots across projects; another node's reviews leave its own free.
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "test-node"} late)) `shouldReturn` False
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 1){Workspace.node = "second-node"} late)) `shouldReturn` True
-    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores five charged proofs,
+    -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores its budget of charged proofs,
     -- plus those Monoscope's environment could not run, which repairing the setup does not spend (up to setupRepairs).
     let attempt = UUIDId UUID.nil
         saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
         exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
-    traverse saveProof (replicate 6 Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. 5 :: Int]] <> [exhausted, Right ("proof-6", Reviews.Reused), Right ("proof-7", Reviews.Reused)] :: [Either Text (Text, Reviews.SetupReuse)])
+    traverse saveProof (replicate (Agent.proofBudget + 1) Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. Agent.proofBudget]] <> [exhausted] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [Agent.proofBudget + 1, Agent.proofBudget + 2]] :: [Either Text (Text, Reviews.SetupReuse)])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
@@ -3816,6 +3816,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             Nothing
             Nothing
             (Just [Impact.Substitution Impact.Mocked "Stripe" "sandbox key; captures replayed from a fixture", Impact.Substitution Impact.NotRun "receipt mailer" "needs a Postmark token"])
+            Nothing
         render audience = Impact.renderReview "https://app.monoscope.tech" run audience result
     goldenText "impact-review/github-comment.md" $ render $ Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing
     goldenText "impact-review/github-comment-links-only.md" $ render $ Impact.GitHubComment False "https://app.monoscope.tech/p/x/ai/runs/y" Nothing
@@ -3861,6 +3862,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let manyShots = [Impact.ProofLink "proof-1" side "r" (Just 0) "" "" "" (Just True) (Just [Impact.Shot ("Step " <> show n) ("/s" <> show n) (Just 2160) | n <- [1 .. 4 :: Int]]) Nothing Nothing | side <- [Agent.Base, Agent.Head]]
         manyComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) uiProof{Impact.findings = [], Impact.proofs = Just manyShots}
     (T.count "<table>" manyComment, T.count "<table>" (snd $ T.breakOn "More screenshots (2)" manyComment)) `shouldBe` (4, 2)
+    -- Blacksmith's notes: worth the author's attention, not broken, and possibly from the diff alone.
+    let noted = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) uiProof{Impact.remarks = Just [Impact.Issue "Migration 0078 is also on main" "Rename it before merging; two branches add 0078." []]}
+    noted `shouldSatisfy` T.isInfixOf "> [!NOTE]\n> **Note: Migration 0078 is also on main**\n> Rename it before merging; two branches add 0078."
+    noted `shouldSatisfy` T.isInfixOf "\nnote: Migration 0078 is also on main\n"
     -- A low-risk review whose claims all held leads with the proof and folds the rubric away.
     let lowRisk = uiProof{Impact.findings = [], Impact.assessments = Just [Impact.Assessment d (if d == Impact.Verification then Impact.Fair else Impact.Good) ["Only the receipt page was recorded" | d == Impact.Verification] | d <- universe]}
     Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) lowRisk `shouldSatisfy` T.isInfixOf "<details><summary>Merge-risk details</summary>\n\n| Check | Verdict | Risk |"
@@ -4163,7 +4168,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
       Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
       runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy testPid routine.conversationId $ Issues.ReviewSelected $ Catalog.ReviewSelection (one Catalog.ExternalPosts) Catalog.ReviewEditors
-      let result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      let result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.toJSON result, review.id)
       dbExec tr "DELETE FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest review.id)
       cfg <- githubApp tr
@@ -4227,7 +4232,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         appComment (n :: Int) (app :: Int) body = AE.object ["id" AE..= n, "body" AE..= (body :: Text), "performed_via_github_app" AE..= AE.object ["id" AE..= app]]
         transport :: Bool -> ATBackgroundCtx a -> ATBackgroundCtx a
         transport hasComment = pullRequestApi files [appComment n app marker | hasComment, (n, app) <- [(88, 456), (99, 123)]] pass (prAt revision)
-        result = Impact.ReviewResult Impact.WorthChecking [Impact.Finding (Impact.ChangedLine "checkout.hs" 1 Impact.Head) "The changed operation may stop emitting the signal used by the monitor. *check* @impact-review-test [outside](https://untrusted.invalid)\r#heading" "Check the monitor query before deploying." ["telemetry-1"]] [] [] frozenTime frozenTime Nothing (Just "Moves retry handling into the checkout operation. @impact-review-test | the monitor may lose its signal.") (Just [Impact.Assessment d (if d == Impact.ErrorDetection then Impact.Poor else Impact.Good) ["New path emits no span | table-breaking gap" | d == Impact.ErrorDetection] | d <- universe]) (Just []) Nothing Nothing Nothing Nothing
+        result = Impact.ReviewResult Impact.WorthChecking [Impact.Finding (Impact.ChangedLine "checkout.hs" 1 Impact.Head) "The changed operation may stop emitting the signal used by the monitor. *check* @impact-review-test [outside](https://untrusted.invalid)\r#heading" "Check the monitor query before deploying." ["telemetry-1"]] [] [] frozenTime frozenTime Nothing (Just "Moves retry handling into the checkout operation. @impact-review-test | the monitor may lose its signal.") (Just [Impact.Assessment d (if d == Impact.ErrorDetection then Impact.Poor else Impact.Good) ["New path emits no span | table-breaking gap" | d == Impact.ErrorDetection] | d <- universe]) (Just []) Nothing Nothing Nothing Nothing Nothing
         resultText = pure . Right . jsonText
         fakeAgent :: ATBackgroundCtx a -> ATBackgroundCtx a
         fakeAgent = fakeAgentWith []
