@@ -652,7 +652,7 @@ data Resources = Resources {cpus :: Word16, memoryMiB :: Word32}
 data ExecutionKey = ExecutionKey {id :: Identifier "execution", side :: Side, revision :: Revision}
 
 
-data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement}
+data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement, restoreMs :: Maybe Double}
 
 
 data CheckExecution = Pending ExecutionKey | Measured ExecutionKey Measurement
@@ -693,7 +693,7 @@ data RegressionKind = ScriptCheck {sha256 :: Fingerprint} | InjectedTest {sha256
   deriving anyclass (AE.ToJSON)
 
 
-data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint}
+data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint, restoreMs :: Maybe Word64}
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON)
 
@@ -1306,7 +1306,7 @@ verifyArtifactRegression options request = do
           atomicModifyIORef'_ executions (<> [Pending key])
           persist Running
           started <- getMonotonicTimeNSec
-          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing
+          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing
           let logPath = directory </> (if side == Base then "base.log" else "head.log")
               change f = modifyIORef' observation f >> readIORef observation >>= update key
               checked :: RPC -> NonEmpty Text -> IO Text
@@ -1332,7 +1332,10 @@ verifyArtifactRegression options request = do
               Pristine -> rpc @() $ Create sandbox
               PreparedCheckpoint snapshot -> do
                 let mutable = private </> "resume.qcow2"
+                copying <- getMonotonicTimeNSec
                 copySnapshot snapshot mutable
+                copied <- getMonotonicTimeNSec
+                change $ \measured -> measured{restoreMs = Just $ fromIntegral (copied - copying) / 1000000}
                 checkpoint <- rpc @CheckpointData $ InspectCheckpoint mutable
                 ensure $ checkpoint.guestAssetBuildId == request.imageBuildId
                 rpc @() $ Resume (sandbox, mutable)
@@ -1418,7 +1421,7 @@ verifyArtifactRegression options request = do
           change $ \measured -> measured{durationMs = fromIntegral (ended - started) / 1000000, logBytes = fromIntegral $ BS.length log, logSha256 = sha log, tail = decodeUtf8With lenientDecode $ BS.drop (max 0 $ BS.length log - 4096) log, logPath = Just $ "/run/monoscope-review-output/check-" <> toText (identifierText checkId) <> "-" <> (if side == Base then "base" else "head") <> ".log"}
           measured <- readIORef observation
           let kind = case artifact.testPatch of Nothing -> Just $ ScriptCheck template.regressionSha256; Just _ -> case measured.testPatchDisposition of Just Injected -> Just $ InjectedTest template.regressionSha256; Just Retained -> Just $ RetainedTest template.regressionSha256; Nothing -> Nothing
-              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256
+              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256 (ceiling <$> measured.restoreMs)
           publish (takeDirectory root </> identifierText receipt.id <> ".json") $ AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
           atomicModifyIORef'_ receipts (<> [receipt])
       results <- sortOn (\execution -> (currentKey execution).side /= Base) <$> readIORef executions

@@ -98,6 +98,7 @@ module Models.Projects.ImpactReviews (
   lastPublished,
   setChangedPaths,
   repositoryProofs,
+  proofSpeed,
   setProgressComment,
 ) where
 
@@ -1190,6 +1191,20 @@ repositoryProofs run paths =
             AND cardinality(r.changed_paths) > 0 AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL
           ORDER BY p.script->>'command', overlap DESC, p.created_at DESC)
       SELECT script FROM passed ORDER BY overlap DESC, created_at DESC LIMIT 6|]
+
+
+-- | Seconds from the run's start to its first recorded proof, and how many of its head proofs ran a command that
+-- had passed on another same-repository pull request ('repositoryProofs').
+proofSpeed :: DB es => ReviewRun -> Eff es (Maybe Double, Int64)
+proofSpeed run =
+  fromMaybe (Nothing, 0)
+    <$> Hasql.interpOne
+      [HI.sql|SELECT extract(epoch FROM min(p.created_at) - r.created_at)::float8,
+        count(DISTINCT p.script->>'command') FILTER (WHERE p.side = 'head' AND EXISTS (
+          SELECT 1 FROM projects.pr_review_proofs o JOIN projects.pr_review_runs orun ON orun.id = o.run_id
+          WHERE orun.thread_id IN (SELECT t2.id FROM projects.pr_review_threads t1 JOIN projects.pr_review_threads t2 ON (t2.project_id, t2.owner, t2.repo) = (t1.project_id, t1.owner, t1.repo) WHERE t1.id = r.thread_id AND t2.id <> r.thread_id)
+            AND cardinality(orun.changed_paths) > 0 AND o.side = 'head' AND o.exit_code = 0 AND o.fault = 'pull_request' AND o.script->>'command' = p.script->>'command'))
+      FROM projects.pr_review_runs r JOIN projects.pr_review_proofs p ON p.run_id = r.id WHERE r.id = #{run.id} GROUP BY r.created_at|]
 
 
 -- | The latest earlier finished review of this pull request with a result, which a stopped run's comment keeps showing.
