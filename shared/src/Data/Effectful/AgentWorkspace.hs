@@ -530,7 +530,7 @@ data Command result where
   Checkpoint :: FilePath -> Command CheckpointData
   InspectCheckpoint :: FilePath -> Command CheckpointData
   Resume :: (Sandbox, FilePath) -> Command Word64
-  AttachCache :: FilePath -> Command ()
+  AttachCache :: (FilePath, Maybe FilePath) -> Command ()
   PublishCache :: () -> Command Bool
   BuildHead :: (Sandbox, FilePath, FilePath) -> Command ()
   ResumeHead :: (Sandbox, FilePath, FilePath) -> Command Word64
@@ -1066,6 +1066,10 @@ reclaimStage staged proof = do
   saveStage staged $ StageRecovered saved
 
 
+checkpointFiles :: [FilePath]
+checkpointFiles = ["baseline.qcow2", "manifest.json", "last-used.json", "baseline.qcow2.verified", "cache.ext4"]
+
+
 recoverStages :: FilePath -> FilePath -> ProjectId -> IO [StageRecovery]
 recoverStages root remoteFile pid = do
   let parent = root </> projectText pid </> "workspaces"
@@ -1099,7 +1103,7 @@ recoverStages root remoteFile pid = do
                   else do
                     canonical content
                     listDirectory content
-              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json", "baseline.qcow2.verified"]) files
+              ensure $ all (`elem` checkpointFiles) files
               for_ files \file -> do
                 status <- Posix.getSymbolicLinkStatus $ content </> file
                 ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
@@ -1203,7 +1207,7 @@ prune archivePolicy options request = do
           canonical entry
           Posix.getSymbolicLinkStatus entry >>= ensure . Posix.isDirectory
           names <- listDirectory entry
-          ensure $ all (`elem` ["manifest.json", "baseline.qcow2", "last-used.json", "baseline.qcow2.verified"]) names
+          ensure $ all (`elem` checkpointFiles) names
           manifest <- decode @Manifest =<< readBounded (entry </> "manifest.json") 65536
           ensure $ manifest.identity.projectId == request.projectId && identityKey manifest.identity == key
           stamp <- tryIOError $ readBounded (entry </> "last-used.json") 65536
@@ -1698,10 +1702,10 @@ lookupWorkspace options operation request = do
                 hydrated <- case options.remote of
                   Just config | sticky && not onDisk -> (== Just True) . join . rightToMaybe <$> tryAny (Timeout.timeout (25 * 1000000) $ hydrateCache config request.projectId disk lockKey)
                   _ -> pure False
-                rpc @() $ AttachCache disk
                 ancestor <- ancestorSnapshot >>= maybe (if sticky then pure Nothing else remoteAncestor) (pure . Just)
                 case ancestor of
                   Nothing -> do
+                    rpc $ AttachCache (disk, Nothing)
                     rpc @() $ Create sandbox
                     for_ [("/bin/mkdir" :: Text) :| ["-p", "/workspace"], "/bin/cp" :| ["-R", "/baseline/.", "/workspace"]] $ void . execute Nothing False
                   -- Warm start: the repository's latest build moves to this base. Ignored build output
@@ -1711,7 +1715,9 @@ lookupWorkspace options operation request = do
                   Just snapshot -> handleAny (\failure -> removePathForcibly latestPointer >> throwIO (WarmStartFailed $ toText $ displayException failure)) do
                     verifySnapshot snapshot
                     let pinned = temporary </> "ancestor.qcow2"
-                    locked $ Posix.createLink snapshot.path pinned
+                    cache <- locked $ pinCheckpoint snapshot.path pinned
+                    rpc $ AttachCache (disk, cache)
+                    for_ cache Posix.removeLink
                     void $ rpc $ Resume (sandbox, pinned)
                     void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g reset --quiet --hard; g clean -fdq"]
                 void $ execute Nothing False $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
@@ -1885,6 +1891,15 @@ hydrateCache config project disk key = withTempDirectory (takeDirectory disk) ".
     pure True
 
 
+-- Pin both halves under the project lock. A newer repository generation may belong to a different revision.
+pinCheckpoint :: FilePath -> FilePath -> IO (Maybe FilePath)
+pinCheckpoint source target = do
+  Posix.createLink source target
+  let disk = takeDirectory target </> "cache.ext4"
+  (Just disk <$ Posix.createLink (takeDirectory source </> "cache.ext4") disk)
+    `catchIOError` \err -> if isDoesNotExistError err then pure Nothing else throwIO err
+
+
 cacheDisk :: FilePath -> Identity -> FilePath
 cacheDisk root identity = root </> projectText identity.projectId </> "sticky" </> toString (digestText $ sha $ toStrict $ AE.encode identity.repository) <> ".ext4"
 
@@ -1902,9 +1917,7 @@ leaseWorkspace options request action = do
           Posix.setFileMode parent 0o700
           bracketOnError (createTempDirectory parent ".lease-") removePathForcibly \directory -> bracketOnError (lockFile (directory </> "held.lock") Exclusive) unlockFile \held -> do
             let immutable = directory </> "baseline.qcow2"
-            Posix.createLink value.path immutable
-            let disk = cacheDisk root value.manifest.identity
-            Posix.createLink disk (directory </> "cache.ext4") `catchIOError` \err -> unless (isDoesNotExistError err) (throwIO err)
+            void $ pinCheckpoint value.path immutable
             rememberSnapshot (Snapshot immutable value.manifest.sha256)
             pure (Leased value{path = immutable} immutable, held)
     )

@@ -16,6 +16,12 @@ test('overlapping cache users see private generations and a stale writer cannot 
   if (!a) return t.skip('requires reflinks');
   const b = await cloneDisk(file, join(root, 'b'));
   await writeFile(a.path, 'new');
+  // A private checkpoint can resume its own output before any trusted generation is promoted.
+  const saved = join(root, 'checkpoint');
+  assert.equal(await publishDisk({ path: a.path, base: saved, retain: true }), true);
+  const resumed = await cloneDisk(file, join(root, 'resumed'), saved);
+  assert.equal(await readFile(resumed.path, 'utf8'), 'new');
+  assert.equal(await readFile(file, 'utf8'), 'original');
   assert.equal(await readFile(b.path, 'utf8'), 'original');
   assert.equal(await publishDisk(a), true);
   assert.equal(await publishDisk(b), false);
