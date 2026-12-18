@@ -966,9 +966,10 @@ selectClickSpans pid from to =
   Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name IN ('click', 'dead_click') AND attributes___session___id IS NOT NULL ORDER BY timestamp LIMIT 20000 |]
 
 
--- | Spans or logs with this name in @[from, to)@: cron check-ins (@cron.checkin@), user feedback (@user.feedback@).
+-- | The newest 5000 spans or logs with this name in @[from, to)@: cron check-ins (@cron.checkin@), user
+-- feedback (@user.feedback@). Newest, because a busy project's oldest 5000 check-ins of a day hid its latest run.
 selectNamedRecords :: DB es => Projects.ProjectId -> Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
-selectNamedRecords pid name from to = Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name = #{name} ORDER BY timestamp LIMIT 5000 |]
+selectNamedRecords pid name from to = Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name = #{name} ORDER BY timestamp DESC LIMIT 5000 |]
 
 
 -- | The first error hash (@err:…@) carried by any record of this trace within an hour of @at@.
