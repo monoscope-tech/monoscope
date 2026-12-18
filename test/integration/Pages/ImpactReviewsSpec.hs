@@ -3238,13 +3238,21 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readIORef seen `shouldReturn` [([], Right "proof-1")]
     recipes `shouldReturn` (0 :: Int)
     length <$> runQueryEffect tr (Memory.latestPages testPid) `shouldReturn` pages
+    void $ deliver tr $ withKey "number" (AE.Number 8) $ payload "opened" revision "2025-01-01T00:00:00Z"
+    Just other <- find ((== 8) . (.number)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    runQueryEffect tr (Reviews.repositoryProofs other ["checkout.hs"]) `shouldReturn` []
     -- The same proof of a branch in the repository itself gets them and teaches the repository its setup.
     let next = T.replicate 40 "b"
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
     Just sameRun <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
+    runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy testPid routine.conversationId Issues.Observe
     void $ review sameRun $ pullRequestAt base next 1
+    -- Observe can run proofs, but cannot create a wiki guide or mirror a setup.
+    length <$> runQueryEffect tr (Memory.latestPages testPid) `shouldReturn` pages
     map fst <$> readIORef seen `shouldReturn` [[], [("STRIPE_KEY", "sk_test_dummy")]]
     recipes `shouldReturn` (1 :: Int)
+    length <$> runQueryEffect tr (Reviews.repositoryProofs other ["checkout.hs"]) `shouldReturn` 1
 
   -- Three review routine runs sat "running" from 2026-11-24: their worker died mid-review, a push superseded the
   -- review, and the retried job only retired the review, never the routine run.
@@ -3310,6 +3318,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readIORef prompt >>= (`shouldContainAll` ["An earlier review of this pull request, at " <> revision, "node proof.mjs", "The receipt shows Retried once.", "\"evidenceLimitReached\":[\"dashboard queries\"]", carried, "Files changed since then: README.md"])
     -- Only scripts that passed on the head are offered.
     readIORef prompt >>= (`shouldNotSatisfy` T.isInfixOf "broken-proof.mjs")
+    -- proofGuide_isReadBeforePlanning: the repository's guide page exists in the wiki and reaches the agent.
+    guidePage <- dbOne tr "SELECT page_id::text FROM projects.memory_pages WHERE project_id = ? AND path = 'proof-guides/impact-org/checkout'" (Only testPid)
+    readIORef prompt >>= (`shouldContainAll` ["This repository's proof guide is project wiki page " <> guidePage, "Nothing learned yet."])
+    -- repositoryProofs_offerOtherPullRequestsPassingScripts: a pull request touching the same directories starts from
+    -- the scripts that passed there; the pull request's own thread is the prior review's business, and failures never surface.
+    runQueryEffect tr $ Reviews.setChangedPaths old ["src/Pages/Survey/Edit.hs"]
+    void $ deliver tr $ withKey "number" (AE.Number 8) $ payload "opened" revision "2025-01-01T00:02:00Z"
+    Just other <- find ((== 8) . (.number)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    offered <- runQueryEffect tr $ Reviews.repositoryProofs other ["src/Pages/Survey/New.hs"]
+    map (AET.parseMaybe (field @Text "command")) offered `shouldBe` [Just "node proof.mjs"]
+    offered `shouldSatisfy` all (isNothing . AET.parseMaybe (field @AE.Value "setup"))
+    runQueryEffect tr (Reviews.repositoryProofs new ["src/Pages/Survey/New.hs"]) `shouldReturn` []
     -- carriedClaim_citesTheEarlierRecordingAndNamesItsCommit: a claim whose code did not change is not recorded again.
     let draft = AE.object ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "summary" AE..= ("Adds a retry count to the receipt." :: Text), "assessments" AE..= ([AE.object ["dimension" AE..= d, "grade" AE..= Impact.Good, "gaps" AE..= ([] :: [Text])] | d <- universe @Impact.Dimension] :: [AE.Value]), "claims" AE..= ([AE.object ["missingData" AE..= False, "title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt still shows Retried once." :: Text), "proofKeys" AE..= ([carried] :: [Text])]] :: [AE.Value])]
     void $ reviewNew $ interpose @Agent.CodeReview \env -> \case
@@ -4257,7 +4277,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                         write = unlift $ knowledge $ Agent.ProjectMemory $ Memory.Write $ Memory.Edit page 0 $ Memory.Document title body
                         ddl statement = dbExec tr statement ()
                     existing <- runQueryEffect tr $ Memory.latestPages reviewPid
-                    when (null existing)
+                    when (all ((== "proof-guides/impact-org/checkout") . Memory.pagePathText . (.path)) existing)
                       $ bracket_
                         (ddl "ALTER TABLE apis.ai_agent_operations ADD CONSTRAINT reject_wiki_receipt CHECK (proposal #>> '{call,contents,tag}' <> 'WriteWiki' OR outcome->>'tag' <> 'OperationReturned') NOT VALID")
                         (ddl "ALTER TABLE apis.ai_agent_operations DROP CONSTRAINT reject_wiki_receipt")
@@ -4303,7 +4323,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     visibleRuns `shouldSatisfy` (not . null)
     for_ visibleRuns \visible -> do
       visible.status `shouldBe` Issues.RunSucceeded
-      runQueryEffect tr (Memory.latestPages reviewPid) >>= (\pages -> map (.author) pages `shouldBe` [Memory.Run visible.id])
+      runQueryEffect tr (Memory.latestPages reviewPid) >>= (\pages -> map (.author) pages `shouldBe` replicate 2 (Memory.Run visible.id))
       runQueryEffect tr (Issues.listArtifacts reviewPid visible.conversationId Nothing) >>= (`shouldSatisfy` (not . null))
       (_, detail) <- testServant tr $ AIThreads.routineRunGetH reviewPid visible.id Nothing
       -- The run page draws the review's evidence as live widgets, not only prose.
