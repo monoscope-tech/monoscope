@@ -3,6 +3,7 @@ module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, Pre
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAscii)
+import Data.Effectful.AgentWorkspace (CacheAccess (..))
 import Data.Effectful.AgentWorkspace.Guest qualified as Guest
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, peerPreparation, sha256, withVerifiedArtifacts)
 import Data.Effectful.CodeReview.Policy qualified as Policy
@@ -61,14 +62,14 @@ data Origin = GitHub Text | Local FilePath
 
 
 -- Keep the private checkout alive until the child and all of its VMs have exited.
-withCheckout :: ArtifactStore -> Source -> (Prepared -> Map Text ByteString -> IO a) -> IO (Either Text a)
+withCheckout :: ArtifactStore -> Source -> (Prepared -> Map Text ByteString -> CacheAccess -> IO a) -> IO (Either Text a)
 withCheckout store source action = do
   outcome <- tryAny $ case source of
     Repository request -> withSystemTempDirectory "monoscope-agent-checkout" \temporary -> do
       started <- getMonotonicTimeNSec
       prepared <- Timeout.timeout (120 * 1000000) $ prepare temporary request
       traverse
-        (\(directory, baseRevision, headRevision, cacheStatus) -> deliver started directory request.projectId request.repository baseRevision headRevision cacheStatus mempty)
+        (\(directory, baseRevision, headRevision, cacheStatus, access) -> deliver started directory request.projectId request.repository baseRevision headRevision cacheStatus access mempty)
         prepared
     VerifiedCandidate artifacts -> do
       started <- getMonotonicTimeNSec
@@ -76,14 +77,14 @@ withCheckout store source action = do
         let directory = artifactCheckout verifiedArtifacts
             result = artifacts.result
         git directory ["checkout", "--quiet", "--detach", toString $ revisionText result.head] HostGit.Local
-        deliver started directory result.projectId artifacts.repository result.base result.head Verified $ peerPreparation verifiedArtifacts
+        deliver started directory result.projectId artifacts.repository result.base result.head Verified PrivateBuild $ peerPreparation verifiedArtifacts
       either (const invalid) (pure . Just) verified
   case outcome of
     Right (Just result) -> either throwIO (pure . Right) result
     _ -> pure $ Left "Repository checkout could not be prepared"
   where
     elapsed started = max 1 . (`div` 1000000) . (+ 999999) . subtract started <$> getMonotonicTimeNSec
-    deliver started directory project repository baseRevision headRevision status evidence = withSystemTempDirectory "monoscope-agent-metadata" \temporary -> do
+    deliver started directory project repository baseRevision headRevision status access evidence = withSystemTempDirectory "monoscope-agent-metadata" \temporary -> do
       metadata <- canonicalizePath temporary
       let roots = [".agents/skills", ".pi/skills"]
           instructionNames = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
@@ -111,8 +112,8 @@ withCheckout store source action = do
         writeFileBS destination =<< content blob
       instructions <- maybe (pure "") instruction $ asum $ map (`lookup` files) instructionNames
       duration <- elapsed started
-      tryAny $ action (Prepared Nothing Nothing Nothing directory metadata instructions project repository baseRevision headRevision status duration (Policy.policy Policy.Advisory (revisionText baseRevision) (revisionText headRevision) instructions)) evidence
-    prepare :: FilePath -> Fetch -> IO (FilePath, Revision, Revision, CacheStatus)
+      tryAny $ action (Prepared Nothing Nothing Nothing directory metadata instructions project repository baseRevision headRevision status duration (Policy.policy Policy.Advisory (revisionText baseRevision) (revisionText headRevision) instructions)) evidence access
+    prepare :: FilePath -> Fetch -> IO (FilePath, Revision, Revision, CacheStatus, CacheAccess)
     prepare temporary request = do
       baseRevision <- either (const invalid) pure $ mkRevision request.base
       headRevision <- either (const invalid) pure $ mkRevision request.head
@@ -127,16 +128,17 @@ withCheckout store source action = do
         createDirectoryIfMissing True directory
         canonical directory
         Posix.setFileMode directory 0o700
-      status <- withFileLock (mirror <> ".native.lock") Exclusive \_ -> do
+      (status, policy) <- withFileLock (mirror <> ".native.lock") Exclusive \_ -> do
         let cached args = git temporary (["--git-dir", mirror] <> args) access
             populate = do
               cached ["init", "--bare", "--quiet", HostGit.objectFormat request.head]
               available <- tryAny $ traverse_ (\revision -> cached ["cat-file", "-e", toString (revisionText revision) <> "^{commit}"]) [baseRevision, headRevision]
               -- A cache hit is not proof that this request still has source access.
-              cached ["ls-remote", "--quiet", "--", sourcePath, "HEAD"]
+              remote <- gitBytes temporary ["ls-remote", "--quiet", "--", sourcePath, "HEAD"] access
+              let policy = if baseRevision == headRevision && remote == encodeUtf8 (request.base <> "\tHEAD\n") then DefaultBranch else PrivateBuild
               cached $ ["fetch", "--quiet", "--no-tags", "--", sourcePath] <> ["+" <> revision <> ":refs/heads/monoscope/" <> revision | revision <- nubOrd $ map (toString . revisionText) [baseRevision, headRevision]]
               git temporary ["clone", "--quiet", "--no-local", "--no-checkout", "--", mirror, checkout] HostGit.Local
-              pure $ if isRight available then Hit else Miss
+              pure (if isRight available then Hit else Miss, policy)
         populate `catch` \(_ :: ExitCodeException) -> do
           for_ [mirror, checkout] $ \path -> whenM (doesPathExist path) $ removePathForcibly path
           createDirectoryIfMissing True mirror
@@ -144,7 +146,7 @@ withCheckout store source action = do
           populate
       git checkout ["remote", "set-url", "origin", toString request.repository] HostGit.Local
       git checkout ["checkout", "--quiet", "--detach", toString $ revisionText headRevision] HostGit.Local
-      pure (checkout, baseRevision, headRevision, status)
+      pure (checkout, baseRevision, headRevision, status, policy)
     parseOrigin value
       | isAbsolute $ toString value = canonical (toString value) $> Local (toString value)
       | otherwise = case T.stripPrefix "https://github.com/" value >>= T.stripSuffix ".git" of

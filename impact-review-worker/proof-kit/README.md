@@ -69,6 +69,22 @@ codes above. No sessions is `12`.
 
 ## proof-service
 
+Preparation calls `proof-service warm postgres` for detected PostgreSQL projects. It caches
+an empty, initialized cluster so ordinary starts can skip initdb. For repeatable Postgres fixtures, derive a key from the tracked migrations, seed and dependency locks.
+A miss starts an empty database. After seeding, snapshot stops Postgres and stores a clean template.
+Each new boot starts a private copy. Use only synthetic data. External tablespaces and WAL are unsupported.
+
+```bash
+key=$(git ls-tree -r HEAD -- migrations seed.sql package-lock.json | sha256sum | cut -d' ' -f1)
+db=$(proof-service start postgres@16 --template "$key")
+if [ "$(psql "$db" -XAtc "select to_regclass('fixture_ready') is null")" = t ]; then
+  DATABASE_URL="$db" ./migrate
+  psql "$db" -v ON_ERROR_STOP=1 -f seed.sql -c 'create table fixture_ready ()'
+  proof-service snapshot postgres@16 --template "$key" >/dev/null
+  db=$(proof-service start postgres@16 --template "$key")
+fi
+```
+
 ```sh
 DATABASE_URL=$(proof-service start postgres)      # postgres://postgres@127.0.0.1:PORT/postgres
 proof-service start postgres@17

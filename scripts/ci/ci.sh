@@ -1194,8 +1194,8 @@ cmd_deploy_worker() { # [sha]
 }
 
 # The proof guest bakes the toolchains, proof kit and browsers these files define; a stale one fails
-# proofs on missing tools (cargo-nextest in Nov 2026). When they change, the worker rebuilds it from
-# $sha in the background, swaps it in keeping one previous guest, and restarts once idle. Checkpoints
+# proofs on missing tools (cargo-nextest in Nov 2026). Build locally from $sha. The worker runs
+# canaries, keeps one previous guest, then restarts once idle. Checkpoints
 # are keyed by guest build, so the next workspace build after a swap is cold. The cabal files decide
 # the dependency image whose store seeds the guest's; package.yaml, not monoscope.cabal, since the
 # generated file also changes with every new module and migration.
@@ -1205,18 +1205,27 @@ refresh_guest() { # <sha>
   # shellcheck disable=SC2086
   inputs=$(git ls-tree -r "$1" -- $GUEST_INPUTS | sha256 | cut -c1-16)
   [ "$(ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" cat /srv/monoscope/guest.inputs 2>/dev/null)" != "$inputs" ] || return 0
-  deps=$(scripts/ci/release.sh deps-image)
-  git archive --format=tar "$1" -- impact-review-worker \
-    | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'systemctl is-active -q monoscope-guest-rebuild && { cat >/dev/null; exit 0; }; rm -rf /srv/monoscope/guest-src && mkdir -p /srv/monoscope/guest-src && tar -xf - -C /srv/monoscope/guest-src'"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" "$deps" <<'REMOTE'
-set -e
-systemctl is-active -q monoscope-guest-rebuild && { echo "guest rebuild already running"; exit 0; }
+  MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh local-builder || return 1
+  deps=$(scripts/ci/release.sh deps-image) || return 1
+  local stage
+  stage=$(mktemp -d) || return 1
+  (
+    trap 'rm -rf "$stage"' EXIT
+    git archive "$1" -- impact-review-worker | tar xf - -C "$stage" || exit 1
+    cd "$stage/impact-review-worker" || exit 1
+    npm ci --ignore-scripts --no-audit --no-fund || exit 1
+    DOCKER_DEFAULT_PLATFORM=linux/amd64 MONOSCOPE_BUILDER=$BUILDER IMPACT_REVIEW_DEPS_IMAGE=$deps IMPACT_REVIEW_CONTAINER_ENGINE=docker \
+      node build-guest.mjs browser "$stage/assets" || exit 1
+    COPYFILE_DISABLE=1 tar -C "$stage/assets" -cf - . | gzip -1 | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" \
+      "sudo bash -ec 'mkdir -p /srv/monoscope/guest.$inputs && tar -xSzf - -C /srv/monoscope/guest.$inputs'"
+  ) || return 1
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" <<'REMOTE'
+set -eu
+systemctl is-active -q monoscope-guest-rebuild && { echo "guest installation already running"; exit 1; }
 cat > /srv/monoscope/guest-rebuild.sh <<'SCRIPT'
 set -eu
-cd /srv/monoscope/guest-src/impact-review-worker && npm ci --ignore-scripts --no-audit --no-fund
-docker pull -q "$IMPACT_REVIEW_DEPS_IMAGE"
 rm -rf /srv/monoscope/guest.next
-IMPACT_REVIEW_CONTAINER_ENGINE=docker nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
+mv "/srv/monoscope/guest.$INPUTS" /srv/monoscope/guest.next
 chown -R root:root /srv/monoscope/guest.next && chmod 755 /srv/monoscope/guest.next && chmod 644 /srv/monoscope/guest.next/*
 # A new guest replaces the running one only after the canaries prove it with the running worker.
 mkdir -p /var/lib/monoscope
@@ -1230,8 +1239,8 @@ echo "$INPUTS" > /srv/monoscope/guest.inputs
 for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done
 systemctl restart monoscope-impact-worker
 SCRIPT
-systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" --setenv=IMPACT_REVIEW_DEPS_IMAGE="$2" bash /srv/monoscope/guest-rebuild.sh
-echo "guest rebuild started (journalctl -u monoscope-guest-rebuild)"
+systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" bash /srv/monoscope/guest-rebuild.sh
+echo "guest installation started (journalctl -u monoscope-guest-rebuild)"
 REMOTE
 }
 

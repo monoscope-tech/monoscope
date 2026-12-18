@@ -700,7 +700,8 @@ test('cold Cabal cache preserves prebuilt dependencies and subsequent additions'
   const mounts = [...dockerfile.matchAll(/--mount=type=cache[^\s]*target=\/root\/\.cabal\/store[^\s]*/g)].map(([mount]) => `${mount},id=monoscope-seed-${root.split('/').at(-1)}`);
   assert.equal(mounts.length, 2);
   copyFileSync(new URL('../../.dockerignore', import.meta.url), join(repo, '.dockerignore'));
-  writeFileSync(join(repo, 'cabal.project'), 'packages: .');
+  // BuildKit can reuse the RUN layer across distinct cache mount IDs. Force both assertions to execute.
+  writeFileSync(join(repo, 'cabal.project'), `packages: .\n-- ${root.split('/').at(-1)}`);
   writeFileSync(join(repo, 'cabal.project.local'), 'unreviewed build flags');
   const fixture = `FROM debian:12-slim AS dependencies
 RUN mkdir -p /root/.cabal/store && printf 'prebuilt' > /root/.cabal/store/dependency

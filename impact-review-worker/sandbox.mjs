@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // SDK bridge only. Haskell selects commands, paths, resources and cache publication;
 // image resolution preserves builds used by pending creation and retained checkpoints.
+import { cloneDisk, publishDisk } from './cache-disk.mjs';
 import { jsonLines } from './jsonl.mjs';
 import { documentCache } from './egress.mjs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, copyFileSync, openSync, readSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, openSync, readSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { open } from 'node:fs/promises';
 import { DEFAULT_GUEST_TMPFS, RealFSProvider, ReadonlyProvider, VM, VmCheckpoint, createHttpHooks, importImageFromDirectory, resolveImageSelector } from '@earendil-works/gondolin';
 // Guests run pull request code, so they reach only package registries and GitHub, only to read: GET
@@ -64,7 +65,17 @@ function backing(path, image, parent) {
   return { data, relocated: true };
 }
 
-let vm, delta, temporary, resolved;
+let vm, delta, temporary, resolved, cache, clean, preparing;
+delete process.env.PROOF_CACHE_DISK;
+async function attach(base) {
+  if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
+  try {
+    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'));
+    process.env.PROOF_CACHE_DISK = cache.path.replaceAll(',', ',,');
+  } catch (error) {
+    console.error('cache disk unavailable', error.code);
+  }
+}
 function scratch() {
   temporary ??= mkdtempSync(join(tmpdir(), 'proof-disk-'));
   return join(temporary, 'resume.qcow2');
@@ -86,6 +97,14 @@ try {
           resolved = { dir: image.assetDir, buildId: image.buildId };
           result = { assetDir: image.assetDir, buildId: image.buildId }; break;
         }
+        case 'AttachCache':
+          if (vm) throw new Error('Already running');
+          preparing = true;
+          await attach(contents);
+          break;
+        case 'PublishCache':
+          result = !!clean && await publishDisk(cache).catch(() => false);
+          break;
         case 'BuildHead':
         case 'ResumeHead':
         case 'Resume':
@@ -101,8 +120,16 @@ try {
           else {
             const dir = config.imagePath, { buildId } = JSON.parse(readFileSync(join(dir, 'manifest.json')));
             const { data, thin, relocated } = backing(snapshot, { dir, buildId }, tag === 'ResumeHead' && contents[2]);
+            const diskBase = join(dirname(snapshot), 'cache.ext4');
+            if (existsSync(diskBase)) await attach(diskBase);
+            if (tag !== 'BuildHead') result = 0;
             if (relocated) {
-              copyFileSync(snapshot, scratch(), constants.COPYFILE_FICLONE);
+              try { copyFileSync(snapshot, scratch(), constants.COPYFILE_FICLONE_FORCE); }
+              catch (error) {
+                if (!['EXDEV', 'ENOSYS', 'ENOTSUP', 'EINVAL'].includes(error.code)) throw error;
+                copyFileSync(snapshot, scratch());
+                if (tag !== 'BuildHead') result = statSync(snapshot).size;
+              }
               chmodSync(scratch(), 0o600);
               vm = await VmCheckpoint.load(scratch()).resume(options);
             } else if (thin || tag === 'BuildHead') {
@@ -154,12 +181,23 @@ try {
         }
         case 'InspectCheckpoint': result = backing(contents, resolved).data; break;
         case 'Checkpoint':
-          if (!delta) result = (await vm.checkpoint(contents)).toJSON();
-          else {
+          if (cache && preparing) {
+            clean = (await vm.exec(['/bin/sh', '-c', 'mountpoint -q /cache && test -f /run/proof-cache/clean && fstrim /cache && sync'])).exitCode === 0;
+          }
+          if (!delta) {
+            result = (await vm.checkpoint(contents)).toJSON();
+            if (cache) {
+              result.cacheBytes = statSync(cache.path).blocks * 512;
+              result.cacheHit = cache.inode !== undefined;
+            }
+          } else {
             if (contents !== delta.disk || (await vm.exec(['/bin/sh', '-c', 'sync && sync'])).exitCode !== 0) throw new Error('Cannot flush head');
             await vm.close();
             result = { ...delta.data, createdAt: new Date().toISOString(), name: 'head', diskFile: basename(contents) };
             VmCheckpoint.writeTrailer(contents, result);
+          }
+          if (cache && !preparing && !await publishDisk({ path: cache.path, base: join(dirname(contents), 'cache.ext4') })) {
+            throw new Error('Checkpoint cache already exists');
           }
           break;
         case 'Close': await vm?.close(); break;

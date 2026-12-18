@@ -7,8 +7,20 @@
 # skipped: that base just starts cold.
 set -u
 export CARGO_HOME=$HOME/.cargo COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-try() { echo "== $*"; "$@" || echo "!! $1 failed; work at this base starts cold"; }
+try() {
+  echo "== $*"
+  "$@" || { echo "!! $1 failed; work at this base starts cold"; if [ -d /run/proof-cache ]; then touch /run/proof-cache/failed; fi; }
+}
 has() { command -v "$1" >/dev/null; }
+
+# Keep plain cabal/cargo commands on the same build directory across boots.
+if [ -d /run/proof-cache ]; then
+  for output in dist-newstyle target; do
+    if [ ! -e "$output" ] && [ ! -L "$output" ] && git -c safe.directory='*' check-ignore -q "$output"; then
+      ln -s "/run/proof-build/$output" "$output"
+    fi
+  done
+fi
 
 # Toolchain versions the repository pins; later steps run on them.
 for pin in .tool-versions mise.toml .mise.toml .config/mise.toml .nvmrc .node-version .python-version .ruby-version .go-version .java-version; do
@@ -78,7 +90,9 @@ manifests=$(find . -maxdepth 3 \( -name node_modules -o -name vendor -o -name .v
   -o -name pyproject.toml -o -name Cargo.toml -o -name go.mod -o -name Gemfile \) -print)
 if [ -n "$manifests" ] && has proof-service; then
   for service in 'postgres:postgres|libpq|psycopg|hasql' 'mysql:mysql' 'redis:redis' 'mongodb:mongo' 'minio:minio'; do
-    printf '%s\n' "$manifests" | tr '\n' '\0' | xargs -0 grep -qiE "${service#*:}" 2>/dev/null && try proof-service bin "${service%%:*}"
+    action=bin
+    if [ "${service%%:*}" = postgres ] && [ -f /opt/proof-kit/seed.sh ]; then action=warm; fi
+    printf '%s\n' "$manifests" | tr '\n' '\0' | xargs -0 grep -qiE "${service#*:}" 2>/dev/null && try proof-service "$action" "${service%%:*}"
   done
 fi
 
@@ -88,4 +102,5 @@ while IFS= read -r dir; do
 done < <(find . -maxdepth 3 \( -name vendor -o -name node_modules -o -name .venv -o -name target -o -name .git \) -prune -o \
   \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name Gemfile \) \
   -exec dirname {} \; | sort -u | grep -v '^\.$')
+if [ -d /run/proof-cache ] && [ ! -e /run/proof-cache/failed ]; then touch /run/proof-cache/clean; fi
 exit 0

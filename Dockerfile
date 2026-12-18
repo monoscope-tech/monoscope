@@ -152,7 +152,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /opt/monoscope/impact-review-worker
 COPY impact-review-worker/package.json impact-review-worker/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY impact-review-worker/pi-host.mjs impact-review-worker/jsonl.mjs impact-review-worker/review.mjs impact-review-worker/workspace.mjs impact-review-worker/sandbox.mjs impact-review-worker/egress.mjs impact-review-worker/prepare.sh ./
+COPY impact-review-worker/pi-host.mjs impact-review-worker/jsonl.mjs impact-review-worker/review.mjs impact-review-worker/workspace.mjs impact-review-worker/sandbox.mjs impact-review-worker/cache-disk.mjs impact-review-worker/egress.mjs impact-review-worker/prepare.sh ./
 COPY impact-review-worker/skills ./skills
 COPY impact-review-worker/canaries ./canaries
 RUN node --input-type=module -e "await import('./review.mjs'); await import('./pi-host.mjs')" && \
@@ -264,17 +264,17 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
 USER 0
 COPY --from=agg /agg /usr/local/bin/agg
+COPY --chmod=755 impact-review-worker/qemu-seccomp.sh /usr/local/libexec/qemu-seccomp/wrapper
 RUN case "$(dpkg --print-architecture)" in \
       amd64) qemu='qemu-system-x86' ;; \
       arm64) qemu='qemu-system-arm' ;; \
       *) exit 1 ;; \
     esac && \
     apt-get update && apt-get install -y --no-install-recommends \
-      "$qemu" qemu-utils git ffmpeg graphviz libstdc++6 && \
+      "$qemu" qemu-utils e2fsprogs zstd git ffmpeg graphviz libstdc++6 && \
     rm -rf /var/lib/apt/lists/* && \
     qemu="qemu-system-$(uname -m)" && mkdir -p /usr/local/libexec/qemu-seccomp && \
-    printf '#!/bin/sh\nexec /usr/bin/%s -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny "$@"\n' "$qemu" > "/usr/local/libexec/qemu-seccomp/$qemu" && \
-    chmod 0755 "/usr/local/libexec/qemu-seccomp/$qemu" && \
+    ln -s wrapper "/usr/local/libexec/qemu-seccomp/$qemu" && \
     mkdir -p /var/lib/monoscope/cache /var/lib/monoscope/usage && \
     chown -R monoscope:monoscope /var/lib/monoscope && \
     chmod 0700 /var/lib/monoscope /var/lib/monoscope/cache /var/lib/monoscope/usage
@@ -285,7 +285,8 @@ COPY --from=impact-sdk --chmod=755 /usr/local/bin/node /usr/local/bin/gh /usr/lo
 COPY --from=impact-sdk /opt/monoscope/impact-review-worker ./impact-review-worker
 # Gondolin runs QEMU by its bare name, so the wrapper first on PATH confines every guest's QEMU with seccomp:
 # guests run pull request code, and QEMU needs no forks, privilege changes or obsolete syscalls (its devices are sockets).
-ENV IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
+ENV PROOF_CACHE_DRIVES=1 \
+    IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
     IMPACT_REVIEW_NATIVE_CLI=/usr/local/bin/monoscope \
     IMPACT_REVIEW_CACHE_DIR=/var/lib/monoscope/cache \
     IMPACT_REVIEW_PREPARE_SCRIPT=/opt/monoscope/impact-review-worker/prepare.sh \
