@@ -612,14 +612,15 @@ spec = describe "Monitoring" do
 
     -- cronEvaluation_busyProject_seesTheNewestCheckin: check-ins were read oldest-first under a 5000-row cap,
     -- so once a project emitted more than that in a day (past3's error-decay) the newest run was cut off and
-    -- "Daily job scheduling" alerted missed every night from 2026-12-07 until ~07:40.
+    -- "Daily job scheduling" alerted missed every night from 2026-12-07 until ~07:40. Noise on both sides of
+    -- the run: neither oldest- nor newest-first alone survives it, only filtering to the monitor's slug.
     it "cron monitors see the newest check-in on a project with more than 5000 a day" \tr -> do
       pid <- createTestProject tr "busy-cron"
       apiKey <- createTestAPIKey tr pid "cron-key"
       void $ call tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "daily-job" "Daily job" 86400 3600))
-      checkinAt <- (\t -> t{utctDayTime = fromIntegral @Int (floor $ utctDayTime t)}) <$> getCurrentTime
-      ids <- replicateM 5001 UUIDV4.nextRandom
-      let noiseAt n = addUTCTime (fromIntegral n / 2 - 3600) checkinAt
+      checkinAt <- (\t -> t{utctDayTime = fromIntegral @Int (floor $ utctDayTime t) - 120}) <$> getCurrentTime
+      ids <- replicateM 10002 UUIDV4.nextRandom
+      let noiseAt n = addUTCTime (if n <= 5001 then fromIntegral n / 2 - 3600 else fromIntegral (n - 5001) / 100) checkinAt
           noise = [(i, pid, noiseAt n, noiseAt n, noiseAt n, "cron.checkin" :: Text, "{\"monitor\":{\"slug\":\"error-decay\"}}" :: Text, PGArray ([] :: [Text])) | (n, i) <- zip [1 :: Int ..] ids]
       withResource tr.trATCtx.timefusionPgPool \conn ->
         void $ PGS.executeMany conn [sql|INSERT INTO otel_logs_and_spans (id, project_id, timestamp, start_time, date, name, attributes, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)|] noise

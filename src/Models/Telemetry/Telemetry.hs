@@ -966,10 +966,16 @@ selectClickSpans pid from to =
   Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name IN ('click', 'dead_click') AND attributes___session___id IS NOT NULL ORDER BY timestamp LIMIT 20000 |]
 
 
--- | The newest 5000 spans or logs with this name in @[from, to)@: cron check-ins (@cron.checkin@), user
--- feedback (@user.feedback@). Newest, because a busy project's oldest 5000 check-ins of a day hid its latest run.
-selectNamedRecords :: DB es => Projects.ProjectId -> Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
-selectNamedRecords pid name from to = Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name = #{name} ORDER BY timestamp DESC LIMIT 5000 |]
+-- | The newest 5000 spans or logs with this name in @[from, to)@, optionally one cron monitor's (@monitor.slug@):
+-- cron check-ins, user feedback. Filtered here, not after the cap: a busy project's other check-ins hid its
+-- daily job's run (2026-12-07..18).
+selectNamedRecords :: DB es => Projects.ProjectId -> Text -> Maybe Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
+selectNamedRecords pid name slug from to =
+  Hasql.interp
+    $ selectOtelSpans pid.toText from to
+    $ [HI.sql| AND name = #{name} |]
+    <> foldMap (\s -> [HI.sql| AND attributes->'monitor'->>'slug' = #{s} |]) slug
+    <> [HI.sql| ORDER BY timestamp DESC LIMIT 5000 |]
 
 
 -- | The first error hash (@err:…@) carried by any record of this trace within an hour of @at@.
