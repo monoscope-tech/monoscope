@@ -71,6 +71,17 @@ warm_service() {
   [ -f Gemfile ] && has bundle && try bundle install
 }
 
+# The services the repository's manifests name, installed into the checkpoint now so every proof's
+# `proof-service start` starts them instead of downloading them again on each side.
+manifests=$(find . -maxdepth 3 \( -name node_modules -o -name vendor -o -name .venv -o -name target -o -name .git \) -prune -o -type f \
+  \( -name 'docker-compose*.y*ml' -o -name 'compose*.y*ml' -o -name '.env*' -o -name '*.cabal' -o -name package.json -o -name 'requirements*.txt' \
+  -o -name pyproject.toml -o -name Cargo.toml -o -name go.mod -o -name Gemfile \) -print)
+if [ -n "$manifests" ] && has proof-service; then
+  for service in 'postgres:postgres|libpq|psycopg|hasql' 'mysql:mysql' 'redis:redis' 'mongodb:mongo' 'minio:minio'; do
+    printf '%s\n' "$manifests" | tr '\n' '\0' | xargs -0 grep -qiE "${service#*:}" 2>/dev/null && try proof-service bin "${service%%:*}"
+  done
+fi
+
 warm_service .
 while IFS= read -r dir; do
   (cd "$dir" && warm_service "$dir")

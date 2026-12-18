@@ -427,10 +427,14 @@ test('prepare warms nested services with their own lockfiles and skips vendored 
     await mkdir(join(root, service), { recursive: true });
     for (const file of files) await writeFile(join(root, service, file), '{}');
   }
+  // A service the manifests name is installed into the checkpoint; one they do not is not.
+  await writeFile(join(root, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:16\n');
+  await writeFile(join(root, 'proof-service'), '#!/bin/sh\necho "$@" >> "$HOME/installed"\n', { mode: 0o755 });
   await exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {
     cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
   });
   assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').sort(), [
     'api sync --locked --all-extras', 'client test --no-run --locked', "jobs test -run ^$ ./...", 'web ci --prefer-offline --no-audit --no-fund',
   ]);
+  assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'bin postgres\n');
 });

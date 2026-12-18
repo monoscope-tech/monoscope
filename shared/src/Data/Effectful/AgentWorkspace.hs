@@ -49,9 +49,10 @@ import System.Posix.Process (getParentProcessID)
 import System.Posix.Signals qualified as Signal
 import System.Posix.Unistd (SystemID (..), fileSynchronise, getSystemID)
 import System.Process.Typed (ExitCode (..), byteStringInput, createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout_, setCreateGroup, setEnv, setStderr, setStdin, setStdout, startProcess, stopProcess, waitExitCode, withProcessTerm)
-import UnliftIO.Async (withAsync)
+import UnliftIO.Async (forConcurrently_, withAsync)
 import UnliftIO.Concurrent (myThreadId, threadDelay)
 import UnliftIO.Exception (bracket, bracketOnError, catchAny, evaluate, handleAny, onException, throwIO, throwTo, tryAny)
+import UnliftIO.MVar (withMVar)
 import UnliftIO.Timeout qualified as Timeout
 import "cryptonite" Crypto.Hash (Context, Digest, SHA256, hash, hashFinalize, hashInit, hashUpdate, hashlazy)
 
@@ -1283,18 +1284,26 @@ verifyArtifactRegression options request = do
     traverse_ sync $ [directory </> "script.sh"] <> [directory </> "test.patch" | isJust artifact.testPatch]
     executions <- newIORef []
     receipts <- newIORef []
-    let persist reportState = readIORef executions >>= \results -> publish (directory </> "report.json") template{status = reportState, results}
+    reporting <- newMVar ()
+    slots <- hostSlots
+    let persist reportState = withMVar reporting \_ -> readIORef executions >>= \results -> publish (directory </> "report.json") template{status = reportState, results}
         currentKey = \case Pending key -> key; Measured key _ -> key
         update key measured = do
-          modifyIORef' executions $ map \execution -> if (currentKey execution).id == key.id then Measured key measured else execution
+          atomicModifyIORef'_ executions $ map \execution -> if (currentKey execution).id == key.id then Measured key measured else execution
           persist Running
+        -- Without a frozen test patch (whose head hash must match the base's) the sides share nothing, so a proof runs
+        -- both at once on two verifier slots taken together, halving its wall clock; a 'Large' shape or a host with
+        -- too few verifier slots runs them in turn.
+        paired = isNothing artifact.testPatch && length revisions == 2 && options.shape == Standard && slots.verifiers >= 2
+        pool = bool (VerifierPool options.shape) Held paired
+        eachSide prove = if paired then withSlot VerifierPair (forConcurrently_ revisions prove) else for_ revisions prove
     persist Running
     flip onException (persist Incomplete) do
-      for_ revisions \(side, revision) -> do
+      eachSide \(side, revision) -> do
         released <- all ((/= CleanupFailed) . (.status)) <$> readIORef receipts
         when released do
           key <- (\identifier -> ExecutionKey (Identifier identifier) side revision) <$> UUID4.nextRandom
-          modifyIORef' executions (<> [Pending key])
+          atomicModifyIORef'_ executions (<> [Pending key])
           persist Running
           started <- getMonotonicTimeNSec
           observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing
@@ -1314,7 +1323,7 @@ verifyArtifactRegression options request = do
           privateWrite logPath ""
           -- A side's setup can build the head before it runs; a change to a widely imported Haskell module
           -- rebuilds much of the project even from a warm workspace.
-          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
+          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox pool options.bridge \rpc -> do
             image <- resolvePinned rpc options.image $ Just request.imageBuildId
             ensure $ image.buildId == request.imageBuildId
             let Resources{cpus, memoryMiB} = shapeResources options.shape
@@ -1411,9 +1420,9 @@ verifyArtifactRegression options request = do
           let kind = case artifact.testPatch of Nothing -> Just $ ScriptCheck template.regressionSha256; Just _ -> case measured.testPatchDisposition of Just Injected -> Just $ InjectedTest template.regressionSha256; Just Retained -> Just $ RetainedTest template.regressionSha256; Nothing -> Nothing
               receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256
           publish (takeDirectory root </> identifierText receipt.id <> ".json") $ AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
-          modifyIORef' receipts (<> [receipt])
-      results <- readIORef executions
-      saved <- readIORef receipts
+          atomicModifyIORef'_ receipts (<> [receipt])
+      results <- sortOn (\execution -> (currentKey execution).side /= Base) <$> readIORef executions
+      saved <- sortOn ((/= Base) . (.side)) <$> readIORef receipts
       let report = template{status = if length results == length revisions then Completed else Incomplete, results}
       publish (directory </> "report.json") report
       when (any (\receipt -> receipt.status `elem` [Passed, Failed]) saved) $ readCount counter >>= publish counter . max (count + 1)
@@ -1950,8 +1959,9 @@ buildSeconds = 3600
 -- start while their parent agent VM holds its slot, so they have their own pools and agents can
 -- never starve them; long workspace builds get one slot of their own so they cannot starve proofs.
 -- Image lookups start no VM.
--- | A 'Large' check holds two verifier slots, so slot counts keep bounding host memory.
-data Pool = AgentPool Seat | VerifierPool VmShape | PreparePool | NoVm
+-- | A 'Large' check holds two verifier slots, so slot counts keep bounding host memory; 'VerifierPair' holds the two a
+-- proof's concurrent sides use, which then start their VMs 'Held'.
+data Pool = AgentPool Seat | VerifierPool VmShape | VerifierPair | Held | PreparePool | NoVm
   deriving stock (Eq, Show)
 
 
@@ -1997,10 +2007,11 @@ withSlot pool action = do
           | otherwise -> traverse_ unlockFile locks >> threadDelay 1000000 >> acquire weight patience candidates (waited + 1)
       held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (paths name count) (0 :: Int)) (traverse_ unlockFile) (const action)
   case pool of
-    NoVm -> action
+    (NoVm; Held) -> action
     AgentPool Parent -> held "agent" slots.agents 45 1
     AgentPool Child -> held "child" slots.agents 45 1
     VerifierPool shape -> held "verifier" slots.verifiers 300 $ case shape of Standard -> 1; Large -> 2
+    VerifierPair -> held "verifier" slots.verifiers 300 2
     PreparePool -> held "prepare" slots.builds buildSeconds 1
 
 
