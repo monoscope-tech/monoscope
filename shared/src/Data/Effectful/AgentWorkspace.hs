@@ -1998,13 +1998,14 @@ prepareHead options script image leased revision directory
       PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
 
--- | The guest a pinned run needs: the configured one, or the previous build a guest rebuild keeps
--- beside it as @<guest>.prev@, so a run pinned before the swap still finishes on its own image.
+-- | Retained fixes can outlive both the configured guest and its previous build.
 resolvePinned :: RPC -> Text -> Maybe ImageId -> IO Image
 resolvePinned rpc path expected = do
   image <- rpc @Image $ Resolve path
   case expected of
-    Just build | image.buildId /= build -> either (const image) (\kept -> bool image kept (kept.buildId == build)) <$> tryAny (rpc @Image $ Resolve $ path <> ".prev")
+    Just build@(ImageId pinned) | image.buildId /= build -> do
+      let matching selector = mfilter ((== build) . (.buildId)) . rightToMaybe <$> tryAny (rpc @Image $ Resolve selector)
+      matching (UUID.toText pinned) >>= maybe (fromMaybe image <$> matching (path <> ".prev")) pure
     (Nothing; Just _) -> pure image
 
 

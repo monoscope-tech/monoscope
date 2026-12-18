@@ -5224,6 +5224,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     resolve Nothing `shouldReturn` Workspace.ImageId rebuilt
     resolve (Just $ Workspace.ImageId pinned) `shouldReturn` Workspace.ImageId pinned
     resolve (Just $ Workspace.ImageId $ UUID.fromWords 96 0x4000 0x80000000 78) `shouldReturn` Workspace.ImageId rebuilt
+    -- After another upgrade only the imported copy remains (Monoscope #1355).
+    removeFile (current <> ".prev")
+    resolve (Just $ Workspace.ImageId pinned) `shouldReturn` Workspace.ImageId pinned
     -- A revision must warm the guest the retained fix will actually lease.
     store <- storeIn directory
     let repository = directory </> "repository"
