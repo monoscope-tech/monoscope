@@ -1,14 +1,11 @@
-### <img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"> Reuses the idempotency key on every retry
+### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"></picture> Reuses the idempotency key on every retry
 
 The second retry sent a new key, so the provider saw two charges.
 
-<sub>Merge-base · exit 1</sub>
-
-<img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png?sig=s" alt="Capture retried twice" width="952">
-
-<sub>This PR <code>aaaaaaaa</code></sub>
-
-<img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="952">
+<table>
+<tr><th width="50%">Merge-base · exit 1</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
+<tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png?sig=s" alt="Capture retried twice" width="100%"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="100%"></td></tr>
+</table>
 
 <details><summary>▶ Play clip</summary>
 
@@ -20,14 +17,22 @@ The second retry sent a new key, so the provider saw two charges.
 
 **Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 not verified
 
-- <img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"> Gives up after three timeouts
-- <img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"> Charges a live card
-- <img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"> Retries on a 500 from the provider
-- <img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"> Shows the retry count in the receipt
+- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"></picture> Gives up after three timeouts
+- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/blocked-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"></picture> Charges a live card
+- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/skipped-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"></picture> Retries on a 500 from the provider
+- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/unverified-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"></picture> Shows the retry count in the receipt
 
-<details><summary><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"> Retries a timed-out capture once</summary>
+<details><summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"></picture> Retries a timed-out capture once</summary>
 
 The capture command now retries after the first timeout and succeeds.
+
+<sub>Before · Merge-base · Recording</sub>
+
+<a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.gif?sig=s" alt="Recording" width="100%"></a>
+
+[Watch full video](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.mp4?sig=s) · [0:00 Open the receipt](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.mp4?sig=s#t=0) · [0:06 Retry the charge](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.mp4?sig=s#t=6.4) · [0:14 Read the retry count](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base.mp4?sig=s#t=14.2)
+
+<sub>After · This PR <code>aaaaaaaa</code> · Recording</sub>
 
 <a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.gif?sig=s" alt="Recording" width="100%"></a>
 
@@ -35,7 +40,7 @@ The capture command now retries after the first timeout and succeeds.
 
 <table>
 <tr><th width="50%">Merge-base</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
-<tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base-1.png?sig=s" alt="Receipt card" width="360"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-1.png?sig=s" alt="Receipt card" width="360"></td></tr>
+<tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-base-1.png?sig=s" alt="Receipt card" width="100%"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-1.png?sig=s" alt="Receipt card" width="100%"></td></tr>
 </table>
 
 <sub>This PR <code>aaaaaaaa</code></sub>
