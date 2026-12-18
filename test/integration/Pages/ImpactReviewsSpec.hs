@@ -52,6 +52,7 @@ import Effectful (Eff, IOE, runEff, (:>))
 import Effectful.Dispatch.Dynamic (impose, interpose, interpret, localSeqUnliftIO, passthrough)
 import Effectful.Error.Static (catchError)
 import Effectful.Reader.Static qualified as Reader
+import GHC.Clock (getMonotonicTime)
 import Lucid (renderText, toHtml)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
@@ -1867,6 +1868,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
         statuses rows = traverse (parse $ field "status") rows :: IO [Text]
     (report, rows, receipts) <- run 3 "bash regression.sh" testPatch
     statuses rows `shouldReturn` ["failed", "passed"]
+    -- proofSides_runConcurrently: without a frozen test patch the base and head VMs run at once, on two verifier slots.
+    started <- getMonotonicTime
+    (_, proofRows, proofReceipts) <- runWith 20 (AE.object ["script" AE..= ("sleep 5; echo proved" :: Text), "failureMessage" AE..= ("never" :: Text)]) Nothing
+    elapsed <- subtract started <$> getMonotonicTime
+    statuses proofRows `shouldReturn` ["passed", "passed"]
+    map (.side) proofReceipts `shouldBe` [Agent.Base, Agent.Head]
+    elapsed * 1000 `shouldSatisfy` (< 0.85 * sum (map (fromIntegral . (.durationMs)) proofReceipts))
     (_, mutatedDirectory, _) <- run 10 "mkdir -p vendor/nested; printf changed > vendor/nested/source; ln -s nested/source vendor/link; exit 0" testPatch
     statuses mutatedDirectory `shouldReturn` ["invalidated", "invalidated"]
     parse (field "testPatchSha256") report `shouldReturn` sha256 testPatch
