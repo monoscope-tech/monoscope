@@ -208,7 +208,7 @@ try {
     } catch {
       if (controller.signal.aborted) break;
       process.stdout.write(JSON.stringify({ Left: 'Sandbox operation failed' }) + '\n');
-      break;
+      if (tag !== 'Resolve' || vm) break;
     }
   }
 } finally {

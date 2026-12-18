@@ -1593,6 +1593,9 @@ lookupWorkspace options operation request = do
         load = loadWorkspace identity image directory (rpc . InspectCheckpoint)
         locked :: IO a -> IO a
         locked = withProjectLock root request.projectId
+        -- Serialize a repository's builds before taking a host slot. A waiter rechecks the published base
+        -- and different bases can reuse the same warm build without racing its partial checkpoint.
+        preparing = withWorkspaceLock root request.projectId (takeFileName (cacheDisk root identity) <> ".prepare.lock")
         latestPointer = parent </> ("latest-" <> toString (lineage identity) <> ".json")
         -- The lineage's one unfinished build, until a build of it finishes; it is not any base's workspace.
         partial = parent </> ("partial-" <> toString (lineage identity))
@@ -1660,7 +1663,7 @@ lookupWorkspace options operation request = do
       Restore -> locked load >>= maybe (restoreFrom identity request.expectedCheckpoint =<< remoteFile) (pure . Just)
       -- The build runs outside the project lock, so this tenant's other reviews keep looking up and
       -- leasing while it compiles; only publication is locked, and a build that lost the race is discarded.
-      Prepare access checkout seconds -> do
+      Prepare access checkout seconds -> preparing do
         ensure $ isAbsolute checkout
         cleanCheckout <- canonicalizePath checkout
         saved <- locked load
@@ -1933,7 +1936,11 @@ identityKey = sha . toStrict . Encoding.encodingToLazyByteString . AE.genericToE
 
 
 withProjectLock :: FilePath -> ProjectId -> IO a -> IO a
-withProjectLock root projectId action = do
+withProjectLock root projectId = withWorkspaceLock root projectId ".native.lock"
+
+
+withWorkspaceLock :: FilePath -> ProjectId -> FilePath -> IO a -> IO a
+withWorkspaceLock root projectId name action = do
   createDirectoryIfMissing True root
   canonical root
   let project = root </> projectText projectId
@@ -1943,7 +1950,7 @@ withProjectLock root projectId action = do
     canonical path
     Posix.setFileMode path 0o700
     sync path
-  withFileLock (workspaces </> ".native.lock") Exclusive $ const action
+  withFileLock (workspaces </> name) Exclusive $ const action
 
 
 readRemote :: FilePath -> IO Remote
@@ -1991,13 +1998,14 @@ prepareHead options script image leased revision directory
       PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
 
--- | The guest a pinned run needs: the configured one, or the previous build a guest rebuild keeps
--- beside it as @<guest>.prev@, so a run pinned before the swap still finishes on its own image.
+-- | Retained fixes can outlive both the configured guest and its previous build.
 resolvePinned :: RPC -> Text -> Maybe ImageId -> IO Image
 resolvePinned rpc path expected = do
   image <- rpc @Image $ Resolve path
   case expected of
-    Just build | image.buildId /= build -> either (const image) (\kept -> bool image kept (kept.buildId == build)) <$> tryAny (rpc @Image $ Resolve $ path <> ".prev")
+    Just build@(ImageId pinned) | image.buildId /= build -> do
+      let matching selector = mfilter ((== build) . (.buildId)) . rightToMaybe <$> tryAny (rpc @Image $ Resolve selector)
+      matching (UUID.toText pinned) >>= maybe (fromMaybe image <$> matching (path <> ".prev")) pure
     (Nothing; Just _) -> pure image
 
 

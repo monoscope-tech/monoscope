@@ -491,7 +491,7 @@ evidenceWindow begin end = And (Cmp GTEq timestamp (TimestampLit $ toText $ iso8
 
 
 -- | A comment delivery carries no PR head, so read it with the installation token
--- before recording the ask; the 👀 reaction tells the asker it was queued.
+-- before recording the ask.
 requestReview :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
 requestReview request = runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
@@ -503,7 +503,9 @@ requestReview request = runErrorNoCallStack @Text do
   let reply message = whenLeftM_ (Git.publishPullRequestComment conn ref request.number Nothing message) $ Log.logAttention "Could not reply to a pull request" . (request.owner,request.repo,request.number,)
       acknowledge reaction message = case request.target of
         Git.SubmittedReview rid -> reply $ "[Review](#pullrequestreview-" <> show rid <> ") " <> message
-        Git.Comment thread cid -> whenLeftM_ (Git.reactToComment conn ref thread cid reaction) $ const $ reply message
+        Git.Comment thread cid -> do
+          reacted <- Git.reactToComment conn ref thread cid reaction
+          when (isLeft reacted || request.ask.command `elem` [Reviews.Review, Reviews.Prove, Reviews.Setup]) $ reply message
       -- No new run: the latest finished review's comment is redrawn with or without the dismissal.
       dismissal who =
         Reviews.setDismissal request who >>= \case
@@ -530,7 +532,14 @@ requestReview request = runErrorNoCallStack @Text do
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
         if Reviews.answered reception
-          then acknowledge "eyes" "Request queued for this pull request."
+          then
+            acknowledge "eyes"
+              $ "Request queued for `"
+              <> T.take 8 pr.head.revision
+              <> "`. "
+              <> if request.ask.command == Reviews.Setup
+                then "I’ll check the repository setup."
+                else "I’ll post progress here once the workspace is ready. A first build can take several minutes."
           else reply $ case reception of
             Reviews.Unmapped -> "I couldn’t queue this request. Connect this repository to a service in Monoscope first."
             _ -> "I couldn’t queue this request. Check that the pull request is open and this repository is connected to Monoscope."
@@ -658,7 +667,7 @@ setupInput path =
 
 
 prepareRevision :: Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> (Git.GitConn -> Eff (Error Text ': ATBackgroundEffects) Text) -> ATBackgroundCtx ()
-prepareRevision job repository@(pid, owner, repo) revisionOf = prepareWorkspace "Review" job repository do
+prepareRevision job repository@(pid, owner, repo) revisionOf = prepareWorkspace "Review" Nothing job repository do
   (_, _, _, conn) <- either throwError pure =<< reviewConnection repository
   revision <- revisionOf conn
   pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> owner <> "/" <> repo <> ".git", base = revision, head = revision, gitToken = conn.token.reveal}
@@ -672,7 +681,7 @@ runRepository run = (run.projectId, run.owner, run.repo)
 -- fix's hour goes to the fix and not to a cold build of the customer's stack.
 prepareFixWorkspace :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 prepareFixWorkspace pid fid =
-  Fixes.getRun pid fid >>= \loaded -> for_ (fromRight Nothing loaded) \run -> prepareWorkspace "Fix" (Jobs.PrepareFixWorkspace pid fid) (pid, run.setup.owner, run.setup.repo) do
+  Fixes.getRun pid fid >>= \loaded -> for_ (fromRight Nothing loaded) \run -> prepareWorkspace "Fix" (Just run.setup.imageBuildId) (Jobs.PrepareFixWorkspace pid fid) (pid, run.setup.owner, run.setup.repo) do
     cfg <- (.config) <$> ask @AuthContext
     token <- either throwError pure =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
     pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> run.setup.owner <> "/" <> run.setup.repo <> ".git", base = Fixes.revisionText run.setup.base, head = Fixes.revisionText run.setup.base, gitToken = token}
@@ -751,10 +760,10 @@ repositoryPage run name = (,UUIDId $ UUID5.generateNamed run.projectId.unUUIDId 
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran
 -- out of time queues @job@ again to resume from its progress, for up to four budgets in a row.
-prepareWorkspace :: Text -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
-prepareWorkspace kind job repository fetch = do
+prepareWorkspace :: Text -> Maybe (UUIDId "guest_image") -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
+prepareWorkspace kind image job repository fetch = do
   started <- liftIO getMonotonicTime
-  result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository >>= either throwError pure
+  result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository image >>= either throwError pure
   let outcome = fst <$> result
   for_ (rightToMaybe result >>= snd) \cache ->
     Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes])
