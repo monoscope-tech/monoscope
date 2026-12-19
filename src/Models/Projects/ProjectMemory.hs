@@ -7,6 +7,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Deriving.Aeson qualified as DAE
 import Effectful (Eff)
 import Effectful.Exception (catch, throwIO)
 import Hasql.Interpolate qualified as HI
@@ -137,9 +138,15 @@ data Page = Page {id :: PageId, version :: Int64, document :: Document, author :
   deriving anyclass (AE.ToJSON, HI.DecodeRow)
 
 
-data Edit = Edit {pageId :: PageId, version :: Word32, document :: Document}
+-- | A wiki edit. @path@ names a new page (or renames an existing one); omit it to keep the current path.
+--
+-- >>> fmap (\e -> (e.version, e.path)) $ Aeson.eitherDecode @Memory.Edit "{\"pageId\":\"00000000-0000-0000-0000-000000000001\",\"version\":0,\"document\":{\"title\":\"Seed\",\"body\":\"psql\"}}"
+-- Right (0,Nothing)
+-- >>> fmap (\e -> Memory.pagePathText <$> e.path) $ Aeson.eitherDecode @Memory.Edit "{\"pageId\":\"00000000-0000-0000-0000-000000000001\",\"version\":0,\"path\":\"proof-guides/acme/shop/scripts/seed\",\"document\":{\"title\":\"Seed\",\"body\":\"psql\"}}"
+-- Right (Just "proof-guides/acme/shop/scripts/seed")
+data Edit = Edit {pageId :: PageId, version :: Word32, document :: Document, path :: Maybe PagePath}
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] Edit
 
 
 data Request = List | Search (MemoryText 200) | Read PageId | Write Edit
@@ -226,7 +233,7 @@ writePage pid page expected requested document author =
 
 
 writeRunPageTx :: UUIDId "project" -> UUIDId "ai_routine_run" -> Edit -> Tx.Transaction (Either WriteError Page)
-writeRunPageTx project run edit = writePageTx project edit.pageId edit.version Nothing edit.document (Run run)
+writeRunPageTx project run edit = writePageTx project edit.pageId edit.version edit.path edit.document (Run run)
 
 
 writePageTx :: UUIDId "project" -> PageId -> Word32 -> Maybe PagePath -> Document -> Author -> Tx.Transaction (Either WriteError Page)
