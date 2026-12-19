@@ -3402,7 +3402,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     queued `shouldReturn` 1
     runQueryEffect tr (Reviews.latestRuns testPid) >>= (`shouldSatisfy` all ((== sha "c") . (.latestRevision)))
     -- Ordinary comments queue nothing and call no GitHub API.
-    for_ @[] [("CONTRIBUTOR", "> @Monoscope update this\nI disagree."), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
+    for_ @[] [("CONTRIBUTOR", "> @Monoscope update this\nI disagree."), ("MEMBER", "```bash\n@monoscope prove it\n```"), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
       deliverEvent tr "issue_comment" (api "write") (commentPayload association body) `shouldReturn` ([], AE.object ["status" AE..= ("ignored" :: Text)])
     -- Association is not write access. Explain why the request cannot run.
     (readOnly, _) <- deliverEvent tr "issue_comment" (api "read") $ commentPayload "CONTRIBUTOR" "@monoscope review"
@@ -3419,6 +3419,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     queued `shouldReturn` 2
     asked <- maybe (fail "asked run missing") pure . find ((== sha "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
     asked.request `shouldBe` Just Reviews.Ask{login = "ada", source = Just (Git.Comment Git.Conversation 55), command = Reviews.Prove, focus = Just "and check the empty state"}
+    let sample = "```bash\npytest -k signed_sender # @monoscope update\n```"
+    void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" $ "@monoscope prove it\n" <> sample
+    focused <- runQueryEffect tr $ Reviews.getRun asked.id
+    (focused >>= (.request) >>= (.focus)) `shouldSatisfy` any (T.isInfixOf sample)
     let reviewPayload submitted =
           AE.object
             [ "action" AE..= (if submitted then "submitted" else "created" :: Text)
