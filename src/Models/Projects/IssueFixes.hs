@@ -30,7 +30,7 @@ import Models.Projects.GitSync (GitHubCredentialId)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (ProjectId)
 import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (UUIDId (..))
+import Pkg.DeriveUtils (SqlEnum (..), UUIDId (..))
 import Relude
 import System.Types (DB)
 import Utils (truncateText)
@@ -210,19 +210,34 @@ createRevision feedback pid fid issue mapping base image =
 -- | Prefer untried issues with a usable mapping. Leave an hour for triage and
 -- back off 23, 46, then 92 hours between attempts within the first week.
 autofixCandidates :: (DB es, Time :> es) => ProjectId -> Int -> Eff es [(IssueId, CodeMappingId)]
-autofixCandidates pid n =
-  Time.currentTime >>= \now ->
-    Hasql.interp
-      [HI.sql|SELECT DISTINCT ON (tried.n, i.created_at, i.id) i.id, m.id FROM apis.issues i
-    JOIN projects.code_mappings m ON m.project_id = i.project_id AND ^{serviceMapped}
-    JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = i.project_id
+autofixCandidates pid n = do
+  now <- Time.currentTime
+  let severities = [minBound .. maxBound] :: [Issues.IssueSeverity]
+      since = addUTCTime (-nominalDay) now
+  Hasql.interp
+    [HI.sql|SELECT i.id, mapping.id FROM apis.issues i
+    CROSS JOIN LATERAL (
+      SELECT m.id FROM projects.code_mappings m
+      JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = i.project_id
+      WHERE m.project_id = i.project_id AND ^{serviceMapped} AND ^{appCredential}
+      ORDER BY m.service IS NULL, length(m.path_prefix) DESC, m.id LIMIT 1
+    ) mapping
+    LEFT JOIN apis.error_patterns ep ON i.issue_type = ^{enumLit Issues.RuntimeException}
+      AND ep.project_id = i.project_id AND ep.hash = i.target_hash
+    LEFT JOIN (
+      SELECT pattern_hash, sum(event_count) AS events FROM apis.log_pattern_hourly_stats
+      WHERE project_id = #{pid} AND hour_bucket > #{since} AND hour_bucket <= #{now} GROUP BY pattern_hash
+    ) logs ON i.issue_type IN (^{enumLit Issues.LogPattern}, ^{enumLit Issues.LogPatternRateChange}) AND logs.pattern_hash = i.target_hash
     CROSS JOIN LATERAL (SELECT count(*) AS n, max(f.created_at) AS last FROM projects.issue_fix_runs f WHERE f.issue_id = i.id) tried
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND i.created_at BETWEEN #{addUTCTime (-7 * nominalDay) now} AND #{addUTCTime (-3600) now}
-      AND ^{appCredential}
       AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND (j.finished_at IS NULL OR j.result IS NOT NULL OR j.blocked->>'duplicateOf' IS NOT NULL))
       AND (tried.n = 0 OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
-    ORDER BY tried.n, i.created_at DESC, i.id, m.service IS NULL, length(m.path_prefix) DESC LIMIT #{n}|]
+    ORDER BY tried.n, array_position(#{severities}::text[], i.severity),
+      greatest(ep.users_count, i.affected_clients) DESC NULLS LAST,
+      coalesce(logs.events, (SELECT sum(event_count) FROM apis.error_hourly_stats
+        WHERE project_id = i.project_id AND error_id = ep.id AND hour_bucket > #{since} AND hour_bucket <= #{now}), i.affected_requests) DESC NULLS LAST,
+      i.created_at DESC, i.id LIMIT #{n}|]
 
 
 getRun :: DB es => ProjectId -> FixId -> Eff es (Either Failure (Maybe (Run Progress)))
