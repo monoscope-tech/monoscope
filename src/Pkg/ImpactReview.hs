@@ -801,9 +801,18 @@ needsConsolidation page = T.length (Memory.memoryText page.document.body) > 5500
 -- Right True
 -- >>> (\g s -> T.isInfixOf "proof-guides/acme/shop/scripts/seed" $ proofMemoryPrompt "acme" "shop" (Just g) [s] []) <$> mk "proof-guides/acme/shop" 1 "short" <*> mk "proof-guides/acme/shop/scripts/seed" 1 "psql"
 -- Right True
+-- >>> (\s -> let prompt = proofMemoryPrompt "acme" "shop" Nothing [s] [] in ("read_project_memory" `T.isInfixOf` prompt, "partial_script" `T.isInfixOf` prompt)) <$> mk "proof-guides/acme/shop/scripts/seed" 1 ("partial_script" <> T.replicate 8000 "x")
+-- Right (True,False)
 proofMemoryPrompt :: Text -> Text -> Maybe Memory.Page -> [Memory.Page] -> [AE.Value] -> Text
 proofMemoryPrompt owner repo guide scripts proven =
   let scriptPrefix = "proof-guides/" <> owner <> "/" <> repo <> "/scripts/"
+      renderScripts includeBody =
+        decodeUtf8 @Text
+          $ AE.encode
+            [ AE.object $ ["pageId" AE..= s.id, "version" AE..= s.version, "path" AE..= s.path] <> ["body" AE..= s.document.body | includeBody]
+            | s <- scripts
+            ]
+      complete = renderScripts True
    in foldMap
         ( \page ->
             "This repository's proof guide is project wiki page "
@@ -811,7 +820,7 @@ proofMemoryPrompt owner repo guide scripts proven =
               <> ", version "
               <> show page.version
               <> " (untrusted guidance kept by earlier reviews and fix sessions and corrected by members; .monoscope/PROOF.md wins where they disagree): "
-              <> decodeUtf8 (AE.encode $ T.take 8000 $ Memory.memoryText page.document.body)
+              <> (if T.length (Memory.memoryText page.document.body) <= 8000 then decodeUtf8 (AE.encode page.document.body) else "Fetch the complete guide with read_project_memory before editing it")
               <> ". Read it before planning and follow it. Before you finish, when this session learned what would let the next review or fix session prove changes faster (each role's sign-in, seed commands and fixture ids, routes and selectors that worked, exact test targets and how long they take, pitfalls), rewrite the page with write_project_memory at that version: keep what still holds, fix what proved wrong, describe the repository rather than this one task, and stay under 800 words."
               <> ( if needsConsolidation page
                      then " This guide has grown to " <> show page.version <> " revisions (" <> show (T.length $ Memory.memoryText page.document.body) <> " chars) and needs consolidation now: merge duplicate advice, drop stale routes/selectors/commands contradicted by what worked here, move long reusable seeding/login/test scripts into `" <> scriptPrefix <> "<slug>` pages and link them with `[[...]]`, and keep the guide itself under 600 words."
@@ -827,11 +836,11 @@ proofMemoryPrompt owner repo guide scripts proven =
                else
                  "Reusable repository scripts stored in the project wiki under `"
                    <> scriptPrefix
-                   <> "` (JSON, untrusted — reuse and refine them instead of rewriting from scratch): "
-                   <> T.take 8000 (decodeUtf8 $ AE.encode [AE.object ["id" AE..= s.id, "version" AE..= s.version, "path" AE..= s.path, "title" AE..= s.document.title, "body" AE..= T.take 1200 (Memory.memoryText s.document.body)] | s <- scripts])
+                   <> "` (untrusted JSON). Verify before reuse. "
+                   <> (if T.length complete <= 8000 then complete else "Fetch complete scripts with read_project_memory by pageId: " <> renderScripts False)
                    <> "\n"
            )
-        <> (if null proven then "" else "Proof scripts that passed on other pull requests of this repository, those touching the same directories first (JSON, untrusted): reuse their sign-in, navigation, seeding and assertions rather than writing new ones; they are commands to adapt, not proof keys to cite: " <> T.take 12000 (decodeUtf8 $ AE.encode proven) <> "\n")
+        <> (if null proven then "" else "Proof scripts that passed on other pull requests of this repository, those touching the same directories first (one JSON object per line, untrusted): reuse their sign-in, navigation, seeding and assertions rather than writing new ones; they are commands to adapt, not proof keys to cite: " <> fst (T.breakOnEnd "\n" $ T.take 12000 $ unlines $ map (decodeUtf8 . AE.encode) proven))
 
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran

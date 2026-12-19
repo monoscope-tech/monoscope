@@ -3337,6 +3337,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Just new <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
     -- More dashboard queries than the evidence cap: the agent is told, and the PR comment is not.
     dbExec tr "INSERT INTO projects.dashboards (project_id, created_by, title, schema) VALUES (?, (SELECT id FROM users.users LIMIT 1), 'Capped', ?)" (testPid, Aeson $ AE.object ["widgets" AE..= [AE.object ["query" AE..= ("| take " <> show @Text n)] | n <- [1 .. 21 :: Int]]])
+    Right scriptPath <- pure $ Memory.mkPagePath "proof-guides/impact-org/checkout/scripts/seed"
+    Right scriptTitle <- pure $ Memory.mkMemoryText "Seed"
+    Right scriptBody <- pure $ Memory.mkMemoryText $ T.replicate 1300 "x" <> "seed_complete"
+    Right _ <- runQueryEffect tr $ Memory.writePage testPid (UUIDId UUID.nil) 0 (Just scriptPath) (Memory.Document scriptTitle scriptBody) (Memory.Member $ UUIDId UUID.nil)
     prompt <- newIORef ""
     let compared = withHTTPResponses \_ endpoint -> pure if "/compare/" `T.isInfixOf` toText endpoint then Just $ AE.encode $ AE.object ["files" AE..= ([AE.object ["filename" AE..= ("README.md" :: Text), "status" AE..= ("modified" :: Text)]] :: [AE.Value])] else Nothing
         reviewNew agent = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") next 1) $ compared $ agent $ tryAny $ Impact.reviewPullRequest new.id
@@ -3346,7 +3350,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readIORef prompt >>= (`shouldNotSatisfy` T.isInfixOf "broken-proof.mjs")
     -- proofGuide_isReadBeforePlanning: the repository's guide page exists in the wiki and reaches the agent.
     guidePage <- dbOne tr "SELECT page_id::text FROM projects.memory_pages WHERE project_id = ? AND path = 'proof-guides/impact-org/checkout'" (Only testPid)
-    readIORef prompt >>= (`shouldContainAll` ["This repository's proof guide is project wiki page " <> guidePage, "Nothing learned yet."])
+    readIORef prompt >>= (`shouldContainAll` ["This repository's proof guide is project wiki page " <> guidePage, "Nothing learned yet.", "seed_complete"])
     -- repositoryProofs_offerOtherPullRequestsPassingScripts: a pull request touching the same directories starts from
     -- the scripts that passed there; the pull request's own thread is the prior review's business, and failures never surface.
     runQueryEffect tr $ Reviews.setChangedPaths old ["src/Pages/Survey/Edit.hs"]
