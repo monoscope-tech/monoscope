@@ -2132,7 +2132,7 @@ publishIssueFix pid fid = do
           let repoRef = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
               branch = maybe (Artifacts.fixBranch (fst $ Fixes.completedFixContents published.completed).result) (.branch) feedback
           access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn repoRef
-          openPrs <- fromRight [] <$> lift (Git.listOpenPullRequests conn repoRef)
+          openPrs <- ExceptT $ first RepositoryUnreadable <$> Git.listOpenPullRequests conn repoRef
           whenJust (matchingOpenFixPullRequest published.run.issueId openPrs) \existing ->
             when (existing.head.ref /= Just branch) $ throwE $ DuplicatePullRequest existing.number
           request <- hoistEither $ first PublicationFailed $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
@@ -2142,7 +2142,7 @@ publishIssueFix pid fid = do
           [only] -> publishWith only
           candidate : rest ->
             publishWith candidate >>= \case
-              Left (PublicationFailed Publication.AccessRevoked) -> attempt rest
+              Left (RepositoryUnreadable{}; PublicationFailed Publication.AccessRevoked) -> attempt rest
               done -> pure done
     void $ ExceptT $ attempt $ (if isJust feedback then [] else personal) <> [Publication.Installation published.installation]
   whenLeft_ outcome \skip -> do
@@ -2227,8 +2227,13 @@ data PublishSkip = NotPublishable | MappingRemoved | DuplicatePullRequest Word64
 
 fixIssue :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 fixIssue pid fid = do
-  preparing <- Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM background_jobs_long WHERE payload = #{HI.AsJsonb $ Jobs.PrepareFixWorkspace pid fid} AND status IN ('queued', 'retry', 'locked'))|]
-  if preparing
+  -- A restarted queue worker can arrive before the previous fix lease expires.
+  waiting <-
+    Hasql.interpScalar
+      [HI.sql|SELECT EXISTS (SELECT 1 FROM background_jobs_long
+    WHERE payload = #{HI.AsJsonb $ Jobs.PrepareFixWorkspace pid fid} AND status IN ('queued', 'retry', 'locked'))
+    OR EXISTS (SELECT 1 FROM projects.issue_fix_jobs WHERE run_id = #{fid} AND finished_at IS NULL AND lease_until > now())|]
+  if waiting
     then Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 60 now) (Jobs.FixIssue pid fid)
     else runFix pid fid
 
