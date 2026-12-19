@@ -31,6 +31,9 @@ test('parse takes name@version and rejects unknown services', () => {
 test('waitFor gives up when nothing listens or the process died', async () => {
   const port = await freePort();
   assert.equal(await waitFor(port, { timeoutMs: 300 }), false);
+  let probes = 0;
+  assert.equal(await waitFor(port, { timeoutMs: 150, alive: () => ++probes < 2 }), false);
+  assert.equal(probes, 2);
   const started = Date.now();
   assert.equal(await waitFor(port, { alive: () => false }), false);
   assert.ok(Date.now() - started < 100);

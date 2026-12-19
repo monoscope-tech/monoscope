@@ -3,10 +3,10 @@
 // free port, waits until it accepts connections and prints its URL. A second call prints the running URL.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const host = '127.0.0.1';
@@ -96,9 +96,11 @@ export const accepts = port => new Promise(resolve => {
 });
 
 export async function waitFor(port, { timeoutMs = 60000, alive = () => true } = {}) {
+  let delay = 10;
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline && alive();) {
     if (await accepts(port)) return true;
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(200, 2 * delay);
   }
   return false;
 }
@@ -133,6 +135,17 @@ function clone(source, destination) {
   execFileSync('cp', [...(process.platform === 'linux' ? ['--reflink=auto'] : []), '-a', source, destination]);
 }
 
+function cloneTemplate(source, data) {
+  const id = basename(source), view = join('/run/proof-pg/data', id);
+  if (!process.env.PROOF_PG_TEMPLATES && existsSync(join(view, 'PG_VERSION'))) {
+    try {
+      mkdirSync(join('/run/proof-pg/used', id));
+      return symlinkSync(view, data);
+    } catch (error) { if (!['EEXIST', 'ENOENT'].includes(error.code)) throw error; }
+  }
+  clone(source, data);
+}
+
 async function snapshot(spec, { template }) {
   const dir = join(defaults.root, parse(spec).key), data = join(dir, 'data');
   const state = JSON.parse(readFileSync(join(dir, 'state.json')));
@@ -141,7 +154,7 @@ async function snapshot(spec, { template }) {
   execFileSync(join(state.bin, 'pg_ctl'), ['-D', data, 'stop', '-m', 'fast', '-w'], { stdio: 'pipe' });
   rmSync(join(dir, 'state.json'));
   if (existsSync(join(data, 'postmaster.pid')) || readdirSync(join(data, 'pg_tblspc')).length || realpathSync(join(data, 'pg_wal')) !== join(realpathSync(data), 'pg_wal')) throw new Error('PGDATA is not self-contained');
-  return saveTemplate(target, path => clone(data, path));
+  return saveTemplate(target, path => clone(realpathSync(data), path));
 }
 
 async function warm(spec) {
@@ -187,7 +200,7 @@ export async function start(spec, { root = defaults.root, mise = defaults.mise, 
   const hit = !!source && existsSync(join(source, 'PG_VERSION'));
   if (hit) {
     mkdirSync(dir, { recursive: true });
-    clone(source, data);
+    cloneTemplate(source, data);
     utimesSync(source, new Date(), new Date());
   } else mkdirSync(data, { recursive: true });
   const out = openSync(log, 'a'), port = await freePort();

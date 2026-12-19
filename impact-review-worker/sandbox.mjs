@@ -109,6 +109,8 @@ try {
         case 'ResumeHead':
         case 'Resume':
         case 'Create': {
+          const started = performance.now();
+          let profile, overlayStart;
           const snapshot = tag === 'Create' ? undefined : contents[1];
           const config = snapshot ? contents[0] : contents;
           if (vm || config.isolation !== 'registry_cow') throw new Error('Invalid sandbox transition');
@@ -120,9 +122,15 @@ try {
           else {
             const dir = config.imagePath, { buildId } = JSON.parse(readFileSync(join(dir, 'manifest.json')));
             const { data, thin, relocated } = backing(snapshot, { dir, buildId }, tag === 'ResumeHead' && contents[2]);
+            const validated = performance.now();
             const diskBase = join(dirname(snapshot), 'cache.ext4');
             if (existsSync(diskBase)) await attach(diskBase);
-            if (tag !== 'BuildHead') result = 0;
+            overlayStart = performance.now();
+            if (tag !== 'BuildHead') {
+              result = 0;
+              profile = { backingMs: validated - started, cacheMs: overlayStart - validated, cacheAttached: !!cache,
+                checkpointBytes: statSync(snapshot).blocks * 512 };
+            }
             if (relocated) {
               try { copyFileSync(snapshot, scratch(), constants.COPYFILE_FICLONE_FORCE); }
               catch (error) {
@@ -141,7 +149,10 @@ try {
             } else vm = await VmCheckpoint.load(snapshot).resume(options);
           }
           controller.signal.throwIfAborted();
-          await vm.start(); break;
+          const boot = performance.now();
+          await vm.start();
+          if (profile) result = { copied: result, profile: { ...profile, overlayMs: boot - overlayStart, bootMs: performance.now() - boot } };
+          break;
         }
         case 'GetIdentity': result = vm.id; break;
         case 'ExecuteLogged': {

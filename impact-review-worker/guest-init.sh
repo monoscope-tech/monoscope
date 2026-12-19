@@ -39,6 +39,18 @@ if [ "$(cat /sys/block/vdb/serial 2>/dev/null)" = proof-cache ]; then
         mount --bind "/cache/packages/$path" "$target" || touch /run/proof-cache/failed
       fi
     done
+    # One private PostgreSQL clone per template per boot. Later starts use a fresh copy.
+    pg=/run/proof-pg
+    templates=/cache/packages/.cache/proof-pg
+    if [ -d "$templates" ] && [ "$(readlink -f "$templates")" = "$templates" ] && grep -qw overlay /proc/filesystems; then
+      mkdir -p "$pg"
+      if mount -t tmpfs -o nosuid,nodev,noexec,size=512m tmpfs "$pg"; then
+        mkdir "$pg/upper" "$pg/work" "$pg/data"
+        if mount -t overlay overlay -o "lowerdir=$templates,upperdir=$pg/upper,workdir=$pg/work,index=off,nosuid,nodev,noexec" "$pg/data"; then
+          install -d -o 1000 -g 1000 -m 700 "$pg/used"
+        fi
+      fi
+    fi
   fi
 fi
 # A restored checkout can retain these links even if the worker has evicted its disk.

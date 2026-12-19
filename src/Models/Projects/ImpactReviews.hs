@@ -80,6 +80,7 @@ module Models.Projects.ImpactReviews (
   saveProofs,
   trustedAssociations,
   ProofRecipe (..),
+  setupDefect,
   SetupReuse (..),
   proofRecipe,
   claimOutcomesBefore,
@@ -1035,10 +1036,12 @@ data SetupReuse = NoSetup | Reused | Changed
 saveProofs :: DB es => Lease -> UUIDId "agent_attempt" -> Bool -> Text -> Agent.ProofScript -> Agent.ProofFault -> NonEmpty Agent.ProofMedia -> Eff es (Either Text (Text, SetupReuse))
 saveProofs lease@(Lease run _) attempt learns worker script fault sides =
   fromMaybe (Left "Review authorization is no longer available") <$> withCurrentRun lease do
-    (used :: Int64, charged :: Int64, free :: Int64) <-
+    (used :: Int64, charged :: Int64, free :: Int64, prior :: Maybe Text) <-
       Hasql.oneTx
         [HI.sql|SELECT count(DISTINCT key), count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault IS DISTINCT FROM 'ours'),
-          count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault = 'ours') FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
+          count(DISTINCT key) FILTER (WHERE attempt_id = #{attempt} AND fault = 'ours'),
+          (SELECT setup FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo})
+          FROM projects.pr_review_proofs WHERE run_id = #{run.id}|]
     let key = "proof-" <> show (used + 1)
         -- Proofs Monoscope's environment could not run are not charged, up to setupRepairs per attempt.
         full = charged >= fromIntegral Agent.proofBudget && (fault /= Agent.Ours || free >= fromIntegral Agent.setupRepairs)
@@ -1064,6 +1067,8 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
         stage = fromIntegral @Int @Int16 $ fromEnum headStage
         -- A setup that reached the browser is the repository's last known good, with the worker build that verified it.
         verified = headStage == Agent.BrowserReady
+        -- Skipping a rebuild can make a broken recipe faster than its verified repair.
+        repair = verified && isJust (prior >>= setupDefect) && isNothing (setup >>= setupDefect)
     if
       | full -> Left "Proof budget exhausted; cite the proofs already recorded" <$ Tx.condemn
       | all isJust stored ->
@@ -1071,9 +1076,7 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
             . (key,)
             . HI.getOneColumn
             <$> Hasql.oneTx
-              [HI.sql|WITH prior AS (
-          SELECT setup FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
-        ), saved AS (
+              [HI.sql|WITH saved AS (
           INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, setup_seconds, good_setup, good_worker, good_at)
           SELECT #{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, #{stage}, #{fromIntegral @Int @Int32 <$> seconds},
             CASE WHEN #{verified} THEN #{setup} END, CASE WHEN #{verified} THEN #{worker} END, CASE WHEN #{verified} THEN now() END
@@ -1085,6 +1088,7 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
           -- A saved setup that last failed yields to any that works: it may reach further on paper (Monoscope's
           -- prebuilt-server recipe once the guest stopped shipping that server) but no longer runs.
           WHERE EXCLUDED.stage > projects.pr_review_proof_recipes.stage
+            OR (#{repair} AND projects.pr_review_proof_recipes.setup = #{prior})
             OR (projects.pr_review_proof_recipes.failure IS NOT NULL AND EXCLUDED.setup <> projects.pr_review_proof_recipes.setup)
             OR (EXCLUDED.stage = projects.pr_review_proof_recipes.stage AND CASE WHEN EXCLUDED.stage >= 2
               THEN EXCLUDED.setup_seconds < coalesce(projects.pr_review_proof_recipes.setup_seconds, 2147483647)
@@ -1096,8 +1100,42 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
             good_setup = CASE WHEN #{verified} THEN setup ELSE good_setup END, good_worker = CASE WHEN #{verified} THEN #{worker} ELSE good_worker END, good_at = CASE WHEN #{verified} THEN now() ELSE good_at END
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo} AND setup = #{setup}
             AND #{headStage > Agent.SetupFailed} AND NOT EXISTS (SELECT 1 FROM saved)
-        ) SELECT CASE WHEN #{setup}::text IS NULL THEN #{NoSetup} WHEN (SELECT setup FROM prior) = #{setup} THEN #{Reused} ELSE #{Changed} END|]
+        ) SELECT CASE WHEN #{setup}::text IS NULL THEN #{NoSetup} WHEN #{prior}::text = #{setup} THEN #{Reused} ELSE #{Changed} END|]
       | otherwise -> Left ("Proof " <> key <> " was already recorded; record the proof again") <$ Tx.condemn
+
+
+-- | What breaks a setup whatever the app, both found in Talstack's on 2026-12-12: a warm workspace is never
+-- guaranteed, so @--offline@ misses a git dependency; and stub variables must be exported and outlive the app's
+-- env file, whose empty placeholders otherwise send logins to a relative 404.
+--
+-- >>> setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\n./app"
+-- Nothing
+-- >>> setupDefect "set -a; . .env; set +a\nset -a; eval \"$(proof-stub workos)\"; set +a\n. .venv/bin/activate\n./app"
+-- Nothing
+-- >>> isJust $ setupDefect "cabal build --offline"
+-- True
+-- >>> isJust $ setupDefect "eval \"$(proof-stub workos)\"\n./app"
+-- True
+-- >>> isJust $ setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\nset -a\n. /tmp/proof/env\nset +a\n./app"
+-- True
+--
+-- A setup that runs the prepared workspace's binary without building runs the base's code on the head side, and
+-- nothing at all on a base no one prepared (the Talstack mirror's learned setup, 2026-12-18):
+--
+-- >>> map (isJust . setupDefect) ["\"$(cabal list-bin exe:app)\" &", "cabal build exe:app\n\"$(cabal list-bin exe:app)\" &"]
+-- [True,False]
+setupDefect :: Text -> Maybe Text
+setupDefect setup
+  | "--offline" `T.isInfixOf` setup = Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
+  | "cabal list-bin" `T.isInfixOf` setup && not ("cabal build" `T.isInfixOf` setup) = Just "It runs the prepared workspace's binary without building it, so the head side runs the base's code; run `cabal build` for that executable first (incremental on the prepared build, seconds when only the pull request's modules changed)."
+  | T.null stub = Nothing
+  | lastAt "set -a" <= lastAt "set +a" = Just "It evals proof-stub outside set -a, so the app never sees the stub's variables; use `set -a; eval \"$(proof-stub …)\"; set +a`."
+  | any sourced (drop 1 $ lines stub) = Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
+  | otherwise = Nothing
+  where
+    (before, stub) = T.breakOn "proof-stub" setup
+    lastAt marker = T.length $ fst $ T.breakOnEnd marker before
+    sourced line = any (`T.isPrefixOf` T.stripStart line) [". ", "source "] && not ("activate" `T.isInfixOf` line)
 
 
 -- | A repository's best setup so far: how far it got, how long it took on the prepared build, and its last error.
