@@ -2848,23 +2848,27 @@ spec = around withTestResources $ describe "Production impact reviews" do
     tried `shouldBe` [True, False, True, False, True, False]
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' AND metadata->>'url' = ?" (result.issueId, opened.url) `shouldReturn` (1 :: Int)
     -- Talstack #818 put the requested change before the mention in an inline comment.
-    let feedback =
+    let feedback cid body =
           AE.object
             [ "action" AE..= ("created" :: Text)
             , "installation" AE..= AE.object ["id" AE..= installation]
             , "repository" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]
             , "pull_request" AE..= AE.object ["number" AE..= (7 :: Int)]
-            , "comment" AE..= AE.object ["id" AE..= (63 :: Int), "path" AE..= ("runtime.sh" :: Text), "line" AE..= (4 :: Int), "body" AE..= ("Use SQL instead.\n@monoscope update at call site" :: Text), "author_association" AE..= ("CONTRIBUTOR" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]
+            , "comment" AE..= AE.object ["id" AE..= (cid :: Int), "path" AE..= ("runtime.sh" :: Text), "line" AE..= (4 :: Int), "body" AE..= (body :: Text), "author_association" AE..= ("CONTRIBUTOR" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]
             ]
         remoteRef name sha = AE.object ["sha" AE..= sha, "ref" AE..= (name :: Text), "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]]
         feedbackPr sha = withKey "body" (AE.String $ Artifacts.fixMarker result manifest) $ withKey "head" (remoteRef (Artifacts.fixBranch result) sha) $ withKey "base" (remoteRef mapping.ref $ Fixes.revisionText base) $ pullRequestAt (Fixes.revisionText base) sha 1
         respond sha url = pure $ Just $ if "/pulls/7" `T.isSuffixOf` url then feedbackPr sha else AE.object ["permission" AE..= ("write" :: Text), "id" AE..= (67 :: Int)]
-        requestUpdate sha = deliverEvent tr "pull_request_review_comment" (respond sha) feedback
-        revisions = dbOne tr "SELECT count(*)::int FROM projects.issue_fix_runs r JOIN projects.issue_fix_jobs j ON j.run_id = r.id WHERE r.issue_id = ? AND r.setup->'feedback'->>'body' LIKE '%runtime.sh%Use SQL instead.%update at call site%'" (Only result.issueId)
+        requestUpdate sha = deliverEvent tr "pull_request_review_comment" (respond sha) $ feedback 63 "Use SQL instead.\n@monoscope update at call site"
+        revisions patternText = dbOne tr "SELECT count(*)::int FROM projects.issue_fix_runs r JOIN projects.issue_fix_jobs j ON j.run_id = r.id WHERE r.issue_id = ? AND r.setup->'feedback'->>'body' LIKE ?" (result.issueId, patternText :: Text)
+        callSite = revisions "%runtime.sh%Use SQL instead.%update at call site%"
     void $ requestUpdate $ T.replicate 40 "a"
-    revisions `shouldReturn` 0
+    callSite `shouldReturn` 0
     replicateM_ 2 $ void $ requestUpdate $ Fixes.revisionText result.head
-    revisions `shouldReturn` 1
+    callSite `shouldReturn` 1
+    -- #1355 was addressed directly, without an imperative verb.
+    void $ deliverEvent tr "pull_request_review_comment" (respond $ Fixes.revisionText result.head) $ feedback 64 "@monoscope this can be more concise, eg using def::AuthContext {}"
+    revisions "%runtime.sh:4%more concise%" `shouldReturn` (1 :: Int)
     -- 2026-11-27: two verified fixes failed to publish (SourceChanged, an App-token format bug) and nothing retried them once fixed.
     let failPublish failure = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\_ -> pure $ Just $ AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ interpret (\_ -> \case Publication.PublishFix{} -> pure $ Left failure) $ Impact.publishIssueFix testPid result.runId
         retries = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PublishFix' AND status = 'queued'" ()
@@ -3395,6 +3399,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Association is not write access. Explain why the request cannot run.
     (readOnly, _) <- deliverEvent tr "issue_comment" (api "read") $ commentPayload "CONTRIBUTOR" "@monoscope review"
     map fst readOnly `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
+    queued `shouldReturn` 1
+    (unclear, _) <- deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope what happened here?"
+    map snd unclear `shouldSatisfy` any (T.isInfixOf "@monoscope prove it" . decodeUtf8)
     queued `shouldReturn` 1
     -- A member's ask reviews the draft head even though this mode never runs on its own.
     (calls, response) <- deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope prove it, and check the empty state"

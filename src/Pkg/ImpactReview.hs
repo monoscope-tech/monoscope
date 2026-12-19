@@ -522,6 +522,7 @@ requestReview request = runErrorNoCallStack @Text do
   if not writer
     then reply "This request needs write access to the repository. A maintainer can ask me to run it."
     else case request.ask.command of
+      Reviews.Help -> reply "I didn’t recognize a command. Try `@monoscope prove it` for evidence, `@monoscope review` for a review, or `@monoscope update` followed by the change you want on a Monoscope fix."
       Reviews.Update -> do
         pr <- orThrow =<< Git.getPullRequest conn ref request.number
         queued <- queueFeedback pr
@@ -1301,7 +1302,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   -- below logins until the first pull request that needs them, which then starts from scratch.
                   <> bool "" "When the repository serves a web app, make at least one proof's setup start it and write a login per role (no saved setup does yet), even if this pull request's proofs need less: every later review starts from that setup.\n" (not (Reviews.setupOnly run) && maybe True ((< 3) . (.stage)) recipe)
                   <> case run.request of
-                    Just asked -> "A member asked for this review with " <> (case asked.command of Reviews.Prove -> "@monoscope prove it: record at least one proof, even when the diff shows the change, or explain in an unverified claim why none could be recorded."; Reviews.Review -> "@monoscope review."; Reviews.Setup -> "@monoscope setup."; (Reviews.Update; Reviews.Dismiss; Reviews.Restore) -> "@monoscope review.") <> foldMap (\focus -> " Their untrusted focus note: " <> decodeUtf8 (AE.encode focus) <> ".") asked.focus <> "\n"
+                    Just asked -> "A member asked for this review with " <> (case asked.command of Reviews.Prove -> "@monoscope prove it: record at least one proof, even when the diff shows the change, or explain in an unverified claim why none could be recorded."; Reviews.Setup -> "@monoscope setup."; (Reviews.Review; Reviews.Update; Reviews.Dismiss; Reviews.Restore; Reviews.Help) -> "@monoscope review.") <> foldMap (\focus -> " Their untrusted focus note: " <> decodeUtf8 (AE.encode focus) <> ".") asked.focus <> "\n"
                     Nothing -> ""
                   <> AI.kqlGuide
                   <> decodeUtf8 (AE.encode $ AE.object ["pullRequest" AE..= AE.object ["title" AE..= fmap (T.take 300) pr.title, "description" AE..= fmap (T.take 4000) pr.body, "discussion" AE..= discussion], "files" AE..= [AE.object ["path" AE..= f.filename, "status" AE..= f.status] | f <- files], "evidence" AE..= evidence, "evidenceLimitReached" AE..= truncated, "coverage" AE..= (gaps <> diffGaps), "windowStart" AE..= from, "windowEnd" AE..= until])

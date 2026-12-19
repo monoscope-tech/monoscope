@@ -69,7 +69,7 @@ In every mode, a repository writer can ask for a review or proof in the conversa
 
 Automatic runs skip changes limited to documentation or tests. An explicit proof request asks for a recording or an explanation of what blocked it.
 
-For a Monoscope fix, describe the change and include `@monoscope update`. Monoscope takes the entire comment and file location as untrusted input. Auto Fix must still be authorized. The worker revises the fix from its original base and repeats regression testing, independent review and artifact verification. It replaces the bot commit on the same branch with a Git lease pinned to the previous verified commit. Pushing your own changes prevents that replacement.
+For a Monoscope fix, describe the change and include `@monoscope update`. Direct requests such as `@monoscope simplify this` and suggestions such as `@monoscope this could be simpler` also work. An unrecognized message starting with the bot’s handle gets command examples and queues no work. Monoscope takes the entire comment and file location as untrusted input. Auto Fix must still be authorized. The worker revises the fix from its original base and repeats regression testing, independent review and artifact verification. It replaces the bot commit on the same branch with a Git lease pinned to the previous verified commit. Pushing your own changes prevents that replacement.
 
 Subscribe the GitHub App to `pull_request`, `issue_comment`, `pull_request_review` and `pull_request_review_comment`. Keep `pull_requests: write` for replies and `contents: write` for fix publication. A review can have an empty summary and still contain inline requests. Check both event types in the App’s recent deliveries when investigating a missed mention.
 
