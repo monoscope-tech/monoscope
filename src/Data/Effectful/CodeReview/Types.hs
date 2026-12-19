@@ -177,6 +177,10 @@ data ProofFault = Ours | AgentError | PullRequest
 -- >>> map proofFault [[(Failed, False, "page took a wrong turn"), (Failed, False, "page took a wrong turn")], [(Failed, False, "FAIL total"), (Failed, False, "FAIL rounding")], [(Failed, False, ""), (Failed, False, "")]]
 -- [AgentError,PullRequest,PullRequest]
 --
+-- >>> let unavailable pid = (Failed, False, pid <> " FATAL:  could not access file \"timescaledb\": No such file or directory")
+-- >>> map proofFault [[unavailable "123", unavailable "456"], [(Passed, False, ""), unavailable "456"]]
+-- [Ours,PullRequest]
+--
 -- >>> let timeout page = (Failed, False, "FAIL Save: locator.click: Timeout 5000ms exceeded.\n" <> page)
 -- >>> proofFault [timeout "base", timeout "head"]
 -- AgentError
@@ -186,17 +190,17 @@ proofFault :: [(CheckStatus, Bool, Text)] -> ProofFault
 proofFault sides
   | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst3) sides = Ours
   | any ((`elem` [Blocked, Invalidated]) . fst3) sides = AgentError
-  | all snd3 sides = Ours
+  | all environmentFailed sides = Ours
   | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput || sameTimeout baseOutput headOutput = AgentError
   | otherwise = PullRequest
   where
+    environmentFailed (status, failed, output) = failed || status == Failed && "FATAL:  could not access file \"timescaledb\": No such file or directory" `T.isInfixOf` output
     -- Browser snapshots after an identical timeout contain revision-specific page text.
     sameTimeout a b =
       let outcomes = filter (\line -> any (`T.isPrefixOf` line) ["FAIL ", "PASS ", "CLAIM_"]) . lines
           steps = outcomes a
        in any (\line -> "FAIL " `T.isPrefixOf` line && "locator." `T.isInfixOf` line && ": Timeout " `T.isInfixOf` line) steps && steps == outcomes b
     fst3 (status, _, _) = status
-    snd3 (_, failed, _) = failed
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.

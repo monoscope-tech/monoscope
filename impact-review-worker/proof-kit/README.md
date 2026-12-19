@@ -93,8 +93,8 @@ proof-service start timefusion                       # postgres://postgres:postg
 ```
 
 `postgres+timescaledb` selects PostgreSQL 16, the major version with pinned extension builds.
-Without an explicit setup, a proof whose SQL migrations create TimescaleDB gets that build on
-`PATH` for tests that start PostgreSQL themselves. The add-on unpacks a prebuilt overlay of the same install from the `proof-extensions`
+When SQL migrations create TimescaleDB, the proof runner puts that build on `PATH` before
+setup so tests can start PostgreSQL themselves. Setup can still override `PATH`. The add-on unpacks a prebuilt overlay of the same install from the `proof-extensions`
 release (built by `extensions/build.sh`). `timefusion` installs the binary each TimeFusion deploy
 publishes, and starts its own MinIO with a `timefusion` bucket.
 

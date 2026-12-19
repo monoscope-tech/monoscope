@@ -3955,6 +3955,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     check Nothing timescale `shouldReturn` False
     void $ commit bin [("migrations/init.sql", "CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;")]
     check Nothing timescale `shouldReturn` True
+    check (Just "export USE_EXTERNAL_DB=true") ("unset USE_EXTERNAL_DB; " <> timescale) `shouldReturn` True
     check (Just "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /") "case $PATH in /opt/toolchain/bin:*) [ \"$DB_PORT\" = 41234 ] && exit 18;; esac" `shouldReturn` True
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
