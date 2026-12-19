@@ -9,7 +9,9 @@ import { accepts, binaries, createBucket, freePort, overlay, overlayDigests, par
 
 test('parse takes add-ons, keyed apart from the plain service', () => {
   assert.deepEqual([parse('postgres@16+timescaledb').key, parse('postgres@16+timescaledb').version, parse('postgres@16+timescaledb').addons.length], ['postgres+timescaledb', '16', 1]);
-  assert.equal(parse('postgres+timescaledb').version, '18');
+  assert.deepEqual(parse('postgres+timescaledb'), parse('postgres@16+timescaledb'));
+  assert.equal(parse('postgres+timescaledb').spec, 'postgres@16+timescaledb');
+  assert.throws(() => parse('postgres@18+timescaledb'), /requires postgres@16/);
   assert.throws(() => parse('redis+timescaledb'), /redis has no add-on "timescaledb"/);
 });
 

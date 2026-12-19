@@ -88,11 +88,13 @@ fi
 ```sh
 DATABASE_URL=$(proof-service start postgres)      # postgres://postgres@127.0.0.1:PORT/postgres
 proof-service start postgres@17
-proof-service start postgres@16+timescaledb          # TimescaleDB and its toolkit, preloaded
+proof-service start postgres+timescaledb             # TimescaleDB and its toolkit, preloaded
 proof-service start timefusion                       # postgres://postgres:postgres@127.0.0.1:PORT/postgres
 ```
 
-An add-on (`+timescaledb`) unpacks a prebuilt overlay of the same install from the `proof-extensions`
+`postgres+timescaledb` selects PostgreSQL 16, the major version with pinned extension builds.
+Without an explicit setup, a proof whose SQL migrations create TimescaleDB gets that build on
+`PATH` for tests that start PostgreSQL themselves. The add-on unpacks a prebuilt overlay of the same install from the `proof-extensions`
 release (built by `extensions/build.sh`). `timefusion` installs the binary each TimeFusion deploy
 publishes, and starts its own MinIO with a `timefusion` bucket.
 
@@ -109,8 +111,7 @@ workspace checkpoint keeps, so a service started during preparation is installed
 | `minio` | `conda:minio-server`; minioadmin/minioadmin | `http://minioadmin:minioadmin@127.0.0.1:PORT` |
 | `mongodb` (8) | `conda:mongodb` | `mongodb://127.0.0.1:PORT` |
 
-Not available: Redpanda (no standalone broker on GitHub or conda-forge) and TimescaleDB (the
-Postgres build has no extensions beyond contrib).
+Redpanda is unavailable because there is no standalone broker on GitHub or conda-forge.
 
 ## proof-stub
 

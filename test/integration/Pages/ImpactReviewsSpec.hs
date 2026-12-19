@@ -3940,9 +3940,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do
     writeFileText (bin </> "asciinema") "#!/bin/sh\nwhile [ \"$1\" != --command ]; do shift; done\nsh -c \"$2\"\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
-    let exporting = "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /"
-    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just exporting) "case $PATH in /opt/toolchain/bin:*) exit $((DB_PORT % 256));; esac"]
-    decodeUtf8 out `shouldSatisfy` T.isInfixOf "monoscope-proof-failed: exit 18"
+    let check setupScript command = do
+          (_, out) <- readProcessStdout $ setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript setupScript command]
+          pure $ T.isInfixOf "monoscope-proof-failed: exit 18" $ decodeUtf8 out
+    -- #1355 ran tmp-postgres without the extension its migrations require.
+    initRepo bin
+    writeFileText (bin </> "proof-service") "#!/bin/sh\n[ \"$*\" = 'bin postgres@16+timescaledb' ] && echo /opt/pg16/bin\n"
+    void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "proof-service"]
+    let timescale = "case $PATH in /opt/pg16/bin:*) exit 18;; esac"
+    check Nothing timescale `shouldReturn` False
+    void $ commit bin [("migrations/init.sql", "CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;")]
+    check Nothing timescale `shouldReturn` True
+    check (Just "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /") "case $PATH in /opt/toolchain/bin:*) [ \"$DB_PORT\" = 41234 ] && exit 18;; esac" `shouldReturn` True
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,

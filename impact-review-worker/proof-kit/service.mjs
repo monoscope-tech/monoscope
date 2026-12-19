@@ -81,11 +81,13 @@ export const services = {
 };
 
 export function parse(spec = '') {
+  if (spec === 'postgres+timescaledb') spec = 'postgres@16+timescaledb';
   const [head, ...names] = spec.split('+'), [name, version] = head.split('@');
   const service = services[name];
   if (!service) throw new Error(`unknown service ${JSON.stringify(name)}; known: ${Object.keys(services).join(', ')}`);
   const addons = names.map(addon => service.addons?.[addon] ?? (() => { throw new Error(`${name} has no add-on ${JSON.stringify(addon)}`); })());
-  return { name, key: [name, ...names].join('+'), service, version: version || service.version, addons };
+  if (names.includes('timescaledb') && version?.split('.')[0] !== '16') throw new Error('timescaledb requires postgres@16');
+  return { spec, name, key: [name, ...names].join('+'), service, version: version || service.version, addons };
 }
 
 export const freePort = () => new Promise((resolve, reject) => {
@@ -147,8 +149,9 @@ function cloneTemplate(source, data) {
   clone(source, data);
 }
 
-async function snapshot(spec, { template }) {
-  const dir = join(defaults.root, parse(spec).key), data = join(dir, 'data');
+async function snapshot(request, { template }) {
+  const { spec, key } = parse(request);
+  const dir = join(defaults.root, key), data = join(dir, 'data');
   const state = JSON.parse(readFileSync(join(dir, 'state.json')));
   if (state.spec !== spec || state.boot !== bootId() || !running(state.pid)) throw new Error('start this postgres first');
   const target = templatePath(spec, state.bin, template);
@@ -158,8 +161,8 @@ async function snapshot(spec, { template }) {
   return saveTemplate(target, path => clone(realpathSync(data), path));
 }
 
-async function warm(spec) {
-  const { service, prefix, env } = await install(spec, defaults.mise);
+async function warm(request) {
+  const { spec, service, prefix, env } = await install(request, defaults.mise);
   const bin = join(prefix, 'bin');
   return saveTemplate(templatePath(spec, bin), path => {
     for (const [command, ...args] of service.init(bin, path)) execFileSync(command, args, { env, stdio: 'pipe' });
@@ -181,9 +184,9 @@ function saveTemplate(target, populate) {
   return target;
 }
 
-export async function start(spec, { root = defaults.root, mise = defaults.mise, template } = {}) {
+export async function start(request, { root = defaults.root, mise = defaults.mise, template } = {}) {
   const started = performance.now();
-  const { key } = parse(spec);
+  const { key, spec } = parse(request);
   const dir = join(root, key), state = join(dir, 'state.json');
   // A workspace checkpoint keeps the state file but not the process, so a state from another boot is stale.
   if (existsSync(state)) {
