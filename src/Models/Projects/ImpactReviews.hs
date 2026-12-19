@@ -356,7 +356,10 @@ decodeComment body = do
   bodyText <- maybeToRight NotAnAsk comment.body
   (command, note) <- maybeToRight NotAnAsk $ parseAsk bodyText <|> ((Help, Nothing) <$ afterMention (T.stripStart bodyText))
   let location = foldMap (\path -> path <> foldMap ((":" <>) . show) comment.line <> "\n") comment.path
-      focus = if command == Update then Just $ T.take 8000 $ location <> bodyText else note
+      -- Fences cannot trigger an ask, but may contain the exact example to prove.
+      focus
+        | command == Update || command == Prove && (isJust comment.path || any (`T.isInfixOf` bodyText) ["```", "~~~"]) = Just $ T.take 8000 $ location <> bodyText
+        | otherwise = note
   pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target}}
 
 
