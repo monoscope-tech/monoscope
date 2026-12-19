@@ -3,6 +3,7 @@ module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaiting
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
 import Data.Effectful.AgentWorkspace (AllocationReceipt, CheckRuntime, TestArtifact (..), VmShape, allocationAttempt, allocationId)
+import Data.Effectful.CodeReview.Policy (missingBrowserHelper)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -186,20 +187,24 @@ data ProofFault = Ours | AgentError | PullRequest
 -- AgentError
 -- >>> proofFault [timeout "base", timeout "head\nFAIL Price"]
 -- PullRequest
+--
+-- >>> let unbound page = (Failed, False, "FAIL Certificates: waitIdle is not defined\r\n" <> page)
+-- >>> map proofFault [[unbound "base", unbound "head"], [unbound "base", (Passed, False, "")]]
+-- [AgentError,PullRequest]
 proofFault :: [(CheckStatus, Bool, Text)] -> ProofFault
 proofFault sides
   | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst3) sides = Ours
   | any ((`elem` [Blocked, Invalidated]) . fst3) sides = AgentError
   | all environmentFailed sides = Ours
-  | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput || sameTimeout baseOutput headOutput = AgentError
+  | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput || sameBrowserFailure baseOutput headOutput = AgentError
   | otherwise = PullRequest
   where
     environmentFailed (status, failed, output) = failed || status == Failed && "FATAL:  could not access file \"timescaledb\": No such file or directory" `T.isInfixOf` output
-    -- Browser snapshots after an identical timeout contain revision-specific page text.
-    sameTimeout a b =
+    -- Browser snapshots after the same script error contain revision-specific page text.
+    sameBrowserFailure a b =
       let outcomes = filter (\line -> any (`T.isPrefixOf` line) ["FAIL ", "PASS ", "CLAIM_"]) . lines
           steps = outcomes a
-       in any (\line -> "FAIL " `T.isPrefixOf` line && "locator." `T.isInfixOf` line && ": Timeout " `T.isInfixOf` line) steps && steps == outcomes b
+       in steps == outcomes b && any (\line -> isJust (missingBrowserHelper line) || "FAIL " `T.isPrefixOf` line && "locator." `T.isInfixOf` line && ": Timeout " `T.isInfixOf` line) steps
     fst3 (status, _, _) = status
 
 
