@@ -35,6 +35,10 @@ async function measure(dir, side) {
     }[side]);
     const startMs = performance.now() - start;
     await run(['/bin/bash', '-c', 'mountpoint -q /cache && mountpoint -q /shared-cache']);
+    if (process.arch === 'x64') {
+      const rtc = Number(await run(['/bin/cat', '/sys/class/rtc/rtc0/since_epoch']));
+      assert(Math.abs(Date.now() / 1000 - rtc) < 5, 'microvm clock unavailable or stale');
+    }
     const output = await run(['/usr/bin/setpriv', '--reuid=1000', '--regid=1000', '--clear-groups', '--no-new-privs', '--reset-env', '--', '/bin/bash', '-c', fixture, 'bench', side]);
     if (cold || side === 'change') {
       const disk = cold ? base : head;
