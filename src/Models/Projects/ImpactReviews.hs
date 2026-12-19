@@ -234,7 +234,7 @@ data PullRequestEvent = PullRequestEvent
 
 -- | Setup: a setup-only run that builds the repository's proof setup and leaves the pull request's review alone.
 -- Dismiss and Restore set the latest finished review's proof aside, or take it back, without a new run.
-data Command = Update | Review | Prove | Setup | Dismiss | Restore
+data Command = Update | Review | Prove | Setup | Dismiss | Restore | Help
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" Command
 
@@ -336,7 +336,7 @@ data CommentEvent = CommentEvent {action :: Text, repository :: Repository, inst
 -- >>> fmap (\r -> (r.owner, r.number, r.ask.command)) $ decodeComment $ encodeUtf8 body
 -- Right ("acme",4,Prove)
 -- >>> let reject before after = either (show @Text) (const "accepted") $ decodeComment $ encodeUtf8 $ T.replace before after body
--- >>> map (uncurry reject) [("\"User\"", "\"Bot\""), ("prove it", "hello"), ("\"pull_request\":{}", "\"pull_request\":null"), ("created", "edited")]
+-- >>> map (uncurry reject) [("\"User\"", "\"Bot\""), ("@monoscope prove it", "hello"), ("\"pull_request\":{}", "\"pull_request\":null"), ("created", "edited")]
 -- ["UntrustedAuthor","NotAnAsk","NotAnAsk","UnsupportedAction"]
 decodeComment :: ByteString -> Either EventDecodeError CommentRequest
 decodeComment body = do
@@ -353,7 +353,7 @@ decodeComment body = do
   unless (event.action == case target of Git.SubmittedReview{} -> "submitted"; _ -> "created") $ Left UnsupportedAction
   unless (comment.user.type_ == "User") $ Left UntrustedAuthor
   bodyText <- maybeToRight NotAnAsk comment.body
-  (command, note) <- maybeToRight NotAnAsk $ parseAsk bodyText
+  (command, note) <- maybeToRight NotAnAsk $ parseAsk bodyText <|> ((Help, Nothing) <$ afterMention (T.stripStart bodyText))
   let location = foldMap (\path -> path <> foldMap ((":" <>) . show) comment.line <> "\n") comment.path
       focus = if command == Update then Just $ T.take 8000 $ location <> bodyText else note
   pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target}}
@@ -364,12 +364,21 @@ trustedAssociations :: [Text]
 trustedAssociations = ["OWNER", "MEMBER", "COLLABORATOR"]
 
 
+afterMention :: Text -> Maybe Text
+afterMention text = do
+  let (name, suffix) = T.break (`elem` (" ,:\t\r\n" :: String)) text
+  guard $ T.toLower name `elem` ["@monoscope", "@monoscope-bot", "@monoscope-bot[bot]"]
+  pure suffix
+
+
 -- | The first @\@monoscope@ command in a comment, and any focus written after it.
 --
 -- >>> map parseAsk ["@monoscope review", "@Monoscope TEST", "Thanks! @monoscope prove it, and check the empty state on mobile", "@monoscope prove", "email me@monoscope.dev", "@monoscope reviewer", "@monoscope setup"]
 -- [Just (Review,Nothing),Just (Prove,Nothing),Just (Prove,Just "and check the empty state on mobile"),Just (Prove,Nothing),Nothing,Nothing,Just (Setup,Nothing)]
 -- >>> map parseAsk ["@Monoscope, can you prove it?", "@monoscope-bot[bot] please verify this", "@monoscope-botany prove", "@monoscope update at call site"]
 -- [Just (Prove,Nothing),Just (Prove,Nothing),Nothing,Just (Update,Just "at call site")]
+-- >>> map (fmap fst . parseAsk) ["@Monoscope this could be simpler", "@monoscope can you please simplify this?", "@monoscope this could be a bug", "> @monoscope simplify this", "@monoscope-botany refactor"]
+-- [Just Update,Just Update,Nothing,Nothing,Nothing]
 -- >>> map parseAsk ["@monoscope dismiss: the base was broken", "@monoscope restore", "@monoscope restore this proof"]
 -- [Just (Dismiss,Just "the base was broken"),Just (Restore,Nothing),Just (Restore,Just "this proof")]
 parseAsk :: Text -> Maybe (Command, Maybe Text)
@@ -385,8 +394,7 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ pr
         trimmed = T.stripStart row
     command (before, after) = do
       guard $ T.null before || T.last before `elem` [' ', '\n', '\t', '(']
-      let (name, suffix) = T.break (`elem` (" ,:\t\r\n" :: String)) after
-      guard $ T.toLower name `elem` ["@monoscope", "@monoscope-bot", "@monoscope-bot[bot]"]
+      suffix <- afterMention after
       let next = T.dropWhile (`elem` (" ,:.!?\t\r\n" :: String))
           word = T.break (`elem` (" ,:.!?\t\r\n" :: String)) . next
           (firstWord, following) = word suffix
@@ -395,7 +403,14 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ pr
             | T.toLower firstWord `elem` ["can", "could", "would"] && T.toLower secondWord == "you" = word afterSecond
             | otherwise = (firstWord, following)
           (verb, rest) = if T.toLower action == "please" then word trailing else (action, trailing)
-      c <- lookup (T.toLower verb) $ [(v, Update) | v <- ["update", "fix", "change", "apply", "implement", "address", "revise"]] <> [("review", Review), ("test", Prove), ("prove", Prove), ("proof", Prove), ("verify", Prove), ("setup", Setup), ("dismiss", Dismiss), ("restore", Restore)]
+          suggestion = case words $ T.toLower $ T.takeWhile (`notElem` (",.!?\n" :: String)) $ next suffix of
+            "this" : modal : "be" : change -> modal `elem` ["can", "could", "should"] && change `elem` [["more", "concise"], ["simpler"], ["simplified"], ["shorter"]]
+            _ -> False
+          updates = ["update", "fix", "change", "apply", "implement", "address", "revise", "simplify", "refactor", "replace", "rename"]
+      c <-
+        if T.toLower verb `elem` updates || (T.null (T.strip before) && suggestion)
+          then Just Update
+          else lookup (T.toLower verb) [("review", Review), ("test", Prove), ("prove", Prove), ("proof", Prove), ("verify", Prove), ("setup", Setup), ("dismiss", Dismiss), ("restore", Restore)]
       let (pronoun, more) = word rest
           note = if c == Prove && T.toLower pronoun `elem` ["it", "this"] then more else rest
       pure (c, guarded (not . T.null) $ T.take 500 $ T.strip $ next note)
