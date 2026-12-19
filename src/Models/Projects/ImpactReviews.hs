@@ -15,6 +15,7 @@ module Models.Projects.ImpactReviews (
   Command (..),
   CommentRequest (..),
   receiveEvent,
+  receiveWithComment,
   decodeEvent,
   decodeComment,
   parseAsk,
@@ -423,8 +424,12 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ pr
 -- A queued review queues its workspace build unless one for the same project, repository and base waits;
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
 receiveEvent :: DB es => Maybe Ask -> PullRequestEvent -> Eff es Reception
-receiveEvent request event =
-  maybe NotReviewable HI.getOneColumn
+receiveEvent request event = fst <$> receiveWithComment request event
+
+
+receiveWithComment :: DB es => Maybe Ask -> PullRequestEvent -> Eff es (Reception, Maybe Int64)
+receiveWithComment request event =
+  fromMaybe (NotReviewable, Nothing)
     <$> Hasql.interpOne
       ( [HI.sql|WITH eligible AS (
     SELECT DISTINCT m.project_id, CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{ReadyPullRequests}) END AS trigger FROM projects.code_mappings m
@@ -438,7 +443,7 @@ receiveEvent request event =
     ON CONFLICT (project_id, owner, repo, number) DO UPDATE
       SET latest_revision = EXCLUDED.latest_revision, event_at = EXCLUDED.event_at
       WHERE projects.pr_review_threads.event_at <= EXCLUDED.event_at
-    RETURNING id, project_id, owner, repo
+    RETURNING id, project_id, owner, repo, comment_id
   ), decided AS (
     SELECT t.id,
       #{event.state} = #{Closed} OR (#{event.state} = #{Draft} AND e.trigger = #{ReadyPullRequests} AND #{request}::jsonb IS NULL) AS stop,
@@ -454,7 +459,7 @@ receiveEvent request event =
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
     WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
-    RETURNING id, state, thread_id, base
+    RETURNING id, state, thread_id, base, progress_comment_id
   ), prior AS (
     SELECT r.id FROM projects.pr_review_runs r JOIN decided d ON d.id = r.thread_id
     WHERE r.revision = #{event.revision} AND r.state = #{Queued}
@@ -486,7 +491,8 @@ receiveEvent request event =
   ) SELECT CASE WHEN EXISTS (SELECT 1 FROM jobs) THEN #{RunQueued} WHEN EXISTS (SELECT 1 FROM decided WHERE queue) THEN #{JoinedRun}
     WHEN NOT EXISTS (SELECT 1 FROM eligible) AND EXISTS (SELECT 1 FROM projects.repositories r JOIN projects.git_credentials c ON c.id = r.credential_id AND c.project_id = r.project_id
       WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId} AND lower(r.owner) = #{event.owner} AND lower(r.repo) = #{event.repo}) THEN #{Unmapped}
-    ELSE #{NotReviewable} END|]
+    ELSE #{NotReviewable} END,
+    (SELECT max(coalesce(r.progress_comment_id, t.comment_id)) FROM runs r JOIN threads t ON t.id = r.thread_id)|]
       )
 
 

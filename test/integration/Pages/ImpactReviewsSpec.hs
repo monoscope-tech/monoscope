@@ -3427,7 +3427,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
             , "pull_request" AE..= AE.object ["number" AE..= (7 :: Int)]
             , (if submitted then "review" else "comment") AE..= AE.object ["id" AE..= (56 :: Int), "body" AE..= ("@Monoscope-bot, please prove this!" :: Text), "author_association" AE..= ("MEMBER" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]
             ]
+    dbExec tr "UPDATE projects.pr_review_threads SET comment_id = 88 WHERE id = ?" (Only asked.threadId)
     (inline, _) <- deliverEvent tr "pull_request_review_comment" (api "write") $ reviewPayload False
+    map snd inline `shouldSatisfy` any (T.isInfixOf "https://github.com/impact-org/checkout/pull/7#issuecomment-88" . decodeUtf8)
     map fst inline `shouldSatisfy` any ("/pulls/comments/56/reactions" `T.isSuffixOf`)
     (submittedCalls, _) <- deliverEvent tr "pull_request_review" (api "write") $ reviewPayload True
     map fst submittedCalls `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
@@ -3453,7 +3455,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Just proving <- runQueryEffect tr $ Reviews.getRun asked.id
     let repeated = withKey "comment" (AE.object ["id" AE..= (57 :: Int), "body" AE..= ("@Monoscope prove it!" :: Text), "author_association" AE..= ("MEMBER" :: Text), "user" AE..= AE.object ["login" AE..= ("ada" :: Text), "type" AE..= ("User" :: Text)]]) $ commentPayload "MEMBER" ""
     Just proofLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) proving
-    void $ deliverEvent tr "issue_comment" (api "write") repeated
+    (retryCalls, _) <- deliverEvent tr "issue_comment" (api "write") repeated
+    map snd retryCalls `shouldSatisfy` any (T.isInfixOf "https://github.com/impact-org/checkout/pull/7#issuecomment-99" . decodeUtf8)
     runQueryEffect tr $ Reviews.recordFailure proofLease "Agent stopped before recording"
     replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun proofLease
     queued `shouldReturn` 4
