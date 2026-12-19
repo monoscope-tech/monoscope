@@ -1336,8 +1336,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       for_ (universe @ClaimStatus) \status -> when (tally status > 0) $ Metrics.count Metrics.reviewClaims (tally status) [("status", OA.toAttribute $ T.toLower $ show @Text status), ("project_id", OA.toAttribute run.projectId.toText)]
       recipe <- Reviews.proofRecipe run
       -- How fast proofs began and what the review reused or taught, so the proof guide and cross-PR reuse are measured.
+      -- Reviews edit the guide through the wiki tool as their routine run (the host's creation of it is version 1).
       (firstRecording, reused) <- Reviews.proofSpeed run
-      guideEdits <- whenRight 0 (repositoryPage run.projectId ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> length . filter (\v -> v.updatedAt >= run.createdAt && case v.author of Memory.Agent _ -> True; (Memory.Member _; Memory.Conversation _; Memory.Run _) -> False) <$> Memory.pageHistory run.projectId page
+      guideEdits <- whenRight 0 (repositoryPage run.projectId ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> length . filter (\v -> v.updatedAt >= run.createdAt && v.version > 1 && case v.author of (Memory.Agent _; Memory.Run _) -> True; (Memory.Member _; Memory.Conversation _) -> False) <$> Memory.pageHistory run.projectId page
       let carried = length $ filter (any ("@" `T.isInfixOf`) . (.proofKeys)) claims
           project = ("project_id", OA.toAttribute run.projectId.toText)
       for_ firstRecording \seconds -> Metrics.recordMs Metrics.reviewFirstRecordingHist seconds [project]
