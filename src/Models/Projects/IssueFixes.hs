@@ -207,11 +207,8 @@ createRevision feedback pid fid issue mapping base image =
     RETURNING id|]
 
 
--- | Up to @n@ open issues from the last week that triage has had an hour with, each with a mapping
--- 'createRun' accepts and no fix run in the last 23 hours (so the hourly sweep retries a failed one
--- a day later, not 25 hours later); newest first.
--- | An issue's next fix attempt waits 23 h after its first, then 46 h, then 92 h, and issues never tried
--- go first: a fix that keeps failing the same way must not take the slots of fresh candidates.
+-- | Prefer untried issues with a usable mapping. Leave an hour for triage and
+-- back off 23, 46, then 92 hours between attempts within the first week.
 autofixCandidates :: (DB es, Time :> es) => ProjectId -> Int -> Eff es [(IssueId, CodeMappingId)]
 autofixCandidates pid n =
   Time.currentTime >>= \now ->
@@ -223,7 +220,7 @@ autofixCandidates pid n =
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND i.created_at BETWEEN #{addUTCTime (-7 * nominalDay) now} AND #{addUTCTime (-3600) now}
       AND ^{appCredential}
-      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND (j.result IS NOT NULL OR j.blocked->>'duplicateOf' IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND (j.finished_at IS NULL OR j.result IS NOT NULL OR j.blocked->>'duplicateOf' IS NOT NULL))
       AND (tried.n = 0 OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
     ORDER BY tried.n, i.created_at DESC, i.id, m.service IS NULL, length(m.path_prefix) DESC LIMIT #{n}|]
 

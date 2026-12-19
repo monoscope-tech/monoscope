@@ -1206,10 +1206,14 @@ spec = do
         Just otherRepository <- runQueryEffect tr $ GitSync.connectRepository otherPid otherAccount.id (Git.GitRepo "team/checkout" "checkout" True "main")
         let analyzeOther = void $ runJob tr provider (BackgroundJobs.AnalyzeRepository otherPid otherRepository.id)
         analyzeOther
+        let improvements pid = dbQuery tr "SELECT policy FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve' AND active" (Only pid)
+        improvements otherPid `shouldReturn` [Only Issues.Observe]
+        dbExec tr "UPDATE apis.ai_routines SET active = false, next_run_at = NULL WHERE project_id = ? AND template_key = 'auto-improve'" (Only otherPid)
         Just installed <- triage otherPid
         void $ call tr $ AIThreads.routineDeleteH otherPid installed.conversationId
         analyzeOther
         isJust <$> triage otherPid `shouldReturn` False
+        improvements otherPid `shouldReturn` []
         -- repositoryConnect_enablesPullRequestReviews_evenWhenAnalysisFails: connecting any repository
         -- leaves an active review routine, so reviews work without visiting the routine catalog.
         reviewsPid <- createTestProject tr "reviews"
@@ -1223,6 +1227,7 @@ spec = do
         isJust <$> runQueryEffect tr (Issues.getEventRoutine reviewsPid Issues.EventPullRequest) `shouldReturn` True
         dbOne tr "SELECT r.state FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id WHERE t.project_id = ?" (Only reviewsPid) `shouldReturn` ("queued" :: Text)
         isJust <$> triage reviewsPid `shouldReturn` False
+        improvements reviewsPid `shouldReturn` []
         -- An older installation still on its template's text follows the newer version; an edited one keeps its own.
         let older = Issues.issueTriageTemplate{Issues.version = 1, Issues.prompt = "Older triage instructions", Issues.reportWhen = Issues.ReportFindings}
             user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id

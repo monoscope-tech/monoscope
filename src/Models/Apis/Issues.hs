@@ -2254,11 +2254,11 @@ issueAutofixTemplate :: RoutineTemplate
 issueAutofixTemplate =
   RoutineTemplate
     "issue-autofix"
-    1
+    2
     CategoryIncidents
     "Issue autofix"
     "Reproduce each triaged issue in a sandbox and prepare a verified fix."
-    "Each hour, up to three open issues that triage has had a pass over (any type but API changes, in a service with a mapped GitHub repository) get a fix run. The fix agent reproduces the failure with a regression test in a sandbox, changes the code, and keeps the fix only if that test fails on the base and passes with the change; an independent review then checks it. Issues that already had a fix run are skipped."
+    "Each hour, up to three open issues that triage has had a pass over (any type but API changes, in a service with a mapped GitHub repository) get a fix run. The fix agent reproduces the failure with a regression test in a sandbox, changes the code, and keeps the fix only if that test fails on the base and passes with the change; an independent review then checks it. Untried issues go first. Active fixes, verified fixes and known duplicates are skipped. Other attempts wait at least 23 hours, then 46 hours, then 92 hours before becoming eligible again."
     (OnEvent EventIssueFix)
     ReportAlways
     [SignalIssues, SignalLogs, SignalTraces]
@@ -2715,7 +2715,7 @@ installRoutine requestedBy pid convId timezone installation = do
   now <- Time.currentTime
   let (template, templateKey, channel, policy, destination) = case installation of
         -- Reports only read, so they start read-only wherever they are installed from.
-        CatalogRoutine value -> (value, Just value.key, Nothing, bool Autonomous Observe (isJust $ reportWindowDays value.key), DestinationConversation)
+        CatalogRoutine value -> (value, Just value.key, Nothing, bool Autonomous Observe (value.key == autoImproveTemplate.key || isJust (reportWindowDays value.key)), DestinationConversation)
         ChannelIncidentRoutine target ->
           ( RoutineTemplate
               "incident-investigation"
@@ -3505,13 +3505,28 @@ routineRunsSql pid =
 
 -- | Recovery source for a queue insertion lost to a crash. Duplicate enqueues are safe:
 -- 'claimRoutine' admits exactly one worker for each scheduled instant.
-recoverDueRoutines :: (DB es, Time :> es) => Int -> Eff es [ScheduledRoutine]
+recoverDueRoutines :: (DB es, Log :> es, Time :> es) => Int -> Eff es [ScheduledRoutine]
 recoverDueRoutines limit = do
   now <- Time.currentTime
   let available = routineLeaseAvailableSql [HI.sql|#{addUTCTime (-1800) now}|]
-  Hasql.transaction TxS.ReadCommitted TxS.Write do
+  (abandoned, schedules) <- Hasql.transaction TxS.ReadCommitted TxS.Write do
     finishRunRowsTx $ RetireUnownedWork UnownedInstallations
     finishRunRowsTx RetireAbandonedRuns
+    -- A lost delivery can leave both records running. Keep cancellations final.
+    fixes <-
+      Hasql.queryTx @[(UUIDId "issue_fix", Text)]
+        [HI.sql|UPDATE projects.issue_fix_jobs job SET finished_at = now(), lease_owner = NULL, lease_until = NULL,
+        failure = CASE WHEN run.status = #{RunCancelled} THEN 'Issue fix cancelled' ELSE 'Issue fix lost its worker' END
+      FROM apis.ai_routine_runs run
+      WHERE job.agent_run_id = run.id AND run.status IN (#{RunRunning}, #{RunCancelled})
+        AND job.finished_at IS NULL AND job.result IS NULL AND job.blocked IS NULL
+        AND job.created_at < now() - interval '2 hours'
+        AND (job.lease_until IS NULL OR job.lease_until < now())
+        AND NOT EXISTS (SELECT 1 FROM background_jobs_long b
+          WHERE b.status IN ('queued', 'retry', 'locked') AND b.payload->>'tag' IN ('FixIssue', 'PrepareFixWorkspace')
+            AND b.payload->'contents'->>1 = job.run_id::text)
+      RETURNING job.run_id, job.failure|]
+    unless (null fixes) $ finishRunRowsTx $ RetireAbandonedFixes $ map fst fixes
     completed <-
       Hasql.queryTx @[ScheduleCompletion]
         [HI.sql|SELECT routine.id, run.scheduled_at, routine.running_since, run.finished_at
@@ -3527,13 +3542,16 @@ recoverDueRoutines limit = do
       FROM apis.ai_routines routine WHERE active AND next_run_at <= #{now}
         AND (^{available})
       ORDER BY next_run_at LIMIT #{max 1 limit}|]
-    pure $ recovered <> due
+    pure (fixes, recovered <> due)
+  unless (null abandoned) $ logAttention "Recovered abandoned issue fixes" abandoned
+  pure schedules
 
 
 data RunFinalization
   = FinishRun RunContext RunTermination (Maybe AE.Value) (Maybe AE.Value) (Maybe Text)
   | RetireUnownedWork RoutineRetirement
   | RetireAbandonedRuns
+  | RetireAbandonedFixes [UUIDId "issue_fix"]
   | RetireFixRun Projects.ProjectId (UUIDId "issue_fix")
   | StopRuns RunStop
 
@@ -3578,13 +3596,13 @@ finishRunRowsTx finalization = do
             AND run.project_id = root.project_id AND run.conversation_id = root.conversation_id AND |]
         <> runStopScopeSql scope
         <> [HI.sql|)|]
-    (FinishRun{}; RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> pass
+    (FinishRun{}; RetireAbandonedRuns; RetireAbandonedFixes{}; RetireFixRun{}; RetireUnownedWork{}) -> pass
   where
     endedRequests =
       [HI.sql|SELECT project_id, conversation_id, root_run_id FROM finished WHERE request_ended|] <> case finalization of
         StopRuns scope ->
           [HI.sql| UNION SELECT run.project_id, run.conversation_id, run.root_run_id FROM apis.ai_routine_runs run WHERE |] <> runStopScopeSql scope
-        (FinishRun{}; RetireAbandonedRuns; RetireFixRun{}; RetireUnownedWork{}) -> mempty
+        (FinishRun{}; RetireAbandonedRuns; RetireAbandonedFixes{}; RetireFixRun{}; RetireUnownedWork{}) -> mempty
     finished = case finalization of
       FinishRun context status findings actions reason ->
         let requestEnded = case status of
@@ -3609,6 +3627,13 @@ finishRunRowsTx finalization = do
               <> [HI.sql| RETURNING run.id, run.project_id, run.conversation_id, run.root_run_id, TRUE AS request_ended
         )|]
       RetireAbandonedRuns -> retire mempty
+      RetireAbandonedFixes ids ->
+        [HI.sql|WITH finished AS (
+          UPDATE apis.ai_routine_runs run SET status = #{RunTimedOut}, finished_at = now(), error = job.failure
+          FROM projects.issue_fix_jobs job
+          WHERE job.run_id = ANY(#{ids}::uuid[]) AND run.id = job.agent_run_id AND run.status = #{RunRunning}
+          RETURNING run.id, run.project_id, run.conversation_id, run.root_run_id, FALSE AS request_ended
+        )|]
       RetireFixRun project identifier -> retire [HI.sql| AND run.project_id = #{project} AND run.source = #{FixRun identifier}|]
       RetireUnownedWork scope ->
         [HI.sql|WITH retired_routines AS (

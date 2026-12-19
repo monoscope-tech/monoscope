@@ -518,7 +518,13 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       -- A connected repository always gets pull request reviews, even when analysis failed.
       void $ withXactLease ctx ("routine-provision:" <> pid.toText) $ whenJustM (Projects.projectById pid) \project -> do
         mapped <- not . null <$> CodeContext.getCodeMappings pid
-        for_ (Issues.productionImpactReviewTemplate : [t | isRight result, t <- Issues.issueTriageTemplate : [Issues.issueAutofixTemplate | mapped]]) $ Issues.provisionRoutineTemplate project >=> traverse_ \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+        let provision = Issues.provisionRoutineTemplate project >=> traverse_ \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+        provision Issues.productionImpactReviewTemplate
+        when (isRight result) do
+          provision Issues.issueTriageTemplate
+          when mapped do
+            provision Issues.issueAutofixTemplate
+            unless (Projects.isOnboarding project.paymentPlan) $ provision Issues.autoImproveTemplate
         whenJustM (Issues.getEventRoutine pid Issues.EventPullRequest) $ const $ ImpactReviews.retryRoutineBlockedRuns pid
     runConversation :: Projects.ProjectId -> UUIDId "ai_routine_run" -> ATBackgroundCtx ()
     runConversation project identifier = do

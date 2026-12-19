@@ -2827,7 +2827,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
             let installation = case credential of Publication.Installation _ -> True; Publication.Personal _ -> False
             modifyIORef' attempts (installation :)
             if installation then Left Publication.NotConfigured <$ unlift (accept opened) else pure $ Left Publication.AccessRevoked
-        publishJob readable = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\url -> pure $ Just $ if readable && "/pulls/7" `T.isSuffixOf` url then pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1 else AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ publisher $ Impact.publishIssueFix testPid result.runId
+        responses pulls readable url
+          | "/pulls?state=open" `T.isInfixOf` url = Just <$> pulls
+          | readable && "/pulls/7" `T.isSuffixOf` url = pure $ Just $ pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1
+          | otherwise = pure $ Just $ AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]
+        publishWith pulls readable = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (responses pulls readable) $ publisher $ Impact.publishIssueFix testPid result.runId
+        publishJob = publishWith (pure $ AE.Array mempty)
     -- autofix_readOnlyPolicy_doesNotPublishPullRequest: the routine's policy applies to fixes it already verified.
     autofix <- either Test.id fst <$> runTestBg frozenTime tr (Issues.ensureRoutineTemplate user testPid "UTC" Issues.issueAutofixTemplate)
     runQueryEffect tr $ Issues.setRoutinePolicy user testPid autofix Issues.Observe
@@ -2839,8 +2844,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     publishJob True
     readIORef attempts `shouldReturn` []
     void $ runTestBg frozenTime tr $ Issues.resumeRoutine Issues.ResumeSchedule user testPid autofix
+    let retries = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PublishFix' AND status = 'queued'" ()
+    publishWith (pure AE.Null) False
+    readIORef attempts `shouldReturn` []
+    retries `shouldReturn` (1 :: Int)
     -- The issue links the PR only once its review is asked for, so a failed ask is retried rather than lost.
-    publishJob False
+    listing <- newIORef AE.Null
+    publishWith (atomicModifyIORef' listing (AE.Array mempty,)) False
+    readIORef attempts `shouldReturn` [True]
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked'" (Only result.issueId) `shouldReturn` (0 :: Int)
     publishJob True >> publishJob True
     -- Fix PRs open as drafts, which automatic reviews skip: the first publication asks for the proof review, once.
@@ -2853,7 +2864,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.pullRequestEvent (T.toLower mapping.owner) (T.toLower mapping.repo) installation 7 pr
       proving `shouldReturn` expected
     tried <- readIORef attempts
-    tried `shouldBe` [True, False, True, False, True, False]
+    tried `shouldBe` [True, False, True, False, True]
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' AND metadata->>'url' = ?" (result.issueId, opened.url) `shouldReturn` (1 :: Int)
     -- Talstack #818 put the requested change before the mention in an inline comment.
     let feedback cid body =
@@ -2878,8 +2889,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliverEvent tr "pull_request_review_comment" (respond $ Fixes.revisionText result.head) $ feedback 64 "@monoscope this can be more concise, eg using def::AuthContext {}"
     revisions "%runtime.sh:4%more concise%" `shouldReturn` (1 :: Int)
     -- 2026-11-27: two verified fixes failed to publish (SourceChanged, an App-token format bug) and nothing retried them once fixed.
-    let failPublish failure = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (\_ -> pure $ Just $ AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]) $ interpret (\_ -> \case Publication.PublishFix{} -> pure $ Left failure) $ Impact.publishIssueFix testPid result.runId
-        retries = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PublishFix' AND status = 'queued'" ()
+    let failPublish failure = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (responses (pure $ AE.Array mempty) False) $ interpret (\_ -> \case Publication.PublishFix{} -> pure $ Left failure) $ Impact.publishIssueFix testPid result.runId
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PublishFix'" ()
     failPublish Publication.AccessRevoked
     retries `shouldReturn` (0 :: Int)
@@ -5613,6 +5623,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
         fid1 = UUIDId $ UUID.fromWords 97 0 0 1
     runQueryEffect tr (Fixes.queueJob testPid user fid1) `shouldReturn` True
+    candidates `shouldReturn` [untried]
     dbExec tr "UPDATE projects.issue_fix_jobs SET result = '{}'::jsonb, investigation = '{}'::jsonb, finished_at = now() WHERE run_id = ?" (Only fid1)
     ranHoursAgo 120
     candidates `shouldReturn` [untried]
@@ -5627,6 +5638,37 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- differed only by image, so createRun refused it and the sweep re-picked the issue hourly without retrying it.
     let image = UUIDId . UUID.fromWords 96 0 0
     for_ [1, 2] \n -> runQueryEffect tr (Fixes.createRun testPid (Fixes.runName issue base (image n)) issue mapping.id base (image n)) `shouldReturn` Just (Fixes.runName issue base (image n))
+
+  it "autofix_recoveryClosesOnlyAbandonedJobsAndPreservesCancellation" \tr -> do
+    (mapping, issue, base) <- fixFixture tr "autofix-orphan"
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        image = UUIDId UUID.nil
+        fid = Fixes.runName issue base image
+        clearQueue = dbExec tr "DELETE FROM background_jobs_long WHERE payload->'contents'->>1 = ?" (Only fid.toText)
+        expire = dbExec tr "UPDATE projects.issue_fix_jobs SET lease_until = now() - interval '1 hour' WHERE run_id = ?" (Only fid)
+        recover = do
+          void $ runQueryEffect tr $ Issues.recoverDueRoutines 100
+          dbQuery
+            tr
+            [sql|SELECT a.status, j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.failure IS NOT NULL
+            FROM projects.issue_fix_jobs j JOIN apis.ai_routine_runs a ON a.id = j.agent_run_id WHERE j.run_id = ?|]
+            (Only fid)
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base image) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET created_at = now() - interval '2 days' WHERE run_id = ?" (Only fid)
+    recover `shouldReturn` [(Issues.RunRunning, False)]
+    Just _ <- runQueryEffect tr $ Fixes.claimJob testPid fid
+    clearQueue
+    runTestBg frozenTime tr $ Impact.fixIssue testPid fid
+    dbOne @_ @Int tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ? AND status = 'queued'" (Only $ Aeson $ AE.toJSON $ Jobs.FixIssue testPid fid) `shouldReturn` 1
+    clearQueue
+    recover `shouldReturn` [(Issues.RunRunning, False)]
+    expire
+    recover `shouldReturn` [(Issues.RunTimedOut, True)]
+    Just _ <- runQueryEffect tr $ Fixes.claimJob testPid fid
+    dbExec tr "UPDATE apis.ai_routine_runs SET status = 'cancelled', finished_at = now() WHERE id = (SELECT agent_run_id FROM projects.issue_fix_jobs WHERE run_id = ?)" (Only fid)
+    expire
+    recover `shouldReturn` [(Issues.RunCancelled, True)]
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"
