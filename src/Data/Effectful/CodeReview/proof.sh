@@ -17,25 +17,37 @@ if [ -n "${2:-}" ]; then
   source_state() { git -c safe.directory='*' rev-parse HEAD 2>&1; git -c safe.directory='*' status --porcelain --untracked-files=no 2>&1; }
   before=$(source_state)
   SECONDS=0
+  started=$(date +%s%3N)
   # The command runs in another shell, so what the setup exports (a database's port, a toolchain's PATH) is saved for it.
   cat > /tmp/monoscope-setup-run.sh <<'SH'
 trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-setup.env' EXIT
 . /tmp/monoscope-setup.sh
 SH
-  if ! bash /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
+  if ! bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
     tail -c 1500 /tmp/monoscope-setup.log
     app_logs
     echo "monoscope-setup-reached: 0 $SECONDS"
     echo "monoscope-proof-failed: setup exited nonzero"
     exit 1
   fi
+  # Only forward typed measurements. Guest setup logs can contain credentials.
+  if [[ $started =~ ^[0-9]+$ ]]; then echo "monoscope-setup-ms: $(( $(date +%s%3N) - started ))"; fi
+  sed -nE 's/^\{"sandbox\.pg_template\.hit":(true|false),"sandbox\.pg_template\.ready_ms":([0-9]+)\}$/monoscope-pg: [\1,\2]/p' /tmp/monoscope-setup.log | tail -1
   # How far the setup got, for the host to keep the best one: 1 ran, 2 the app at /tmp/proof/app-url
   # answers below 500, 3 it answers and /tmp/proof/sessions holds a login per role (file name = role).
   took=$SECONDS stage=1 roles=
   url=$(head -n 1 /tmp/proof/app-url 2>/dev/null)
-  code=$([ -n "$url" ] && curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url")
+  read -r code port < <([ -n "$url" ] && curl -s -o /dev/null -w '%{http_code} %{remote_port}\n' --max-time 10 "$url")
   if [ "${code:-000}" -ge 500 ]; then echo "monoscope-setup-app: $url answered HTTP $code"; app_logs; fi
   if [ "${code:-000}" != 000 ] && [ "$code" -lt 500 ]; then
+    # Diagnostic only. For interpreted apps the listening process identifies the runtime.
+    if [[ $port =~ ^[0-9]{1,5}$ && -r /proc/net/tcp ]]; then
+      inode=$(awk -v port="$(printf ':%04X' "$port")" '$4 == "0A" && $2 ~ port "$" {print $10; exit}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+      if [[ $inode =~ ^[1-9][0-9]*$ ]]; then
+        fd=$(find /proc/[0-9]*/fd -lname "socket:\[$inode\]" -print -quit 2>/dev/null)
+        if [ -n "$fd" ]; then timeout 5 sha256sum "${fd%/fd/*}/exe" 2>/dev/null | awk '{print "monoscope-listener: " $1}'; fi
+      fi
+    fi
     stage=2
     roles=$(find /tmp/proof/sessions -maxdepth 1 -type f -size +0 -printf '%f,' 2>/dev/null)
     [ -n "$roles" ] && stage=3

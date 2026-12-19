@@ -14,7 +14,7 @@ import Data.Char (isDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), Outcome (..), Start (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), CheckRuntime (..), Outcome (..), Start (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -700,45 +700,11 @@ enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.O
 -- a benchmark, demo, story or test-harness page, a stub server, or sessions the setup invented rather than
 -- created through the app. A decision model reads the script; when the answers do not settle it, the setup is kept.
 approveSetup :: (DB es, LLM.LLM :> es, Log.Log :> es, Reader AuthContext :> es, Time.Time :> es) => Reviews.ReviewRun -> Text -> Eff es (Maybe Text)
-approveSetup run setup = case setupDefect setup of
+approveSetup run setup = case Reviews.setupDefect setup of
   Just defect -> pure $ Just defect
   Nothing -> do
     config <- (.config) <$> ask @AuthContext
     Decisions.decideOr "Proof setup check could not run; the setup is kept" Nothing config run.projectId Projects.UsageRoutine (AE.object ["repository" AE..= (run.owner <> "/" <> run.repo), "setup_script" AE..= setup]) Decisions.setupRejection
-
-
--- | What breaks a setup whatever the app, both found in Talstack's on 2026-12-12: a warm workspace is never
--- guaranteed, so @--offline@ misses a git dependency; and stub variables must be exported and outlive the app's
--- env file, whose empty placeholders otherwise send logins to a relative 404.
---
--- >>> setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\n./app"
--- Nothing
--- >>> setupDefect "set -a; . .env; set +a\nset -a; eval \"$(proof-stub workos)\"; set +a\n. .venv/bin/activate\n./app"
--- Nothing
--- >>> isJust $ setupDefect "cabal build --offline"
--- True
--- >>> isJust $ setupDefect "eval \"$(proof-stub workos)\"\n./app"
--- True
--- >>> isJust $ setupDefect "set -a; eval \"$(proof-stub workos)\"; set +a\nset -a\n. /tmp/proof/env\nset +a\n./app"
--- True
---
--- A setup that runs the prepared workspace's binary without building runs the base's code on the head side, and
--- nothing at all on a base no one prepared (the Talstack mirror's learned setup, 2026-12-18):
---
--- >>> map (isJust . setupDefect) ["\"$(cabal list-bin exe:app)\" &", "cabal build exe:app\n\"$(cabal list-bin exe:app)\" &"]
--- [True,False]
-setupDefect :: Text -> Maybe Text
-setupDefect setup
-  | "--offline" `T.isInfixOf` setup = Just "It builds with --offline, which needs a warm cache a fresh VM does not have; drop it, package registries and GitHub are reachable."
-  | "cabal list-bin" `T.isInfixOf` setup && not ("cabal build" `T.isInfixOf` setup) = Just "It runs the prepared workspace's binary without building it, so the head side runs the base's code; run `cabal build` for that executable first (incremental on the prepared build, seconds when only the pull request's modules changed)."
-  | T.null stub = Nothing
-  | lastAt "set -a" <= lastAt "set +a" = Just "It evals proof-stub outside set -a, so the app never sees the stub's variables; use `set -a; eval \"$(proof-stub …)\"; set +a`."
-  | any sourced (drop 1 $ lines stub) = Just "It loads an env file after proof-stub, so that file's values (often empty placeholders) replace the stub's; load env files first, then `set -a; eval \"$(proof-stub …)\"; set +a` just before starting the app."
-  | otherwise = Nothing
-  where
-    (before, stub) = T.breakOn "proof-stub" setup
-    lastAt marker = T.length $ fst $ T.breakOnEnd marker before
-    sourced line = any (`T.isPrefixOf` T.stripStart line) [". ", "source "] && not ("activate" `T.isInfixOf` line)
 
 
 -- | The learned proof setup, mirrored to the project wiki so people and agents can read and correct it.
@@ -907,7 +873,18 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
   where
     review pending
       | pending.revision /= pending.latestRevision = Reviews.supersedeRun pending >> retire pending
-      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` pending)) (traverse_ Reviews.releaseRun) $ \claimed ->
+      | otherwise = bracket (liftIO Workspace.hostSlots >>= (`Reviews.claimRun` pending)) (traverse_ Reviews.releaseRun) $ \claimed -> do
+          let admissionRun = maybe pending Reviews.leasedRun claimed
+          Log.logInfo "PR review admission"
+            $ AE.object
+              [ "run" AE..= admissionRun.id
+              , "project" AE..= admissionRun.projectId
+              , "repository" AE..= admissionRun.repo
+              , "number" AE..= admissionRun.number
+              , "command" AE..= fmap (.command) admissionRun.request
+              , "explicit" AE..= isJust (admissionRun.request >>= (.source))
+              , "claimed" AE..= isJust claimed
+              ]
           for_ claimed \lease@(Reviews.leasedRun -> run) ->
             Issues.getEventRoutine run.projectId Issues.EventPullRequest >>= \case
               Nothing -> do
@@ -1014,6 +991,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               widgets = [w | r <- toList result, e <- sortOn (\e -> not $ any (elem e.key . (.evidenceKeys)) r.findings) r.evidence, Just w <- [evidenceWidget r.windowStart r.windowEnd e]]
           pure $ Issues.CompletedResult findings Issues.PublishAnswer $ (Issues.reportAnswer body completed.result){Issues.widgets = viaNonEmpty AE.toJSON (take 4 widgets)}
       void $ Issues.completeRun context completion
+      Log.logInfo "PR review finished" (completed.id, runId, Reviews.setupOnly completed)
       unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun Reviews.AfterReview completed
 
     execute :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> ReviewCtx ()
@@ -1092,7 +1070,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         fmap join $ (if forked then pure Nothing else Reviews.proofRecipe run) >>= traverse \stored -> do
           changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) stored.revision pr.base.revision
           whenLeft_ changed $ Log.logAttention "Saved proof setup could not be compared" . (run.id,)
-          pure $ (stored & field @"failure" %~ (setupDefect stored.setup <|>)) <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
+          pure $ (stored & field @"failure" %~ (Reviews.setupDefect stored.setup <|>)) <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
       -- A push re-proves what the last review of this PR proved, with the scripts that worked; a claim whose code
       -- did not change cites that review's recording instead (Blacksmith's "tested commit"), when GitHub can compare the
       -- heads and the merge base is the same (a rebase changes what "before" shows). The model judges which files a recording exercises.
@@ -1159,6 +1137,20 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       unless (receipt.revision == case receipt.side of Agent.Base -> pr.base.revision; Agent.Head -> pr.head.revision) $ throwError $ ReviewFailure "Check receipt references another revision"
                       unlessM (Reviews.recordCheck run receipt) $ throwError $ ReviewFailure "Check receipt conflicts with recorded execution"
                       enlargeAfterOutOfMemory run.projectId run.owner run.repo receipt
+                      for_ receipt.runtime \timing ->
+                        Log.logInfo "Sandbox execution"
+                          $ AE.object
+                            [ "attempt" AE..= receipt.attemptId
+                            , "check" AE..= receipt.checkId
+                            , "side" AE..= receipt.side
+                            , "revision" AE..= receipt.revision
+                            , "sandbox.restore" AE..= timing.restore
+                            , "sandbox.ready_ms" AE..= timing.readyMs
+                            , "sandbox.listener_sha256" AE..= timing.listenerSha256
+                            , "sandbox.setup_ms" AE..= timing.setupMs
+                            , "sandbox.pg_template.hit" AE..= timing.pgHit
+                            , "sandbox.pg_template.ready_ms" AE..= timing.pgReadyMs
+                            ]
                       for_ receipt.restoreMs \ms -> do
                         Log.logInfo "Sandbox restore" $ AE.object ["sandbox.restore_ms" AE..= ms, "sandbox.restore_bytes_copied" AE..= receipt.restoreBytesCopied, "side" AE..= receipt.side]
                         Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
@@ -1179,7 +1171,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           Just setup
                             | browserReady
                             , not forked
-                            , maybe True (\r -> r.stage < 4 || r.setup /= setup) learned || isJust (setupDefect setup) ->
+                            , maybe True (\r -> r.stage < 4 || r.setup /= setup) learned || isJust (Reviews.setupDefect setup) ->
                                 approveSetup run setup >>= maybe keep \reason ->
                                   Left ("Monoscope's setup check rejected this setup. " <> reason <> " Record it again once it starts the repository's own app with logins it created.") <$ Reviews.recordSetupFailure lease setup reason
                           _ -> keep

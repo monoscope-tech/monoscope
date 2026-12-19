@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, CheckRuntime (..), RestoreStages (..), checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -218,7 +218,7 @@ instance AE.FromJSON Repository where
 
 
 newtype Fingerprint = Fingerprint Text
-  deriving stock (Eq)
+  deriving stock (Eq, Show)
   deriving newtype (AE.ToJSON)
 
 
@@ -529,14 +529,33 @@ data Command result where
   CopyFile :: Copy -> Command ()
   Checkpoint :: FilePath -> Command CheckpointData
   InspectCheckpoint :: FilePath -> Command CheckpointData
-  Resume :: (Sandbox, FilePath) -> Command Word64
+  Resume :: (Sandbox, FilePath) -> Command ResumeResult
   AttachCache :: (FilePath, Maybe FilePath) -> Command ()
   PublishCache :: () -> Command Bool
   BuildHead :: (Sandbox, FilePath, FilePath) -> Command ()
-  ResumeHead :: (Sandbox, FilePath, FilePath) -> Command Word64
+  ResumeHead :: (Sandbox, FilePath, FilePath) -> Command ResumeResult
   GetIdentity :: () -> Command (UUIDId "agent_allocation")
   ExecuteLogged :: LoggedCommand -> Command LogExit
   Close :: () -> Command ()
+
+
+data RestoreStages = RestoreStages {backingMs :: Double, cacheMs :: Double, cacheAttached :: Bool, checkpointBytes :: Word64, overlayMs :: Double, bootMs :: Double}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data ResumeResult = ResumeResult Word64 (Maybe RestoreStages)
+
+
+instance AE.FromJSON ResumeResult where
+  parseJSON value = case value of
+    AE.Object o -> ResumeResult <$> o AE..: "copied" <*> o AE..:? "profile"
+    _ -> flip ResumeResult Nothing <$> AE.parseJSON value
+
+
+data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Word64, setupMs :: Maybe Word64, pgHit :: Maybe Bool, pgReadyMs :: Maybe Word64, listenerSha256 :: Maybe Fingerprint}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data Execution = Execution {exitCode :: Int, stdout :: Text, stderr :: Maybe Text}
@@ -687,7 +706,7 @@ data Resources = Resources {cpus :: Word16, memoryMiB :: Word32}
 data ExecutionKey = ExecutionKey {id :: Identifier "execution", side :: Side, revision :: Revision}
 
 
-data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement, restoreMs :: Maybe Double, restoreBytesCopied :: Maybe Word64}
+data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement, restoreMs :: Maybe Double, restoreBytesCopied :: Maybe Word64, runtime :: Maybe CheckRuntime}
 
 
 data CheckExecution = Pending ExecutionKey | Measured ExecutionKey Measurement
@@ -728,7 +747,7 @@ data RegressionKind = ScriptCheck {sha256 :: Fingerprint} | InjectedTest {sha256
   deriving anyclass (AE.ToJSON)
 
 
-data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint, restoreMs :: Maybe Word64, restoreBytesCopied :: Maybe Word64}
+data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint, restoreMs :: Maybe Word64, restoreBytesCopied :: Maybe Word64, runtime :: Maybe CheckRuntime}
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON)
 
@@ -1386,7 +1405,7 @@ verifyArtifactRegression options request = do
           atomicModifyIORef'_ executions (<> [Pending key])
           persist Running
           started <- getMonotonicTimeNSec
-          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing Nothing
+          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing Nothing Nothing
           let logPath = directory </> (if side == Base then "base.log" else "head.log")
               change f = modifyIORef' observation f >> readIORef observation >>= update key
               checked :: RPC -> NonEmpty Text -> IO Text
@@ -1408,8 +1427,8 @@ verifyArtifactRegression options request = do
             ensure $ image.buildId == request.imageBuildId
             let Resources{cpus, memoryMiB} = shapeResources options.shape
                 sandbox = Sandbox image.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", checkout)
-            case baselineFor side of
-              Pristine -> rpc @() $ Create sandbox
+            stages <- case baselineFor side of
+              Pristine -> rpc (Create sandbox) $> Nothing
               PreparedCheckpoint snapshot -> do
                 startedRestore <- getMonotonicTimeNSec
                 verifySnapshot snapshot
@@ -1418,9 +1437,10 @@ verifyArtifactRegression options request = do
                     verifySnapshot base
                     pure $ ResumeHead (sandbox, snapshot.path, base.path)
                   _ -> pure $ Resume (sandbox, snapshot.path)
-                copied <- rpc resume
+                ResumeResult copied profile <- rpc resume
                 ready <- getMonotonicTimeNSec
                 change $ \measured -> measured{restoreMs = Just $ fromIntegral (ready - startedRestore) / 1000000, restoreBytesCopied = Just copied}
+                pure profile
             UUIDId allocation <- rpc $ GetIdentity ()
             let vm = UUID.toText allocation
             change $ \measured -> measured{vmId = Just vm}
@@ -1469,6 +1489,8 @@ verifyArtifactRegression options request = do
               when (side == Head && firstFrozen /= Just frozen) do
                 change $ \measured -> measured{reason = Just "Candidate changed the frozen regression files"}
                 invalid
+            preparedAt <- getMonotonicTimeNSec
+            change $ \measured -> measured{runtime = Just $ CheckRuntime stages ((preparedAt - started) `div` 1000000) Nothing Nothing Nothing Nothing}
             result <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-regression.sh"]) (Just "/workspace") False) logPath checkLogLimit CloseSandbox
             case result of
               LogLimit -> change $ \measured -> measured{status = OutputLimit, reason = Just "Check output limit"}
@@ -1503,7 +1525,13 @@ verifyArtifactRegression options request = do
           change $ \measured -> measured{durationMs = fromIntegral (ended - started) / 1000000, logBytes = fromIntegral $ BS.length log, logSha256 = sha log, tail = decodeUtf8With lenientDecode $ BS.drop (max 0 $ BS.length log - 4096) log, logPath = Just $ "/run/monoscope-review-output/check-" <> toText (identifierText checkId) <> "-" <> (if side == Base then "base" else "head") <> ".log"}
           measured <- readIORef observation
           let kind = case artifact.testPatch of Nothing -> Just $ ScriptCheck template.regressionSha256; Just _ -> case measured.testPatchDisposition of Just Injected -> Just $ InjectedTest template.regressionSha256; Just Retained -> Just $ RetainedTest template.regressionSha256; Nothing -> Nothing
-              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256 (ceiling <$> measured.restoreMs) measured.restoreBytesCopied
+              -- Accept only bounded measurements from guest output, never arbitrary log fields.
+              marker name = viaNonEmpty last $ mapMaybe (B8.stripPrefix name) $ filter ((<= 96) . B8.length) $ B8.lines log
+              enrich timing =
+                let setup = marker "monoscope-setup-ms: " >>= readMaybe @Word64 . B8.unpack
+                    pg = marker "monoscope-pg: " >>= AE.decodeStrict @(Bool, Word64)
+                 in timing{setupMs = setup, pgHit = fst <$> pg, pgReadyMs = snd <$> pg, listenerSha256 = marker "monoscope-listener: " >>= mkFingerprint . decodeUtf8}
+              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256 (ceiling <$> measured.restoreMs) measured.restoreBytesCopied (enrich <$> measured.runtime)
           publish (takeDirectory root </> identifierText receipt.id <> ".json") $ AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
           atomicModifyIORef'_ receipts (<> [receipt])
       results <- sortOn (\execution -> (currentKey execution).side /= Base) <$> readIORef executions

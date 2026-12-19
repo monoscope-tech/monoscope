@@ -138,7 +138,7 @@ recordCheck pid target receipt = do
       WHERE pr_review_checks.run_id IS NOT DISTINCT FROM EXCLUDED.run_id
         AND pr_review_checks.fix_run_id IS NOT DISTINCT FROM EXCLUDED.fix_run_id
         AND pr_review_checks.project_id = EXCLUDED.project_id
-        AND ('{"regression":null,"workspace":null}'::jsonb || pr_review_checks.receipt) = EXCLUDED.receipt
+        AND ('{"regression":null,"workspace":null,"runtime":null}'::jsonb || pr_review_checks.receipt) = EXCLUDED.receipt
     RETURNING TRUE
   |]
 
@@ -228,4 +228,4 @@ hasCheck pid target receipt = do
     <$> Hasql.interpOne
       [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.pr_review_checks
     WHERE id = #{receipt.id} AND project_id = #{pid} AND run_id IS NOT DISTINCT FROM #{rid} AND fix_run_id IS NOT DISTINCT FROM #{fid}
-      AND ('{"regression":null,"workspace":null}'::jsonb || receipt) = #{Aeson receipt}) |]
+      AND ('{"regression":null,"workspace":null,"runtime":null}'::jsonb || receipt) = #{Aeson receipt}) |]

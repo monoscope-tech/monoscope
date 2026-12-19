@@ -453,6 +453,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
         verifierSession <- UUID4.nextRandom
         proofCount <- newIORef (0 :: Int)
         repairs <- newIORef setupRepairs
+        lastInconclusive <- newIORef Nothing
         started <- getMonotonicTime
         -- A review's or fix's agent stops a minute before its job; both run on the long queue. At eight
         -- minutes a fix was killed before its first checkpoint, and its retry could only report the session lost.
@@ -701,16 +702,24 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                       Right supplied -> do
                         let fallback = guard ("proof-browser " `T.isInfixOf` supplied.shellCommand) *> hooks.browserSetup
                             proof = supplied{setup = supplied.setup <|> fallback} :: ProofArgs
-                        taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
-                        if taken >= proofBudget
-                          then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
+                            attempt = (proof.setup, proof.shellCommand)
+                        repeated <- (== Just attempt) <$> readIORef lastInconclusive
+                        if repeated
+                          then pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
                           else do
-                            let covered = proof.claim :| fold proof.covers
-                            hooks.progress $ Started covered
-                            recorded <- recordSides request outbox proof hooks
-                            -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
-                            when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
-                            snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
+                            taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
+                            if taken >= proofBudget
+                              then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
+                              else do
+                                let covered = proof.claim :| fold proof.covers
+                                hooks.progress $ Started covered
+                                recorded <- recordSides request outbox proof hooks
+                                writeIORef lastInconclusive $ case recorded of
+                                  Right (AgentError, _) -> Just attempt
+                                  _ -> Nothing
+                                -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
+                                when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
+                                snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
                     recordSides request outbox proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
