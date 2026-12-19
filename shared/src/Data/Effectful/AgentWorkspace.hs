@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, Operation (..), Prepared, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot, captureSnapshot, prepareHead, restoreSnapshot, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -36,7 +36,7 @@ import Pkg.Deriving (UUIDId (..), WrappedEnumSC (..))
 import Pkg.GitCommand qualified as HostGit
 import Relude hiding (Identity, identity, withFile)
 import Relude.Extra.Tuple (traverseToSnd)
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, findExecutable, getModificationTime, listDirectory, removePathForcibly, renameDirectory, renameFile)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getModificationTime, listDirectory, removePathForcibly, renameDirectory, renameFile)
 import System.Environment (getEnvironment)
 import System.FileLock (SharedExclusive (..), lockFile, tryLockFile, unlockFile, withFileLock, withTryFileLock)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
@@ -239,8 +239,13 @@ data Request = Request {projectId :: ProjectId, repository :: Repository, base :
 data Options = Options {cacheDir :: FilePath, image :: Text, bridge :: FilePath, script :: FilePath, dependencyArchive :: Maybe FilePath, remote :: Maybe FilePath}
 
 
+data CacheAccess = PrivateBuild | DefaultBranch
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" CacheAccess
+
+
 -- | 'Prepare' builds within its budget in seconds, slot wait included.
-data Operation = Lookup | Prepare FilePath Int | Archive | Restore
+data Operation = Lookup | Prepare CacheAccess FilePath Int | Archive | Restore
 
 
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
@@ -252,7 +257,7 @@ data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: Fi
   deriving anyclass (AE.FromJSON)
 
 
-data MaintenanceReport = MaintenanceReport {beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], removedImages :: [FilePath], recoveries :: [StageRecovery]}
+data MaintenanceReport = MaintenanceReport {diskUsedPercent :: Maybe Double, beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], removedImages :: [FilePath], recoveries :: [StageRecovery]}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -380,7 +385,7 @@ data ResourceCost = Unpriced
   deriving (AE.FromJSON, AE.ToJSON) via WrappedEnumSC 'Nothing "" ResourceCost
 
 
-data Manifest = Manifest {version :: Word8, identity :: Identity, assetDir :: FilePath, createdAt :: UTCTime, sha256 :: Fingerprint, durationMs :: Double, bytes :: Word64, cpus :: Word16, memoryMiB :: Word32, resourceCostStatus :: ResourceCost}
+data Manifest = Manifest {version :: Word8, cacheAccess :: Maybe CacheAccess, identity :: Identity, assetDir :: FilePath, createdAt :: UTCTime, sha256 :: Fingerprint, durationMs :: Double, bytes :: Word64, cpus :: Word16, memoryMiB :: Word32, resourceCostStatus :: ResourceCost}
   deriving stock (Generic)
   deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] Manifest
 
@@ -392,7 +397,33 @@ instance AE.FromJSON Manifest where
     pure manifest
 
 
-data Prepared = Prepared {manifest :: Manifest, path :: FilePath, outcome :: Outcome}
+data CacheHit = LocalNvme | S3Cold | Miss
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "" CacheHit
+
+
+data Promotion = Promoted | NotPromoted | SkippedFork | SkippedLock
+  deriving stock (Eq, Generic, Show)
+
+
+instance AE.ToJSON Promotion where
+  toJSON = \case
+    Promoted -> AE.Bool True
+    NotPromoted -> AE.Bool False
+    SkippedFork -> AE.String "skipped_fork"
+    SkippedLock -> AE.String "skipped_lock"
+
+
+data CacheReport = CacheReport {hit :: CacheHit, promoted :: Promotion, diskUsedBytes :: Word64}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+preparedCache :: Prepared -> Maybe CacheReport
+preparedCache prepared = prepared.cache
+
+
+data Prepared = Prepared {manifest :: Manifest, path :: FilePath, outcome :: Outcome, cache :: Maybe CacheReport}
   deriving stock (Generic)
   deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] Prepared
 
@@ -498,7 +529,11 @@ data Command result where
   CopyFile :: Copy -> Command ()
   Checkpoint :: FilePath -> Command CheckpointData
   InspectCheckpoint :: FilePath -> Command CheckpointData
-  Resume :: (Sandbox, FilePath) -> Command ()
+  Resume :: (Sandbox, FilePath) -> Command Word64
+  AttachCache :: (FilePath, Maybe FilePath) -> Command ()
+  PublishCache :: () -> Command Bool
+  BuildHead :: (Sandbox, FilePath, FilePath) -> Command ()
+  ResumeHead :: (Sandbox, FilePath, FilePath) -> Command Word64
   GetIdentity :: () -> Command (UUIDId "agent_allocation")
   ExecuteLogged :: LoggedCommand -> Command LogExit
   Close :: () -> Command ()
@@ -509,7 +544,7 @@ data Execution = Execution {exitCode :: Int, stdout :: Text, stderr :: Maybe Tex
   deriving anyclass (AE.FromJSON)
 
 
-data CheckpointData = CheckpointData {createdAt :: UTCTime, guestAssetBuildId :: ImageId}
+data CheckpointData = CheckpointData {createdAt :: UTCTime, guestAssetBuildId :: ImageId, cacheBytes :: Maybe Word64, cacheHit :: Maybe Bool}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
 
@@ -652,7 +687,7 @@ data Resources = Resources {cpus :: Word16, memoryMiB :: Word32}
 data ExecutionKey = ExecutionKey {id :: Identifier "execution", side :: Side, revision :: Revision}
 
 
-data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement, restoreMs :: Maybe Double}
+data Measurement = Measurement {status :: CheckState, exitCode :: Maybe Int, configuredResources :: Resources, resourceCostStatus :: ResourceCost, durationMs :: Double, logBytes :: Word32, logSha256 :: Fingerprint, tail :: Text, logPath :: Maybe Text, vmId :: Maybe Text, reason :: Maybe Text, sourceBefore :: Maybe Fingerprint, sourceAfter :: Maybe Fingerprint, testFilesSha256 :: Maybe Fingerprint, testPatchDisposition :: Maybe Placement, restoreMs :: Maybe Double, restoreBytesCopied :: Maybe Word64}
 
 
 data CheckExecution = Pending ExecutionKey | Measured ExecutionKey Measurement
@@ -693,7 +728,7 @@ data RegressionKind = ScriptCheck {sha256 :: Fingerprint} | InjectedTest {sha256
   deriving anyclass (AE.ToJSON)
 
 
-data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint, restoreMs :: Maybe Word64}
+data RegressionReceipt = RegressionReceipt {id :: Identifier "execution", attemptId :: Identifier "attempt", checkId :: Identifier "check", side :: Side, revision :: Revision, imageBuildId :: ImageId, workspace :: Maybe Fingerprint, scriptSha256 :: Fingerprint, regression :: Maybe RegressionKind, status :: CheckState, exitCode :: Maybe Int, durationMs :: Word64, cpus :: Word16, memoryMiB :: Word32, logBytes :: Word32, logSha256 :: Fingerprint, restoreMs :: Maybe Word64, restoreBytesCopied :: Maybe Word64}
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON)
 
@@ -803,18 +838,18 @@ runWorkspaceReal = interpret $ \env -> \case
     request <- decode @PruneRequest =<< readBounded requestFile 65536
     withOwner request.ownerPid $ prune RetainUnarchived options request
   RunWorkspace options operation requestFile -> liftIO do
-    let budget = case operation of Prepare _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
+    let budget = case operation of Prepare _ _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
     bounded "Workspace preparation or integrity verification" budget do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ case operation of
         Lookup -> do
           root <- canonicalizePath options.cacheDir
           withProjectLock root request.projectId $ lookupWorkspace options operation request
-        Prepare checkout seconds -> do
+        Prepare access checkout seconds -> do
           started <- getMonotonicTime
           lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) -> do
             left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
-            fmap (\prepared -> case prepared.outcome of Built _ miss -> Prepared prepared.manifest prepared.path (Built (ColdAfterWarm why) miss); (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare checkout left) request
+            fmap (\prepared -> case prepared.outcome of Built _ miss -> (prepared :: Prepared){outcome = Built (ColdAfterWarm why) miss}; (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare access checkout left) request
         (Archive; Restore) -> lookupWorkspace options operation request
   WithWorkspace options requestFile action -> localSeqUnliftIO env $ \unlift -> liftIO do
     outcome <- tryAny do
@@ -859,6 +894,27 @@ maintain options = do
     recovery <- forM recognized \pid -> do
       outcome <- tryAny $ reclaimLeases root pid >> recoverStages root options.remote pid
       pure (pid, outcome)
+    now <- getCurrentTime
+    disks <-
+      concat <$> forM recognized \pid -> do
+        let directory = root </> projectText pid </> "sticky"
+        present <- doesDirectoryExist directory
+        if not present
+          then pure []
+          else do
+            canonical directory
+            paths <- listDirectory directory
+            forM [directory </> name | name <- paths, Just key <- [T.stripSuffix ".ext4" (toText name)], isJust (mkFingerprint key)] \path -> do
+              status <- Posix.getSymbolicLinkStatus path
+              pure (posixSecondsToUTCTime $ Posix.modificationTimeHiRes status, pid, path)
+    let oldest = sortWith (\(used, _, _) -> used) disks
+        expiry = addUTCTime (negate $ 14 * nominalDay) now
+    pending <- filterM (\(_, _, path) -> doesFileExist (path <> ".pending")) oldest
+    backupFailures <- forM (take 2 pending) \(_, pid, path) -> do
+      outcome <- tryAny $ Timeout.timeout (90 * 1000000) $ backupCache options.remote pid path
+      pure [pid | isNothing $ join $ rightToMaybe outcome]
+    space <- rightToMaybe <$> tryAny (diskSpace root)
+    let pressure = maybe False (\(size, free) -> free < size `div` 5) space
     usedAfterRecovery <- allocated root
     budget <- either (const options.maxBytes) (\(size, free) -> pressureBudget (fromMaybe 15 options.minFreePercent) options.maxBytes size free usedAfterRecovery) <$> tryAny (diskSpace root)
     -- Every project is pruned each run, not only over budget: entries idle for a week leave for the remote anyway.
@@ -882,10 +938,25 @@ maintain options = do
         ([], [pid | (pid, Left _) <- recovery] <> [action.projectId | (_, Right actions) <- recovery, action <- actions, StageRecoveryFailed <- [action.outcome]], usedAfterRecovery)
         (sortOn (negate . toInteger . snd) initial)
     removedImages <- collectImages root recognized
+    -- Prefer rebuilding a checkout over throwing away its repository's whole package store.
+    remaining <- allocated root
+    for_ oldest \(used, _, path) -> when (pressure || remaining > budget || used < expiry)
+      $ void
+      $ withTryFileLock (path <> ".lock") Exclusive \_ -> do
+        status <- Posix.getSymbolicLinkStatus path
+        when (Posix.isRegularFile status && Posix.linkCount status == 1) do
+          (size, free) <- if pressure then diskSpace root else pure (0, 0)
+          overBudget <- if remaining > budget then (> budget) <$> allocated root else pure False
+          when (used == posixSecondsToUTCTime (Posix.modificationTimeHiRes status) && (overBudget || used < expiry || free < size * 35 `div` 100)) $ Posix.removeLink path
     after <- allocated root
-    pure $ MaintenanceReport before after budget (reverse reports) (reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] removedImages (concat [actions | (_, Right actions) <- recovery])
+    let utilization = do
+          (size, free) <- space
+          guard (size > 0)
+          pure $ 100 * (1 - fromIntegral free / fromIntegral size)
+    pure $ MaintenanceReport utilization before after budget (reverse reports) (concat backupFailures <> reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] removedImages (concat [actions | (_, Right actions) <- recovery])
   where
     allocated path = measureAllocation $ one path
+    diskSpace :: FilePath -> IO (Word64, Word64)
     diskSpace path = do
       output <- decodeUtf8 @Text <$> readProcessStdout_ (proc "df" ["-B1", "--output=size,avail", path])
       case mapMaybe (readMaybe . toString) . words <$> drop 1 (lines output) of
@@ -995,6 +1066,10 @@ reclaimStage staged proof = do
   saveStage staged $ StageRecovered saved
 
 
+checkpointFiles :: [FilePath]
+checkpointFiles = ["baseline.qcow2", "manifest.json", "last-used.json", "baseline.qcow2.verified", "cache.ext4"]
+
+
 recoverStages :: FilePath -> FilePath -> ProjectId -> IO [StageRecovery]
 recoverStages root remoteFile pid = do
   let parent = root </> projectText pid </> "workspaces"
@@ -1028,7 +1103,7 @@ recoverStages root remoteFile pid = do
                   else do
                     canonical content
                     listDirectory content
-              ensure $ all (`elem` ["baseline.qcow2", "manifest.json", "last-used.json"]) files
+              ensure $ all (`elem` checkpointFiles) files
               for_ files \file -> do
                 status <- Posix.getSymbolicLinkStatus $ content </> file
                 ensure $ Posix.isRegularFile status && Posix.linkCount status == 1
@@ -1132,7 +1207,7 @@ prune archivePolicy options request = do
           canonical entry
           Posix.getSymbolicLinkStatus entry >>= ensure . Posix.isDirectory
           names <- listDirectory entry
-          ensure $ all (`elem` ["manifest.json", "baseline.qcow2", "last-used.json"]) names
+          ensure $ all (`elem` checkpointFiles) names
           manifest <- decode @Manifest =<< readBounded (entry </> "manifest.json") 65536
           ensure $ manifest.identity.projectId == request.projectId && identityKey manifest.identity == key
           stamp <- tryIOError $ readBounded (entry </> "last-used.json") 65536
@@ -1168,6 +1243,9 @@ prune archivePolicy options request = do
       touched <- foldr max (posixSecondsToUTCTime 0) . rights <$> traverse (tryIOError . getModificationTime) [directory key, directory key </> "last-used.json"]
       stuck <- if touched < addUTCTime (negate $ 7 * nominalDay) now then not <$> leasedBy key else pure False
       if stuck then discard key else pure $ Kept key InvalidEntry
+    sticky <- case archivePolicy of
+      ArchiveIdle -> elem ("PROOF_CACHE_DRIVES", "1") <$> getEnvironment
+      RetainUnarchived -> pure False
     (before, leased) <- measure
     let initial = PruneReport request.projectId before before leased request.maxBytes (Seq.fromList unusable) [name | name <- names, name /= ".native.lock", isNothing $ mkFingerprint $ toText name] Unpriced
     save $ PruneRunning initial
@@ -1178,33 +1256,35 @@ prune archivePolicy options request = do
               then pure report
               else do
                 action <-
-                  if Posix.linkCount entry.status > 1
-                    then pure $ Kept entry.key Pinned
-                    else do
-                      diskFingerprint <- tryAny $ fingerprint $ directory entry.key </> "baseline.qcow2"
-                      case diskFingerprint of
-                        Left _ -> discard entry.key
-                        Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> discard entry.key
-                        Right _ -> do
-                          proof <- tryAny do
-                            let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) objectStore
-                            archived <- tryAny verify
-                            case (archived, archivePolicy) of
-                              (Right verified, _) -> pure verified
-                              (Left failure, RetainUnarchived) -> throwIO failure
-                              (Left _, ArchiveIdle) -> do
-                                void $ transfer root entry.manifest.identity Upload options.remote \remote' prefix connection' -> uploadCheckpoint remote' prefix connection' $ Prepared{manifest = entry.manifest, path = directory entry.key </> "baseline.qcow2", outcome = Cached}
-                                verify
-                          case proof of
-                            -- The remote cannot take it (over its object limit, or unreachable); a week unused, it goes.
-                            Left _ | idle entry -> discard entry.key
-                            Left _ -> pure $ Kept entry.key ArchiveUnavailable
-                            Right verified -> do
-                              removed <- tryAny $ withStage root (EvictionOperation verified) \temporary -> do
-                                let retired = temporary </> "entry"
-                                renameDirectory (directory entry.key) retired
-                                sync parent
-                              pure $ either (const $ EvictionFailed entry.key) (const $ Evicted entry.key) removed
+                  if
+                    | Posix.linkCount entry.status > 1 -> pure $ Kept entry.key Pinned
+                    | sticky && isJust entry.manifest.cacheAccess -> discard entry.key
+                    | otherwise -> do
+                        diskFingerprint <- tryAny $ fingerprint $ directory entry.key </> "baseline.qcow2"
+                        case diskFingerprint of
+                          Left _ -> discard entry.key
+                          Right measured | measured /= FileFingerprint entry.manifest.sha256 entry.manifest.bytes -> discard entry.key
+                          Right _ -> do
+                            proof <- tryAny do
+                              let verify = maybe (fail "No object storage") (\(remote, connection) -> verifyRemote remote connection entry.manifest.identity (manifestFingerprint entry.manifest)) objectStore
+                              archived <- tryAny verify
+                              case (archived, archivePolicy) of
+                                (Right verified, _) -> pure verified
+                                (Left failure, RetainUnarchived) -> throwIO failure
+                                (Left failure, ArchiveIdle) | sticky -> throwIO failure
+                                (Left _, ArchiveIdle) -> do
+                                  void $ transfer root entry.manifest.identity Upload options.remote \remote' prefix connection' -> uploadCheckpoint remote' prefix connection' $ Prepared{manifest = entry.manifest, path = directory entry.key </> "baseline.qcow2", outcome = Cached, cache = Nothing}
+                                  verify
+                            case proof of
+                              -- The remote cannot take it (over its object limit, or unreachable); a week unused, it goes.
+                              Left _ | idle entry -> discard entry.key
+                              Left _ -> pure $ Kept entry.key ArchiveUnavailable
+                              Right verified -> do
+                                removed <- tryAny $ withStage root (EvictionOperation verified) \temporary -> do
+                                  let retired = temporary </> "entry"
+                                  renameDirectory (directory entry.key) retired
+                                  sync parent
+                                pure $ either (const $ EvictionFailed entry.key) (const $ Evicted entry.key) removed
                 (after, pinned) <- measure
                 let updated = report{afterBytes = after, leaseBytes = pinned, entries = report.entries Seq.|> action}
                 save $ PruneRunning updated
@@ -1306,7 +1386,7 @@ verifyArtifactRegression options request = do
           atomicModifyIORef'_ executions (<> [Pending key])
           persist Running
           started <- getMonotonicTimeNSec
-          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing
+          observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing Nothing
           let logPath = directory </> (if side == Base then "base.log" else "head.log")
               change f = modifyIORef' observation f >> readIORef observation >>= update key
               checked :: RPC -> NonEmpty Text -> IO Text
@@ -1323,7 +1403,7 @@ verifyArtifactRegression options request = do
           privateWrite logPath ""
           -- A side's setup can build the head before it runs; a change to a widely imported Haskell module
           -- rebuilds much of the project even from a warm workspace.
-          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSystemTempDirectory "monoscope-verifier-snapshot" $ \private -> withSandbox pool options.bridge \rpc -> do
+          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSandbox pool options.bridge \rpc -> do
             image <- resolvePinned rpc options.image $ Just request.imageBuildId
             ensure $ image.buildId == request.imageBuildId
             let Resources{cpus, memoryMiB} = shapeResources options.shape
@@ -1331,14 +1411,16 @@ verifyArtifactRegression options request = do
             case baselineFor side of
               Pristine -> rpc @() $ Create sandbox
               PreparedCheckpoint snapshot -> do
-                let mutable = private </> "resume.qcow2"
-                copying <- getMonotonicTimeNSec
-                copySnapshot snapshot mutable
-                copied <- getMonotonicTimeNSec
-                change $ \measured -> measured{restoreMs = Just $ fromIntegral (copied - copying) / 1000000}
-                checkpoint <- rpc @CheckpointData $ InspectCheckpoint mutable
-                ensure $ checkpoint.guestAssetBuildId == request.imageBuildId
-                rpc @() $ Resume (sandbox, mutable)
+                startedRestore <- getMonotonicTimeNSec
+                verifySnapshot snapshot
+                resume <- case request.workspace of
+                  PreparedCheckpoint base | base.path /= snapshot.path -> do
+                    verifySnapshot base
+                    pure $ ResumeHead (sandbox, snapshot.path, base.path)
+                  _ -> pure $ Resume (sandbox, snapshot.path)
+                copied <- rpc resume
+                ready <- getMonotonicTimeNSec
+                change $ \measured -> measured{restoreMs = Just $ fromIntegral (ready - startedRestore) / 1000000, restoreBytesCopied = Just copied}
             UUIDId allocation <- rpc $ GetIdentity ()
             let vm = UUID.toText allocation
             change $ \measured -> measured{vmId = Just vm}
@@ -1421,7 +1503,7 @@ verifyArtifactRegression options request = do
           change $ \measured -> measured{durationMs = fromIntegral (ended - started) / 1000000, logBytes = fromIntegral $ BS.length log, logSha256 = sha log, tail = decodeUtf8With lenientDecode $ BS.drop (max 0 $ BS.length log - 4096) log, logPath = Just $ "/run/monoscope-review-output/check-" <> toText (identifierText checkId) <> "-" <> (if side == Base then "base" else "head") <> ".log"}
           measured <- readIORef observation
           let kind = case artifact.testPatch of Nothing -> Just $ ScriptCheck template.regressionSha256; Just _ -> case measured.testPatchDisposition of Just Injected -> Just $ InjectedTest template.regressionSha256; Just Retained -> Just $ RetainedTest template.regressionSha256; Nothing -> Nothing
-              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256 (ceiling <$> measured.restoreMs)
+              receipt = RegressionReceipt key.id request.attemptId checkId side revision request.imageBuildId (hashOf $ baselineFor side) template.scriptSha256 kind measured.status measured.exitCode (ceiling measured.durationMs) measured.configuredResources.cpus measured.configuredResources.memoryMiB measured.logBytes measured.logSha256 (ceiling <$> measured.restoreMs) measured.restoreBytesCopied
           publish (takeDirectory root </> identifierText receipt.id <> ".json") $ AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
           atomicModifyIORef'_ receipts (<> [receipt])
       results <- sortOn (\execution -> (currentKey execution).side /= Base) <$> readIORef executions
@@ -1508,23 +1590,31 @@ lookupWorkspace options operation request = do
         Revision baseText = request.base
         identity = Identity request.projectId request.repository request.base image.buildId (sha scriptBytes) dependency
         key = identityKey identity
+        sticky = ("PROOF_CACHE_DRIVES", "1") `elem` environment
     root <- canonicalizePath options.cacheDir
     let parent = root </> projectText request.projectId </> "workspaces"
         directory = parent </> toString (case key of Fingerprint value -> value)
         load = loadWorkspace identity image directory (rpc . InspectCheckpoint)
         locked :: IO a -> IO a
         locked = withProjectLock root request.projectId
+        -- Serialize a repository's builds before taking a host slot. A waiter rechecks the published base
+        -- and different bases can reuse the same warm build without racing its partial checkpoint.
+        preparing = withWorkspaceLock root request.projectId (takeFileName (cacheDisk root identity) <> ".prepare.lock")
         latestPointer = parent </> ("latest-" <> toString (lineage identity) <> ".json")
         -- The lineage's one unfinished build, until a build of it finishes; it is not any base's workspace.
         partial = parent </> ("partial-" <> toString (lineage identity))
         -- The lineage's latest build at another base. Missing, evicted or mismatched means a cold
         -- start; restoring verifies the copied disk's hash.
+        eligible :: Manifest -> Bool
+        eligible manifest = case operation of
+          Prepare DefaultBranch _ _ | sticky -> manifest.cacheAccess == Just DefaultBranch
+          _ -> True
         ancestorSnapshot =
           rightToMaybe <$> tryAny do
             name <- decode @FilePath =<< readBounded latestPointer 4096
             let ancestorDirectory = parent </> takeFileName name
             manifest <- decode @Manifest =<< readBounded (ancestorDirectory </> "manifest.json") 65536
-            ensure $ manifest.identity.projectId == identity.projectId && lineage manifest.identity == lineage identity
+            ensure $ eligible manifest && manifest.identity.projectId == identity.projectId && lineage manifest.identity == lineage identity
             pure $ Snapshot (ancestorDirectory </> "baseline.qcow2") manifest.sha256
         remoteFile = maybe (throwIO $ userError "No object storage is configured for workspace checkpoints") pure options.remote
         -- An archived checkpoint of @target@ (this request's, or an ancestor's), placed beside the local
@@ -1544,8 +1634,6 @@ lookupWorkspace options operation request = do
             liftIO $ ensure $ response.gorObjectInfo.oiSize == fromIntegral archived.bytes
             runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral archived.bytes + 1) .| CC.sinkHandle handle
           Posix.setFileMode disk 0o600
-          measured <- fingerprint disk
-          ensure $ measured == FileFingerprint archived.sha256 archived.bytes
           writeFileLBS (temporary </> "manifest.json") $ AE.encode (archived :: Manifest){assetDir = image.assetDir}
           Posix.setFileMode (temporary </> "manifest.json") 0o600
           restored <- maybe (invalidBecause "the downloaded checkpoint does not load") pure =<< loadWorkspace target image temporary (rpc . InspectCheckpoint)
@@ -1555,7 +1643,7 @@ lookupWorkspace options operation request = do
             Nothing -> do
               renameDirectory temporary destination
               sync parent
-              pure $ Prepared restored.manifest (destination </> "baseline.qcow2") Restored
+              pure $ Prepared restored.manifest (destination </> "baseline.qcow2") Restored Nothing
         -- With no local ancestor, the lineage's latest archived build, so a fresh node starts warm too.
         remoteAncestor =
           join <$> (`traverse` options.remote) \remote' ->
@@ -1567,7 +1655,7 @@ lookupWorkspace options operation request = do
                 runConduit $ response.gorObjectStream .| CC.takeE 65537 .| CC.sinkLazy
               ensure $ LBS.length encoded <= 65536
               latest <- decode @Manifest $ toStrict encoded
-              ensure $ latest.identity.projectId == identity.projectId && lineage latest.identity == lineage identity
+              ensure $ eligible latest && latest.identity.projectId == identity.projectId && lineage latest.identity == lineage identity
               ancestor <- maybe invalid pure =<< restoreFrom latest.identity (Just latest.sha256) remote'
               pure $ Snapshot ancestor.path ancestor.manifest.sha256
     case operation of
@@ -1579,14 +1667,15 @@ lookupWorkspace options operation request = do
       Restore -> locked load >>= maybe (restoreFrom identity request.expectedCheckpoint =<< remoteFile) (pure . Just)
       -- The build runs outside the project lock, so this tenant's other reviews keep looking up and
       -- leasing while it compiles; only publication is locked, and a build that lost the race is discarded.
-      Prepare checkout seconds -> do
+      Prepare access checkout seconds -> preparing do
         ensure $ isAbsolute checkout
         cleanCheckout <- canonicalizePath checkout
         saved <- locked load
         case saved of
           Just _ -> pure saved
-          Nothing ->
-            traverse (tryAny . restoreFrom identity request.expectedCheckpoint) options.remote >>= \case
+          Nothing -> do
+            let coldStore = if sticky && isNothing request.expectedCheckpoint then Nothing else options.remote
+            traverse (tryAny . restoreFrom identity request.expectedCheckpoint) coldStore >>= \case
               Just (Right (Just prepared)) -> pure $ Just prepared
               restored -> withSlot PreparePool $ withTempDirectory parent ".prepare-" \temporary -> withSystemTempDirectory "monoscope-native-baseline" \source -> do
                 let clean = source </> "checkout"
@@ -1605,9 +1694,18 @@ lookupWorkspace options operation request = do
                 void $ git ["-C", clean, "remote", "add", "origin", toString repoText]
                 started <- getMonotonicTimeNSec
                 let sandbox = Sandbox image.assetDir checkResources.cpus checkResources.memoryMiB RegistryCow (one ("/baseline", clean))
-                ancestor <- ancestorSnapshot >>= maybe remoteAncestor (pure . Just)
+                let disk = cacheDisk root identity
+                createDirectoryIfMissing True (takeDirectory disk)
+                canonical (takeDirectory disk)
+                lockKey <- sha . toStrict <$> git ["-C", clean, "ls-files", "-s", "-z", "--", "*.lock", "*.lockb", "*-lock.json", "pnpm-lock.yaml", "go.sum", "requirements*.txt", "cabal.project.freeze", "mise.toml", ".tool-versions"]
+                onDisk <- doesFileExist disk
+                hydrated <- case options.remote of
+                  Just config | sticky && not onDisk -> (== Just True) . join . rightToMaybe <$> tryAny (Timeout.timeout (25 * 1000000) $ hydrateCache config request.projectId disk lockKey)
+                  _ -> pure False
+                ancestor <- ancestorSnapshot >>= maybe (if sticky then pure Nothing else remoteAncestor) (pure . Just)
                 case ancestor of
                   Nothing -> do
+                    rpc $ AttachCache (disk, Nothing)
                     rpc @() $ Create sandbox
                     for_ [("/bin/mkdir" :: Text) :| ["-p", "/workspace"], "/bin/cp" :| ["-R", "/baseline/.", "/workspace"]] $ void . execute Nothing False
                   -- Warm start: the repository's latest build moves to this base. Ignored build output
@@ -1615,7 +1713,12 @@ lookupWorkspace options operation request = do
                   -- The ancestor's .git was writable by its build script, so it is replaced by the host's
                   -- checkout before root runs git. A failed warm start forgets the ancestor and retries cold.
                   Just snapshot -> handleAny (\failure -> removePathForcibly latestPointer >> throwIO (WarmStartFailed $ toText $ displayException failure)) do
-                    restoreSnapshot rpc image.buildId sandbox snapshot (source </> "ancestor.qcow2")
+                    verifySnapshot snapshot
+                    let pinned = temporary </> "ancestor.qcow2"
+                    cache <- locked $ pinCheckpoint snapshot.path pinned
+                    rpc $ AttachCache (disk, cache)
+                    for_ cache Posix.removeLink
+                    void $ rpc $ Resume (sandbox, pinned)
                     void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g reset --quiet --hard; g clean -fdq"]
                 void $ execute Nothing False $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
                 tracked <- git ["-C", clean, "ls-files", "-z"]
@@ -1647,9 +1750,10 @@ lookupWorkspace options operation request = do
                 ensure $ revision == baseText && before == after
                 checkpoint <- rpc @CheckpointData $ Checkpoint $ temporary </> "baseline.qcow2"
                 ensure $ checkpoint.guestAssetBuildId == image.buildId
-                measured <- fingerprint $ temporary </> "baseline.qcow2"
+                for_ ancestor $ const $ Posix.removeLink (temporary </> "ancestor.qcow2")
+                measured <- sealSnapshot $ temporary </> "baseline.qcow2"
                 ended <- getMonotonicTimeNSec
-                let manifest = Manifest 1 identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
+                let manifest = Manifest 1 (if sticky then Just access else Nothing) identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
                 Posix.setFileMode (temporary </> "manifest.json") 0o600
                 resumes <- if unfinished then maybe 1 (+ 1) . rightToMaybe <$> tryAny (decode @Int =<< readBounded (partial </> "resumes") 64) else pure 0
@@ -1665,20 +1769,40 @@ lookupWorkspace options operation request = do
                           renameDirectory temporary partial
                           sync parent
                           publish latestPointer $ takeFileName partial
-                          pure $ Just $ Prepared manifest (partial </> "baseline.qcow2") (Unfinished resumes)
+                          pure $ Just $ Prepared manifest (partial </> "baseline.qcow2") (Unfinished resumes) Nothing
                       | otherwise -> do
                           renameDirectory temporary directory
                           removePathForcibly partial
                           sync parent
                           publish latestPointer $ takeFileName directory
                           let miss = restored >>= either (Just . toText . displayException) (const Nothing)
-                          fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss)) <$> load
+                          fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss) Nothing) <$> load
+                reported <- forM result \prepared -> case (prepared.outcome, checkpoint.cacheBytes) of
+                  (Built{}, Just bytes) -> do
+                    promotion <- case access of
+                      PrivateBuild -> pure SkippedFork
+                      DefaultBranch -> do
+                        committed <- withTryFileLock (disk <> ".lock") Exclusive \_ -> do
+                          ok <- rpc @Bool (PublishCache ())
+                          when (ok && isJust options.remote) $ void $ tryAny do
+                            let archived = disk <> ".archived"
+                            recent <-
+                              rightToMaybe <$> tryAny do
+                                previous <- decode @Fingerprint =<< readBounded archived 256
+                                savedAt <- getModificationTime archived
+                                now <- getCurrentTime
+                                pure $ previous == lockKey && savedAt > addUTCTime (-nominalDay) now
+                            if recent == Just True then removePathForcibly (disk <> ".pending") else publish (disk <> ".pending") lockKey
+                          pure ok
+                        pure $ maybe SkippedLock (\ok -> if ok then Promoted else NotPromoted) committed
+                    pure prepared{cache = Just $ CacheReport (if hydrated then S3Cold else if checkpoint.cacheHit == Just True then LocalNvme else Miss) promotion bytes}
+                  _ -> pure prepared
                 -- A fresh build is archived where storage is configured, so another node restores it or starts warm from it.
                 -- Best effort: the build is saved here either way, and maintenance archives it before evicting it.
-                for_ ((,) <$> options.remote <*> result) \(remote', prepared) -> case prepared.outcome of
+                unless sticky $ for_ ((,) <$> options.remote <*> result) \(remote', prepared) -> case prepared.outcome of
                   Built{} -> void $ tryAny $ locked $ transfer root identity Upload remote' \remote prefix connection -> uploadCheckpoint remote prefix connection prepared
                   (Cached; Restored; Unfinished _) -> pass
-                pure result
+                pure reported
   where
     loadWorkspace :: Identity -> Image -> FilePath -> (FilePath -> IO CheckpointData) -> IO (Maybe Prepared)
     loadWorkspace identity image directory inspect = do
@@ -1692,12 +1816,12 @@ lookupWorkspace options operation request = do
           ensure $ manifest.identity == identity && manifest.assetDir == image.assetDir
           let path = directory </> "baseline.qcow2"
           canonical directory
-          measured <- fingerprint path
-          ensure $ measured.sha256 == manifest.sha256 && measured.bytes == manifest.bytes
+          verifySnapshot $ Snapshot path manifest.sha256
+          ensure . (== manifest.bytes) . fromIntegral . Posix.fileSize =<< Posix.getFileStatus path
           checkpoint <- inspect path
           ensure $ checkpoint.guestAssetBuildId == identity.imageBuildId
           publish (directory </> "last-used.json") =<< getCurrentTime
-          pure $ Just $ Prepared manifest path Cached
+          pure $ Just $ Prepared manifest path Cached Nothing
 
 
 mkRequest :: UUIDId "project" -> Text -> Text -> Maybe (UUIDId "guest_image") -> Either Text Request
@@ -1710,6 +1834,74 @@ leasedBaseline = maybe Pristine $ \leased -> PreparedCheckpoint $ Snapshot lease
 
 mkRegressionRequest :: UUIDId "project" -> UUIDId run -> UUIDId "agent_attempt" -> UUID -> Text -> ImageId -> Baseline -> Maybe Baseline -> AE.Value -> [(Text, Text)] -> Either Text (RegressionRequest ArtifactInput)
 mkRegressionRequest project run attempt session base image baseline headBaseline artifact revisions = first toText $ AET.parseEither AE.parseJSON $ AE.object ["projectId" AE..= project, "runId" AE..= run, "attemptId" AE..= attempt, "sessionId" AE..= session, "base" AE..= base, "imageBuildId" AE..= image, "headWorkspace" AE..= headBaseline, "workspace" AE..= baseline, "artifact" AE..= artifact, "revisions" AE..= revisions]
+
+
+-- Maintenance packs the immutable sparse disk. Never mount a guest filesystem or extract its paths on the host.
+backupCache :: FilePath -> ProjectId -> FilePath -> IO ()
+backupCache config project disk = withTempDirectory (takeDirectory disk) ".pack-" \stage -> do
+  let source = stage </> "cache.ext4"
+      packed = source <> ".zst"
+  key <- withFileLock (disk <> ".lock") Exclusive \_ -> do
+    key <- decode @Fingerprint =<< readBounded (disk <> ".pending") 256
+    Posix.createLink disk source
+    pure key
+  remote <- readRemote config
+  connection <- connectStorage remote
+  let prefix = cachePrefix project disk key
+  void $ readProcessStdout_ $ proc "zstd" ["-q", "-1", "-T1", source, "-o", packed]
+  measured <- fingerprint packed
+  ensure $ measured.bytes <= remote.maxBytes
+  withFile packed \handle bytes -> void $ storage connection $ Minio.putObject remote.bucket (prefix <> ".zst") (CC.sourceHandle handle) (Just $ fromIntegral bytes) Minio.defaultPutObjectOptions
+  let encoded = AE.encode measured
+  void $ storage connection $ Minio.putObject remote.bucket (prefix <> ".json") (CC.sourceLazy encoded) (Just $ LBS.length encoded) Minio.defaultPutObjectOptions
+  withFileLock (disk <> ".lock") Exclusive \_ -> do
+    publish (disk <> ".archived") key
+    pending <- decode @Fingerprint =<< readBounded (disk <> ".pending") 256
+    when (pending == key) $ Posix.removeLink (disk <> ".pending")
+
+
+cachePrefix :: ProjectId -> FilePath -> Fingerprint -> Text
+cachePrefix project disk key = projectPrefix project <> "sticky/" <> toText (takeFileName disk) <> "/" <> digestText key
+
+
+hydrateCache :: FilePath -> ProjectId -> FilePath -> Fingerprint -> IO Bool
+hydrateCache config project disk key = withTempDirectory (takeDirectory disk) ".hydrate-" \stage -> do
+  remote <- readRemote config
+  connection <- connectStorage remote
+  let prefix = cachePrefix project disk key
+      packed = stage </> "cache.zst"
+      raw = stage </> "cache.ext4"
+  encoded <- storage connection do
+    response <- Minio.getObject remote.bucket (prefix <> ".json") Minio.defaultGetObjectOptions
+    runConduit $ response.gorObjectStream .| CC.takeE 1025 .| CC.sinkLazy
+  expected <- decode @FileFingerprint $ toStrict encoded
+  ensure $ expected.bytes <= remote.maxBytes
+  withBinaryFile packed WriteMode \handle -> storage connection do
+    response <- Minio.getObject remote.bucket (prefix <> ".zst") Minio.defaultGetObjectOptions
+    liftIO $ ensure $ response.gorObjectInfo.oiSize == fromIntegral expected.bytes
+    runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral expected.bytes + 1) .| CC.sinkHandle handle
+  fingerprint packed >>= ensure . (== expected)
+  -- Bash counts file size in KiB. Bound decompression even for a corrupt frame.
+  void $ readProcessStdout_ $ proc "bash" ["-c", "ulimit -f 16777216 && exec zstd -qd --sparse \"$1\" -o \"$2\"", "hydrate", packed, raw]
+  withFile raw \_ bytes -> ensure $ bytes == 16 * 1024 ^ (3 :: Int)
+  Posix.setFileMode raw 0o400
+  withFileLock (disk <> ".lock") Exclusive \_ -> do
+    Posix.createLink raw disk
+    publish (disk <> ".archived") key
+    pure True
+
+
+-- Pin both halves under the project lock. A newer repository generation may belong to a different revision.
+pinCheckpoint :: FilePath -> FilePath -> IO (Maybe FilePath)
+pinCheckpoint source target = do
+  Posix.createLink source target
+  let disk = takeDirectory target </> "cache.ext4"
+  (Just disk <$ Posix.createLink (takeDirectory source </> "cache.ext4") disk)
+    `catchIOError` \err -> if isDoesNotExistError err then pure Nothing else throwIO err
+
+
+cacheDisk :: FilePath -> Identity -> FilePath
+cacheDisk root identity = root </> projectText identity.projectId </> "sticky" </> toString (digestText $ sha $ toStrict $ AE.encode identity.repository) <> ".ext4"
 
 
 leaseWorkspace :: Options -> Request -> (Maybe Leased -> IO a) -> IO a
@@ -1725,10 +1917,9 @@ leaseWorkspace options request action = do
           Posix.setFileMode parent 0o700
           bracketOnError (createTempDirectory parent ".lease-") removePathForcibly \directory -> bracketOnError (lockFile (directory </> "held.lock") Exclusive) unlockFile \held -> do
             let immutable = directory </> "baseline.qcow2"
-                mutable = directory </> "resume.qcow2"
-            Posix.createLink value.path immutable
-            copySnapshot (Snapshot immutable value.manifest.sha256) mutable
-            pure (Leased value{path = immutable} mutable, held)
+            void $ pinCheckpoint value.path immutable
+            rememberSnapshot (Snapshot immutable value.manifest.sha256)
+            pure (Leased value{path = immutable} immutable, held)
     )
     (\prepared -> withProjectLock root request.projectId $ for_ prepared \(leased, held) -> removePathForcibly (takeDirectory leased.resumePath) >> unlockFile held)
     (action . fmap fst)
@@ -1758,7 +1949,11 @@ identityKey = sha . toStrict . Encoding.encodingToLazyByteString . AE.genericToE
 
 
 withProjectLock :: FilePath -> ProjectId -> IO a -> IO a
-withProjectLock root projectId action = do
+withProjectLock root projectId = withWorkspaceLock root projectId ".native.lock"
+
+
+withWorkspaceLock :: FilePath -> ProjectId -> FilePath -> IO a -> IO a
+withWorkspaceLock root projectId name action = do
   createDirectoryIfMissing True root
   canonical root
   let project = root </> projectText projectId
@@ -1768,7 +1963,7 @@ withProjectLock root projectId action = do
     canonical path
     Posix.setFileMode path 0o700
     sync path
-  withFileLock (workspaces </> ".native.lock") Exclusive $ const action
+  withFileLock (workspaces </> name) Exclusive $ const action
 
 
 readRemote :: FilePath -> IO Remote
@@ -1801,29 +1996,29 @@ prepareHead options script image leased revision directory
   | otherwise = withSandbox (VerifierPool options.shape) options.bridge \rpc -> do
       resolved <- resolvePinned rpc options.image $ Just image
       ensure $ resolved.buildId == image
-      let mutable = directory </> "head-resume.qcow2"
+      let headPath = directory </> "head.qcow2"
           run cwd argv = do
             result <- rpc @Execution $ Execute $ GuestCommand argv cwd True
             unless (result.exitCode == 0) $ throwIO $ userError $ "Head build step failed: " <> toString (T.takeEnd 600 result.stdout)
           git args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
-      copySnapshot (Snapshot leased.prepared.path leased.prepared.manifest.sha256) mutable
       let Resources{cpus, memoryMiB} = shapeResources options.shape
-      rpc @() $ Resume (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), mutable)
+      rpc @() $ BuildHead (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), leased.resumePath, headPath)
       for_ ["/workspace", "/checkout/.git"] \path -> run (Just "/") $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
       traverse_ (run (Just "/") . git) [["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision], ["checkout", "--quiet", "--detach", revisionText revision]]
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"
       run (Just "/") $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
       run (Just "/workspace") $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
-      PreparedCheckpoint <$> captureSnapshot rpc image (directory </> "head.qcow2")
+      PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
 
--- | The guest a pinned run needs: the configured one, or the previous build a guest rebuild keeps
--- beside it as @<guest>.prev@, so a run pinned before the swap still finishes on its own image.
+-- | Retained fixes can outlive both the configured guest and its previous build.
 resolvePinned :: RPC -> Text -> Maybe ImageId -> IO Image
 resolvePinned rpc path expected = do
   image <- rpc @Image $ Resolve path
   case expected of
-    Just build | image.buildId /= build -> either (const image) (\kept -> bool image kept (kept.buildId == build)) <$> tryAny (rpc @Image $ Resolve $ path <> ".prev")
+    Just build@(ImageId pinned) | image.buildId /= build -> do
+      let matching selector = mfilter ((== build) . (.buildId)) . rightToMaybe <$> tryAny (rpc @Image $ Resolve selector)
+      matching (UUID.toText pinned) >>= maybe (fromMaybe image <$> matching (path <> ".prev")) pure
     (Nothing; Just _) -> pure image
 
 
@@ -1832,29 +2027,43 @@ captureSnapshot rpc image path = do
   checkpoint <- rpc $ Checkpoint path
   ensure $ checkpoint.guestAssetBuildId == image
   canonical path
-  Posix.setFileMode path 0o600
-  measured <- fingerprint path
+  measured <- sealSnapshot path
   sync path
   sync $ takeDirectory path
   pure $ Snapshot path measured.sha256
 
 
--- | Resume a verified private copy; the retained disk remains immutable.
-restoreSnapshot :: RPC -> ImageId -> Sandbox -> Snapshot -> FilePath -> IO ()
-restoreSnapshot rpc image sandbox snapshot destination = do
-  copySnapshot snapshot destination
-  checkpoint <- rpc $ InspectCheckpoint destination
-  ensure $ checkpoint.guestAssetBuildId == image
-  rpc $ Resume (sandbox, destination)
+sealSnapshot :: FilePath -> IO FileFingerprint
+sealSnapshot path = do
+  Posix.setFileMode path 0o444
+  measured <- fingerprint path
+  rememberSnapshot (Snapshot path measured.sha256)
+  pure measured
 
 
-copySnapshot :: Snapshot -> FilePath -> IO ()
-copySnapshot snapshot destination = do
+snapshotStamp :: Snapshot -> IO Text
+snapshotStamp snapshot = do
+  status <- Posix.getSymbolicLinkStatus snapshot.path
+  ensure $ Posix.isRegularFile status
+  pure $ show @Text (Posix.deviceID status, Posix.fileID status, Posix.fileSize status, Posix.modificationTimeHiRes status) <> " " <> digestText snapshot.sha256
+
+
+rememberSnapshot :: Snapshot -> IO ()
+rememberSnapshot snapshot = publish (snapshot.path <> ".verified") =<< snapshotStamp snapshot
+
+
+-- A lease hard-links a verified inode. Its parent directory and the note are host-only.
+verifySnapshot :: Snapshot -> IO ()
+verifySnapshot snapshot = do
   canonical snapshot.path
-  withFile snapshot.path $ \source _ -> withBinaryFile destination WriteMode $ \target -> LBS.hPut target =<< LBS.hGetContents source
-  Posix.setFileMode destination 0o600
-  copied <- fingerprint destination
-  ensure $ copied.sha256 == snapshot.sha256
+  before <- snapshotStamp snapshot
+  known <- tryIOError $ readBounded (snapshot.path <> ".verified") 1024
+  unless ((rightToMaybe known >>= AE.decodeStrict) == Just before) do
+    measured <- fingerprint snapshot.path
+    ensure $ measured.sha256 == snapshot.sha256
+    ensure . (== before) =<< snapshotStamp snapshot
+    Posix.setFileMode snapshot.path 0o444
+    publish (snapshot.path <> ".verified") before
 
 
 fingerprint :: FilePath -> IO FileFingerprint
@@ -2026,7 +2235,7 @@ data BridgePhase = Ready | ReplyPending
 -- (idle I/O could starve a guest outright), so ingestion and web requests preempt a guest's compile.
 withSandboxRelease :: Pool -> FilePath -> (AllocationOutcome -> IO ()) -> (RPC -> IO a) -> IO a
 withSandboxRelease pool bridge released action = withSlot pool do
-  environment <- filter (\(key, _) -> key `elem` ["PATH", "HOME", "XDG_CACHE_HOME"] || "GONDOLIN_" `isPrefixOf` key) <$> getEnvironment
+  environment <- filter (\(key, _) -> key `elem` ["PATH", "HOME", "XDG_CACHE_HOME", "PROOF_CACHE_DRIVES"] || "GONDOLIN_" `isPrefixOf` key) <$> getEnvironment
   ionice <- findExecutable "ionice"
   let lowest = ["-n", "19", bridge]
       (program, arguments) = maybe ("nice", lowest) (,["-c", "2", "-n", "7", "nice"] <> lowest) ionice

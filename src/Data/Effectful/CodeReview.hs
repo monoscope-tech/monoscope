@@ -38,6 +38,7 @@ import Relude
 import System.Config (newProbeManagers, resolveHost)
 import System.Directory (doesFileExist, listDirectory, removeFile, removePathForcibly)
 import System.Environment (getEnvironment)
+import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError, isEOFError, tryIOError)
@@ -232,7 +233,7 @@ data CodeReview :: Effect where
   -- | Makes the workspace checkpoint at the request's base available on this host: already here,
   -- restored from object storage, or built (warm from the repository's latest build when one exists).
   -- Runs outside any review's budget.
-  PrepareRepository :: Checkout.Fetch -> CodeReview m (Either Text Workspace.Outcome)
+  PrepareRepository :: Maybe (UUIDId "guest_image") -> Checkout.Fetch -> CodeReview m (Either Text (Maybe (Workspace.Outcome, Maybe Workspace.CacheReport)))
   -- | The configured guest image's build, which a fix run pins before its first check.
   ResolveImage :: CodeReview m (Either Text (UUIDId "guest_image"))
   AdmitRegression :: SessionIdentity m (UUIDId "agent_attempt") -> AdmissionRequest -> (KnowledgeRequest -> m (Either Text AE.Value)) -> (ModelCall -> m ()) -> (ModelUsage -> m ()) -> (AllocationReceipt -> m ()) -> CodeReview m (Either Text AdmissionDecision)
@@ -344,18 +345,22 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
     case mode of
       BoundedPatch -> launch (SourcePatchTask request) $ callbacks Nothing Nothing $ DraftText validateText
       CheckoutHarness -> launch (SourceTask request) $ callbacks (Just $ unlift . recordAllocation) (Just $ unlift . recordCheck) $ StructuredDraft validateValue
-  PrepareRepository request -> liftIO case (artifactStore, hostConfig) of
+  PrepareRepository image request -> liftIO case (artifactStore, hostConfig) of
     (Just store, Right (Just host))
       | Just configured <- host.workspace -> withSystemTempDirectory "monoscope-prepare-request" \directory -> runExceptT do
           let requestFile = directory </> "request.json"
               run operation = ExceptT $ runEff $ Workspace.runWorkspaceReal $ Workspace.runWorkspace (Workspace.Options store.cacheDir host.image host.bridge configured.script configured.dependencyArchive configured.remote) operation requestFile
-          liftIO . writeFileLBS requestFile . AE.encode =<< except (Workspace.mkRequest request.projectId request.repository request.base Nothing)
+          liftIO . writeFileLBS requestFile . AE.encode =<< except (Workspace.mkRequest request.projectId request.repository request.base image)
           -- A checkpoint already on this host needs no checkout.
-          prepared <-
-            run Workspace.Lookup >>= \case
-              Just cached -> pure cached
-              Nothing -> maybe (throwE "Workspace preparation returned no checkpoint") pure =<< ExceptT (join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ -> runExceptT $ run $ Workspace.Prepare fetched.directory Workspace.buildSeconds))
-          pure $ Workspace.preparedOutcome prepared
+          let report prepared = (Workspace.preparedOutcome prepared, Workspace.preparedCache prepared)
+              admission = store.cacheDir </> nativeKey (request.projectId, request.repository) <> ".prepare.lock"
+          run Workspace.Lookup >>= \case
+            Just cached -> pure $ Just $ report cached
+            -- A waiting checkout would tie up a job runner and spend its hour before compilation starts.
+            Nothing ->
+              ExceptT $ sequenceA <$> withTryFileLock admission Exclusive \_ -> runExceptT do
+                prepared <- ExceptT $ join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ access -> runExceptT $ run $ Workspace.Prepare access fetched.directory Workspace.buildSeconds)
+                maybe (throwE "Workspace preparation returned no checkpoint") (pure . report) prepared
     _ -> pure $ Left "Workspace preparation is not configured on this host"
   ResolveImage -> liftIO case hostConfig of
     Right (Just host) -> first show <$> tryAny (Workspace.withSandboxRelease (Workspace.VerifierPool Workspace.Standard) host.bridge (const pass) \rpc -> (\(Workspace.ImageId build) -> UUIDId build) . (.buildId) <$> rpc (Workspace.Resolve host.image))
@@ -795,7 +800,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                     _ -> receive supplied ready (remaining - bool 0 1 phase) submissions (if invalidates then Nothing else accepted)
                         Right (Right (Checkout ())) -> case (supplied, artifactStore) of
                           (Nothing, Just configured) -> do
-                            prepared <- Checkout.withCheckout configured source \fetched evidence -> do
+                            prepared <- Checkout.withCheckout configured source \fetched evidence _ -> do
                               let checkout = fetched{Checkout.policy = Policy.policy role (revisionText fetched.base) (revisionText fetched.head) fetched.rootInstructions}
                                   deliver ready readySession = (writeMessage (Right ready :: Either Text Checkout.Prepared) >> receive (Just ready) readySession remaining submissions accepted) `finally` stop
                                   own :: Request run -> Maybe (UUIDId "guest_image") -> Guest.Setup -> Maybe Checkout.Envelope -> Guest.Host -> IO (Either Text result)
@@ -1073,7 +1078,7 @@ runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondEx
   FixRepository _ request _ _ _ _ _ _ _ _ check -> case respondFix request of
     Left message -> pure $ Left message
     Right outcome -> localSeqUnliftIO env $ \unlift -> sequenceA <$> traverse (\result -> (>>= matchingReview result) <$> unlift (check result)) outcome
-  PrepareRepository _ -> pure $ Right Workspace.Cached
+  PrepareRepository _ _ -> pure $ Right $ Just (Workspace.Cached, Nothing)
   ResolveImage -> pure $ Right $ UUIDId UUID.nil
   AdmitRegression _ request _ _ _ _ -> pure $ respondAdmission request
   ReviewVerifiedFix _ request verified _ _ _ _ -> pure $ respondReview request >>= reviewOutcome request verified

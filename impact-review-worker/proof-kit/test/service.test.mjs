@@ -88,3 +88,35 @@ test('overlay extracts only the bytes pinned for its asset', async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('postgres templates retain seeds across boots and isolate writes and migration keys', async t => {
+  let bin;
+  try { bin = execFileSync('pg_config', ['--bindir'], { encoding: 'utf8' }).trim(); } catch { return t.skip('requires local PostgreSQL'); }
+  if (!existsSync(join(bin, 'initdb')) || process.getuid?.() === 0) return t.skip('requires unprivileged initdb');
+  const root = mkdtempSync(join(tmpdir(), 'proof-pg-')), mise = join(root, 'mise');
+  writeFileSync(mise, `#!/bin/sh\necho "${join(bin, '..')}"\n`, { mode: 0o755 });
+  const service = (...args) => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, ...args], {
+    env: { ...process.env, PROOF_SERVICES: root, PROOF_MISE: mise, PROOF_PG_TEMPLATES: join(root, 'templates') }, encoding: 'utf8', stdio: 'pipe',
+  }).trim();
+  const sql = (url, query) => execFileSync(join(bin, 'psql'), [url, '-XAtc', query], { encoding: 'utf8' }).trim();
+  const stop = () => execFileSync(join(bin, 'pg_ctl'), ['-D', join(root, 'postgres/data'), 'stop', '-m', 'fast'], { stdio: 'pipe' });
+  try {
+    const warm = service('warm', 'postgres');
+    assert.ok(existsSync(join(warm, 'PG_VERSION')));
+    const db = service('start', 'postgres');
+    sql(db, 'create table seeds as select 42 as id');
+    service('snapshot', 'postgres', '--template', 'v1');
+    const clone = () => service('start', 'postgres', '--template', 'v1');
+    const first = clone();
+    assert.equal(sql(first, 'select id from seeds'), '42');
+    sql(first, 'delete from seeds');
+    stop();
+    assert.equal(sql(clone(), 'select id from seeds'), '42');
+    stop();
+    const changed = service('start', 'postgres', '--template', 'v2');
+    assert.equal(sql(changed, "select to_regclass('seeds') is null"), 't');
+  } finally {
+    if (existsSync(join(root, 'postgres/data/postmaster.pid'))) stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

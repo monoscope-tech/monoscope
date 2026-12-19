@@ -14,7 +14,7 @@ import Data.Char (isDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (Outcome (..), Start (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), Outcome (..), Start (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -495,7 +495,7 @@ evidenceWindow begin end = And (Cmp GTEq timestamp (TimestampLit $ toText $ iso8
 
 
 -- | A comment delivery carries no PR head, so read it with the installation token
--- before recording the ask; the 👀 reaction tells the asker it was queued.
+-- before recording the ask.
 requestReview :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
 requestReview request = runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
@@ -507,7 +507,9 @@ requestReview request = runErrorNoCallStack @Text do
   let reply message = whenLeftM_ (Git.publishPullRequestComment conn ref request.number Nothing message) $ Log.logAttention "Could not reply to a pull request" . (request.owner,request.repo,request.number,)
       acknowledge reaction message = case request.target of
         Git.SubmittedReview rid -> reply $ "[Review](#pullrequestreview-" <> show rid <> ") " <> message
-        Git.Comment thread cid -> whenLeftM_ (Git.reactToComment conn ref thread cid reaction) $ const $ reply message
+        Git.Comment thread cid -> do
+          reacted <- Git.reactToComment conn ref thread cid reaction
+          when (isLeft reacted || request.ask.command `elem` [Reviews.Review, Reviews.Prove, Reviews.Setup]) $ reply message
       -- No new run: the latest finished review's comment is redrawn with or without the dismissal.
       dismissal who =
         Reviews.setDismissal request who >>= \case
@@ -534,7 +536,14 @@ requestReview request = runErrorNoCallStack @Text do
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
         if Reviews.answered reception
-          then acknowledge "eyes" "Request queued for this pull request."
+          then
+            acknowledge "eyes"
+              $ "Request queued for `"
+              <> T.take 8 pr.head.revision
+              <> "`. "
+              <> if request.ask.command == Reviews.Setup
+                then "I’ll check the repository setup."
+                else "I’ll post progress here once the workspace is ready. A first build can take several minutes."
           else reply $ case reception of
             Reviews.Unmapped -> "I couldn’t queue this request. Connect this repository to a service in Monoscope first."
             _ -> "I couldn’t queue this request. Check that the pull request is open and this repository is connected to Monoscope."
@@ -611,7 +620,7 @@ replyOnPr repository@(_, owner, repo) number message =
 -- repository start warm; a no-op when that checkpoint already exists. The first build of a
 -- repository is cold; later ones start from its latest build and compile incrementally.
 prepareReviewWorkspace :: Reviews.ReviewId -> ATBackgroundCtx ()
-prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> prepareRevision (Jobs.PrepareReviewWorkspace rid) (runRepository run) \conn ->
+prepareReviewWorkspace rid = whenJustM (Reviews.getRun rid) \run -> whenM (Reviews.workspaceNeeded run) $ prepareRevision (Jobs.PrepareReviewWorkspace rid) (runRepository run) \conn ->
   -- Runs queued before the base was recorded look it up.
   maybe ((.base.revision) <$> (either throwError pure =<< Git.getPullRequest conn (Git.RepoRef run.owner run.repo run.revision) run.number)) pure run.base
 
@@ -662,7 +671,7 @@ setupInput path =
 
 
 prepareRevision :: Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> (Git.GitConn -> Eff (Error Text ': ATBackgroundEffects) Text) -> ATBackgroundCtx ()
-prepareRevision job repository@(pid, owner, repo) revisionOf = prepareWorkspace "Review" job repository do
+prepareRevision job repository@(pid, owner, repo) revisionOf = prepareWorkspace "Review" Nothing job repository do
   (_, _, _, conn) <- either throwError pure =<< reviewConnection repository
   revision <- revisionOf conn
   pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> owner <> "/" <> repo <> ".git", base = revision, head = revision, gitToken = conn.token.reveal}
@@ -676,7 +685,7 @@ runRepository run = (run.projectId, run.owner, run.repo)
 -- fix's hour goes to the fix and not to a cold build of the customer's stack.
 prepareFixWorkspace :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 prepareFixWorkspace pid fid =
-  Fixes.getRun pid fid >>= \loaded -> for_ (fromRight Nothing loaded) \run -> prepareWorkspace "Fix" (Jobs.PrepareFixWorkspace pid fid) (pid, run.setup.owner, run.setup.repo) do
+  Fixes.getRun pid fid >>= \loaded -> for_ (fromRight Nothing loaded) \run -> prepareWorkspace "Fix" (Just run.setup.imageBuildId) (Jobs.PrepareFixWorkspace pid fid) (pid, run.setup.owner, run.setup.repo) do
     cfg <- (.config) <$> ask @AuthContext
     token <- either throwError pure =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
     pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> run.setup.owner <> "/" <> run.setup.repo <> ".git", base = Fixes.revisionText run.setup.base, head = Fixes.revisionText run.setup.base, gitToken = token}
@@ -827,23 +836,27 @@ proofMemoryPrompt owner repo guide scripts proven =
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran
 -- out of time queues @job@ again to resume from its progress, for up to four budgets in a row.
-prepareWorkspace :: Text -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
-prepareWorkspace kind job repository fetch = do
+prepareWorkspace :: Text -> Maybe (UUIDId "guest_image") -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
+prepareWorkspace kind image job repository fetch = do
   started <- liftIO getMonotonicTime
-  outcome <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository >>= either throwError pure
+  result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository image >>= either throwError pure
+  let outcome = fmap fst <$> result
+  for_ (join (rightToMaybe result) >>= snd) \cache ->
+    Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes])
   ended <- liftIO getMonotonicTime
   Metrics.recordMs Metrics.workspacePrepareHist ((ended - started) * 1000)
     . one
     . ("outcome",)
     . OA.toAttribute @Text
-    $ either (const "failed") (\case Workspace.Cached -> "cached"; Workspace.Restored -> "restored"; Workspace.Built Workspace.Cold _ -> "cold"; Workspace.Built Workspace.Warm _ -> "warm"; Workspace.Built (Workspace.ColdAfterWarm _) _ -> "cold_after_warm"; Workspace.Unfinished _ -> "unfinished") outcome
+    $ either (const "failed") (maybe "deferred" \case Workspace.Cached -> "cached"; Workspace.Restored -> "restored"; Workspace.Built Workspace.Cold _ -> "cold"; Workspace.Built Workspace.Warm _ -> "warm"; Workspace.Built (Workspace.ColdAfterWarm _) _ -> "cold_after_warm"; Workspace.Unfinished _ -> "unfinished") outcome
   case outcome of
     Left err -> Log.logAttention (kind <> " workspace preparation failed") (repository, err)
-    Right (Workspace.Built (Workspace.ColdAfterWarm why) _) -> Log.logAttention (kind <> " workspace built cold after its warm start failed") (repository, why)
-    Right (Workspace.Unfinished n)
+    Right Nothing -> Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 30 now) job
+    Right (Just (Workspace.Built (Workspace.ColdAfterWarm why) _)) -> Log.logAttention (kind <> " workspace built cold after its warm start failed") (repository, why)
+    Right (Just (Workspace.Unfinished n))
       | n < 4 -> Log.logInfo (kind <> " workspace build ran out of time; resuming") (repository, n) >> Jobs.scheduleJob Jobs.WakeNow job
       | otherwise -> Log.logAttention (kind <> " workspace build did not finish in four budgets") (repository, n)
-    Right prepared -> Log.logInfo (kind <> " workspace ready") (repository, prepared)
+    Right (Just prepared) -> Log.logInfo (kind <> " workspace ready") (repository, prepared)
 
 
 -- | The bounded label 'Metrics.reviewFailures' counts a failure under, from its logged detail.
@@ -1133,7 +1146,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       unless (receipt.revision == case receipt.side of Agent.Base -> pr.base.revision; Agent.Head -> pr.head.revision) $ throwError $ ReviewFailure "Check receipt references another revision"
                       unlessM (Reviews.recordCheck run receipt) $ throwError $ ReviewFailure "Check receipt conflicts with recorded execution"
                       enlargeAfterOutOfMemory run.projectId run.owner run.repo receipt
-                      for_ receipt.restoreMs \ms -> Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
+                      for_ receipt.restoreMs \ms -> do
+                        Log.logInfo "Sandbox restore" $ AE.object ["sandbox.restore_ms" AE..= ms, "sandbox.restore_bytes_copied" AE..= receipt.restoreBytesCopied, "side" AE..= receipt.side]
+                        Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
                   )
                   Agent.ProofHooks
                     { browserSetup = do

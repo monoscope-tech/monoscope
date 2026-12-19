@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,7 +102,7 @@ import { basename } from 'node:path';
 const args = process.argv.slice(2);
 appendFileSync(process.env.ENGINE_LOG, JSON.stringify([basename(process.argv[1]), ...args]) + '\\n');
 if (args[0] === 'image') console.log('sha256:fixture');
-if (args[0] === 'build') writeFileSync(args[args.indexOf('--iidfile') + 1], 'sha256:built');
+if (args.includes('build')) writeFileSync(args[args.indexOf('--iidfile') + 1], 'sha256:built');
 `);
         await chmod(path, 0o755);
       }
@@ -118,6 +118,11 @@ registerHooks({ resolve(specifier, context, next) {
 } });`);
       const env = { ...process.env, PATH: root, ENGINE_LOG: join(root, 'engine.jsonl'), ASSET_CONFIG: join(root, 'assets.json'), IMPACT_REVIEW_DEPS_IMAGE: 'deps' };
       delete env.IMPACT_REVIEW_CONTAINER_ENGINE;
+      delete env.MONOSCOPE_BUILDER;
+      if (profile === 'browser') {
+        env.MONOSCOPE_BUILDER = 'monoscope-local-amd64';
+        env.IMPACT_REVIEW_DEPS_IMAGE = 'deps@sha256:' + 'a'.repeat(64);
+      }
       if (preferred) env.IMPACT_REVIEW_CONTAINER_ENGINE = preferred;
       const build = () => exec(process.execPath, ['--import', hook, fileURLToPath(new URL('./build-guest.mjs', import.meta.url)), profile, join(root, 'output')], { env, timeout: 30000 });
       if (!selected) {
@@ -127,7 +132,12 @@ registerHooks({ resolve(specifier, context, next) {
       await build();
       const commands = (await readFile(env.ENGINE_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
       assert.ok(commands.every(([engine]) => engine === selected));
-      assert.deepEqual(commands.map(([, command]) => command), profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
+      const steps = commands.map(([, command]) => command);
+      if (profile === 'browser') {
+        assert.deepEqual(steps, ['--version', 'buildx', 'run']);
+        assert.deepEqual(commands[1].slice(2, 8), ['build', '--builder', env.MONOSCOPE_BUILDER, '--platform', 'linux/amd64', '--load']);
+        assert.equal(commands[2].at(-1), '/opt/proof-kit/seed.sh');
+      } else assert.deepEqual(steps, profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
       const config = JSON.parse(await readFile(env.ASSET_CONFIG, 'utf8'));
       assert.deepEqual(config.oci, { image: 'sha256:built', pullPolicy: 'never', runtime: selected });
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -226,7 +236,7 @@ test('sandbox bridge loads its real SDK imports and answers without creating a V
 
 
 test('resolving a guest preserves earlier resolutions and unregistered cached images', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'impact-image-store-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'impact-image-store-')));
   const env = { ...process.env, GONDOLIN_IMAGE_STORE: join(root, 'images'), GONDOLIN_SESSIONS_DIR: join(root, 'sessions') };
   const objectsDir = join(root, 'images', 'objects');
   try {
@@ -262,6 +272,18 @@ test('resolving a guest preserves earlier resolutions and unregistered cached im
     assert.equal(r1.buildId, old);
     assert.equal(r2.buildId, current);
     assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
+
+    try { await exec('qemu-img', ['--version']); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const { VmCheckpoint } = await import('@earendil-works/gondolin');
+    const disk = join(root, 'baseline.qcow2');
+    for (const backing of [join(r2.assetDir, 'rootfs.ext4'), '/etc/hosts']) {
+      await exec('qemu-img', ['create', '-u', '-f', 'qcow2', '-F', 'raw', '-b', backing, disk, '1M']);
+      VmCheckpoint.writeTrailer(disk, { version: 1, guestAssetBuildId: current });
+      const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], { timeout: 10000, env });
+      bridge.child.stdin.end([{ tag: 'Resolve', contents: current }, { tag: 'InspectCheckpoint', contents: disk }].map(x => JSON.stringify(x) + '\n').join(''));
+      const result = JSON.parse((await bridge).stdout.trim().split('\n')[1]);
+      assert.equal(result.Right?.guestAssetBuildId, backing === '/etc/hosts' ? undefined : current);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

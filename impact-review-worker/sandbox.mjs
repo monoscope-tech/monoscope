@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // SDK bridge only. Haskell selects commands, paths, resources and cache publication;
 // image resolution preserves builds used by pending creation and retained checkpoints.
+import { cloneDisk, publishDisk } from './cache-disk.mjs';
 import { jsonLines } from './jsonl.mjs';
 import { documentCache } from './egress.mjs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, openSync, readSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { open } from 'node:fs/promises';
-import { constants } from 'node:fs';
 import { DEFAULT_GUEST_TMPFS, RealFSProvider, ReadonlyProvider, VM, VmCheckpoint, createHttpHooks, importImageFromDirectory, resolveImageSelector } from '@earendil-works/gondolin';
 // Guests run pull request code, so they reach only package registries and GitHub, only to read: GET
 // and HEAD with a fixed User-Agent, plus git's upload-pack POST so git dependencies fetch. GitHub is an
@@ -38,7 +41,45 @@ const { httpHooks } = createHttpHooks({
     return (await documents(rewritten)) ?? rewritten;
   },
 });
-let vm;
+// Only the host selects ancestors. Never walk a chain supplied by an archive.
+function backing(path, image, parent) {
+  if (realpathSync(path) !== path) throw new Error('Non-canonical disk');
+  // Reject the external data file feature before qemu-img can open it (qcow2 v3, incompatible bit 2).
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW), header = Buffer.alloc(80);
+  try {
+    if (readSync(fd, header) !== 80 || header.readUInt32BE(0) !== 0x514649fb || header.readUInt32BE(4) !== 3 || (header[79] & 4)) throw new Error('Invalid qcow2');
+  } finally { closeSync(fd); }
+  const data = VmCheckpoint.load(path).toJSON();
+  if (data.guestAssetBuildId !== image.buildId) throw new Error('Wrong guest build');
+  const info = JSON.parse(execFileSync('qemu-img', ['info', '-f', 'qcow2', '--output=json', path]));
+  const file = info['backing-filename'], format = info['backing-filename-format'];
+  if (parent && format === 'qcow2' && file === parent) {
+    if (backing(parent, image).relocated) throw new Error('Moved head parent');
+    return { data, thin: true };
+  }
+  const root = join(image.dir, 'rootfs.ext4');
+  if (format !== 'raw' || realpathSync(root) !== root) throw new Error('Invalid root');
+  if (file === root) return { data };
+  // Only accept the standard object path for this build on a former host. Never open it.
+  if (!file?.startsWith('/') || file.split('/').includes('..') || !file.endsWith(`/objects/${image.buildId}/rootfs.ext4`)) throw new Error('Invalid backing');
+  return { data, relocated: true };
+}
+
+let vm, delta, temporary, resolved, cache, clean, preparing;
+delete process.env.PROOF_CACHE_DISK;
+async function attach(base, source) {
+  if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
+  try {
+    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), source);
+    process.env.PROOF_CACHE_DISK = cache.path.replaceAll(',', ',,');
+  } catch (error) {
+    console.error('cache disk unavailable', error.code);
+  }
+}
+function scratch() {
+  temporary ??= mkdtempSync(join(tmpdir(), 'proof-disk-'));
+  return join(temporary, 'resume.qcow2');
+}
 const controller = new AbortController();
 const abort = () => { controller.abort(); void vm?.close().catch(() => {}); process.stdin.destroy(); };
 for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, abort);
@@ -53,18 +94,52 @@ try {
         case 'Resolve': {
           const selected = resolveImageSelector(contents);
           const image = selected.source === 'path' ? importImageFromDirectory(selected.assetDir) : selected;
+          resolved = { dir: image.assetDir, buildId: image.buildId };
           result = { assetDir: image.assetDir, buildId: image.buildId }; break;
         }
+        case 'AttachCache':
+          if (vm) throw new Error('Already running');
+          preparing = true;
+          await attach(...contents);
+          break;
+        case 'PublishCache':
+          result = !!clean && await publishDisk(cache).catch(() => false);
+          break;
+        case 'BuildHead':
+        case 'ResumeHead':
         case 'Resume':
         case 'Create': {
-          const snapshot = tag === 'Resume' ? contents[1] : undefined;
-          const config = tag === 'Resume' ? contents[0] : contents;
+          const snapshot = tag === 'Create' ? undefined : contents[1];
+          const config = snapshot ? contents[0] : contents;
           if (vm || config.isolation !== 'registry_cow') throw new Error('Invalid sandbox transition');
           const options = { sessionLabel: 'monoscope-native-workspace', cpus: config.cpus, memory: `${config.memoryMiB}M`,
             sandbox: { imagePath: config.imagePath, netEnabled: true }, httpHooks, rootfs: { mode: 'cow', size: '64G' },
             tmpfs: Object.fromEntries(Object.entries(DEFAULT_GUEST_TMPFS).filter(([path]) => path !== '/root')),
             vfs: { mounts: Object.fromEntries(Object.entries(config.mounts).map(([guest, host]) => [guest, new ReadonlyProvider(new RealFSProvider(host))])) } };
-          vm = snapshot ? await VmCheckpoint.load(snapshot).resume(options) : await VM.create(options);
+          if (!snapshot) vm = await VM.create(options);
+          else {
+            const dir = config.imagePath, { buildId } = JSON.parse(readFileSync(join(dir, 'manifest.json')));
+            const { data, thin, relocated } = backing(snapshot, { dir, buildId }, tag === 'ResumeHead' && contents[2]);
+            const diskBase = join(dirname(snapshot), 'cache.ext4');
+            if (existsSync(diskBase)) await attach(diskBase);
+            if (tag !== 'BuildHead') result = 0;
+            if (relocated) {
+              try { copyFileSync(snapshot, scratch(), constants.COPYFILE_FICLONE_FORCE); }
+              catch (error) {
+                if (!['EXDEV', 'ENOSYS', 'ENOTSUP', 'EINVAL'].includes(error.code)) throw error;
+                copyFileSync(snapshot, scratch());
+                if (tag !== 'BuildHead') result = statSync(snapshot).size;
+              }
+              chmodSync(scratch(), 0o600);
+              vm = await VmCheckpoint.load(scratch()).resume(options);
+            } else if (thin || tag === 'BuildHead') {
+              const disk = thin ? scratch() : contents[2];
+              execFileSync('qemu-img', ['create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', snapshot, disk]);
+              if (!thin) delta = { disk, data };
+              Object.assign(options.sandbox, { rootDiskPath: disk, rootDiskFormat: 'qcow2', rootDiskReadOnly: false });
+              vm = await VM.create(options);
+            } else vm = await VmCheckpoint.load(snapshot).resume(options);
+          }
           controller.signal.throwIfAborted();
           await vm.start(); break;
         }
@@ -104,8 +179,27 @@ try {
           finally { await file.close(); }
           break;
         }
-        case 'InspectCheckpoint': result = VmCheckpoint.load(contents).toJSON(); break;
-        case 'Checkpoint': result = (await vm.checkpoint(contents)).toJSON(); break;
+        case 'InspectCheckpoint': result = backing(contents, resolved).data; break;
+        case 'Checkpoint':
+          if (cache && preparing) {
+            clean = (await vm.exec(['/bin/sh', '-c', 'mountpoint -q /cache && test -f /run/proof-cache/clean && fstrim /cache && sync'])).exitCode === 0;
+          }
+          if (!delta) {
+            result = (await vm.checkpoint(contents)).toJSON();
+            if (cache) {
+              result.cacheBytes = statSync(cache.path).blocks * 512;
+              result.cacheHit = cache.hit;
+            }
+          } else {
+            if (contents !== delta.disk || (await vm.exec(['/bin/sh', '-c', 'sync && sync'])).exitCode !== 0) throw new Error('Cannot flush head');
+            await vm.close();
+            result = { ...delta.data, createdAt: new Date().toISOString(), name: 'head', diskFile: basename(contents) };
+            VmCheckpoint.writeTrailer(contents, result);
+          }
+          if (cache && !await publishDisk({ path: cache.path, retain: preparing, base: join(dirname(contents), 'cache.ext4') })) {
+            throw new Error('Checkpoint cache already exists');
+          }
+          break;
         case 'Close': await vm?.close(); break;
         default: throw new Error('Unknown SDK command');
       }
@@ -114,7 +208,10 @@ try {
     } catch {
       if (controller.signal.aborted) break;
       process.stdout.write(JSON.stringify({ Left: 'Sandbox operation failed' }) + '\n');
-      break;
+      if (tag !== 'Resolve' || vm) break;
     }
   }
-} finally { process.stdin.destroy(); await vm?.close(); }
+} finally {
+  process.stdin.destroy();
+  try { await vm?.close(); } finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
+}

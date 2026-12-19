@@ -21,6 +21,7 @@ module Models.Projects.ImpactReviews (
   EventDecodeError (..),
   recordFailure,
   getRun,
+  workspaceNeeded,
   claimRun,
   Lease,
   leasedRun,
@@ -311,7 +312,7 @@ data CommentUser = CommentUser {login :: Text, type_ :: Text}
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "type_" "type"]] CommentUser
 
 
-data Comment = Comment {id :: Int64, body :: Maybe Text, path :: Maybe Text, line :: Maybe Int, authorAssociation :: Text, user :: CommentUser}
+data Comment = Comment {id :: Int64, body :: Maybe Text, path :: Maybe Text, line :: Maybe Int, user :: CommentUser}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake Comment
 
@@ -326,15 +327,15 @@ data CommentEvent = CommentEvent {action :: Text, repository :: Repository, inst
   deriving (AE.FromJSON) via DAE.Snake CommentEvent
 
 
--- | Owners, members and collaborators pass here; `requestReview` then requires write access.
+-- | GitHub can label even an admin CONTRIBUTOR in a webhook. `requestReview` checks current write access.
 -- Bots are ignored, so a review that quotes the command cannot trigger itself.
 --
 -- >>> let body = "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"full_name\":\"Acme/Service\"},\"issue\":{\"number\":4,\"pull_request\":{}},\"comment\":{\"id\":9,\"body\":\"@monoscope prove it\",\"author_association\":\"MEMBER\",\"user\":{\"login\":\"ada\",\"type\":\"User\"}}}" :: Text
 -- >>> fmap (\r -> (r.owner, r.number, r.ask.command)) $ decodeComment $ encodeUtf8 body
 -- Right ("acme",4,Prove)
 -- >>> let reject before after = either (show @Text) (const "accepted") $ decodeComment $ encodeUtf8 $ T.replace before after body
--- >>> map (uncurry reject) [("MEMBER", "CONTRIBUTOR"), ("\"User\"", "\"Bot\""), ("prove it", "hello"), ("\"pull_request\":{}", "\"pull_request\":null"), ("created", "edited")]
--- ["UntrustedAuthor","UntrustedAuthor","NotAnAsk","NotAnAsk","UnsupportedAction"]
+-- >>> map (uncurry reject) [("\"User\"", "\"Bot\""), ("prove it", "hello"), ("\"pull_request\":{}", "\"pull_request\":null"), ("created", "edited")]
+-- ["UntrustedAuthor","NotAnAsk","NotAnAsk","UnsupportedAction"]
 decodeComment :: ByteString -> Either EventDecodeError CommentRequest
 decodeComment body = do
   event <- first (const InvalidPayload) $ AE.eitherDecodeStrict @CommentEvent body
@@ -348,7 +349,7 @@ decodeComment body = do
     _ -> Left InvalidPayload
   unless (number > 0) $ Left InvalidPayload
   unless (event.action == case target of Git.SubmittedReview{} -> "submitted"; _ -> "created") $ Left UnsupportedAction
-  unless (comment.user.type_ /= "Bot" && comment.authorAssociation `elem` trustedAssociations) $ Left UntrustedAuthor
+  unless (comment.user.type_ == "User") $ Left UntrustedAuthor
   bodyText <- maybeToRight NotAnAsk comment.body
   (command, note) <- maybeToRight NotAnAsk $ parseAsk bodyText
   let location = foldMap (\path -> path <> foldMap ((":" <>) . show) comment.line <> "\n") comment.path
@@ -356,7 +357,7 @@ decodeComment body = do
   pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target}}
 
 
--- | GitHub's @author_association@ values of people who can push to the repository.
+-- | Associations allowed to supply unsolicited review context.
 trustedAssociations :: [Text]
 trustedAssociations = ["OWNER", "MEMBER", "COLLABORATOR"]
 
@@ -490,6 +491,16 @@ askedFor pid owner repo number revision =
 
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
 getRun rid = listToMaybe <$> selectRuns Nothing (Just rid)
+
+
+-- A queued build can outlive its original review and still serve another PR on that base.
+workspaceNeeded :: DB es => ReviewRun -> Eff es Bool
+workspaceNeeded run =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (
+      SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+      WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo}
+        AND r.state = #{Queued} AND r.revision = t.latest_revision AND (r.id = #{run.id} OR r.base = #{run.base}))|]
 
 
 selectRuns :: DB es => Maybe ProjectId -> Maybe ReviewId -> Eff es [ReviewRun]
