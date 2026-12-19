@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // proof-service start <name>[@version]: installs a service with mise, starts it with durability off on a
 // free port, waits until it accepts connections and prints its URL. A second call prints the running URL.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
@@ -51,6 +51,7 @@ export const services = {
     init: (bin, data) => [[`${bin}/initdb`, '-D', data, '-U', 'postgres', '-A', 'trust', '--no-sync']],
     run: (bin, data, port) => [`${bin}/postgres`, '-D', data, '-p', port, '-k', '/tmp', '-c', `listen_addresses=${host}`, '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off'],
     addons: { timescaledb: { install: (prefix, version) => overlay(prefix, `postgresql-${version.split('.')[0]}-timescaledb-${arch}-unknown-linux-gnu.tar.gz`, 'share/extension/timescaledb.control'), args: ['-c', 'shared_preload_libraries=timescaledb'] } },
+    ready: port => spawnSync('psql', ['-Xw', '-d', services.postgres.url(port), '-c', 'SELECT 1'], { stdio: 'ignore', timeout: 2000 }).status === 0,
     url: port => `postgres://postgres@${host}:${port}/postgres` },
   // Our own release, published by TimeFusion's deploy: mise's 24-hour wait for new releases guards third-party tools.
   timefusion: { tool: 'github:monoscope-tech/timefusion', version: 'latest', mise: { MISE_MINIMUM_RELEASE_AGE: '0' },
@@ -95,10 +96,10 @@ export const accepts = port => new Promise(resolve => {
   const socket = createConnection({ host, port }, () => { socket.destroy(); resolve(true); }).once('error', () => resolve(false));
 });
 
-export async function waitFor(port, { timeoutMs = 60000, alive = () => true } = {}) {
+export async function waitFor(port, { timeoutMs = 60000, alive = () => true, ready = accepts } = {}) {
   let delay = 10;
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline && alive();) {
-    if (await accepts(port)) return true;
+    if (await ready(port)) return true;
     await new Promise(resolve => setTimeout(resolve, delay));
     delay = Math.min(200, 2 * delay);
   }
@@ -209,7 +210,7 @@ export async function start(spec, { root = defaults.root, mise = defaults.mise, 
   const [command, ...args] = [...service.run(bin, data, String(port)), ...addons.flatMap(addon => addon.args ?? [])];
   const child = spawn(command, args, { env: runEnv, detached: true, stdio: ['ignore', out, out] });
   child.unref();
-  if (!await waitFor(port, { alive: () => child.exitCode === null && !child.signalCode })) {
+  if (!await waitFor(port, { ready: service.ready, alive: () => child.exitCode === null && !child.signalCode })) {
     child.kill();
     throw new Error(`${name} did not start; last log lines:\n${readFileSync(log, 'utf8').split('\n').slice(-20).join('\n')}`);
   }
