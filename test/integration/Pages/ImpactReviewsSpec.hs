@@ -3946,6 +3946,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (.stage) <$> reach `shouldBe` Just Agent.SetupRan
     (reach >>= (.failure)) `shouldSatisfy` any (\failure -> all (`T.isInfixOf` failure) ["answered HTTP 500", "SESSION_SECRET"])
 
+  it "proofRecording_verboseTestRetainsFailureWithinCastLimit" \_ -> withTemp "proof-tail" \bin -> do
+    writeFileText (bin </> "asciinema") "#!/bin/sh\ncp verbose.cast /tmp/monoscope-proof.cast\necho 1 > /tmp/monoscope-proof.status\n"
+    void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
+    writeFileText (bin </> "verbose.cast") $ "{\"version\":2,\"width\":110,\"height\":32}\n" <> T.replicate 600 ("[2,\"o\",\"" <> T.replicate 1000 "x" <> "\"]\n") <> "[3,\"o\",\"assertion failed\"]\n"
+    (_, out) <- readProcessStdout $ setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript Nothing "false"]
+    (cast, output) <- either (fail . toString) pure $ Media.proofCast $ toStrict out
+    BS.length cast `shouldSatisfy` (<= 524288)
+    output `shouldSatisfy` \txt -> "omitted" `T.isInfixOf` txt && "assertion failed" `T.isSuffixOf` txt
+
   -- PR #1300's review, 2026-12-13: the setup started Postgres on a free port, but the command ran in a new shell
   -- without the setup's exports, so its integration test dialled 5432.
   it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do

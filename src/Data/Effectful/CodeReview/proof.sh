@@ -7,10 +7,10 @@
 set -u
 export HOME="${HOME:-/tmp}" TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 PROOF_MEDIA=/tmp/monoscope-proof-media
 mkdir -p "$PROOF_MEDIA"
-rm -f /tmp/monoscope-setup.env
+rm -f /tmp/monoscope-setup.env /tmp/monoscope-proof.cast /tmp/monoscope-proof.status
 # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
 app_logs() { for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done; }
-emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 -w0 "$3"; printf '\n::monoscope-%s-end::\n' "$1"; }
+emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 < "$3" | tr -d '\n'; printf '\n::monoscope-%s-end::\n' "$1"; }
 command -v asciinema >/dev/null || exit 127
 # In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
 if command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
@@ -72,8 +72,18 @@ asciinema rec --quiet --overwrite --cols 110 --rows 32 --idle-time-limit 2 \
   --command 'BASH_ENV=/tmp/monoscope-proof-lib.sh bash /tmp/monoscope-proof.sh; echo $? > /tmp/monoscope-proof.status' \
   /tmp/monoscope-proof.cast </dev/null >/dev/null 2>/tmp/monoscope-proof.err || cat /tmp/monoscope-proof.err)
 status=$(cat /tmp/monoscope-proof.status 2>/dev/null || echo 125)
-if [ -s /tmp/monoscope-proof.cast ] && [ "$(stat -c %s /tmp/monoscope-proof.cast)" -le 524288 ]; then
-  emit cast "" /tmp/monoscope-proof.cast
+cast=/tmp/monoscope-proof.cast
+if [ -s "$cast" ]; then
+  # Keep whole asciinema events at the end of verbose builds, where the test result appears.
+  if [ "$(wc -c < "$cast")" -gt 524288 ]; then
+    {
+      head -c 8192 "$cast" | head -n 1
+      printf '%s\n' '[0,"o","[Earlier output omitted]\r\n"]'
+      tail -c 131072 "$cast" | sed '1d'
+    } > "$cast.tail"
+    cast="$cast.tail"
+  fi
+  [ "$(wc -c < "$cast")" -le 524288 ] && emit cast "" "$cast"
 fi
 shots=0
 for shot in "$PROOF_MEDIA"/*.png; do
