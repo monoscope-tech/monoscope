@@ -12,6 +12,10 @@ rm -f /tmp/monoscope-setup.env
 app_logs() { for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done; }
 emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 -w0 "$3"; printf '\n::monoscope-%s-end::\n' "$1"; }
 command -v asciinema >/dev/null || exit 127
+# In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
+if command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
+  if bin=$(proof-service bin postgres@16+timescaledb); then export PATH="$bin:$PATH"; fi
+fi
 if [ -n "${2:-}" ]; then
   printf %s "$2" | base64 -d > /tmp/monoscope-setup.sh
   source_state() { git -c safe.directory='*' rev-parse HEAD 2>&1; git -c safe.directory='*' status --porcelain --untracked-files=no 2>&1; }
@@ -57,9 +61,6 @@ SH
     echo "monoscope-proof-failed: setup changed the commit or tracked files; seed data and start services without editing source"
     exit 1
   fi
-# In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
-elif command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
-  if bin=$(proof-service bin postgres@16+timescaledb); then export PATH="$bin:$PATH"; fi
 fi
 printf %s "$1" | base64 -d > /tmp/monoscope-proof.sh
 # `run 'curl -si …'` shows a step like a reviewer's terminal screenshot: the command, its output, its exit status.
