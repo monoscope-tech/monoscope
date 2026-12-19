@@ -84,7 +84,8 @@ module Models.Projects.ImpactReviews (
   proofRecipe,
   claimOutcomesBefore,
   setupsToRecheck,
-  markRechecked,
+  latestSetupSource,
+  SetupTrigger (..),
   recordSetupFailure,
   PriorReview (..),
   priorReview,
@@ -510,7 +511,7 @@ askedFor pid owner repo number revision =
 
 
 getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
-getRun rid = listToMaybe <$> selectRuns Nothing (Just rid)
+getRun rid = listToMaybe <$> selectRuns [HI.sql|r.id = #{rid}|]
 
 
 -- A queued build can outlive its original review and still serve another PR on that base.
@@ -523,13 +524,13 @@ workspaceNeeded run =
         AND r.state = #{Queued} AND r.revision = t.latest_revision AND (r.id = #{run.id} OR r.base = #{run.base}))|]
 
 
-selectRuns :: DB es => Maybe ProjectId -> Maybe ReviewId -> Eff es [ReviewRun]
-selectRuns pid rid =
+selectRuns :: DB es => HI.Sql -> Eff es [ReviewRun]
+selectRuns predicate =
   Hasql.interp
     [HI.sql|SELECT r.id, t.id, t.project_id, t.owner, t.repo, t.number::bigint, r.revision,
     r.state, r.result, r.error, t.comment_id, t.latest_revision, r.created_at, r.request, r.base, r.rating, r.dismissed_by, r.review_url
     FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-    WHERE (#{pid}::uuid IS NULL OR t.project_id = #{pid}) AND (#{rid}::uuid IS NULL OR r.id = #{rid})
+    WHERE ^{predicate}
     ORDER BY r.created_at DESC LIMIT 20|]
 
 
@@ -726,7 +727,7 @@ updateSettings pid settings =
 
 
 latestRuns :: DB es => ProjectId -> Eff es [ReviewRun]
-latestRuns pid = selectRuns (Just pid) Nothing
+latestRuns pid = selectRuns [HI.sql|t.project_id = #{pid}|]
 
 
 retryRun :: DB es => ProjectId -> ReviewId -> Eff es ()
@@ -740,11 +741,29 @@ retryRun pid rid =
     <> requeueJobs
 
 
--- | After a review, a repository that uses proofs but has no setup, whose setup last failed, or whose setup has not yet
--- passed a browser proof, gets one setup-only run of the same pull request, at most daily; a setup that works is left alone.
--- @revalidate@ (a merge changed what the setup builds on) queues one whatever the setup's state, unless one is running.
-queueSetupRun :: DB es => Bool -> ReviewRun -> Eff es ()
-queueSetupRun revalidate run =
+latestSetupSource :: DB es => ProjectId -> Text -> Text -> Eff es (Maybe ReviewRun)
+latestSetupSource pid owner repo =
+  listToMaybe
+    <$> selectRuns
+      [HI.sql|
+  t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
+  AND r.revision = t.latest_revision AND r.state = #{Completed}
+  AND (t.lease_until IS NULL OR t.lease_until < now())
+  AND EXISTS (SELECT 1 FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
+    WHERE m.project_id = t.project_id AND lower(m.owner) = t.owner AND lower(m.repo) = t.repo
+      AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL)|]
+
+
+data SetupTrigger = AfterReview | AfterMerge | WorkerUpgrade Text
+
+
+-- Only routine repairs have a daily cooldown. Mark a worker attempt in the same statement as its jobs.
+queueSetupRun :: DB es => SetupTrigger -> ReviewRun -> Eff es ()
+queueSetupRun trigger run = do
+  let (revalidate, worker) = case trigger of
+        AfterReview -> (False, Nothing)
+        AfterMerge -> (True, Nothing)
+        WorkerUpgrade version -> (True, Just version)
   Hasql.interpExecute_
     $ [HI.sql|WITH needed AS (
       SELECT 1 WHERE (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
@@ -755,10 +774,17 @@ queueSetupRun revalidate run =
         AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
+        AND (#{worker}::text IS NULL OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
+          WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
+            AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker} FOR UPDATE))
     ), resumed AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing}, error = NULL
       -- A request that changed since @run@ was read is a joined ask, which releaseRun answers instead.
       WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id, thread_id, base
+    ), marked AS (
+      UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker}
+      WHERE #{worker}::text IS NOT NULL AND project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
+        AND EXISTS (SELECT 1 FROM resumed)
     )|]
     <> requeueJobs
 
@@ -1111,17 +1137,12 @@ priorReview run =
 
 
 -- | Repositories whose setup reached logins or the browser under a worker build other than @worker@ and that
--- this build has not queued a re-check for yet; 'markRechecked' records one once its setup run is queued.
+-- this build has not queued a re-check for yet.
 setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
 setupsToRecheck worker =
   Hasql.interp
     [HI.sql|SELECT project_id, owner, repo FROM projects.pr_review_proof_recipes
       WHERE stage >= 3 AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}|]
-
-
-markRechecked :: DB es => Text -> (ProjectId, Text, Text) -> Eff es ()
-markRechecked worker (pid, owner, repo) =
-  Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker} WHERE project_id = #{pid} AND owner = #{owner} AND repo = #{repo}|]
 
 
 -- | (proven, blocked) claims in this repository's two latest earlier finished reviews that made claims, newest

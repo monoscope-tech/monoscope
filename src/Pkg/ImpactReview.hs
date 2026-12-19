@@ -633,11 +633,8 @@ revalidateProofSetups :: Text -> ATBackgroundCtx ()
 revalidateProofSetups worker = do
   stale <- Reviews.setupsToRecheck worker
   for_ stale \repository@(pid, owner, repo) -> do
-    latest <- find (\r -> (r.owner, r.repo, r.state) == (owner, repo, Reviews.Completed) && not (Reviews.setupOnly r)) <$> Reviews.latestRuns pid
-    maybe (Log.logInfo "No finished review to re-check the proof setup from" repository) (Reviews.queueSetupRun True) latest
-    -- Marked only once queued, so a job that fails partway re-checks the rest when it is retried.
-    Reviews.markRechecked worker repository
-  Log.logInfo "Proof setups queued for re-check under a new worker build" (worker, length stale)
+    latest <- Reviews.latestSetupSource pid owner repo
+    maybe (Log.logInfo "No eligible review for proof setup recheck" repository) (Reviews.queueSetupRun $ Reviews.WorkerUpgrade worker) latest
 
 
 -- | The merge commit a merged pull request left on its base branch, built before the next pull request
@@ -647,11 +644,11 @@ prepareBaseWorkspace pid owner repo revision = do
   -- A merge that changed what the learned setup builds on gets the setup rerun now, not after the next review
   -- and not after this hour-long build.
   whenRightM_ (reviewConnection (pid, owner, repo)) \(_, _, _, conn) -> do
-    latest <- find (\r -> (r.owner, r.repo, r.state) == (owner, repo, Reviews.Completed) && not (Reviews.setupOnly r)) <$> Reviews.latestRuns pid
+    latest <- Reviews.latestSetupSource pid owner repo
     for_ latest \run -> whenJustM (Reviews.proofRecipe run) \recipe ->
       Git.filesBetween conn (Git.RepoRef owner repo revision) recipe.revision revision >>= \case
         Left err -> Log.logAttention "Merged changes could not be compared with the proof setup" (run.id, err)
-        Right changed -> when (any setupInput changed) $ Reviews.queueSetupRun True run
+        Right changed -> when (any setupInput changed) $ Reviews.queueSetupRun Reviews.AfterMerge run
   prepareRevision (Jobs.PrepareBaseWorkspace pid owner repo revision) (pid, owner, repo) (const $ pure revision)
 
 
@@ -1017,7 +1014,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               widgets = [w | r <- toList result, e <- sortOn (\e -> not $ any (elem e.key . (.evidenceKeys)) r.findings) r.evidence, Just w <- [evidenceWidget r.windowStart r.windowEnd e]]
           pure $ Issues.CompletedResult findings Issues.PublishAnswer $ (Issues.reportAnswer body completed.result){Issues.widgets = viaNonEmpty AE.toJSON (take 4 widgets)}
       void $ Issues.completeRun context completion
-      unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun False completed
+      unless (Reviews.setupOnly completed) $ Reviews.queueSetupRun Reviews.AfterReview completed
 
     execute :: Reviews.Lease -> Issues.EventRun -> Issues.RunContext -> ReviewCtx ()
     execute lease@(Reviews.leasedRun -> run) execution context = do

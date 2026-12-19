@@ -3426,7 +3426,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
     (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
-    runQueryEffect tr $ Reviews.queueSetupRun True running
+    runQueryEffect tr $ Reviews.queueSetupRun Reviews.AfterMerge running
     replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun activeLease
     queued `shouldReturn` 3
     -- The requeued ask keeps writing to the review's one comment.
@@ -3792,15 +3792,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (fmap (\r -> (r.setup, r.stage, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)) `shouldReturn` Just ("browser app", 3, Nothing)
     runQueryEffect tr (Reviews.setupsToRecheck "test-worker") `shouldReturn` []
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
-    runQueryEffect tr $ Reviews.markRechecked "next-worker" (testPid, middle.owner, middle.repo)
-    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` []
+    let recheck = runTestBg frozenTime tr $ Impact.revalidateProofSetups "next-worker"
+    recheck
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
     -- or whose setup last failed, queues one setup-only run of its pull request; never two at once, at most daily.
     -- setupSession_healsPartialSetup: a setup short of a passing browser proof is retried once per version of it.
     let setupJobs = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ?" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest middle.id)
         finished = dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), request = NULL WHERE id = ?" (Only middle.id)
         command = dbOne tr "SELECT request->>'command' FROM projects.pr_review_runs WHERE id = ?" (Only middle.id)
-        queue = finished >> runQueryEffect tr (Reviews.queueSetupRun False middle)
+        queue = finished >> runQueryEffect tr (Reviews.queueSetupRun Reviews.AfterReview middle)
         recipeAt stage = dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = ?, updated_at = now() WHERE project_id = ?" (stage :: Int16, testPid)
     before <- setupJobs
     recipeAt 4 >> queue
@@ -3814,20 +3815,27 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.markSetupTried setupLease >> Reviews.finishRun setupLease Nothing >> Reviews.releaseRun setupLease
     queue
     setupJobs `shouldReturn` before + 1
-    recipeAt 1 >> queue
+    -- A completed setup is itself a valid source for the next worker.
+    recipeAt 4
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, middle.id)
+    dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, created_at) SELECT ?, lpad(to_hex(n),40,'0'), 'superseded', now() + interval '1 minute' FROM generate_series(1,21) n" (Only middle.threadId)
+    replicateM_ 2 recheck
     setupJobs `shouldReturn` before + 2
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` []
+    recipeAt 1 >> queue
+    setupJobs `shouldReturn` before + 3
     dbExec tr "DELETE FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
     queue
-    setupJobs `shouldReturn` before + 3
+    setupJobs `shouldReturn` before + 4
     command `shouldReturn` Just "setup"
     -- The setup run finished minutes ago, so the next review does not queue another.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() WHERE id = ?" (Only middle.id)
     Just current <- runQueryEffect tr $ Reviews.getRun middle.id
-    runQueryEffect tr (Reviews.queueSetupRun False current)
-    setupJobs `shouldReturn` before + 3
-    -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
-    runQueryEffect tr (Reviews.queueSetupRun True current)
+    runQueryEffect tr (Reviews.queueSetupRun Reviews.AfterReview current)
     setupJobs `shouldReturn` before + 4
+    -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
+    runQueryEffect tr (Reviews.queueSetupRun Reviews.AfterMerge current)
+    setupJobs `shouldReturn` before + 5
     -- A worker upgrade can invalidate the original base. Rechecks share one pending build.
     builds `shouldReturn` 1
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} current)) `shouldReturn` False
