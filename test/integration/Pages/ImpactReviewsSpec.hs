@@ -1251,8 +1251,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
           step results
     withSdkModel directory "exploration-fixture" next \models requests -> do
       let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-git-token", prompt = "Review telemetry-1.", provider = "exploration-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
-          run = runWith []
-          runWith environment n steps = do
+          run = runWith Nothing []
+          runWith browserSetup environment n steps = do
             writeIORef plan steps
             writeIORef replies []
             checks <- newIORef ([] :: [Agent.CheckReceipt])
@@ -1277,7 +1277,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{browserSetup = Just "export PROOF_READY=started", setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
+                  Agent.ProofHooks{browserSetup, setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1355,14 +1355,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
         BS.length proof.mp4 `shouldSatisfy` (> 0)
         decodeUtf8 proof.cast `shouldSatisfy` T.isInfixOf "== retry token"
       -- Talstack #838: a fresh proof VM cannot inherit the app the agent started.
-      (_, _, _, _, _, browserReplies) <- run 14 [tool "record_proof" $ AE.object ["claim" AE..= ("Browser starts" :: Text), "command" AE..= ("proof-browser() { echo app-$PROOF_READY; }; proof-browser run scenario.mjs" :: Text)], tool "submit_review" accepted]
+      let browser = [tool "record_proof" $ AE.object ["claim" AE..= ("Browser starts" :: Text), "command" AE..= ("proof-browser() { echo app-$PROOF_READY; }; proof-browser run scenario.mjs" :: Text)], tool "submit_review" accepted]
+      (_, checks, _, _, _, missing) <- run 15 browser
+      toolReply "tool-0" missing >>= (`shouldSatisfy` T.isInfixOf "provide setup")
+      checks `shouldSatisfy` null
+      (_, _, _, _, _, browserReplies) <- runWith (Just "export PROOF_READY=started") [] 14 browser
       toolReply "tool-0" browserReplies >>= (`shouldSatisfy` T.isInfixOf "app-started")
       -- The unrecorded setup may seed and start services, never change the source being proved.
       (_, _, _, _, _, tamperedReplies) <- run 12 [tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "setup" AE..= ("echo 'retry_token() { echo original; }' >> src/runtime.sh" :: Text), "command" AE..= ("test \"$(. ./src/runtime.sh; retry_token original)\" = original" :: Text)], tool "submit_review" accepted]
       toolReply "tool-0" tamperedReplies >>= (`shouldSatisfy` T.isInfixOf "setup changed the commit or tracked files")
       -- proofLogsCopiedUnredacted_intoAgentVm: a proof's setup gets the repository's test credentials, so its raw log
       -- (which can carry them, base64 inside the recording too) never reaches the agent's own VM.
-      (_, _, _, _, _, credentialReplies) <- runWith [("STRIPE_KEY", "sk_test_CANARY123")] 13 [tool "record_proof" $ AE.object ["claim" AE..= ("Reads the key" :: Text), "setup" AE..= ("echo \"key=$STRIPE_KEY\"; exit 1" :: Text), "command" AE..= ("true" :: Text)], shell "cat /run/monoscope-review-output/check-*.log; echo logs-read", tool "submit_review" accepted]
+      (_, _, _, _, _, credentialReplies) <- runWith Nothing [("STRIPE_KEY", "sk_test_CANARY123")] 13 [tool "record_proof" $ AE.object ["claim" AE..= ("Reads the key" :: Text), "setup" AE..= ("echo \"key=$STRIPE_KEY\"; exit 1" :: Text), "command" AE..= ("true" :: Text)], shell "cat /run/monoscope-review-output/check-*.log; echo logs-read", tool "submit_review" accepted]
       toolReply "tool-1" credentialReplies >>= (`shouldSatisfy` T.isInfixOf "logs-read")
       traverse (`toolReply` credentialReplies) ["tool-0", "tool-1"] >>= (`shouldSatisfy` all (not . T.isInfixOf "sk_test_CANARY123"))
       beforeImage <- length <$> requests
