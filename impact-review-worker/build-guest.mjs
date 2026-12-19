@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,7 +42,11 @@ try {
   // The browser profile carries GHC and its seed store, Rust, Go, Node, Python and Chromium.
   if (profile === 'browser') config.rootfs = { ...config.rootfs, sizeMb: 24576 };
   config.oci = { image: (await readFile(join(context, 'image-id'), 'utf8')).trim(), pullPolicy: 'never', runtime: engine };
-  config.init = { rootfsInitExtra: join(cwd, 'guest-init.sh') };
+  if (profile === 'browser') {
+    const rootfsInit = join(context, 'init');
+    await writeFile(rootfsInit, (await import('./guest-init.mjs')).default);
+    config.init = { rootfsInit };
+  } else config.init = { rootfsInitExtra: join(cwd, 'guest-init.sh') };
   await buildAssets(config, { outputDir });
   if (profile === 'browser') execFileSync(engine, ['run', '--rm', '--pull=never', '-v', `${outputDir}:/export`, '--entrypoint', '/bin/bash', config.oci.image, '/opt/proof-kit/seed.sh'], { stdio: 'inherit' });
 } finally { await rm(context, { recursive: true, force: true }); }

@@ -115,7 +115,8 @@ try {
           const config = snapshot ? contents[0] : contents;
           if (vm || config.isolation !== 'registry_cow') throw new Error('Invalid sandbox transition');
           const options = { sessionLabel: 'monoscope-native-workspace', cpus: config.cpus, memory: `${config.memoryMiB}M`,
-            sandbox: { imagePath: config.imagePath, netEnabled: true }, httpHooks, rootfs: { mode: 'cow', size: '64G' },
+            sandbox: { imagePath: config.imagePath, netEnabled: true,
+              ...(process.arch === 'x64' && { append: 'console=ttyS0 initramfs_async=1 quiet' }) }, httpHooks, rootfs: { mode: 'cow', size: '64G' },
             tmpfs: Object.fromEntries(Object.entries(DEFAULT_GUEST_TMPFS).filter(([path]) => path !== '/root')),
             vfs: { mounts: Object.fromEntries(Object.entries(config.mounts).map(([guest, host]) => [guest, new ReadonlyProvider(new RealFSProvider(host))])) } };
           if (!snapshot) vm = await VM.create(options);
