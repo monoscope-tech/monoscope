@@ -9,8 +9,12 @@ import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Context.ThreadLocal qualified as Context
 import OpenTelemetry.Trace.Core qualified as Trace
 import OpenTelemetry.Trace.Id qualified as TraceId
+import Pages.Bots.Whatsapp (whatsappIncomingPostH)
 import Pkg.TestUtils
+import Servant.Server qualified as ServantS
 import System.Logging qualified as Logging
+import System.Config (AuthContext (config), EnvConfig (..))
+import Web.FormUrlEncoded (Form (..))
 
 
 spec :: Spec
@@ -43,3 +47,24 @@ spec = describe "System.Logging" do
       . reverse
       <$> readIORef seen
       `shouldReturn` [([], AE.object ["data" AE..= ("a" :: Text, 1 :: Int)]), (["warn"], AE.object ["data" AE..= ([] :: [Int])])]
+
+
+  it "WhatsApp invalid signatures are warnings, not error issues" do
+    withTestResources \tr -> do
+      seen <- newIORef []
+      logger <- Logging.tolerantLogger <$> mkLogger "capture" (\m -> modifyIORef' seen (m :))
+      let authCtx = tr.trATCtx{config = tr.trATCtx.config{twilioAuthToken = "test-token", hostUrl = "https://app.example.com"}}
+      response <-
+        ( whatsappIncomingPostH Nothing Nothing (Form mempty)
+            & effToServantHandlerTest tr.trTestClock tr.trUUIDRef authCtx logger tr.trTracerProvider
+            & ServantS.runHandler
+        )
+      response `shouldSatisfy` \case
+        Left err -> err.errHTTPCode == 403
+        Right _ -> False
+      loggerWaitForWrite logger
+      domains <-
+        map (.lmDomain)
+          . filter ((== "WhatsApp webhook rejected: bad or missing X-Twilio-Signature") . (.lmMessage))
+          <$> readIORef seen
+      unless (domains == [["warn"]]) $ expectationFailure "missing signature must be logged as warn"
