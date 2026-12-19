@@ -409,7 +409,7 @@ receiveEvent :: DB es => Maybe Ask -> PullRequestEvent -> Eff es Reception
 receiveEvent request event =
   maybe NotReviewable HI.getOneColumn
     <$> Hasql.interpOne
-      [HI.sql|WITH eligible AS (
+      ( [HI.sql|WITH eligible AS (
     SELECT DISTINCT m.project_id, CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{ReadyPullRequests}) END AS trigger FROM projects.code_mappings m
     JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
@@ -421,7 +421,7 @@ receiveEvent request event =
     ON CONFLICT (project_id, owner, repo, number) DO UPDATE
       SET latest_revision = EXCLUDED.latest_revision, event_at = EXCLUDED.event_at
       WHERE projects.pr_review_threads.event_at <= EXCLUDED.event_at
-    RETURNING id, project_id
+    RETURNING id, project_id, owner, repo
   ), decided AS (
     SELECT t.id,
       #{event.state} = #{Closed} OR (#{event.state} = #{Draft} AND e.trigger = #{ReadyPullRequests} AND #{request}::jsonb IS NULL) AS stop,
@@ -437,24 +437,15 @@ receiveEvent request event =
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
     WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
-    RETURNING id, state, thread_id
+    RETURNING id, state, thread_id, base
   ), prior AS (
     SELECT r.id FROM projects.pr_review_runs r JOIN decided d ON d.id = r.thread_id
     WHERE r.revision = #{event.revision} AND r.state = #{Queued}
   ), queued AS (
-    SELECT r.id, t.project_id FROM runs r JOIN threads t ON t.id = r.thread_id WHERE r.state = #{Queued} AND r.id NOT IN (SELECT id FROM prior)
-  ), builds AS (
-    INSERT INTO background_jobs_long (run_at, status, payload)
-    SELECT now(), 'queued', jsonb_build_object('tag', 'PrepareReviewWorkspace', 'contents', q.id) FROM queued q
-    WHERE NOT EXISTS (
-      SELECT 1 FROM background_jobs_long j
-      JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
-      JOIN projects.pr_review_threads t ON t.id = r.thread_id
-      WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND t.project_id = q.project_id AND t.owner = #{event.owner} AND t.repo = #{event.repo} AND r.base = #{event.base})
-      AND NOT EXISTS (SELECT 1 FROM background_jobs_long j WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND j.payload->'contents' = jsonb_build_array(q.project_id, #{event.owner}, #{event.repo}, #{event.base}))
-  ), superseded_base_builds AS (
+    SELECT r.id, t.project_id, t.owner, t.repo, r.base FROM runs r JOIN threads t ON t.id = r.thread_id WHERE r.state = #{Queued} AND r.id NOT IN (SELECT id FROM prior)
+  )|]
+          <> reviewBuilds
+          <> [HI.sql|, superseded_base_builds AS (
     -- A newer merge supersedes an older merge's build that has not started yet.
     DELETE FROM background_jobs_long j USING eligible e
     WHERE #{event.mergeCommit}::text IS NOT NULL AND j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status = 'queued'
@@ -479,6 +470,35 @@ receiveEvent request event =
     WHEN NOT EXISTS (SELECT 1 FROM eligible) AND EXISTS (SELECT 1 FROM projects.repositories r JOIN projects.git_credentials c ON c.id = r.credential_id AND c.project_id = r.project_id
       WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId} AND lower(r.owner) = #{event.owner} AND lower(r.repo) = #{event.repo}) THEN #{Unmapped}
     ELSE #{NotReviewable} END|]
+      )
+
+
+reviewBuilds :: HI.Sql
+reviewBuilds =
+  [HI.sql|, builds AS (
+    INSERT INTO background_jobs_long (run_at, status, payload)
+    SELECT now(), 'queued', jsonb_build_object('tag', 'PrepareReviewWorkspace', 'contents', q.id) FROM queued q
+    WHERE NOT EXISTS (
+      SELECT 1 FROM background_jobs_long j
+      JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
+      JOIN projects.pr_review_threads t ON t.id = r.thread_id
+      WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
+        AND t.project_id = q.project_id AND t.owner = q.owner AND t.repo = q.repo AND r.base = q.base)
+      AND NOT EXISTS (SELECT 1 FROM background_jobs_long j WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
+        AND j.payload->'contents' = jsonb_build_array(q.project_id, q.owner, q.repo, q.base))
+  )|]
+
+
+-- A retry can outlive its prepared base, especially across a worker upgrade.
+requeueJobs :: HI.Sql
+requeueJobs =
+  [HI.sql|, queued AS (
+    SELECT r.id, t.project_id, t.owner, t.repo, r.base FROM resumed r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+  )|]
+    <> reviewBuilds
+    <> [HI.sql|
+  INSERT INTO background_jobs_long (run_at, status, payload)
+  SELECT now(), 'queued', jsonb_build_object('tag', 'ReviewPullRequest', 'contents', id) FROM queued|]
 
 
 -- | Whether a review of the pull request was ever asked for, by a member or by Monoscope for its fix.
@@ -662,11 +682,12 @@ releaseRun lease@(Lease run _) = void $ withLease lease do
     WHERE id = #{run.id}|]
   -- A new request may have joined an attempt that failed. Only the worker releasing this lease can queue it.
   Hasql.executeTx
-    [HI.sql|WITH queued AS (
+    $ [HI.sql|WITH resumed AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
         result = CASE WHEN request->>'command' = 'setup' THEN result END
-      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id
-    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
+      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id, thread_id, base
+    )|]
+    <> requeueJobs
 
 
 repositorySettings :: DB es => ProjectId -> Eff es [ReviewSettings]
@@ -704,15 +725,14 @@ latestRuns pid = selectRuns (Just pid) Nothing
 
 
 retryRun :: DB es => ProjectId -> ReviewId -> Eff es ()
-retryRun pid rid = do
-  let payload = Aeson $ AE.toJSON $ Jobs.ReviewPullRequest rid
+retryRun pid rid =
   Hasql.interpExecute_
-    [HI.sql|WITH retried AS (UPDATE projects.pr_review_runs r SET state = #{Queued}, result = NULL, error = NULL, rating = NULL, rated_at = NULL,
+    $ [HI.sql|WITH resumed AS (UPDATE projects.pr_review_runs r SET state = #{Queued}, result = NULL, error = NULL, rating = NULL, rated_at = NULL,
       request = CASE WHEN r.request->>'command' <> 'setup' THEN r.request END
       FROM projects.pr_review_threads t WHERE r.id = #{rid} AND r.thread_id = t.id AND t.project_id = #{pid}
         AND r.revision = t.latest_revision AND (t.lease_until IS NULL OR t.lease_until < now())
-      RETURNING r.id)
-      INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{payload} FROM retried|]
+      RETURNING r.id, r.thread_id, r.base)|]
+    <> requeueJobs
 
 
 -- | After a review, a repository that uses proofs but has no setup, whose setup last failed, or whose setup has not yet
@@ -721,7 +741,7 @@ retryRun pid rid = do
 queueSetupRun :: DB es => Bool -> ReviewRun -> Eff es ()
 queueSetupRun revalidate run =
   Hasql.interpExecute_
-    [HI.sql|WITH needed AS (
+    $ [HI.sql|WITH needed AS (
       SELECT 1 WHERE (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
             AND (failure IS NOT NULL OR stage < 4 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
@@ -730,11 +750,12 @@ queueSetupRun revalidate run =
         AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
           WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
             AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
-    ), queued AS (
+    ), resumed AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing}, error = NULL
       -- A request that changed since @run@ was read is a joined ask, which releaseRun answers instead.
-      WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id
-    ) INSERT INTO background_jobs_long (run_at, status, payload) SELECT now(), 'queued', #{Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id} FROM queued|]
+      WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id, thread_id, base
+    )|]
+    <> requeueJobs
 
 
 markSetupTried :: DB es => Lease -> Eff es ()

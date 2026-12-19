@@ -3790,6 +3790,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         recipeAt stage = dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = ?, updated_at = now() WHERE project_id = ?" (stage :: Int16, testPid)
     before <- setupJobs
     recipeAt 4 >> queue
+    builds `shouldReturn` 0
     setupJobs `shouldReturn` before
     command `shouldReturn` (Nothing :: Maybe Text)
     recipeAt 1 >> queue
@@ -3813,9 +3814,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
     runQueryEffect tr (Reviews.queueSetupRun True current)
     setupJobs `shouldReturn` before + 4
+    -- A worker upgrade can invalidate the original base. Rechecks share one pending build.
+    builds `shouldReturn` 1
+    (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} current)) `shouldReturn` False
     finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4
-    builds `shouldReturn` 1 -- the first base's build finished above; this base queues its own
+    builds `shouldReturn` 2 -- a different base queues its own build
     -- askOnReviewedHead_keepsItsComment (Talstack #721: twelve comments): an ask on a reviewed head reruns in the same comment.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 55 WHERE revision = ?" (Only $ T.replicate 40 "7")
     void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}) (event 7)
