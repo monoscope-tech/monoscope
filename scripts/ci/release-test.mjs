@@ -724,3 +724,23 @@ RUN ${mounts[1]} test "$(cat /root/.cabal/store/dependency)" = prebuilt && test 
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });
+
+test('a busy worker never restarts at the drain deadline', () => {
+  const follow = fileURLToPath(new URL('worker-follow.sh', import.meta.url));
+  for (const [name, body] of Object.entries({
+    systemctl: 'case "$1" in is-active) exit 1;; restart) echo restarted;; esac',
+    'systemd-run': 'while [[ $1 != bash && $1 != sh ]]; do shift; done; exec "$@"',
+    docker: 'case "$1" in top) echo sandbox.mjs;; inspect) echo "$PWD";; esac',
+    sleep: ':',
+    seq: 'echo 1',
+  })) writeFileSync(join(repo, name), `#!/bin/bash\n${body}\n`, {mode: 0o755});
+  const restart = () => spawnSync('bash', [follow, 'restart'], {cwd: repo, env: {PATH: `${repo}:${process.env.PATH}`}, encoding: 'utf8'});
+  const result = restart();
+  assert.doesNotMatch(result.stdout, /restarted/);
+  assert.match(result.stdout, /drain timed out/);
+  assert.equal(result.status, 1);
+  writeFileSync(join(repo, 'docker'), '#!/bin/bash\nif [[ $1 == inspect ]]; then echo "$PWD"; fi\n');
+  for (const lock of ['admission', 'active']) writeFileSync(join(repo, `monoscope-${lock}.lock`), '');
+  writeFileSync(join(repo, 'flock'), '#!/bin/bash\necho "lock $4"\n', {mode: 0o755});
+  assert.match(restart().stdout, /lock 7\nlock 8\nrestarted/);
+});

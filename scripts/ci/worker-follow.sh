@@ -40,13 +40,32 @@ report() {
     say "could not report to Monoscope: $1"
 }
 
-# restart_when_idle: a restart kills the reviews it interrupts, so wait at most a review's budget. A waiter
-# already queued restarts onto the latest :current, so it is neither started nor announced twice.
+# Hold both locks through restart. The worker takes admission only until it has
+# registered its job on active, so long builds cannot starve the deployer.
+drain() {
+  local scratch processes
+  scratch=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/tmp"}}{{.Source}}{{end}}{{end}}' monoscope-impact-worker) || return 1
+  if [[ -f "$scratch/monoscope-active.lock" && -f "$scratch/monoscope-admission.lock" ]]; then
+    exec 7<"$scratch/monoscope-admission.lock" 8<"$scratch/monoscope-active.lock"
+    if ! flock -x -w 60 7 || ! flock -x -w 3720 8; then say "drain timed out, keeping running worker"; return 1; fi
+  fi
+  # Workers predating the locks can still be active during an upgrade or rollback.
+  for _ in $(seq 200); do
+    processes=$(docker top monoscope-impact-worker -o pid,args) || return 1
+    if ! grep -qE 'pi-host|sandbox[.]mjs' <<<"$processes"; then
+      systemctl restart monoscope-impact-worker
+      return
+    fi
+    sleep 15
+  done
+  say "drain timed out, keeping running worker"
+  return 1
+}
+
 restart_when_idle() {
   systemctl is-active -q monoscope-impact-worker-restart && return 0
-  say "restarting once no review is running"
-  systemd-run --quiet --collect --unit monoscope-impact-worker-restart sh -c \
-    'for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done; systemctl restart monoscope-impact-worker'
+  say "waiting for running proof jobs to drain"
+  systemd-run --quiet --collect --expand-environment=no --unit monoscope-impact-worker-restart bash -ec "$(declare -f say drain); drain"
 }
 
 case "${1:-}" in

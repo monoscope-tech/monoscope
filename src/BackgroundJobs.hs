@@ -149,6 +149,7 @@ import Relude.Extra.Tuple (fmapToSnd)
 import System.Clock (Clock (Monotonic), diffTimeSpec, getTime, toNanoSecs)
 import System.Config qualified as Config
 import System.Directory (findExecutable)
+import System.FileLock qualified as Lock
 import System.Logging qualified as Log
 import System.Posix.Process (getProcessID)
 import System.Posix.Unistd (SystemID (nodeName), getSystemID)
@@ -178,7 +179,8 @@ jobTypeName bgJob = T.takeWhile (/= ' ') $ toText $ show bgJob
 jobsRunner :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> Job -> IO ()
 jobsRunner logger authCtx tp projectTools job = when authCtx.config.enableBackgroundJobs $ do
   bgJob <- throwParsePayload job
-  void $ runBackground logger authCtx tp $ do
+  let admit = if Jobs.longJob bgJob then withWorkerSlot else id
+  admit $ void $ runBackground logger authCtx tp $ do
     let jobType = jobTypeName bgJob
         QualifiedIdentifier _ queue = Jobs.jobTable bgJob
     withSpanKind
@@ -3223,6 +3225,14 @@ jobsWorkerInit :: Logger -> Config.AuthContext -> TracerProvider -> IO ()
 jobsWorkerInit logger appCtx tp = jobsWorkerInitWithTools logger appCtx tp Nothing
 
 
+-- The deployer closes admission before waiting for running jobs. A job waiting here
+-- holds no review lease and releaseStaleLocks recovers it after the restart.
+withWorkerSlot :: IO a -> IO a
+withWorkerSlot = bracket acquire Lock.unlockFile . const
+  where
+    acquire = Lock.withFileLock "/tmp/monoscope-admission.lock" Lock.Shared $ const $ Lock.lockFile "/tmp/monoscope-active.lock" Lock.Shared
+
+
 jobsWorkerInitWithTools :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> NotInstrumented (IO ())
 jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enableBackgroundJobs do
   runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo_ (UsageTelemetry.startupNotice appCtx.config)
@@ -3241,11 +3251,16 @@ jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enabl
     -- Build slots bound concurrent preparations and claimRun admits reviews by agent slots. A
     -- node without agent slots (web replicas, no KVM) would hold these jobs it cannot run, so it skips them.
     $ Workspace.hostSlots
-    >>= \slots -> when (slots.agents > 0) $ releaseLocks slots.node >> revalidateSetups >> startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)}
+    >>= \slots -> when (slots.agents > 0) $ withWorkerSlot (releaseLocks slots.node) >> UIO.race_ revalidateSetups (startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)})
   where
     config = jobsWorkerConfig logger appCtx tp projectTools
     -- A dev build's hash says nothing about the setups it verified, and a dev server may point at production.
-    revalidateSetups = unless (appCtx.config.gitHash == "dev") $ getCurrentTime >>= \now -> enqueueAt appCtx now [Jobs.RevalidateProofSetups appCtx.config.gitHash]
+    revalidateSetups = forever do
+      unless (appCtx.config.gitHash == "dev")
+        $ tryStepIO logger appCtx "Rechecking proof setups"
+        $ runBackground logger appCtx tp
+        $ Jobs.scheduleJob Jobs.WakeNow (Jobs.RevalidateProofSetups appCtx.config.gitHash)
+      threadDelay (15 * 60 * 1_000_000)
     releaseLocks node = tryStepIO logger appCtx "Releasing this worker's stale job locks failed" do
       released <- releaseStaleLocks appCtx.jobsPool node
       when (released > 0) $ runLogT (show appCtx.config.environment) logger appCtx.config.logLevel $ LogLegacy.logInfo "Requeued long jobs this worker held before restarting" released

@@ -1236,8 +1236,7 @@ fi
 rm -rf /srv/monoscope/guest.prev && mv /srv/monoscope/guest /srv/monoscope/guest.prev && mv /srv/monoscope/guest.next /srv/monoscope/guest
 echo "$INPUTS" > /srv/monoscope/guest.inputs
 # The worker bind-mounts the old directory until it restarts.
-for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done
-systemctl restart monoscope-impact-worker
+/usr/local/bin/monoscope-worker-follow restart
 SCRIPT
 systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" bash /srv/monoscope/guest-rebuild.sh
 echo "guest installation started (journalctl -u monoscope-guest-rebuild)"
