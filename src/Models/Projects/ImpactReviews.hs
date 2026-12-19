@@ -576,9 +576,8 @@ withCurrentRun lease@(Lease run owner) action =
     if current then Just <$> action else pure Nothing
 
 
--- | Admission happens here, before a review's time budget starts: past this node's agent slots, or two
--- reviews of this project across nodes (so one busy tenant cannot take every slot), the run waits in
--- the job queue instead of for a VM.
+-- | Waiting spends no review budget. A GitHub request can take a third project slot only
+-- when it leaves a spare agent on this node. Read the current ask under the admission lock.
 claimRun :: DB es => Workspace.Slots -> ReviewRun -> Eff es (Maybe Lease)
 claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   let payload = Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id
@@ -588,9 +587,15 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   -- An ask can replace the queued request between the job lookup and this claim.
   fmap (\(token, request, result) -> Lease run{request, result} token)
     <$> Hasql.queryTx @(Maybe (UUIDId "review_lease", Maybe Ask, Maybe AE.Value))
-      [HI.sql|WITH busy AS (
-    SELECT count(*) FILTER (WHERE o.project_id = #{run.projectId}) >= 2 OR count(*) FILTER (WHERE o.lease_node = #{slots.node}) >= #{fromIntegral @Int @Int64 slots.agents} AS saturated
+      [HI.sql|WITH capacity AS (
+    SELECT count(*) FILTER (WHERE o.project_id = #{run.projectId}) AS active,
+      #{fromIntegral @Int @Int64 slots.agents}::bigint - count(*) FILTER (WHERE o.lease_node = #{slots.node}) AS available
     FROM projects.pr_review_threads o WHERE o.id <> #{run.threadId} AND o.lease_until > now()
+  ), busy AS (
+    SELECT available <= 0 OR active >= CASE WHEN available > 1 AND EXISTS (
+      SELECT 1 FROM projects.pr_review_runs r WHERE r.id = #{run.id}
+        AND r.request->>'command' IN ('prove', 'review') AND r.request->>'source' IS NOT NULL
+    ) THEN 3 ELSE 2 END AS saturated FROM capacity
   ), building AS (
     -- Proofs run in the base's prepared workspace, so a review waits while that build is pending.
     SELECT #{slots.prepares} AND (EXISTS (

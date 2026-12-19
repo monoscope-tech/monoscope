@@ -3661,6 +3661,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
     event 8 Reviews.Closed
     prepare `shouldReturn` 0
 
+  it "admission_explicitProofCanUseSpareCapacityWhileTwoReviewsRun" \tr -> do
+    setup tr
+    let queue n source = void $ runQueryEffect tr $ Reviews.receiveEvent (Just $ Reviews.Ask "ada" Reviews.Prove Nothing source) $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision (T.replicate 40 "b") frozenTime Reviews.Open Nothing
+        claim capacity run = isJust <$> runQueryEffect tr (Reviews.claimRun (slots capacity) run)
+    for_ [1 .. 4] \n -> queue n Nothing
+    [a, b, c, d] <- sortOn (\(run :: Reviews.ReviewRun) -> run.number) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    traverse (claim 7) [a, b, c] `shouldReturn` [True, True, False]
+    -- The GitHub request can arrive after the worker read the queued run.
+    queue 3 $ Just $ Git.Comment Git.Inline 33
+    claim 3 c `shouldReturn` False
+    claim 4 c `shouldReturn` True
+    queue 4 $ Just $ Git.SubmittedReview 44
+    claim 7 d `shouldReturn` False
+
   it "admission_capsReviewsPerProjectAndHostAndSavesProofRecipes" \tr -> do
     setup tr
     let eventAt base n = Reviews.PullRequestEvent "impact-org" "checkout" 987654 n (T.replicate 40 (show n)) base frozenTime Reviews.Open Nothing
