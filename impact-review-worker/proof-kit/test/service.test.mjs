@@ -56,6 +56,8 @@ exit 0`);
     const url = await start('redis@7', options);
     assert.match(url, /^redis:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(await start('redis@7', options), url);
+    // A listening socket alone cannot confirm a restored PostgreSQL cluster has finished startup.
+    assert.equal(await waitFor(Number(new URL(url).port), { ready: parse('postgres').service.ready, timeoutMs: 200 }), false);
     assert.deepEqual(readFileSync(join(root, 'calls'), 'utf8').trim().split('\n'), ['where conda:redis-server@7', 'install conda:redis-server@7', 'where conda:redis-server@7']);
     // Fix checks run in-process test setups (tmp-postgres needs initdb on PATH): bin installs without starting.
     assert.equal(await binaries('redis@7', options), join(tool, 'bin'));
