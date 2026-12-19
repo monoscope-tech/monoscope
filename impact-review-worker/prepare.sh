@@ -27,6 +27,32 @@ for pin in .tool-versions mise.toml .mise.toml .config/mise.toml .nvmrc .node-ve
   [ -f "$pin" ] && has mise && { try mise install && eval "$(mise env -s bash)"; break; }
 done
 
+# Only reuse standalone registry installs. Workspaces, local dependencies and lifecycle
+# hooks can depend on source outside the lockfile. Always rerun the application's build.
+npm_key() {
+  [ ! -f .npmrc ] && [ ! -f npm-shrinkwrap.json ] && [ ! -f binding.gyp ] || return 1
+  node -e '
+    const read = require("node:fs").readFileSync;
+    const pkg = JSON.parse(read("package.json")), lock = JSON.parse(read("package-lock.json"));
+    if (!lock.packages || pkg.workspaces || ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"].some(k => pkg.scripts?.[k])
+        || Object.values(lock.packages).some(p => p.link || p.resolved?.startsWith("file:"))) process.exit(1);
+    const hash = require("node:crypto").createHash("sha256");
+    for (const file of ["package.json", "package-lock.json", "node_modules/.package-lock.json"])
+      hash.update(read(file));
+    console.log(hash.update(JSON.stringify([process.version, process.argv[1], process.env.NODE_ENV])).digest("hex"));
+  ' "$(npm --version)"
+}
+
+npm_install() {
+  local stamp=node_modules/.monoscope-install key
+  if [ -f "$stamp" ] && key=$(npm_key 2>/dev/null) && [ "$key" = "$(cat "$stamp")" ] &&
+      npm ls --all --offline >/dev/null 2>&1; then return; fi
+  rm -f "$stamp"
+  echo "== npm ci"
+  npm ci --prefer-offline --no-audit --no-fund || return 1
+  if [ -f node_modules/.package-lock.json ] && key=$(npm_key 2>/dev/null); then echo "$key" > "$stamp"; fi
+}
+
 # Every package.json at the root and up to two levels down, installed with the package manager its lockfile
 # names (pnpm and yarn through corepack, at the version packageManager pins; pnpm over yarn over npm). A nested
 # package.json without a lockfile is a workspace member its root already installed.
@@ -36,7 +62,7 @@ while IFS= read -r dir; do
     if [ -f pnpm-lock.yaml ]; then try pnpm install --frozen-lockfile; run=(pnpm run)
     elif [ -f yarn.lock ]; then
       if [ -f .yarnrc.yml ]; then try yarn install --immutable; else try yarn install --frozen-lockfile; fi; run=(yarn run)
-    elif [ -f package-lock.json ]; then try npm ci --prefer-offline --no-audit --no-fund; run=(npm run)
+    elif [ -f package-lock.json ]; then try npm_install; run=(npm run)
     elif [ "$dir" = . ] && has npm; then try npm install; run=(npm run)
     else exit
     fi

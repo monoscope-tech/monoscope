@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -464,6 +464,35 @@ test('prepare warms nested services with their own manifests and skips vendored 
     'web ci --prefer-offline --no-audit --no-fund', 'wrapper -q -B test-compile',
   ]);
   assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'bin postgres\n');
+});
+
+test('prepare reuses an unchanged npm install but rebuilds the app and invalidates a changed lock', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await symlink(process.execPath, join(root, 'node'));
+  await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { build: 'vite build' } }));
+  const lock = join(root, 'package-lock.json');
+  await writeFile(lock, '{"lockfileVersion":3,"packages":{}}');
+  await writeFile(join(root, 'npm'), `#!/bin/sh
+case "$1" in
+  ci) mkdir -p node_modules; cp package-lock.json node_modules/.package-lock.json; [ ! -f fail ] || { echo failed >> calls; exit 1; } ;;
+  run) ;;
+  *) exit 0 ;;
+esac
+echo "$1" >> calls
+`, { mode: 0o755 });
+  await prepare(root);
+  await prepare(root);
+  await writeFile(lock, '{"lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.0"}}}');
+  await writeFile(join(root, 'fail'), '');
+  await prepare(root);
+  await rm(join(root, 'fail'));
+  await prepare(root);
+  await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { prepare: 'generate' } }));
+  await prepare(root);
+  await prepare(root);
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['ci', 'run', 'run', 'failed', 'run', 'ci', 'run', 'ci', 'ci']);
 });
 
 test('prepare reuses the same Cabal flags when the head resumes the base build', async t => {
