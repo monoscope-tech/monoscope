@@ -504,7 +504,8 @@ requestReview request = runErrorNoCallStack @Text do
   conn <- orThrow $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing token
   let ref = Git.RepoRef request.owner request.repo ""
   writer <- orThrow =<< Git.canWrite conn ref request.ask.login
-  let reply message = whenLeftM_ (Git.publishPullRequestComment conn ref request.number Nothing message) $ Log.logAttention "Could not reply to a pull request" . (request.owner,request.repo,request.number,)
+  let prUrl = "https://github.com/" <> request.owner <> "/" <> request.repo <> "/pull/" <> show request.number
+      reply message = whenLeftM_ (Git.publishPullRequestComment conn ref request.number Nothing message) $ Log.logAttention "Could not reply to a pull request" . (request.owner,request.repo,request.number,)
       acknowledge reaction message = case request.target of
         Git.SubmittedReview rid -> reply $ "[Review](#pullrequestreview-" <> show rid <> ") " <> message
         Git.Comment thread cid -> do
@@ -532,7 +533,7 @@ requestReview request = runErrorNoCallStack @Text do
       Reviews.Restore -> dismissal Nothing
       (Reviews.Review; Reviews.Prove; Reviews.Setup) -> do
         pr <- orThrow =<< Git.getPullRequest conn ref request.number
-        reception <- Reviews.receiveEvent (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
+        (reception, comment) <- Reviews.receiveWithComment (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
         -- A queued review takes the ask over; one already running reruns for it when it finishes.
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
@@ -544,7 +545,9 @@ requestReview request = runErrorNoCallStack @Text do
               <> "`. "
               <> if request.ask.command == Reviews.Setup
                 then "I’ll check the repository setup."
-                else "I’ll post progress here once the workspace is ready. A first build can take several minutes."
+                else case comment of
+                  Just cid -> "I’ll update [the proof comment](" <> prUrl <> "#issuecomment-" <> show cid <> ") when the workspace is ready."
+                  Nothing -> "I’ll post a proof comment when the workspace is ready. A first build can take several minutes."
           else reply $ case reception of
             Reviews.Unmapped -> "I couldn’t queue this request. Connect this repository to a service in Monoscope first."
             _ -> "I couldn’t queue this request. Check that the pull request is open and this repository is connected to Monoscope."
