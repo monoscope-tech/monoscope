@@ -700,26 +700,28 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     recordProof request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
                       Left _ -> pure $ Left "Tool arguments do not match the host contract"
                       Right supplied -> do
-                        let fallback = guard ("proof-browser " `T.isInfixOf` supplied.shellCommand) *> hooks.browserSetup
-                            proof = supplied{setup = supplied.setup <|> fallback} :: ProofArgs
-                            attempt = (proof.setup, proof.shellCommand)
+                        let browser = "proof-browser " `T.isInfixOf` unwords (words supplied.shellCommand)
+                            setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
+                            proof = supplied{setup} :: ProofArgs
+                            attempt = (setup, proof.shellCommand)
                         repeated <- (== Just attempt) <$> readIORef lastInconclusive
-                        if repeated
-                          then pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
-                          else do
-                            taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
-                            if taken >= proofBudget
-                              then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
-                              else do
-                                let covered = proof.claim :| fold proof.covers
-                                hooks.progress $ Started covered
-                                recorded <- recordSides request outbox proof hooks
-                                writeIORef lastInconclusive $ case recorded of
-                                  Right (AgentError, _) -> Just attempt
-                                  _ -> Nothing
-                                -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
-                                when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
-                                snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
+                        if
+                          | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
+                          | repeated -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
+                          | otherwise -> do
+                              taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
+                              if taken >= proofBudget
+                                then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
+                                else do
+                                  let covered = proof.claim :| fold proof.covers
+                                  hooks.progress $ Started covered
+                                  recorded <- recordSides request outbox proof hooks
+                                  writeIORef lastInconclusive $ case recorded of
+                                    Right (AgentError, _) -> Just attempt
+                                    _ -> Nothing
+                                  -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
+                                  when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
+                                  snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
                     recordSides request outbox proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
