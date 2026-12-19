@@ -1199,7 +1199,7 @@ cmd_deploy_worker() { # [sha]
 # are keyed by guest build, so the next workspace build after a swap is cold. The cabal files decide
 # the dependency image whose store seeds the guest's; package.yaml, not monoscope.cabal, since the
 # generated file also changes with every new module and migration.
-GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/package-lock.json impact-review-worker/proof-kit'
+GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/guest-init.mjs impact-review-worker/package-lock.json impact-review-worker/proof-kit'
 refresh_guest() { # <sha>
   local inputs deps
   # shellcheck disable=SC2086
