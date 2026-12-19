@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (notifyPlanChange, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (notifyPlanChange, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
@@ -20,6 +20,7 @@ import Data.Default (def)
 import Data.Default qualified as Default
 import Data.Effectful.AgentWorkspace qualified as Workspace
 import Data.Effectful.CodeReview qualified as CodeReview
+import Data.Effectful.CodeReview.Types (fixSeconds, reviewSeconds)
 import Data.Effectful.GitPublication qualified as Publication
 import Data.Effectful.Hasql (Hasql, withHasqlTimefusion)
 import Data.Effectful.Hasql qualified as Hasql
@@ -3246,12 +3247,10 @@ jobsWorkerInitWithTools logger appCtx tp projectTools = when appCtx.config.enabl
         tryStepIO logger appCtx "ensureDailyJobScheduled" $ ensureDailyJobScheduled appCtx
     )
     $ UIO.concurrently_ (when (appCtx.config.jobQueues == Config.JQAll) $ startJobRunner config)
-    -- Workspace builds (up to an hour) and reviews (30 minutes) outlast the queue's timeout, which odd-jobs
-    -- also treats as a stale lock, so they run from their own table with a budget just above a build's.
     -- Build slots bound concurrent preparations and claimRun admits reviews by agent slots. A
     -- node without agent slots (web replicas, no KVM) would hold these jobs it cannot run, so it skips them.
     $ Workspace.hostSlots
-    >>= \slots -> when (slots.agents > 0) $ withWorkerSlot (releaseLocks slots.node) >> UIO.race_ revalidateSetups (startJobRunner config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (Workspace.buildSeconds + 60)})
+    >>= \slots -> when (slots.agents > 0) $ withWorkerSlot (releaseLocks slots.node) >> UIO.race_ revalidateSetups (startJobRunner (longJobsConfig config))
   where
     config = jobsWorkerConfig logger appCtx tp projectTools
     -- A dev build's hash says nothing about the setups it verified, and a dev server may point at production.
@@ -3272,7 +3271,7 @@ jobRunnerName = (\system pid -> toText (nodeName system) <> ":" <> show pid) <$>
 
 
 -- | A restarted worker's long jobs from before the restart stay locked under its unchanged name until the
--- hour-long job timeout reclaims them, and its reviews' leases on their node hold the review slots for 50
+-- job timeout reclaims them, and its reviews' leases on their node hold the review slots for 50
 -- minutes, so every review waiting on either stalls. Nothing of this process runs yet, so both are stale.
 releaseStaleLocks :: Pool SimplePG.Connection -> Text -> IO Int64
 releaseStaleLocks pool node =
@@ -3285,6 +3284,11 @@ queuedFailure :: Issues.RunFailure
 queuedFailure =
   let message = "This request stopped after exhausting its worker retries. Its run retains any saved results and action history."
    in Issues.RunFailure message $ Issues.ConversationNotice message
+
+
+-- Odd-jobs also uses this deadline to reclaim locks. It must outlast every inner timeout.
+longJobsConfig :: OddJobs.Job.Config -> OddJobs.Job.Config
+longJobsConfig config = config{cfgTableName = "background_jobs_long", cfgConcurrencyControl = MaxConcurrentJobs 8, cfgDefaultJobTimeout = Seconds (max fixSeconds (max reviewSeconds Workspace.buildSeconds) + 60)}
 
 
 jobsWorkerConfig :: Logger -> Config.AuthContext -> TracerProvider -> Maybe AI.ProjectTools -> OddJobs.Job.Config
