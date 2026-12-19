@@ -47,7 +47,8 @@ drain() {
   scratch=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/tmp"}}{{.Source}}{{end}}{{end}}' monoscope-impact-worker) || return 1
   if [[ -f "$scratch/monoscope-active.lock" && -f "$scratch/monoscope-admission.lock" ]]; then
     exec 7<"$scratch/monoscope-admission.lock" 8<"$scratch/monoscope-active.lock"
-    if ! flock -x -w 60 7 || ! flock -x -w 3720 8; then say "drain timed out, keeping running worker"; return 1; fi
+    # Allow the longest fix to finish and release its lock (see longJobsConfig).
+    if ! flock -x -w 60 7 || ! flock -x -w $((92 * 60)) 8; then say "drain timed out, keeping running worker"; return 1; fi
   fi
   # Workers predating the locks can still be active during an upgrade or rollback.
   for _ in $(seq 200); do

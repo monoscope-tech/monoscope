@@ -741,6 +741,6 @@ test('a busy worker never restarts at the drain deadline', () => {
   assert.equal(result.status, 1);
   writeFileSync(join(repo, 'docker'), '#!/bin/bash\nif [[ $1 == inspect ]]; then echo "$PWD"; fi\n');
   for (const lock of ['admission', 'active']) writeFileSync(join(repo, `monoscope-${lock}.lock`), '');
-  writeFileSync(join(repo, 'flock'), '#!/bin/bash\necho "lock $4"\n', {mode: 0o755});
-  assert.match(restart().stdout, /lock 7\nlock 8\nrestarted/);
+  writeFileSync(join(repo, 'flock'), '#!/bin/bash\necho "lock $4 $3"\n', {mode: 0o755});
+  assert.match(restart().stdout, /lock 7 60\nlock 8 5520\nrestarted/);
 });

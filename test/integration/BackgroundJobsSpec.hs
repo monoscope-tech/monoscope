@@ -82,6 +82,15 @@ spec = around withTestResources do
         when (deadline /= 0) $ outcome `shouldSatisfy` isRight
         attempts `shouldReturn` before + 1
 
+  it "longQueue_doesNotReclaimAnActiveFixAfterOneHour" \tr -> do
+    dbExec tr "DELETE FROM background_jobs_long" ()
+    dbExec tr "INSERT INTO background_jobs_long (run_at, status, payload, locked_at, locked_by) VALUES (now() - interval '75 minutes', 'locked', '{}', now() - interval '75 minutes', 'busy')" ()
+    threads <- newIORef mempty
+    let config = BackgroundJobs.longJobsConfig $ BackgroundJobs.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+        worker = config{OddJobs.cfgJobRunner = const pass}
+    started <- runReaderT (OddJobs.pollRunJob "other" Nothing) $ OddJobs.RunnerEnv worker threads
+    traverse wait started `shouldReturn` Nothing
+
   it "extractionDrain_finishesBeforeTheServerCancelsWorkers" \_ -> do
     events <- newIORef ([] :: [Text])
     entered <- newEmptyMVar
@@ -221,7 +230,7 @@ spec = around withTestResources do
     HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
 
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs
-  -- from before the restart stayed locked for the hour-long job timeout, stalling every review waiting on them.
+  -- from before the restart stayed locked for the job timeout, stalling every review waiting on them.
   -- restartedWorker_releasesItsReviewLeases (2026-11-28): the reviews it was running kept their thread leases for
   -- 50 minutes, and the project's two-review cap held every other review of the project queued behind them.
   it "a restarted worker requeues the long jobs and review leases it held, and leaves other workers' alone" \tr -> do
