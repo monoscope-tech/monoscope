@@ -1354,11 +1354,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
         BS.take 6 proof.gif `shouldBe` "GIF89a"
         BS.length proof.mp4 `shouldSatisfy` (> 0)
         decodeUtf8 proof.cast `shouldSatisfy` T.isInfixOf "== retry token"
-      -- Talstack #838: a fresh proof VM cannot inherit the app the agent started.
-      let browser = [tool "record_proof" $ AE.object ["claim" AE..= ("Browser starts" :: Text), "command" AE..= ("proof-browser() { echo app-$PROOF_READY; }; proof-browser run scenario.mjs" :: Text)], tool "submit_review" accepted]
-      (_, checks, _, _, _, missing) <- run 15 browser
-      toolReply "tool-0" missing >>= (`shouldSatisfy` T.isInfixOf "provide setup")
-      checks `shouldSatisfy` null
+      -- #1355 and Talstack #838: a fresh VM inherits neither files nor running apps.
+      let recording cmd = [tool "record_proof" $ AE.object ["claim" AE..= ("App starts" :: Text), "command" AE..= (cmd :: Text)], tool "submit_review" accepted]
+          browser = recording "proof-browser() { echo app-$PROOF_READY; }; proof-browser run scenario.mjs"
+          needsSetup n steps = do
+            (_, checks, _, _, _, missing) <- run n steps
+            toolReply "tool-0" missing >>= (`shouldSatisfy` T.isInfixOf "provide setup")
+            checks `shouldSatisfy` null
+      needsSetup 15 browser
+      needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
       (_, _, _, _, _, browserReplies) <- runWith (Just "export PROOF_READY=started") [] 14 browser
       toolReply "tool-0" browserReplies >>= (`shouldSatisfy` T.isInfixOf "app-started")
       -- The unrecorded setup may seed and start services, never change the source being proved.

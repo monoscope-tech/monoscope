@@ -700,13 +700,19 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     recordProof request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
                       Left _ -> pure $ Left "Tool arguments do not match the host contract"
                       Right supplied -> do
-                        let browser = "proof-browser " `T.isInfixOf` unwords (words supplied.shellCommand)
+                        let commandWords = words supplied.shellCommand
+                            browser = "proof-browser " `T.isInfixOf` unwords commandWords
                             setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
                             proof = supplied{setup} :: ProofArgs
                             attempt = (setup, proof.shellCommand)
                         repeated <- (== Just attempt) <$> readIORef lastInconclusive
                         if
                           | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
+                          | isNothing setup
+                          , op : file : _ <- commandWords
+                          , op `elem` [".", "source"]
+                          , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
+                              pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
                           | repeated -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
                           | otherwise -> do
                               taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
