@@ -54,9 +54,12 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
   # jobs/semaphore are pinned: their CPU-count defaults reach GHC's flags, and the agent's VM has fewer
   # CPUs than this one, so every package read as "configuration changed" and rebuilt from scratch.
   flags=(--enable-tests --ghc-options=-O0)
-  if [ ! -f cabal.project.local ] && git -c safe.directory='*' check-ignore -q cabal.project.local; then
-    printf 'tests: True\noptimization: False\nwrite-ghc-environment-files: never\njobs: 2\nsemaphore: False\n' > cabal.project.local && flags=()
+  config=$'tests: True\noptimization: False\nwrite-ghc-environment-files: never\njobs: 2\nsemaphore: False'
+  if [ ! -e cabal.project.local ] && [ ! -L cabal.project.local ] && git -c safe.directory='*' check-ignore -q cabal.project.local; then
+    printf '%s\n' "$config" > cabal.project.local
   fi
+  # The head and resumed builds inherit the base's file. Extra flags here would invalidate it.
+  if [ -f cabal.project.local ] && printf '%s\n' "$config" | cmp -s - cabal.project.local; then flags=(); fi
   try cabal update && try cabal build all ${flags[@]+"${flags[@]}"}
 elif [ -f stack.yaml ] && has stack; then try stack build --test --no-run-tests --fast
 fi
@@ -75,7 +78,8 @@ warm_service() {
     { [ -f pyproject.toml ] || [ -f setup.py ]; } && try .venv/bin/pip install -e .
   fi
 
-  if [ -f pom.xml ] && has mvn; then try mvn -q -B test-compile
+  if [ -f pom.xml ]; then
+    if [ -x ./mvnw ]; then try ./mvnw -q -B test-compile; elif has mvn; then try mvn -q -B test-compile; fi
   elif { [ -f build.gradle ] || [ -f build.gradle.kts ]; }; then
     if [ -x ./gradlew ]; then try ./gradlew --no-daemon testClasses; elif has gradle; then try gradle --no-daemon testClasses; fi
   fi
@@ -100,7 +104,7 @@ warm_service .
 while IFS= read -r dir; do
   (cd "$dir" && warm_service "$dir")
 done < <(find . -maxdepth 3 \( -name vendor -o -name node_modules -o -name .venv -o -name target -o -name .git \) -prune -o \
-  \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name Gemfile \) \
+  \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name pom.xml -o -name Gemfile \) \
   -exec dirname {} \; | sort -u | grep -v '^\.$')
 if [ -d /run/proof-cache ] && [ ! -e /run/proof-cache/failed ]; then touch /run/proof-cache/clean; fi
 exit 0

@@ -436,27 +436,47 @@ test('config documents survive a failing upstream: retried, then the last good c
   await rm(dir, { recursive: true, force: true });
 });
 
-test('prepare warms nested services with their own lockfiles and skips vendored projects', async t => {
+const prepare = root => exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {
+  cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
+});
+
+test('prepare warms nested services with their own manifests and skips vendored projects', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prepare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ['uv', 'cargo', 'go', 'npm']) {
+  for (const name of ['uv', 'cargo', 'go', 'npm', 'bundle', 'mvn']) {
     await writeFile(join(root, name), '#!/bin/sh\necho "${PWD##*/} $@" >> "$HOME/calls"\n', { mode: 0o755 });
   }
   for (const [service, files] of Object.entries({
     'apps/web': ['package.json', 'package-lock.json'], 'services/api': ['uv.lock', 'pyproject.toml'],
+    'apps/billing': ['Gemfile', 'Gemfile.lock'], 'services/orders': ['pom.xml'],
     'services/jobs': ['go.mod'], 'tools/client': ['Cargo.toml', 'Cargo.lock'], 'vendor/dependency': ['go.mod'],
   })) {
     await mkdir(join(root, service), { recursive: true });
     for (const file of files) await writeFile(join(root, service, file), '{}');
   }
+  await writeFile(join(root, 'services/orders/mvnw'), '#!/bin/sh\necho "wrapper $@" >> "$HOME/calls"\n', { mode: 0o755 });
   // A service the manifests name is installed into the checkpoint; one they do not is not.
   await writeFile(join(root, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:16\n');
   await writeFile(join(root, 'proof-service'), '#!/bin/sh\necho "$@" >> "$HOME/installed"\n', { mode: 0o755 });
-  await exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {
-    cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
-  });
+  await prepare(root);
   assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').sort(), [
-    'api sync --locked --all-extras', 'client test --no-run --locked', "jobs test -run ^$ ./...", 'web ci --prefer-offline --no-audit --no-fund',
+    'api sync --locked --all-extras', 'billing install', 'client test --no-run --locked', "jobs test -run ^$ ./...",
+    'web ci --prefer-offline --no-audit --no-fund', 'wrapper -q -B test-compile',
   ]);
   assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'bin postgres\n');
+});
+
+test('prepare reuses the same Cabal flags when the head resumes the base build', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await exec('git', ['init', '-q'], { cwd: root });
+  await writeFile(join(root, '.gitignore'), 'cabal.project.local\n');
+  await writeFile(join(root, 'cabal.project'), 'packages: .\n');
+  await writeFile(join(root, 'cabal'), '#!/bin/sh\nif [ "$1" = build ]; then echo "$@" >> "$HOME/calls"; fi\n', { mode: 0o755 });
+  await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'cabal.project.local'), 'jobs: 1\n');
+  await prepare(root);
+  assert.equal(await readFile(join(root, 'cabal.project.local'), 'utf8'), 'jobs: 1\n');
+  assert.equal(await readFile(join(root, 'calls'), 'utf8'), 'build all\nbuild all\nbuild all --enable-tests --ghc-options=-O0\n');
 });
