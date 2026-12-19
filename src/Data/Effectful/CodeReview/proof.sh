@@ -57,6 +57,9 @@ SH
     echo "monoscope-proof-failed: setup changed the commit or tracked files; seed data and start services without editing source"
     exit 1
   fi
+# In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
+elif command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
+  if bin=$(proof-service bin postgres@16+timescaledb); then export PATH="$bin:$PATH"; fi
 fi
 printf %s "$1" | base64 -d > /tmp/monoscope-proof.sh
 # `run 'curl -si …'` shows a step like a reviewer's terminal screenshot: the command, its output, its exit status.
