@@ -316,6 +316,7 @@ proofAdvice shots card output =
     <> [name <> " is not defined. Bind the helpers you use in the default export: `export default " <> browserCallback <> "`." | name <- take 1 $ mapMaybe missingBrowserHelper (lines output)]
     <> ["The locator matched a hidden element, which sits in a closed dialog, menu, tab or drawer: click the control that opens it first, then wait for it; retrying the same locator fails the same way." | "resolved to hidden" `T.isInfixOf` output]
     <> ["The locator matched several elements (a hidden modal often repeats the text): use the scoped locator Playwright printed for the one you mean, such as locator('#form').getByText(...)." | "strict mode violation" `T.isInfixOf` output]
+    <> ["No tests ran. Check the filter. For a test added or changed in this PR, pass testPath to record_proof and rebuild the test target in setup on both revisions." | emptyTestSelection output]
     <> ["Cabal found several targets by that name; name the component, such as cabal test pkg:test:tests." | "Ambiguous target" `T.isInfixOf` output]
     <> ["The test runner got the match text as separate words; pass it as one argument with --test-option=--match --test-option='the full text'." | "unexpected argument" `T.isInfixOf` output, "Test suite" `T.isInfixOf` output]
 

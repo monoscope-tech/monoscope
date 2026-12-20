@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
@@ -9,6 +9,7 @@ import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Deriving.Aeson qualified as DAE
 import Hasql.Interpolate qualified as HI
 import Models.Projects.ProjectMemory qualified as Memory
 import OpenAI.V1.Models (Model)
@@ -164,6 +165,12 @@ data ProofFault = Ours | AgentError | PullRequest
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ProofFault
 
 
+emptyTestSelection :: Text -> Bool
+emptyTestSelection = any emptyRun . lines
+  where
+    emptyRun line = "all spec items have been filtered" `T.isInfixOf` line || any (`T.isPrefixOf` T.stripStart line) ["0 examples, 0 failures", "No tests found, exiting with code", "no tests ran in "]
+
+
 -- | A proof's owner from each side's check status, whether its environment failed (its setup, or the
 -- proof kit's @monoscope-environment-failed@ marker: no browser, app unreachable, login rejected), and its
 -- output. A side whose environment failed while the other's ran means the pull request broke startup or
@@ -191,11 +198,16 @@ data ProofFault = Ours | AgentError | PullRequest
 -- >>> let unbound page = (Failed, False, "FAIL Certificates: waitIdle is not defined\r\n" <> page)
 -- >>> map proofFault [[unbound "base", unbound "head"], [unbound "base", (Passed, False, "")]]
 -- [AgentError,PullRequest]
+--
+-- >>> let paired output = proofFault [(Failed, False, output), (Passed, False, "1 example, 0 failures")]
+-- >>> map paired ["tests: all spec items have been filtered; failing due to --fail-on=empty", "0 examples, 0 failures", "10 examples, 1 failure", "No tests found, exiting with code 1", "no tests ran in 0.02s"]
+-- [AgentError,AgentError,PullRequest,AgentError,AgentError]
 proofFault :: [(CheckStatus, Bool, Text)] -> ProofFault
 proofFault sides
   | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst3) sides = Ours
   | any ((`elem` [Blocked, Invalidated]) . fst3) sides = AgentError
   | all environmentFailed sides = Ours
+  | any (\(_, _, output) -> emptyTestSelection output) sides = AgentError
   | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput || sameBrowserFailure baseOutput headOutput = AgentError
   | otherwise = PullRequest
   where
@@ -209,9 +221,9 @@ proofFault sides
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.
-data ProofScript = ProofScript {claim :: Text, command :: Text, setup :: Maybe Text}
+data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Maybe Text, setup :: Maybe Text}
   deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProofScript
 
 
 -- | How a review stores each recorded proof (returning its key) and reports progress.

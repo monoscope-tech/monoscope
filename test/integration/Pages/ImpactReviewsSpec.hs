@@ -1230,7 +1230,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     createFileLink (hostSkill </> "SKILL.md") (repository </> ".agents/skills/file-link/SKILL.md")
     imageBytes <- readFileBS "test/fixtures/review-image.png"
     base <- commit repository [("review image.txt", imageBytes), ("src/helper.txt", "preserve-retry-metadata\n"), ("src/handler.txt", "calls helper with retry metadata\n"), ("src/runtime.sh", "retry_token() { printf '%s\\n' \"$1\"; }\n")]
-    headRevision <- commit repository [("src/handler.txt", "calls helper without retry metadata\n"), ("src/runtime.sh", "retry_token() { printf 'dropped\\n'; }\n")]
+    headRevision <- commit repository [("src/handler.txt", "calls helper without retry metadata\n"), ("src/runtime.sh", "retry_token() { printf 'dropped\\n'; }\n"), ("tests/retry.sh", "set -eu\n. ./src/runtime.sh\necho \"== retry token: $(retry_token original)\"\ntest \"$(retry_token original)\" = original\n")]
     void $ commit repository [("src/helper.txt", "unreviewed-later-change\n")]
     plan <- newIORef ([] :: [[AE.Value] -> IO SdkReply])
     replies <- newIORef ([] :: [AE.Value])
@@ -1345,10 +1345,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
       doesFileExist (repository </> "timeout-retained.txt") `shouldReturn` False
       -- A proof replays the claim's command under asciinema on base and head, and the host
       -- renders each recording; the model only sees the recorded output.
-      (proofResult, _, _, _, _, proofReplies) <- run 11 [tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "highlight" AE..= ("== retry token" :: Text), "command" AE..= ("set -eu\n. ./src/runtime.sh\necho \"== retry token: $(retry_token original)\"\ntest \"$(retry_token original)\" = original" :: Text)], tool "submit_review" accepted]
+      let frozen path = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "highlight" AE..= ("== retry token" :: Text), "command" AE..= ("bash tests/retry.sh" :: Text), "testPath" AE..= (path :: Text)]
+      (proofResult, _, _, _, _, proofReplies) <- run 11 [frozen "src/runtime.sh", frozen "tests/retry.sh", tool "submit_review" accepted]
+      toolReply "tool-0" proofReplies >>= (`shouldSatisfy` T.isInfixOf "changed test file")
       isRight proofResult `shouldBe` True
       -- The preview is the highlighted clip; the reply tells the agent where it sits in the recording.
-      toolReply "tool-0" proofReplies >>= (`shouldContainAll` ["proof-1", "== retry token: original", "== retry token: dropped", "clip", "total"])
+      toolReply "tool-1" proofReplies >>= (`shouldContainAll` ["proof-1", "== retry token: original", "== retry token: dropped", "clip", "total"])
       recorded <- readIORef proofs
       map (\proof -> (proof.side, proof.exitCode)) recorded `shouldBe` [(Agent.Base, Just 0), (Agent.Head, Just 1)]
       for_ recorded \proof -> do
@@ -3138,7 +3140,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
     runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
     runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
     dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
@@ -3284,7 +3286,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         proving = interpose @Agent.CodeReview \env -> \case
           Agent.ReviewRepository _ _ _ _ _ _ _ _ hooks _ -> localSeqUnliftIO env \unlift -> do
             unlift $ hooks.setupFailed "make serve" "head build sees sk_test_dummy"
-            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" (Just "make serve")) Agent.PullRequest (reached Agent.Base :| [reached Agent.Head])
+            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" Nothing (Just "make serve")) Agent.PullRequest (reached Agent.Base :| [reached Agent.Head])
             modifyIORef' seen (<> [(hooks.environment, saved)])
             pure $ Left "stop"
           operation -> pure $ refuse operation
@@ -3354,7 +3356,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Just oldLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) old
     let next = T.replicate 40 "b"
         media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" (Just "monoscope-app")
+        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" Nothing (Just "monoscope-app")
         record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) True "test-worker" script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
     record "node proof.mjs" 0
@@ -3765,7 +3767,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores its budget of charged proofs,
     -- plus those Monoscope's environment could not run, which repairing the setup does not spend (up to setupRepairs).
     let attempt = UUIDId UUID.nil
-        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" Nothing (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
         exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
     traverse saveProof (replicate (Agent.proofBudget + 1) Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. Agent.proofBudget]] <> [exhausted] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [Agent.proofBudget + 1, Agent.proofBudget + 2]] :: [Either Text (Text, Reviews.SetupReuse)])
@@ -3773,7 +3775,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
     let other = UUIDId (UUID.fromWords 0 0 0 1)
-        script = Agent.ProofScript "Checks a page" "node proof.mjs" . Just
+        script = Agent.ProofScript "Checks a page" "node proof.mjs" Nothing . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
     void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True "test-worker" (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
