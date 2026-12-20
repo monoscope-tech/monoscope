@@ -1362,6 +1362,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
             (_, checks, _, _, _, missing) <- run n steps
             toolReply "tool-0" missing >>= (`shouldSatisfy` T.isInfixOf "provide setup")
             checks `shouldSatisfy` null
+      -- Talstack #844 submitted after one ambiguous Cabal command failed on both revisions.
+      (retried, _, _, _, _, retryReplies) <- run 17 $ recording "echo 'Ambiguous target tests'; exit 1" <> recording "echo app-ready"
+      toolReply "tool-1" retryReplies >>= (`shouldSatisfy` T.isInfixOf "correct the command")
+      toolReply "tool-2" retryReplies >>= (`shouldSatisfy` T.isInfixOf "app-ready")
+      isRight retried `shouldBe` True
       needsSetup 15 browser
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
       (_, _, _, _, _, browserReplies) <- runWith (Just "export PROOF_READY=started") [] 14 browser

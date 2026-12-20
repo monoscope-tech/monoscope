@@ -983,7 +983,15 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                           | otherwise -> pure $ Left "Review agent exceeded its submission budget"
                           where
                             accept = do
+                              attempts <- readIORef proofCount
+                              inconclusive <- readIORef lastInconclusive
                               checked <- case callbacks.validate of
+                                StructuredDraft _
+                                  | submissions == submissionLimit
+                                  , remaining > 0
+                                  , attempts == 1
+                                  , isJust inconclusive ->
+                                      pure $ Left "Your only proof was inconclusive. Use its output to correct the command or setup and record again. If blocked, explain why the claim is unverified."
                                 StructuredDraft validate -> validate draft
                                 DraftText{} -> pure $ Left "Review submission requires structured validation"
                               writeMessage $ void checked
