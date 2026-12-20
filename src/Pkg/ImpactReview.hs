@@ -401,6 +401,9 @@ validateDraft changed evidence recorded value = do
 -- "proof-4 failed in Monoscope's environment on both sides; report the claim as blocked"
 -- >>> either id (const "accepted") $ validateClaims [] Nothing [(claim Blocked []){missingData = Just True}]
 -- "Prints the version: create the records it needs (through the app as the role that would, or the repository's seed commands) and record it; missing data never leaves a claim unproven"
+-- >>> let inconclusive = [p{fault = Just Agent.AgentError} | p <- recorded "proof-1" 0]
+-- >>> map (isLeft . validateClaims inconclusive Nothing . pure) [claim Matches ["proof-1"], claim Differs ["proof-1"], claim Unverified []]
+-- [True,True,False]
 -- >>> let skip reason recordings = either id (const "accepted") . validateClaims recordings (Just reason)
 -- >>> [skip "Only the README changes." [] [], skip " " [] [], skip "Docs only." [] [claim Unverified []], skip "Docs only." (recorded "proof-1" 0) []] :: [Text]
 -- ["accepted","Say what the diff shows","A review that needs no proof has no claims or recordings","A review that needs no proof has no claims or recordings"]
@@ -415,11 +418,17 @@ validateClaims recorded noProofNeeded claims = do
     unless (claim.status `elem` [Blocked, Skipped, Unverified] || not (null claim.proofKeys)) $ Left "A matching or differing claim must cite a recorded proof"
     unless (all (\key -> sort (map (.side) $ cited key) == universe) claim.proofKeys) $ Left "Claim cites a proof that was not recorded on base and head"
     unless (claim.status /= Matches || all (any (\p -> p.side == Agent.Head && p.exitCode == Just 0) . cited) claim.proofKeys) $ Left "A matching claim needs a head recording that succeeded"
-    for_ (find (any ((== Just Agent.Ours) . (.fault)) . cited) claim.proofKeys) \key ->
-      when (claim.status `elem` [Matches, Differs]) $ Left $ key <> " failed in Monoscope's environment on both sides; report the claim as blocked"
+    when (claim.status `elem` [Matches, Differs]) $ validateRecordings recorded claim.proofKeys
     unless (not (T.null $ T.strip claim.title) && not (T.null $ T.strip claim.summary)) $ Left "Each claim needs a title and a summary"
     -- 2026-12-13: Talstack claims stayed blocked on "no seeded cycle" and "no configured policy" despite the prompt saying to create them.
     when (claim.missingData == Just True) $ Left $ claim.title <> ": create the records it needs (through the app as the role that would, or the repository's seed commands) and record it; missing data never leaves a claim unproven"
+
+
+validateRecordings :: [ProofLink] -> [Text] -> Either Text ()
+validateRecordings recorded keys = for_ recorded \proof -> when (proof.key `elem` keys) $ case proof.fault of
+  Just Agent.AgentError -> Left $ proof.key <> " is inconclusive. Correct the script and record again or report the claim as unverified."
+  Just Agent.Ours -> Left $ proof.key <> " failed in Monoscope's environment on both sides; report the claim as blocked"
+  _ -> pass
 
 
 -- | An issue is something a recording showed, so it cites at least one; a note may come from the diff alone.
@@ -429,12 +438,15 @@ validateClaims recorded noProofNeeded claims = do
 -- ["accepted","An issue must cite the recording that shows it","An issue cites a proof that was not recorded"]
 -- >>> map (either id (const "accepted") . validateIssues False recorded . pure . Issue "Migration 0078 is also on main" "Two branches add 0078.") [[], ["proof-9"]]
 -- ["accepted","A remark cites a proof that was not recorded"]
+-- >>> isLeft $ validateIssues True [p{fault = Just Agent.AgentError} | p <- recorded] [Issue "Broken button" "The script failed." ["proof-1"]]
+-- True
 validateIssues :: Bool -> [ProofLink] -> [Issue] -> Either Text ()
 validateIssues cites recorded = traverse_ \issue -> do
   let kind = bool "remark" "issue" cites
       article = bool "A remark" "An issue" cites
   when (T.null (T.strip issue.title) || T.null (T.strip issue.summary)) $ Left $ "Each " <> kind <> " needs a title and a summary"
   when (cites && null issue.proofKeys) $ Left "An issue must cite the recording that shows it"
+  when cites $ validateRecordings recorded issue.proofKeys
   unless (all (`elem` map (.key) recorded) issue.proofKeys) $ Left $ article <> " cites a proof that was not recorded"
 
 

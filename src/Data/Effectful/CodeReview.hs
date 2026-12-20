@@ -61,7 +61,7 @@ data Message = Checkout () | Tool Policy.Invocation | Query TelemetryQuery | Kno
 
 
 -- | @record_proof@ arguments; the tool schema calls the shell text @command@.
-data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, setup :: Maybe Text, highlight :: Maybe Text, covers :: Maybe [Text]}
+data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, testPath :: Maybe Text, setup :: Maybe Text, highlight :: Maybe Text, covers :: Maybe [Text]}
   deriving stock (Generic)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "shellCommand" "command"]] ProofArgs
 
@@ -697,14 +697,14 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
 
                     -- The model's command is never trusted to report its own result: the host
                     -- replays it on both revisions and keeps only what asciinema recorded.
-                    recordProof request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
+                    recordProof checkout request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
                       Left _ -> pure $ Left "Tool arguments do not match the host contract"
                       Right supplied -> do
                         let commandWords = words supplied.shellCommand
                             browser = "proof-browser " `T.isInfixOf` unwords commandWords
                             setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
                             proof = supplied{setup} :: ProofArgs
-                            attempt = (setup, proof.shellCommand)
+                            attempt = (setup, proof.shellCommand, proof.testPath)
                         repeated <- (== Just attempt) <$> readIORef lastInconclusive
                         if
                           | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
@@ -721,14 +721,14 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 else do
                                   let covered = proof.claim :| fold proof.covers
                                   hooks.progress $ Started covered
-                                  recorded <- recordSides request outbox proof hooks
+                                  recorded <- recordSides checkout request outbox proof hooks
                                   writeIORef lastInconclusive $ case recorded of
                                     Right (AgentError, _) -> Just attempt
                                     _ -> Nothing
                                   -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
                                   when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
                                   snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
-                    recordSides request outbox proof hooks =
+                    recordSides checkout request outbox proof hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
@@ -737,8 +737,10 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             -- With credentials exported, the agent gets only the redacted summary: a raw log can carry a
                             -- value inside the base64 recording, where no literal redaction reaches.
                             -- Each proof is its own comparison session, so proofs never spend the checks' verdict budget.
+                            patch <- traverse (ExceptT . Checkout.proofTestPatch checkout) proof.testPath
+                            let recordedCommand = foldMap (\path -> "echo " <> shellQuote ("PR test on both revisions: " <> path) <> "\n") proof.testPath <> proof.shellCommand
                             proofSession <- lift UUID4.nextRandom
-                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline proofSession (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) proof.shellCommand, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline proofSession (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) recordedCommand, "testPatch" AE..= patch, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
                             -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
                             -- run review effects, which only this thread may unlift, so it happens before the sides render.
@@ -768,7 +770,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
                                 fault = proofFault [(receipt.status, environmentFailed, output) | (receipt, ((_, (environmentFailed, output)), _)) <- zip result.receipts recorded]
                             sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
-                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, setup = proof.setup} fault sides
+                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
                             pure
                               ( fault
@@ -883,10 +885,11 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               -- Each plan edits the PR comment, so it spends the query budget like any other call.
                               writeMessage response
                               receive supplied guestSession (remaining - 1) submissions Nothing
-                          | invocation.name == Policy.RecordProof && validTool invocation && remaining > 0 -> do
+                          | invocation.name == Policy.RecordProof && validTool invocation && remaining > 0
+                          , Just checkout <- supplied -> do
                               -- Each attempt also spends the persisted query budget, which a resumed session keeps.
                               response <- case (task, journal, callbacks.proofs) of
-                                (AdvisoryTask _ request, Just outbox, Just hooks) -> recordProof request outbox invocation hooks
+                                (AdvisoryTask _ request, Just outbox, Just hooks) -> recordProof checkout request outbox invocation hooks
                                 ((AdvisoryTask{}, _, _); (SourceTask{}, _, _); (FixTask{}, _, _); (AdmissionTask{}, _, _); (PeerTask{}, _, _)) -> pure $ Left "Proof requires an authorized pull request review"
                                 ((PatchTask{}, _, _); (SourcePatchTask{}, _, _)) -> pure $ Left "Proof requires an authorized pull request review"
                               writeMessage response

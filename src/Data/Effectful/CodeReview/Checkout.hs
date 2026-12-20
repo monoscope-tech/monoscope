@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, Prepared (..), Envelope (..), withCheckout) where
+module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
 
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
@@ -24,7 +24,7 @@ import System.IO (hClose)
 import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files qualified as Posix
-import System.Process.Typed (ExitCode (..), ExitCodeException, createPipe, getStdout, readProcessStdout_, setStdout, waitExitCode, withProcessTerm)
+import System.Process.Typed (ExitCode (..), ExitCodeException, ProcessConfig, createPipe, getStdout, readProcessStdout_, setStdout, waitExitCode, withProcessTerm)
 import UnliftIO.Exception (catch, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
 
@@ -156,15 +156,45 @@ withCheckout store source action = do
         segment part = not (T.null part) && part `notElem` [".", ".."] && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part
     canonical directory = canonicalizePath directory >>= \resolved -> unless (resolved == directory) invalid
     git directory args access = void . readProcessStdout_ =<< gitCommand directory args access
-    gitBytes directory args access = do
-      command <- gitCommand directory args access
-      withProcessTerm (setStdout createPipe command) \process -> do
-        bytes <- BS.hGet (getStdout process) (1048576 + 1)
-        when (BS.length bytes > 1048576) invalid
-        exit <- waitExitCode process
-        unless (exit == ExitSuccess) invalid
-        pure bytes
-    gitCommand directory args access = do
-      environment <- getEnvironment
-      pure $ HostGit.command environment access directory args
-    invalid = throwIO $ userError "Invalid repository checkout"
+
+
+gitBytes :: FilePath -> [String] -> HostGit.Access -> IO ByteString
+gitBytes directory args access = do
+  command <- gitCommand directory args access
+  withProcessTerm (setStdout createPipe command) \process -> do
+    bytes <- BS.hGet (getStdout process) (1048576 + 1)
+    when (BS.length bytes > 1048576) invalid
+    exit <- waitExitCode process
+    unless (exit == ExitSuccess) invalid
+    pure bytes
+
+
+gitCommand :: FilePath -> [String] -> HostGit.Access -> IO (ProcessConfig () () ())
+gitCommand directory args access = do
+  environment <- getEnvironment
+  pure $ HostGit.command environment access directory args
+
+
+invalid :: IO a
+invalid = throwIO $ userError "Invalid repository checkout"
+
+
+-- Only the pinned Git objects supply the test, never a file from the agent's writable checkout.
+proofTestPatch :: Prepared -> Text -> IO (Either Text Text)
+proofTestPatch checkout path =
+  first (const "Choose one changed test file from the PR, up to 256 KiB.") <$> tryAny do
+    let (parent, name) = T.breakOnEnd "/" path
+        test =
+          any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
+            || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
+            || any (`T.isInfixOf` name) [".spec.", ".test."]
+            || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
+        diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
+    unless (test && T.all (>= ' ') path) invalid
+    raw <- diff ["--raw", "-z"]
+    case T.splitOn "\0" (decodeUtf8 raw) of
+      [header, exact, ""] | exact == path, [old, new, _, _, _] <- words header, old `elem` [":000000", ":100644", ":100755"], new `elem` ["100644", "100755"] -> pass
+      _ -> invalid
+    patch <- diff ["--src-prefix=a/", "--dst-prefix=b/", "--no-color"]
+    unless (BS.length patch <= 262144 && "\n@@ " `BS.isInfixOf` patch) invalid
+    either (const invalid) pure $ decodeUtf8' patch
