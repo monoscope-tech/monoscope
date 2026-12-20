@@ -70,6 +70,14 @@ command -v asciinema >/dev/null || exit 127
 if command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
   if bin=$(proof-service bin postgres@16+timescaledb); then export PATH="$bin:$PATH"; fi
 fi
+# TimeFusion's Rust tests expect a pre-existing bucket on their test endpoint.
+if [ -z "${TIMEFUSION_TEST_S3_ENDPOINT:-}" ] && command -v proof-service >/dev/null &&
+   git -c safe.directory='*' grep -q TIMEFUSION_TEST_S3_ENDPOINT -- 'src/*.rs' &&
+   s3=$(proof-service start minio) && [[ $s3 =~ ^http://minioadmin:minioadmin@127[.]0[.]0[.]1:[0-9]+$ ]]; then
+  case $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -X PUT "$s3/timefusion-tests") in
+    200|409) export TIMEFUSION_TEST_S3_ENDPOINT="http://${s3#*@}" ;;
+  esac
+fi
 if [ -n "${2:-}" ]; then
   printf %s "$2" | base64 -d > /tmp/monoscope-setup.sh
   source_state() { git -c safe.directory='*' rev-parse HEAD 2>&1; git -c safe.directory='*' status --porcelain --untracked-files=no 2>&1; }
