@@ -53,6 +53,7 @@ import Effectful.Dispatch.Dynamic (impose, interpose, interpret, localSeqUnliftI
 import Effectful.Error.Static (catchError)
 import Effectful.Reader.Static qualified as Reader
 import GHC.Clock (getMonotonicTime)
+import Log.Data (lmDomain, lmMessage)
 import Lucid (renderText, toHtml)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
@@ -5695,28 +5696,30 @@ spec = around withTestResources $ describe "Production impact reviews" do
         clearQueue = dbExec tr "DELETE FROM background_jobs_long WHERE payload->'contents'->>1 = ?" (Only fid.toText)
         expire = dbExec tr "UPDATE projects.issue_fix_jobs SET lease_until = now() - interval '1 hour' WHERE run_id = ?" (Only fid)
         recover = do
-          void $ runQueryEffect tr $ Issues.recoverDueRoutines 100
-          dbQuery
-            tr
-            [sql|SELECT a.status, j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.failure IS NOT NULL
+          (_, logs) <- withCapturedLogs tr \logged -> runTestBgNoReset logged $ Issues.recoverDueRoutines 100
+          rows <-
+            dbQuery
+              tr
+              [sql|SELECT a.status, j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.failure IS NOT NULL
             FROM projects.issue_fix_jobs j JOIN apis.ai_routine_runs a ON a.id = j.agent_run_id WHERE j.run_id = ?|]
-            (Only fid)
+              (Only fid)
+          pure (rows, [lmDomain entry | entry <- logs, lmMessage entry == "Recovered abandoned issue fixes"])
     runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base image) `shouldReturn` Just fid
     runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
     dbExec tr "UPDATE projects.issue_fix_jobs SET created_at = now() - interval '2 days' WHERE run_id = ?" (Only fid)
-    recover `shouldReturn` [(Issues.RunRunning, False)]
+    recover `shouldReturn` ([(Issues.RunRunning, False)], [])
     Just _ <- runQueryEffect tr $ Fixes.claimJob testPid fid
     clearQueue
     runTestBg frozenTime tr $ Impact.fixIssue testPid fid
     dbOne @_ @Int tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ? AND status = 'queued'" (Only $ Aeson $ AE.toJSON $ Jobs.FixIssue testPid fid) `shouldReturn` 1
     clearQueue
-    recover `shouldReturn` [(Issues.RunRunning, False)]
+    recover `shouldReturn` ([(Issues.RunRunning, False)], [])
     expire
-    recover `shouldReturn` [(Issues.RunTimedOut, True)]
+    recover `shouldReturn` ([(Issues.RunTimedOut, True)], [["warn"]])
     Just _ <- runQueryEffect tr $ Fixes.claimJob testPid fid
     dbExec tr "UPDATE apis.ai_routine_runs SET status = 'cancelled', finished_at = now() WHERE id = (SELECT agent_run_id FROM projects.issue_fix_jobs WHERE run_id = ?)" (Only fid)
     expire
-    recover `shouldReturn` [(Issues.RunCancelled, True)]
+    recover `shouldReturn` ([(Issues.RunCancelled, True)], [["warn"]])
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"

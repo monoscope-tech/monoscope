@@ -374,7 +374,7 @@ import Pkg.Parser (ScopedQuery (..))
 import Relude hiding (id)
 import Relude.Extra.Tuple (traverseToSnd)
 import Servant (FromHttpApiData (..), ToHttpApiData (..))
-import System.Logging (logAttention)
+import System.Logging (logAttention, logWarn)
 import System.Types (DB)
 import Text.Slugify (slugify)
 import Utils (parseSummaryEl, toXXHash, truncateMiddle, truncateText)
@@ -3543,7 +3543,7 @@ recoverDueRoutines limit = do
         AND (^{available})
       ORDER BY next_run_at LIMIT #{max 1 limit}|]
     pure (fixes, recovered <> due)
-  unless (null abandoned) $ logAttention "Recovered abandoned issue fixes" abandoned
+  unless (null abandoned) $ logWarn "Recovered abandoned issue fixes" abandoned
   pure schedules
 
 
