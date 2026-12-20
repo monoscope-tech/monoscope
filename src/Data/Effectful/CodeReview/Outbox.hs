@@ -1,17 +1,19 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.CodeReview.Outbox (Scope (..), Receipt (..), Outbox, outboxPath, checksPath, privateDirectory, withOutbox, replay, acknowledge, retain, deliver, deliverPhase) where
+module Data.Effectful.CodeReview.Outbox (Scope (..), Receipt (..), ProofDecision (..), reviewDecision, Outbox, outboxPath, checksPath, privateDirectory, withOutbox, replay, acknowledge, retain, deliver, deliverPhase) where
 
 import Control.Monad (foldM)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), readPrivateArtifact, writePrivateArtifact)
+import Data.Effectful.CodeReview.Artifacts qualified as Native
 import Data.Effectful.CodeReview.Types
 import Data.UUID.V4 qualified as UUID4
+import Effectful (Eff, IOE, (:>))
 import Pkg.DeriveUtils (UUIDId (..))
 import Relude
-import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.FileLock (SharedExclusive (..), withFileLock)
 import System.FilePath (takeExtension, (</>))
 import System.IO.Error (isDoesNotExistError, tryIOError, userError)
@@ -66,6 +68,37 @@ privateDirectory = foldM \parent part -> do
   Posix.setFileMode child 0o700
   sync parent
   pure child
+
+
+-- Only the digest and the decision survive the request. The session directory is private
+-- to the host and survives Pi checkpoints, unlike the guest filesystem.
+data ProofDecision = ProofDecision
+  { model :: Text
+  , phase :: Text
+  , digest :: Text
+  , scores :: Map Text Double
+  , elapsedMs :: Int
+  , tokens :: Maybe (Double, Double)
+  , outcome :: Text
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+reviewDecision :: (AE.ToJSON key, IOE :> es) => FilePath -> UUIDId "pr_review" -> UUIDId "ai_routine_run" -> key -> (Text -> Eff es ProofDecision) -> Eff es (Bool, ProofDecision)
+reviewDecision usageDir review root fingerprint decide = do
+  let digest = Native.sha256 $ toStrict $ AE.encode fingerprint
+      filename = toString digest <> ".json"
+  directory <- liftIO $ canonicalizePath usageDir >>= \dir -> privateDirectory dir [toString review.toText, "sessions", toString root.toText, "decisions"]
+  exists <- liftIO $ doesFileExist (directory </> filename)
+  if exists
+    then liftIO do
+      receipt <- readPrivateArtifact directory filename 65536 >>= either fail pure . AE.eitherDecodeStrict
+      unless (receipt.digest == digest) $ fail "Mismatched proof decision"
+      pure (True, receipt)
+    else do
+      receipt <- decide digest
+      (False, receipt) <$ liftIO (writePrivateArtifact directory filename $ AE.encode receipt)
 
 
 -- Decode the whole run before any callback; malformed entries stay available for repair.

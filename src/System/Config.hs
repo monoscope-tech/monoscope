@@ -212,6 +212,7 @@ data EnvConfig = EnvConfig
   , -- TypeSafe System One (Jev): typed judgments with calibrated probabilities. Output is free.
     typesafeApiKey :: Text
   , typesafeModel :: Text
+  , proofDecisionPercent :: Maybe Int
   , decisionInputMicrousdPerMillionTokens :: AIPrice
   , hostUrl :: Text
   , monoscopePusherServiceAccountB64 :: Text

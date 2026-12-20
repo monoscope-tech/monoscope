@@ -1,6 +1,26 @@
-### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"></picture> Reuses the idempotency key on every retry
+### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"></picture> Mismatch · Reuses the idempotency key on every retry
+
+**🟡 Merge risk: medium** · 1 match · 2 differ · 1 blocked · 1 skipped · 1 not verified
 
 The second retry sent a new key, so the provider saw two charges.
+
+> [!WARNING]
+> **Gives up after three timeouts** — It retried a fourth time before giving up.
+
+> [!NOTE]
+> **Monoscope could not run 1 of 6 checks** in this repository's proof environment. [Check setup](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
+
+Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
+
+#### Worth checking in production (2)
+
+> [!WARNING]
+> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
+> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
+
+> [!WARNING]
+> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
+> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
 
 <table>
 <tr><th width="50%">Merge-base · exit 1</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
@@ -15,9 +35,6 @@ The second retry sent a new key, so the provider saw two charges.
 
 </details>
 
-**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 not verified
-
-- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"></picture> Gives up after three timeouts
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/blocked-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"></picture> Charges a live card
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/skipped-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"></picture> Retries on a 500 from the provider
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/unverified-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"></picture> Shows the retry count in the receipt
@@ -49,15 +66,7 @@ The capture command now retries after the first timeout and succeeds.
 
 </details>
 
-> [!WARNING]
-> **Gives up after three timeouts** — It retried a fourth time before giving up.
-
-> [!NOTE]
-> **Monoscope could not run 1 of 6 checks** in this repository's proof environment, so they say nothing about this pull request. That is Monoscope's to fix, not this pull request's, and it repairs the setup on its own; if the app needs test keys or a seed account, add them in its [proof environment](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
-
-#### 🟡 Merge risk: medium
-
-Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
+<details><summary>Merge-risk details</summary>
 
 | Check | Verdict | Risk |
 | :-- | :-- | :-- |
@@ -65,17 +74,7 @@ Adds retries to payment capture. A second timeout can charge a customer twice, a
 | **Verification** | 👀 decent | No test covers a capture that times out twice |
 | **Error detection** | ⚠️ poor | The new retry path logs nothing when it gives up |
 
-<sub>✅ Passing: Alignment · Rollback cost</sub>
-
-#### Worth checking in production (2)
-
-> [!WARNING]
-> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
-> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
-
-> [!WARNING]
-> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
-> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
+</details>
 
 <!-- Proof results for coding agents (monoscope:proof-data)
 tested commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -103,4 +102,4 @@ not run: receipt mailer (needs a Postmark token)
 merge risk: medium
 -->
 
-<sub>Reviewed [`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) with production telemetry from Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Open the full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · Comment `@monoscope prove it` to prove again</sub>
+<sub>Reviewed [`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) with production telemetry from Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Open the full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · `@monoscope prove it`</sub>

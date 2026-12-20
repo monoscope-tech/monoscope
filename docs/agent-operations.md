@@ -92,7 +92,7 @@ The host decodes each cast from the check log, renders a GIF with `agg` and an M
 Signed links at `/p/<project>/reviews/<review>/proofs/<file>` serve the media, so GitHub's image proxy can show the GIF without a session.
 A UI proof's browser recording is drawn inside a browser window, titled and addressed from the `page.tsv` the proof writes, and its preview is an animated WebP cut from that framed video.
 `plan_proofs {claims}` lists the claims before they are recorded. The review comment then updates in place as each goes from pending to running to recorded (`projects.pr_review_runs.proof_progress`), and the finished review replaces that comment. Progress updates are best effort and skipped when publication is not allowed.
-One recording can prove several planned claims (`record_proof`'s `covers`), so a review can check up to twelve. Anything a recording shows broken that the PR does not claim to change is reported as a "New issue found while testing" callout. The comment's footer asks "Did the proof get it right?"; its signed Yes and No links record `pr_review_runs.rating`.
+One recording can prove several planned claims (`record_proof`'s `covers`), so a review can check up to twelve. Anything a recording shows broken that the PR does not claim to change is reported as a "New issue found while testing" callout. The footer asks “Accurate?” and its signed Yes and No links record `pr_review_runs.rating`.
 For a browser command with no setup, the worker can reuse a browser-ready setup from the same project and repository. It skips this fallback on forks, setup-only runs, a failed setup or an unavailable comparison, and when files under `.monoscope/` changed. An explicit setup takes precedence.
 
 Workspace preparation looks for independent services up to two directories below the root. Node projects use the lockfile’s package manager. Python services with uv and Rust services with Cargo use locked dependencies. Go modules compile tests without running test cases. The prepared build is a cache. Each proof still has to build the checked-out revision and start the services it needs.
@@ -106,6 +106,22 @@ Repositories can add `.monoscope/PROOF.md`: free-form guidance on when to prove 
 The agent reads it from the base revision, so a pull request cannot rewrite its own rules.
 [Fast proofs, by stack](proof-strategies.md) covers how to make a proof start in seconds.
 Monoscope skills (`investigate`, `kql-reference`) can be mounted for the agent through `IMPACT_REVIEW_SKILLS`.
+
+### Proof decisions and replay
+
+With `TYPESAFE_API_KEY` configured and `PROOF_DECISION_PERCENT` enabled, the review host asks Jev independent questions about the same review step. It can rank prior checks and evidence, suggest claims to record together, and give Pi recovery hints after an inconclusive proof. When there is a confident script match, Pi receives up to three prior scripts up front and can request others by passing their `scriptKeys` to `plan_proofs`. These keys select prior commands for inspection only. They cannot be cited as proof.
+
+The host uses failure terms from a fixed vocabulary and screenshot labels. It does not send proof output, images, commands or setup scripts to these new checks. The existing browser setup check still evaluates the setup script itself. Forks and source-only reviews skip the new decisions. The project AI allowance applies. A missing key, an exhausted allowance, an unreadable answer or a 750 ms timeout leaves the existing order and evidence rules in place.
+
+Start with `PROOF_DECISION_PERCENT=0` to collect scores without applying them. Shadow requests still incur usage. Values 1–100 apply guidance to that percentage of PR threads or investigation conversations, selected by the last word of their UUID. Others make no pilot calls. Unset to disable.
+
+On a repeated `run_query` with identical arguments and results, a durable investigation can suggest a different read from the tools already offered. Only tool names and counts go to Jev. The next model checkpoint keeps the hint while the tool receipt keeps the original response.
+
+The private review outbox stores scores and usage under `sessions/<root>/decisions/`. Each filename identifies the model setting, review scope, facts and questions by digest. A resumed step reuses its receipt, including a timeout. A crash before the write can still incur another request. Pin `TYPESAFE_MODEL` to a version when comparing runs. The default alias can change between requests. The configured decision price defaults to zero, so verify pricing before comparing spend.
+
+GitHub shows merge risk and counts above the recordings. A screenshot pair can move earlier without losing either side, chapters or other media. The saved review retains the presentation choices for redraw. The grades, evidence keys, attempt limits and permission checks remain authoritative.
+
+For a rollout, compare similar repositories and change sizes. Track time to first recording, inconclusive attempts, Pi calls, project AI spend and verified claims per review. Check the `Proof decision` logs for phase, outcome, replay, latency and usage. Inspect any drop in verified coverage or increase in missing caveats before expanding a rollout.
 
 ## Sharing one host fairly
 

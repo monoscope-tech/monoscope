@@ -1,8 +1,32 @@
-### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/dismissed-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/dismissed.svg" alt="Dismissed" width="20" height="20" align="top"></picture> Reuses the idempotency key on every retry
+### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/dismissed-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/dismissed.svg" alt="Dismissed" width="20" height="20" align="top"></picture> Mismatch · Reuses the idempotency key on every retry
 
 **Dismissed** by ada · this proof no longer counts for the pull request.
 
+**🟡 Merge risk: medium** · 1 match · 2 differ · 1 blocked · 1 skipped · 1 not verified
+
 The second retry sent a new key, so the provider saw two charges.
+
+> [!WARNING]
+> **Gives up after three timeouts** — It retried a fourth time before giving up.
+
+> [!NOTE]
+> **Monoscope could not run 1 of 6 checks** in this repository's proof environment. [Check setup](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
+
+Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
+
+#### Worth checking in production (2)
+
+> [!WARNING]
+> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
+> A retried capture reuses the same idempotency key only on the first retry; a second timeout sends a fresh key, so a slow provider can charge twice.
+> **Next:** Count captures with two or more retries in the last week, then add a test for a double timeout.
+> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
+
+> [!WARNING]
+> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
+> The give-up branch swallows the provider error, so a failed capture leaves no log or span error.
+> **Next:** Log the provider error and mark the span as an error before returning.
+> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
 
 <table>
 <tr><th width="50%">Merge-base · exit 1</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
@@ -17,9 +41,6 @@ The second retry sent a new key, so the provider saw two charges.
 
 </details>
 
-**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 not verified
-
-- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"></picture> Gives up after three timeouts
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/blocked-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"></picture> Charges a live card
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/skipped-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"></picture> Retries on a 500 from the provider
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/unverified-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"></picture> Shows the retry count in the receipt
@@ -51,15 +72,7 @@ The capture command now retries after the first timeout and succeeds.
 
 </details>
 
-> [!WARNING]
-> **Gives up after three timeouts** — It retried a fourth time before giving up.
-
-> [!NOTE]
-> **Monoscope could not run 1 of 6 checks** in this repository's proof environment, so they say nothing about this pull request. That is Monoscope's to fix, not this pull request's, and it repairs the setup on its own; if the app needs test keys or a seed account, add them in its [proof environment](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
-
-#### 🟡 Merge risk: medium
-
-Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
+<details><summary>Merge-risk details</summary>
 
 | Check | Verdict | Risk |
 | :-- | :-- | :-- |
@@ -67,21 +80,9 @@ Adds retries to payment capture. A second timeout can charge a customer twice, a
 | **Verification** | 👀 decent | No test covers a capture that times out twice |
 | **Error detection** | ⚠️ poor | The new retry path logs nothing when it gives up |
 
-<sub>✅ Passing: Alignment · Rollback cost</sub>
+</details>
 
-#### Worth checking in production (2)
-
-> [!WARNING]
-> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
-> A retried capture reuses the same idempotency key only on the first retry; a second timeout sends a fresh key, so a slow provider can charge twice.
-> **Next:** Count captures with two or more retries in the last week, then add a test for a double timeout.
-> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
-
-> [!WARNING]
-> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
-> The give-up branch swallows the provider error, so a failed capture leaves no log or span error.
-> **Next:** Log the provider error and mark the span as an error before returning.
-> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
+<details><summary>Production counts</summary>
 
 <table>
 <tr><th>timestamp</th><th align="right">retried_twice</th><th align="right">captures</th></tr>
@@ -91,6 +92,8 @@ Adds retries to payment capture. A second timeout can charge a customer twice, a
 </table>
 
 <sub>checkout-api · 3 rows · times in UTC</sub>
+
+</details>
 
 <details><summary>What this review could not verify (2)</summary>
 
