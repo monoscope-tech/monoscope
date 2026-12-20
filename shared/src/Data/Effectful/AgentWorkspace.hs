@@ -1747,7 +1747,8 @@ lookupWorkspace options operation request = do
                     rpc $ AttachCache (disk, cache)
                     for_ cache Posix.removeLink
                     void $ rpc $ Resume (sandbox, pinned)
-                    void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g reset --quiet --hard; g clean -fdq"]
+                    -- Refresh the copied index so reset preserves unchanged mtimes and compiler caches.
+                    void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g update-index -q --refresh; g reset --quiet --hard; g clean -fdq"]
                 void $ execute Nothing False $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
                 tracked <- git ["-C", clean, "ls-files", "-z"]
                 writeFileLBS (source </> "tracked") tracked

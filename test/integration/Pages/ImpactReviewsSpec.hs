@@ -3575,7 +3575,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     original <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
     -- Like a compiler cache, the build keeps state in an ignored directory. At the second base it
     -- refuses to run unless that state came along, so a cold start fails this test.
-    writeFileBS scriptFile "set -eu\nif [ \"$(cat app.sh)\" = v2 ]; then test -s build/runs; elif [ \"$(cat app.sh)\" = v1 ]; then test ! -f build/runs; sleep 1; fi\nmkdir -p build\necho run >> build/runs\n"
+    writeFileBS scriptFile "set -eu\nif [ \"$(cat app.sh)\" = v2 ]; then test -s build/runs; test ! .gitignore -nt build/runs || { echo unchanged source rewritten; exit 1; }; elif [ \"$(cat app.sh)\" = v1 ]; then test ! -f build/runs; sleep 1; fi\nmkdir -p build\necho run >> build/runs\n"
     -- A second request waiting for this base must reuse the first build, even if both missed the initial lookup.
     (a, b) <- concurrently (prepareAt "cold" original) (prepareAt "duplicate" original)
     [a, b] `shouldMatchList` [(original :: Text, built Workspace.Cold), (original, AE.toJSON Workspace.Cached)]
