@@ -843,10 +843,12 @@ frameFromAttributes attr = do
 --
 -- >>> revisionFor (attrs [("vcs.repository.ref.revision", "abc1234"), ("git.commit.sha", "def5678")])
 -- Just "abc1234"
+-- >>> revisionFor (attrs [("vcs.ref.head.revision", "abc1234")])
+-- Just "abc1234"
 -- >>> revisionFor (attrs [("service.version", "v2.3.1")])
 -- Nothing
 revisionFor :: (Text -> Maybe Text) -> Maybe Text
-revisionFor attr = asum [attr k >>= guarded looksLikeSha | k <- ["service.version", "vcs.repository.ref.revision", "git.commit.sha"]]
+revisionFor attr = asum [attr k >>= guarded looksLikeSha | k <- ["vcs.ref.head.revision", "service.version", "vcs.repository.ref.revision", "git.commit.sha"]]
 
 
 -- | An abbreviated-or-full git object name: hex, and long enough not to be a version string.
