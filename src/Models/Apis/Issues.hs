@@ -85,6 +85,7 @@ module Models.Apis.Issues (
   mergeIssues,
   unmergeIssues,
   withoutUnmerged,
+  mergeStates,
   issueError,
   ArchiveWindow (..),
   expireArchives,
@@ -1508,7 +1509,7 @@ withoutUnmerged pid issues = mergeStates pid issues <&> \states -> filter ((/= J
 
 
 -- | Each issue's latest merge or unmerge.
-mergeStates :: DB es => Projects.ProjectId -> [Issue] -> Eff es (Map IssueId IssueEvent)
+mergeStates :: (DB es, HasField "id" a IssueId) => Projects.ProjectId -> [a] -> Eff es (Map IssueId IssueEvent)
 mergeStates pid issues =
   Map.fromList
     <$> Hasql.interp
