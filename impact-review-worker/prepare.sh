@@ -86,7 +86,13 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
   fi
   # The head and resumed builds inherit the base's file. Extra flags here would invalidate it.
   if [ -f cabal.project.local ] && printf '%s\n' "$config" | cmp -s - cabal.project.local; then flags=(); fi
-  try cabal update && try cabal build all ${flags[@]+"${flags[@]}"}
+  # Refreshing an unpinned index can replace the guest's prebuilt dependencies.
+  build=(cabal build all ${flags[@]+"${flags[@]}"})
+  if grep -Eiq '^[[:space:]]*(index-state|import)[[:space:]]*:' cabal.project{,.local,.freeze} 2>/dev/null ||
+      ! plan=$("${build[@]}" --dry-run 2>&1) || [[ $plan == *"requires download"* ]]; then
+    try cabal update
+  fi
+  try "${build[@]}"
 elif [ -f stack.yaml ] && has stack; then try stack build --test --no-run-tests --fast
 fi
 

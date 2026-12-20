@@ -495,17 +495,31 @@ echo "$1" >> calls
     ['ci', 'run', 'run', 'failed', 'run', 'ci', 'run', 'ci', 'ci']);
 });
 
-test('prepare reuses the same Cabal flags when the head resumes the base build', async t => {
+test('prepare reuses Cabal flags and refreshes the seeded index for downloads, unresolved dependencies or a pinned index', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prepare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await exec('git', ['init', '-q'], { cwd: root });
   await writeFile(join(root, '.gitignore'), 'cabal.project.local\n');
   await writeFile(join(root, 'cabal.project'), 'packages: .\n');
-  await writeFile(join(root, 'cabal'), '#!/bin/sh\nif [ "$1" = build ]; then echo "$@" >> "$HOME/calls"; fi\n', { mode: 0o755 });
+  await writeFile(join(root, 'cabal'), `#!/bin/sh
+case "$*" in
+  *--dry-run*) [ ! -f missing ] || { test -s missing && cat missing; } ;;
+  *) echo "$@" >> calls ;;
+esac
+`, { mode: 0o755 });
   await prepare(root);
   await prepare(root);
   await writeFile(join(root, 'cabal.project.local'), 'jobs: 1\n');
   await prepare(root);
   assert.equal(await readFile(join(root, 'cabal.project.local'), 'utf8'), 'jobs: 1\n');
-  assert.equal(await readFile(join(root, 'calls'), 'utf8'), 'build all\nbuild all\nbuild all --enable-tests --ghc-options=-O0\n');
+  await writeFile(join(root, 'missing'), '');
+  await prepare(root);
+  await writeFile(join(root, 'missing'), ' - wai (requires download & build)');
+  await prepare(root);
+  await rm(join(root, 'missing'));
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: 2026-12-19T00:00:00Z\n');
+  await prepare(root);
+  const build = 'build all --enable-tests --ghc-options=-O0';
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['build all', 'build all', build, 'update', build, 'update', build, 'update', build]);
 });
