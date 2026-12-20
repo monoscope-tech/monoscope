@@ -3680,7 +3680,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     base <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
     selectBase base
     -- Only the first build waits for a real timeout. Simulate two more on the next revision.
-    writeFileBS scriptFile "set -eu\nmkdir -p build\nif [ ! -e build/half ]; then touch build/half; sleep 900; fi\nfor step in one two; do [ -e build/$step ] || { touch build/$step; exit 124; }; done\n"
+    writeFileBS scriptFile "set -eu\nmkdir -p build\nif [ ! -e build/half ]; then test -z \"${CARGO_BUILD_JOBS-}\"; touch build/half; sleep 900; fi\ntest \"${CARGO_BUILD_JOBS-}\" = 1 || { echo parallel Cargo retry; exit 1; }\nfor step in one two; do [ -e build/$step ] || { touch build/$step; exit 124; }; done\n"
     prepare `shouldReturn` Just (Workspace.Unfinished 1)
     outcome Workspace.Lookup `shouldReturn` Nothing
     length <$> partials `shouldReturn` 1
