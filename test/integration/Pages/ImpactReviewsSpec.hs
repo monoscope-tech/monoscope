@@ -5601,11 +5601,19 @@ spec = around withTestResources $ describe "Production impact reviews" do
     base <- fixRevision revision
     let fid = UUIDId $ UUID.fromWords 98 0 0 1
     runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    -- Creating a run without admitting its job must not consume a retry.
+    dbExec tr "UPDATE projects.issue_fix_runs SET created_at = ? WHERE id = ?" (frozenTime, fid)
+    map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5) `shouldReturn` [issue]
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        queue = runQueryEffect tr $ Fixes.queueJob testPid user fid
+    queue `shouldReturn` True
+    dbExec tr "UPDATE projects.code_mappings SET service = 'another-service' WHERE id = ?" (Only mapping.id)
+    queue `shouldReturn` False
+    runQueryEffect tr (isJust <$> Fixes.claimJob testPid fid) `shouldReturn` False
     dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ?" (Only testPid)
     (_, spans) <- withCapturedSpans \_ -> deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [textAttr hook "monoscope.webhook.outcome" | (_, hook) <- spans, hotName hook == "github.webhook"] `shouldBe` [Just "Unmapped"]
 
-  -- 2026-11-26: ~80 issues each got a fresh hour-long fix attempt every 23 h, all failing the same way.
   it "autofix_ranksSeverityThenReachThenRecentFrequencyBeforeRecency" \tr -> do
     (_, newest, _) <- fixFixture tr "recent"
     let older h ty target = seedIssue tr (issueSeed ty target){service = Just "test-service", at = addUTCTime (-3600 * h) frozenTime}
@@ -5633,13 +5641,19 @@ spec = around withTestResources $ describe "Production impact reviews" do
     setTestTime tr.trTestClock (addUTCTime 7200 frozenTime)
     map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5) `shouldReturn` [urgent, widespread, frequent, spike, newest]
 
+  -- 2026-11-26: ~80 issues each got a fresh hour-long fix attempt every 23 h, all failing the same way.
   it "autofix_backsOffRepeatedFixesAndTriesUntriedIssuesFirst" \tr -> do
     (mapping, issue, base) <- fixFixture tr "autofix-backoff"
     let now = addUTCTime 7200 frozenTime
     untried <- seedIssue tr (issueSeed Issues.RuntimeException "autofix-untried"){service = Just "test-service", at = frozenTime}
     other <- fixRevision $ T.replicate 40 "b"
-    for_ (zip [1 ..] [base, other]) \(n, revision') -> runQueryEffect tr (Fixes.createRun testPid (UUIDId $ UUID.fromWords 97 0 0 n) issue mapping.id revision' (UUIDId UUID.nil)) `shouldReturn` Just (UUIDId $ UUID.fromWords 97 0 0 n)
-    let ranHoursAgo h = dbExec tr "UPDATE projects.issue_fix_runs SET created_at = ? WHERE issue_id = ?" (addUTCTime (-h * 3600) now, issue)
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        runId n = UUIDId @"issue_fix" $ UUID.fromWords 97 0 0 n
+    for_ (zip [1 ..] [base, other]) \(n, revision') -> do
+      let fid = runId n
+      runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id revision' (UUIDId UUID.nil)) `shouldReturn` Just fid
+      runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    let ranHoursAgo h = dbExec tr "UPDATE projects.issue_fix_jobs SET created_at = ?, finished_at = now() WHERE run_id IN (?, ?)" (addUTCTime (-h * 3600) now, runId 1, runId 2)
         candidates = setTestTime tr.trTestClock now >> map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5)
     -- Two failed attempts wait 46 h; the untried issue is offered either way, first.
     ranHoursAgo 30
@@ -5647,15 +5661,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     ranHoursAgo 47
     candidates `shouldReturn` [untried, issue]
     -- Once an issue has a completed fix result, autofix never re-queues it.
-    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
-        fid1 = UUIDId $ UUID.fromWords 97 0 0 1
-    runQueryEffect tr (Fixes.queueJob testPid user fid1) `shouldReturn` True
+    let fid1 = runId 1
+    dbExec tr "UPDATE projects.issue_fix_jobs SET finished_at = NULL WHERE run_id = ?" (Only fid1)
     candidates `shouldReturn` [untried]
     dbExec tr "UPDATE projects.issue_fix_jobs SET result = '{}'::jsonb, investigation = '{}'::jsonb, finished_at = now() WHERE run_id = ?" (Only fid1)
     ranHoursAgo 120
     candidates `shouldReturn` [untried]
     -- 2026-12: 39 Talstack runs in a week re-found an open Monoscope PR already fixing their issue; that verdict is final.
-    let fid2 = UUIDId $ UUID.fromWords 97 0 0 3
+    let fid2 = runId 3
     runQueryEffect tr (Fixes.createRun testPid fid2 untried mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid2
     runQueryEffect tr (Fixes.queueJob testPid user fid2) `shouldReturn` True
     dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, finished_at = now(), created_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "x" "PR #792 already fixes it" (Just 792), addUTCTime (-120 * 3600) now, fid2)

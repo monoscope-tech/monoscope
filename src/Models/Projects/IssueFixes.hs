@@ -228,10 +228,14 @@ autofixCandidates pid n = do
       SELECT pattern_hash, sum(event_count) AS events FROM apis.log_pattern_hourly_stats
       WHERE project_id = #{pid} AND hour_bucket > #{since} AND hour_bucket <= #{now} GROUP BY pattern_hash
     ) logs ON i.issue_type IN (^{enumLit Issues.LogPattern}, ^{enumLit Issues.LogPatternRateChange}) AND logs.pattern_hash = i.target_hash
-    CROSS JOIN LATERAL (SELECT count(*) AS n, max(f.created_at) AS last FROM projects.issue_fix_runs f WHERE f.issue_id = i.id) tried
+    CROSS JOIN LATERAL (
+      SELECT count(*) AS n, max(j.created_at) AS last
+      FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+      WHERE f.issue_id = i.id
+      HAVING bool_or(j.finished_at IS NULL OR j.result IS NOT NULL OR j.blocked->>'duplicateOf' IS NOT NULL) IS NOT TRUE
+    ) tried
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND i.created_at BETWEEN #{addUTCTime (-7 * nominalDay) now} AND #{addUTCTime (-3600) now}
-      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id WHERE f.issue_id = i.id AND (j.finished_at IS NULL OR j.result IS NOT NULL OR j.blocked->>'duplicateOf' IS NOT NULL))
       AND (tried.n = 0 OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
     ORDER BY tried.n, array_position(#{severities}::text[], i.severity),
       greatest(ep.users_count, i.affected_clients) DESC NULLS LAST,
