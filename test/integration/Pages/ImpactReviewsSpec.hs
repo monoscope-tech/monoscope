@@ -3673,18 +3673,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
         requestFile = directory </> "request.json"
         options = Workspace.Options store.cacheDir (toText image) bridge scriptFile Nothing Nothing
         outcome operation = runEff (Workspace.runWorkspaceReal $ Workspace.runWorkspace options operation requestFile) >>= either (fail . toString) (pure . fmap Workspace.preparedOutcome)
+        selectBase shaText = writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= (shaText :: Text)]
+        prepare = outcome (Workspace.Prepare Workspace.PrivateBuild repository 150)
         partials = filter ("partial-" `isPrefixOf`) <$> listDirectory (store.cacheDir </> toString testPid.toText </> "workspaces")
     initRepo repository
     base <- commit repository [(".gitignore", "build/\n"), ("app.sh", "v1\n")]
-    writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= (base :: Text)]
-    -- A cold build longer than its budget: the first run only gets halfway.
-    writeFileBS scriptFile "set -eu\nmkdir -p build\nif [ ! -e build/half ]; then touch build/half; sleep 900; fi\ntouch build/done\n"
-    outcome (Workspace.Prepare Workspace.PrivateBuild repository 150) `shouldReturn` Just (Workspace.Unfinished 1)
-    -- Its progress is no base's workspace, so reviews do not use it as one.
+    selectBase base
+    -- Only the first build waits for a real timeout. Simulate two more on the next revision.
+    writeFileBS scriptFile "set -eu\nmkdir -p build\nif [ ! -e build/half ]; then touch build/half; sleep 900; fi\nfor step in one two; do [ -e build/$step ] || { touch build/$step; exit 124; }; done\n"
+    prepare `shouldReturn` Just (Workspace.Unfinished 1)
     outcome Workspace.Lookup `shouldReturn` Nothing
     length <$> partials `shouldReturn` 1
-    -- The next build resumes from it and finishes; the partial build is then gone.
-    outcome (Workspace.Prepare Workspace.PrivateBuild repository 150) `shouldReturn` Just (Workspace.Built Workspace.Warm Nothing)
+    -- A new revision inherits the work, with its own retry budget.
+    selectBase =<< commit repository [("app.sh", "v2\n")]
+    prepare `shouldReturn` Just (Workspace.Unfinished 1)
+    selectBase base
+    prepare `shouldReturn` Just (Workspace.Unfinished 2)
+    prepare `shouldReturn` Just (Workspace.Built Workspace.Warm Nothing)
     outcome Workspace.Lookup `shouldReturn` Just Workspace.Cached
     partials `shouldReturn` []
 

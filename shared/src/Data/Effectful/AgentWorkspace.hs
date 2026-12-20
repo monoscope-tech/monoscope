@@ -1785,8 +1785,15 @@ lookupWorkspace options operation request = do
                 let manifest = Manifest 1 (if sticky then Just access else Nothing) identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
                 Posix.setFileMode (temporary </> "manifest.json") 0o600
-                resumes <- if unfinished then maybe 1 (+ 1) . rightToMaybe <$> tryAny (decode @Int =<< readBounded (partial </> "resumes") 64) else pure 0
-                when unfinished $ writeFileLBS (temporary </> "resumes") $ AE.encode resumes
+                -- Interleaved revisions share build output but spend separate retry budgets.
+                resumes <-
+                  if unfinished
+                    then do
+                      prior <- fromRight [] <$> tryAny (decode @[Revision] =<< readBounded (partial </> "resumes") 65536)
+                      let attempts = request.base : take 255 prior
+                      writeFileLBS (temporary </> "resumes") $ AE.encode attempts
+                      pure $ length $ filter (== request.base) attempts
+                    else pure 0
                 traverse_ sync [temporary </> "baseline.qcow2", temporary </> "manifest.json", temporary]
                 result <- locked do
                   published <- load
