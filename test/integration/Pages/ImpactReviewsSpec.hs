@@ -818,7 +818,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                ]
         request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) imageId
-        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
+        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext Nothing (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
     plan <- newIORef steps
     replies <- newIORef ([] :: [AE.Value])
     phases <- newIORef ([] :: [Agent.PhaseReceipt])
@@ -4314,7 +4314,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             invoke root configured =
               native
                 $ Agent.reviewRepository
-                  (Agent.Retained root $ pure $ Agent.ReviewContext Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty []))
+                  (Agent.Retained root $ pure $ Agent.ReviewContext (Just []) Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty []))
                   configured
                   (const $ pure $ Left "Unexpected telemetry")
                   ( \_ -> liftIO do
@@ -4882,6 +4882,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Review agent called without measured evidence")
     unmapped `shouldSatisfy` T.isInfixOf "Coverage unknown"
     unmapped `shouldNotSatisfy` T.isInfixOf "test-service]("
+    -- A repository-wide fix PR still gets its requested proof, without service access.
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (asked, run.id)
+    proofOnly <- review $ repositoryReview \_ respond knowledge unlift -> do
+      unlift (respond $ Agent.TelemetryQuery "test-service" "| summarize count()") >>= (`shouldSatisfy` isLeft)
+      unlift (knowledge Agent.OpenIssues) >>= (`shouldSatisfy` isLeft)
+      resultText result{Impact.findings = [], Impact.claims = Just [Impact.Claim (Just False) "Checkout retries" Impact.Unverified "The test toolchain is unavailable." []]}
+    sentTo "/issues/comments/99" proofOnly `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
+    dbExec tr "UPDATE projects.pr_review_runs SET request = NULL WHERE id = ?" (Only run.id)
     void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing)
     void $ deliver tr $ payload "synchronize" (T.replicate 40 "b") "2025-01-01T00:01:00Z"
     -- Asks-only mode queues nothing, but the push still supersedes the older head.

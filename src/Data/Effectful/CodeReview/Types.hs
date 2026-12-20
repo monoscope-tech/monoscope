@@ -72,7 +72,7 @@ data ReviewMemory = ReviewMemory {evidence :: Map TelemetryQuery Evidence, notes
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data ReviewContext = ReviewContext {input :: ReviewInput, memory :: ReviewMemory}
+data ReviewContext = ReviewContext {serviceScope :: Maybe [Text], input :: ReviewInput, memory :: ReviewMemory}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
