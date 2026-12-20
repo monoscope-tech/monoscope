@@ -1769,8 +1769,10 @@ lookupWorkspace options operation request = do
                 remaining <- (\now -> max 30 $ seconds - ceiling (now - begun) - seconds `div` 5) <$> getMonotonicTime
                 -- Logged, not discarded: a failed setup's error carries the end of what the script printed.
                 let output = source </> "prepare.log"
+                    -- Concurrent rustc processes can exhaust the guest while building a library and its tests.
+                    retryEnv = if any (\snapshot -> takeDirectory snapshot.path == partial) ancestor then ["/usr/bin/env", "CARGO_BUILD_JOBS=1"] else []
                 writeFileBS output "" >> Posix.setFileMode output 0o600
-                ran <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") False) output (8 * 1048576) DiscardOutput
+                ran <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand $ retryEnv <> ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") False) output (8 * 1048576) DiscardOutput
                 let exitCode = case ran of Exited code -> code; LogLimit -> 1
                     unfinished = exitCode `elem` [124, 137]
                 unless (exitCode == 0 || unfinished) $ readFileBS output >>= \printed -> throwIO $ userError $ "prepare.sh exited " <> show exitCode <> ": " <> toString (T.takeEnd 4000 $ decodeUtf8 printed)
