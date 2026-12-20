@@ -43,8 +43,6 @@ import Kafka.Effectful.Consumer.Effect (KafkaConsumer (..))
 import Kafka.Effectful.Producer.Effect (KafkaProducer (..))
 import Kafka.Producer qualified as KP
 import Ki qualified
-import Log qualified as LogBase
-import Log.Backend.LogList qualified as LogList
 import Log.Data (LogMessage (..))
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.LogQueries qualified as LogQueries
@@ -1414,13 +1412,6 @@ silentTfDDL =
 -- | A hasql server error with the given SQLSTATE.
 serverError :: Text -> Hasql.HasqlException
 serverError code = Hasql.HasqlException $ HP.SessionUsageError (HE.StatementSessionError 1 0 "select 1" [] True (HE.ServerStatementError (HE.ServerError code "Server error" Nothing Nothing Nothing)))
-
-
-withCapturedLogs :: TestResources -> (TestResources -> IO a) -> IO (a, [LogMessage])
-withCapturedLogs tr action = do
-  messages <- LogList.newLogList
-  result <- LogList.withLogListLogger messages \logger -> action tr{trLogger = logger, trATCtx = tr.trATCtx{config = tr.trATCtx.config{logLevel = LogBase.LogTrace}}}
-  (result,) <$> LogList.getLogList messages
 
 
 logField :: AE.Key -> LogMessage -> Maybe AE.Value

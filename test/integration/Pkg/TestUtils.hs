@@ -110,6 +110,7 @@ module Pkg.TestUtils (
   ingestSpanLinked,
   ingestSpanReq,
   withOwnTelemetry,
+  withCapturedLogs,
   withCapturedSpans,
   textAttr,
   withSpanKind,
@@ -211,7 +212,8 @@ import Effectful.Time (Time, runTime)
 import Effectful.Time qualified as EffTime
 import Effectful.Timeout qualified as Timeout
 import Log qualified
-import Log.Data (showLogMessage)
+import Log.Backend.LogList qualified as LogList
+import Log.Data (LogMessage, showLogMessage)
 import Log.Logger (mkBulkLogger)
 import Lucid qualified
 import Models.Apis.Incidents qualified as Incidents
@@ -1817,6 +1819,13 @@ withOwnTelemetry tr apiKey act = do
   req <- either (fail . ("re-decoding exported spans: " <>)) pure $ decodeMessage $ encodeMessage exported
   ingestSpanReq tr $ req & TSF.resourceSpans . traverse . PTF.resource .~ mkResource apiKey []
   pure result
+
+
+withCapturedLogs :: TestResources -> (TestResources -> IO a) -> IO (a, [LogMessage])
+withCapturedLogs tr action = do
+  messages <- LogList.newLogList
+  result <- LogList.withLogListLogger messages \logger -> action tr{trLogger = logger, trATCtx = tr.trATCtx{config = tr.trATCtx.config{logLevel = Log.LogTrace}}}
+  (result,) <$> LogList.getLogList messages
 
 
 -- | Run @act@ under a tracer provider that keeps every span it ends, installed as the global one
