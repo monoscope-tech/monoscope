@@ -41,7 +41,7 @@ import Data.List (isSuffixOf, lookup, partition)
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (addUTCTime, nominalDay)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -5606,6 +5606,33 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [textAttr hook "monoscope.webhook.outcome" | (_, hook) <- spans, hotName hook == "github.webhook"] `shouldBe` [Just "Unmapped"]
 
   -- 2026-11-26: ~80 issues each got a fresh hour-long fix attempt every 23 h, all failing the same way.
+  it "autofix_ranksSeverityThenReachThenRecentFrequencyBeforeRecency" \tr -> do
+    (_, newest, _) <- fixFixture tr "recent"
+    let older h ty target = seedIssue tr (issueSeed ty target){service = Just "test-service", at = addUTCTime (-3600 * h) frozenTime}
+    frequent <- older 1 Issues.RuntimeException "frequent"
+    widespread <- older 2 Issues.RuntimeException "widespread"
+    urgent <- older 3 Issues.RuntimeException "urgent"
+    spike <- older 4 Issues.LogPattern "spike"
+    dbExec tr "UPDATE apis.issues SET affected_clients = 1 WHERE id = ?" (Only spike)
+    dbExec
+      tr
+      [sql| INSERT INTO apis.log_pattern_hourly_stats (project_id, pattern_hash, hour_bucket, event_count)
+      VALUES (?, 'spike', ?, 10), (?, 'spike', ?, 500) |]
+      (testPid, frozenTime, testPid, addUTCTime (-nominalDay) frozenTime)
+    dbExec tr "UPDATE apis.issues SET severity = 'critical' WHERE id = ?" (Only urgent)
+    dbExec
+      tr
+      [sql| INSERT INTO apis.error_patterns (project_id, error_type, message, stacktrace, hash, users_count)
+      VALUES (?, 'T', 'm', '', 'frequent', 1), (?, 'T', 'm', '', 'widespread', 9), (?, 'T', 'm', '', 'recent', 1) |]
+      (testPid, testPid, testPid)
+    dbExec
+      tr
+      [sql| INSERT INTO apis.error_hourly_stats (project_id, error_id, hour_bucket, event_count, user_count)
+      SELECT project_id, id, ?, 100, 1 FROM apis.error_patterns WHERE project_id = ? AND hash = 'frequent' |]
+      (frozenTime, testPid)
+    setTestTime tr.trTestClock (addUTCTime 7200 frozenTime)
+    map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5) `shouldReturn` [urgent, widespread, frequent, spike, newest]
+
   it "autofix_backsOffRepeatedFixesAndTriesUntriedIssuesFirst" \tr -> do
     (mapping, issue, base) <- fixFixture tr "autofix-backoff"
     let now = addUTCTime 7200 frozenTime
