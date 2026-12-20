@@ -349,6 +349,7 @@ extra-source-files:
     static/migrations/0341_project_activation.sql
     static/migrations/0342_activation_deliveries.sql
     static/migrations/0343_pr_review_changed_paths.sql
+    static/migrations/0344_repository_wide_fix_access.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
