@@ -11,6 +11,7 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isControl, isDigit)
 import Data.Conduit.Combinators qualified as CC
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), readPrivateArtifact, sha256, verifyArtifacts)
+import Data.Effectful.CodeReview.Policy (browserCallback, missingBrowserHelper)
 import Data.Effectful.CodeReview.Types hiding (sha256)
 import Data.FileEmbed (embedFile)
 import Data.List (lookup)
@@ -304,10 +305,15 @@ clipCast highlight cast = case BS8.lines cast of
 -- 1
 -- >>> length $ proofAdvice [] Nothing "Test suite tests: RUNNING...\r\ntests: unexpected argument `a'"
 -- 1
+-- >>> any ("waitIdle is not defined" `T.isInfixOf`) $ proofAdvice [] Nothing ("FAIL waitIdle is not defined\r\n" <> T.replicate 4000 "x")
+-- True
+-- >>> proofAdvice [] Nothing "console errors (1):\n  waitIdle is not defined"
+-- []
 proofAdvice :: [(Text, ByteString)] -> Maybe ByteString -> Text -> [Text]
 proofAdvice shots card output =
   ["Screenshot \"" <> label <> "\" is too tight to place the change; retake it framing the row, card or panel around it, with the same locator on both sides." | (label, png) <- shots, maybe False ((< 480) . fst) (pngSize png)]
     <> ["The terminal card shows no command; show each step with run 'cmd' (curl, psql, the script) so the card prints the command beside its output." | null shots, isJust card, not (any (T.isPrefixOf "$ " . stripSgr) (lines output))]
+    <> [name <> " is not defined. Bind the helpers you use in the default export: `export default " <> browserCallback <> "`." | name <- take 1 $ mapMaybe missingBrowserHelper (lines output)]
     <> ["The locator matched a hidden element, which sits in a closed dialog, menu, tab or drawer: click the control that opens it first, then wait for it; retrying the same locator fails the same way." | "resolved to hidden" `T.isInfixOf` output]
     <> ["The locator matched several elements (a hidden modal often repeats the text): use the scoped locator Playwright printed for the one you mean, such as locator('#form').getByText(...)." | "strict mode violation" `T.isInfixOf` output]
     <> ["Cabal found several targets by that name; name the component, such as cabal test pkg:test:tests." | "Ambiguous target" `T.isInfixOf` output]
