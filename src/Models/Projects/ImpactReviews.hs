@@ -23,6 +23,8 @@ module Models.Projects.ImpactReviews (
   recordFailure,
   getRun,
   workspaceNeeded,
+  pendingBuilds,
+  liveFixes,
   claimRun,
   Lease,
   leasedRun,
@@ -476,6 +478,8 @@ receiveWithComment request event =
     WHERE #{event.mergeCommit}::text IS NOT NULL AND j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status = 'queued'
       AND j.payload->'contents'->>0 = e.project_id::text AND j.payload->'contents'->>1 = #{event.owner} AND j.payload->'contents'->>2 = #{event.repo}
       AND j.payload->'contents'->>3 <> #{event.mergeCommit}::text
+      AND NOT EXISTS (SELECT 1 FROM (^{workspaceUsers}) w
+        WHERE (w.project_id, w.owner, w.repo, w.base) = (e.project_id, #{event.owner}, #{event.repo}, j.payload->'contents'->>3))
   ), base_builds AS (
     -- A merge moves the branch the next pull requests start from: build its head now, so the first of
     -- them does not wait for that build. Only repositories reviewed this week, so idle ones cost nothing.
@@ -499,19 +503,40 @@ receiveWithComment request event =
       )
 
 
+liveFixes :: HI.Sql
+liveFixes =
+  [HI.sql|SELECT f.id, f.project_id, f.setup FROM projects.issue_fix_runs f
+    JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+    JOIN projects.issue_fix_run_access a ON a.run_id = f.id AND a.user_id = j.requested_by
+    JOIN apis.ai_routine_runs r ON r.id = j.agent_run_id
+    WHERE j.finished_at IS NULL AND r.status = #{Issues.RunRunning} AND r.policy_limit = #{Issues.Autonomous}|]
+
+
+-- | Jobs preparing the same workspace can serve reviews and fixes. Keep repository
+-- spelling exact, as it is part of the cache key. Only fixes pin a guest image.
+pendingBuilds :: HI.Sql
+pendingBuilds =
+  [HI.sql|SELECT t.project_id::text AS project, t.owner, t.repo, r.base, NULL::text AS image
+    FROM background_jobs_long j JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
+    JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
+    UNION ALL
+    SELECT payload->'contents'->>0, payload->'contents'->>1, payload->'contents'->>2, payload->'contents'->>3, NULL
+    FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace' AND status IN ('queued', 'retry', 'locked')
+    UNION ALL
+    SELECT f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base', f.setup->>'imageBuildId'
+    FROM background_jobs_long j JOIN (^{liveFixes}) f ON f.id::text = j.payload->'contents'->>1
+    WHERE j.payload->>'tag' = 'PrepareFixWorkspace' AND j.status IN ('queued', 'retry', 'locked')|]
+
+
 reviewBuilds :: HI.Sql
 reviewBuilds =
   [HI.sql|, builds AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
-    SELECT now(), 'queued', jsonb_build_object('tag', 'PrepareReviewWorkspace', 'contents', q.id) FROM queued q
-    WHERE NOT EXISTS (
-      SELECT 1 FROM background_jobs_long j
-      JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
-      JOIN projects.pr_review_threads t ON t.id = r.thread_id
-      WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND t.project_id = q.project_id AND t.owner = q.owner AND t.repo = q.repo AND r.base = q.base)
-      AND NOT EXISTS (SELECT 1 FROM background_jobs_long j WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND j.payload->'contents' = jsonb_build_array(q.project_id, q.owner, q.repo, q.base))
+    SELECT DISTINCT ON (q.project_id, q.owner, q.repo, coalesce(q.base, q.id::text))
+      now(), 'queued', jsonb_build_object('tag', 'PrepareReviewWorkspace', 'contents', q.id) FROM queued q
+    WHERE NOT EXISTS (SELECT 1 FROM (^{pendingBuilds}) b
+      WHERE (b.project, b.owner, b.repo, b.base) = (q.project_id::text, q.owner, q.repo, q.base))
   )|]
 
 
@@ -539,14 +564,21 @@ getRun :: DB es => ReviewId -> Eff es (Maybe ReviewRun)
 getRun rid = listToMaybe <$> selectRuns [HI.sql|r.id = #{rid}|]
 
 
--- A queued build can outlive its original review and still serve another PR on that base.
+-- A queued build can outlive its original review and still serve a review or a fix.
+workspaceUsers :: HI.Sql
+workspaceUsers =
+  [HI.sql|SELECT r.id, t.project_id, t.owner, t.repo, r.base
+    FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE r.state = #{Queued} AND r.revision = t.latest_revision
+    UNION ALL SELECT NULL, project_id, setup->>'owner', setup->>'repo', setup->>'base' FROM (^{liveFixes}) f|]
+
+
 workspaceNeeded :: DB es => ReviewRun -> Eff es Bool
 workspaceNeeded run =
   Hasql.interpScalar
-    [HI.sql|SELECT EXISTS (
-      SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-      WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo}
-        AND r.state = #{Queued} AND r.revision = t.latest_revision AND (r.id = #{run.id} OR r.base = #{run.base}))|]
+    [HI.sql|SELECT EXISTS (SELECT 1 FROM (^{workspaceUsers}) w
+      WHERE w.project_id = #{run.projectId} AND w.owner = #{run.owner} AND w.repo = #{run.repo}
+        AND (w.id = #{run.id} OR w.base = #{run.base}))|]
 
 
 selectRuns :: DB es => HI.Sql -> Eff es [ReviewRun]
@@ -624,16 +656,8 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     ) THEN 3 ELSE 2 END AS saturated FROM capacity
   ), building AS (
     -- Proofs run in the base's prepared workspace, so a review waits while that build is pending.
-    SELECT #{slots.prepares} AND (EXISTS (
-      SELECT 1 FROM background_jobs_long j
-      JOIN projects.pr_review_runs b ON b.id::text = j.payload->>'contents'
-      JOIN projects.pr_review_threads bt ON bt.id = b.thread_id
-      JOIN projects.pr_review_threads t ON t.id = #{run.threadId}
-      WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND bt.project_id = t.project_id AND bt.owner = t.owner AND bt.repo = t.repo AND b.base = #{run.base})
-      OR EXISTS (SELECT 1 FROM background_jobs_long j JOIN projects.pr_review_threads t ON t.id = #{run.threadId}
-        WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-          AND j.payload->'contents' = jsonb_build_array(t.project_id, t.owner, t.repo, #{run.base}::text))) AS pending
+    SELECT #{slots.prepares} AND EXISTS (SELECT 1 FROM (^{pendingBuilds}) b
+      WHERE (b.project, b.owner, b.repo, b.base) = (#{run.projectId.toText}, #{run.owner}, #{run.repo}, #{run.base})) AS pending
   ), leased AS (
     UPDATE projects.pr_review_threads t SET lease_owner = #{run.id}, lease_token = gen_random_uuid(), lease_node = #{slots.node}, lease_until = now() + make_interval(secs => #{fromIntegral @Int @Int32 (Agent.reviewSeconds + 300)})
     WHERE t.id = #{run.threadId} AND t.latest_revision = #{run.revision}

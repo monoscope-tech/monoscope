@@ -46,6 +46,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (execute)
+import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..), getAeson)
 import Database.PostgreSQL.Simple.Types (Query (..))
 import Effectful (Eff, IOE, runEff, (:>))
@@ -5635,6 +5636,81 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, spans) <- withCapturedSpans \_ -> deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [textAttr hook "monoscope.webhook.outcome" | (_, hook) <- spans, hotName hook == "github.webhook"] `shouldBe` [Just "Unmapped"]
 
+  it "autofix_concurrentIssuesSharePreparationAndBothWaitForTheBase" \tr -> do
+    (mapping, firstIssue, base) <- fixFixture tr "first"
+    secondIssue <- seedIssue tr (issueSeed Issues.RuntimeException "second"){service = Just "test-service"}
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        image = UUIDId UUID.nil
+        queue guest issue = do
+          let fid = Fixes.runName issue base guest
+          runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base guest) `shouldReturn` Just fid
+          runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+          pure fid
+        count tag = dbOne @_ @Int tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = ?" (Only @Text tag)
+    (a, b) <- concurrently (queue image firstIssue) (queue image secondIssue)
+    count "PrepareFixWorkspace" `shouldReturn` 1
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'FixIssue'" ()
+    for_ [a, b] \fid -> runTestBg frozenTime tr $ Impact.fixIssue testPid fid
+    count "FixIssue" `shouldReturn` 2
+    void $ queue (UUIDId $ UUID.fromWords 96 0 0 1) secondIssue
+    count "PrepareFixWorkspace" `shouldReturn` 2
+    void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 9 (T.replicate 40 "c") revision frozenTime Reviews.Open Nothing
+    count "PrepareReviewWorkspace" `shouldReturn` 0
+    [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    let claim = isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} run)
+    claim `shouldReturn` False
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
+    claim `shouldReturn` True
+
+  it "workspaceQueue_preservesAClosedReviewsBuildForAnAuthorizedFix" \tr -> do
+    (mapping, issue, base) <- fixFixture tr "dependent"
+    let event prState = void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 9 (T.replicate 40 "c") revision frozenTime prState Nothing
+        image = UUIDId UUID.nil
+        fid = Fixes.runName issue base image
+        user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+    event Reviews.Open
+    [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base image) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" () `shouldReturn` (0 :: Int)
+    event Reviews.Closed
+    let needed = runQueryEffect tr $ Reviews.workspaceNeeded run
+    needed `shouldReturn` True
+    dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
+    needed `shouldReturn` False
+
+  it "autofix_sharedTracesAdmitOnlyOneFixBeforeWorkspacePreparation" \tr -> do
+    (mapping, issue, base) <- fixFixture tr "database"
+    let seed h = seedIssue tr (issueSeed Issues.LogPattern h){service = Just "test-service"}
+        candidates = map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 3)
+        fid = Fixes.runName issue base (UUIDId UUID.nil)
+        user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+    related <- seed "render"
+    independent <- seed "single"
+    separate <- seed "other-span"
+    void $ seed "nested-404"
+    dbExec tr "UPDATE apis.issues SET severity = 'critical' WHERE id = ?" (Only issue)
+    for_ ([1, 2] :: [Word32]) \n -> do
+      let ident = UUID.toText $ UUID.fromWords 94 0 0 n
+          row tag = (UUID.toText $ UUID.fromWords tag 0 0 n, testPid, frozenTime, frozenTime, frozenTime, T.filter (/= '-') ident)
+      telemetryDbExec
+        tr
+        [sql| INSERT INTO otel_logs_and_spans (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, context___span_id, parent_id, hashes, summary, attributes___http___request___method, attributes___http___response___status_code)
+        VALUES (?, ?, ?, ?, ?, 'server', 'test-service', ?, 'root', NULL, ARRAY['err:database','pat:render',?], ARRAY['render'], 'GET', 404),
+               (?, ?, ?, ?, ?, 'server', 'test-service', ?, 'child', 'root', ARRAY['pat:nested-404'], ARRAY['render'], 'GET', 404),
+               (?, ?, ?, ?, ?, 'client', 'test-service', ?, 'separate', 'root', ARRAY['pat:other-span'], ARRAY['other'], NULL, NULL) |]
+        (row 94 PG.:. Only (if n == 1 then "pat:single" else "pat:other" :: Text) PG.:. row 95 PG.:. row 96)
+    setTestTime tr.trTestClock $ addUTCTime 7200 frozenTime
+    candidates >>= (`shouldMatchList` [issue, independent, separate])
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    candidates >>= (`shouldMatchList` [independent, separate])
+    dbExec tr "UPDATE apis.issues SET environment = 'staging' WHERE id = ?" (Only related)
+    candidates >>= (`shouldMatchList` [independent, related, separate])
+    dbExec tr "UPDATE apis.issues SET environment = NULL WHERE id = ?" (Only related)
+    runQueryEffect tr $ Issues.logIssueActivity testPid related Issues.IEUnmerged (Just user) Nothing
+    candidates >>= (`shouldMatchList` [independent, related, separate])
+
   it "autofix_ranksSeverityThenReachThenRecentFrequencyBeforeRecency" \tr -> do
     (_, newest, _) <- fixFixture tr "recent"
     let older h ty target = seedIssue tr (issueSeed ty target){service = Just "test-service", at = addUTCTime (-3600 * h) frozenTime}
@@ -5674,6 +5750,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       let fid = runId n
       runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id revision' (UUIDId UUID.nil)) `shouldReturn` Just fid
       runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" () `shouldReturn` (2 :: Int)
     let ranHoursAgo h = dbExec tr "UPDATE projects.issue_fix_jobs SET created_at = ?, finished_at = now() WHERE run_id IN (?, ?)" (addUTCTime (-h * 3600) now, runId 1, runId 2)
         candidates = setTestTime tr.trTestClock now >> map fst <$> runQueryEffect tr (Fixes.autofixCandidates testPid 5)
     -- Two failed attempts wait 46 h; the untried issue is offered either way, first.

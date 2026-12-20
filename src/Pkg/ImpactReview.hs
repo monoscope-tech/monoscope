@@ -698,10 +698,10 @@ runRepository run = (run.projectId, run.owner, run.repo)
 -- fix's hour goes to the fix and not to a cold build of the customer's stack.
 prepareFixWorkspace :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 prepareFixWorkspace pid fid =
-  Fixes.getRun pid fid >>= \loaded -> for_ (fromRight Nothing loaded) \run -> prepareWorkspace "Fix" (Just run.setup.imageBuildId) (Jobs.PrepareFixWorkspace pid fid) (pid, run.setup.owner, run.setup.repo) do
+  whenJustM (Fixes.preparationSetup pid fid) \setup -> prepareWorkspace "Fix" (Just setup.imageBuildId) (Jobs.PrepareFixWorkspace pid fid) (pid, setup.owner, setup.repo) do
     cfg <- (.config) <$> ask @AuthContext
-    token <- either throwError pure =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation run.setup.installationId)
-    pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> run.setup.owner <> "/" <> run.setup.repo <> ".git", base = Fixes.revisionText run.setup.base, head = Fixes.revisionText run.setup.base, gitToken = token}
+    token <- either throwError pure =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation setup.installationId)
+    pure Checkout.Fetch{projectId = pid, repository = "https://github.com/" <> setup.owner <> "/" <> setup.repo <> ".git", base = Fixes.revisionText setup.base, head = Fixes.revisionText setup.base, gitToken = token}
 
 
 -- | A check that ran out of memory moves its repository's checks to 12 GiB from the next run; a run
@@ -2097,7 +2097,9 @@ autofixIssues pid = whenJustM (mfilter (publishesFixes . (.policy)) <$> Issues.g
         current <- ExceptT $ maybeToRight RoutineStopped . mfilter (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix
         void $ ExceptT $ maybeToRight RunRefused <$> Fixes.createRun pid fid issue mid base image
         unlessM (lift $ Fixes.queueJob pid current.requestedBy fid) $ throwE QueueRefused
-      whenLeft_ queued \skip -> Log.logAttention "Autofix could not queue a fix" (pid, issue, show @Text skip)
+      whenLeft_ queued \case
+        AlreadyHasOpenPullRequest number -> Log.logInfo "Autofix found an open pull request" (pid, issue, number)
+        skip -> Log.logAttention "Autofix could not queue a fix" (pid, issue, show @Text skip)
 
 
 -- | Why the autofix sweep left a candidate unqueued. 'RunRefused': the issue or its mapping changed
@@ -2241,8 +2243,7 @@ fixIssue pid fid = do
   -- A restarted queue worker can arrive before the previous fix lease expires.
   waiting <-
     Hasql.interpScalar
-      [HI.sql|SELECT EXISTS (SELECT 1 FROM background_jobs_long
-    WHERE payload = #{HI.AsJsonb $ Jobs.PrepareFixWorkspace pid fid} AND status IN ('queued', 'retry', 'locked'))
+      [HI.sql|SELECT ^{Fixes.preparing pid fid}
     OR EXISTS (SELECT 1 FROM projects.issue_fix_jobs WHERE run_id = #{fid} AND finished_at IS NULL AND lease_until > now())|]
   if waiting
     then Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 60 now) (Jobs.FixIssue pid fid)
