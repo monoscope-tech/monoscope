@@ -48,6 +48,9 @@ import Data.Vector qualified as V
 import Database.PostgreSQL.Simple (execute)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..), getAeson)
 import Database.PostgreSQL.Simple.Types (Query (..))
+import Log qualified as LogBase
+import Log.Backend.LogList qualified as LogList
+import Log.Data (LogMessage (..))
 import Effectful (Eff, IOE, runEff, (:>))
 import Effectful.Dispatch.Dynamic (impose, interpose, interpret, localSeqUnliftIO, passthrough)
 import Effectful.Error.Static (catchError)
@@ -5709,6 +5712,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE apis.ai_routine_runs SET status = 'cancelled', finished_at = now() WHERE id = (SELECT agent_run_id FROM projects.issue_fix_jobs WHERE run_id = ?)" (Only fid)
     expire
     recover `shouldReturn` [(Issues.RunCancelled, True)]
+
+  it "autofix_recoveryLogsNormalRecoveryAsWarning" \tr -> do
+    (mapping, issue, base) <- fixFixture tr "autofix-recovery-warning"
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        image = UUIDId UUID.nil
+        fid = Fixes.runName issue base image
+        clearQueue = dbExec tr "DELETE FROM background_jobs_long WHERE payload->'contents'->>1 = ?" (Only fid.toText)
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base image) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    clearQueue
+    dbExec tr "UPDATE projects.issue_fix_jobs SET created_at = now() - interval '2 days' WHERE run_id = ?" (Only fid)
+    messages <- LogList.newLogList
+    void $ LogList.withLogListLogger messages \logger ->
+      runTestBgNoReset tr{trLogger = logger, trATCtx = tr.trATCtx{config = tr.trATCtx.config{logLevel = LogBase.LogTrace}}} (Issues.recoverDueRoutines 100)
+    entries <- LogList.getLogList messages
+    unless (any (\entry -> entry.lmMessage == "Recovered abandoned issue fixes" && entry.lmDomain == ["warn"]) entries) $
+      expectationFailure "Recovered abandoned issue fixes must be logged as warning"
 
   it "nativeFix_applicationJobSharesRunAuthorityReceiptsAndCompletion" \tr -> do
     (mapping, issue, base) <- fixFixture tr "application-fix"
