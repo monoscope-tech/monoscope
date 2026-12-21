@@ -177,7 +177,7 @@ mergeRisk assessments
 -- LowRisk
 honestAssessments :: [Claim] -> [Assessment] -> [Assessment]
 honestAssessments claims
-  | any ((== Blocked) . (.status)) claims && not (any ((`elem` [Matches, Differs]) . (.status)) claims) =
+  | any ((== Blocked) . (.status)) claims && not (any checkedClaim claims) =
       map \a -> if a.dimension == Verification then a{grade = NotAssessed, gaps = ["Monoscope could not run its proofs for this repository"]} else a
   | otherwise = id
 
@@ -194,6 +194,10 @@ data ClaimStatus = Matches | Differs | Blocked | Skipped | Unverified
 data Claim = Claim {missingData :: Maybe Bool, title :: Text, status :: ClaimStatus, summary :: Text, proofKeys :: [Text]}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+checkedClaim :: Claim -> Bool
+checkedClaim c = c.status `elem` [Matches, Differs]
 
 
 -- | One recorded side of a proof, with signed media links the host built.
@@ -445,7 +449,7 @@ validateClaims recorded noProofNeeded claims = do
     unless (claim.status `elem` [Blocked, Skipped, Unverified] || not (null claim.proofKeys)) $ Left "A matching or differing claim must cite a recorded proof"
     unless (all (\key -> sort (map (.side) $ cited key) == universe) claim.proofKeys) $ Left "Claim cites a proof that was not recorded on base and head"
     unless (claim.status /= Matches || all (any (\p -> p.side == Agent.Head && p.exitCode == Just 0) . cited) claim.proofKeys) $ Left "A matching claim needs a head recording that succeeded"
-    when (claim.status `elem` [Matches, Differs]) $ validateRecordings recorded claim.proofKeys
+    when (checkedClaim claim) $ validateRecordings recorded claim.proofKeys
     unless (not (T.null $ T.strip claim.title) && not (T.null $ T.strip claim.summary)) $ Left "Each claim needs a title and a summary"
     -- 2026-12-13: Talstack claims stayed blocked on "no seeded cycle" and "no configured policy" despite the prompt saying to create them.
     when (claim.missingData == Just True) $ Left $ claim.title <> ": create the records it needs (through the app as the role that would, or the repository's seed commands) and record it; missing data never leaves a claim unproven"
@@ -750,68 +754,8 @@ enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.O
   Log.logAttention "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
 
 
-proofDecision :: EnvConfig -> Reviews.ReviewRun -> UUIDId "ai_routine_run" -> Text -> AE.Value -> [(Text, Text)] -> ReviewCtx (Map Text Double)
-proofDecision cfg run root phase facts questions
-  | cohort == Decisions.Control || null questions || T.null cfg.typesafeApiKey = pure mempty
-  | Just usageDir <- cfg.impactReviewUsageDir = do
-      let judgment = Decisions.proofQuestions questions
-          model = cfg.typesafeModel
-          fingerprint = ("proof-v1" :: Text, run.projectId, run.owner, run.repo, run.revision, root, phase, model, show @Text cohort, facts, Decisions.questionsOf judgment)
-          decide digest = do
-            start <- liftIO getMonotonicTime
-            response <- Timeout.timeout 750000 $ Decisions.decideWithUsage cfg run.projectId Projects.UsageRoutine facts judgment
-            end <- liftIO getMonotonicTime
-            let elapsedMs = round $ 1000 * (end - start)
-                receipt scores tokens outcome = ProofDecision{model, phase, digest, scores, elapsedMs, tokens, outcome}
-            pure $ case response of
-              Nothing -> receipt mempty Nothing "timeout"
-              Just (Left failure) -> receipt mempty Nothing $ case failure of
-                Decisions.RequestFailed _ -> "request_failed"
-                _ -> show failure
-              Just (Right (scores, usage)) -> receipt scores ((\u -> (u.input, u.output)) <$> usage) "answered"
-      tryAny (Outbox.reviewDecision usageDir run.id root fingerprint decide) >>= \case
-        Left _ -> mempty <$ Log.logAttention "Proof decision unavailable" (run.id, phase)
-        Right (replayed, receipt) -> do
-          Log.logInfo "Proof decision" $ AE.object ["run" AE..= run.id, "phase" AE..= phase, "cohort" AE..= show @Text cohort, "outcome" AE..= receipt.outcome, "replayed" AE..= replayed, "elapsed_ms" AE..= receipt.elapsedMs, "tokens" AE..= receipt.tokens]
-          pure $ if cohort == Decisions.Active then receipt.scores else mempty
-  | otherwise = pure mempty
-  where
-    cohort = Decisions.pilot cfg.proofDecisionPercent run.threadId
-
-
 confident :: Map Text Double -> Text -> Bool
 confident scores key = maybe False ((== Decisions.Yes) . Decisions.settle) $ Map.lookup key scores
-
-
-proofAdvice :: (Text -> AE.Value -> [(Text, Text)] -> ReviewCtx (Map Text Double)) -> Agent.ProofAdvice -> ReviewCtx [Text]
-proofAdvice judge advice = do
-  let (phase, facts, options) = case advice of
-        Agent.CombineClaims claims _ ->
-          let numbered = zip [1 :: Int ..] $ toList claims
-           in ( "plan"
-              , AE.toJSON numbered
-              , [ ("pair_" <> show i <> "_" <> show j, "Can claims " <> show i <> " and " <> show j <> " be shown in the same recording with the same role, setup and journey, while asserting each separately?", "Consider recording claims " <> show i <> " and " <> show j <> " together with covers. Assert each separately.")
-                | (i, _) <- numbered
-                , (j, _) <- numbered
-                , i < j
-                ]
-              )
-        Agent.DiagnoseProof claim signals retry ->
-          ( "diagnosis"
-          , AE.object ["claim" AE..= claim, "failure_terms" AE..= signals, "previous_claim_and_changed_fields" AE..= retry]
-          , ( if null signals
-                then []
-                else
-                  [ ("fixture", "Do the failure terms explicitly indicate missing fixture data?", "Check that the fixture exists before the action.")
-                  , ("role", "Do the failure terms explicitly indicate an authorization failure?", "Check the seeded user's role and session.")
-                  , ("service", "Do the failure terms explicitly indicate a refused connection?", "Check service readiness and the target port.")
-                  , ("locator", "Do the failure terms specifically indicate a locator timeout?", "Inspect the rendered page before changing the locator.")
-                  ]
-            )
-              <> [("repeat", "Are both attempts testing the same behavior with unchanged setup and selected test path?", "The same check failed again. Revisit the fixture, role and test selection before another attempt.") | isJust retry]
-          )
-  scores <- judge phase facts [(k, q) | (k, q, _) <- options]
-  pure $ take (if phase == "plan" then 3 else 1) [hint | (k, _, hint) <- options, confident scores k]
 
 
 -- | Why a setup that reached the browser does not count as the repository's proof environment, if it does not:
@@ -1342,7 +1286,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   Agent.ProofHooks
                     { advise = \advice -> raise do
                         requireActive lease execution
-                        hints <- proofAdvice (judge cfg) advice
+                        hints <- proofAdvice cfg advice
                         case advice of
                           Agent.CombineClaims _ keys
                             | not sourceOnly
@@ -1411,7 +1355,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                             when (needsProof && null candidate.claims) $ Left "Proof was requested. Record it or explain the blocker in an unverified claim."
                             for_ (Map.toList $ fold mem.retryProofs) \(title, keys) ->
                               case filter ((== title) . (.title)) candidate.claims of
-                                [claim] | claim.status `elem` [Blocked, Unverified] || claim.status `elem` [Matches, Differs] && any (`elem` keys) claim.proofKeys -> pass
+                                [claim] | claim.status `elem` [Blocked, Unverified] || checkedClaim claim && any (`elem` keys) claim.proofKeys -> pass
                                 _ -> Left $ retryInstructions (title :| [])
                       -- Rejections go back to the agent only; a review that runs out of submissions is undiagnosable without them.
                       whenLeft_ checked $ Log.logInfo "Review draft rejected" . (run.id,)
@@ -1429,15 +1373,82 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           validatedReview = fromRight (emptyResult CoverageUnknown [] from until){coverage = initial.coverage <> queryGaps <> ["The model review did not produce verifiable findings; rerun the review."], evidence = allEvidence} validated
       whenLeft_ validated $ \err -> Log.logAttention "Production impact model validation failed" (run.id, err)
       requireActive lease execution
-      presentation <- reviewPresentation (judge cfg) validatedReview
+      presentation <- reviewPresentation cfg validatedReview
       let reviewed = validatedReview{presentation = guarded (not . null) presentation}
       unless (Reviews.setupOnly run) $ Reviews.saveResult lease reviewed
       pure reviewed
       where
         scriptKey = sha256 . toStrict . AE.encode
         judge cfg phase facts questions
-          | sourceOnly || Reviews.setupOnly run = pure mempty
-          | otherwise = proofDecision cfg run context.rootId phase facts questions
+          | sourceOnly || Reviews.setupOnly run || cohort == Decisions.Control || null questions || T.null cfg.typesafeApiKey = pure mempty
+          | Just usageDir <- cfg.impactReviewUsageDir = do
+              let judgment = Decisions.proofQuestions questions
+                  model = cfg.typesafeModel
+                  fingerprint = ("proof-v1" :: Text, run.projectId, run.owner, run.repo, run.revision, root, phase, model, show @Text cohort, facts, Decisions.questionsOf judgment)
+                  decide digest = do
+                    start <- liftIO getMonotonicTime
+                    response <- Timeout.timeout Decisions.proofTimeoutMicros $ Decisions.decideWithUsage cfg run.projectId Projects.UsageRoutine facts judgment
+                    end <- liftIO getMonotonicTime
+                    let elapsedMs = round $ 1000 * (end - start)
+                        receipt scores tokens outcome = ProofDecision{model, phase, digest, scores, elapsedMs, tokens, outcome}
+                    pure $ case response of
+                      Nothing -> receipt mempty Nothing "timeout"
+                      Just (Left failure) -> receipt mempty Nothing $ case failure of
+                        Decisions.RequestFailed _ -> "request_failed"
+                        _ -> show failure
+                      Just (Right (scores, usage)) -> receipt scores ((\u -> (u.input, u.output)) <$> usage) "answered"
+              tryAny (Outbox.reviewDecision usageDir run.id root fingerprint decide) >>= \case
+                Left _ -> mempty <$ Log.logAttention "Proof decision unavailable" (run.id, phase)
+                Right (replayed, receipt) -> do
+                  Log.logInfo "Proof decision" $ AE.object ["run" AE..= run.id, "phase" AE..= phase, "cohort" AE..= show @Text cohort, "outcome" AE..= receipt.outcome, "replayed" AE..= replayed, "elapsed_ms" AE..= receipt.elapsedMs, "tokens" AE..= receipt.tokens]
+                  pure $ if cohort == Decisions.Active then receipt.scores else mempty
+          | otherwise = pure mempty
+          where
+            root = context.rootId
+            cohort = Decisions.pilot cfg.proofDecisionPercent run.threadId
+
+        proofAdvice cfg advice = do
+          let (phase, facts, options) = case advice of
+                Agent.CombineClaims claims _ ->
+                  let numbered = zip [1 :: Int ..] $ toList claims
+                   in ( "plan"
+                      , AE.toJSON numbered
+                      , [ ("pair_" <> show i <> "_" <> show j, "Can claims " <> show i <> " and " <> show j <> " be shown in the same recording with the same role, setup and journey, while asserting each separately?", "Consider recording claims " <> show i <> " and " <> show j <> " together with covers. Assert each separately.")
+                        | (i, _) <- numbered
+                        , (j, _) <- numbered
+                        , i < j
+                        ]
+                      )
+                Agent.DiagnoseProof claim signals retry ->
+                  ( "diagnosis"
+                  , AE.object ["claim" AE..= claim, "failure_terms" AE..= signals, "previous_claim_and_changed_fields" AE..= retry]
+                  , ( if null signals
+                        then []
+                        else
+                          [ ("fixture", "Do the failure terms explicitly indicate missing fixture data?", "Check that the fixture exists before the action.")
+                          , ("role", "Do the failure terms explicitly indicate an authorization failure?", "Check the seeded user's role and session.")
+                          , ("service", "Do the failure terms explicitly indicate a refused connection?", "Check service readiness and the target port.")
+                          , ("locator", "Do the failure terms specifically indicate a locator timeout?", "Inspect the rendered page before changing the locator.")
+                          ]
+                    )
+                      <> [("repeat", "Are both attempts testing the same behavior with unchanged setup and selected test path?", "The same check failed again. Revisit the fixture, role and test selection before another attempt.") | isJust retry]
+                  )
+          scores <- judge cfg phase facts [(k, q) | (k, q, _) <- options]
+          pure $ take (if phase == "plan" then 3 else 1) [hint | (k, _, hint) <- options, confident scores k]
+
+        reviewPresentation cfg result = case sortedClaims result of
+          [] -> judge cfg "presentation" AE.Null relevance
+          lead : _ -> do
+            let facts = AE.object ["headline" AE..= lead.title, "observed" AE..= lead.summary, "status" AE..= lead.status, "summary" AE..= result.summary]
+                shots = [(proof.key, shot.label) | proof <- fold result.proofs, proof.side == Agent.Head, length (fold proof.shots) > 2, shot <- fold proof.shots]
+            judge cfg "presentation" facts
+              $ relevance
+              <> [("redundant", "Does the summary only repeat the observation? False for any additional fact, limitation, risk, caveat, scope or measurement.") | Just value <- [result.summary], value /= lead.summary, null result.findings, all ((== Matches) . (.status)) (fold result.claims)]
+              <> [("overstatement", "Does the headline claim a broader success than the recorded observation establishes? Require explicit conflicting scope.") | lead.status == Matches]
+              <> [(shotKey key name, "Does this screenshot label directly demonstrate the following claim's outcome rather than setup or navigation? " <> T.take 120 claim.title <> " / " <> T.take 100 name) | (key, name) <- take 24 shots, Just claim <- [find (elem key . (.proofKeys)) (fold result.claims)]]
+          where
+            relevance = [("impact_" <> e.key, "Do these columns measure the specific risk or affected path? Reject generic volume. Columns: " <> T.take 160 (T.intercalate ", " $ V.toList o.headers) <> ". Findings: " <> T.take 300 (T.intercalate " " [f.mechanism | f <- result.findings, e.key `elem` f.evidenceKeys])) | (e, o) <- citedQueries result, not (outsideWindow result o)]
+
         focusedProof = case run.request of
           Just Reviews.Ask{command = Reviews.Prove, source = Just _, focus = Just _} -> True
           _ -> False
@@ -1803,9 +1814,7 @@ binnedQuery :: QueryObservation -> Bool
 binnedQuery o = V.headM o.headers == Just "timestamp" && V.length o.dataset > 1
 
 
--- | Only render a chart image when the time series has enough buckets to look full (not a scanty
--- 2–7 bar plot) and carries at least one non-zero value. Scanty or flat series read better as a
--- compact table.
+-- | Minimum density and signal for a trend. The metric and variation checks live in 'showTrend'.
 --
 -- >>> let mk rows = QueryObservation Aggregated (V.fromList ["timestamp", "errors"]) (V.fromList [V.fromList [AE.Number t, AE.Number v] | (t, v) <- rows]) False False
 -- >>> chartWorthy $ mk [(fromIntegral i * 3600, 1) | i <- [1 .. 8 :: Int]]
@@ -1901,21 +1910,6 @@ citedQueries r = sortOn rank [(e, o) | e <- r.evidence, any (elem e.key . (.evid
   where
     score e = Decisions.settle <$> Map.lookup ("impact_" <> e.key) (fold r.presentation)
     rank (e, o) = (outsideWindow r o, score e /= Just Decisions.Yes)
-
-
-reviewPresentation :: (Text -> AE.Value -> [(Text, Text)] -> ReviewCtx (Map Text Double)) -> ReviewResult -> ReviewCtx (Map Text Double)
-reviewPresentation judge result = case sortedClaims result of
-  [] -> judge "presentation" AE.Null relevance
-  lead : _ -> do
-    let facts = AE.object ["headline" AE..= lead.title, "observed" AE..= lead.summary, "status" AE..= lead.status, "summary" AE..= result.summary]
-        shots = [(proof.key, shot.label) | proof <- fold result.proofs, proof.side == Agent.Head, length (fold proof.shots) > 2, shot <- fold proof.shots]
-    judge "presentation" facts
-      $ relevance
-      <> [("redundant", "Does the summary only repeat the observation? False for any additional fact, limitation, risk, caveat, scope or measurement.") | Just value <- [result.summary], value /= lead.summary, null result.findings, all ((== Matches) . (.status)) (fold result.claims)]
-      <> [("overstatement", "Does the headline claim a broader success than the recorded observation establishes? Require explicit conflicting scope.") | lead.status == Matches]
-      <> [(shotKey key name, "Does this screenshot label directly demonstrate the following claim's outcome rather than setup or navigation? " <> T.take 120 claim.title <> " / " <> T.take 100 name) | (key, name) <- take 24 shots, Just claim <- [find (elem key . (.proofKeys)) (fold result.claims)]]
-  where
-    relevance = [("impact_" <> e.key, "Do these columns measure the specific risk or affected path? Reject generic volume. Columns: " <> T.take 160 (T.intercalate ", " $ V.toList o.headers) <> ". Findings: " <> T.take 300 (T.intercalate " " [f.mechanism | f <- result.findings, e.key `elem` f.evidenceKeys])) | (e, o) <- citedQueries result, not (outsideWindow result o)]
 
 
 shotKey :: Text -> Text -> Text
@@ -2053,31 +2047,18 @@ renderReview host run audience result =
     proofSection = case claims of
       [] -> []
       lead : rest ->
-        let proved = lead.status `elem` [Matches, Differs]
-            leadKey = listToMaybe lead.proofKeys
-            -- Each distinct proved recording in `rest` gets an inline expandable block on GitHub so
-            -- reviewers can watch the clip or inspect stills directly on the PR without leaving it.
-            embeddable = foldl' collect (maybe mempty one leadKey, []) rest & snd & reverse
-            collect (seen, acc) c = case listToMaybe c.proofKeys of
-              Just k
-                | github && c.status `elem` [Matches, Differs] && not (null (sidesOf c)) && k `notElem` seen ->
-                    (k : seen, (c, True) : acc)
-              _ -> (seen, (c, False) : acc)
-            bullets = ["- " <> icon 16 c.status <> " " <> plain c.title <> testedAt c <> claimWatch c | c <- rest]
-            rows = [icon 16 c.status <> " " <> plain c.title <> (if c.status == Matches then "" else " · *" <> show c.status <> "*") <> testedAt c <> (if embedded || c.status == Differs then "" else claimWatch c) | (c, embedded) <- embeddable]
-            pending = filter (\c -> c.status `notElem` [Matches, Differs]) claims
+        -- Show each recording once, even when it covers several claims.
+        let embeddable = snd $ mapAccumL collect (take 1 lead.proofKeys) rest
+            collect seen c = case c.proofKeys of
+              k : _ | github && checkedClaim c && not (null (sidesOf c)) && k `notElem` seen -> (k : seen, (c, True))
+              _ -> (seen, (c, False))
+            rowTitle c = icon 16 c.status <> " " <> plain c.title
+            row (c, embedded)
+              | not github = "- " <> rowTitle c <> testedAt c <> claimWatch c
+              | otherwise = rowTitle c <> (if c.status == Matches then "" else " · *" <> show c.status <> "*") <> testedAt c <> (if embedded || c.status == Differs then "" else claimWatch c)
+            pending = filter (not . checkedClaim) claims
             reasons = details (countNoun (length pending) "claim" <> " not checked") ["- **" <> plain c.title <> "** · " <> plain c.summary | c <- pending]
-            expandables =
-              [ "<details><summary>"
-                  <> icon 16 c.status
-                  <> " "
-                  <> plain c.title
-                  <> testedAt c
-                  <> "</summary>\n\n"
-                  <> T.intercalate "\n\n" ([plain c.summary | c.status /= Differs] <> foldMap media (nonEmpty $ sidesOf c))
-                  <> "\n\n</details>"
-              | (c, True) <- embeddable
-              ]
+            expandables = [block | (c, True) <- embeddable, block <- details (rowTitle c <> testedAt c) ([plain c.summary | c.status /= Differs] <> foldMap media (nonEmpty $ sidesOf c))]
             unverified = if github then "unverified" else "not verified"
             counts items = T.intercalate " · " [show n <> " " <> bool plural singular (n == 1) | (status, singular, plural) <- [(Matches, "match", "match"), (Differs, "differs", "differ"), (Blocked, "blocked", "blocked"), (Skipped, "skipped", "skipped"), (Unverified, unverified, unverified)], let n = length (filter ((== status) . (.status)) items), n > 0]
             differences = [callout "WARNING" ["**" <> plain c.title <> "** — " <> plain c.summary <> watch c.proofKeys] | c <- rest, c.status == Differs]
@@ -2090,16 +2071,12 @@ renderReview host run audience result =
          in ["### " <> maybe (icon 20 lead.status) (const dismissedIcon) run.dismissedBy <> " " <> title]
               <> ["**Dismissed** by " <> plain who <> " · this proof no longer counts for the pull request." | Just who <- [run.dismissedBy]]
               <> ["**" <> heading <> "**" <> (if observed then testedAt lead else "") | github]
-              <> [plain lead.summary <> testedAt lead <> bool (claimWatch lead) "" proved | not observed]
+              <> [plain lead.summary <> testedAt lead <> bool (claimWatch lead) "" (checkedClaim lead) | not observed]
               <> ["**Claim tested** · " <> plain lead.title | scoped]
               <> (if github then impact else [])
-              <> (if proved then foldMap media (nonEmpty $ sidesOf lead) else [])
-              <> ( if null rest
-                     then []
-                     else
-                       (if github then ["**Also checked** · " <> counts rest, T.intercalate "<br>\n" rows] else ["**Also checked** · " <> counts rest <> bool ("\n\n" <> T.intercalate "\n" bullets) "" (null bullets)])
-                         <> expandables
-                 )
+              <> (if checkedClaim lead then foldMap media (nonEmpty $ sidesOf lead) else [])
+              <> ["**Also checked** · " <> counts rest <> "\n\n" <> T.intercalate (if github then "<br>\n" else "\n") (map row embeddable) | not (null rest)]
+              <> expandables
               <> (if github then reasons <> ["[Check setup](" <> settings <> ")" | blocked > 0] else differences)
     sidesOf = claimSides result
     -- A recording Monoscope's environment could not run, or that a blocked claim set aside, shows nothing of the pull request.

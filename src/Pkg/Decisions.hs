@@ -31,6 +31,7 @@ module Pkg.Decisions (
   -- * Proof setups
   setupRejection,
   proofQuestions,
+  proofTimeoutMicros,
   Pilot (..),
   pilot,
   decideWithUsage,
@@ -188,6 +189,10 @@ pilot percent (UUIDId identifier) = case percent of
   _ -> Control
   where
     (_, _, _, lastWord) = UUID.toWords identifier
+
+
+proofTimeoutMicros :: Int
+proofTimeoutMicros = 750000
 
 
 -- | Independent questions can all abstain, unlike a forced choice between failure causes.
