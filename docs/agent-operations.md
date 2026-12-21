@@ -65,6 +65,8 @@ For a new self-hosted registration, run `python3 scripts/github-app.py https://m
 
 For an existing registration, edit **Permissions & events** and save changes. Keep push and PR events, including review summaries, inline comments and review threads. Resolving or reopening a thread does not request another fix. Verify a public App with `gh api apps/monoscope-bot --jq '{events,permissions}'` using its actual slug.
 
+Enable [Deployments read access](https://docs.github.com/en/rest/deployments/deployments#list-deployments) to follow merged fixes through GitHub deployments. [Existing installations need to accept permission changes](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration). If a release bypasses GitHub Deployments, set `deployment.environment.name` to `production` and report the full commit SHA in `service.version` or `vcs.ref.head.revision` on live traffic. A merge alone never establishes recovery.
+
 ## Pull request triggers and proof
 
 Each linked repository chooses when reviews run: **Ready pull requests** (the default), **Drafts and ready pull requests**, or **Only when asked**.

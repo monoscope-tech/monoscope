@@ -700,12 +700,29 @@ observePublication pid tracked sample = do
         AND p.checked_at IS NOT DISTINCT FROM #{tracked.checkedAt}::timestamptz|]
 
 
+-- CapRover labels stdout by its Swarm service. Only pair app spans with a
+-- log in the mapped service, project and trace.
+traceServices :: Text -> HI.Sql
+traceServices service = case T.stripPrefix "srv-captain--" service of
+  Just app | not (T.null app) -> [HI.sql|resource___service___name IN (#{service}, #{app})|]
+  _ -> [HI.sql|resource___service___name = #{service}|]
+
+
+traceEnvironment :: HI.Sql
+traceEnvironment = [HI.sql|lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment'))|]
+
+
 incidentWindow :: ProjectId -> Text -> Maybe Text -> UTCTime -> HI.Sql
 incidentWindow pid service environment at =
-  [HI.sql| project_id = #{pid.toText} AND resource___service___name = #{service}
-    AND coalesce(resource___deployment___environment___name, '') = #{fromMaybe "" environment}
+  [HI.sql| project_id = #{pid.toText} AND ^{traceServices service}
+    AND ^{scope}
     AND timestamp BETWEEN #{addUTCTime (-600) at} AND #{addUTCTime 600 at}
     AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000' |]
+  where
+    scope = case T.toLower $ fromMaybe "" environment of
+      "" -> [HI.sql|coalesce(^{traceEnvironment}, 'prod') IN ('prod','production')|]
+      env | env `elem` ["prod", "production"] -> [HI.sql|^{traceEnvironment} IN ('prod','production')|]
+      env -> [HI.sql|^{traceEnvironment} = #{env}|]
 
 
 data TraceStep = TraceStep {spanId :: Maybe Text, parent :: Maybe Text, at :: UTCTime, kind :: Text, method :: Maybe Text, status :: Maybe Int32, operation :: Maybe Text, elapsed :: Maybe Int64, matched :: Bool}
@@ -721,7 +738,7 @@ failureTrace issue
   , Just prefix <- Issues.hashPrefix issue.issueType
   , not (T.null prefix) = do
       let scope = incidentWindow issue.projectId service issue.environment (zonedTimeToUTC issue.createdAt)
-          match = [HI.sql|coalesce(#{prefix <> issue.targetHash}::text = ANY(hashes),false)|]
+          match = [HI.sql|resource___service___name = #{service} AND coalesce(#{prefix <> issue.targetHash}::text = ANY(hashes),false)|]
       sampled <-
         try @Hasql.HasqlException
           $ Hasql.boundTimefusion 10000
@@ -772,34 +789,40 @@ productionSample pid tracked released contains = do
   let fingerprint = do
         guard $ maybe True ((`elem` ["prod", "production"]) . T.toLower) tracked.environment
         (<> tracked.target) <$> Issues.hashPrefix tracked.kind
-      service = [HI.sql|project_id = #{pid.toText} AND resource___service___name = #{tracked.setup.service}|]
+      service = tracked.setup.service
       incident = incidentWindow pid tracked.setup.service tracked.environment tracked.createdAt
-      since = max released $ max (addUTCTime (-nominalDay) now) $ min (addUTCTime (-7200) now) $ fromMaybe released tracked.sampledAt
+      -- A day of traffic timed out on every backfill. Overlap hourly checks
+      -- by an hour, expanding only for gaps after the first successful sample.
+      since = max released $ max (addUTCTime (-nominalDay) now) $ min (addUTCTime (-7200) now) $ fromMaybe now tracked.sampledAt
   result <-
     try @Hasql.HasqlException
       $ Hasql.boundTimefusion 10000
       $ Hasql.interpTimefusion @[Sample]
         [HI.sql|WITH traffic AS (
-        SELECT timestamp, context___trace_id AS tid, kind, attributes___http___request___method AS method, attributes___http___route AS route,
+        SELECT timestamp, nullif(nullif(context___trace_id, ''), '00000000000000000000000000000000') AS tid,
+          resource___service___name = #{service} AS mapped, kind, attributes___http___request___method AS method, attributes___http___route AS route,
           #{fingerprint}::text = ANY(hashes) AS matched,
           lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
                         nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,''))) AS version
-        FROM otel_logs_and_spans WHERE ^{service}
-          AND lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment')) IN ('prod','production')
+        FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND ^{traceServices service}
+          AND ^{traceEnvironment} IN ('prod','production')
           AND timestamp BETWEEN #{since} AND #{now}
       ), affected AS (
         SELECT DISTINCT attributes___http___request___method AS method, attributes___http___route AS route
         FROM otel_logs_and_spans WHERE ^{incident} AND kind IN ('server','internal') AND attributes___http___route <> ''
-          AND lower(coalesce(nullif(resource___deployment___environment___name,''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment','production')) IN ('prod','production')
           AND context___trace_id IN (
-          SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{incident} AND #{fingerprint}::text = ANY(hashes) LIMIT 64)
+          SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{incident} AND resource___service___name = #{service}
+            AND #{fingerprint}::text = ANY(hashes) LIMIT 64)
+      ), traces AS (
+        SELECT CASE WHEN min(version) = max(version) AND length(min(version)) IN (40,64) THEN min(version) END AS revision,
+          min(s.timestamp) AS first_seen, max(s.timestamp) AS last_seen, count(*) FILTER (WHERE mapped AND matched) AS hits,
+          min(s.timestamp) FILTER (WHERE a.route IS NOT NULL) AS first_request, max(s.timestamp) FILTER (WHERE a.route IS NOT NULL) AS last_request
+        FROM traffic s LEFT JOIN affected a ON s.method = a.method AND s.route = a.route AND s.kind IN ('server','internal') AND s.tid IS NOT NULL
+        WHERE mapped OR tid IS NOT NULL
+        GROUP BY s.tid, CASE WHEN s.tid IS NULL THEN version END HAVING bool_or(mapped)
       )
-      SELECT CASE WHEN length(version) IN (40,64) THEN version END AS revision, min(s.timestamp),
-        count(*) FILTER (WHERE matched), count(DISTINCT CASE WHEN a.route IS NOT NULL THEN tid END),
-        min(s.timestamp) FILTER (WHERE a.route IS NOT NULL), max(s.timestamp) FILTER (WHERE a.route IS NOT NULL)
-      FROM traffic s LEFT JOIN affected a ON s.method = a.method AND s.route = a.route AND s.kind IN ('server','internal')
-        AND s.tid <> '' AND s.tid <> '00000000000000000000000000000000'
-      GROUP BY 1 ORDER BY max(s.timestamp) DESC LIMIT 6|]
+      SELECT revision, min(first_seen), cast(sum(hits) AS bigint), count(first_request), min(first_request), max(last_request)
+      FROM traces GROUP BY revision ORDER BY max(last_seen) DESC LIMIT 6|]
   case result of
     Right rows -> do
       let tagged s = s.version >>= rightToMaybe . mkRevision

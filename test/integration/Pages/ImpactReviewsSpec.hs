@@ -3922,6 +3922,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "browser app" "app died"
     saveReached 10 "patched app" Agent.AppAnswers 20 20
     progress `shouldReturn` Just ("patched app", 2, Just 20, Nothing)
+    -- A replacement that only starts the app must not lose browser revalidation on the next worker.
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
     runQueryEffect tr $ Reviews.recordSetupFailure middleLease "patched app" "patched app died too"
     (fmap (\r -> (r.setup, r.stage, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)) `shouldReturn` Just ("browser app", 3, Nothing)
     runQueryEffect tr (Reviews.setupsToRecheck "test-worker") `shouldReturn` []
@@ -5667,8 +5669,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
       runQueryEffect tr (Fixes.completedResult testPid fid) >>= (`shouldSatisfy` isJust)
       map (toText . (.key)) <$> runQueryEffect tr (Issues.listRunArtifacts testPid original.id) `shouldReturn` map (toText . (.key)) artifacts
 
-  it "autofix_tracksConfirmedPublicationThroughMergeDeploymentAndRecurrence" \tr -> do
+  for_ ["test-service", "srv-captain--test-service"] \service -> it ("autofix_tracksConfirmedPublicationThroughMergeDeploymentAndRecurrence " <> toString @Text service) \tr -> do
     (mapping, issue, base) <- fixFixture tr "lifecycle"
+    dbExec tr "UPDATE projects.code_mappings SET service=? WHERE id=?" (service, mapping.id)
+    dbExec tr "UPDATE apis.issues SET service=? WHERE id=?" (service, issue)
     cfg <- githubApp tr
     headRevision <- fixRevision $ T.replicate 40 "b"
     merge <- fixRevision $ T.replicate 40 "5"
@@ -5705,17 +5709,37 @@ spec = around withTestResources $ describe "Production impact reviews" do
               )
             $ Impact.autofixIssues testPid
         deployed recovery = status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed release (at 2) recovery]
-        traffic hour version environment signal count =
-          telemetryDbExec
-            tr
-            [sql| INSERT INTO otel_logs_and_spans
-          (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, hashes, summary,
-           attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version)
-          SELECT concat(?,lpad(cast(i AS text),30,'0')) AS id, ?, ? AS ts, ? AS started, ? AS stamp, 'server', 'test-service', concat(?,lpad(cast(i AS text),30,'0')),
-            ARRAY[?] AS hashes, ARRAY['request'] AS summary, 'GET', '/items/:id', ?, ? FROM generate_series(1,?) AS series(i) |]
-            (prefix, testPid, at hour, at hour, at hour, prefix, signal :: Text, environment :: Text, version :: Text, count :: Int)
-          where
-            prefix = "a" <> show @Text (floor hour :: Int)
+        traffic hour version environment signal count = do
+          let row ident tid name kind fingerprint ver =
+                telemetryDbExec
+                  tr
+                  [sql| INSERT INTO otel_logs_and_spans
+                  (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, hashes, summary,
+                   attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version)
+                  SELECT concat(?,lpad(cast(i AS text),29,'0')) AS id, ?, ? AS ts, ? AS started, ? AS stamp, ?, ?, concat(?,lpad(cast(i AS text),29,'0')),
+                    ARRAY[?] AS hashes, ARRAY['request'] AS summary, 'GET', ? AS route, ? AS env, ? AS version FROM generate_series(1,?) AS series(i) |]
+                  ( prefix ident
+                  , testPid
+                  , at hour
+                  , at hour
+                  , at hour
+                  , kind :: Text
+                  , name :: Text
+                  , prefix tid
+                  , fingerprint :: Text
+                  , guarded (const $ kind == "server") "/items/:id" :: Maybe Text
+                  , environment :: Text
+                  , ver :: Maybe Text
+                  , count :: Int
+                  )
+              prefix layer = layer <> show @Text (floor hour :: Int)
+          if service == "test-service"
+            then row "a" "a" service "server" signal (Just version)
+            else do
+              row "a" "a" service "log" signal Nothing
+              row "b" "a" "test-service" "server" "other" (Just version)
+              row "c" "c" "test-service" "server" "other" (Just revision')
+              when (hour == 3) $ row "d" "a" "test-service" "server" "other" (Just sha)
     Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user testPid "UTC" Issues.issueAutofixTemplate
     dbExec tr "UPDATE apis.issues SET environment = 'production' WHERE id = ?" (Only issue)
     runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
@@ -5732,7 +5756,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     traffic 2 revision "production" "err:lifecycle" 1
     refresh 2 merged "staging"
     status `shouldReturn` [Just $ Fixes.MergedPR merge Fixes.AwaitingDeployment]
-    traffic 3 "2026.12" "production" "other" 1
+    traffic 3 (if service == "test-service" then "2026.12" else revision') "production" "other" 1
     refresh 3 merged "production"
     deployed $ Fixes.Unversioned 1 0
     map (.changedHead) <$> published `shouldReturn` [Just edited]
@@ -5745,15 +5769,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
     refresh 6 AE.Null "production"
     map (.checkFailed) <$> published `shouldReturn` [True]
     deployed $ Fixes.Quiet 100
+    -- First observation of a backfilled merge must not count stale traffic.
+    dbExec tr "UPDATE projects.issue_fix_publications SET sampled_at=NULL, outcome=NULL WHERE run_id=?" (Only fid)
+    traffic 8 revision' "production" "other" 1
+    refresh 8 merged "production"
+    deployed $ Fixes.Watching 1
     candidates `shouldReturn` []
     let duplicate = Fixes.runName issue merge (UUIDId UUID.nil)
     runQueryEffect tr (Fixes.createRun testPid duplicate issue mapping.id merge (UUIDId UUID.nil)) `shouldReturn` Just duplicate
     runQueryEffect tr (Fixes.queueJob testPid user duplicate) `shouldReturn` True
     dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, created_at = ?, finished_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "same root cause" "already fixed" (Just 7), at 5, at 6, duplicate)
-    traffic 6 (Fixes.revisionText subsequent) "production" "err:lifecycle" 1
-    refresh 7 AE.Null "production"
-    refresh 9 merged "production"
-    status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed subsequent (at 6) $ Fixes.Recurred 1]
+    traffic 9 (Fixes.revisionText subsequent) "production" "err:lifecycle" 1
+    refresh 10 AE.Null "production"
+    refresh 12 merged "production"
+    status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed subsequent (at 9) $ Fixes.Recurred 1]
     candidates `shouldReturn` [(issue, mapping.id)]
     dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
     null <$> published `shouldReturn` True
@@ -5761,6 +5790,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
   it "autofix_sanitizesFailureTraceToOperationAndTimingWithoutRequestOrSpanData" \tr -> do
     (_, issue, _) <- fixFixture tr "trace-shape"
+    dbExec tr "UPDATE apis.issues SET service='srv-captain--test-service' WHERE id = ?" (Only issue)
     let seed n service kind operation = do
           let stamp = addUTCTime (fromIntegral n) frozenTime
               ident = UUID.toText $ UUID.fromWords 82 0 0 n
@@ -5768,15 +5798,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
             tr
             [sql| INSERT INTO otel_logs_and_spans
             (id,project_id,timestamp,start_time,date,kind,resource___service___name,context___trace_id,context___span_id,parent_id,
-             hashes,summary,attributes___http___request___method,attributes___http___response___status_code,attributes___db___operation___name,duration)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'private-trace', ?, 'private-0', ARRAY[?], ARRAY['private request'], 'GET', 503, ?, 53000000) |]
-            (ident, testPid, stamp, stamp, stamp, kind :: Text, service :: Text, "private-" <> show @Text n, if n == 1 then "err:trace-shape" else "other" :: Text, operation :: Text)
+             hashes,summary,attributes___http___request___method,attributes___http___response___status_code,attributes___db___operation___name,duration,resource)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'private-trace', ?, 'private-0', ARRAY[?], ARRAY['private request'], 'GET', 503, ?, 53000000,
+              CASE WHEN ? THEN '{"deployment":{"environment":"staging"}}' ELSE '{}' END) |]
+            (ident, testPid, stamp, stamp, stamp, kind :: Text, service :: Text, "private-" <> show @Text n, if n == 1 then "err:trace-shape" else "other" :: Text, operation :: Text, n == 4)
     seed 0 "test-service" "server" "private-statement"
-    seed 1 "test-service" "client" "insert"
+    seed 1 "srv-captain--test-service" "client" "insert"
     seed 2 "other-service" "client" "select"
+    seed 3 "test-service" "internal" "update"
+    seed 4 "test-service" "client" "delete"
     Just failure <- runQueryEffect tr $ Issues.selectIssueById testPid issue
     timeline <- runQueryEffect tr $ Fixes.failureTrace failure
-    [AE.Object root, AE.Object child] <- pure timeline
+    length timeline `shouldBe` 3
+    [AE.Object root, AE.Object child, AE.Object lastStep] <- pure timeline
+    KM.lookup "dbOperation" lastStep `shouldBe` Just "UPDATE"
     KM.lookup "httpStatus" root `shouldBe` Just (AE.Number 503)
     KM.lookup "dbOperation" child `shouldBe` Just "INSERT"
     KM.lookup "parent" child `shouldBe` Just (AE.Number 1)

@@ -19,6 +19,8 @@ class GitHubApp(unittest.TestCase):
             "push", "pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread"
         ])
         self.assertEqual(query["pull_requests"], ["write"])
+        self.assertEqual(query["checks"], ["write"])
+        self.assertEqual(query["deployments"], ["read"])
         self.assertEqual(query["webhook_url"], ["https://example.org/webhook/github"])
         self.assertEqual(query["callback_urls[]"], ["https://example.org/github/callback"])
         self.assertNotIn("webhook_secret", query)

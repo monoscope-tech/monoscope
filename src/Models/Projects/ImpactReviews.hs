@@ -1223,13 +1223,12 @@ priorReview run =
     ORDER BY p.created_at DESC LIMIT 1|]
 
 
--- | Repositories whose setup reached logins or the browser under a worker build other than @worker@ and that
--- this build has not queued a re-check for yet.
+-- | Recheck previously working browser setups even if the latest repair only starts the app.
 setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
 setupsToRecheck worker =
   Hasql.interp
     [HI.sql|SELECT project_id, owner, repo FROM projects.pr_review_proof_recipes
-      WHERE stage >= 3 AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}|]
+      WHERE (stage >= 3 OR good_setup IS NOT NULL) AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}|]
 
 
 -- | (proven, blocked) claims in this repository's two latest earlier finished reviews that made claims, newest
