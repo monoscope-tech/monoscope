@@ -2127,8 +2127,8 @@ renderReview host run audience result =
               | otherwise = plain lead.title
          in ["### " <> maybe (icon 20 lead.status) (const dismissedIcon) run.dismissedBy <> " " <> title]
               <> ["**Dismissed** by " <> plain who <> " · this proof no longer counts for the pull request." | Just who <- [run.dismissedBy]]
-              <> ["**" <> heading <> "**" <> testedAt lead | github]
-              <> [plain lead.summary <> (if github then "" else testedAt lead) <> bool (claimWatch lead) "" proved | not observed]
+              <> ["**" <> heading <> "**" <> (if observed then testedAt lead else "") | github]
+              <> [plain lead.summary <> testedAt lead <> bool (claimWatch lead) "" proved | not observed]
               <> ["**Claim tested** · " <> plain lead.title | scoped]
               <> (if github then impact else [])
               <> (if proved then foldMap media (nonEmpty $ sidesOf lead) else [])
