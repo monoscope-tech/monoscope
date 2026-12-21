@@ -2269,11 +2269,11 @@ autoImproveTemplate :: RoutineTemplate
 autoImproveTemplate =
   RoutineTemplate
     "auto-improve"
-    1
+    2
     CategoryReliability
     "Auto Improve"
     "Find one code change each week that could improve production performance or reliability."
-    "Compare the last seven days with the previous seven. Use traces, logs and mapped source to identify one recurring performance or reliability problem outside open issues. Cite measured impact, link to the relevant code, and propose a small change and a way to verify it. Report only if evidence supports a change. Do not modify code or open a pull request."
+    "Compare the last seven days with the previous seven. Use traces, logs and mapped source to identify one recurring performance or reliability problem outside open issues. Check for N+1 queries, slow endpoints, excessive failed retries and repeated work that the code could avoid. Rule out intentional batching, parallel work and redirects. Cite the time window, affected traces and known users, p95 and aggregate span time. Only quote monetary costs with a measured unit price. Link to the code, propose one small change and give a reproducible benchmark with synthetic inputs, a correctness assertion, warmup and repeated measurements. Report only if evidence supports a change. Do not modify code or open a pull request."
     (Weekly Monday $ TimeOfDay 10 0 0)
     ReportFindings
     [SignalLogs, SignalTraces, SignalIssues]

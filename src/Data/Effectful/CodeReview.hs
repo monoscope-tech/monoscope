@@ -1008,9 +1008,10 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               repair <- runMaybeT do
                                 guard $ submissions == submissionLimit && remaining > 0 && attempts < proofBudget
                                 hooks <- hoistMaybe callbacks.proofs
+                                requested <- lift $ hooks.firstDraft draft
                                 if attempts == 1 && isJust inconclusive
                                   then pure "Your only proof was inconclusive. Use its output to correct the command or setup and record again. If blocked, explain why the claim is unverified."
-                                  else MaybeT $ hooks.firstDraft draft
+                                  else hoistMaybe requested
                               checked <- case callbacks.validate of
                                 StructuredDraft validate -> maybe (validate draft) (pure . Left) repair
                                 DraftText{} -> pure $ Left "Review submission requires structured validation"

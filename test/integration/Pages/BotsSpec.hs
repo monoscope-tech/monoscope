@@ -84,6 +84,7 @@ import Pkg.DeriveUtils (idFromText)
 import Pkg.Git qualified as Git
 import Pkg.Slack qualified as Slack
 import Pkg.TestUtils
+import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Servant.API.ResponseHeaders (getHeaders, getResponse)
 import Servant.Server (ServerError (errHTTPCode))
 import System.Config (AuthContext (..), EnvConfig (..))
@@ -1802,6 +1803,40 @@ spec = around withTestResources do
       attention `shouldReturn` 0
       -- The routine's own page still counts the failure its last run recovered from.
       renderT <$> call tr (AIThreads.threadGetH testPid (conversation 4) Nothing Nothing) >>= (`shouldContainAll` ["1 of the last 2 runs failed"])
+
+    it "autoImprove_suppliesRecurringCostsWithoutIdentitiesOrRequestValues" \tr -> do
+      pid <- createTestProject tr "Auto Improve"
+      apiKey <- createTestAPIKey tr pid "costs"
+      project <- runTestBg frozenTime tr (Projects.projectById pid) >>= maybe (fail "Project missing") pure
+      slot <- runTestBg frozenTime tr (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) >>= maybe (fail "Routine missing") pure
+      now <- dbOne tr "SELECT now()" ()
+      for_ ([1 .. 3] :: [Int]) \i -> do
+        let emit kind sid name attrs =
+              ingestSpanReq tr
+                . withSpanKind kind
+                . withSpanDuration 600_000_000
+                $ mkSpanRequest (show i) sid (Just "aa") name [] Nothing (uncurry mkAttr <$> attrs) (mkResource apiKey []) (addUTCTime (-60) now)
+            user = ("user.id", "customer-secret-" <> show (i `mod` 2))
+            resend status = [("http.request.resend_count", "3"), ("http.response.status_code", status)]
+        emit PT.Span'SPAN_KIND_SERVER "1" "GET /orders/secret-value" [user, ("http.route", "/orders/:id"), ("http.request.method", "GET")]
+        emit PT.Span'SPAN_KIND_CLIENT "2" "upstream" (resend "503")
+        emit PT.Span'SPAN_KIND_CLIENT "3" "redirect" (resend "302")
+        ingestSpanReq tr
+          . withSpanDuration 1_500_000_000
+          $ mkSpanRequest (show i) "6" (Just "aa") "query" [] Nothing [mkAttr "db.query.text" "SELECT stock FROM inventory"] (mkResource apiKey []) (addUTCTime (-60) now)
+        for_ ([1 .. 5] :: [Int]) \j -> do
+          emit PT.Span'SPAN_KIND_INTERNAL ("4" <> show j) "encode" []
+          emit PT.Span'SPAN_KIND_CLIENT ("5" <> show j) "lookup" [("db.query.text", "SELECT price FROM orders WHERE token = 'secret-value' AND id = " <> show j)]
+      seen <- newIORef ""
+      let execute config = do
+            liftIO $ writeIORef seen $ fromMaybe "" config.customContext
+            pure $ Right $ AI.AgenticChatResult "{\"explanation\":\"No new issues\",\"has_findings\":false}" []
+      runTestBg now tr $ Jobs.runAIRoutineWith 20_000_000 execute (\_ _ -> pass) tr.trATCtx slot.id slot.scheduledAt
+      evidence <- readIORef seen
+      T.count "excessive_retries" evidence `shouldBe` 1
+      evidence `shouldContainAll` ["slow_endpoint", "GET /orders/{id}", "slow_query", "n_plus_one", "excessive_retries", "repeated_work", "\"traces\":3", "\"users\":2", "\"p95Ms\":600", "\"totalMs\":1800"]
+      evidence `shouldSatisfy` \s -> not $ any (`T.isInfixOf` s) ["customer-secret", "secret-value", "redirect", "SELECT price"]
+      map (.status) <$> runTestBg now tr (Issues.listRoutineRuns pid 10) `shouldReturn` [Issues.RunNoFindings]
 
     it "report routines: weekly on by email, daily paused, provisioned once; a run keeps a dated document and mails each highlight with its chart" \tr -> do
       pid <- createTestProject tr "Report routines"
