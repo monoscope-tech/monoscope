@@ -3640,6 +3640,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Ordinary comments queue nothing and call no GitHub API.
     for_ @[] [("CONTRIBUTOR", "> @Monoscope update this\nI disagree."), ("MEMBER", "```bash\n@monoscope prove it\n```"), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
       deliverEvent tr "issue_comment" (api "write") (commentPayload association body) `shouldReturn` ([], AE.object ["status" AE..= ("ignored" :: Text)])
+    -- A failed GitHub lookup used to leave the author waiting for a job that never queued.
+    for_ @[] ["/collaborators/ada/permission", "/pulls/7"] \endpoint -> do
+      let broken url = if endpoint `T.isSuffixOf` url then pure (Just AE.Null) else api "write" url
+      (failed, status) <- deliverEvent tr "issue_comment" broken $ commentPayload "MEMBER" "@monoscope prove it"
+      status `shouldBe` AE.object ["status" AE..= ("error" :: Text)]
+      map snd failed `shouldSatisfy` any (T.isInfixOf "Please repeat your request" . decodeUtf8)
+    queued `shouldReturn` 1
     -- Association is not write access. Explain why the request cannot run.
     (readOnly, _) <- deliverEvent tr "issue_comment" (api "read") $ commentPayload "CONTRIBUTOR" "@monoscope review"
     map fst readOnly `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
