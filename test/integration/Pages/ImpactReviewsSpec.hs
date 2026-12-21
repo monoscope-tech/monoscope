@@ -998,6 +998,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       reply "tool-13" >>= (`shouldSatisfy` T.isInfixOf "/home/review-agent/notes/")
       reply "tool-19" >>= (`shouldSatisfy` T.isInfixOf "Workspace changed; propose and verify a new candidate")
       proposal <- parse AE.parseJSON $ AE.object ["patch" AE..= decodeUtf8 @Text patch, "rootCause" AE..= rootCause]
+      let editWorkflow = "diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/tests.yml\n@@ -0,0 +1 @@\n+name: test\n"
+      withWorkflow <- parse AE.parseJSON $ AE.object ["patch" AE..= (decodeUtf8 @Text patch <> editWorkflow), "rootCause" AE..= rootCause]
+      isLeft <$> Native.captureCandidate checksDir fixRequest repository withWorkflow `shouldReturn` True
       captured <- Native.captureCandidate checksDir fixRequest repository proposal >>= either (fail . toString) pure
       identifier <- parse (field "candidateId") $ AE.toJSON captured
       Native.candidateMatchesPatch captured identifier (decodeUtf8 patch) `shouldBe` True
@@ -2891,7 +2894,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       progressed `shouldSatisfy` isRight
     runQueryEffect tr (Fixes.queueJob testPid user result.runId) `shouldReturn` True
     peer <- maybe (fail "Native publication review attempt missing") pure =<< runQueryEffect tr (Usage.startAttempt testPid (Usage.Fix result.runId) "fixture" "native-publication")
-    dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, verified_result = ?, investigation = '{}'::jsonb, checkpoint_investigation = '{}'::jsonb, explanation = ?, media_retained_at = now(), review_attempt_id = ?, review_rationale = 'Fixture independent approval' WHERE run_id = ?" (Aeson result, Aeson result, Aeson cacheRepair, peer, result.runId)
+    dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, verified_result = ?, investigation = '{}'::jsonb, checkpoint_investigation = '{}'::jsonb, explanation = ?, media_retained_at = now(), review_attempt_id = ?, review_rationale = 'Fixture independent approval', finished_at = now() WHERE run_id = ?" (Aeson result, Aeson result, Aeson cacheRepair, peer, result.runId)
     completed <- maybe (fail "Native publication capability missing") pure =<< runQueryEffect tr (Fixes.publicationForUser testPid result.runId user)
     -- The publish job tries the project's personal tokens first; one that cannot push falls back to the App
     -- installation, whose pull request links Monoscope-signed media. The issue records the PR once.
@@ -2966,6 +2969,58 @@ spec = around withTestResources $ describe "Production impact reviews" do
         requestUpdate sha = deliverEvent tr "pull_request_review_comment" (respond sha) $ feedback 63 "Use SQL instead.\n@monoscope update at call site"
         revisions patternText = dbOne tr "SELECT count(*)::int FROM projects.issue_fix_runs r JOIN projects.issue_fix_jobs j ON j.run_id = r.id WHERE r.issue_id = ? AND r.setup->'feedback'->>'body' LIKE ?" (result.issueId, patternText :: Text)
         callSite = revisions "%runtime.sh%Use SQL instead.%update at call site%"
+    let draft = withKey "draft" (AE.Bool True) $ feedbackPr $ Fixes.revisionText result.head
+        currentBase = T.replicate 40 "e"
+        advanced = withKey "base" (remoteRef mapping.ref currentBase) draft
+        failed = AE.object ["head_sha" AE..= Fixes.revisionText result.head, "name" AE..= ("Typecheck" :: Text), "status" AE..= ("completed" :: Text), "conclusion" AE..= ("failure" :: Text), "app" AE..= AE.object ["slug" AE..= ("github-actions" :: Text)], "output" AE..= AE.object ["text" AE..= ("untrusted-ci-log" :: Text)]]
+        refreshDraft pr suite = do
+          dbExec tr "UPDATE projects.issue_fix_publications SET check_after=? WHERE run_id=?" (frozenTime, result.runId)
+          void
+            $ runTestBgRecordingHTTP frozenTime tr
+            $ Reader.local (\ctx -> ctx{config = app})
+            $ githubResponses
+              ( \url ->
+                  pure
+                    $ if
+                      | "/pulls/7" `T.isSuffixOf` url -> Just pr
+                      | ("/commits/" <> Fixes.revisionText result.head <> "/check-runs?per_page=100&filter=latest") `T.isSuffixOf` url -> Just $ AE.object ["check_runs" AE..= (suite :: [AE.Value]), "total_count" AE..= length suite]
+                      | "/compare/" `T.isInfixOf` url -> Just $ AE.object ["status" AE..= ("ahead" :: Text)]
+                      | otherwise -> Nothing
+              )
+            $ Impact.autofixIssues testPid
+        updateSetting enabled = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing (Just enabled))
+    refreshDraft advanced [failed]
+    revisions "%" `shouldReturn` 0
+    updateSetting True
+    refreshDraft (withKey "draft" (AE.Bool False) advanced) [failed]
+    refreshDraft (withKey "body" (AE.String "missing marker") advanced) [failed]
+    refreshDraft (withKey "head" (remoteRef (Artifacts.fixBranch result) currentBase) advanced) [failed]
+    refreshDraft (withKey "updated_at" (AE.String "2024-12-29T12:00:00Z") advanced) [withKey "status" (AE.String "in_progress") failed]
+    refreshDraft draft [withKey "app" AE.Null failed]
+    refreshDraft draft [withKey "head_sha" (AE.String currentBase) failed]
+    refreshDraft draft [withKey "conclusion" (AE.String "success") failed]
+    runQueryEffect tr $ Issues.setRoutinePolicy user testPid autofix Issues.Observe
+    refreshDraft advanced [failed]
+    revisions "%" `shouldReturn` 0
+    runQueryEffect tr $ Issues.setRoutinePolicy user testPid autofix Issues.Autonomous
+    void $ deliverEvent tr "pull_request_review_comment" (respond $ Fixes.revisionText result.head) $ feedback 62 "Keep the original return type.\n@monoscope update at call site"
+    revisions "%original return type%" `shouldReturn` 1
+    refreshDraft advanced [failed]
+    revisions "%Typecheck%" `shouldReturn` 0
+    dbExec tr "UPDATE projects.issue_fix_jobs j SET failure='withdrawn', finished_at=now() FROM projects.issue_fix_runs r WHERE j.run_id=r.id AND r.issue_id=? AND r.setup->'feedback'->>'body' LIKE '%original return type%'" (Only result.issueId)
+    replicateM_ 2 $ refreshDraft advanced [failed]
+    revisions "%Typecheck%" `shouldReturn` 1
+    revisions "%untrusted-ci-log%" `shouldReturn` 0
+    repairId <- dbOne tr "SELECT id FROM projects.issue_fix_runs WHERE issue_id=? AND setup->'feedback'->>'body' LIKE '%Typecheck%'" (Only result.issueId)
+    Right (Just repair) <- runQueryEffect tr $ Fixes.getRun testPid repairId
+    Fixes.revisionText repair.setup.base `shouldBe` currentBase
+    case (.requestedBy) <$> repair.setup.feedback of
+      Just (Fixes.DraftRepair source) -> source `shouldBe` result.runId
+      _ -> expectationFailure "An automatic repair must stay distinct from a reviewer after a database round trip"
+    updateSetting False
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
+    runTestBg frozenTime tr $ Impact.fixIssue testPid repairId
+    dbOne tr "SELECT failure FROM projects.issue_fix_jobs WHERE run_id=?" (Only repairId) `shouldReturn` Just ("Draft maintenance is disabled" :: Text)
     void $ requestUpdate $ T.replicate 40 "a"
     callSite `shouldReturn` 0
     replicateM_ 2 $ void $ requestUpdate $ Fixes.revisionText result.head
@@ -3107,7 +3162,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     reverse <$> readIORef stages `shouldReturn` [Publication.Prepare, Publication.Discover, Publication.Branch, Publication.Create, Publication.Complete]
 
     -- A retry between the leased push and the PR edit repairs the body once without opening a second PR.
-    let change = Fixes.Feedback 7 branch base (Artifacts.fixMarker result saved) "ada" "Update the call site"
+    let change = Fixes.Feedback 7 branch base (Artifacts.fixMarker result saved) (Fixes.Reviewer "ada") "Update the call site"
     dbExec tr "UPDATE projects.issue_fix_runs SET setup = setup || jsonb_build_object('feedback', ?::jsonb) WHERE id = ?" (Aeson change, result.runId)
     Just revised <- runQueryEffect tr $ Fixes.publicationForUser testPid result.runId user
     update <- either (fail . show) pure $ Publication.requestFor issue revised "main" Publication.Private "https://monoscope.example"
@@ -3176,7 +3231,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Switching to asks only keeps a running review; unlinking the repository revokes it,
     -- and the released run stays rerunnable.
     Just otherLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) otherRun
-    runQueryEffect tr $ Reviews.updateSettings otherPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked True mempty Nothing)
+    runQueryEffect tr $ Reviews.updateSettings otherPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked True mempty Nothing Nothing)
     runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` True
     dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ?" (Only otherPid)
     runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` False
@@ -3296,7 +3351,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   -- Most repositories never write a .monoscope/PROOF.md: the one reviews keep is a click away, to read or copy into the repository.
   it "proofGuide_isLinkedFromTheRepositorysProofEnvironment" \tr -> do
     setup tr
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_SECRET_KEY=sk_test_1") Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_SECRET_KEY=sk_test_1") Nothing Nothing Nothing Nothing)
     rendered <- renderT <$> Test.call tr (CodeContextPage.codeMappingsEditorGetH testPid Nothing Nothing)
     rendered `shouldSatisfy` T.isInfixOf ("href=\"/p/" <> testPid.toText <> "/wiki/proof-guides/impact-org/checkout\"")
 
@@ -3313,7 +3368,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         setup tr
         Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
         runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy testPid routine.conversationId policy
-        let configure gate = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing gate)
+        let configure gate = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing gate Nothing)
         when (mode /= Reviews.CheckOff) $ configure (Just mode)
         configure Nothing
         void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
@@ -3344,7 +3399,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "testCredentials_areEncryptedWriteOnlyAndRemovable" \tr -> do
     setup tr
     let key = encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey
-        save credentials remove = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "Acme" "Shop" Reviews.ReadyPullRequests False credentials remove Nothing Nothing)
+        save credentials remove = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "Acme" "Shop" Reviews.ReadyPullRequests False credentials remove Nothing Nothing Nothing)
         saved = runQueryEffect tr $ Reviews.testCredentials key testPid "acme" "shop"
         flagged = any (\e -> (e.owner, e.repo, e.credentials) == ("acme", "shop", True)) <$> runQueryEffect tr (Reviews.proofEnvironments testPid)
     save (Just "STRIPE_SECRET_KEY=sk_test_1\nAUTH0_DOMAIN=dev.example.com") Nothing
@@ -3391,7 +3446,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "forkPullRequestReview_withholdsCredentialsAndLearnsNoSetup" \tr -> do
     setup tr
     appConfig <- githubApp tr
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_KEY=sk_test_dummy") Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_KEY=sk_test_dummy") Nothing Nothing Nothing Nothing)
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [forkRun] <- runQueryEffect tr $ Reviews.latestRuns testPid
     pages <- length <$> runQueryEffect tr (Memory.latestPages testPid)
@@ -3534,7 +3589,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "reviewTriggers_draftsFollowTheModeAndMembersCanAskInEveryMode" \tr -> do
     setup tr
     let queued = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest' AND status = 'queued'" ()
-        mode trigger = runQueryEffect tr $ Reviews.updateSettings testPid (Reviews.ReviewSettings "impact-org" "checkout" trigger False mempty Nothing)
+        mode trigger = runQueryEffect tr $ Reviews.updateSettings testPid (Reviews.ReviewSettings "impact-org" "checkout" trigger False mempty Nothing Nothing)
         sha = T.replicate 40
         draftHead = AE.object ["head" AE..= AE.object ["sha" AE..= sha "c"], "base" AE..= AE.object ["sha" AE..= sha "0"], "state" AE..= ("open" :: Text), "draft" AE..= True, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:05:00Z" :: Text)]
         api permission url = pure $ if "/pulls/7" `T.isSuffixOf` url then Just draftHead else if "/issues/7/comments" `T.isSuffixOf` url then Just (AE.object ["id" AE..= (92 :: Int)]) else if "/reactions" `T.isSuffixOf` url then Just (AE.object []) else if "/collaborators/ada/permission" `T.isSuffixOf` url then Just (AE.object ["permission" AE..= (permission :: Text)]) else Nothing
@@ -4634,7 +4689,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     reviewPid <- createTestProject tr "Impact review isolation"
     setupProject tr reviewPid
     dbExec tr "UPDATE projects.projects SET customer_id = 'cus_impact_usage', billing_provider = ? WHERE id = ?" (Projects.StripeProvider, reviewPid)
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing)
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [run] <- runQueryEffect tr $ Reviews.latestRuns reviewPid
     apiKey <- createTestAPIKey tr reviewPid "Impact review telemetry"
@@ -4858,7 +4913,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fst <$> runTestBgRecordingHTTP frozenTime tr (Impact.reviewPullRequest run.id) `shouldReturn` []
     map (.status) <$> runQueryEffect tr (Issues.listRoutineRuns reviewPid 12) `shouldReturn` [Issues.RunFailed]
     -- Reruns recover the app-owned comment and keep production prose out of links-only output.
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing Nothing)
     void $ Test.call tr $ CodeContextPage.impactReviewRetryH reviewPid run.id
     retryPayloads <- dbQuery tr "SELECT payload FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest' AND payload->>'contents' = ?" (Only run.id.toText) :: IO [Only (Aeson AE.Value)]
     retryPayloads `shouldBe` replicate 2 (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id)
@@ -5055,7 +5110,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     revokedRequests <- settle $ repositoryReview \_ respond knowledge unlift -> do
       let request = Agent.TelemetryQuery "test-service" "| summarize count()"
       unlift (respond request) >>= (`shouldSatisfy` isRight)
-      runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing)
+      runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing)
       unlift (respond request) >>= (`shouldSatisfy` isRight)
       dbExec tr "UPDATE projects.code_mappings SET repo = 'unlinked' WHERE project_id = ?" (Only reviewPid)
       unlift (respond request) >>= (`shouldSatisfy` isLeft)
@@ -5064,11 +5119,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     revokedRequests `shouldNotSatisfy` posts "/issues/"
     dbExec tr "UPDATE projects.code_mappings SET repo = 'checkout' WHERE project_id = ?" (Only reviewPid)
     -- whenAsked_supersedesAQueuedAutomaticReview: switching to asks only stops an automatic run that has not started.
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing)
     quiet <- settle (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "An automatic review ran after the repository switched to asks only")
     quiet `shouldNotSatisfy` reaches "/issues/comments/99"
     reviewState `shouldReturn` Just Reviews.Superseded
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing Nothing)
     -- Unmapped repositories publish a coverage gap without calling the model.
     dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only reviewPid)
     unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Review agent called without measured evidence")
@@ -5082,7 +5137,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       resultText result{Impact.findings = [], Impact.claims = Just [Impact.Claim (Just False) "Checkout retries" Impact.Unverified "The test toolchain is unavailable." []]}
     sentTo "/issues/comments/99" proofOnly `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL WHERE id = ?" (Only run.id)
-    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing Nothing)
+    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing)
     void $ deliver tr $ payload "synchronize" (T.replicate 40 "b") "2025-01-01T00:01:00Z"
     -- Asks-only mode queues nothing, but the push still supersedes the older head.
     runQueryEffect tr (Reviews.latestRuns reviewPid) >>= \runs -> map (\r -> (r.revision, r.latestRevision)) runs `shouldBe` [(revision, T.replicate 40 "b")]
@@ -5092,7 +5147,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [credential] <- runQueryEffect tr $ GitSync.getGitHubCredentials reviewPid
     runQueryEffect tr $ CodeContext.insertCodeMapping reviewPid credential.id (Git.RepoRef "impact-org" "checkout" "main") (Just "test-service") "" ""
     telemetryDbExec tr "DELETE FROM otel_logs_and_spans WHERE project_id = ?" (Only reviewPid.toText)
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing)
     metricsRequests <- review $ repositoryReview \_ respond _ unlift -> do
       let request = Agent.TelemetryQuery "test-service" "metrics | metric_name == \"review.temperature\" | summarize avg(value)"
       observed <- unlift $ respond request
@@ -5594,7 +5649,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     imageId <- readJSON (image </> "manifest.json") >>= parse (field "buildId")
     (mapping, issue, _) <- fixFixture tr ("sdk-job-blocked-" <> toText label)
     baseRevision <- fixRevision base
-    let revisionRequest = Fixes.Feedback 7 "monoscope/fix/old" baseRevision "old marker" "ada" "Change the call site"
+    let revisionRequest = Fixes.Feedback 7 "monoscope/fix/old" baseRevision "old marker" (Fixes.Reviewer "ada") "Change the call site"
         respond url
           | "/pulls/7" `T.isSuffixOf` url = Just $ withKey "head" (AE.object ["sha" AE..= base, "ref" AE..= revisionRequest.branch]) $ pullRequestAt base base 1
           | "/pulls/7/files?" `T.isInfixOf` url = Just $ AE.toJSON $ V.singleton $ Git.PullRequestFile "runtime.sh" "modified" (Just "prior fix")
@@ -5767,6 +5822,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         published = runQueryEffect tr $ Fixes.publications testPid user [fid]
         status = map (.outcome) <$> published
         candidates = runQueryEffect tr $ Fixes.autofixCandidates testPid 3
+        accepted = runQueryEffect tr $ Fixes.acceptedRevisions testPid mapping.id
         receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" headRevision "source" "media" True Publication.Open
         record r = runQueryEffect tr $ Fixes.recordPublication testPid fid r
         at n = addUTCTime (n * 3600) frozenTime
@@ -5838,12 +5894,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     traffic 0 revision "production" "err:lifecycle" 1
     traffic 1 sha "staging" "err:lifecycle" 1
     traffic 2 revision "production" "err:lifecycle" 1
-    refresh 2 merged "staging"
+    accepted `shouldReturn` []
+    refresh 2 (withKey "head" (AE.object ["sha" AE..= headRevision]) merged) "staging"
     status `shouldReturn` [Just $ Fixes.MergedPR merge Fixes.AwaitingDeployment]
+    accepted `shouldReturn` [(Aeson base, Aeson headRevision)]
     traffic 3 (if service == "test-service" then "2026.12" else revision') "production" "other" 1
     refresh 3 merged "production"
     deployed $ Fixes.Unversioned 1 0
     map (.changedHead) <$> published `shouldReturn` [Just edited]
+    accepted `shouldReturn` []
     traffic 4 revision' "production" "other" 1
     refresh 4 merged "production"
     deployed $ Fixes.Watching 1

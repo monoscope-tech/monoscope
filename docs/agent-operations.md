@@ -78,6 +78,10 @@ For a Monoscope fix, describe the change and include `@monoscope update`. Direct
 
 Subscribe the GitHub App to `pull_request`, `issue_comment`, `pull_request_review` and `pull_request_review_comment`. Keep `pull_requests: write` for replies and `contents: write` for fix publication. A review can have an empty summary and still contain inline requests. Check both event types in the App’s recent deliveries when investigating a missed mention.
 
+**Update generated drafts** is off by default. With this setting and an active autonomous autofix routine, the hourly sweep can use one free slot to repair failed GitHub Actions checks or reapply a draft to a newer target after a day without changes. This requires Checks read access. Only the names of failed checks are passed to the agent. CI logs stay in GitHub.
+
+Only an open draft with its original marker, branch and verified commit qualifies. Each generated fix or requested revision permits one automatic attempt. A later reviewer request can start a new round. The agent must reproduce and independently verify the change, leaving workflows and actions intact. Publication checks the setting, current draft and base again before a leased push.
+
 `record_proof {claim, command}` replays one bash command under asciinema in fresh verifier VMs, on the base and the head.
 A passing, paired recording cited by a matching claim on another PR in this repository can have a regression ID. Inspect the suggested command and use `record_proof {claim, regression, setup}` with that ID and the current fixture. The host checks eligibility again, requires the original Git blob for a frozen test, and runs both revisions afresh. The stored setup and verdict are excluded. A changed or missing test requires a new recording with an explicit command.
 
