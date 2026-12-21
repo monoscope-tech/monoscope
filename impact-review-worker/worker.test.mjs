@@ -466,6 +466,20 @@ test('prepare warms nested services with their own manifests and skips vendored 
   assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'bin postgres\n');
 });
 
+test('prepare warms nextest metadata and tests with the locked runner when configured', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.config'));
+  for (const file of ['Cargo.toml', 'Cargo.lock', '.config/nextest.toml']) await writeFile(join(root, file), '');
+  const cargo = join(root, 'cargo');
+  await writeFile(cargo, '#!/bin/sh\necho "$@" >> "$HOME/calls"\n', { mode: 0o755 });
+  await symlink(cargo, join(root, 'cargo-nextest'));
+  await prepare(root);
+  await rm(join(root, 'cargo-nextest'));
+  await prepare(root);
+  assert.equal(await readFile(join(root, 'calls'), 'utf8'), 'nextest run --no-run --locked\ntest --no-run --locked\n');
+});
+
 test('prepare reuses an unchanged npm install but rebuilds the app and invalidates a changed lock', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prepare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -495,7 +509,7 @@ echo "$1" >> calls
     ['ci', 'run', 'run', 'failed', 'run', 'ci', 'run', 'ci', 'ci']);
 });
 
-test('prepare reuses Cabal flags and refreshes the seeded index for downloads, unresolved dependencies or a pinned index', async t => {
+test('prepare reuses a complete Cabal plan only after a successful update for the same fixed index', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prepare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await exec('git', ['init', '-q'], { cwd: root });
@@ -504,7 +518,7 @@ test('prepare reuses Cabal flags and refreshes the seeded index for downloads, u
   await writeFile(join(root, 'cabal'), `#!/bin/sh
 case "$*" in
   *--dry-run*) [ ! -f missing ] || { test -s missing && cat missing; } ;;
-  *) echo "$@" >> calls ;;
+  *) echo "$@" >> calls; [ "$1" != update ] || [ ! -f offline ] ;;
 esac
 `, { mode: 0o755 });
   await prepare(root);
@@ -519,7 +533,21 @@ esac
   await rm(join(root, 'missing'));
   await writeFile(join(root, 'cabal.project.freeze'), 'index-state: 2026-12-19T00:00:00Z\n');
   await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: hackage.haskell.org 2026-12-20T00:00:00Z\n');
+  await writeFile(join(root, 'offline'), '');
+  await prepare(root);
+  await rm(join(root, 'offline'));
+  await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'missing'), ' - text (requires download & build)');
+  await prepare(root);
+  await rm(join(root, 'missing'));
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: HEAD\n');
+  await prepare(root);
+  await prepare(root);
   const build = 'build all --enable-tests --ghc-options=-O0';
   assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
-    ['build all', 'build all', build, 'update', build, 'update', build, 'update', build]);
+    ['build all', 'build all', build, 'update', build, 'update', build, 'update', build, build,
+      'update', build, 'update', build, build, 'update', build, 'update', build, 'update', build]);
 });

@@ -246,7 +246,7 @@ data CodeReview :: Effect where
   -- | Makes the workspace checkpoint at the request's base available on this host: already here,
   -- restored from object storage, or built (warm from the repository's latest build when one exists).
   -- Runs outside any review's budget.
-  PrepareRepository :: Maybe (UUIDId "guest_image") -> Checkout.Fetch -> CodeReview m (Either Text (Maybe (Workspace.Outcome, Maybe Workspace.CacheReport)))
+  PrepareRepository :: Workspace.VmShape -> Maybe (UUIDId "guest_image") -> Checkout.Fetch -> CodeReview m (Either Text (Maybe (Workspace.Outcome, Maybe Workspace.CacheReport)))
   -- | The configured guest image's build, which a fix run pins before its first check.
   ResolveImage :: CodeReview m (Either Text (UUIDId "guest_image"))
   AdmitRegression :: SessionIdentity m (UUIDId "agent_attempt") -> AdmissionRequest -> (KnowledgeRequest -> m (Either Text AE.Value)) -> (ModelCall -> m ()) -> (ModelUsage -> m ()) -> (AllocationReceipt -> m ()) -> CodeReview m (Either Text AdmissionDecision)
@@ -358,7 +358,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
     case mode of
       BoundedPatch -> launch (SourcePatchTask request) $ callbacks Nothing Nothing $ DraftText validateText
       CheckoutHarness -> launch (SourceTask request) $ callbacks (Just $ unlift . recordAllocation) (Just $ unlift . recordCheck) $ StructuredDraft validateValue
-  PrepareRepository image request -> liftIO case (artifactStore, hostConfig) of
+  PrepareRepository shape image request -> liftIO case (artifactStore, hostConfig) of
     (Just store, Right (Just host))
       | Just configured <- host.workspace -> withSystemTempDirectory "monoscope-prepare-request" \directory -> runExceptT do
           let requestFile = directory </> "request.json"
@@ -372,7 +372,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
             -- A waiting checkout would tie up a job runner and spend its hour before compilation starts.
             Nothing ->
               ExceptT $ sequenceA <$> withTryFileLock admission Exclusive \_ -> runExceptT do
-                prepared <- ExceptT $ join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ access -> runExceptT $ run $ Workspace.Prepare access fetched.directory Workspace.buildSeconds)
+                prepared <- ExceptT $ join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ access -> runExceptT $ run $ Workspace.Prepare shape access fetched.directory Workspace.buildSeconds)
                 maybe (throwE "Workspace preparation returned no checkpoint") (pure . report) prepared
     _ -> pure $ Left "Workspace preparation is not configured on this host"
   ResolveImage -> liftIO case hostConfig of
@@ -1123,7 +1123,7 @@ runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondEx
   FixRepository _ request _ _ _ _ _ _ _ _ check -> case respondFix request of
     Left message -> pure $ Left message
     Right outcome -> localSeqUnliftIO env $ \unlift -> sequenceA <$> traverse (\result -> (>>= matchingReview result) <$> unlift (check result)) outcome
-  PrepareRepository _ _ -> pure $ Right $ Just (Workspace.Cached, Nothing)
+  PrepareRepository{} -> pure $ Right $ Just (Workspace.Cached, Nothing)
   ResolveImage -> pure $ Right $ UUIDId UUID.nil
   AdmitRegression _ request _ _ _ _ -> pure $ respondAdmission request
   ReviewVerifiedFix _ request verified _ _ _ _ -> pure $ respondReview request >>= reviewOutcome request verified

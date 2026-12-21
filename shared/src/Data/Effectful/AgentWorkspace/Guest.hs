@@ -226,7 +226,6 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
           -- Gondolin mounts are root-only, so the agent account reads guest-owned copies.
           traverse_ (run "/" . fromList) [["/bin/mkdir", "-p", "/workspace", "/skills", "/run/monoscope-review-output"], ["/bin/cp", "-R", "/run/monoscope-skills/.", "/skills"], ["/bin/chmod", "-R", "a+rX,go-w", "/skills"]]
           AgentWorkspace.checkoutGuest (run "/") (isJust leased) (revisionText revision)
-          void $ workspace ["/bin/chown", "-hR", "1000:1000", "/workspace"]
           account <- workspace $ toList $ agentCommand ["/usr/bin/id", "-u"]
           unless (T.strip account == "1000") $ failure "Guest image requires the review-agent account and setpriv"
           case setup of
