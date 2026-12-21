@@ -112,7 +112,8 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 |----------|-------------|---------|
 | `OPENAI_API_KEY` | OpenAI API key for AI features | - |
 | `OPENAI_BASE_URL` | Custom OpenAI API endpoint | https://api.openai.com |
-| `TYPESAFE_API_KEY` | TypeSafe decision-model key for typed judgments (merges, signals, issue severity, setup checks, scanner probes); unset skips them (issue enrichment then omits severity, category and complexity) | - |
+| `TYPESAFE_API_KEY` | TypeSafe decision-model key for typed judgments (merges, signals, issue severity, [proof guidance](agent-operations.md#proof-decisions-and-replay), setup checks, repeated investigation queries, scanner probes); unset skips them (issue enrichment then omits severity, category and complexity) | - |
+| `PROOF_DECISION_PERCENT` | Jev proof guidance and repeated investigation queries. Unset disables, 0 scores in shadow, 1–100 enables for that percentage of PR threads or conversations. | - |
 | `TYPESAFE_MODEL` | TypeSafe model or alias | jev-latest |
 | `DECISION_INPUT_MICROUSD_PER_MILLION_TOKENS` | Price billed per million decision input tokens | 0 |
 

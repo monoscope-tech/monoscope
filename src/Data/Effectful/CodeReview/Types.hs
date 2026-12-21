@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofAdvice (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
@@ -226,14 +226,17 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Mayb
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProofScript
 
 
+data ProofAdvice = CombineClaims (NonEmpty Text) [Text] | DiagnoseProof Text [Text] (Maybe (Text, [Text]))
+
+
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
 -- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
-data ProofHooks m = ProofHooks {browserSetup :: Maybe Text, loadRegression :: Text -> m (Maybe ProofScript), firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
+data ProofHooks m = ProofHooks {advise :: ProofAdvice -> m [Text], browserSetup :: Maybe Text, loadRegression :: Text -> m (Maybe ProofScript), firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 
 hoistHooks :: (forall a. m a -> n a) -> ProofHooks m -> ProofHooks n
-hoistHooks to hooks = ProofHooks{browserSetup = hooks.browserSetup, loadRegression = to . hooks.loadRegression, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
+hoistHooks to hooks = ProofHooks{advise = to . hooks.advise, browserSetup = hooks.browserSetup, loadRegression = to . hooks.loadRegression, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
 
 
 data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | Cancelled | CleanupFailed

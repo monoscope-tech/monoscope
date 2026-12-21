@@ -30,6 +30,11 @@ module Pkg.Decisions (
 
   -- * Proof setups
   setupRejection,
+  proofQuestions,
+  proofTimeoutMicros,
+  Pilot (..),
+  pilot,
+  decideWithUsage,
 
   -- * Onboarding, bots, search, discovery
   healthChecks,
@@ -42,12 +47,13 @@ import Data.Aeson qualified as AE
 import Data.Effectful.LLM qualified as ELLM
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.UUID qualified as UUID
 import Effectful (Eff, (:>))
 import Effectful.Log (Log)
 import Effectful.Log qualified as Log
 import Effectful.Time (Time)
 import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (DB)
+import Pkg.DeriveUtils (DB, UUIDId (..))
 import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Relude hiding (ask)
@@ -133,13 +139,18 @@ top = \case
 -- | One request against the project's AI allowance. Output tokens are free. An unset key, or an
 -- answer the judgment cannot read, is an error: never a "no".
 decide :: (DB es, ELLM.LLM :> es, Time :> es) => Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> AE.Value -> Ask a -> Eff es (Either DecisionFailure a)
-decide config pid source facts judgment = (>>= maybeToRight MissingAnswers . readAnswers judgment) <$> answers
+decide config pid source facts judgment = fmap fst <$> decideWithUsage config pid source facts judgment
+
+
+-- The project ledger meters the call. A durable workflow also retains usage with its decision.
+decideWithUsage :: (DB es, ELLM.LLM :> es, Time :> es) => Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> AE.Value -> Ask a -> Eff es (Either DecisionFailure (a, Maybe GenAI.Usage))
+decideWithUsage config pid source facts judgment = answers <&> (>>= \reply -> (,reply.usage) <$> maybeToRight MissingAnswers (readAnswers judgment reply.content))
   where
     questions = questionsOf judgment
     answers
       | T.null config.typesafeApiKey = pure $ Left NotConfigured
-      | null questions = pure $ Right mempty
-      | otherwise = maybe (Left AllowanceSpent) (fmap (.content)) <$> Projects.meteredAI pid config.typesafeModel source estimate priced (first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions))
+      | null questions = pure $ Right $ ELLM.unmetered mempty
+      | otherwise = fromMaybe (Left AllowanceSpent) <$> Projects.meteredAI pid config.typesafeModel source estimate priced (first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions))
     estimate = Projects.estimatedTokens (facts, questions)
     priced reply = Projects.pricedTokens (Config.aiPriceMicrousd config.decisionInputMicrousdPerMillionTokens) 0 (maybe estimate (round . (.input)) reply.usage) (maybe 0 (round . (.output)) reply.usage)
 
@@ -162,6 +173,43 @@ noul instructions yes no = ELLM.Noul instructions (Just $ ELLM.NoulCriteria yes 
 -- | Zero-padded so the keys sort in question order.
 indexed :: Text -> [a] -> [(Text, a)]
 indexed prefix = zip [prefix <> T.justifyRight 4 '0' (show i) | i <- [0 :: Int ..]]
+
+
+data Pilot = Control | Shadow | Active deriving stock (Eq, Show)
+
+
+-- Keep every revision of a PR in the same cohort.
+--
+-- >>> map (\n -> pilot n (UUIDId UUID.nil)) [Nothing, Just 0, Just 100, Just 101]
+-- [Control,Shadow,Active,Control]
+pilot :: Maybe Int -> UUIDId tag -> Pilot
+pilot percent (UUIDId identifier) = case percent of
+  Just 0 -> Shadow
+  Just n | n > 0 && n <= 100 && fromIntegral (lastWord `mod` 100) < n -> Active
+  _ -> Control
+  where
+    (_, _, _, lastWord) = UUID.toWords identifier
+
+
+proofTimeoutMicros :: Int
+proofTimeoutMicros = 750000
+
+
+-- | Independent questions can all abstain, unlike a forced choice between failure causes.
+--
+-- >>> let q = proofQuestions [("a","failed?"),("b","blocked?")]
+-- >>> readAnswers q (Map.fromList [("a", ELLM.AnswerNoul 0.1), ("b", ELLM.AnswerNoul 0.2)])
+-- Just (fromList [("a",0.1),("b",0.2)])
+-- >>> readAnswers q (Map.fromList [("a", ELLM.AnswerNoul 1.1), ("b", ELLM.AnswerNoul 0.2)])
+-- Nothing
+proofQuestions :: [(Text, Text)] -> Ask (Map Text Double)
+proofQuestions =
+  Map.traverseWithKey
+    ( \key instructions -> ask key (ELLM.Noul instructions Nothing) \case
+        ELLM.AnswerNoul p | p >= 0 && p <= 1 -> Just p
+        _ -> Nothing
+    )
+    . Map.fromList
 
 
 data PatternKind = ErrorPatterns | LogTemplates

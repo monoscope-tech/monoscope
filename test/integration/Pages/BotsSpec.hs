@@ -2012,6 +2012,17 @@ spec = around withTestResources do
       let count since = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (AI.defaultAgenticConfig testPid) $ toolCall "count_query" $ ("query", AE.String "body has \"since-window\"") : map (("since",) . AE.String) (maybeToList since))
       traverse count ([Nothing, Just "7D", Just "30D", Just "soon"] :: [Maybe Text])
         >>= (`shouldSatisfy` \case [hour, week, tooLong, bad] -> "matches 0" `T.isInfixOf` hour && "matches 1" `T.isInfixOf` week && "at most 7D" `T.isInfixOf` tooLong && "not a duration" `T.isInfixOf` bad; _ -> False)
+    it "durableQueryHint_reusesResultsWithoutChangingTheToolReceipts" \tr -> do
+      seen <- newIORef []
+      let conv = conversation 90
+          query = fn "run_query" [("query", AE.String "name != null | summarize count()")]
+      mode <- scheduledInvocation tr conv Issues.Autonomous
+      let config = (durable tr conv mode){AI.sourceConfig = Just tr.trATCtx.config{typesafeApiKey = "fixture", proofDecisionPercent = Just 100}}
+      Right response <- runTestBg frozenTime tr $ scripted seen [query, query] "done" $ deciding (pure . answeringAll 0.95) $ chat config "Check the event count"
+      let hint = T.isInfixOf "This query returned the same result"
+      map hint <$> readIORef seen `shouldReturn` [False, True]
+      map (hint . (.resultPreview)) response.toolCalls `shouldBe` [False, False]
+
     it "demoAgentAndBotReads_takeTheDemoSlot" \tr -> do
       none <- newQSem 0
       let starved = tr{trATCtx = tr.trATCtx{Config.demoReadSlots = none}}

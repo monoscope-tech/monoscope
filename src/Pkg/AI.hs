@@ -114,6 +114,7 @@ import Effectful (Eff, IOE, (:>))
 import Effectful.Exception qualified as Exception
 import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
+import Effectful.Timeout qualified as Timeout
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
@@ -1548,11 +1549,18 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     Investigations.ToolsPending step message completed pending -> case pending of
       [] -> do
         let (calls, results) = unzip completed
-        history <- liftIO $ addMessagesToMemory config.limits.maxTokenBuffer step.history (message : zipWith mkToolResultMsg calls results)
+            receipts = zipWith Investigations.mkToolCallInfo calls results
+            alternatives = [name | Just name <- maybe [] (map toolName . V.toList) step.request.tools, name /= "run_query", Just MCP.ReadOnly{} <- [Map.lookup name (agentCatalog config) >>= (.agentPolicy)]]
+        guided <- case break ((== "run_query") . (.name) . fst) (zip receipts results) of
+          (_, []) -> pure results
+          (before, (query, result) : after) -> do
+            hint <- queryHint alternatives step.toolCalls query result
+            pure $ map snd before <> [hint] <> map snd after
+        history <- liftIO $ addMessagesToMemory config.limits.maxTokenBuffer step.history (message : zipWith mkToolResultMsg calls guided)
         let loaded = mapMaybe requestedProjectTool calls
             tools = fromMaybe V.empty step.request.tools
             newTools = foldl' (\defs tool -> if any ((== toolName tool) . toolName) defs then defs else V.snoc defs tool) tools loaded
-        advance $ Investigations.ModelPending step{Investigations.history = history, Investigations.request = step.request{OpenAIV1.tools = Just newTools}, Investigations.iteration = step.iteration + 1, Investigations.toolCalls = step.toolCalls <> zipWith Investigations.mkToolCallInfo calls results}
+        advance $ Investigations.ModelPending step{Investigations.history = history, Investigations.request = step.request{OpenAIV1.tools = Just newTools}, Investigations.iteration = step.iteration + 1, Investigations.toolCalls = step.toolCalls <> receipts}
       tool : remaining
         -- Click and fill are offered only to turns allowed to act; a call this turn was not offered never reaches the tab.
         | browserCall tool
@@ -1606,6 +1614,34 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
     toolName = \case
       OAITool.Tool_Function fn -> Just fn.name
       (OAITool.Tool_Code_Interpreter{}; OAITool.Tool_File_Search{}; OAITool.Tool_Web_Search) -> Nothing
+    -- Only the next model turn sees this hint. The checkpoint retains the original
+    -- tool receipts, and no query text or telemetry leaves the investigation.
+    queryHint :: ProjectToolCtx es => [Text] -> [ToolCallInfo] -> ToolCallInfo -> ToolResult -> Eff es ToolResult
+    queryHint alternatives previous current result
+      | DurableRun context <- config.invocationMode
+      , Just cfg <- config.sourceConfig
+      , not (T.null cfg.typesafeApiKey)
+      , let cohort = Decisions.pilot cfg.proofDecisionPercent context.conversationId
+      , cohort /= Decisions.Control
+      , current.name == "run_query"
+      , Just prior <- find ((== current.name) . (.name)) (reverse previous)
+      , current.args == prior.args
+      , Just raw <- current.rawData
+      , Just raw == prior.rawData = do
+          let facts = AE.object ["identical_query_and_result" AE..= True, "recent_tools" AE..= take 6 (map (.name) $ reverse previous), "same_query_count" AE..= length (filter (\call -> call.name == current.name && call.args == current.args) previous)]
+              source = case context.source of
+                (Issues.ScheduledRun; Issues.TriggeredRun{}) -> Projects.UsageRoutine
+                _ -> Projects.UsageInteractive
+              options = Decisions.indexed "read_" $ take 8 alternatives
+              questions = ("loop", "Does the sequence show repeated identical reads without intervening investigation or a write that warrants checking again?") : [(questionId, "Would this available read help check the query schema or select a different measurement? " <> name) | (questionId, name) <- options]
+          scores <- Timeout.timeout Decisions.proofTimeoutMicros $ Decisions.decideOr "Query loop check unavailable" mempty cfg config.projectId source facts $ Decisions.proofQuestions questions
+          Log.logInfo "Query loop check" $ AE.object ["cohort" AE..= show @Text cohort, "scores" AE..= scores]
+          let ranked = sortOn (negate . fst) [(p, name) | (questionId, name) <- options, Just p <- [scores >>= Map.lookup questionId], Decisions.settle p == Decisions.Yes]
+          pure $ case scores >>= Map.lookup "loop" of
+            Just p | cohort == Decisions.Active, Decisions.settle p == Decisions.Yes -> result{formatted = result.formatted <> "\nThis query returned the same result. Reuse it or try a different filter, time window or hypothesis." <> foldMap ((" Consider " <>) . snd) (listToMaybe ranked)}
+            _ -> result
+      | otherwise = pure result
+
     requestedProjectTool call
       | LLM.toolFunctionName (LLM.toolCallFunction call) == "get_project_tool_schema" = do
           name <- getTextArg "name" $ LLM.toolFunctionArguments $ LLM.toolCallFunction call

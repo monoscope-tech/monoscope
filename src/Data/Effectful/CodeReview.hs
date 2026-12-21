@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofAdvice (..), ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -206,7 +206,7 @@ submissionLimit, fixQueryLimit :: Int
 
 
 -- | @proofs@ is absent in checkpoints written before proof recording existed.
-data SavedGuest = SavedGuest {id :: UUIDId "native_checkpoint", guest :: Guest.Suspended, sha256 :: Text, remaining :: UpTo FixQueryLimit, submissions :: UpTo SubmissionLimit, proofs :: Maybe (UpTo ProofBudget)}
+data SavedGuest = SavedGuest {id :: UUIDId "native_checkpoint", guest :: Guest.Suspended, sha256 :: Text, remaining :: UpTo FixQueryLimit, submissions :: UpTo SubmissionLimit, proofs :: Maybe (UpTo ProofBudget), inconclusive :: Maybe ((Text, Text, Text), Text)}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -504,6 +504,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     retained.persist progress
                     pruneNativeSnapshots retained.directory $ case progress of Waiting saved -> Just saved.id; FixWaiting saved _ -> Just saved.id; Finished{} -> Nothing
               -- A resumed session keeps its proof attempts, so the budget is checked before VMs run.
+              writeIORef lastInconclusive $ (.inconclusive) =<< paused
               writeIORef proofCount $ maybe 0 unrefine $ (.proofs) =<< paused
               for_ retention \retained -> case paused of
                 Nothing -> do
@@ -542,8 +543,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         session <- readIORef guest >>= maybe (fail "Native continuation requires a live guest") pure
                         disk <- session.suspend $ generation </> "guest.qcow2"
                         attempted <- readIORef proofCount
+                        inconclusive <- readIORef lastInconclusive
                         -- Grace calls past a spent budget run it negative; 'upTo' clamps so a saved session still decodes.
-                        let saved = SavedGuest identifier disk (Native.sha256 transcript) (upTo remaining) (upTo submissions) (Just $ upTo attempted)
+                        let saved = SavedGuest identifier disk (Native.sha256 transcript) (upTo remaining) (upTo submissions) (Just $ upTo attempted) inconclusive
                         persist $ case workflowState of
                           Just (FixReady current) -> FixWaiting saved $ SavedFix current.id $ Native.candidateSnapshot <$> current.progress
                           (Nothing; Just AdmissionReady; Just SourceReady) -> Waiting saved
@@ -719,8 +721,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               browser = "proof-browser " `T.isInfixOf` unwords commandWords
                               setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
                               proof = supplied{setup} :: ProofArgs
-                              attempt = (setup, proof.shellCommand, proof.testPath)
-                          repeated <- (== Just attempt) <$> readIORef lastInconclusive
+                              attempt = (toText $ nativeKey setup, toText $ nativeKey proof.shellCommand, toText $ nativeKey proof.testPath)
+                          previous <- readIORef lastInconclusive
                           if
                             | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
                             | isNothing setup
@@ -728,7 +730,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             , op `elem` [".", "source"]
                             , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
                                 pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
-                            | repeated -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
+                            | Just (prior, _) <- previous, prior == attempt -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
                             | otherwise -> do
                                 taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
                                 if taken >= proofBudget
@@ -736,14 +738,14 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   else do
                                     let covered = proof.claim :| fold proof.covers
                                     hooks.progress $ Started covered
-                                    recorded <- recordSides checkout request outbox proof expectedBlob hooks
+                                    recorded <- recordSides checkout request outbox proof expectedBlob hooks previous attempt
                                     writeIORef lastInconclusive $ case recorded of
-                                      Right (AgentError, _) -> Just attempt
+                                      Right (AgentError, _) -> Just (attempt, proof.claim)
                                       _ -> Nothing
                                     -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
                                     when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
                                     snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
-                    recordSides checkout request outbox proof expectedBlob hooks =
+                    recordSides checkout request outbox proof expectedBlob hooks previous (setupHash, commandHash, pathHash) =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
@@ -788,19 +790,34 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
                             key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, testBlob = fst <$> frozen, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
+                            let outputs = map (snd . snd . fst) recorded
+                                signals = [token | token <- ["locator", "fixture", "missing", "seed", "unauthorized", "forbidden", "401", "403", "role", "login", "not found", "connection refused", "econnrefused", "permission denied"], any (T.isInfixOf token . T.toLower) outputs]
+                                retry =
+                                  previous <&> \((oldSetup, oldCommand, oldPath), oldClaim) ->
+                                    (oldClaim, ["setup" | oldSetup /= setupHash] <> ["command" | oldCommand /= commandHash] <> ["test path" | oldPath /= pathHash])
+                            hints <-
+                              lift
+                                $ if
+                                  | fault /= AgentError -> pure []
+                                  | any (T.isInfixOf "ambiguous target" . T.toLower) outputs -> pure ["Read the package manifest and select a qualified package:test:suite target on both revisions."]
+                                  | any (\o -> all (\term -> term `T.isInfixOf` T.toLower o) ["locator", "element is not visible"]) outputs -> pure ["Use the visible label or role instead of clicking a hidden input. If still blocked, record an independent claim."]
+                                  | any emptyTestSelection outputs -> pure ["Check the test selector and file on both revisions before retrying."]
+                                  | null signals && isNothing retry -> pure []
+                                  | otherwise -> hooks.advise $ DiagnoseProof proof.claim signals retry
                             pure
                               ( fault
                               , AE.object
-                                  [ "key" AE..= key
-                                  , "claim" AE..= proof.claim
-                                  , "fault" AE..= fault
-                                  , "sides" AE..= map snd recorded
-                                  , "advice" AE..= contrast
-                                  , "note" AE..= case fault of
-                                      PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
-                                      AgentError -> "The setup or command was wrong on a side, or both sides failed the same way (see status and output), so this recording cannot show the pull request's effect; fix it and record again, or report the claim unverified."
-                                      Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
-                                  ]
+                                  $ ["recoveryHints" AE..= hints | not (null hints)]
+                                  <> [ "key" AE..= key
+                                     , "claim" AE..= proof.claim
+                                     , "fault" AE..= fault
+                                     , "sides" AE..= map snd recorded
+                                     , "advice" AE..= contrast
+                                     , "note" AE..= case fault of
+                                         PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
+                                         AgentError -> "The setup or command was wrong on a side, or both sides failed the same way (see status and output), so this recording cannot show the pull request's effect; fix it and record again, or report the claim unverified."
+                                         Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
+                                     ]
                               )
 
                     receive :: Maybe Checkout.Prepared -> Maybe GuestSession -> Int -> Int -> Maybe (Accepted result) -> IO (Either Text result)
@@ -894,8 +911,11 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               writeMessage response
                               receive supplied guestSession remaining submissions Nothing
                           | invocation.name == Policy.PlanProofs && validTool invocation && remaining > 0 -> do
-                              response <- case (task, callbacks.proofs, AET.parseEither (AE.withObject "Plan" (AE..: "claims")) invocation.arguments) of
-                                (AdvisoryTask{}, Just hooks, Right claims) -> Right (AE.object ["planned" AE..= length claims]) <$ hooks.progress (Planned claims)
+                              response <- case (task, callbacks.proofs, AET.parseEither (AE.withObject "Plan" (\o -> (,) <$> o AE..: "claims" <*> (o AE..:? "scriptKeys" AE..!= []))) invocation.arguments) of
+                                (AdvisoryTask{}, Just hooks, Right (claims, scripts)) -> do
+                                  hooks.progress (Planned claims)
+                                  hints <- hooks.advise (CombineClaims claims scripts)
+                                  pure $ Right $ AE.object $ ("planned" AE..= length claims) : ["suggestions" AE..= hints | not (null hints)]
                                 (_, _, Left _) -> pure $ Left "Tool arguments do not match the host contract"
                                 ((AdvisoryTask{}, Nothing, Right _); (SourceTask{}, _, Right _); (FixTask{}, _, Right _); (AdmissionTask{}, _, Right _); (PeerTask{}, _, Right _)) -> pure $ Left "Proof requires an authorized pull request review"
                                 ((PatchTask{}, _, Right _); (SourcePatchTask{}, _, Right _)) -> pure $ Left "Proof requires an authorized pull request review"
