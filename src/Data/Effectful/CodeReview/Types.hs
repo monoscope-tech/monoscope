@@ -226,7 +226,7 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Mayb
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProofScript
 
 
-data ProofAdvice = CombineClaims (NonEmpty Text) [Text] | DiagnoseProof Text [Text] (Maybe (Text, [Text]))
+data ProofAdvice = CombineClaims (NonEmpty Text) [Text] | DiagnoseProof Text [Text] (Maybe Text)
 
 
 -- | How a review stores each recorded proof (returning its key) and reports progress.
