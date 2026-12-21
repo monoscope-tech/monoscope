@@ -23,12 +23,13 @@ if (mode === '--check') {
   process.stdout.write(JSON.stringify({ tag: 'Check', contents: { id: randomUUID(), attemptId: request.attemptId, checkId: randomUUID(), side: 'base', revision: request.base, imageBuildId: randomUUID(), scriptSha256: 'a'.repeat(64), regression: null, status: 'passed', exitCode: 0, durationMs: 1, cpus: 1, memoryMiB: 1024, logBytes: 0, logSha256: 'b'.repeat(64) } }) + '\n');
   process.stdin.destroy(); lines.close();
 } else {
-  const decision = mode === '--reject' ? { tag: 'ReviewChanges', contents: ['The fix drops retry tokens in the alternate caller.'] } : mode === '--blocked' ? { tag: 'ReviewBlocked', contents: ['The required repository checks are unavailable.'] } : { tag: 'ReviewApproved', contents: 'The retained regression and callers support the exact retry-token fix.' };
+  const decision = mode === '--reject' ? { tag: 'ReviewChanges', contents: ['The fix drops retry tokens in the alternate caller.'] } : mode === '--blocked' ? { tag: 'ReviewBlocked', contents: ['The required repository checks are unavailable.'] } : { tag: 'ReviewApproved', contents: { repair: 'Return the original retry token.', preservedChecks: 'The admitted regression is unchanged.', negativeControl: 'Different inputs must retain distinct tokens.', controlLine: 'assertDifferentToken()' } };
   const result = { result: artifacts.result, decision };
   assert.ok(Object.hasOwn(await rpc('Validate', { ...result, result: { ...artifacts.result, summary: 'different candidate' } }), 'Left'));
-  assert.ok(Object.hasOwn(await rpc('Validate', { ...result, decision: { ...decision, contents: ' ' } }), 'Left'));
-  assert.ok(Object.hasOwn(await rpc('Validate', { ...result, decision: { ...decision, contents: 'x'.repeat(1201) } }), 'Left'));
-  assert.ok(Object.hasOwn(await rpc('Validate', { ...result, decision: { tag: 'Invented', contents: 'invented' } }), 'Left'));
+  const invalid = decision.tag === 'ReviewApproved'
+    ? ['The error is no longer logged.', { ...decision.contents, controlLine: 'inventedCheck()' }, { ...decision.contents, negativeControl: decision.contents.repair }]
+    : [[], [' '], ['x'.repeat(601)]];
+  for (const contents of invalid) assert.ok(Object.hasOwn(await rpc('Validate', { ...result, decision: { ...decision, contents } }), 'Left'));
   if (mode !== '--skip') assert.ok(Object.hasOwn(await rpc('Validate', result), 'Right'));
   if (mode === '--tampered') result.result = { ...artifacts.result, summary: 'changed after acceptance' };
   if (mode === '--post-query') assert.ok(Object.hasOwn(await rpc('Query', { service: 'test-service', query: '| summarize count()' }), 'Left'));

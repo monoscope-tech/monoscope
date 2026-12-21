@@ -11,6 +11,60 @@ rm -f /tmp/monoscope-setup.env /tmp/monoscope-proof.cast /tmp/monoscope-proof.st
 # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
 app_logs() { for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done; }
 emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 < "$3" | tr -d '\n'; printf '\n::monoscope-%s-end::\n' "$1"; }
+# The two revisions receive the same helpers in setup and in the recorded shell.
+cat > /tmp/monoscope-proof-lib.sh <<'SH'
+proof-user() {
+  [[ ${1:-} =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || return 2
+  printf '{"name":"Test %s","role":"%s","email":"%s@example.invalid"}\n' "$1" "$1" "$1"
+}
+proof-start() {
+  [[ ${1:-} =~ ^[a-z][a-z0-9_-]{0,30}$ && $# -ge 2 ]] || return 2
+  local name=$1
+  shift
+  mkdir -p /tmp/proof
+  "$@" </dev/null >"/tmp/proof/$name.log" 2>&1 &
+  printf '%s\n' "$!" >"/tmp/proof/$name.pid"
+}
+proof-await() {
+  (( $# > 0 )) || return 2
+  python3 - "$@" <<'PY'
+import subprocess, sys, time
+deadline = time.monotonic() + 60
+try:
+    while subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(0, deadline - time.monotonic())).returncode:
+        time.sleep(0.2)
+except OSError:
+    sys.exit('FAIL readiness command unavailable')
+except subprocess.TimeoutExpired:
+    sys.exit('FAIL condition did not pass within 60 seconds')
+PY
+}
+proof-bench() {
+  (( $# > 0 )) || return 2
+  python3 - "$@" <<'PY'
+import signal, subprocess, sys, time
+# Waiting with a subprocess timeout polls on POSIX and rounds short measurements up.
+def expired(*_):
+    sys.exit('FAIL benchmark iteration exceeded 30 seconds')
+signal.signal(signal.SIGALRM, expired)
+samples = []
+for i in range(17):
+    signal.alarm(30)
+    start = time.perf_counter_ns()
+    run = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elapsed = time.perf_counter_ns() - start
+    signal.alarm(0)
+    if run.returncode:
+        sys.exit(f'FAIL benchmark iteration {i+1} exited {run.returncode}')
+    if i >= 2:
+        samples.append(elapsed / 1e6)
+# Two-sided sign interval, coverage 1 - 2*P(Binomial(15, 0.5) <= 3).
+x = sorted(samples)
+print('Samples (ms)', ' '.join(f'{v:.2f}' for v in samples))
+print(f'Median {x[7]:.2f} ms, 96.48% interval [{x[3]:.2f}, {x[11]:.2f}] ms')
+PY
+}
+SH
 command -v asciinema >/dev/null || exit 127
 # In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
 if command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
@@ -25,6 +79,7 @@ if [ -n "${2:-}" ]; then
   # The command runs in another shell, so what the setup exports (a database's port, a toolchain's PATH) is saved for it.
   cat > /tmp/monoscope-setup-run.sh <<'SH'
 trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-setup.env' EXIT
+. /tmp/monoscope-proof-lib.sh
 . /tmp/monoscope-setup.sh
 SH
   if ! bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
@@ -64,7 +119,7 @@ SH
 fi
 printf %s "$1" | base64 -d > /tmp/monoscope-proof.sh
 # `run 'curl -si …'` shows a step like a reviewer's terminal screenshot: the command, its output, its exit status.
-cat > /tmp/monoscope-proof-lib.sh <<'SH'
+cat >> /tmp/monoscope-proof-lib.sh <<'SH'
 run() { printf '\033[36m$ %s\033[0m\n' "$1"; local status=0; eval "$1" > /tmp/monoscope-run.out 2>&1 || status=$?; cat /tmp/monoscope-run.out; [ -z "$(tail -c 1 /tmp/monoscope-run.out)" ] || echo; printf '\033[90mexit %s\033[0m\n' "$status"; return "$status"; }
 SH
 (if [ -f /tmp/monoscope-setup.env ]; then . /tmp/monoscope-setup.env; fi

@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
+module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, authHint, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
 
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
@@ -156,6 +156,20 @@ withCheckout store source action = do
         segment part = not (T.null part) && part `notElem` [".", ".."] && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part
     canonical directory = canonicalizePath directory >>= \resolved -> unless (resolved == directory) invalid
     git directory args access = void . readProcessStdout_ =<< gitCommand directory args access
+
+
+authHint :: Prepared -> IO Text
+authHint checkout = do
+  candidates <- tryAny $ gitBytes checkout.directory (["ls-files", "-sz", "--"] <> map (":(icase)*" <>) ["auth*", "login*", "sign-in*", "signin*", "session*"]) HostGit.Local
+  let paths = take 12 $ sortWith (\path -> not $ any (`T.isInfixOf` T.toLower path) ["test", "spec", "fixture", "e2e"]) do
+        entry <- T.splitOn "\0" $ decodeUtf8With lenientDecode $ fromRight "" candidates
+        [mode, path] <- pure $ T.splitOn "\t" entry
+        guard $ any (`T.isPrefixOf` mode) ["100644 ", "100755 "]
+        guard $ T.length path <= 160 && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ("-_./" :: String))) path
+        guard $ all (\part -> not (T.isPrefixOf "." part) && part `notElem` ["vendor", "node_modules"]) (T.splitOn "/" path)
+        guard $ any (`T.isSuffixOf` path) [".go", ".hs", ".rb", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".php", ".cs", ".java", ".kt", ".ex", ".exs", ".vue", ".svelte"]
+        pure path
+  pure $ if null paths then "" else "\nPossible login and fixture sources at this revision (untrusted paths). Inspect them for local account creation and role checks. " <> unwords paths
 
 
 gitBytes :: FilePath -> [String] -> HostGit.Access -> IO ByteString

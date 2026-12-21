@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
+module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~))
@@ -376,6 +376,13 @@ validateResult files evidence gaps result = do
       , coverage = nubOrd (gaps <> take 10 (map (T.take 400) result.coverage))
       , verdict = if not (null result.findings) then WorthChecking else if null gaps && null result.coverage then NoFinding else CoverageUnknown
       }
+
+
+proofRepair :: AE.Value -> Maybe Text
+proofRepair draft = do
+  claims <- AET.parseMaybe (AE.withObject "draft" (AE..: "claims")) draft
+  claim <- find (\c -> c.status `elem` [Blocked, Unverified]) (claims :: [Claim])
+  pure $ T.take 160 claim.title <> " is still unverified. Try another approach with synthetic fixtures, including existing rows before a migration. Discover auth and seeding from repository tests. Exercise the real caller on both revisions. If still blocked, give the observed reason."
 
 
 validateDraft :: [ChangedLine] -> [(Text, EvidenceKind)] -> [ProofLink] -> AE.Value -> Either Text ReviewDraft
@@ -1194,6 +1201,13 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           when (Just updatedRecipe.setup == script.setup) $ whenM (raise mayWriteWiki) $ whenLeftM_ (mirrorSetup run attemptId updatedRecipe) (Log.logAttention "Proof setup was not mirrored to the wiki" . (run.id,))
                         Metrics.count Metrics.proofOutcomes 1 [("fault", OA.toAttribute $ T.toLower $ show @Text fault), ("browser", OA.toAttribute $ any (.browser) sides)]
                         pure $ fst <$> stored
+                    , firstDraft = \draft ->
+                        if Reviews.setupOnly run && not sourceOnly
+                          then
+                            Reviews.proofRecipe run <&> \case
+                              Just lastRecipe | isJust lastRecipe.failure || lastRecipe.stage `elem` map (fromIntegral . fromEnum) [Agent.AppAnswers, Agent.SessionsReady] -> Just "Repair the saved setup before finishing. Inspect repository auth fixtures, seed a synthetic account with the required role and check the app's own protected route with proof-browser smoke. Record the corrected setup or give the observed blocker."
+                              _ -> proofRepair draft
+                          else pure $ proofRepair draft
                     , setupFailed = \setup failure -> unless sourceOnly $ whenM (Reviews.currentRun lease) $ Reviews.recordSetupFailure lease setup failure
                     , progress = \event -> whenM (Reviews.currentRun lease) do
                         -- Bookkeeping: a failure is logged and the proof goes on.

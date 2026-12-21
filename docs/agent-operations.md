@@ -31,6 +31,9 @@ A fix follows these steps:
 
 `VerifiedFix`, `ReviewedFix` and `ExplainedFix` are opaque proofs.
 Admission requires a nonblank bounded rationale.
+The host checks both the proposed edit and the canonical staged diff for disabled tests, removed assertions, lost error reports and swallowed errors.
+The independent reviewer explains the repair and the preserved checks, then cites a control in the exact retained regression.
+The host checks the citation against added code. The reviewer judges whether the control exercises the right case.
 Host verification checks paths, sizes, digests and artifact identities.
 A model's claim that a command succeeded does not establish success.
 Wiki writes and publication use shared operation records and current application authority.
@@ -121,6 +124,15 @@ Every queued review also queues `PrepareReviewWorkspace` in `background_jobs_lon
 - **Guest data.** The public disk comes from a fresh image with public packages only. Guest mounts merge those files and the Cabal seed with private writes. Keep credentials and real data out of builds and fixture scripts. Use [PostgreSQL templates](../impact-review-worker/proof-kit/README.md#proof-service) for migrations and synthetic data.
 - **Monitoring.** Check the Sandbox cache and Sandbox restore events for hit source, promotion, allocated bytes, restore time and bytes copied. Preparations with a cache drive log separate restore, script and checkpoint times in milliseconds. Maintenance reports host utilization as `diskUsedPercent`. PostgreSQL starts emit template hits and readiness time on stderr.
 - **Locking:** a build no longer holds the project lock while compiling. Only publication is locked, and a build that loses the race is discarded.
+
+## Proof helpers
+
+Both revisions receive the same Bash functions during setup and recording. Start dependencies in setup and verify an observable result in the recording.
+
+- Feed `proof-user editor` into a repository fixture or local registration flow. It emits a name, role and synthetic email address. It grants no permissions.
+- Launch a service or queue consumer with `proof-start jobs ./worker`. Output and the PID stay in `/tmp/proof/jobs.log` and `/tmp/proof/jobs.pid` in that VM.
+- Use `proof-await test -s result.json` for a read-only readiness or completion condition, then assert the result. A condition has 60 seconds to succeed.
+- For equivalent outputs, run `proof-bench ./benchmark` on a repeatable workload. Two warm-ups precede 15 elapsed times in milliseconds, including process startup. A failure or a 30-second timeout invalidates the run. The fourth and twelfth ordered samples give a nominal 96.48% interval for the median under independent sampling. Keep overlapping or unstable results inconclusive.
 
 ## Proof recipes
 

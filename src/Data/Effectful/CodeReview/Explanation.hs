@@ -64,7 +64,7 @@ data Scene = Scene {name :: Text, title :: Text, heading :: Text, detail :: Text
 
 renderExplanation :: ArtifactStore -> ArtifactRequest -> IO (Either Text Explanation)
 renderExplanation store request = withinBudget $ do
-  either (const invalid) pure =<< verifyArtifacts store request
+  void $ either (const invalid) pure =<< verifyArtifacts store request
   root <- canonicalizePath store.usageDir
   let result = request.result
       checks = root </> "fixes" </> toString result.runId.toText </> "checks"
