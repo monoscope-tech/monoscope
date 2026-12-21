@@ -14,6 +14,7 @@ module Models.Telemetry.Telemetry (
   HttpComparison (..),
   httpComparisons,
   selectPerfCandidates,
+  improvementOpportunities,
   spanAndRootNames,
   selectClickSpans,
   selectNamedRecords,
@@ -936,13 +937,79 @@ selectPerfCandidates pid from to =
     dbSpans =
       [HI.sql| FROM (SELECT context___trace_id, parent_id, attributes___db___query___summary, attributes___db___query___text, timestamp, resource___service___name, attributes___db___system___name,
                             CASE WHEN own_ns > 0 THEN own_ns ELSE 0 END AS exec_ns
-                     FROM (SELECT *, duration - COALESCE((attributes->'db'->'client'->'connection'->>'wait_time')::float * 1e9, 0)::bigint AS own_ns
+                     FROM (SELECT *, ^{queryExecutionNs} AS own_ns
                            FROM otel_logs_and_spans
                            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND attributes___db___query___text IS NOT NULL AND context___trace_id IS NOT NULL) own) spans
                WHERE TRUE |]
-    -- Literals out, so `WHERE id = 1` and `WHERE id = 2` group as one query. Both engines
-    -- (Postgres, DataFusion) accept this regexp_replace form.
-    normalizedQuery = [HI.sql|regexp_replace(regexp_replace(COALESCE(attributes___db___query___summary, attributes___db___query___text), '''[^'']*''', '?', 'g'), '[0-9]+', '?', 'g')|]
+
+
+-- Literals out, so `WHERE id = 1` and `WHERE id = 2` group as one query. Both engines
+-- (Postgres, DataFusion) accept this regexp_replace form.
+normalizedQuery :: HI.Sql
+normalizedQuery = [HI.sql|regexp_replace(regexp_replace(COALESCE(attributes___db___query___summary, attributes___db___query___text), '''[^'']*''', '?', 'g'), '[0-9]+', '?', 'g')|]
+
+
+queryExecutionNs :: HI.Sql
+queryExecutionNs = [HI.sql|duration - COALESCE((attributes->'db'->'client'->'connection'->>'wait_time')::float * 1e9, 0)::bigint|]
+
+
+-- | Repeated work is a lead. Its summed span time can overlap, so it is
+-- unsuitable for estimating CPU costs or predicting latency savings.
+data Opportunity = Opportunity
+  { signal :: Text
+  , service :: Text
+  , operationKey :: Text
+  , route :: Maybe Text
+  , traces :: Int64
+  , users :: Maybe Int64
+  , maxCalls :: Int64
+  , p95Ms :: Double
+  , totalMs :: Double
+  , exampleTrace :: Maybe Text
+  }
+  deriving stock (Generic)
+  deriving anyclass (AE.ToJSON, HI.DecodeRow)
+
+
+-- Group by normalized operations, but send only route templates and opaque
+-- keys to the routine. It can inspect an example inside the project's tools.
+improvementOpportunities :: DB es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Opportunity]
+improvementOpportunities pid from to =
+  Hasql.interp
+    [HI.sql|WITH spans AS (
+       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, nullif(attributes___user___id,'') AS uid,
+         CASE WHEN attributes___db___query___text <> '' THEN 'db'
+              WHEN kind = 'server' AND attributes___http___route <> '' THEN 'route'
+              WHEN kind = 'client' AND attributes___http___request___resend_count >= 2 AND (attributes___http___response___status_code >= 500 OR attributes___http___response___status_code = 429
+                    OR (attributes___http___response___status_code IS NULL AND status_code = 'ERROR')) THEN 'retry'
+              WHEN kind = 'internal' AND parent_id <> '' AND name <> '' THEN 'work' END AS source,
+         CASE WHEN attributes___db___query___text <> '' THEN ^{normalizedQuery}
+              WHEN kind = 'server' THEN concat(coalesce(attributes___http___request___method, ''), ' ', attributes___http___route)
+              ELSE name END AS operation,
+         CASE WHEN attributes___db___query___text <> '' THEN ^{queryExecutionNs} ELSE duration END AS ns,
+         attributes___http___request___resend_count AS resend
+       FROM otel_logs_and_spans
+       WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND duration > 0
+         AND resource___service___name <> '' AND context___trace_id <> ''
+     ), observations AS (
+       SELECT service, tid, max(uid) AS uid, operation,
+         CASE WHEN source='db' AND parent_id <> '' AND count(*) >= 5 AND sum(ns) >= 50000000 THEN 'n_plus_one'
+              WHEN source='db' AND max(ns) >= 1000000000 THEN 'slow_query'
+              WHEN source='route' THEN 'slow_endpoint'
+              WHEN source='retry' THEN 'excessive_retries'
+              WHEN source='work' AND count(*) >= 5 AND sum(ns) >= 50000000 THEN 'repeated_work' END AS signal,
+         CASE WHEN source='retry' THEN max(resend)+1 ELSE count(*) END AS calls,
+         sum(ns) / 1e6 AS ms
+       FROM spans WHERE source IS NOT NULL AND operation <> '' AND ns > 0
+       GROUP BY service, tid, parent_id, operation, source
+     ) SELECT signal, CASE WHEN regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$') THEN service ELSE md5(service) END,
+              md5(operation), CASE WHEN signal='slow_endpoint' AND regexp_like(operation,'^[A-Z]+ /[a-zA-Z0-9/._:{}*-]{0,160}$') THEN operation END,
+              count(DISTINCT tid)::bigint, nullif(count(DISTINCT uid),0)::bigint, max(calls)::bigint,
+              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision, CASE WHEN regexp_like(max(tid),'^[a-f0-9]{32}$') THEN max(tid) END
+       FROM observations WHERE signal IS NOT NULL GROUP BY signal, service, operation
+       HAVING count(DISTINCT tid) >= 3 AND (signal <> 'slow_endpoint' OR
+          (count(DISTINCT tid) FILTER (WHERE ms >= 500) >= 3 AND approx_percentile_cont(ms,0.95) >= 500))
+       ORDER BY sum(ms) DESC LIMIT 12|]
 
 
 -- | Name of a span in a trace, and the trace's root span name, near @at@.

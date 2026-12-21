@@ -94,6 +94,7 @@ module Models.Projects.ImpactReviews (
   recordSetupFailure,
   PriorReview (..),
   priorReview,
+  unverifiedClaims,
   carriedKey,
   proofSides,
   proofFile,
@@ -1214,6 +1215,24 @@ data PriorReview = PriorReview {revision :: Text, base :: Maybe Text, claims :: 
 -- ["proof-1@abcdef01","proof-2@1234abcd"]
 carriedKey :: Text -> Text -> Text
 carriedKey revision key = if "@" `T.isInfixOf` key then key else key <> "@" <> T.take 8 revision
+
+
+-- A retry clears the published result. A later review that omitted a claim
+-- does not resolve it, so use the latest verdict per title on this exact run.
+unverifiedClaims :: DB es => ReviewRun -> Eff es [Text]
+unverifiedClaims run =
+  map HI.getOneColumn
+    <$> Hasql.interp
+      [HI.sql|WITH latest AS (
+        SELECT DISTINCT ON (claim->>'title') claim->>'title' AS title, claim->>'status' AS status, r.started_at
+        FROM apis.ai_routine_runs r
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.findings->'claims') = 'array' THEN r.findings->'claims' ELSE '[]' END) claim
+        WHERE r.project_id = #{run.projectId} AND r.source = #{Issues.TriggeredRun $ Issues.PullRequestReview run.id}
+          AND r.status IN (#{Issues.RunSucceeded}, #{Issues.RunNoFindings}) AND claim->>'status' <> 'skipped'
+        ORDER BY claim->>'title', r.started_at DESC, r.id DESC
+      )
+      SELECT title FROM latest WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120
+      ORDER BY started_at DESC, title LIMIT 12|]
 
 
 priorReview :: DB es => ReviewRun -> Eff es (Maybe PriorReview)

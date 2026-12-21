@@ -830,7 +830,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                ]
         request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Fix dropped retry tokens and retain a regression.", provider = "fix-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
         fixRequest = Agent.FixRequest request (uid 3) imageId
-        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext Nothing (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [])
+        continuation = Agent.Retained (uid 200) $ pure $ Agent.FixContext request.attemptId request.prompt $ Agent.ReviewContext Nothing (Agent.ReviewInput baseRevision baseRevision request.provider "fixture" [] [] [] frozenTime frozenTime request.prompt) (Agent.ReviewMemory mempty [] Nothing)
     plan <- newIORef steps
     replies <- newIORef ([] :: [AE.Value])
     phases <- newIORef ([] :: [Agent.PhaseReceipt])
@@ -3521,6 +3521,41 @@ spec = around withTestResources $ describe "Production impact reviews" do
       `shouldBe` map Just ["fixture-delivery", "pull_request", "opened", "impact-org/checkout", "RunQueued"]
 
   -- Blacksmith's "still holds on the new head": a push re-proves the last review's claims with its scripts.
+  it "unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" \tr -> do
+    setup tr
+    cfg <- githubApp tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing), review.id)
+    seen <- newIORef ([] :: [(Bool, Bool, Bool)])
+    let title = "Existing preferences survive"
+        draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status "Checked the migration" keys] :: [Impact.Claim])]
+        partial = draft title Impact.Unverified []
+        matched key = draft title Impact.Matches [key]
+        base = T.replicate 40 "d"
+        media side sha = Proof.ProofMedia{side, revision = sha, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
+        verify retry = interpose @Agent.CodeReview \env -> \case
+          Agent.ReviewRepository _ request _ _ _ _ _ _ hooks check -> localSeqUnliftIO env \unlift -> do
+            unless retry $ void $ unlift $ hooks.firstDraft partial
+            dropped <- unlift $ check $ draft "Column exists" Impact.Unverified []
+            let record claim covers = do
+                  Right key <- unlift $ hooks.save (Agent.ProofScript claim "node proof.mjs" Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
+                  unlift $ hooks.progress $ Agent.Recorded (claim :| covers) key
+                  pure key
+            when retry $ void $ record "Column exists" []
+            unrelated <- unlift $ check $ matched "proof-1"
+            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, isLeft dropped, isLeft unrelated)])
+            answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
+            (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
+          operation -> pure $ refuse operation
+        run retry = void $ runTestBgRecordingHTTP (addUTCTime (if retry then 60 else 0) frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
+    run False
+    runQueryEffect tr $ Reviews.retryRun testPid review.id
+    run True
+    readIORef seen `shouldReturn` [(False, True, True), (True, True, True)]
+    runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` []
+    dbOne tr "SELECT result #>> '{claims,0,status}' FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` ("matches" :: Text)
+
   it "pushedReview_reprovesThePriorClaimsWithTheirPassingScripts" \tr -> do
     setup tr
     appConfig <- githubApp tr
@@ -4561,7 +4596,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             invoke root configured =
               native
                 $ Agent.reviewRepository
-                  (Agent.Retained root $ pure $ Agent.ReviewContext (Just []) Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty []))
+                  (Agent.Retained root $ pure $ Agent.ReviewContext (Just []) Agent.ReviewInput{base = commitRevision, head = commitRevision, provider = configured.provider, model = "fixture", files = [], evidence = [], coverage = [], windowStart = frozenTime, windowEnd = frozenTime, prompt = configured.prompt} (Agent.ReviewMemory mempty [] Nothing))
                   configured
                   (const $ pure $ Left "Unexpected telemetry")
                   ( \_ -> liftIO do

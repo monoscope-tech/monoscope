@@ -68,7 +68,7 @@ data ReviewInput = ReviewInput {base :: Revision, head :: Revision, provider :: 
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data ReviewMemory = ReviewMemory {evidence :: Map TelemetryQuery Evidence, notes :: [KnowledgeNote]}
+data ReviewMemory = ReviewMemory {evidence :: Map TelemetryQuery Evidence, notes :: [KnowledgeNote], retryProofs :: Maybe (Map Text [Text])}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
