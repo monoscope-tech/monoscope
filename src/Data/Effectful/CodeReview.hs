@@ -718,13 +718,19 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         Left err -> pure $ Left err
                         Right (supplied, expectedBlob) -> do
                           let commandWords = words supplied.shellCommand
-                              browser = "proof-browser " `T.isInfixOf` unwords commandWords
+                              normalized = unwords commandWords
+                              browser = "proof-browser " `T.isInfixOf` normalized
                               setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
                               proof = supplied{setup} :: ProofArgs
                               attempt = (toText $ nativeKey setup, toText $ nativeKey proof.shellCommand, toText $ nativeKey proof.testPath)
                           previous <- readIORef lastInconclusive
                           if
                             | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
+                            | isNothing setup
+                            , isJust proof.testPath
+                            , "$(cabal list-bin " `T.isInfixOf` normalized
+                            , not $ any (`T.isInfixOf` normalized) ["cabal build", "cabal test", "cabal run", "make "] ->
+                                pure $ Left "Each recording starts in a fresh VM. cabal list-bin only locates a binary. Please provide setup that runs cabal build for the test target on both revisions after the PR test is applied."
                             | isNothing setup
                             , op : file : _ <- commandWords
                             , op `elem` [".", "source"]
