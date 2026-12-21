@@ -4370,7 +4370,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
         comment = preview result
     comment `shouldContainAll` ["**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 unverified", "Charges a live card · *Blocked*", "Retries on a 500 from the provider · *Skipped*", "Shows the retry count in the receipt · *Unverified*", "outside the review window"]
     for_ @[] ["Production counts", "120.3K events", "[!WARNING]", "1,164,948"] \noise -> comment `shouldNotSatisfy` T.isInfixOf noise
-    let currentCounts = observation{Impact.dataset = V.fromList [V.fromList [AE.Number t, AE.Number r, AE.Number c] | (t, r, c) <- [(1735689600, 3, 1000), (1735776000, 1, 1000)]]}
+    -- The review query includes both endpoints, even when the last bucket starts exactly at windowEnd.
+    let currentCounts = observation{Impact.dataset = V.fromList [V.fromList [AE.Number t, AE.Number r, AE.Number c] | (t, r, c) <- [(1735689600, 3, 1000), (1736294400, 1, 1000)]]}
         withCounts o = preview result{Impact.evidence = [(query "1"){Impact.queryResult = Just o}, (query "2"){Impact.queryResult = Just o}]}
     T.count "4 of 2,000" (withCounts currentCounts) `shouldBe` 1
     for_ @[] [currentCounts{Impact.limitReached = True}, currentCounts{Impact.fieldsTruncated = True}, Impact.QueryObservation Impact.Sampled currentCounts.headers currentCounts.dataset False False] \partial -> withCounts partial `shouldNotSatisfy` T.isInfixOf "4 of 2,000"

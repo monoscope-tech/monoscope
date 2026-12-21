@@ -1159,7 +1159,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       (Nothing; Just Issues.Autonomous; Just Issues.ReviewSelected{}) -> ""
               findings = if maybe True ((== NoFinding) . (.verdict)) result then Issues.ResultNoFindings else Issues.ResultSucceeded
               -- Cited evidence first; the run page draws these widgets live over the review window.
-              widgets = [w | r <- toList result, (e, o) <- citedQueries r, not (outsideWindow r o || o.limitReached || o.fieldsTruncated), showTrend e o, Just w <- [evidenceWidget r.windowStart r.windowEnd e]]
+              widgets = [w | r <- toList result, (e, o) <- citedQueries r, not (outsideWindow r o), showTrend e o, Just w <- [evidenceWidget r.windowStart r.windowEnd e]]
           pure $ Issues.CompletedResult findings Issues.PublishAnswer $ (Issues.reportAnswer body completed.result){Issues.widgets = viaNonEmpty AE.toJSON (take 4 widgets)}
       conclude completed (Just context) \policy -> case stored of
         Right (Just result) -> case validateClaims (fold result.proofs) result.noProofNeeded (fold result.claims) of
@@ -1859,11 +1859,15 @@ proofLink ctx run proof =
 data Audience = GitHubComment {includeEvidence :: Bool, runUrl :: Text, rate :: Maybe (Reviews.Rating -> Text)} | MonoscopeView
 
 
+aggregateLimit :: Int
+aggregateLimit = 400
+
+
 -- Stored queries include the host row cap. A smaller user limit can bias a ratio.
 impactAggregates :: Evidence -> QueryObservation -> [KQL.AggFunction]
 impactAggregates item o = case item.query >>= rightToMaybe . KQL.parseQueryToAST of
   Just sections
-    | KQL.SummarizeCommand xs by : before <- dropWhile (== KQL.TakeCommand 400) (reverse sections)
+    | KQL.SummarizeCommand xs by : before <- dropWhile (== KQL.TakeCommand aggregateLimit) (reverse sections)
     , all (\case (KQL.Search{}; KQL.Source{}; KQL.WhereClause{}) -> True; _ -> False) before
     , supported by ->
         xs
@@ -1888,15 +1892,15 @@ outsideWindow :: ReviewResult -> QueryObservation -> Bool
 outsideWindow r o = V.headM o.headers == Just "timestamp" && any invalid o.dataset
   where
     invalid row = case row V.!? 0 of
-      Just (AE.Number n) -> let t = posixSecondsToUTCTime (realToFrac (if n < 1e11 then n else n / 1000)) in t < r.windowStart || t >= r.windowEnd
+      Just (AE.Number n) -> let t = posixSecondsToUTCTime (realToFrac (if n < 1e11 then n else n / 1000)) in t < r.windowStart || t > r.windowEnd
       _ -> True
 
 
 citedQueries :: ReviewResult -> [(Evidence, QueryObservation)]
-citedQueries r = sortOn rank [(e, o) | e <- r.evidence, any (elem e.key . (.evidenceKeys)) r.findings, score e /= Just Decisions.No, Just o <- [e.queryResult]]
+citedQueries r = sortOn rank [(e, o) | e <- r.evidence, any (elem e.key . (.evidenceKeys)) r.findings, score e /= Just Decisions.No, Just o <- [e.queryResult], not (o.limitReached || o.fieldsTruncated)]
   where
     score e = Decisions.settle <$> Map.lookup ("impact_" <> e.key) (fold r.presentation)
-    rank (e, o) = (outsideWindow r o || o.limitReached || o.fieldsTruncated, score e /= Just Decisions.Yes)
+    rank (e, o) = (outsideWindow r o, score e /= Just Decisions.Yes)
 
 
 reviewPresentation :: (Text -> AE.Value -> [(Text, Text)] -> ReviewCtx (Map Text Double)) -> ReviewResult -> ReviewCtx (Map Text Double)
@@ -1911,7 +1915,7 @@ reviewPresentation judge result = case sortedClaims result of
       <> [("overstatement", "Does the headline claim a broader success than the recorded observation establishes? Require explicit conflicting scope.") | lead.status == Matches]
       <> [(shotKey key name, "Does this screenshot label directly demonstrate the following claim's outcome rather than setup or navigation? " <> T.take 120 claim.title <> " / " <> T.take 100 name) | (key, name) <- take 24 shots, Just claim <- [find (elem key . (.proofKeys)) (fold result.claims)]]
   where
-    relevance = [("impact_" <> e.key, "Do these columns measure the specific risk or affected path? Reject generic volume. Columns: " <> T.take 160 (T.intercalate ", " $ V.toList o.headers) <> ". Findings: " <> T.take 300 (T.intercalate " " [f.mechanism | f <- result.findings, e.key `elem` f.evidenceKeys])) | (e, o) <- citedQueries result, not (outsideWindow result o || o.limitReached || o.fieldsTruncated)]
+    relevance = [("impact_" <> e.key, "Do these columns measure the specific risk or affected path? Reject generic volume. Columns: " <> T.take 160 (T.intercalate ", " $ V.toList o.headers) <> ". Findings: " <> T.take 300 (T.intercalate " " [f.mechanism | f <- result.findings, e.key `elem` f.evidenceKeys])) | (e, o) <- citedQueries result, not (outsideWindow result o)]
 
 
 shotKey :: Text -> Text -> Text
@@ -1954,8 +1958,7 @@ renderReview host run audience result =
         <> (if github then checks else if null result.findings then [] else ("#### Worth checking in production (" <> show (length result.findings) <> ")") : map findingText result.findings)
     summary value
       | github, lead : _ <- claims, value == lead.summary = []
-      | github, not (null result.findings) = details "Review summary" [plain value]
-      | lowRiskPass, preferred "redundant", null result.findings = details "Review summary" [plain value]
+      | github && not (null result.findings) || lowRiskPass && preferred "redundant" = details "Review summary" [plain value]
       | otherwise = [plain value]
     checks = case warnings <> actions of
       [] -> []
@@ -1995,7 +1998,6 @@ renderReview host run audience result =
     production = take 1 $ mapMaybe signal (citedQueries result) <> ["**Exposure unknown** · No usable measurement for this change." | not (null result.findings), null result.coverage]
     signal (item, o)
       | outsideWindow result o = Just "Production impact unknown · The query returned data outside the review window."
-      | o.limitReached || o.fieldsTruncated = Nothing
       | Sampled <- o.kind = case (names, rows) of
           (["trace_id", "duration"], [[AE.String tid, AE.Number ns]]) | T.length tid == 32, T.all isHexDigit tid, ns > 0 -> Just $ "**One sampled span** · " <> getDurationNSMS (round ns) <> link
           _ -> Nothing
@@ -2003,13 +2005,12 @@ renderReview host run audience result =
       | showTrend item o, Just url <- item.chartUrl = Just $ "![" <> plain (evidenceTitle item o) <> "](" <> url <> ")"
       | [KQL.CountIf _ (Just a), KQL.Count (Subject "*" _ _) (Just b)] <- aggs
       , labels == [a, b]
-      , all validPair values
+      , Just (affected, total) <- foldlM addCounts (0 :: Integer, 0 :: Integer) values
       , total > 0 =
           Just $ "**" <> fmtInt affected <> " of " <> fmtInt total <> " " <> plain b <> "** · " <> plain a <> link
       | [row] <- values
       , length labels > 1
       , length labels == length aggs
-      , all conditional aggs
       , labels == [name | KQL.CountIf _ (Just name) <- aggs]
       , let groups = [(round n :: Integer, name) | (name, AE.Number n) <- zip labels row, whole n]
       , length groups == length labels
@@ -2024,14 +2025,10 @@ renderReview host run audience result =
       where
         names = V.toList o.headers
         rows = map V.toList (V.toList o.dataset)
-        timed = take 1 names == ["timestamp"]
-        labels = drop (fromEnum timed) names
-        values = map (drop $ fromEnum timed) rows
-        conditional = \case KQL.CountIf{} -> True; _ -> False
+        (labels, values) = case names of "timestamp" : rest -> (rest, map (drop 1) rows); _ -> (names, rows)
         aggs = impactAggregates item o
         whole n = n >= 0 && n <= 1e15 && fromInteger (round n) == n
-        validPair = \case [AE.Number a, AE.Number b] -> whole a && whole b && a <= b; _ -> False
-        (affected, total) = foldl' (\(a, b) -> \case [AE.Number x, AE.Number y] -> (a + round x, b + round y); _ -> (a, b)) (0 :: Integer, 0 :: Integer) values
+        addCounts (a, b) = \case [AE.Number x, AE.Number y] | whole x && whole y && x <= y -> Just (a + round x, b + round y); _ -> Nothing
         link = " · [" <> maybe "Review query" plain item.service <> "](" <> fold runUrl <> ")"
     (github, shown, runUrl, rate) = case audience of GitHubComment{includeEvidence, runUrl = url, rate = link} -> (True, includeEvidence, Just url, link); MonoscopeView -> (False, True, Nothing, Nothing)
     label = \case
@@ -2248,7 +2245,7 @@ requestEvidence pid currentServices windowStart windowEnd request = do
         Left err -> pure $ Left err
         Right (ReviewQuery sections) -> do
           let aggregated = any (\case (KQL.SummarizeCommand{}; KQL.Analyze{}) -> True; (KQL.Search{}; KQL.WhereClause{}; KQL.ExtendCommand{}; KQL.ProjectCommand{}; KQL.SortCommand{}; KQL.TakeCommand{}; KQL.Source{}; KQL.HavingClause{}) -> False) sections
-              rowLimit = if aggregated then 400 else 20
+              rowLimit = if aggregated then aggregateLimit else 20
               queryAST = map groupFilter $ KQL.transformAST (KQL.Search (And (Cmp Eq (Subject "resource.service.name" "resource" [FieldKey "service", FieldKey "name"]) (Str request.service)) (evidenceWindow windowStart windowEnd)) : sections <> [KQL.TakeCommand $ foldr min rowLimit [n | KQL.TakeCommand n <- sections]])
               query = toQText queryAST
           ctx <- ask @AuthContext
