@@ -127,6 +127,15 @@ Every queued review also queues `PrepareReviewWorkspace` in `background_jobs_lon
 - **Monitoring.** Check the Sandbox cache and Sandbox restore events for hit source, promotion, allocated bytes, restore time and bytes copied. Preparations with a cache drive log separate restore, script and checkpoint times in milliseconds. Maintenance reports host utilization as `diskUsedPercent`. PostgreSQL starts emit template hits and readiness time on stderr.
 - **Locking:** a build no longer holds the project lock while compiling. Only publication is locked, and a build that loses the race is discarded.
 
+## GitHub proof checks
+
+Grant the GitHub App [write access to checks](https://docs.github.com/en/rest/checks/runs#create-a-check-run). In the repository's review settings, choose **GitHub proof check**. It starts off. Only reviews allowed to publish without approval can start a check.
+
+- **Fail on contradicted claims** reports inconclusive claims as neutral.
+- **Require every claim to be proven** requests recordings and fails on missing, inconclusive or contradictory evidence. Automatic reviews of just docs or tests conclude neutral.
+
+To enforce the result, require **Monoscope Proof** from the app in the [branch rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches). GitHub accepts neutral results. If reviews run only on request, a reviewer must request one before a required check appears. Remove the requirement before disabling the check.
+
 ## Proof helpers
 
 Both revisions receive the same Bash functions during setup and recording. Start dependencies in setup and verify an observable result in the recording.
