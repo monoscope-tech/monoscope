@@ -838,7 +838,7 @@ prepareWorkspace kind image job repository fetch = do
   result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository image >>= either throwError pure
   let outcome = fmap fst <$> result
   for_ (join (rightToMaybe result) >>= snd) \cache ->
-    Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes])
+    Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes, "sandbox.prepare.restore_ms" AE..= cache.restoreMs, "sandbox.prepare.script_ms" AE..= cache.scriptMs, "sandbox.prepare.checkpoint_ms" AE..= cache.checkpointMs])
   ended <- liftIO getMonotonicTime
   Metrics.recordMs Metrics.workspacePrepareHist ((ended - started) * 1000)
     . one

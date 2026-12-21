@@ -366,6 +366,12 @@ sandboxSessions = do
   either fail pure $ AE.eitherDecode output
 
 
+withVariable :: String -> String -> IO a -> IO a
+withVariable key value action = do
+  previous <- lookupEnv key
+  bracket_ (Environment.setEnv key value) (maybe (Environment.unsetEnv key) (Environment.setEnv key) previous) action
+
+
 -- | The self-hosted guest image; these SDK cases need it and a hypervisor.
 guestImage :: IO FilePath
 guestImage = do
@@ -2003,6 +2009,34 @@ spec = around withTestResources $ describe "Production impact reviews" do
     traverse (doesDirectoryExist . fst) stale `shouldReturn` [False, False, False, False]
     traverse doesDirectoryExist live `shouldReturn` [True, True, True, True]
     readFileBS unknown `shouldReturn` "Retain this unknown file."
+    -- 20 Dec: six guest imports left too little room for a just-finished build while older workspaces were leased.
+    let object n = objects </> UUID.toString (UUID.fromWords n 1 1 1)
+        retired = object 1
+        fresh = object 2
+        guest = directory </> "guest"
+        sticky = project </> "sticky" </> replicate 64 'd' <> ".ext4"
+    for_ [retired, fresh] \imageDir -> do
+      createDirectoryIfMissing True imageDir
+      writeFileBS (imageDir </> "rootfs.ext4") (BS.replicate 1048576 1)
+    createDirectoryIfMissing True $ takeDirectory sticky
+    writeFileBS sticky "build cache"
+    mapM_ (age 2) [retired </> "rootfs.ext4", retired]
+    for_ [(guest, object 3), (guest <> ".prev", object 4)] \(path, pinned) -> do
+      createDirectoryIfMissing True path
+      writeFileLBS (path </> "manifest.json") $ AE.encode $ AE.object ["buildId" AE..= takeFileName pinned]
+      createDirectoryIfMissing True pinned
+      age 4 pinned
+    let maintain = withVariable "IMPACT_REVIEW_GUEST_IMAGE" guest $ runEff $ Workspace.runWorkspaceReal $ Workspace.maintainWorkspaces config
+    Right warm <- maintain
+    doesDirectoryExist retired `shouldReturn` True
+    size <- parse (field "afterBytes") (AE.toJSON warm) :: IO Word64
+    writeFileLBS config $ AE.encode $ AE.object ["cacheDir" AE..= cache, "remote" AE..= (directory </> "missing-remote"), "maxBytes" AE..= (size - 524288), "minFreePercent" AE..= (0 :: Int)]
+    Right trimmed <- maintain
+    parse (field "removedImages") (AE.toJSON trimmed) `shouldReturn` ([takeFileName retired] :: [FilePath])
+    Workspace.maintenanceBudgetMet trimmed `shouldBe` True
+    traverse doesDirectoryExist [fresh, object 3, object 4] `shouldReturn` [True, True, True]
+    readFileBS sticky `shouldReturn` "build cache"
+    parse (field "diskUsedPercent") (AE.toJSON trimmed) >>= (`shouldSatisfy` isJust @Double)
 
   it "nativeGuest_resumePreservesCompletedEdits" \_ -> do
     profile <- nativeTestImage
@@ -3608,7 +3642,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", directory </> "head.qcow2"]
         either fail pure (AE.eitherDecode info) >>= parse (field "backing-filename") >>= (`shouldBe` held.resumePath)
     prepareAt "warm" next `shouldReturn` (next, built Workspace.Warm)
-    -- A damaged ancestor is forgotten and the build retries cold rather than failing.
+    -- A damaged ancestor triggers one cold retry.
     void $ readProcessStdout_ $ proc "sh" ["-c", "find \"$0\" -name baseline.qcow2 -exec sh -c 'chmod u+w \"$1\" && printf corrupt > \"$1\"' _ {} \\;", store.cacheDir]
     third <- commit repository [("app.sh", "v3\n")]
     (fallbackBase, fallback) <- prepareAt "fallback" third
@@ -3641,7 +3675,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             maintenance = directory </> "maintenance.json"
             maintain :: Word64 -> IO Word64
             maintain limit = do
-              writeFileLBS maintenance $ AE.encode $ AE.object ["cacheDir" AE..= store.cacheDir, "remote" AE..= remote, "maxBytes" AE..= (limit :: Word64)]
+              writeFileLBS maintenance $ AE.encode $ AE.object ["cacheDir" AE..= store.cacheDir, "remote" AE..= remote, "maxBytes" AE..= (limit :: Word64), "minFreePercent" AE..= (0 :: Int)]
               runEff (Workspace.runWorkspaceReal $ Workspace.maintainWorkspaces maintenance) >>= either (fail . toString) (parse (field "afterBytes") . AE.toJSON)
             storage action = Storage.runMinio tr.trATCtx.httpManager (minioFor config) action
             cleanup = void $ storage $ traverse_ (Minio.removeObject config.s3Bucket) [prefix <> ".zst", prefix <> ".json"]
@@ -3649,8 +3683,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
               revision' <- commit repository [("app.sh", version)]
               writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= revision']
               void $ run $ Workspace.Prepare Workspace.PrivateBuild repository Workspace.buildSeconds
-        old <- Environment.lookupEnv "PROOF_CACHE_DRIVES"
-        bracket_ (Environment.setEnv "PROOF_CACHE_DRIVES" "1") (maybe (Environment.unsetEnv "PROOF_CACHE_DRIVES") (Environment.setEnv "PROOF_CACHE_DRIVES") old >> cleanup) do
+        flip finally cleanup $ withVariable "PROOF_CACHE_DRIVES" "1" do
           writeFileBS disk "cache"
           Posix.setFileSize disk (16 * 1024 * 1024 * 1024)
           Posix.setFileMode disk 0o400
@@ -3672,6 +3705,33 @@ spec = around withTestResources $ describe "Production impact reviews" do
           storage (Minio.removeObject config.s3Bucket (prefix <> ".json")) >>= (`shouldSatisfy` isRight)
           restore "v7"
           doesFileExist disk `shouldReturn` False
+
+  it "workspacePrepare_privateBuildDoesNotDisplaceTheTrustedAncestor" \_ -> withTemp "trusted-ancestor" \directory -> do
+    image <- guestImage
+    store <- storeIn directory
+    bridge <- canonicalizePath "test/fixtures/native-sandbox.sh"
+    let repository = directory </> "repository"
+        script = directory </> "prepare.sh"
+        request = directory </> "request.json"
+        options = Workspace.Options store.cacheDir (toText image) bridge script Nothing Nothing
+        build access version start = do
+          base <- commit repository [("version", version)]
+          writeFileLBS request $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
+          result <- runEff $ Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare access repository 150) request
+          prepared <- either (fail . toString) (maybe (fail "Missing checkpoint") pure) result
+          for_ (Workspace.preparedCache prepared) \timing ->
+            ([timing.restoreMs, timing.scriptMs, timing.checkpointMs] :: [Double]) `shouldSatisfy` all (> 0)
+          Workspace.preparedOutcome prepared `shouldBe` Workspace.Built start Nothing
+          takeDirectory <$> parse (field "path") (AE.toJSON prepared)
+    initRepo repository
+    writeFileBS script "set -eu\ncase $(cat version) in next|after-eviction) test \"$(cat .state/version)\" = trusted;; esac\nmkdir -p .state; cp version .state/version\n"
+    void $ commit repository [(".gitignore", ".state/\n")]
+    withVariable "PROOF_CACHE_DRIVES" "1" do
+      void $ build Workspace.DefaultBranch "trusted" Workspace.Cold
+      void $ build Workspace.PrivateBuild "private" Workspace.Warm
+      latest <- build Workspace.DefaultBranch "next" Workspace.Warm
+      removePathForcibly latest
+      void $ build Workspace.DefaultBranch "after-eviction" Workspace.Warm
 
   it "workspacePrepare_resumesABuildThatRanOutOfTime" \_ -> withTemp "native-unfinished" \directory -> do
     image <- guestImage

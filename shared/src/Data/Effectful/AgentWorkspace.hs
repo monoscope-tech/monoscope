@@ -414,7 +414,7 @@ instance AE.ToJSON Promotion where
     SkippedLock -> AE.String "skipped_lock"
 
 
-data CacheReport = CacheReport {hit :: CacheHit, promoted :: Promotion, diskUsedBytes :: Word64}
+data CacheReport = CacheReport {hit :: CacheHit, promoted :: Promotion, diskUsedBytes :: Word64, restoreMs :: Double, scriptMs :: Double, checkpointMs :: Double}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
@@ -863,13 +863,13 @@ runWorkspaceReal = interpret $ \env -> \case
       withOwner request.ownerPid $ case operation of
         Lookup -> do
           root <- canonicalizePath options.cacheDir
-          withProjectLock root request.projectId $ lookupWorkspace options operation request
+          withProjectLock root request.projectId $ lookupWorkspace Nothing options operation request
         Prepare access checkout seconds -> do
           started <- getMonotonicTime
-          lookupWorkspace options operation request `Exception.catch` \(WarmStartFailed why) -> do
+          lookupWorkspace Nothing options operation request `Exception.catch` \(WarmStartFailed why) -> do
             left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
-            fmap (\prepared -> case prepared.outcome of Built _ miss -> (prepared :: Prepared){outcome = Built (ColdAfterWarm why) miss}; (Cached; Restored; Unfinished _) -> prepared) <$> lookupWorkspace options (Prepare access checkout left) request
-        (Archive; Restore) -> lookupWorkspace options operation request
+            lookupWorkspace (Just why) options (Prepare access checkout left) request
+        (Archive; Restore) -> lookupWorkspace Nothing options operation request
   WithWorkspace options requestFile action -> localSeqUnliftIO env $ \unlift -> liftIO do
     outcome <- tryAny do
       request <- decode =<< readBounded requestFile 65536
@@ -933,9 +933,11 @@ maintain options = do
       outcome <- tryAny $ Timeout.timeout (90 * 1000000) $ backupCache options.remote pid path
       pure [pid | isNothing $ join $ rightToMaybe outcome]
     space <- rightToMaybe <$> tryAny (diskSpace root)
-    let pressure = maybe False (\(size, free) -> free < size `div` 5) space
+    let pressure = options.minFreePercent /= Just 0 && maybe False (\(size, free) -> free < size `div` 5) space
     usedAfterRecovery <- allocated root
     budget <- either (const options.maxBytes) (\(size, free) -> pressureBudget (fromMaybe 15 options.minFreePercent) options.maxBytes size free usedAfterRecovery) <$> tryAny (diskSpace root)
+    removedImages <- collectImages root recognized budget
+    usedAfterImages <- if null removedImages then pure usedAfterRecovery else allocated root
     -- Every project is pruned each run, not only over budget: entries idle for a week leave for the remote anyway.
     initial <- forM recognized \pid -> (pid,) <$> allocated (root </> projectText pid)
     (reports, failed, _) <-
@@ -954,9 +956,8 @@ maintain options = do
               Right report -> (report : reports, failed, after)
               Left _ -> (reports, pid : failed, after)
         )
-        ([], [pid | (pid, Left _) <- recovery] <> [action.projectId | (_, Right actions) <- recovery, action <- actions, StageRecoveryFailed <- [action.outcome]], usedAfterRecovery)
+        ([], [pid | (pid, Left _) <- recovery] <> [action.projectId | (_, Right actions) <- recovery, action <- actions, StageRecoveryFailed <- [action.outcome]], usedAfterImages)
         (sortOn (negate . toInteger . snd) initial)
-    removedImages <- collectImages root recognized
     -- Prefer rebuilding a checkout over throwing away its repository's whole package store.
     remaining <- allocated root
     for_ oldest \(used, _, path) -> when (pressure || remaining > budget || used < expiry)
@@ -977,9 +978,9 @@ maintain options = do
     allocated path = measureAllocation $ one path
     diskSpace :: FilePath -> IO (Word64, Word64)
     diskSpace path = do
-      output <- decodeUtf8 @Text <$> readProcessStdout_ (proc "df" ["-B1", "--output=size,avail", path])
+      output <- decodeUtf8 @Text <$> readProcessStdout_ (proc "df" ["-Pk", path])
       case mapMaybe (readMaybe . toString) . words <$> drop 1 (lines output) of
-        [[size, free]] -> pure (size, free)
+        [size : _ : free : _] -> pure (size * 1024, free * 1024)
         _ -> fail "Unreadable df output"
 
 
@@ -1001,25 +1002,46 @@ pressureBudget percent maxBytes size free used =
    in if deficit <= 0 then maxBytes else min maxBytes $ fromInteger $ max 0 $ toInteger used - deficit
 
 
--- | Guest images the cache imported that no kept checkpoint was built on and no VM has read for three days. Each is a
--- whole guest (25 GB) and every guest rebuild imports a new one; one a VM still boots is read, so it stays.
-collectImages :: FilePath -> [ProjectId] -> IO [FilePath]
-collectImages root projects = do
+workspaceManifests :: FilePath -> IO [(FilePath, Manifest)]
+workspaceManifests parent = do
+  names <- listDirectory parent
+  let retained name = isJust (mkFingerprint $ toText name) || "partial-" `isPrefixOf` name
+  catMaybes <$> forM (filter retained names) \name ->
+    rightToMaybe <$> tryAny do
+      let path = parent </> name
+      canonical path
+      (path,) <$> (decode =<< readBounded (path </> "manifest.json") 65536)
+
+
+-- | Unreferenced imports expire after three days. Under pressure reclaim the oldest
+-- idle imports before dropping a freshly built workspace from a busy project.
+collectImages :: FilePath -> [ProjectId] -> Word64 -> IO [FilePath]
+collectImages root projects budget = do
   now <- getCurrentTime
   let objects = root </> "gondolin" </> "images" </> "objects"
-  referenced <-
-    concat <$> forM projects \pid -> do
-      let parent = root </> projectText pid </> "workspaces"
-          assetOf name = rightToMaybe <$> tryAny (decode @Manifest =<< readBounded (parent </> name </> "manifest.json") 65536)
-      mapMaybe (fmap (takeFileName . (.assetDir))) <$> (traverse assetOf =<< listDirectory parent)
+  retained <- concat <$> traverse (\pid -> workspaceManifests (root </> projectText pid </> "workspaces")) projects
+  let referenced = [takeFileName m.assetDir | (_, m) <- retained]
+  configured <- lookupEnv "IMPACT_REVIEW_GUEST_IMAGE"
+  let active path = do
+        metadata <- rightToMaybe <$> tryAny (decode @AE.Object =<< readBounded (path </> "manifest.json") 65536)
+        pure $ toString <$> (metadata >>= KM.lookup "buildId" >>= AET.parseMaybe (AE.parseJSON @Text))
+      usage name = do
+        let image = objects </> name
+        canonical image
+        modified <- getModificationTime image
+        accessed <- listDirectory image >>= traverse (fmap (posixSecondsToUTCTime . Posix.accessTimeHiRes) . Posix.getFileStatus . (image </>))
+        pure $ foldr max modified accessed
+  pinned <- catMaybes <$> traverse active [path <> suffix | path <- toList configured, suffix <- ["", ".prev"]]
   present <- doesDirectoryExist objects
   candidates <- if present then listDirectory objects else pure []
-  flip filterM candidates \name -> do
-    let image = objects </> name
-    modified <- getModificationTime image
-    read' <- listDirectory image >>= traverse (fmap (posixSecondsToUTCTime . Posix.accessTimeHiRes) . Posix.getFileStatus . (image </>))
-    let unused = name `notElem` referenced && foldr max modified read' < addUTCTime (negate $ 3 * nominalDay) now
-    unused <$ when unused (removePathForcibly image)
+  imports <- traverse (traverseToSnd usage) $ filter (`notElem` (pinned <> referenced)) candidates
+  catMaybes <$> forM (sortWith snd imports) \(name, used) -> runMaybeT do
+    guard $ used < addUTCTime (-nominalDay) now
+    unless (used < addUTCTime (negate $ 3 * nominalDay) now) do
+      guard $ isJust $ UUID.fromString name
+      liftIO (measureAllocation $ one root) >>= guard . (> budget)
+    liftIO (usage name) >>= guard . (== used)
+    name <$ liftIO (removePathForcibly $ objects </> name)
 
 
 stageKind :: StagePhase -> StageKind
@@ -1590,9 +1612,7 @@ projectPrefix :: ProjectId -> Text
 projectPrefix project = "agent-workspaces/v1/" <> toText (projectText project) <> "/"
 
 
--- | One pointer per repository, image, script and dependency set names its latest build, whatever
--- its base: locally beside the checkpoints, and in object storage as that build's manifest, so a
--- fresh node's first build can start warm too.
+-- | Builds with the same repository, image, script and dependencies can share output across revisions.
 lineage :: Identity -> Text
 lineage identity = digestText $ sha $ toStrict $ AE.encode (identity.repository, identity.imageBuildId, identity.preparationSha256, identity.dependency)
 
@@ -1601,8 +1621,8 @@ lineagePointer :: Identity -> Text
 lineagePointer identity = projectPrefix identity.projectId <> "latest-" <> lineage identity <> ".json"
 
 
-lookupWorkspace :: Options -> Operation -> Request -> IO (Maybe Prepared)
-lookupWorkspace options operation request = do
+lookupWorkspace :: Maybe Text -> Options -> Operation -> Request -> IO (Maybe Prepared)
+lookupWorkspace warmFailure options operation request = do
   begun <- getMonotonicTime
   scriptBytes <- readBounded options.script (4 * 65536)
   scriptText <- either (const invalid) pure $ decodeUtf8' scriptBytes
@@ -1628,22 +1648,19 @@ lookupWorkspace options operation request = do
         -- Serialize a repository's builds before taking a host slot. A waiter rechecks the published base
         -- and different bases can reuse the same warm build without racing its partial checkpoint.
         preparing = withWorkspaceLock root request.projectId (takeFileName (cacheDisk root identity) <> ".prepare.lock")
-        latestPointer = parent </> ("latest-" <> toString (lineage identity) <> ".json")
-        -- The lineage's one unfinished build, until a build of it finishes; it is not any base's workspace.
-        partial = parent </> ("partial-" <> toString (lineage identity))
-        -- The lineage's latest build at another base. Missing, evicted or mismatched means a cold
-        -- start; restoring verifies the copied disk's hash.
+        -- Fork builds cannot overwrite an unfinished trusted build.
+        scope = case operation of Prepare PrivateBuild _ _ | sticky -> "private-"; _ -> ""
+        partial = parent </> ("partial-" <> scope <> toString (lineage identity))
         eligible :: Manifest -> Bool
-        eligible manifest = case operation of
-          Prepare DefaultBranch _ _ | sticky -> manifest.cacheAccess == Just DefaultBranch
-          _ -> True
-        ancestorSnapshot =
-          rightToMaybe <$> tryAny do
-            name <- decode @FilePath =<< readBounded latestPointer 4096
-            let ancestorDirectory = parent </> takeFileName name
-            manifest <- decode @Manifest =<< readBounded (ancestorDirectory </> "manifest.json") 65536
-            ensure $ eligible manifest && manifest.identity.projectId == identity.projectId && lineage manifest.identity == lineage identity
-            pure $ Snapshot (ancestorDirectory </> "baseline.qcow2") manifest.sha256
+        eligible m =
+          m.identity.projectId == identity.projectId && lineage m.identity == lineage identity && case operation of
+            Prepare DefaultBranch _ _ | sticky -> m.cacheAccess == Just DefaultBranch
+            _ -> True
+        -- The last build may already have been evicted while an older one was leased.
+        ancestorSnapshot = do
+          retained <- workspaceManifests parent
+          let candidates = [(m.createdAt, Snapshot (path </> "baseline.qcow2") m.sha256) | (path, m) <- retained, eligible m, path == partial || takeFileName path == toString (digestText $ identityKey m.identity)]
+          pure $ snd <$> viaNonEmpty last (sortWith fst candidates)
         remoteFile = maybe (throwIO $ userError "No object storage is configured for workspace checkpoints") pure options.remote
         -- An archived checkpoint of @target@ (this request's, or an ancestor's), placed beside the local
         -- ones. Downloads unlocked, so the tenant's reviews keep leasing; only publication takes the lock.
@@ -1683,7 +1700,7 @@ lookupWorkspace options operation request = do
                 runConduit $ response.gorObjectStream .| CC.takeE 65537 .| CC.sinkLazy
               ensure $ LBS.length encoded <= 65536
               latest <- decode @Manifest $ toStrict encoded
-              ensure $ eligible latest && latest.identity.projectId == identity.projectId && lineage latest.identity == lineage identity
+              ensure $ eligible latest
               ancestor <- maybe invalid pure =<< restoreFrom latest.identity (Just latest.sha256) remote'
               pure $ Snapshot ancestor.path ancestor.manifest.sha256
     case operation of
@@ -1730,17 +1747,17 @@ lookupWorkspace options operation request = do
                 hydrated <- case options.remote of
                   Just config | sticky && not onDisk -> (== Just True) . join . rightToMaybe <$> tryAny (Timeout.timeout (25 * 1000000) $ hydrateCache config request.projectId disk lockKey)
                   _ -> pure False
-                ancestor <- ancestorSnapshot >>= maybe (if sticky then pure Nothing else remoteAncestor) (pure . Just)
+                ancestor <- if isJust warmFailure then pure Nothing else ancestorSnapshot >>= maybe (if sticky then pure Nothing else remoteAncestor) (pure . Just)
                 case ancestor of
                   Nothing -> do
                     rpc $ AttachCache (disk, Nothing)
                     rpc @() $ Create sandbox
-                    for_ [("/bin/mkdir" :: Text) :| ["-p", "/workspace"], "/bin/cp" :| ["-R", "/baseline/.", "/workspace"]] $ void . execute Nothing False
+                    for_ [("/bin/mkdir" :: Text) :| ["-p", "/workspace"], "/bin/cp" :| ["-R", "/baseline/.", "/workspace"], "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]] $ void . execute Nothing False
                   -- Warm start: the repository's latest build moves to this base. Ignored build output
                   -- (target/, dist-newstyle/, node_modules/) survives, so the script rebuilds incrementally.
                   -- The ancestor's .git was writable by its build script, so it is replaced by the host's
-                  -- checkout before root runs git. A failed warm start forgets the ancestor and retries cold.
-                  Just snapshot -> handleAny (\failure -> removePathForcibly latestPointer >> throwIO (WarmStartFailed $ toText $ displayException failure)) do
+                  -- checkout. Run as the owner so ignored build outputs need no recursive chown.
+                  Just snapshot -> handleAny (throwIO . WarmStartFailed . toText . displayException) do
                     verifySnapshot snapshot
                     let pinned = temporary </> "ancestor.qcow2"
                     cache <- locked $ pinCheckpoint snapshot.path pinned
@@ -1748,8 +1765,8 @@ lookupWorkspace options operation request = do
                     for_ cache Posix.removeLink
                     void $ rpc $ Resume (sandbox, pinned)
                     -- Refresh the copied index so reset preserves unchanged mtimes and compiler caches.
-                    void $ execute (Just "/workspace") False $ "/bin/bash" :| ["-c", "exec 2>&1; set -e; rm -rf .git; cp -R /baseline/.git .git; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g update-index -q --refresh; g reset --quiet --hard; g clean -fdq"]
-                void $ execute Nothing False $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
+                    void $ execute (Just "/workspace") False $ "/bin/sh" :| ["-ec", "exec 2>&1; rm -rf .git; cp -R /baseline/.git .git; chown -hR 1000:1000 .git"]
+                    void $ execute (Just "/workspace") False $ agentCommand ["/bin/bash", "--noprofile", "--norc", "-c", "exec 2>&1; set -e; g() { git -c safe.directory=/workspace -c core.hooksPath=/dev/null \"$@\"; }; g update-index -q --refresh; g reset --quiet --hard; g clean -fdq"]
                 tracked <- git ["-C", clean, "ls-files", "-z"]
                 writeFileLBS (source </> "tracked") tracked
                 copy (source </> "tracked") "/run/monoscope-baseline-paths"
@@ -1772,7 +1789,9 @@ lookupWorkspace options operation request = do
                     -- Concurrent rustc processes can exhaust the guest while building a library and its tests.
                     retryEnv = if any (\snapshot -> takeDirectory snapshot.path == partial) ancestor then ["/usr/bin/env", "CARGO_BUILD_JOBS=1"] else []
                 writeFileBS output "" >> Posix.setFileMode output 0o600
+                ready <- getMonotonicTimeNSec
                 ran <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand $ retryEnv <> ["/usr/bin/timeout", "-k", "30", show @Text remaining, "/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]) (Just "/workspace") False) output (8 * 1048576) DiscardOutput
+                builtAt <- getMonotonicTimeNSec
                 let exitCode = case ran of Exited code -> code; LogLimit -> 1
                     unfinished = exitCode `elem` [124, 137]
                 unless (exitCode == 0 || unfinished) $ readFileBS output >>= \printed -> throwIO $ userError $ "prepare.sh exited " <> show exitCode <> ": " <> toString (T.takeEnd 4000 $ decodeUtf8 printed)
@@ -1806,16 +1825,24 @@ lookupWorkspace options operation request = do
                           removePathForcibly partial
                           renameDirectory temporary partial
                           sync parent
-                          publish latestPointer $ takeFileName partial
                           pure $ Just $ Prepared manifest (partial </> "baseline.qcow2") (Unfinished resumes) Nothing
                       | otherwise -> do
                           renameDirectory temporary directory
                           removePathForcibly partial
                           sync parent
-                          publish latestPointer $ takeFileName directory
                           let miss = restored >>= either (Just . toText . displayException) (const Nothing)
-                          fmap (\built -> Prepared built.manifest built.path (Built (maybe Cold (const Warm) ancestor) miss) Nothing) <$> load
+                              start = maybe (maybe Cold ColdAfterWarm warmFailure) (const Warm) ancestor
+                          fmap (\built -> (built :: Prepared){outcome = Built start miss}) <$> load
+                let cacheReport (prepared :: Prepared) bytes promotion = do
+                      publishedAt <- getMonotonicTimeNSec
+                      let ms x y = fromIntegral (y - x) / 1000000
+                          hit
+                            | hydrated = S3Cold
+                            | checkpoint.cacheHit == Just True = LocalNvme
+                            | otherwise = Miss
+                      pure prepared{cache = Just $ CacheReport hit promotion bytes (ms started ready) (ms ready builtAt) (ms builtAt publishedAt)}
                 reported <- forM result \prepared -> case (prepared.outcome, checkpoint.cacheBytes) of
+                  (Unfinished{}, Just bytes) -> cacheReport prepared bytes NotPromoted
                   (Built{}, Just bytes) -> do
                     promotion <- case access of
                       PrivateBuild -> pure SkippedFork
@@ -1833,7 +1860,7 @@ lookupWorkspace options operation request = do
                             if recent == Just True then removePathForcibly (disk <> ".pending") else publish (disk <> ".pending") lockKey
                           pure ok
                         pure $ maybe SkippedLock (\ok -> if ok then Promoted else NotPromoted) committed
-                    pure prepared{cache = Just $ CacheReport (if hydrated then S3Cold else if checkpoint.cacheHit == Just True then LocalNvme else Miss) promotion bytes}
+                    cacheReport prepared bytes promotion
                   _ -> pure prepared
                 -- A fresh build is archived where storage is configured, so another node restores it or starts warm from it.
                 -- Best effort: the build is saved here either way, and maintenance archives it before evicting it.
@@ -1947,7 +1974,7 @@ leaseWorkspace options request action = do
   root <- canonicalizePath options.cacheDir
   bracket
     ( withProjectLock root request.projectId do
-        prepared <- lookupWorkspace options Lookup request
+        prepared <- lookupWorkspace Nothing options Lookup request
         forM prepared \value -> do
           let parent = root </> projectText request.projectId </> "leases"
           createDirectoryIfMissing True parent
@@ -2194,7 +2221,7 @@ withSandbox :: Pool -> FilePath -> (RPC -> IO a) -> IO a
 withSandbox pool bridge = withSandboxRelease pool bridge (const pass)
 
 
--- | A warm start failed and its ancestor was forgotten, so the build can retry cold in a fresh VM.
+-- | A failed warm start retries cold in a fresh VM within the original time budget.
 newtype WarmStartFailed = WarmStartFailed Text
   deriving stock (Show)
   deriving anyclass (Exception)
