@@ -102,7 +102,7 @@ data RegressionWire = RegressionWire {report :: AE.Value, receipts :: [CheckRece
 data RegressionPatch = InlinePatch Text | PatchFile Text | FileContents Workspace.TestFiles
 
 
-data ReproductionInput = ReproductionInput Text Text RegressionPatch
+data ReproductionInput = ReproductionInput Text Text RegressionPatch (Maybe Workspace.Workload)
 
 
 instance AE.FromJSON ReproductionInput where
@@ -113,7 +113,7 @@ instance AE.FromJSON ReproductionInput where
         (Nothing, Just path, Nothing) -> pure $ PatchFile path
         (Nothing, Nothing, Just files) -> pure $ FileContents files
         _ -> fail "Supply exactly one of testFiles, testPatch or testPatchFile"
-    ReproductionInput <$> fields AE..: "script" <*> fields AE..: "failureMessage" <*> pure patch
+    ReproductionInput <$> fields AE..: "script" <*> fields AE..: "failureMessage" <*> pure patch <*> fields AE..:? "benchmark"
 
 
 data Reproduction = Reproduction {artifact :: TestArtifact, baseline :: CheckReceipt}
@@ -628,7 +628,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             case invocation.name of
                               Policy.ReproduceIssue -> do
                                 progress >>= \case NeedsReproduction -> pass; (Reproduced{}; Captured{}; Checked{}) -> reject "A regression is already frozen for this run"
-                                ReproductionInput script failureMessage patch <- parsed AE.parseJSON
+                                ReproductionInput script failureMessage patch benchmark <- parsed AE.parseJSON
                                 testPatch <- case patch of
                                   InlinePatch text -> pure text
                                   FileContents files -> io $ first Workspace.testPatchErrorText <$> Workspace.renderTestPatch checkout.directory (revisionText checkout.base) files
@@ -639,7 +639,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 when (T.null testPatch || T.length testPatch > 262144) $ reject "Regression patch must be nonempty and within its limit"
                                 -- Through the smart constructor: the admission verdict binds to this artifact after a JSON round trip.
                                 either reject pure $ Native.checkFixDiff testPatch
-                                artifact <- either reject pure $ Workspace.mkTestArtifact script testPatch failureMessage
+                                artifact <- either reject pure $ Workspace.mkTestArtifact script testPatch failureMessage benchmark
                                 requireBudget 1
                                 admitted <- liftIO $ tryAny $ callbacks.admit artifact
                                 rationale <- case admitted of

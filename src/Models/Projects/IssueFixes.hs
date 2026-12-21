@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparing, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparing, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Exception.Annotated (try)
@@ -9,6 +9,7 @@ import Data.ByteString qualified as BS
 import Data.Char (isHexDigit)
 import Data.Effectful.AgentArtifacts (RetainedFix, retainedFix)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
+import Data.Effectful.AgentWorkspace (measuredSpeedup)
 import Data.Effectful.CodeReview (FixBlocker (..), ReviewedFix, explainedFixResult, fixExplanation, reviewedFixApproval, reviewedFixResult, validExplanation)
 import Data.Effectful.CodeReview.Types (Candidate (..), Failure (..), Revision, Step (..), mkRevision, revisionText)
 import Data.Effectful.CodeReview.Types qualified as Agent
@@ -37,6 +38,7 @@ import Models.Projects.ImpactReviews (liveFixes, pendingBuilds)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (ProjectId)
 import Models.Projects.Projects qualified as Projects
+import Models.Telemetry.Telemetry (normalizedQuery, queryExecutionNs, traceEnvironment)
 import Pkg.DeriveUtils (SqlEnum (..), UUIDId (..))
 import Relude
 import System.Logging qualified as Log
@@ -603,6 +605,7 @@ publicationForUser pid fid user = do
       pure $ case current of
         Right (Just run) | approved == Just True && validExplanation result explanation -> do
           artifacts <- artifactRequest ("https://github.com/" <> run.setup.owner <> "/" <> run.setup.repo <> ".git") run result
+          guard $ explanation.benchmark == measuredSpeedup artifacts.baseline.runtime artifacts.candidate.runtime
           pure $ CompletedFix artifacts explanation run.setup.feedback
         _ -> Nothing
 
@@ -624,9 +627,14 @@ data Deployment = AwaitingDeployment | DeploymentUnavailable | Deployed Revision
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data Recovery = SampleUnavailable | NoSample | Unversioned Int64 Int64 | Watching Int64 | Quiet Int64 | Recurred Int64
+data Recovery = SampleUnavailable | NoSample | Unversioned Int64 Int64 | Watching Int64 | Quiet Int64 | Recurred Int64 | Measured MetricWindow MetricWindow
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data MetricWindow = MetricWindow {traces :: Int64, p95Ms :: Double, callsPerTrace :: Double}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, HI.DecodeRow)
 
 
 data Published = Published {id :: FixId, owner :: Text, repo :: Text, number :: Int, changedHead :: Maybe Text, checkedAt :: Maybe UTCTime, checkFailed :: Bool, outcome :: Maybe PullOutcome}
@@ -661,7 +669,7 @@ recordPublication pid fid receipt =
           SELECT EXISTS (SELECT 1 FROM saved)|]
 
 
-data TrackedFix = TrackedFix {id :: FixId, setup :: Setup, revision :: Aeson Revision, number :: Int, kind :: Issues.IssueType, target :: Text, environment :: Maybe Text, createdAt :: UTCTime, checkedAt :: Maybe UTCTime, sampledAt :: Maybe UTCTime, previous :: Maybe PullOutcome}
+data TrackedFix = TrackedFix {id :: FixId, setup :: Setup, revision :: Aeson Revision, number :: Int, kind :: Issues.IssueType, target :: Text, environment :: Maybe Text, createdAt :: UTCTime, checkedAt :: Maybe UTCTime, sampledAt :: Maybe UTCTime, previous :: Maybe PullOutcome, performance :: Maybe (Aeson AE.Value)}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 
@@ -691,7 +699,8 @@ duePublications :: (DB es, Time :> es) => ProjectId -> Eff es [TrackedFix]
 duePublications pid = do
   now <- Time.currentTime
   Hasql.interp
-    [HI.sql|SELECT f.id, f.setup, j.result->'head', p.number::bigint, i.issue_type, i.target_hash, i.environment, i.created_at, p.checked_at, p.sampled_at, p.outcome
+    [HI.sql|SELECT f.id, f.setup, j.result->'head', p.number::bigint, i.issue_type, i.target_hash, i.environment, i.created_at, p.checked_at, p.sampled_at, p.outcome,
+        CASE WHEN i.issue_type = ^{enumLit Issues.Performance} THEN i.issue_data END
       FROM projects.issue_fix_publications p JOIN projects.issue_fix_jobs j ON j.run_id = p.run_id
       JOIN projects.issue_fix_runs f ON f.id = p.run_id JOIN apis.issues i ON i.id = f.issue_id
       JOIN projects.issue_fix_run_access a ON a.run_id = j.run_id AND a.user_id = j.requested_by
@@ -717,6 +726,7 @@ observePublication pid tracked sample = do
         _ -> False
       next = case observed of
         Just ClosedPR -> Just $ addUTCTime nominalDay now
+        Just (MergedPR _ (Deployed _ _ Measured{})) -> Nothing
         Just (MergedPR _ (Deployed _ at _)) | isJust recurred || sampled && diffUTCTime now at > 7 * nominalDay -> Nothing
         _ -> Just $ addUTCTime 3300 now
   Hasql.interpExecute_
@@ -737,10 +747,6 @@ traceServices service = case T.stripPrefix "srv-captain--" service of
   _ -> [HI.sql|resource___service___name = #{service}|]
 
 
-traceEnvironment :: HI.Sql
-traceEnvironment = [HI.sql|lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment'))|]
-
-
 incidentWindow :: ProjectId -> Text -> Maybe Text -> UTCTime -> HI.Sql
 incidentWindow pid service environment at =
   [HI.sql| project_id = #{pid.toText} AND ^{traceServices service}
@@ -759,15 +765,41 @@ data TraceStep = TraceStep {spanId :: Maybe Text, parent :: Maybe Text, at :: UT
   deriving anyclass (HI.DecodeRow)
 
 
+data PerformanceOperation = PerformanceOperation {predicate :: HI.Sql, duration :: HI.Sql}
+
+
+performanceOperation :: Issues.PerformanceData -> Maybe PerformanceOperation
+performanceOperation metric = case metric.kind of
+  Issues.PKSlowEndpoint -> spanTime [HI.sql|kind = 'server' AND concat(attributes___http___request___method, ' ', attributes___http___route) = #{metric.query}|]
+  Issues.PKExcessiveRetries -> spanTime [HI.sql|kind = 'client' AND md5(name) = #{metric.query}|]
+  Issues.PKRepeatedWork -> spanTime [HI.sql|kind = 'internal' AND md5(name) = #{metric.query}|]
+  (Issues.PKNPlusOne; Issues.PKSlowQuery) -> do
+    key <- metric.operationKey
+    pure $ PerformanceOperation [HI.sql|attributes___db___query___text <> '' AND md5(^{normalizedQuery}) = #{key}|] queryExecutionNs
+  where
+    spanTime predicate = Just $ PerformanceOperation predicate [HI.sql|duration|]
+
+
+incidentSignal :: Issues.Issue -> Maybe (UTCTime, HI.Sql)
+incidentSignal issue
+  | Just prefix <- Issues.hashPrefix issue.issueType
+  , not (T.null prefix) =
+      Just (zonedTimeToUTC issue.createdAt, [HI.sql|#{prefix <> issue.targetHash}::text = ANY(hashes)|])
+  | issue.issueType == Issues.Performance
+  , Just (Issues.PerformanceP metric) <- Issues.issuePayload issue = do
+      let operation = maybe [HI.sql|timestamp >= #{metric.observedAt} AND timestamp < #{addUTCTime 0.000001 metric.observedAt} AND attributes___db___operation___name <> ''|] (.predicate) $ performanceOperation metric
+      pure (metric.observedAt, [HI.sql|context___trace_id = #{metric.traceId} AND ^{operation}|])
+  | otherwise = Nothing
+
+
 -- The model gets a synthetic timeline. Keep span identifiers local to the join
 -- and never read paths, headers, statements, log bodies or attribute maps.
 failureTrace :: (Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es) => Issues.Issue -> Eff es [AE.Value]
 failureTrace issue
   | Just service <- issue.service
-  , Just prefix <- Issues.hashPrefix issue.issueType
-  , not (T.null prefix) = do
-      let scope = incidentWindow issue.projectId service issue.environment (zonedTimeToUTC issue.createdAt)
-          match = [HI.sql|resource___service___name = #{service} AND coalesce(#{prefix <> issue.targetHash}::text = ANY(hashes),false)|]
+  , Just (at, signal) <- incidentSignal issue = do
+      let scope = incidentWindow issue.projectId service issue.environment at
+          match = [HI.sql|resource___service___name = #{service} AND coalesce(^{signal},false)|]
       sampled <-
         try @Hasql.HasqlException
           $ Hasql.boundTimefusion 10000
@@ -810,13 +842,53 @@ data Sample = Sample {version :: Maybe Text, at :: UTCTime, hits :: Int64, reque
   deriving anyclass (HI.DecodeRow)
 
 
+productionRevision :: HI.Sql
+productionRevision =
+  [HI.sql|lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
+                        nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,'')))|]
+
+
+-- Two hours on the exact base before release versus the latest two hours
+-- on a verified descendant. Missing operations are not zero-duration calls.
+measureDeployment :: (Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es) => ProjectId -> TrackedFix -> PerformanceOperation -> UTCTime -> UTCTime -> Revision -> Eff es Recovery
+measureDeployment pid tracked operation released now revision
+  | diffUTCTime now released < 7200 = pure NoSample
+  | otherwise = do
+      result <-
+        try @Hasql.HasqlException
+          $ Hasql.boundTimefusion 10000
+          $ Hasql.interpTimefusion @[MetricWindow]
+            [HI.sql|WITH events AS (
+              SELECT timestamp < #{released} AS prior, timestamp, context___trace_id AS tid, ^{productionRevision} AS version, ^{operation.duration} AS ns
+              FROM otel_logs_and_spans
+              WHERE project_id = #{pid.toText} AND resource___service___name = #{tracked.setup.service}
+                AND ^{traceEnvironment} IN ('prod','production') AND ^{operation.predicate}
+                AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
+                AND ((timestamp >= #{addUTCTime (-7200) released} AND timestamp < #{released})
+                  OR (timestamp >= #{addUTCTime (-7200) now} AND timestamp <= #{now}))
+            ), per_trace AS (
+              SELECT prior, tid, min(timestamp) AS started, count(*) AS calls, sum(ns) / 1e6 AS ms
+              FROM events GROUP BY prior, tid
+              HAVING count(version) = count(*) AND min(ns) > 0 AND count(ns) = count(*)
+                AND min(version) = max(version) AND min(version) = CASE WHEN prior THEN #{revisionText tracked.setup.base} ELSE #{revisionText revision} END
+            )
+            SELECT count(*)::bigint, approx_percentile_cont(ms,0.95)::double precision, avg(calls)::double precision
+            FROM per_trace GROUP BY prior
+            HAVING count(*) >= 100 AND max(started) >= min(started) + interval '1 hour' ORDER BY prior DESC|]
+      case result of
+        Right [baseline, candidate] -> pure $ Measured baseline candidate
+        Right _ -> pure NoSample
+        Left _ -> SampleUnavailable <$ Log.logWarn "Fix performance comparison unavailable" (pid, tracked.id)
+
+
 -- Only a production revision confirms recovery. Keep unversioned activity
 -- distinct even when GitHub recorded a successful deployment.
 productionSample :: (Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es, Time :> es) => ProjectId -> TrackedFix -> UTCTime -> (Revision -> Eff es (Either Text Bool)) -> Eff es (Maybe (Revision, UTCTime), Recovery)
 productionSample pid tracked released contains = do
   now <- Time.currentTime
-  let fingerprint = do
-        guard $ maybe True ((`elem` ["prod", "production"]) . T.toLower) tracked.environment
+  let production = guard $ maybe True ((`elem` ["prod", "production"]) . T.toLower) tracked.environment
+      fingerprint = do
+        production
         (<> tracked.target) <$> Issues.hashPrefix tracked.kind
       service = tracked.setup.service
       incident = incidentWindow pid tracked.setup.service tracked.environment tracked.createdAt
@@ -831,8 +903,7 @@ productionSample pid tracked released contains = do
         SELECT timestamp, nullif(nullif(context___trace_id, ''), '00000000000000000000000000000000') AS tid,
           resource___service___name = #{service} AS mapped, kind, attributes___http___request___method AS method, attributes___http___route AS route,
           #{fingerprint}::text = ANY(hashes) AS matched,
-          lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
-                        nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,''))) AS version
+          ^{productionRevision} AS version
         FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND ^{traceServices service}
           AND ^{traceEnvironment} IN ('prod','production')
           AND timestamp BETWEEN #{since} AND #{now}
@@ -865,17 +936,26 @@ productionSample pid tracked released contains = do
             | incomplete = SampleUnavailable
             | unknown > 0 || other > 0 = Unversioned other unknown
             | otherwise = NoSample
-      pure $ case find ((> 0) . (.hits) . snd) verified <|> listToMaybe verified of
-        Nothing -> (Nothing, activity)
+          comparison = do
+            production
+            Aeson payload <- tracked.performance
+            Issues.PerformanceP metric <- Issues.parsePayload tracked.kind payload
+            performanceOperation metric
+      case find ((> 0) . (.hits) . snd) verified <|> listToMaybe verified of
+        Nothing -> pure (Nothing, activity)
+        Just (rev, s)
+          | Just operation <- comparison ->
+              (Just (rev, s.at),) <$> measureDeployment pid tracked operation released now rev
         Just (rev, s) ->
-          ( Just (rev, s.at)
-          , case (s.firstRequest, s.lastRequest) of
-              _
-                | s.hits > 0 -> Recurred s.hits
-                | unknown > 0 || incomplete || s.requests == 0 -> activity
-              (Just start, Just end) | s.requests >= 100 && diffUTCTime end start >= 3600 -> Quiet s.requests
-              _ -> Watching s.requests
-          )
+          pure
+            ( Just (rev, s.at)
+            , case (s.firstRequest, s.lastRequest) of
+                _
+                  | s.hits > 0 -> Recurred s.hits
+                  | unknown > 0 || incomplete || s.requests == 0 -> activity
+                (Just start, Just end) | s.requests >= 100 && diffUTCTime end start >= 3600 -> Quiet s.requests
+                _ -> Watching s.requests
+            )
     Left _ -> (Nothing, SampleUnavailable) <$ Log.logWarn "Fix production sample unavailable" (pid, tracked.id)
 
 

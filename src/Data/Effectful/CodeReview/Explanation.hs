@@ -10,6 +10,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isControl, isDigit)
 import Data.Conduit.Combinators qualified as CC
+import Data.Effectful.AgentWorkspace (measuredSpeedup)
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), readPrivateArtifact, sha256, verifyArtifacts)
 import Data.Effectful.CodeReview.Policy (browserCallback, missingBrowserHelper)
 import Data.Effectful.CodeReview.Types hiding (sha256)
@@ -70,7 +71,8 @@ renderExplanation store request = withinBudget $ do
       checks = root </> "fixes" </> toString result.runId.toText </> "checks"
       captured = checks </> "candidates" </> toString result.candidateId.toText
   assertion <- decode @Assertion =<< readPrivateArtifact (checks </> toString result.checkId.toText) "report.json" 65536
-  let cause = result.rootCause
+  let benchmark = measuredSpeedup request.baseline.runtime request.candidate.runtime
+      cause = result.rootCause
       change = result.summary
       before = assertion.failureMessage
       bounded limit value = not (T.null $ T.strip value) && T.length value <= limit && not (T.any (\c -> isControl c && c /= '\n' && c /= '\t') value)
@@ -86,7 +88,7 @@ renderExplanation store request = withinBudget $ do
     let matches (manifest :: Explanation) = (manifest.source, manifest.rendererSha256, manifest.projectId, manifest.runId, manifest.issueId, manifest.candidateId, manifest.head, manifest.checkId, manifest.regressionSha256, manifest.version, manifest.durationMs, manifest.width, manifest.height) == (source, renderer, result.projectId, result.runId, result.issueId, result.candidateId, result.head, result.checkId, result.regressionSha256, 1, 36000, 1280, 720)
     cached <- tryAny do
       manifest <- decode @Explanation =<< readPrivateArtifact directory "manifest.json" 65536
-      ensure $ matches manifest && validExplanation result manifest
+      ensure $ matches manifest && validExplanation result manifest && manifest.benchmark == benchmark
       sizes <- forM (Map.toList manifest.files) \(name, digest) -> do
         bytes <- readPrivateArtifact directory (toString name) (32 * 1048576)
         ensure $ sha256 bytes == digest
@@ -150,7 +152,7 @@ renderExplanation store request = withinBudget $ do
           pure (name, (sha256 bytes, fromIntegral $ BS.length bytes :: Word64))
         elapsed <- subtract started <$> getMonotonicTimeNSec
         videoBytes <- maybe invalid (pure . snd) $ lookup "explanation.mp4" files
-        let manifest = Explanation{version = 1, source, rendererSha256 = renderer, projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = max 1 $ (elapsed + 999999) `div` 1000000, mediaBytes = sum $ map (snd . snd) files, videoBytes, resourceCostStatus = Unpriced, tools = Map.fromList [("ffmpeg", ffmpeg), ("graphviz", graphviz)], files = Map.fromList $ map (second fst) files}
+        let manifest = Explanation{version = 1, source, benchmark, rendererSha256 = renderer, projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = max 1 $ (elapsed + 999999) `div` 1000000, mediaBytes = sum $ map (snd . snd) files, videoBytes, resourceCostStatus = Unpriced, tools = Map.fromList [("ffmpeg", ffmpeg), ("graphviz", graphviz)], files = Map.fromList $ map (second fst) files}
         writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
         for_ ("manifest.json" : map toString mediaFiles) $ sync . (temporary </>)
         sync temporary

@@ -14,7 +14,11 @@ module Models.Telemetry.Telemetry (
   HttpComparison (..),
   httpComparisons,
   selectPerfCandidates,
+  Opportunity (..),
   improvementOpportunities,
+  traceEnvironment,
+  normalizedQuery,
+  queryExecutionNs,
   spanAndRootNames,
   selectClickSpans,
   selectNamedRecords,
@@ -868,6 +872,7 @@ data PerfCandidate = PerfCandidate
   { traceId :: Text
   , parentId :: Maybe Text
   , query :: Text
+  , operationKey :: Text
   , occurrences :: Int
   , durationNs :: Int64
   , at :: UTCTime
@@ -920,14 +925,14 @@ selectPerfCandidates :: DB es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff
 selectPerfCandidates pid from to =
   (,)
     <$> Hasql.interp
-      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
-                      count(*)::bigint, sum(exec_ns)::bigint, min(timestamp), max(resource___service___name), max(attributes___db___system___name)
+      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery}, md5(^{normalizedQuery}),
+                      count(*)::bigint, sum(exec_ns)::bigint, min(timestamp), resource___service___name, max(attributes___db___system___name)
                ^{dbSpans} AND parent_id IS NOT NULL
-               GROUP BY context___trace_id, parent_id, ^{normalizedQuery}
+               GROUP BY context___trace_id, parent_id, ^{normalizedQuery}, resource___service___name
                HAVING count(*) >= 5 AND sum(exec_ns) >= 50000000
                ORDER BY sum(exec_ns) DESC LIMIT 50 |]
     <*> Hasql.interp
-      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
+      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery}, md5(^{normalizedQuery}),
                       1::bigint, exec_ns, timestamp, resource___service___name, attributes___db___system___name
                ^{dbSpans} AND exec_ns > 1000000000
                ORDER BY exec_ns DESC LIMIT 50 |]
@@ -955,6 +960,10 @@ queryExecutionNs = [HI.sql|duration - COALESCE((attributes->'db'->'client'->'con
 
 -- | Repeated work is a lead. Its summed span time can overlap, so it is
 -- unsuitable for estimating CPU costs or predicting latency savings.
+traceEnvironment :: HI.Sql
+traceEnvironment = [HI.sql|lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment'))|]
+
+
 data Opportunity = Opportunity
   { signal :: Text
   , service :: Text
@@ -966,6 +975,8 @@ data Opportunity = Opportunity
   , p95Ms :: Double
   , totalMs :: Double
   , exampleTrace :: Maybe Text
+  , observedAt :: UTCTime
+  , production :: Bool
   }
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON, HI.DecodeRow)
@@ -977,7 +988,8 @@ improvementOpportunities :: DB es => Projects.ProjectId -> UTCTime -> UTCTime ->
 improvementOpportunities pid from to =
   Hasql.interp
     [HI.sql|WITH spans AS (
-       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, nullif(attributes___user___id,'') AS uid,
+       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, timestamp,
+         coalesce(^{traceEnvironment} IN ('prod','production'),false) AS prod, nullif(attributes___user___id,'') AS uid,
          CASE WHEN attributes___db___query___text <> '' THEN 'db'
               WHEN kind = 'server' AND attributes___http___route <> '' THEN 'route'
               WHEN kind = 'client' AND attributes___http___request___resend_count >= 2 AND (attributes___http___response___status_code >= 500 OR attributes___http___response___status_code = 429
@@ -990,9 +1002,10 @@ improvementOpportunities pid from to =
          attributes___http___request___resend_count AS resend
        FROM otel_logs_and_spans
        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND duration > 0
-         AND resource___service___name <> '' AND context___trace_id <> ''
+         AND resource___service___name <> '' AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
+         AND coalesce(^{traceEnvironment}, 'production') IN ('prod','production')
      ), observations AS (
-       SELECT service, tid, max(uid) AS uid, operation,
+       SELECT service, tid, max(uid) AS uid, operation, max(timestamp) AS observed, bool_and(prod) AS prod,
          CASE WHEN source='db' AND parent_id <> '' AND count(*) >= 5 AND sum(ns) >= 50000000 THEN 'n_plus_one'
               WHEN source='db' AND max(ns) >= 1000000000 THEN 'slow_query'
               WHEN source='route' THEN 'slow_endpoint'
@@ -1005,7 +1018,8 @@ improvementOpportunities pid from to =
      ) SELECT signal, CASE WHEN regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$') THEN service ELSE md5(service) END,
               md5(operation), CASE WHEN signal='slow_endpoint' AND regexp_like(operation,'^[A-Z]+ /[a-zA-Z0-9/._:{}*-]{0,160}$') THEN operation END,
               count(DISTINCT tid)::bigint, nullif(count(DISTINCT uid),0)::bigint, max(calls)::bigint,
-              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision, CASE WHEN regexp_like(max(tid),'^[a-f0-9]{32}$') THEN max(tid) END
+              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision, first_value(CASE WHEN regexp_like(tid,'^[a-f0-9]{32}$') THEN tid END ORDER BY observed DESC, tid DESC),
+              max(observed), bool_and(prod) AND regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$')
        FROM observations WHERE signal IS NOT NULL GROUP BY signal, service, operation
        HAVING count(DISTINCT tid) >= 3 AND (signal <> 'slow_endpoint' OR
           (count(DISTINCT tid) FILTER (WHERE ms >= 500) >= 3 AND approx_percentile_cont(ms,0.95) >= 500))
