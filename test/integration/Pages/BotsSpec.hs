@@ -57,6 +57,7 @@ import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
+import Models.Projects.IssueFixes qualified as Fixes
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
@@ -1815,7 +1816,7 @@ spec = around withTestResources do
               ingestSpanReq tr
                 . withSpanKind kind
                 . withSpanDuration 600_000_000
-                $ mkSpanRequest (show i) sid (Just "aa") name [] Nothing (uncurry mkAttr <$> attrs) (mkResource apiKey []) (addUTCTime (-60) now)
+                $ mkSpanRequest (show i) sid (Just "aa") name [] Nothing (uncurry mkAttr <$> attrs) (mkResource apiKey [mkAttr "deployment.environment.name" "production"]) (addUTCTime (-60) now)
             user = ("user.id", "customer-secret-" <> show (i `mod` 2))
             resend status = [("http.request.resend_count", "3"), ("http.response.status_code", status)]
         emit PT.Span'SPAN_KIND_SERVER "1" "GET /orders/secret-value" [user, ("http.route", "/orders/:id"), ("http.request.method", "GET")]
@@ -1823,10 +1824,14 @@ spec = around withTestResources do
         emit PT.Span'SPAN_KIND_CLIENT "3" "redirect" (resend "302")
         ingestSpanReq tr
           . withSpanDuration 1_500_000_000
-          $ mkSpanRequest (show i) "6" (Just "aa") "query" [] Nothing [mkAttr "db.query.text" "SELECT stock FROM inventory"] (mkResource apiKey []) (addUTCTime (-60) now)
+          $ mkSpanRequest (show i) "6" (Just "aa") "query" [] Nothing [mkAttr "db.query.text" "SELECT stock FROM inventory"] (mkResource apiKey [mkAttr "deployment.environment.name" "production"]) (addUTCTime (-60) now)
         for_ ([1 .. 5] :: [Int]) \j -> do
           emit PT.Span'SPAN_KIND_INTERNAL ("4" <> show j) "encode" []
           emit PT.Span'SPAN_KIND_CLIENT ("5" <> show j) "lookup" [("db.query.text", "SELECT price FROM orders WHERE token = 'secret-value' AND id = " <> show j)]
+        for_ (("unlabelled", [], 60) :| [("previous", [mkAttr "deployment.environment.name" "production"], 604860)]) \(service, environment, age) ->
+          ingestSpanReq tr
+            . withSpanDuration 600_000_000
+            $ mkSpanRequest (show i) "9" (Just "aa") "GET /orders" [] Nothing [mkAttr "http.route" "/orders/:id", mkAttr "http.request.method" "GET"] (mkResource apiKey $ mkAttr "service.name" service : environment) (addUTCTime (-age) now)
       seen <- newIORef ""
       let execute config = do
             liftIO $ writeIORef seen $ fromMaybe "" config.customContext
@@ -1834,9 +1839,36 @@ spec = around withTestResources do
       runTestBg now tr $ Jobs.runAIRoutineWith 20_000_000 execute (\_ _ -> pass) tr.trATCtx slot.id slot.scheduledAt
       evidence <- readIORef seen
       T.count "excessive_retries" evidence `shouldBe` 1
+      evidence `shouldContainAll` ["unlabelled", "previous", "\"production\":false", "\"production\":true"]
       evidence `shouldContainAll` ["slow_endpoint", "GET /orders/{id}", "slow_query", "n_plus_one", "excessive_retries", "repeated_work", "\"traces\":3", "\"users\":2", "\"p95Ms\":600", "\"totalMs\":1800"]
       evidence `shouldSatisfy` \s -> not $ any (`T.isInfixOf` s) ["customer-secret", "secret-value", "redirect", "SELECT price"]
       map (.status) <$> runTestBg now tr (Issues.listRoutineRuns pid 10) `shouldReturn` [Issues.RunNoFindings]
+
+      operation <- dbOne @_ @Text tr "SELECT md5('GET /orders/{id}')" ()
+      conversationId <- dbOne tr "SELECT conversation_id FROM apis.ai_routines WHERE id=?" (Only slot.id)
+      let findings = dbQuery tr "SELECT service, title, affected_requests, affected_clients, length(issue_data->>'trace_id') FROM apis.issues WHERE project_id=? AND issue_type='performance'" (Only pid) :: IO [(Text, Text, Int, Int, Int)]
+          propose service beforeAnswer = do
+            at <- dbOne tr "SELECT next_run_at FROM apis.ai_routines WHERE id=?" (Only slot.id)
+            let response = [aesonQQ|{"has_findings":true,"explanation":"Repeated slow calls","improvement":{"signal":"slow_endpoint","service":#{service},"operationKey":#{operation}}}|]
+            runTestBg at tr $ Jobs.runAIRoutineWith 20_000_000 (\_ -> liftIO beforeAnswer $> Right (AI.AgenticChatResult (decodeUtf8 $ AE.encode response) [])) (\_ _ -> pass) tr.trATCtx slot.id at
+          proposeHere = propose ("test-service" :: Text)
+          policy = runTestBg now tr . Issues.setRoutinePolicy (uid tr) pid conversationId
+      proposeHere pass
+      policy Issues.Autonomous
+      proposeHere pass
+      findings `shouldReturn` []
+      void $ runTestBg now tr (Issues.provisionRoutineTemplate project Issues.issueAutofixTemplate)
+      for_ (["other-service", "unlabelled", "previous"] :: [Text]) $ flip propose pass
+      findings `shouldReturn` []
+      replicateM_ 2 $ proposeHere pass
+      findings `shouldReturn` [("test-service", "Slow endpoint GET /orders/{id}", 3, 2, 32)]
+      iid <- dbOne tr "SELECT id FROM apis.issues WHERE project_id=? AND issue_type='performance'" (Only pid)
+      Just issue <- runQueryEffect tr $ Issues.selectIssueById pid iid
+      steps <- runQueryEffect tr $ Fixes.failureTrace issue
+      [step ^? key "httpMethod" . _String | step <- steps, step ^? key "failureSignal" . _Bool == Just True] `shouldBe` [Just "GET"]
+      decodeUtf8 @Text (AE.encode steps) `shouldSatisfy` \s -> not $ any (`T.isInfixOf` s) ["customer-secret", "secret-value", "SELECT price"]
+      proposeHere (policy Issues.Observe)
+      dbOne @_ @Text tr "SELECT status FROM apis.ai_routine_runs WHERE project_id=? ORDER BY started_at DESC LIMIT 1" (Only pid) `shouldReturn` "cancelled"
 
     it "report routines: weekly on by email, daily paused, provisioned once; a run keeps a dated document and mails each highlight with its chart" \tr -> do
       pid <- createTestProject tr "Report routines"

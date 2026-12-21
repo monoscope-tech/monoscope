@@ -512,7 +512,7 @@ explanationProofFixture store outcome request verified =
 fixtureExplanation :: Agent.FixResult -> Agent.Explanation
 fixtureExplanation result =
   let files = Map.fromList [(name, sha256 $ encodeUtf8 name) | asset <- [minBound .. maxBound], let name = Artifacts.assetFile asset]
-   in Agent.Explanation{version = 1, source = T.replicate 64 "c", rendererSha256 = T.replicate 64 "d", projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = 1200, mediaBytes = fromIntegral $ sum $ map (BS.length . encodeUtf8) $ Map.keys files, videoBytes = 15, resourceCostStatus = Agent.Unpriced, tools = Map.fromList [("ffmpeg", "ffmpeg fixture"), ("graphviz", "graphviz fixture")], files}
+   in Agent.Explanation{version = 1, benchmark = Nothing, source = T.replicate 64 "c", rendererSha256 = T.replicate 64 "d", projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = 1200, mediaBytes = fromIntegral $ sum $ map (BS.length . encodeUtf8) $ Map.keys files, videoBytes = 15, resourceCostStatus = Agent.Unpriced, tools = Map.fromList [("ffmpeg", "ffmpeg fixture"), ("graphviz", "graphviz fixture")], files}
 
 
 -- | A node with this many agent slots, for admission.
@@ -708,7 +708,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             else (`SdkResponse` SdkTokens 7 0) <$> next results
     withSdkProvider directory "admission-fixture" provider \models requests -> do
       let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = base, gitToken = "", prompt = "Issue: retry_token must preserve the original retry token.", provider = "admission-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
-          admission = Agent.AdmissionRequest (Agent.FixRequest request (uid 3) imageId) (Agent.TestArtifact "bash regression.sh" testPatch "retry token lost")
+          admission = Agent.AdmissionRequest (Agent.FixRequest request (uid 3) imageId) (Agent.TestArtifact "bash regression.sh" testPatch "retry token lost" Nothing)
           withArtifact artifact = admission{Agent.artifact = artifact}
           checkDecision expected = either (\failure -> readFileBS diagnostic >>= expectationFailure . (toString failure <>) . decodeUtf8) (parse (field "tag") . AE.toJSON >=> (`shouldBe` expected))
           run n acceptStarts (input :: Agent.AdmissionRequest) = do
@@ -778,7 +778,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         diagnostic = directory </> "worker.log"
         uid n = UUIDId $ UUID.fromWords 55 0x4000 0x80000000 n
         testSource = "set -eu\n. ./runtime.sh\nif [ \"$(retry_token original)\" != original ]; then echo 'retry token was lost' >&2; exit 1; fi\n[ \"$(retry_token healthy)\" = healthy ]\necho regression-passed\n" :: ByteString
-        broken = "retry_token() { printf 'dropped\\n'; }" :: Text
+        broken = "retry_token() { if [ \"$1\" = healthy ]; then sleep 0.06; echo healthy; return; fi; printf 'dropped\\n'; }" :: Text
         fixed = "retry_token() { printf '%s\\n' \"$1\"; }" :: Text
         rootCause = "retry_token ignores its argument and drops the retry token." :: Text
         scratchPath = "~/notes/quote's $(touch path-expanded).txt" :: Text
@@ -800,8 +800,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     baseRevision <- either (fail . show) pure $ Agent.mkRevision base
     imageId <- parse (field "manifest" >=> field "identity" >=> field "imageBuildId") prepared
     fingerprint <- parse (field "manifest" >=> field "sha256") prepared :: IO Text
-    let reproduction source = SdkTool "reproduce_issue" $ AE.object $ ["script" AE..= ("bash regression.sh" :: Text), "failureMessage" AE..= ("retry token was lost" :: Text)] <> source
-        frozen = Agent.TestArtifact "bash regression.sh" canonicalPatch "retry token was lost"
+    let workload = ["bash", "-c", ". ./runtime.sh; retry_token healthy"] :: [Text]
+        reproduction source = SdkTool "reproduce_issue" $ AE.object $ ["benchmark" AE..= workload, "script" AE..= ("bash regression.sh" :: Text), "failureMessage" AE..= ("retry token was lost" :: Text)] <> source
+    benchmark <- parse AE.parseJSON $ AE.toJSON workload
+    let frozen = Agent.TestArtifact "bash regression.sh" canonicalPatch "retry token was lost" (Just benchmark)
         steps =
           [ propose
           , bash "rm -f runtime.sh; printf forbidden > runtime.sh"
@@ -970,6 +972,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
       fst (Agent.reviewedFixApproval reviewed) `shouldBe` uid 6
       recordedChecks <- readIORef checks
       map (.status) recordedChecks `shouldBe` [Agent.Failed, Agent.Failed, Agent.Passed, Agent.Failed, Agent.Passed]
+      let timings = map (fmap (.runsNs) . (>>= (.benchmark)) . (.runtime)) recordedChecks
+      map (fmap length) timings `shouldBe` replicate 5 (Just 15)
       map (AE.toJSON . (.workspace)) recordedChecks `shouldBe` replicate 5 (AE.toJSON fingerprint)
       recordedPhases <- readIORef phases
       length recordedPhases `shouldBe` 8
@@ -1913,7 +1917,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
             for_ expectedPatch $ \patch -> readFileBS (artifacts </> toString receipt.checkId.toText </> "test.patch") `shouldReturn` patch
           pure (report, rows, receipts)
         runWith = runOn \sides -> sides
-        runAs sides session script patch = runOn sides session (AE.object ["script" AE..= (script :: Text), "testPatch" AE..= decodeUtf8 @Text patch, "failureMessage" AE..= ("retry token was lost" :: Text)]) (Just patch)
+        fixtureArtifact script patch = AE.object ["script" AE..= (script :: Text), "testPatch" AE..= decodeUtf8 @Text patch, "failureMessage" AE..= ("retry token was lost" :: Text)]
+        runAs sides session script patch = runOn sides session (fixtureArtifact script patch) (Just patch)
         run = runAs \sides -> sides
         statuses rows = traverse (parse $ field "status") rows :: IO [Text]
     -- A second review held three of four slots for five minutes on #1423. The last slot sat idle.
@@ -1924,6 +1929,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
         Timeout.timeout 60000000 (runWith 24 single Nothing >>= \(_, results, _) -> statuses results) `shouldReturn` Just ["failed", "passed"]
     (report, rows, receipts) <- run 3 "bash regression.sh" testPatch
     statuses rows `shouldReturn` ["failed", "passed"]
+    let benchmark script command = withKey "benchmark" (AE.toJSON (["bash", "-c", command] :: [Text])) $ fixtureArtifact script testPatch
+        measure session command = runWith session (benchmark "bash regression.sh" command) (Just testPatch)
+    (_, hidden, _) <- runOn (take 1) 23 (benchmark "cp runtime.sh .original; echo 'retry_token() { echo changed; }' > runtime.sh; bash regression.sh" "cp .original runtime.sh; echo ok") (Just testPatch)
+    statuses hidden `shouldReturn` ["invalidated"]
+    (changed, changedRows, _) <- measure 21 ". ./runtime.sh; retry_token original"
+    statuses changedRows `shouldReturn` ["failed", "invalidated"]
+    (unstable, unstableRows, _) <- measure 22 "if test -f .seen; then echo cached; else echo fresh; touch .seen; fi"
+    statuses unstableRows `shouldReturn` ["blocked", "blocked"]
+    length . ordNub <$> traverse (parse $ field @Text "regressionSha256") [report, changed, unstable] `shouldReturn` 3
     -- proofSides_runConcurrently: without a frozen test patch the base and head VMs run at once, on two verifier slots.
     started <- getMonotonicTime
     (_, proofRows, proofReceipts) <- runWith 20 (AE.object ["script" AE..= ("sleep 5; echo proved" :: Text), "failureMessage" AE..= ("never" :: Text)]) Nothing
@@ -2746,7 +2760,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         $ scripted (Just store) "test/fixtures/native-checkout-agent.mjs" [marker]
         $ Agent.admitRegression
           Agent.Isolated
-          (Agent.AdmissionRequest fixRequest $ Agent.TestArtifact "false" "test patch" "failure")
+          (Agent.AdmissionRequest fixRequest $ Agent.TestArtifact "false" "test patch" "failure" Nothing)
           (const $ pure $ Left "Unexpected memory request")
           (const $ liftIO $ modifyIORef' events (<> ["Forbidden admission replay"]))
           (const pass)
@@ -2807,7 +2821,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fmap Agent.verifiedFixResult <$> verify request `shouldReturn` Right result
     snapshot <- Checkout.withCheckout store (Checkout.VerifiedCandidate request) (\prepared evidence _ -> pure (AE.toJSON prepared, evidence))
     (_, preparedFiles) <- either (fail . toString) pure snapshot
-    let reviewInput = AE.object ["result" AE..= result, "regression" AE..= Agent.TestArtifact (decodeUtf8 script) (decodeUtf8 testPatch) "retry token lost", "baseline" AE..= request.baseline, "candidate" AE..= request.candidate]
+    let reviewInput = AE.object ["result" AE..= result, "regression" AE..= Agent.TestArtifact (decodeUtf8 script) (decodeUtf8 testPatch) "retry token lost" Nothing, "baseline" AE..= request.baseline, "candidate" AE..= request.candidate]
         peerFiles = Map.fromList [("/run/monoscope-fix-review.json", toStrict $ AE.encode reviewInput), ("/run/monoscope-fix-review-base.log", baselineLog), ("/run/monoscope-fix-review-head.log", candidateLog)] :: Map Text ByteString
     preparedFiles `shouldBe` peerFiles
     for_ files \(path, bytes) -> do
@@ -5563,7 +5577,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (mapping, issue, base) <- fixFixture tr "admission-protocol"
     let uid n = UUIDId $ UUID.fromWords 94 0 0 n
         fid = uid 2
-        artifact = Agent.TestArtifact "bash regression.sh" "native test patch" "retry token lost"
+        artifact = Agent.TestArtifact "bash regression.sh" "native test patch" "retry token lost" Nothing
     runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (uid 3)) `shouldReturn` Just fid
     for_ ["", "--reject", "--tampered", "--skip", "--check", "--post-query"] \mode -> do
       attempt <- maybe (fail "Admission attempt missing") pure =<< runQueryEffect tr (Usage.startAttempt testPid (Usage.Fix fid) "fixture" "gpt-5.6-luna#high")
@@ -5965,6 +5979,51 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
     null <$> published `shouldReturn` True
     candidates `shouldReturn` []
+
+  it "autofix_comparesOnlyVersionedProductionSamplesForTheMeasuredOperation" \tr -> do
+    setup tr
+    [mapping] <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
+    base <- fixRevision revision
+    release <- fixRevision $ T.replicate 40 "6"
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        at n = addUTCTime (n * 3600) frozenTime
+        metric = Issues.PerformanceData Issues.PKSlowEndpoint Nothing Nothing "GET /items/:id" Nothing 1 800 "signal" (at (-1)) Nothing
+        traffic hour ver env route duration count =
+          telemetryDbExec
+            tr
+            [sql| INSERT INTO otel_logs_and_spans
+              (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, summary, duration,
+               attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version)
+              SELECT concat(?,lpad(cast(i AS text),27,'0')) AS id, ?, ? AS ts, ? AS started, ? AS stamp, 'server', 'test-service',
+                     concat(?,lpad(cast(i AS text),27,'0')) AS tid, ARRAY['GET'], ?, 'GET', ? AS route, ? AS env, ? AS version FROM generate_series(1,?) AS series(i)|]
+            (show @Text (hour, ver), testPid, at hour, at hour, at hour, show @Text hour, duration :: Int64, route :: Text, env :: Text, ver :: Maybe Text, count :: Int)
+    issue <- seedIssue tr (issueSeed Issues.Performance "perf-route"){service = Just "test-service", environment = Just "production", payload = AE.toJSON metric}
+    let fid = Fixes.runName issue base (UUIDId UUID.nil)
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET result=?, investigation='{}', finished_at=? WHERE run_id=?" (Aeson $ AE.object ["head" AE..= release], frozenTime, fid)
+    runQueryEffect tr (Fixes.recordPublication testPid fid $ Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" release "source" "media" True Publication.Open) `shouldReturn` True
+    [tracked] <- runTestBg (at 2) tr $ Fixes.duePublications testPid
+    let observe publication = snd <$> runTestBg (at 2) tr (Fixes.productionSample testPid publication (at 0) $ pure . Right . (== release))
+        sample = observe tracked
+        deployed = Just $ Fixes.revisionText release
+    traffic (-1.9) (Just revision) "production" "/items/:id" 800000000 50
+    traffic (-0.5) (Just revision) "production" "/items/:id" 800000000 50
+    traffic 0.1 deployed "production" "/items/:id" 300000000 50
+    traffic 0.4 deployed "staging" "/items/:id" 1200000000 100
+    traffic 0.6 deployed "production" "/other" 1200000000 100
+    traffic 0.8 Nothing "production" "/items/:id" 1200000000 100
+    traffic 1.1 (Just revision) "production" "/items/:id" 1200000000 100
+    traffic 1.1 deployed "production" "/items/:id" 300000000 100
+    sample `shouldReturn` Fixes.NoSample
+    traffic 1.5 deployed "production" "/items/:id" 300000000 50
+    observe tracked{Fixes.environment = Just "staging"} `shouldReturn` Fixes.NoSample
+    let measured = Fixes.Measured (Fixes.MetricWindow 100 800 1) (Fixes.MetricWindow 100 300 1)
+        outcome = Fixes.MergedPR release $ Fixes.Deployed release (at 0) measured
+    sample `shouldReturn` measured
+    runTestBg (at 2) tr $ Fixes.observePublication testPid tracked (Just (release, outcome))
+    map (.outcome) <$> runQueryEffect tr (Fixes.publications testPid user [fid]) `shouldReturn` [Just outcome]
+    null <$> runTestBg (at 4) tr (Fixes.duePublications testPid) `shouldReturn` True
 
   it "autofix_sanitizesFailureTraceToOperationAndTimingWithoutRequestOrSpanData" \tr -> do
     (_, issue, _) <- fixFixture tr "trace-shape"

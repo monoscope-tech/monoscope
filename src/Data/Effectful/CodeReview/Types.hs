@@ -2,7 +2,7 @@ module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaiting
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
-import Data.Effectful.AgentWorkspace (AllocationReceipt, CheckRuntime, TestArtifact (..), VmShape, allocationAttempt, allocationId)
+import Data.Effectful.AgentWorkspace (AllocationReceipt, CheckRuntime, Speedup, TestArtifact (..), VmShape, allocationAttempt, allocationId)
 import Data.Effectful.CodeReview.Policy (missingBrowserHelper)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -419,9 +419,14 @@ data Explanation = Explanation
   , resourceCostStatus :: PricingStatus
   , tools :: Map Text Text
   , files :: Map Text Text
+  , benchmark :: Maybe Speedup
   }
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving anyclass (AE.FromJSON)
+
+
+instance AE.ToJSON Explanation where
+  toJSON = AE.genericToJSON AE.defaultOptions{AE.omitNothingFields = True}
 
 
 validExplanation :: FixResult -> Explanation -> Bool

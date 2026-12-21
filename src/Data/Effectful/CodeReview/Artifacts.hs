@@ -3,12 +3,12 @@
 module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, checkFixDiff, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
 
 import Data.Aeson qualified as AE
-import Data.Aeson.Encoding qualified as Encoding
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isHexDigit)
+import Data.Effectful.AgentWorkspace qualified as Workspace
 import Data.Effectful.CodeReview.Types hiding (sha256)
 import Data.Map.Strict qualified as Map
 import Data.Scientific (Scientific)
@@ -85,6 +85,7 @@ data Execution = Execution
   , sourceAfter :: Text
   , testFilesSha256 :: Text
   , testPatchDisposition :: Placement
+  , benchmark :: Maybe Workspace.Trial
   }
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
@@ -101,6 +102,7 @@ data Report rows = Report
   , testPatchSha256 :: Text
   , regressionSha256 :: Text
   , failureMessage :: Text
+  , benchmark :: Maybe Workspace.Workload
   , status :: ReportStatus
   , results :: rows
   }
@@ -142,6 +144,7 @@ verifyEvidence store repository result baseline candidate directory = do
   (report, artifact, execution) <- readEvidence @(Execution, Execution) store (result.projectId, result.runId, result.attemptId) candidate
   let (baseRow, headRow) = report.results
   requireEvidence $ baseRow.testFilesSha256 == headRow.testFilesSha256
+  requireEvidence $ isNothing artifact.benchmark || isJust (Workspace.measuredSpeedup baseline.runtime candidate.runtime)
   (baseLog, headLog) <- (,) <$> verifiedLog execution report (baseRow, baseline) <*> verifiedLog execution report (headRow, candidate)
   checkout <- verifyCandidate store repository result directory
   pure (checkout, ReviewEvidence artifact baseLog headLog)
@@ -161,8 +164,8 @@ readEvidence store (project, run, attempt) receipt = do
   case report.status of Completed -> pass
   script <- readPrivateArtifact directory "script.sh" 262144
   patch <- readPrivateArtifact directory "test.patch" 1048576
-  let artifact = TestArtifact (decodeUtf8 script) (decodeUtf8 patch) report.failureMessage
-  requireEvidence $ sha256 script == receipt.scriptSha256 && sha256 patch == report.testPatchSha256 && not (T.null report.failureMessage) && testArtifactHash artifact == report.regressionSha256
+  let artifact = TestArtifact (decodeUtf8 script) (decodeUtf8 patch) report.failureMessage report.benchmark
+  requireEvidence $ sha256 script == receipt.scriptSha256 && sha256 patch == report.testPatchSha256 && not (T.null report.failureMessage) && Workspace.testArtifactHash artifact == report.regressionSha256
   pure (report, artifact, directory)
 
 
@@ -171,6 +174,7 @@ verifiedLog directory report (row, receipt) = do
   requireEvidence $ receipt.attemptId == report.attemptId && receipt.checkId == report.id && regressionHash receipt.regression == Just report.regressionSha256
   requireEvidence $ receipt.cpus > 0 && receipt.memoryMiB > 0 && receipt.logBytes <= 1048576
   requireEvidence $ (row.id, row.side, revisionText row.revision, row.status, row.exitCode, row.logBytes, row.logSha256) == (receipt.id, receipt.side, receipt.revision, receipt.status, receipt.exitCode, receipt.logBytes, receipt.logSha256)
+  requireEvidence $ (receipt.runtime >>= (.benchmark)) == row.benchmark && isJust report.benchmark == isJust row.benchmark
   requireEvidence $ row.durationMs >= 0 && ceiling @Scientific @Integer row.durationMs == toInteger receipt.durationMs
   requireEvidence $ (row.configuredResources.cpus, row.configuredResources.memoryMiB) == (receipt.cpus, receipt.memoryMiB)
   requireEvidence $ digest row.sourceBefore && row.sourceBefore == row.sourceAfter && digest row.testFilesSha256 && Just row.testPatchDisposition == regressionPlacement receipt.regression
@@ -501,11 +505,7 @@ retainAdmission artifacts job artifact rationale = do
 
 
 admissionMetadata :: FixRequest -> TestArtifact -> Text -> AE.Value
-admissionMetadata job artifact rationale = AE.object ["projectId" AE..= job.request.projectId, "runId" AE..= job.request.runId, "issueId" AE..= job.issueId, "attemptId" AE..= job.request.attemptId, "base" AE..= job.request.base, "regressionSha256" AE..= testArtifactHash artifact, "rationale" AE..= rationale]
-
-
-testArtifactHash :: TestArtifact -> Text
-testArtifactHash artifact = sha256 $ toStrict $ Encoding.encodingToLazyByteString $ Encoding.pairs ("script" AE..= artifact.script <> "testPatch" AE..= artifact.testPatch <> "failureMessage" AE..= artifact.failureMessage)
+admissionMetadata job artifact rationale = AE.object ["projectId" AE..= job.request.projectId, "runId" AE..= job.request.runId, "issueId" AE..= job.issueId, "attemptId" AE..= job.request.attemptId, "base" AE..= job.request.base, "regressionSha256" AE..= Workspace.testArtifactHash artifact, "rationale" AE..= rationale]
 
 
 writePrivateArtifact :: FilePath -> FilePath -> LBS.ByteString -> IO ()

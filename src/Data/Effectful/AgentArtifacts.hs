@@ -1,12 +1,13 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarkerPrefix, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
+module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarkerPrefix, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, benchmarkSummary, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
 
 import Conduit (runConduit, (.|))
 import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isHexDigit, isLower, toLower)
 import Data.Conduit.Combinators qualified as CC
+import Data.Effectful.AgentWorkspace (Speedup (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Explanation qualified as Media
 import Data.Effectful.CodeReview.Types (revisionText)
@@ -19,6 +20,7 @@ import Effectful.Dispatch.Dynamic
 import Effectful.TH
 import Network.Minio qualified as Minio
 import Network.URI (URI (..), URIAuth (..), parseURI)
+import Numeric (showFFloat)
 import Pkg.DeriveUtils (WrappedEnumSC (..))
 import Pkg.Minio qualified as Storage
 import Relude
@@ -148,6 +150,15 @@ runAgentArtifactsReal ctx = interpret_ \case
         ]
 
 
+-- >>> benchmarkSummary (Speedup 60200000 10500000)
+-- "Median sandbox time fell from 60.20 ms to 10.50 ms across 15 timed runs per revision with identical output."
+benchmarkSummary :: Speedup -> Text
+benchmarkSummary result =
+  "Median sandbox time fell from " <> ms result.baseMedianNs <> " to " <> ms result.headMedianNs <> " across 15 timed runs per revision with identical output."
+  where
+    ms ns = toText (showFFloat (Just 2) (fromIntegral ns / 1e6 :: Double) "") <> " ms"
+
+
 publicationDescription :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure Text
 publicationDescription issue result explanation origin = do
   unless ((result.projectId, result.runId, result.issueId, result.candidateId, result.head, result.checkId, result.regressionSha256) == (explanation.projectId, explanation.runId, explanation.issueId, explanation.candidateId, explanation.head, explanation.checkId, explanation.regressionSha256)) $ Left InvalidArtifact
@@ -170,7 +181,7 @@ publicationDescription issue result explanation origin = do
       , "| :-- | :-- | :-- |"
       , "| Regression test | ❌ Fails | ✅ Passes |"
       , ""
-      , "**Proof:** Monoscope's proof and impact review of this pull request posts below, recording the behaviour on the base branch and on this one. [Verification evidence and walkthrough](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
+      , foldMap ((<> "\n\n") . benchmarkSummary) explanation.benchmark <> "**Proof:** Monoscope's proof and impact review of this pull request posts below, recording the behaviour on the base branch and on this one. [Verification evidence and walkthrough](<" <> project <> "/issue-fixes/" <> result.runId.toText <> ">)"
       , ""
       , fixMarker result explanation
       ]

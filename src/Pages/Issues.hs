@@ -1088,6 +1088,14 @@ issueDetailPage v@IssueView{..} = div_ [class_ "flex h-full overflow-hidden rela
   aiSidePanel_ pid issue.id requestId
 
 
+databaseSignal :: Issues.PerformanceData -> Bool
+databaseSignal d = d.kind `elem` [Issues.PKNPlusOne, Issues.PKSlowQuery]
+
+
+performanceIcon :: Issues.PerformanceData -> Text
+performanceIcon d = bool "gauge-high" "database" $ databaseSignal d
+
+
 -- | Title, culprit, the state line, the Events figure, then the workflow bar — the
 -- zone that identifies the issue and acts on it, full width above both columns.
 issueHeader_ :: IssueView -> Html ()
@@ -1131,7 +1139,7 @@ issueHeader_ v@IssueView{..} = header_ [class_ "max-md:px-3 px-4 max-md:pt-4 pt-
           Just (Issues.FeedbackP d) -> metadataChip_ "comment" $ fromMaybe "Anonymous" (d.userName <|> d.contactEmail)
           Just (Issues.UptimeP d) -> metadataChip_ "clock" $ "Down since " <> agoText now d.downSince
           Just (Issues.FrontendP d) -> metadataChip_ "arrow-pointer" $ bool "Dead click" "Rage click" (d.kind == Issues.FKRageClick)
-          Just (Issues.PerformanceP d) -> metadataChip_ "database" $ unwords $ catMaybes [Just (bool "Slow query" "N+1 query" (d.kind == Issues.PKNPlusOne)), d.dbSystem]
+          Just (Issues.PerformanceP d) -> metadataChip_ (performanceIcon d) $ unwords $ catMaybes [Just (Issues.performanceLabel d.kind), d.dbSystem]
           Nothing -> unparsablePayload_
     -- The chart's own total, hoisted: `naked` suppresses the widget's value slot, so
     -- this is the only place it renders and it cannot disagree with the chart.
@@ -1607,13 +1615,13 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
       Just (Issues.PerformanceP d) ->
         evidence
           "issue-span-evidence"
-          "database"
+          (performanceIcon d)
           "Span evidence"
           [ ("transaction", d.transaction)
           , ("parent span", d.parentSpan)
-          , (bool "slow query" ("repeating query (\x00d7" <> show d.repeatCount <> ")") (d.kind == Issues.PKNPlusOne), Just d.query)
+          , (case d.kind of Issues.PKNPlusOne -> "repeating query (\x00d7" <> show d.repeatCount <> ")"; Issues.PKSlowQuery -> "slow query"; Issues.PKSlowEndpoint -> "route"; (Issues.PKExcessiveRetries; Issues.PKRepeatedWork) -> "operation key", Just d.query)
           , ("database", d.dbSystem)
-          , ("duration impact", Just $ show @Text (round d.durationImpactMs :: Int) <> " ms")
+          , (if databaseSignal d then "duration impact" else "p95 duration", Just $ show @Text (round d.durationImpactMs :: Int) <> " ms")
           , ("trace.id", Just d.traceId)
           ]
       Just (Issues.QueryAlertP d) ->

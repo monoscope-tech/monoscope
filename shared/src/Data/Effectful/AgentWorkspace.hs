@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, CheckRuntime (..), RestoreStages (..), checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, CheckRuntime (..), Workload, Trial (..), Speedup (..), measuredSpeedup, testArtifactHash, RestoreStages (..), checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -134,7 +134,61 @@ hostAllocation :: UUIDId "agent_allocation" -> UUIDId "agent_attempt" -> Word64 
 hostAllocation identifier attempt durationMs = AllocationReceipt . uncurry (AllocationData identifier attempt durationMs) agentResources
 
 
-data TestArtifact = TestArtifact {script :: Text, testPatch :: Text, failureMessage :: Text}
+-- | The agent proposes only the workload. Its measurements and output digest
+-- come from the verifier, on the same VM and budget as the frozen regression.
+--
+-- >>> let parse args = AE.decode @Workload (AE.encode (args :: [Text]))
+-- >>> (fmap AE.toJSON $ parse ["bash","fixture.sh"]) == Just (AE.toJSON (["bash","fixture.sh"] :: [Text]))
+-- True
+-- >>> all (isNothing . parse) [[], ["bad\0arg"], replicate 65 "echo", [T.replicate 2049 "x"]]
+-- True
+newtype Workload = Workload (NonEmpty Text)
+  deriving stock (Eq, Show)
+  deriving newtype (AE.ToJSON)
+
+
+instance AE.FromJSON Workload where
+  parseJSON value = do
+    argv <- AE.parseJSON value
+    unless (length argv <= 64 && all valid argv && BS.length (toStrict $ AE.encode argv) <= 8192) $ fail "Supply a benchmark command of at most 64 arguments and 8 KiB"
+    pure $ Workload argv
+    where
+      valid arg = not (T.null arg || T.any (== '\0') arg) && T.length arg <= 2048
+
+
+data Trial = Trial {runsNs :: [Word64], outputSha256 :: Fingerprint}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data Speedup = Speedup {baseMedianNs :: Word64, headMedianNs :: Word64}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | For 15 observations the fourth and twelfth order statistics bound a
+-- two-sided sign interval for the median (96.5% under independent sampling).
+-- Require separation and identical output. Only expose the two medians.
+--
+-- >>> let runs n = Trial (replicate 15 n) (sha "same result")
+-- >>> speedup (runs 4) (runs 2) == Just (Speedup 4 2)
+-- True
+-- >>> let slowTail = Trial ([1..11] <> [13..16]) (sha "same result")
+-- >>> map (speedup (runs 12)) [slowTail, (runs 1){runsNs = [1]}, (runs 1){outputSha256 = sha "changed"}]
+-- [Nothing,Nothing,Nothing]
+speedup :: Trial -> Trial -> Maybe Speedup
+speedup before after = do
+  guard $ before.outputSha256 == after.outputSha256
+  (lo, base, _) <- interval before
+  (_, candidate, hi) <- interval after
+  Speedup base candidate <$ guard (hi < lo)
+  where
+    interval trial = case sort trial.runsNs of
+      [smallest, _, _, lo, _, _, _, middle, _, _, _, hi, _, _, _] | smallest > 0 -> Just (lo, middle, hi)
+      _ -> Nothing
+
+
+data TestArtifact = TestArtifact {script :: Text, testPatch :: Text, failureMessage :: Text, benchmark :: Maybe Workload}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
@@ -142,13 +196,13 @@ data TestArtifact = TestArtifact {script :: Text, testPatch :: Text, failureMess
 -- | The patch is kept without the @*** Begin Patch@ / @*** End Patch@ envelope agents' patch tools wrap
 -- around a diff: git rejects it as a corrupt patch, and a fix run spent every reproduction on that.
 --
--- >>> (\(TestArtifact _ patch _) -> patch) <$> mkTestArtifact "cabal test" "diff --git a/x b/x\n+y\n*** End Patch\n" "boom"
+-- >>> (\(TestArtifact _ patch _ _) -> patch) <$> mkTestArtifact "cabal test" "diff --git a/x b/x\n+y\n*** End Patch\n" "boom" Nothing
 -- Right "diff --git a/x b/x\n+y\n"
--- >>> mkTestArtifact "cabal test" "*** Begin Patch\n*** End Patch\n" "boom"
+-- >>> mkTestArtifact "cabal test" "*** Begin Patch\n*** End Patch\n" "boom" Nothing
 -- Left "Invalid regression artifact"
-mkTestArtifact :: Text -> Text -> Text -> Either Text TestArtifact
-mkTestArtifact script raw failure
-  | validArtifact script (Just patch) failure = Right $ TestArtifact script patch failure
+mkTestArtifact :: Text -> Text -> Text -> Maybe Workload -> Either Text TestArtifact
+mkTestArtifact script raw failure benchmark
+  | validArtifact script (Just patch) failure = Right $ TestArtifact script patch failure benchmark
   | otherwise = Left "Invalid regression artifact"
   where
     envelope = (`elem` ["*** Begin Patch", "*** End Patch"])
@@ -157,7 +211,7 @@ mkTestArtifact script raw failure
 
 instance AE.FromJSON TestArtifact where
   parseJSON =
-    AE.withObject "Regression artifact" (\fields -> mkTestArtifact <$> fields AE..: "script" <*> fields AE..: "testPatch" <*> fields AE..: "failureMessage" >>= either (fail . toString) pure)
+    AE.withObject "Regression artifact" (\fields -> mkTestArtifact <$> fields AE..: "script" <*> fields AE..: "testPatch" <*> fields AE..: "failureMessage" <*> fields AE..:? "benchmark" >>= either (fail . toString) pure)
 
 
 validArtifact :: Text -> Maybe Text -> Text -> Bool
@@ -554,9 +608,23 @@ instance AE.FromJSON ResumeResult where
     _ -> flip ResumeResult Nothing <$> AE.parseJSON value
 
 
-data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Word64, setupMs :: Maybe Word64, pgHit :: Maybe Bool, pgReadyMs :: Maybe Word64, listenerSha256 :: Maybe Fingerprint}
+data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Word64, setupMs :: Maybe Word64, pgHit :: Maybe Bool, pgReadyMs :: Maybe Word64, listenerSha256 :: Maybe Fingerprint, benchmark :: Maybe Trial}
   deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving anyclass (AE.FromJSON)
+
+
+-- Replaying an older receipt must produce the identical JSON object.
+instance AE.ToJSON CheckRuntime where
+  toJSON timing = case AE.genericToJSON AE.defaultOptions timing of
+    AE.Object fields | isNothing timing.benchmark -> AE.Object $ KM.delete "benchmark" fields
+    value -> value
+
+
+measuredSpeedup :: Maybe CheckRuntime -> Maybe CheckRuntime -> Maybe Speedup
+measuredSpeedup baseline candidate = do
+  before <- baseline >>= (.benchmark)
+  after <- candidate >>= (.benchmark)
+  speedup before after
 
 
 data Execution = Execution {exitCode :: Int, stdout :: Text, stderr :: Maybe Text}
@@ -579,8 +647,7 @@ newtype Identifier (kind :: Symbol) = Identifier UUID
 data RegressionOptions = RegressionOptions {artifactDir :: FilePath, checkout :: FilePath, image :: Text, bridge :: FilePath, sideSeconds :: Int, shape :: VmShape}
 
 
-data Artifact = Artifact {script :: Text, testPatch :: Maybe Text, failureMessage :: Text}
-  deriving stock (Generic)
+data Artifact = Artifact {script :: Text, testPatch :: Maybe Text, failureMessage :: Text, benchmark :: Maybe Workload}
 
 
 data TestFile = TestFile {path :: Text, content :: Text}
@@ -628,22 +695,24 @@ instance AE.FromJSON TestFiles where
     pure $ TestFiles files
 
 
-data ArtifactInput = ExistingArtifact Artifact | FileArtifact Text TestFiles Text
+data ArtifactInput = ExistingArtifact Artifact | FileArtifact Text TestFiles Text (Maybe Workload)
 
 
 instance AE.FromJSON ArtifactInput where
   parseJSON = AE.withObject "Frozen regression" \fields -> do
     script <- fields AE..: "script"
+    benchmark <- fields AE..:? "benchmark"
     failure <- fields AE..: "failureMessage"
     unless (validArtifact script Nothing failure) $ fail "Invalid regression artifact"
     case KM.lookup "testFiles" fields of
       Just value -> do
         when (KM.member "testPatch" fields) $ fail "Supply test files or a test patch, not both"
-        FileArtifact script <$> AE.parseJSON value <*> pure failure
+        FileArtifact script <$> AE.parseJSON value <*> pure failure <*> pure benchmark
       Nothing -> do
         patch <- fields AE..:? "testPatch"
         unless (validArtifact script patch failure) $ fail "Invalid regression artifact"
-        pure $ ExistingArtifact $ Artifact script patch failure
+        when (isJust benchmark && isNothing patch) $ fail "A benchmark needs a frozen regression"
+        pure $ ExistingArtifact $ Artifact script patch failure benchmark
 
 
 data Snapshot = Snapshot {path :: FilePath, sha256 :: Fingerprint}
@@ -733,12 +802,13 @@ instance AE.ToJSON CheckExecution where
            , "sourceAfter" AE..= value.sourceAfter
            , "testFilesSha256" AE..= value.testFilesSha256
            , "testPatchDisposition" AE..= value.testPatchDisposition
+           , "benchmark" AE..= (value.runtime >>= (.benchmark))
            ]
     where
       fields key = ["id" AE..= key.id, "side" AE..= key.side, "revision" AE..= key.revision]
 
 
-data RegressionReport = RegressionReport {id :: Identifier "check", projectId :: ProjectId, runId :: Identifier "run", attemptId :: Identifier "attempt", imageBuildId :: ImageId, workspace :: Maybe Fingerprint, createdAt :: UTCTime, scriptSha256 :: Fingerprint, testPatchSha256 :: Maybe Fingerprint, regressionSha256 :: Fingerprint, failureMessage :: Text, status :: ReportState, results :: [CheckExecution]}
+data RegressionReport = RegressionReport {id :: Identifier "check", projectId :: ProjectId, runId :: Identifier "run", attemptId :: Identifier "attempt", imageBuildId :: ImageId, workspace :: Maybe Fingerprint, createdAt :: UTCTime, scriptSha256 :: Fingerprint, testPatchSha256 :: Maybe Fingerprint, regressionSha256 :: Fingerprint, failureMessage :: Text, benchmark :: Maybe Workload, status :: ReportState, results :: [CheckExecution]}
   deriving stock (Generic)
   deriving anyclass (AE.ToJSON)
 
@@ -1349,14 +1419,39 @@ regressionLogs options result =
   ]
 
 
+artifactHash :: Artifact -> Fingerprint
+artifactHash artifact = sha $ toStrict $ Encoding.encodingToLazyByteString $ Encoding.pairs ("script" AE..= artifact.script <> "testPatch" AE..= artifact.testPatch <> "failureMessage" AE..= artifact.failureMessage <> foldMap ("benchmark" AE..=) artifact.benchmark)
+
+
+testArtifactHash :: TestArtifact -> Text
+testArtifactHash artifact = digestText $ artifactHash $ Artifact artifact.script (Just artifact.testPatch) artifact.failureMessage artifact.benchmark
+
+
+runWorkload :: RPC -> Workload -> IO (Maybe Trial)
+runWorkload rpc (Workload argv) = runMaybeT do
+  let execute = do
+        start <- liftIO getMonotonicTimeNSec
+        result <- liftIO $ rpc @Execution $ Execute $ GuestCommand (agentCommand $ toList argv) (Just "/workspace") False
+        end <- liftIO getMonotonicTimeNSec
+        let output = encodeUtf8 result.stdout
+        guard $ result.exitCode == 0 && end > start && BS.length output <= 4096 && not (T.null $ T.strip result.stdout) && not (T.any (== '\xfffd') result.stdout)
+        pure (end - start, sha output)
+  (_, expected) <- execute
+  let sample = do
+        (ns, digest) <- execute
+        ns <$ guard (digest == expected)
+  void sample
+  Trial <$> replicateM 15 sample <*> pure expected
+
+
 verifyRegression :: RegressionOptions -> RegressionRequest ArtifactInput -> IO RegressionResult
 verifyRegression options request = do
   artifact <- case request.artifact of
     ExistingArtifact value -> pure value
-    FileArtifact script files failure -> do
+    FileArtifact script files failure benchmark -> do
       let Revision base = request.base
       patch <- renderTestPatch options.checkout base files >>= either (throwIO . TestFilesRejected) pure
-      pure $ Artifact script (Just patch) failure
+      pure $ Artifact script (Just patch) failure benchmark
   verifyArtifactRegression options request{artifact}
 
 
@@ -1397,7 +1492,7 @@ verifyArtifactRegression options request = do
         baselineFor side = if side == Head then fromMaybe request.workspace request.headWorkspace else request.workspace
         hashOf = \case Pristine -> Nothing; PreparedCheckpoint snapshot -> Just snapshot.sha256
         workspaceHash = hashOf request.workspace
-        template = RegressionReport checkId request.projectId request.runId request.attemptId request.imageBuildId workspaceHash created (sha $ encodeUtf8 artifact.script) (sha . encodeUtf8 <$> artifact.testPatch) (sha $ toStrict $ Encoding.encodingToLazyByteString $ AE.genericToEncoding AE.defaultOptions artifact) artifact.failureMessage Running []
+        template = RegressionReport checkId request.projectId request.runId request.attemptId request.imageBuildId workspaceHash created (sha $ encodeUtf8 artifact.script) (sha . encodeUtf8 <$> artifact.testPatch) (artifactHash artifact) artifact.failureMessage artifact.benchmark Running []
     createDirectory directory
     Posix.setFileMode directory 0o700
     sync root
@@ -1508,13 +1603,22 @@ verifyArtifactRegression options request = do
                 change $ \measured -> measured{reason = Just "Candidate changed the frozen regression files"}
                 invalid
             preparedAt <- getMonotonicTimeNSec
-            change $ \measured -> measured{runtime = Just $ CheckRuntime stages ((preparedAt - started) `div` 1000000) Nothing Nothing Nothing Nothing}
+            let timing = CheckRuntime stages ((preparedAt - started) `div` 1000000) Nothing Nothing Nothing Nothing
+            change $ \measured -> measured{runtime = Just $ timing Nothing}
             result <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-regression.sh"]) (Just "/workspace") False) logPath checkLogLimit CloseSandbox
             case result of
               LogLimit -> change $ \measured -> measured{status = OutputLimit, reason = Just "Check output limit"}
               Exited exit -> do
                 change $ \measured -> measured{exitCode = Just exit}
-                after <- sourceHash "/run/monoscope-baseline-paths"
+                afterTest <- sourceHash "/run/monoscope-baseline-paths"
+                (after, trial) <- case artifact.benchmark of
+                  Just workload | afterTest == before -> do
+                    samples <- runWorkload rpc workload
+                    (,samples) <$> sourceHash "/run/monoscope-baseline-paths"
+                  _ -> pure (afterTest, Nothing)
+                let runtime = Just $ timing trial
+                change $ \measured -> measured{runtime}
+                baseline <- (viaNonEmpty head >=> (.runtime)) <$> readIORef receipts
                 logBytes <- readBounded logPath (fromIntegral checkLogLimit)
                 -- Build tools report a killed compiler in their own exit codes (cargo exits 101), so the guest kernel's count says whether memory ran out.
                 outOfMemory <-
@@ -1525,6 +1629,8 @@ verifyArtifactRegression options request = do
                       | before /= after = (Invalidated, Just "Tracked source changed during the check")
                       | outOfMemory = (OutOfMemory, Just $ "The check VM ran out of memory at " <> show ((shapeResources options.shape).memoryMiB `div` 1024) <> " GiB")
                       | exit `elem` [126, 127] = (Blocked, Just "Check command or dependency unavailable")
+                      | isJust artifact.benchmark && isNothing trial = (Blocked, Just "The benchmark must always exit successfully with the same nonempty output of at most 4 KiB")
+                      | exit == 0 && side == Head && isJust artifact.benchmark && isNothing (measuredSpeedup baseline runtime) = (Invalidated, Just "Benchmark outputs differ or the timing intervals overlap")
                       | exit == 0 = (Passed, Nothing)
                       -- A compiler quotes the source line, so a test that never ran still "emits" its literal.
                       | compileFailed logBytes = (Blocked, Just "The check did not compile. Fix the build error in the log; a compile failure is not a reproduced bug.")

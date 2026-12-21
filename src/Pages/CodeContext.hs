@@ -144,6 +144,11 @@ publicationStatus_ published = p_ [class_ "flex flex-wrap items-baseline gap-x-2
               IssueFixes.Quiet n -> "No recurrence across " <> show n <> " traces on affected routes"
               IssueFixes.Recurred 1 -> "One matching event after deployment"
               IssueFixes.Recurred n -> show n <> " matching events after deployment"
+              IssueFixes.Measured before after ->
+                let number n = toText $ showFFloat (Just 2) n ""
+                    sample w = number w.p95Ms <> " ms, " <> number w.callsPerTrace <> " spans per trace across " <> show w.traces <> " traces"
+                    change = number $ 100 * (after.p95Ms / before.p95Ms - 1)
+                 in "Production p95 total span time per trace changed by " <> change <> "% · Base " <> sample before <> " · Deployed " <> sample after
     for_ pr.checkedAt \at -> span_ [class_ "text-xs tabular-nums"] do
       if pr.checkFailed then "Refresh failed " else "Checked "
       localTimeFmt_ "MMM d, HH:mm" at
@@ -156,6 +161,7 @@ issueFixEvidence_ pid fid publication result explanation =
         header_ [class_ "space-y-2"] do
           h2_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml result.summary
           publicationStatus_ publication
+          for_ explanation.benchmark $ p_ [class_ "text-sm"] . toHtml . Artifacts.benchmarkSummary
           p_ [class_ "text-sm text-textWeak"] do
             toHtml @Text "Verified candidate "
             code_ $ toHtml $ T.take 12 $ IssueFixes.revisionText result.head

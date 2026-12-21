@@ -93,6 +93,7 @@ module Models.Apis.Issues (
   setIssuePriority,
   SavedView (..),
   PerfKind (..),
+  performanceLabel,
   FrontendKind (..),
   UptimeData (..),
   CronFailure (..),
@@ -109,6 +110,7 @@ module Models.Apis.Issues (
   createFrontendIssue,
   PerformanceData (..),
   createPerformanceIssue,
+  recordImprovement,
   selectIssueViews,
   saveIssueView,
   deleteIssueView,
@@ -480,15 +482,24 @@ data FrontendData = FrontendData
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake FrontendData
 
 
--- | A performance issue's shape, detected over completed traces' database spans.
-data PerfKind = PKNPlusOne | PKSlowQuery
+-- | A performance issue's shape, detected over completed spans.
+data PerfKind = PKNPlusOne | PKSlowQuery | PKSlowEndpoint | PKExcessiveRetries | PKRepeatedWork
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving anyclass (NFData)
   deriving (AE.FromJSON, AE.ToJSON, Display) via WrappedEnumSC 'Nothing "PK" PerfKind
 
 
--- | Span evidence for a performance issue: the query (@db.query.summary@ or a
--- normalised @db.query.text@), where it ran, and what it cost in one sample trace.
+performanceLabel :: PerfKind -> Text
+performanceLabel = \case
+  PKNPlusOne -> "N+1 query"
+  PKSlowQuery -> "Slow query"
+  PKSlowEndpoint -> "Slow endpoint"
+  PKExcessiveRetries -> "Excessive retries"
+  PKRepeatedWork -> "Repeated work"
+
+
+-- | Database detectors keep a normalized query and its sample cost. Auto Improve
+-- keeps a route template or opaque operation key and the measured p95.
 data PerformanceData = PerformanceData
   { kind :: PerfKind
   , transaction :: Maybe Text
@@ -499,6 +510,7 @@ data PerformanceData = PerformanceData
   , durationImpactMs :: Double
   , traceId :: Text
   , observedAt :: UTCTime
+  , operationKey :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving anyclass (NFData)
@@ -855,7 +867,7 @@ INSERT INTO apis.issues (
 ) VALUES (#{i.id}, #{i.createdAt}, #{i.updatedAt}, #{i.projectId}, #{i.issueType}::apis.issue_type, #{i.targetHash}, #{i.parentHash}, #{i.isFramework}, #{i.endpointHash},
   #{i.acknowledgedAt}, #{i.acknowledgedBy}, #{i.archivedAt}, #{i.title}, #{i.service}, #{i.environment}, #{i.critical}, #{i.severity},
   #{i.recommendedAction}, #{i.migrationComplexity}, #{i.issueData}, #{i.requestPayloads}, #{i.responsePayloads}, #{i.llmEnhancedAt}, #{i.llmEnhancementVersion}, #{i.seqNum},
-  #{max 1 i.affectedRequests}, #{max 1 i.affectedClients})
+  #{max 1 i.affectedRequests}, #{max (if i.issueType == Performance then 0 else 1) i.affectedClients})
 ON CONFLICT (project_id, target_hash, issue_type)
   WHERE acknowledged_at IS NULL AND archived_at IS NULL
 DO UPDATE SET
@@ -2272,7 +2284,7 @@ autoImproveTemplate =
     2
     CategoryReliability
     "Auto Improve"
-    "Find one code change each week that could improve production performance or reliability."
+    "Find one improvement each week. When both Auto Improve and Issue Autofix are autonomous, a verified production finding can lead to a draft PR."
     "Compare the last seven days with the previous seven. Use traces, logs and mapped source to identify one recurring performance or reliability problem outside open issues. Check for N+1 queries, slow endpoints, excessive failed retries and repeated work that the code could avoid. Rule out intentional batching, parallel work and redirects. Cite the time window, affected traces and known users, p95 and aggregate span time. Only quote monetary costs with a measured unit price. Link to the code, propose one small change and give a reproducible benchmark with synthetic inputs, a correctness assertion, warmup and repeated measurements. Report only if evidence supports a change. Do not modify code or open a pull request."
     (Weekly Monday $ TimeOfDay 10 0 0)
     ReportFindings
@@ -4646,6 +4658,25 @@ createPerformanceIssue projectId service d =
     text = case d.kind of
       PKNPlusOne -> ("N+1 Query: " <> T.take 100 d.query, "Batch these queries: load the rows in one query (a join or an IN list) instead of one per item.")
       PKSlowQuery -> ("Slow DB Query: " <> T.take 100 d.query, "Check the query plan: add an index for its filter, or narrow what it reads.")
+      PKSlowEndpoint -> (performanceLabel d.kind <> " " <> d.query, "Locate avoidable work on the request path and verify the same response.")
+      PKExcessiveRetries -> (performanceLabel d.kind <> " in " <> fromMaybe "client" service, "Check retry eligibility and budgets. Preserve recovery from transient failures.")
+      PKRepeatedWork -> (performanceLabel d.kind <> " in " <> fromMaybe "service" service, "Check for repeated computation with identical inputs. Preserve effects and output.")
+
+
+-- A report can nominate one new issue. Existing and dismissed findings are
+-- already decisions. The normal autofix queue owns repo access and draft PRs.
+recordImprovement :: Issue -> Tx.Transaction ()
+recordImprovement issue = do
+  let members = ProjectMembers.memberPermissionsSql [HI.sql|member.project_id = #{issue.projectId}|]
+  eligible <-
+    Hasql.oneTx @(HI.OneColumn Bool)
+      [HI.sql|SELECT EXISTS (
+      SELECT 1 FROM apis.ai_routines r JOIN (^{members}) member ON member.user_id = r.requested_by
+      WHERE r.project_id = #{issue.projectId} AND r.template_key = #{issueAutofixTemplate.key} AND r.schedule_kind = #{EventIssueFix}
+        AND r.active AND r.policy = #{Autonomous} AND member.permission IN ('admin','edit') FOR SHARE OF r)
+      AND NOT EXISTS (SELECT 1 FROM apis.issues WHERE project_id = #{issue.projectId}
+        AND issue_type = ^{enumLit Performance} AND target_hash = #{issue.targetHash})|]
+  when (HI.getOneColumn eligible) $ void $ insertIssueReturningIdTx issue
 
 
 -- | One downtime issue per check, so a check that stays down folds every failed probe into it.

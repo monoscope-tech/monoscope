@@ -68,7 +68,7 @@ data Suspended = Suspended {revision :: Revision, image :: ImageId, baseline :: 
 
 -- | Only a bounded, nonempty frozen artifact can enter admission preparation.
 admissionSetup :: TestArtifact -> Either Text Setup
-admissionSetup artifact = InspectAdmission <$> AgentWorkspace.mkTestArtifact artifact.script artifact.testPatch artifact.failureMessage
+admissionSetup artifact = InspectAdmission <$> AgentWorkspace.mkTestArtifact artifact.script artifact.testPatch artifact.failureMessage artifact.benchmark
 
 
 -- | Positive command seconds, rounded up to the guest supervisor's Word32 range.

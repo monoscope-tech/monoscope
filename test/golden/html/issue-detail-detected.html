@@ -650,7 +650,7 @@
 <span>Copy</span>
 </button>
 </div>
-<pre id="issue-copy-json" class="hidden">{&quot;db_system&quot;:&quot;postgresql&quot;,&quot;duration_impact_ms&quot;:120,&quot;kind&quot;:&quot;n_plus_one&quot;,&quot;observed_at&quot;:&quot;2024-12-31T23:59:03Z&quot;,&quot;parent_span&quot;:&quot;ProductController.index&quot;,&quot;query&quot;:&quot;SELECT * FROM reviews WHERE product_id = ?&quot;,&quot;repeat_count&quot;:6,&quot;trace_id&quot;:&quot;<hex>&quot;,&quot;transaction&quot;:&quot;GET /products&quot;}</pre>
+<pre id="issue-copy-json" class="hidden">{&quot;db_system&quot;:&quot;postgresql&quot;,&quot;duration_impact_ms&quot;:120,&quot;kind&quot;:&quot;n_plus_one&quot;,&quot;observed_at&quot;:&quot;2024-12-31T23:59:03Z&quot;,&quot;operation_key&quot;:&quot;<hex>&quot;,&quot;parent_span&quot;:&quot;ProductController.index&quot;,&quot;query&quot;:&quot;SELECT * FROM reviews WHERE product_id = ?&quot;,&quot;repeat_count&quot;:6,&quot;trace_id&quot;:&quot;<hex>&quot;,&quot;transaction&quot;:&quot;GET /products&quot;}</pre>
 <pre id="issue-copy-md" class="hidden">## N+1 Query: SELECT * FROM reviews WHERE product_id = ?
 
 - Type: performance
