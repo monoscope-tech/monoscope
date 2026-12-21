@@ -19,6 +19,7 @@ isTransientError = \case
   MErrService _ -> False
   MErrValidation _ -> False
 
+
 -- | Reuse the application transport while keeping credentials, endpoint,
 -- region and bucket-location cache local to this operation.
 runMinio :: Manager -> Minio.ConnectInfo -> Minio.Minio a -> IO (Either Minio.MinioErr a)
