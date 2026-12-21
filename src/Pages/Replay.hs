@@ -829,7 +829,9 @@ saveReplayMinio ctx ackId payload =
                 $ enqueueBgJob ctx.jobsPool "MergeReplaySession" [AE.toJSON payload.projectId, AE.toJSON payload.sessionId]
               pure $ Just ackId
             Left err -> do
-              Log.logAttention "Failed to save replay events to MinIO" (Log.withError err $ HM.fromList [("session", session), ("projectId", payload.projectId.toText)])
+              (if Storage.isTransientError err then Log.logWarn else Log.logAttention)
+                "Failed to save replay events to MinIO"
+                (Log.withError err $ HM.fromList [("session", session), ("projectId", payload.projectId.toText)])
               pure Nothing
 
 

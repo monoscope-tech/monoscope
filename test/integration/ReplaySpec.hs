@@ -18,8 +18,10 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
+import Log (LogLevel (LogAttention))
+import Log.Data (LogMessage (..))
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (status200)
+import Network.HTTP.Types (status200, status403, status503)
 import Ki qualified
 import Network.Minio qualified as Minio
 import Network.Socket qualified as NS
@@ -257,6 +259,29 @@ spec = around withTestResources do
       upload <- timeout 90_000_000 $ Storage.runMinio manager conn $ Minio.putObject bucket "rrweb/stalled.json" (CC.sourceLazy body) (Just $ BL.length body) Minio.defaultPutObjectOptions
       isLeft <$> upload `shouldBe` Just True
       readIORef seen >>= (`shouldContain` ["PUT"])
+
+  it "replayStorage_transientFailureIsWarning_butPermanentFailureIsAttention" \tr -> do
+    pid <- createTestProject tr "replay-storage-severity"
+    responseCode <- newIORef status503
+    let serve _ respond = readIORef responseCode >>= \code -> respond (Wai.responseLBS code [] "")
+        payload sid = BL.toStrict $ AE.encode $ AE.object ["events" AE..= AE.Array (V.singleton $ AE.object ["type" AE..= (3 :: Int), "timestamp" AE..= (1 :: Int)]), "sessionId" AE..= sid, "projectId" AE..= pid, "timestamp" AE..= frozenTime]
+        runCase sid = do
+          (outcome, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ processReplayEvents [("ack", payload sid)] HM.empty
+          pure (outcome, filter ((== "Failed to save replay events to MinIO") . (.lmMessage)) logs)
+        isAttention (LogMessage _ _ _ LogAttention _ _) = True
+        isAttention _ = False
+        noAcks = \case Right ([], []) -> True; _ -> False
+    Warp.testWithApplication (pure serve) \port -> do
+      _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
+      transientSid <- nextRandom
+      (transientOutcome, transientLogs) <- runCase transientSid
+      transientOutcome `shouldSatisfy` noAcks
+      unless (not (null transientLogs) && all (elem "warn" . (.lmDomain)) transientLogs) $ expectationFailure "transient replay storage failure was not logged as warning"
+      writeIORef responseCode status403
+      permanentSid <- nextRandom
+      (permanentOutcome, permanentLogs) <- runCase permanentSid
+      permanentOutcome `shouldSatisfy` noAcks
+      unless (not (null permanentLogs) && all isAttention permanentLogs) $ expectationFailure "permanent replay storage failure lost attention severity"
 
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid
