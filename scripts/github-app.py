@@ -18,7 +18,7 @@ params = urlencode({
     "request_oauth_on_install": "true",
     "webhook_active": "true",
     "webhook_url": host + "/webhook/github",
-    "members": "read", "issues": "read", "contents": "write", "pull_requests": "write", "checks": "write",
+    "members": "read", "issues": "read", "contents": "write", "pull_requests": "write", "checks": "write", "deployments": "read",
     "events[]": ["push", "pull_request", "issue_comment", "pull_request_review",
                  "pull_request_review_comment", "pull_request_review_thread"],
 }, doseq=True)
