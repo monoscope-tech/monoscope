@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), duePublications, observePublication, productionSample, failureTrace, preparing, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparing, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Exception.Annotated (try)
@@ -21,6 +21,7 @@ import Data.Time (UTCTime, addUTCTime, diffUTCTime, nominalDay, zonedTimeToUTC)
 import Data.UUID.V5 qualified as UUID5
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Deriving.Aeson qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Labeled (Labeled)
 import Effectful.Time (Time)
@@ -55,9 +56,16 @@ checkpointContents :: Checkpoint -> (Agent.FixResult, Agent.KnowledgeSnapshot)
 checkpointContents (Checkpoint result investigation) = (result, investigation)
 
 
-data Feedback = Feedback {number :: Int, branch :: Text, head :: Revision, marker :: Text, login :: Text, body :: Text}
+-- Existing reviewer requests store a login string. An automatic request
+-- names its source run and cannot impersonate a GitHub writer.
+data RevisionBy = Reviewer Text | DraftRepair {sourceRun :: FixId}
   deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.SumUntaggedValue] RevisionBy
+
+
+data Feedback = Feedback {number :: Int, branch :: Text, head :: Revision, marker :: Text, requestedBy :: RevisionBy, body :: Text}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "requestedBy" "login"]] Feedback
 
 
 data Setup = Setup {mappingId :: CodeMappingId, credentialId :: GitHubCredentialId, installationId :: Int64, owner :: Text, repo :: Text, service :: Text, base :: Revision, imageBuildId :: UUIDId "guest_image", feedback :: Maybe Feedback}
@@ -656,6 +664,27 @@ recordPublication pid fid receipt =
 data TrackedFix = TrackedFix {id :: FixId, setup :: Setup, revision :: Aeson Revision, number :: Int, kind :: Issues.IssueType, target :: Text, environment :: Maybe Text, createdAt :: UTCTime, checkedAt :: Maybe UTCTime, sampledAt :: Maybe UTCTime, previous :: Maybe PullOutcome}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
+
+
+-- A maintainer's in-flight revision takes precedence over an automatic retry.
+draftAvailable :: DB es => ProjectId -> IssueId -> FixId -> Eff es Bool
+draftAvailable pid issue next =
+  Hasql.interpScalar
+    [HI.sql|SELECT NOT EXISTS (
+      SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+      WHERE f.project_id = #{pid} AND f.issue_id = #{issue} AND (f.id = #{next} OR j.finished_at IS NULL))|]
+
+
+acceptedRevisions :: DB es => ProjectId -> CodeMappingId -> Eff es [(Aeson Revision, Aeson Revision)]
+acceptedRevisions pid mapping =
+  Hasql.interp
+    [HI.sql|SELECT f.setup->'base', j.result->'head'
+      FROM projects.issue_fix_publications p JOIN projects.issue_fix_jobs j ON j.run_id = p.run_id
+      JOIN projects.issue_fix_runs f ON f.id = j.run_id
+      JOIN projects.issue_fix_run_access a ON a.run_id = j.run_id AND a.user_id = j.requested_by
+      WHERE a.project_id = #{pid} AND (f.setup->>'mappingId')::uuid = #{mapping} AND p.outcome->>'tag' = 'MergedPR'
+        AND NOT p.check_failed AND p.changed_head IS NULL AND p.recurred_at IS NULL
+      ORDER BY p.recorded_at DESC, f.id LIMIT 2|]
 
 
 duePublications :: (DB es, Time :> es) => ProjectId -> Eff es [TrackedFix]

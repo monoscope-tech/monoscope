@@ -245,7 +245,7 @@ verifyCandidate store repository result directory = do
   void $ git checkout ["bundle", "unbundle", directory </> "candidate.bundle"]
   git checkout ["rev-list", "--parents", "-n", "1", toString $ revisionText result.head] >>= ensure . (== revisionText result.head <> " " <> revisionText result.base)
   void $ git checkout ["checkout", "--quiet", "--detach", toString $ revisionText result.base]
-  void $ git checkout ["apply", "--index", directory </> "fix.patch"]
+  applyCandidate (git checkout) $ directory </> "fix.patch"
   git checkout ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0"] >>= either (throwIO . userError . toString) pure . checkFixDiff
   tree <- git checkout ["write-tree"]
   git checkout ["rev-parse", toString $ revisionText result.head <> "^{tree}"] >>= ensure . (== tree)
@@ -259,6 +259,12 @@ verifyCandidate store repository result directory = do
 -- >>> import Relude
 -- >>> import Data.Aeson qualified as AE
 -- >>> import Data.Text qualified as T
+
+
+applyCandidate :: ([String] -> IO Text) -> FilePath -> IO ()
+applyCandidate git patch = do
+  void $ git ["apply", "--index", patch]
+  void $ git ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--", ".github/workflows", ".github/actions"]
 
 
 -- | Candidate input preserves its byte budget and bounded visual explanation.
@@ -464,7 +470,7 @@ captureCandidate artifacts job checkout input = do
     publish "fix.patch" $ fromStrict $ encodeUtf8 input.patch
     void $ git ["reset", "--hard", toString request.base]
     void $ git ["clean", "-fdx"]
-    void $ git ["apply", "--index", patchFile]
+    applyCandidate git patchFile
     tree <- git ["write-tree"]
     revision <- git ["-c", "user.name=Monoscope", "-c", "user.email=agent@monoscope.invalid", "commit-tree", toString tree, "-p", toString request.base, "-m", "Fix reported issue and retain its regression"] >>= either (const $ throwIO $ userError "Invalid candidate revision") pure . mkRevision
     void $ git ["checkout", "--quiet", "--detach", toString $ revisionText revision]

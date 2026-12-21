@@ -91,6 +91,7 @@ module Pkg.Git (
   CheckStatus (..),
   CheckConclusion (..),
   publishCheckRun,
+  failedChecks,
   CommentTarget (..),
   reactToComment,
   canWrite,
@@ -836,6 +837,31 @@ publishPullRequestComment conn repo number commentId body
         Nothing -> W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/comments")) payload
         Just cid -> W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show cid)) payload
       pure $ result >>= fmap (.id) . first (const "GitHub did not return a comment ID") . AE.eitherDecode @GitHubObjectId . (^. W.responseBody)
+
+
+data CommitChecks = CommitChecks {totalCount :: Int, checkRuns :: [CommitCheck]}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CommitChecks
+
+
+newtype CheckApp = CheckApp {slug :: Maybe Text}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+data CommitCheck = CommitCheck {headSha :: Text, name :: Text, status :: Text, conclusion :: Maybe Text, app :: Maybe CheckApp}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CommitCheck
+
+
+-- Ignore a partial, superseded or still-running suite. Never ingest CI logs.
+failedChecks :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [Text])
+failedChecks conn repo = do
+  response <- githubJson @CommitChecks conn repo ("/commits/" <> enc repo.ref <> "/check-runs?per_page=100&filter=latest")
+  pure do
+    suite <- response
+    unless (suite.totalCount == length suite.checkRuns && all (\job -> job.headSha == repo.ref && job.status == "completed" && isJust job.conclusion) suite.checkRuns) $ Left "Waiting for a complete check suite"
+    pure $ take 5 [T.take 120 $ T.filter (>= ' ') job.name | job <- suite.checkRuns, (job.app >>= (.slug)) == Just "github-actions", Just conclusion <- [job.conclusion], conclusion `elem` ["failure", "timed_out"]]
 
 
 data CheckConclusion = CheckSuccess | CheckFailure | CheckNeutral

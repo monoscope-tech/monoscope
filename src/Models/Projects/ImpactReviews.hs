@@ -196,14 +196,14 @@ data ProofCheck = CheckOff | CheckReport | CheckRequired
 
 
 -- | @trustedBots@: lowercase GitHub App logins (@name[bot]@) whose pull request comments steer reviews as members' do.
-data ReviewSettings = ReviewSettings {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, trustedBots :: V.Vector Text, proofCheck :: Maybe ProofCheck}
+data ReviewSettings = ReviewSettings {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, trustedBots :: V.Vector Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
 -- | The settings form: the settings plus the repository's test credentials, which are write-only. An empty
 -- credentials field keeps the saved ones.
-data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, credentials :: Maybe Text, removeCredentials :: Maybe Bool, trustedBots :: Maybe Text, proofCheck :: Maybe ProofCheck}
+data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, credentials :: Maybe Text, removeCredentials :: Maybe Bool, trustedBots :: Maybe Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
@@ -759,7 +759,7 @@ repositorySettings pid =
     -- so its comments carry production aggregates. A public one gets links only, whatever was
     -- saved while it was private: its comments are readable by anyone.
     [HI.sql|SELECT DISTINCT lower(m.owner), lower(m.repo), CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{ReadyPullRequests}) END,
-      coalesce(s.include_evidence, bool_or(r.private) OVER w, false) AND bool_or(r.private) OVER w IS NOT FALSE, coalesce(s.trusted_bots, '{}'), s.proof_check
+      coalesce(s.include_evidence, bool_or(r.private) OVER w, false) AND bool_or(r.private) OVER w IS NOT FALSE, coalesce(s.trusted_bots, '{}'), s.proof_check, s.maintain_fixes
     FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
     LEFT JOIN projects.repositories r ON r.project_id = m.project_id AND r.host = c.host AND r.api_base IS NOT DISTINCT FROM c.api_base AND lower(r.owner) = lower(m.owner) AND lower(r.repo) = lower(m.repo)
@@ -776,10 +776,10 @@ runSettings run = find (\s -> s.owner == run.owner && s.repo == run.repo) <$> re
 updateSettings :: DB es => ProjectId -> ReviewSettings -> Eff es ()
 updateSettings pid settings =
   Hasql.interpExecute_
-    [HI.sql|INSERT INTO projects.pr_review_settings (project_id, owner, repo, trigger, enabled, include_evidence, trusted_bots, proof_check)
-    SELECT #{pid}, #{settings.owner}, #{settings.repo}, #{settings.trigger}, #{settings.trigger /= WhenAsked}, #{settings.includeEvidence}, #{settings.trustedBots}, coalesce(#{settings.proofCheck}, #{CheckOff})
+    [HI.sql|INSERT INTO projects.pr_review_settings (project_id, owner, repo, trigger, enabled, include_evidence, trusted_bots, proof_check, maintain_fixes)
+    SELECT #{pid}, #{settings.owner}, #{settings.repo}, #{settings.trigger}, #{settings.trigger /= WhenAsked}, #{settings.includeEvidence}, #{settings.trustedBots}, coalesce(#{settings.proofCheck}, #{CheckOff}), coalesce(#{settings.maintainFixes}, false)
     WHERE EXISTS (SELECT 1 FROM projects.code_mappings WHERE project_id = #{pid} AND lower(owner) = #{settings.owner} AND lower(repo) = #{settings.repo})
-    ON CONFLICT (project_id, owner, repo) DO UPDATE SET trigger = EXCLUDED.trigger, enabled = EXCLUDED.enabled, include_evidence = EXCLUDED.include_evidence, trusted_bots = EXCLUDED.trusted_bots, proof_check = coalesce(#{settings.proofCheck}, pr_review_settings.proof_check)|]
+    ON CONFLICT (project_id, owner, repo) DO UPDATE SET trigger = EXCLUDED.trigger, enabled = EXCLUDED.enabled, include_evidence = EXCLUDED.include_evidence, trusted_bots = EXCLUDED.trusted_bots, proof_check = coalesce(#{settings.proofCheck}, pr_review_settings.proof_check), maintain_fixes = coalesce(#{settings.maintainFixes}, pr_review_settings.maintain_fixes)|]
 
 
 latestRuns :: DB es => ProjectId -> Eff es [ReviewRun]

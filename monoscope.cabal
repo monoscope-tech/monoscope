@@ -352,6 +352,7 @@ extra-source-files:
     static/migrations/0344_repository_wide_fix_access.sql
     static/migrations/0345_issue_fix_publications.sql
     static/migrations/0346_proof_check.sql
+    static/migrations/0347_maintain_fixes.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
