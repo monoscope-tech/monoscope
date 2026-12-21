@@ -841,9 +841,12 @@ proofMemoryPrompt owner repo guide scripts proven =
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran
 -- out of time queues @job@ again to resume from its progress, for up to four budgets in a row.
 prepareWorkspace :: Text -> Maybe (UUIDId "guest_image") -> Jobs.BgJobs -> (Projects.ProjectId, Text, Text) -> Eff (Error Text ': ATBackgroundEffects) Checkout.Fetch -> ATBackgroundCtx ()
-prepareWorkspace kind image job repository fetch = do
+prepareWorkspace kind image job repository@(pid, owner, repo) fetch = do
   started <- liftIO getMonotonicTime
-  result <- runErrorNoCallStack @Text $ fetch >>= Agent.prepareRepository image >>= either throwError pure
+  result <- runErrorNoCallStack @Text do
+    request <- fetch
+    shape <- Reviews.checkShape pid owner repo
+    Agent.prepareRepository shape image request >>= either throwError pure
   let outcome = fmap fst <$> result
   for_ (join (rightToMaybe result) >>= snd) \cache ->
     Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes, "sandbox.prepare.restore_ms" AE..= cache.restoreMs, "sandbox.prepare.script_ms" AE..= cache.scriptMs, "sandbox.prepare.checkpoint_ms" AE..= cache.checkpointMs])

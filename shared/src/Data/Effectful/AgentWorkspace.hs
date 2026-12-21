@@ -102,13 +102,7 @@ agentResources :: (Word16, Word32)
 agentResources = (4, 6144)
 
 
--- | A workspace build VM, and a check's at 'Standard'. A proof compiles the head (GHC peaks near 4 GB
--- building the server) and then runs Postgres, the app and Chromium.
-checkResources :: Resources
-checkResources = shapeResources Standard
-
-
--- | A repository's check VM size. Shapes differ only in memory: the CPU count reaches cabal's
+-- | A repository's build and check VM size. Shapes differ only in memory: the CPU count reaches cabal's
 -- configuration hash, so one warm workspace serves both. A request that names none is 'Standard'.
 --
 -- >>> map AE.encode [Standard, Large]
@@ -245,7 +239,7 @@ data CacheAccess = PrivateBuild | DefaultBranch
 
 
 -- | 'Prepare' builds within its budget in seconds, slot wait included.
-data Operation = Lookup | Prepare CacheAccess FilePath Int | Archive | Restore
+data Operation = Lookup | Prepare VmShape CacheAccess FilePath Int | Archive | Restore
 
 
 data PruneOptions = PruneOptions {cacheDir :: FilePath, remote :: FilePath}
@@ -393,7 +387,7 @@ data Manifest = Manifest {version :: Word8, cacheAccess :: Maybe CacheAccess, id
 instance AE.FromJSON Manifest where
   parseJSON value = do
     manifest <- AE.genericParseJSON AE.defaultOptions value
-    unless (manifest.version == 1 && manifest.bytes > 0 && manifest.durationMs >= 0 && not (isInfinite manifest.durationMs || isNaN manifest.durationMs) && manifest.cpus == checkResources.cpus && manifest.memoryMiB == checkResources.memoryMiB && manifest.resourceCostStatus == Unpriced) $ fail "Invalid checkpoint manifest"
+    unless (manifest.version == 1 && manifest.bytes > 0 && manifest.durationMs >= 0 && not (isInfinite manifest.durationMs || isNaN manifest.durationMs) && Resources manifest.cpus manifest.memoryMiB `elem` map shapeResources [Standard, Large] && manifest.resourceCostStatus == Unpriced) $ fail "Invalid checkpoint manifest"
     pure manifest
 
 
@@ -511,15 +505,22 @@ checkoutGit :: [Text] -> NonEmpty Text
 checkoutGit args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
 
 
+agentGit :: [Text] -> NonEmpty Text
+agentGit = agentCommand . toList . checkoutGit
+
+
 -- | Resumed workspaces retain build outputs while fetching the pinned revision's objects.
-checkoutGuest :: (NonEmpty Text -> IO Text) -> Bool -> Text -> IO ()
+checkoutGuest :: (NonEmpty Text -> IO a) -> Bool -> Text -> IO ()
 checkoutGuest run resumed revision = do
   if resumed
     then do
       for_ ["/workspace", "/checkout/.git"] $ \path -> void $ run $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
       void $ run $ checkoutGit ["fetch", "--quiet", "--no-tags", "--", "/checkout", revision]
     else void $ run $ "/bin/cp" :| ["-R", "/checkout/.", "/workspace"]
-  void $ run $ checkoutGit ["checkout", "--quiet", "--detach", revision]
+  -- Fetch needs the root-only mount. Checkout as the workspace owner so a warm
+  -- verifier need not dirty every ignored compiler artifact just to reset ownership.
+  void $ run $ "/bin/chown" :| ["-hR", "1000:1000", if resumed then "/workspace/.git" else "/workspace"]
+  void $ run $ agentGit ["checkout", "--quiet", "--detach", revision]
 
 
 data Command result where
@@ -699,7 +700,7 @@ data LogExit = Exited Int | LogLimit
 
 
 data Resources = Resources {cpus :: Word16, memoryMiB :: Word32}
-  deriving stock (Generic)
+  deriving stock (Eq, Generic)
   deriving anyclass (AE.ToJSON)
 
 
@@ -857,18 +858,18 @@ runWorkspaceReal = interpret $ \env -> \case
     request <- decode @PruneRequest =<< readBounded requestFile 65536
     withOwner request.ownerPid $ prune RetainUnarchived options request
   RunWorkspace options operation requestFile -> liftIO do
-    let budget = case operation of Prepare _ _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
+    let budget = case operation of Prepare _ _ _ seconds -> seconds; (Lookup; Archive; Restore) -> 420
     bounded "Workspace preparation or integrity verification" budget do
       request <- decode =<< readBounded requestFile 65536
       withOwner request.ownerPid $ case operation of
         Lookup -> do
           root <- canonicalizePath options.cacheDir
           withProjectLock root request.projectId $ lookupWorkspace Nothing options operation request
-        Prepare access checkout seconds -> do
+        Prepare shape access checkout seconds -> do
           started <- getMonotonicTime
           lookupWorkspace Nothing options operation request `Exception.catch` \(WarmStartFailed why) -> do
             left <- (\now -> seconds - ceiling (now - started)) <$> getMonotonicTime
-            lookupWorkspace (Just why) options (Prepare access checkout left) request
+            lookupWorkspace (Just why) options (Prepare shape access checkout left) request
         (Archive; Restore) -> lookupWorkspace Nothing options operation request
   WithWorkspace options requestFile action -> localSeqUnliftIO env $ \unlift -> liftIO do
     outcome <- tryAny do
@@ -1406,21 +1407,23 @@ verifyArtifactRegression options request = do
     executions <- newIORef []
     receipts <- newIORef []
     reporting <- newMVar ()
-    slots <- hostSlots
     let persist reportState = withMVar reporting \_ -> readIORef executions >>= \results -> publish (directory </> "report.json") template{status = reportState, results}
         currentKey = \case Pending key -> key; Measured key _ -> key
         update key measured = do
           atomicModifyIORef'_ executions $ map \execution -> if (currentKey execution).id == key.id then Measured key measured else execution
           persist Running
-        -- Without a frozen test patch (whose head hash must match the base's) the sides share nothing, so a proof runs
-        -- both at once on two verifier slots taken together, halving its wall clock; a 'Large' shape or a host with
-        -- too few verifier slots runs them in turn.
-        paired = isNothing artifact.testPatch && length revisions == 2 && options.shape == Standard && slots.verifiers >= 2
-        pool = bool (VerifierPool options.shape) Held paired
-        eachSide prove = if paired then withSlot VerifierPair (forConcurrently_ revisions prove) else for_ revisions prove
+        -- A patch must be frozen on base before checking head. Independent sides can
+        -- share the last free slot in turn instead of waiting for two and timing out.
+        eachSide prove
+          | isNothing artifact.testPatch
+          , Compare{} <- request.revisions
+          , options.shape == Standard =
+              withSlots VerifierPair \available ->
+                if available == 2 then forConcurrently_ revisions (prove Held) else for_ revisions (prove Held)
+          | otherwise = for_ revisions (prove $ VerifierPool options.shape)
     persist Running
     flip onException (persist Incomplete) do
-      eachSide \(side, revision) -> do
+      eachSide \pool (side, revision) -> do
         released <- all ((/= CleanupFailed) . (.status)) <$> readIORef receipts
         when released do
           key <- (\identifier -> ExecutionKey (Identifier identifier) side revision) <$> UUID4.nextRandom
@@ -1466,27 +1469,21 @@ verifyArtifactRegression options request = do
             UUIDId allocation <- rpc $ GetIdentity ()
             let vm = UUID.toText allocation
             change $ \measured -> measured{vmId = Just vm}
-            let revisionArgs = ["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"]
-                guestGit args = "/usr/bin/git" :| (revisionArgs <> args)
-            case baselineFor side of
-              Pristine -> for_ [("/bin/mkdir" :: Text) :| ["-p", "/workspace"], "/bin/cp" :| ["-R", "/checkout/.", "/workspace"]] $ void . checked rpc
-              PreparedCheckpoint _ -> do
-                for_ ["/workspace", "/checkout/.git"] $ \path -> void $ checked rpc $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
-                void $ checked rpc $ guestGit ["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision]
-            void $ checked rpc $ guestGit ["checkout", "--quiet", "--detach", revisionText revision]
+            checkoutGuest (checked rpc) (case baselineFor side of Pristine -> False; PreparedCheckpoint{} -> True) (revisionText revision)
             for_ artifact.testPatch \_ -> do
               copy rpc (directory </> "test.patch") "/run/monoscope-test.patch"
-              stats <- checkedWith "Could not inspect the retained Git diff. Supply a unified Git patch with diff --git, ---/+++ and @@ headers; apply_patch markers are unsupported. No repository assertion ran." rpc $ guestGit ["apply", "--recount", "--numstat", "-z", "/run/monoscope-test.patch"]
+              void $ checked rpc $ "/bin/chmod" :| ["0444", "/run/monoscope-test.patch"]
+              stats <- checkedWith "Could not inspect the retained Git diff. Supply a unified Git patch with diff --git, ---/+++ and @@ headers; apply_patch markers are unsupported. No repository assertion ran." rpc $ agentGit ["apply", "--recount", "--numstat", "-z", "/run/monoscope-test.patch"]
               paths <- traverse (\entry -> case T.splitOn "\t" entry of _ : _ : path | not (null path) -> pure $ T.intercalate "\t" path; _ -> invalid) $ filter (not . T.null) $ T.splitOn "\0" stats
               ensure $ not (null paths) && length paths <= 100
               privateWrite (directory </> "test-paths") $ encodeUtf8 $ T.intercalate "\0" paths <> "\0"
               copy rpc (directory </> "test-paths") "/run/monoscope-test-paths"
-              applicable <- rpc @Execution $ Execute $ GuestCommand (guestGit ["apply", "--recount", "--index", "--check", "/run/monoscope-test.patch"]) (Just "/") False
+              applicable <- rpc @Execution $ Execute $ GuestCommand (agentGit ["apply", "--recount", "--index", "--check", "/run/monoscope-test.patch"]) (Just "/") False
               placement <-
                 if applicable.exitCode == 0
-                  then checked rpc (guestGit ["apply", "--recount", "--index", "/run/monoscope-test.patch"]) $> Injected
+                  then checked rpc (agentGit ["apply", "--recount", "--index", "/run/monoscope-test.patch"]) $> Injected
                   else do
-                    retained <- rpc @Execution $ Execute $ GuestCommand (guestGit ["apply", "--recount", "--index", "--reverse", "--check", "/run/monoscope-test.patch"]) (Just "/") False
+                    retained <- rpc @Execution $ Execute $ GuestCommand (agentGit ["apply", "--recount", "--index", "--reverse", "--check", "/run/monoscope-test.patch"]) (Just "/") False
                     unless (retained.exitCode == 0) do
                       change $ \measured -> measured{reason = Just "Frozen test patch neither applies nor matches this revision"}
                       invalid
@@ -1494,7 +1491,6 @@ verifyArtifactRegression options request = do
               change $ \measured -> measured{testPatchDisposition = Just placement}
             void $ checked rpc $ "/bin/bash" :| ["--noprofile", "--norc", "-c", "git -c safe.directory=/workspace -C /workspace ls-files -z > /run/monoscope-baseline-paths"]
             copy rpc (directory </> "script.sh") "/run/monoscope-regression.sh"
-            void $ checked rpc $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
             privateWrite (directory </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
             copy rpc (directory </> "fingerprint.sh") "/run/monoscope-fingerprint.sh"
             let sourceHash paths = do
@@ -1649,17 +1645,26 @@ lookupWorkspace warmFailure options operation request = do
         -- and different bases can reuse the same warm build without racing its partial checkpoint.
         preparing = withWorkspaceLock root request.projectId (takeFileName (cacheDisk root identity) <> ".prepare.lock")
         -- Fork builds cannot overwrite an unfinished trusted build.
-        scope = case operation of Prepare PrivateBuild _ _ | sticky -> "private-"; _ -> ""
+        scope = case operation of Prepare _ PrivateBuild _ _ | sticky -> "private-"; _ -> ""
         partial = parent </> ("partial-" <> scope <> toString (lineage identity))
         eligible :: Manifest -> Bool
         eligible m =
           m.identity.projectId == identity.projectId && lineage m.identity == lineage identity && case operation of
-            Prepare DefaultBranch _ _ | sticky -> m.cacheAccess == Just DefaultBranch
+            Prepare _ DefaultBranch _ _ | sticky -> m.cacheAccess == Just DefaultBranch
             _ -> True
         -- The last build may already have been evicted while an older one was leased.
         ancestorSnapshot = do
           retained <- workspaceManifests parent
-          let candidates = [(m.createdAt, Snapshot (path </> "baseline.qcow2") m.sha256) | (path, m) <- retained, eligible m, path == partial || takeFileName path == toString (digestText $ identityKey m.identity)]
+          -- A recipe change still runs the new recipe. Seed it only from a completed
+          -- trusted build with the same repository, guest and dependency archive.
+          let portable (m :: Manifest) = sticky && m.cacheAccess == Just DefaultBranch && m.identity{base = identity.base, preparationSha256 = identity.preparationSha256} == identity
+              candidates =
+                [ ((matching, m.createdAt), Snapshot (path </> "baseline.qcow2") m.sha256)
+                | (path, m) <- retained
+                , let matching = eligible m
+                , matching || portable m
+                , path == partial || takeFileName path == toString (digestText $ identityKey m.identity)
+                ]
           pure $ snd <$> viaNonEmpty last (sortWith fst candidates)
         remoteFile = maybe (throwIO $ userError "No object storage is configured for workspace checkpoints") pure options.remote
         -- An archived checkpoint of @target@ (this request's, or an ancestor's), placed beside the local
@@ -1712,7 +1717,7 @@ lookupWorkspace warmFailure options operation request = do
       Restore -> locked load >>= maybe (restoreFrom identity request.expectedCheckpoint =<< remoteFile) (pure . Just)
       -- The build runs outside the project lock, so this tenant's other reviews keep looking up and
       -- leasing while it compiles; only publication is locked, and a build that lost the race is discarded.
-      Prepare access checkout seconds -> preparing do
+      Prepare shape access checkout seconds -> preparing do
         ensure $ isAbsolute checkout
         cleanCheckout <- canonicalizePath checkout
         saved <- locked load
@@ -1722,7 +1727,7 @@ lookupWorkspace warmFailure options operation request = do
             let coldStore = if sticky && isNothing request.expectedCheckpoint then Nothing else options.remote
             traverse (tryAny . restoreFrom identity request.expectedCheckpoint) coldStore >>= \case
               Just (Right (Just prepared)) -> pure $ Just prepared
-              restored -> withSlot PreparePool $ withTempDirectory parent ".prepare-" \temporary -> withSystemTempDirectory "monoscope-native-baseline" \source -> do
+              restored -> withSlot (PreparePool shape) $ withTempDirectory parent ".prepare-" \temporary -> withSystemTempDirectory "monoscope-native-baseline" \source -> do
                 let clean = source </> "checkout"
                     git args = readProcessStdout_ $ HostGit.command environment HostGit.Local source args
                     execute :: HasCallStack => Maybe Text -> Bool -> NonEmpty Text -> IO Text
@@ -1738,8 +1743,9 @@ lookupWorkspace warmFailure options operation request = do
                 void $ git ["-C", clean, "checkout", "--quiet", "--detach", toString baseText]
                 void $ git ["-C", clean, "remote", "add", "origin", toString repoText]
                 started <- getMonotonicTimeNSec
-                let sandbox = Sandbox image.assetDir checkResources.cpus checkResources.memoryMiB RegistryCow (one ("/baseline", clean))
-                let disk = cacheDisk root identity
+                let Resources{cpus, memoryMiB} = shapeResources shape
+                    sandbox = Sandbox image.assetDir cpus memoryMiB RegistryCow (one ("/baseline", clean))
+                    disk = cacheDisk root identity
                 createDirectoryIfMissing True (takeDirectory disk)
                 canonical (takeDirectory disk)
                 lockKey <- sha . toStrict <$> git ["-C", clean, "ls-files", "-s", "-z", "--", "*.lock", "*.lockb", "*-lock.json", "pnpm-lock.yaml", "go.sum", "requirements*.txt", "cabal.project.freeze", "mise.toml", ".tool-versions"]
@@ -1803,7 +1809,7 @@ lookupWorkspace warmFailure options operation request = do
                 for_ ancestor $ const $ Posix.removeLink (temporary </> "ancestor.qcow2")
                 measured <- sealSnapshot $ temporary </> "baseline.qcow2"
                 ended <- getMonotonicTimeNSec
-                let manifest = Manifest 1 (if sticky then Just access else Nothing) identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes checkResources.cpus checkResources.memoryMiB Unpriced
+                let manifest = Manifest 1 (if sticky then Just access else Nothing) identity image.assetDir checkpoint.createdAt measured.sha256 (fromIntegral (ended - started) / 1000000) measured.bytes cpus memoryMiB Unpriced
                 writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
                 Posix.setFileMode (temporary </> "manifest.json") 0o600
                 -- Interleaved revisions share build output but spend separate retry budgets.
@@ -2065,13 +2071,10 @@ prepareHead options script image leased revision directory
           run cwd argv = do
             result <- rpc @Execution $ Execute $ GuestCommand argv cwd True
             unless (result.exitCode == 0) $ throwIO $ userError $ "Head build step failed: " <> toString (T.takeEnd 600 result.stdout)
-          git args = "/usr/bin/git" :| (["-c", "safe.directory=/workspace", "-c", "core.hooksPath=/dev/null", "-C", "/workspace"] <> args)
       let Resources{cpus, memoryMiB} = shapeResources options.shape
       rpc @() $ BuildHead (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), leased.resumePath, headPath)
-      for_ ["/workspace", "/checkout/.git"] \path -> run (Just "/") $ "/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path]
-      traverse_ (run (Just "/") . git) [["fetch", "--quiet", "--no-tags", "--", "/checkout", revisionText revision], ["checkout", "--quiet", "--detach", revisionText revision]]
+      checkoutGuest (run $ Just "/") True $ revisionText revision
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"
-      run (Just "/") $ "/bin/chown" :| ["-hR", "1000:1000", "/workspace"]
       run (Just "/workspace") $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
       PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
@@ -2234,11 +2237,9 @@ buildSeconds = 3600
 
 -- | Which host-wide VM slots a sandbox draws from. Verifier and child-agent (admission, peer) VMs
 -- start while their parent agent VM holds its slot, so they have their own pools and agents can
--- never starve them; long workspace builds get one slot of their own so they cannot starve proofs.
--- Image lookups start no VM.
--- | A 'Large' check holds two verifier slots, so slot counts keep bounding host memory; 'VerifierPair' holds the two a
--- proof's concurrent sides use, which then start their VMs 'Held'.
-data Pool = AgentPool Seat | VerifierPool VmShape | VerifierPair | Held | PreparePool | NoVm
+-- never starve them; long workspace builds have their own slots so they cannot starve proofs.
+-- A 'Large' VM needs two slots. 'VerifierPair' runs two standard VMs on one or two slots.
+data Pool = AgentPool Seat | VerifierPool VmShape | VerifierPair | Held | PreparePool VmShape | NoVm
   deriving stock (Eq, Show)
 
 
@@ -2271,25 +2272,30 @@ hostSlots = do
 -- its review one of three proof attempts (134 did in a week at 45 s). A build has its own job budget
 -- and waits its turn.
 withSlot :: Pool -> IO a -> IO a
-withSlot pool action = do
+withSlot pool action = withSlots pool $ const action
+
+
+withSlots :: Pool -> (Int -> IO a) -> IO a
+withSlots pool action = do
   slots <- hostSlots
   directory <- fromMaybe "/tmp/monoscope-vm-slots" <$> lookupEnv "IMPACT_REVIEW_VM_SLOT_DIR"
   let paths name count = [directory </> name <> "-" <> show n | n <- [1 .. max 1 count :: Int]]
-      -- All or nothing, so two VMs that each need two slots cannot each hold one and wait out the other.
+      -- Large VMs need the full reservation. A pair of standard VMs can run in turn.
       acquire weight patience candidates waited = do
         locks <- foldM (\taken path -> if length taken >= weight then pure taken else maybe taken (: taken) <$> tryLockFile path Exclusive) [] candidates
         if
-          | length locks >= weight -> pure locks
+          | length locks >= weight || pool == VerifierPair && not (null locks) -> pure locks
           | waited >= patience -> traverse_ unlockFile locks >> throwIO (userError "Every sandbox slot on this host is busy; retry later")
           | otherwise -> traverse_ unlockFile locks >> threadDelay 1000000 >> acquire weight patience candidates (waited + 1)
-      held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (paths name count) (0 :: Int)) (traverse_ unlockFile) (const action)
+      weightOf = \case Standard -> 1; Large -> 2
+      held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (paths name count) (0 :: Int)) (traverse_ unlockFile) (action . length)
   case pool of
-    (NoVm; Held) -> action
+    (NoVm; Held) -> action 0
     AgentPool Parent -> held "agent" slots.agents 45 1
     AgentPool Child -> held "child" slots.agents 45 1
-    VerifierPool shape -> held "verifier" slots.verifiers 300 $ case shape of Standard -> 1; Large -> 2
+    VerifierPool shape -> held "verifier" slots.verifiers 300 $ weightOf shape
     VerifierPair -> held "verifier" slots.verifiers 300 2
-    PreparePool -> held "prepare" slots.builds buildSeconds 1
+    PreparePool shape -> held "prepare" slots.builds buildSeconds $ weightOf shape
 
 
 data BridgePhase = Ready | ReplyPending

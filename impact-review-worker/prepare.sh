@@ -88,9 +88,17 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
   if [ -f cabal.project.local ] && printf '%s\n' "$config" | cmp -s - cabal.project.local; then flags=(); fi
   # Refreshing an unpinned index can replace the guest's prebuilt dependencies.
   build=(cabal build all ${flags[@]+"${flags[@]}"})
-  if grep -Eiq '^[[:space:]]*(index-state|import)[[:space:]]*:' cabal.project{,.local,.freeze} 2>/dev/null ||
+  # Only reuse an update for a single fixed Hackage timestamp and a complete plan.
+  stamp=$HOME/.monoscope-cabal-index
+  index=$(grep -Eih '^[[:space:]]*(index-state|import)[[:space:]]*:' cabal.project{,.local,.freeze} 2>/dev/null)
+  pin='^index-state:[[:blank:]]+(hackage\.haskell\.org[[:blank:]]+)?[0-9-]+T[0-9:]+Z$'
+  if [[ -n $index && ( ! $index =~ $pin || ! -f $stamp || $index != "$(cat "$stamp")" ) ]] ||
       ! plan=$("${build[@]}" --dry-run 2>&1) || [[ $plan == *"requires download"* ]]; then
-    try cabal update
+    refresh_index() {
+      rm -f "$stamp"
+      cabal update && printf '%s\n' "$index" > "$stamp"
+    }
+    try refresh_index
   fi
   try "${build[@]}"
 elif [ -f stack.yaml ] && has stack; then try stack build --test --no-run-tests --fast
@@ -98,7 +106,14 @@ fi
 
 # Independent services in a monorepo. A workspace member without its own lock uses its parent's cache.
 warm_service() {
-  [ -f Cargo.toml ] && { [ "$1" = . ] || [ -f Cargo.lock ]; } && has cargo && try cargo test --no-run --locked
+  if [ -f Cargo.toml ] && { [ "$1" = . ] || [ -f Cargo.lock ]; } && has cargo; then
+    # nextest also needs Cargo metadata for dependencies outside the build target.
+    if [ -f .config/nextest.toml ] && has cargo-nextest; then
+      try cargo nextest run --no-run --locked
+    else
+      try cargo test --no-run --locked
+    fi
+  fi
   [ -f go.mod ] && has go && try go test -run '^$' ./...
 
   if [ -f uv.lock ] && has uv; then try uv sync --locked --all-extras

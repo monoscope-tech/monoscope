@@ -333,7 +333,7 @@ CABAL_OPTS="--ghc-options=-O0 -j$CI_CORES +RTS -A64m -n2m -RTS"
 # invocation or the steps invalidate each other.
 #
 # `build-type: Custom` makes `cabal test <suite>` build EVERY suite in the
-# package, so without -f-devtest `cabal test doctests` compiles test-dev — src/
+# package, so keep test-dev off explicitly. Otherwise doctests also build src/
 # plus every integration spec, 210 modules — before running one doctest.
 # (Verified: a minimal Custom package builds its 'slow' suite when asked only for
 # 'fast'; adding the flag stops it.)
@@ -1475,6 +1475,10 @@ with open(sys.argv[1], "w") as lock:
   #    src/ + every integration spec (210 modules) in front of the doctests.
   assert "test-dev is flag-gated" yes \
     "$(grep -q 'flag(devtest)' monoscope.cabal && echo yes)"
+  assert "ordinary builds skip the duplicate GHCi test target" False \
+    "$(awk '/^flag devtest$/ {f=1} f && /default:/ {print $2; exit}' monoscope.cabal)"
+  assert "the live test watcher enables test-dev" yes \
+    "$(grep -q 'repl monoscope:test:test-dev -fdevtest' Makefile && echo yes)"
   assert "cabal flags pass -f-devtest" yes \
     "$(printf '%s' "$CABAL_FLAGS" | grep -q -- '-f-devtest' && echo yes)"
   # 2. The deps image must pre-build BOTH ways. `profiling: True` is part of a

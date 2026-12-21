@@ -403,9 +403,9 @@ source-repository head
   location: https://github.com/monoscope-tech/monoscope
 
 flag devtest
-  description: Build the test-dev GHCi target. Off in CI (-f-devtest).
+  description: Build the test-dev GHCi target for make live-test-dev.
   manual: True
-  default: True
+  default: False
 
 library
   exposed-modules:

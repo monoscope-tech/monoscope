@@ -11,12 +11,12 @@ spec-version: 0.36.0
 
 build-type: Simple
 
-# test-dev exists only for `make live-test-dev`'s GHCi session, so CI turns it off with `-f-devtest`.
+# Only the live watcher needs a second compilation of src/ and every integration spec.
 flags:
   devtest:
-    description: Build the test-dev GHCi target. Off in CI (-f-devtest).
+    description: Build the test-dev GHCi target for make live-test-dev.
     manual: true
-    default: true
+    default: false
 
 extra-source-files:
   # - README.md
