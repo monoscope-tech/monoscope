@@ -7,7 +7,7 @@
 -- which reaches @Pkg.Components.Widget@, which imports @LogItem@ — a cycle. The renderer in
 -- "Pages.Components" only ever builds the URL, so nothing on the rendering side has to know
 -- this module exists.
-module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
+module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixesGetH, issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
 
 import BackgroundJobs (enqueueAIRoutine)
 import BackgroundJobs.Types qualified as Jobs
@@ -92,10 +92,11 @@ issueFixGetH pid fid = do
   (result, explanation) <- issueFixForViewer pid fid session
   (_, _, bw) <- mkPageCtx pid
   totals <- Usage.usageTotals Usage.Fixes pid
+  publication <- listToMaybe <$> IssueFixes.publications pid session.user.id [fid]
   void $ issueFixForViewer pid fid session
   pure $ addHeader @"Cache-Control" ("private, no-store" :: Text) $ bodyWrapper bw{pageTitle = "Issue fix"} $ div_ [class_ "h-full overflow-y-auto"] $ section_ [class_ "mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-8"] do
     a_ [href_ (urls.repositoriesGet pid (Just Fixes) Nothing), class_ "text-sm text-textBrand hover:underline"] "All issue fixes"
-    issueFixEvidence_ pid fid result explanation
+    issueFixEvidence_ pid fid publication result explanation
     section_ [class_ "space-y-2 text-sm text-textWeak"] do
       h2_ [class_ "font-medium text-textStrong"] "Recorded usage"
       for_ (find ((== Just fid) . (.runId)) totals) \total -> do
@@ -108,15 +109,53 @@ issueFixEvidenceH pid fid = do
   session <- Projects.getSession
   when (Projects.isDemoGuest session.user) $ throwError err404
   media <- IssueFixes.mediaFor pid fid session.user.id
-  pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid) media
+  publication <- listToMaybe <$> IssueFixes.publications pid session.user.id [fid]
+  pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid publication) media
 
 
-issueFixEvidence_ :: Projects.ProjectId -> IssueFixes.FixId -> Agent.FixResult -> Agent.Explanation -> Html ()
-issueFixEvidence_ pid fid result explanation =
+publicationStatus_ :: Maybe IssueFixes.Published -> Html ()
+publicationStatus_ published = p_ [class_ "flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-textWeak"] $ case published of
+  Nothing -> "No confirmed pull request"
+  Just pr -> do
+    let slug = pr.owner <> "/" <> pr.repo
+    a_ [class_ "text-textBrand hover:underline", href_ ("https://github.com/" <> slug <> "/pull/" <> show pr.number)] $ toHtml $ slug <> " #" <> show pr.number
+    for_ pr.changedHead \actual -> span_ $ toHtml $ "Head changed to " <> T.take 10 actual <> " after verification"
+    case pr.outcome of
+      Nothing -> "Published"
+      Just IssueFixes.DraftPR -> "Draft"
+      Just IssueFixes.ReadyPR -> "Open for review"
+      Just IssueFixes.ClosedPR -> "Closed without merging"
+      Just (IssueFixes.MergedPR sha deployment) -> do
+        span_ $ toHtml $ "Merged as " <> T.take 10 (IssueFixes.revisionText sha)
+        case deployment of
+          IssueFixes.AwaitingDeployment -> "Awaiting production evidence"
+          IssueFixes.DeploymentUnavailable -> "Deployment status unavailable"
+          IssueFixes.Deployed revision at recovery -> do
+            span_ do
+              "Production "
+              toHtml $ T.take 10 (IssueFixes.revisionText revision) <> " · "
+              localTimeFmt_ "MMM d, HH:mm" at
+            span_ $ toHtml @Text $ case recovery of
+              IssueFixes.SampleUnavailable -> "Production telemetry unavailable"
+              IssueFixes.Unversioned n hits -> show n <> " traces on affected routes and " <> show hits <> " matching events without a revision"
+              IssueFixes.NoSample -> "No comparable requests observed"
+              IssueFixes.Watching 1 -> "Monitoring one trace on affected routes"
+              IssueFixes.Watching n -> "Monitoring " <> show n <> " traces on affected routes"
+              IssueFixes.Quiet n -> "No recurrence across " <> show n <> " traces on affected routes"
+              IssueFixes.Recurred 1 -> "One matching event after deployment"
+              IssueFixes.Recurred n -> show n <> " matching events after deployment"
+    for_ pr.checkedAt \at -> span_ [class_ "text-xs tabular-nums"] do
+      if pr.checkFailed then "Refresh failed " else "Checked "
+      localTimeFmt_ "MMM d, HH:mm" at
+
+
+issueFixEvidence_ :: Projects.ProjectId -> IssueFixes.FixId -> Maybe IssueFixes.Published -> Agent.FixResult -> Agent.Explanation -> Html ()
+issueFixEvidence_ pid fid publication result explanation =
   let media = urls.issueFixMedia pid fid
    in section_ [Aria.label_ "Verified fix evidence", class_ "space-y-6"] do
         header_ [class_ "space-y-2"] do
           h2_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml result.summary
+          publicationStatus_ publication
           p_ [class_ "text-sm text-textWeak"] do
             toHtml @Text "Verified candidate "
             code_ $ toHtml $ T.take 12 $ IssueFixes.revisionText result.head
@@ -131,7 +170,7 @@ issueFixEvidence_ pid fid result explanation =
           figcaption_ [class_ "text-sm text-textWeak"] $ a_ [href_ (media Artifacts.Captions), class_ "text-textBrand hover:underline"] "Read the video captions"
         section_ [class_ "space-y-2"] do
           h3_ [class_ "text-base font-semibold text-textStrong"] "Pull request package"
-          p_ [class_ "text-sm text-textWeak"] "A short description, video, diagram, captions, and verification metadata. Prepared for review; not published."
+          p_ [class_ "text-sm text-textWeak"] "A short description, video, diagram, captions, and verification metadata."
           a_ [href_ (urls.issueFixPackage pid fid), term "download" "publication.tar", class_ "btn btn-sm btn-outline"] "Download PR package"
 
 
@@ -529,7 +568,7 @@ repositoriesGetH :: Projects.ProjectId -> Maybe RepositoryTab -> Maybe Text -> A
 repositoriesGetH pid tabM sampleM = case fromMaybe Overview tabM of
   Overview -> repositoriesPageH pid $ OverviewPage sampleM Nothing
   PullRequests -> repositoriesPageH pid ReviewsPage
-  Fixes -> repositoriesPageH pid FixesPage
+  Fixes -> issueFixesGetH pid Nothing
   Usage -> repositoriesPageH pid UsagePage
   Wiki -> fmap (\(PageCtx conf wiki) -> PageCtx conf $ RepositoryWiki wiki) <$> memoryGetH pid Nothing
 
@@ -549,7 +588,11 @@ serviceRepositoriesGetH :: Projects.ProjectId -> Text -> ATAuthCtx (RespHeaders 
 serviceRepositoriesGetH pid service = repositoriesPageH pid (OverviewPage Nothing $ Just service)
 
 
-data RepositoryView = OverviewPage (Maybe Text) (Maybe Text) | ReviewsPage | FixesPage | UsagePage
+issueFixesGetH :: Projects.ProjectId -> Maybe Word32 -> ATAuthCtx (RespHeaders (PageCtx RepositoriesGet))
+issueFixesGetH pid = repositoriesPageH pid . FixesPage . fromMaybe 0
+
+
+data RepositoryView = OverviewPage (Maybe Text) (Maybe Text) | ReviewsPage | FixesPage Word32 | UsagePage
 
 
 repositoriesPageH :: Projects.ProjectId -> RepositoryView -> ATAuthCtx (RespHeaders (PageCtx RepositoriesGet))
@@ -559,7 +602,7 @@ repositoriesPageH pid selection = do
   let (tab, serviceM) = case selection of
         OverviewPage _ service -> (Overview, service)
         ReviewsPage -> (PullRequests, Nothing)
-        FixesPage -> (Fixes, Nothing)
+        FixesPage _ -> (Fixes, Nothing)
         UsagePage -> (Usage, Nothing)
       canReadWiki = not $ Projects.isDemoGuest session.user
   content <- case selection of
@@ -747,13 +790,19 @@ repositoriesPageH pid selection = do
           div_ [class_ "flex flex-wrap justify-end gap-2 border-t border-strokeWeak pt-4"] do
             form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Close"
             when (canEdit && run.revision == run.latestRevision && run.state /= ImpactReviews.Reviewing) $ button_ ([type_ "button", class_ "btn btn-sm btn-primary", hxPost_ (urls.impactReviewRetry pid run.id), [__|on click call (closest <dialog/>).close()|]] <> morphTarget_ "repository-content") "Rerun review"
-    FixesPage -> do
-      runs <- if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id
+    FixesPage page -> do
+      (runs, rest) <- splitAt 20 <$> if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id page
+      published <- IssueFixes.publications pid session.user.id $ map fst runs
       pure $ section_ [class_ "space-y-4"] do
         h2_ [class_ "text-base font-semibold text-textStrong"] "Issue fixes"
         p_ [class_ "text-sm text-textWeak"] "Completed fixes and their verification evidence. Available to project administrators."
-        when (null runs) $ emptyState_ def{icon = Just "code", action = ESLink ((urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) "Open issues"} "No verified fixes yet" "A fix lands here once Monoscope has checked it against production. Start one with Plan a fix on an issue."
-        ul_ [class_ "divide-y divide-strokeWeak"] $ for_ runs \run -> li_ [class_ "py-3"] $ a_ [href_ (urls.issueFixGet pid run.runId), class_ "text-sm text-textBrand hover:underline"] $ toHtml run.summary
+        when (page == 0 && null runs) $ emptyState_ def{icon = Just "code", action = ESLink ((urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) "Open issues"} "No verified fixes yet" "Verified candidates appear here with their pull requests and any production evidence. Start one with Plan a fix on an issue."
+        ul_ [class_ "divide-y divide-strokeWeak"] $ for_ runs \(fid, summary) -> li_ [class_ "py-3"] do
+          a_ [href_ (urls.issueFixGet pid fid), class_ "text-sm text-textBrand hover:underline"] $ toHtml summary
+          publicationStatus_ $ find ((== fid) . (.id)) published
+        let link i = a_ $ class_ "btn btn-sm btn-ghost" : repositoryNavAttrs (urls.issueFixesGet pid $ Just i)
+        when (page > 0) $ link (page - 1) "Newer fixes"
+        unless (null rest) $ link (page + 1) "Older fixes"
     UsagePage -> usage_ <$> ImpactReviews.customerUsage session.user.id
   addRespHeaders $ PageCtx (repositoryBWConfig bw pid tab serviceM canEdit canReadWiki) $ RepositoryContent serviceM content
   where

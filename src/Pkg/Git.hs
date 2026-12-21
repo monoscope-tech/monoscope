@@ -57,6 +57,7 @@ module Pkg.Git (
   DeploymentEvidence (..),
   DeploymentReadError (..),
   EvidencePage (..),
+  DeploymentFilter (..),
   listDeployments,
   PullRequest (..),
   CommitRef (..),
@@ -683,6 +684,7 @@ data PullRequest = PullRequest
   , body :: Maybe Text
   , merged :: Maybe Bool
   , mergeCommitSha :: Maybe Text
+  , mergedAt :: Maybe UTCTime
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequest
@@ -1014,13 +1016,16 @@ getJson :: (AE.FromJSON a, W.HTTP :> es) => GitConn -> Text -> Eff es (Either De
 getJson conn endpoint = (first DeploymentRequestFailed >=> first (InvalidDeploymentResponse . toText) . AE.eitherDecode) <$> get_ conn endpoint
 
 
+data DeploymentFilter = InEnvironment Text | AtRevision Text
+
+
 -- | GitHub deployment requests plus reported execution states. A status lookup
 -- failure stays explicit for its deployment; it is not an empty successful history.
-listDeployments :: W.HTTP :> es => GitConn -> RepoRef -> Maybe Text -> Eff es (Either DeploymentReadError (EvidencePage DeploymentEvidence))
-listDeployments conn repo environment
+listDeployments :: W.HTTP :> es => GitConn -> RepoRef -> Maybe DeploymentFilter -> Eff es (Either DeploymentReadError (EvidencePage DeploymentEvidence))
+listDeployments conn repo scope
   | conn.host /= GitHub = pure $ Left $ UnsupportedDeploymentHost conn.host
   | otherwise = runExceptT do
-      deployments <- ExceptT $ getJson @[Deployment] conn $ repoUrl conn repo ("/deployments?per_page=5" <> foldMap (("&environment=" <>) . enc) environment)
+      deployments <- ExceptT $ getJson @[Deployment] conn $ repoUrl conn repo ("/deployments?per_page=5" <> foldMap (\case InEnvironment name -> "&environment=" <> enc name; AtRevision commit -> "&sha=" <> enc commit) scope)
       evidence <- lift $ forM (take 5 deployments) \deployment -> do
         let requestUrl = repoUrl conn repo ("/deployments/" <> show deployment.id)
         statuses <- getJson @[DeploymentStatus] conn (requestUrl <> "/statuses?per_page=10")

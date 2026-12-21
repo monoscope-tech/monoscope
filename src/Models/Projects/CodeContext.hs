@@ -193,7 +193,7 @@ fetchDeployments :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthConte
 fetchDeployments cfg pid mappingId environment = runExceptT do
   mapping <- ExceptT $ maybeToRight (DeploymentMappingMissing mappingId) . find ((== mappingId) . (.id)) <$> getCodeMappings pid
   (_, conn) <- ExceptT $ first DeploymentConnectionFailed <$> mappingConnection cfg pid mapping
-  ExceptT $ first DeploymentProviderFailed <$> Git.listDeployments conn (Git.RepoRef mapping.owner mapping.repo mapping.ref) environment
+  ExceptT $ first DeploymentProviderFailed <$> Git.listDeployments conn (Git.RepoRef mapping.owner mapping.repo mapping.ref) (Git.InEnvironment <$> environment)
 
 
 -- | Tool input codecs follow the existing snake_case argument names.

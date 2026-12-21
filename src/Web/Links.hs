@@ -394,6 +394,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , codeMappingsEditor :: mode :- "p" :> ProjectId :> "settings" :> "code-mappings" :> "editor" :> QueryParam "credentialId" (UUIDId "github_credential") :> QueryParam "sample" Text :> Get '[HTML] (RespHeaders (Opaque "PageCodeContext.MappingsPanel"))
   , codeMappingsPost :: mode :- "p" :> ProjectId :> "settings" :> "code-mappings" :> ReqBody '[FormUrlEncoded] (Opaque "PageCodeContext.CodeMappingForm") :> Action 'POST (Opaque "PageCodeContext.MappingRejection") (Opaque "PageCodeContext.MappingsPanel")
   , impactReviewSettingsPost :: mode :- "p" :> ProjectId :> "settings" :> "pr-reviews" :> ReqBody '[FormUrlEncoded] ImpactReviews.ReviewSettingsForm :> Unrefusable 'POST ((Opaque1 "PageCodeContext.ReviewChange") (Opaque "PageCodeContext.MappingsPanel"))
+  , issueFixesGet :: mode :- "p" :> ProjectId :> "issue-fixes" :> QueryParam "page" Word32 :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "PageCodeContext.RepositoriesGet")))
   , issueFixGet :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> Get '[HTML] (Headers '[Header "Cache-Control" Text] (Html ()))
   , issueFixPackage :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> "publication.tar" :> RawM
   , issueFixMedia :: mode :- "p" :> ProjectId :> "issue-fixes" :> Capture "id" (UUIDId "issue_fix") :> "media" :> Capture "asset" Artifacts.Asset :> RawM

@@ -489,6 +489,7 @@ cookieProtectedServer projectTools runNow =
     , impactReviewSettingsPost = PageCodeContext.impactReviewSettingsPostH
     , impactReviewRetry = PageCodeContext.impactReviewRetryH
     , impactReviewRating = PageCodeContext.impactReviewRatingH
+    , issueFixesGet = PageCodeContext.issueFixesGetH
     , issueFixGet = PageCodeContext.issueFixGetH
     , issueFixMedia = PageCodeContext.issueFixMediaH
     , issueFixPackage = PageCodeContext.issueFixPackageH

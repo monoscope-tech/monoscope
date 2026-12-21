@@ -2861,6 +2861,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     listing <- newIORef AE.Null
     publishWith (atomicModifyIORef' listing (AE.Array mempty,)) False
     readIORef attempts `shouldReturn` [True]
+    -- The draft exists even if its proof request fails.
+    html <- toStrict . renderText <$> runAuthHandler tr (CodeContextPage.issueFixEvidenceH testPid result.runId)
+    html `shouldSatisfy` T.isInfixOf opened.url
+    (_, listed) <- testServant tr $ CodeContextPage.repositoriesGetH testPid (Just CodeContextPage.Fixes) Nothing
+    renderT listed `shouldContainAll` [opened.url, result.summary, "Draft"]
+    (_, older) <- testServant tr $ CodeContextPage.issueFixesGetH testPid (Just 1)
+    renderT older `shouldNotSatisfy` T.isInfixOf opened.url
+    html `shouldNotSatisfy` T.isInfixOf "not published"
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked'" (Only result.issueId) `shouldReturn` (0 :: Int)
     publishJob True >> publishJob True
     -- Fix PRs open as drafts, which automatic reviews skip: the first publication asks for the proof review, once.
@@ -2998,7 +3006,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     deniedProjects <- forM [(False, originalPlan), (True, "Free")] \(active, plan) -> do
       dbExec tr "UPDATE projects.projects SET active = ?, payment_plan = ? WHERE id = ?" (active, plan, testPid)
       mediaDenied <- isNothing <$> runQueryEffect tr (Fixes.mediaFor testPid result.runId user)
-      listingDenied <- null <$> runQueryEffect tr (Fixes.latestMediaForUser testPid user)
+      listingDenied <- null <$> runQueryEffect tr (Fixes.latestMediaForUser testPid user 0)
       publicationDenied <- failure validate
       pageStatus <- runAuthHandler tr $ catchError @ServerError (CodeContextPage.issueFixGetH testPid result.runId $> 200) (\_ err -> pure err.errHTTPCode)
       pure (mediaDenied, listingDenied, publicationDenied, pageStatus)
@@ -5574,6 +5582,124 @@ spec = around withTestResources $ describe "Production impact reviews" do
       length <$> observed `shouldReturn` beforeReplay
       runQueryEffect tr (Fixes.completedResult testPid fid) >>= (`shouldSatisfy` isJust)
       map (toText . (.key)) <$> runQueryEffect tr (Issues.listRunArtifacts testPid original.id) `shouldReturn` map (toText . (.key)) artifacts
+
+  it "autofix_tracksConfirmedPublicationThroughMergeDeploymentAndRecurrence" \tr -> do
+    (mapping, issue, base) <- fixFixture tr "lifecycle"
+    cfg <- githubApp tr
+    headRevision <- fixRevision $ T.replicate 40 "b"
+    merge <- fixRevision $ T.replicate 40 "5"
+    release <- fixRevision $ T.replicate 40 "6"
+    subsequent <- fixRevision $ T.replicate 40 "7"
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        fid = Fixes.runName issue base (UUIDId UUID.nil)
+        published = runQueryEffect tr $ Fixes.publications testPid user [fid]
+        status = map (.outcome) <$> published
+        candidates = runQueryEffect tr $ Fixes.autofixCandidates testPid 3
+        receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" headRevision "source" "media" True Publication.Open
+        record r = runQueryEffect tr $ Fixes.recordPublication testPid fid r
+        at n = addUTCTime (n * 3600) frozenTime
+        revision' = Fixes.revisionText release
+        sha = Fixes.revisionText merge
+        ready = pullRequestAt revision (Fixes.revisionText headRevision) 1
+        edited = T.replicate 40 "c"
+        merged = withKey "state" "closed" $ withKey "merged" (AE.Bool True) $ withKey "merged_at" (AE.toJSON $ at 1) $ withKey "merge_commit_sha" (AE.String sha) $ pullRequestAt revision edited 1
+        refresh hour pr env =
+          void
+            $ runTestBgRecordingHTTP (at hour) tr
+            $ Reader.local (\ctx -> ctx{config = cfg})
+            $ githubResponses
+              ( \url ->
+                  pure
+                    $ if
+                      | "/pulls/7" `T.isSuffixOf` url -> Just pr
+                      | ("/deployments?per_page=5&sha=" <> sha) `T.isSuffixOf` url -> Just $ AE.Array mempty
+                      | any (\v -> ("/compare/" <> sha <> "..." <> v <> "?per_page=1") `T.isSuffixOf` url) [revision', Fixes.revisionText subsequent] -> Just $ AE.object ["status" AE..= ("ahead" :: Text)]
+                      | ("/compare/" <> sha <> "..." <> revision <> "?per_page=1") `T.isSuffixOf` url -> Just $ AE.object ["status" AE..= ("behind" :: Text)]
+                      | "/deployments?per_page=5" `T.isSuffixOf` url -> Just $ AE.Array $ V.singleton $ AE.object ["id" AE..= (9 :: Int), "sha" AE..= revision', "ref" AE..= ("main" :: Text), "environment" AE..= (env :: Text), "created_at" AE..= at 1]
+                      | "/deployments/9/statuses?per_page=10" `T.isSuffixOf` url -> Just $ AE.Array $ V.singleton $ AE.object ["state" AE..= ("success" :: Text), "created_at" AE..= at 2]
+                      | otherwise -> Nothing
+              )
+            $ Impact.autofixIssues testPid
+        deployed recovery = status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed release (at 2) recovery]
+        traffic hour version environment signal count =
+          telemetryDbExec
+            tr
+            [sql| INSERT INTO otel_logs_and_spans
+          (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, hashes, summary,
+           attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version)
+          SELECT concat(?,lpad(cast(i AS text),30,'0')) AS id, ?, ? AS ts, ? AS started, ? AS stamp, 'server', 'test-service', concat(?,lpad(cast(i AS text),30,'0')),
+            ARRAY[?] AS hashes, ARRAY['request'] AS summary, 'GET', '/items/:id', ?, ? FROM generate_series(1,?) AS series(i) |]
+            (prefix, testPid, at hour, at hour, at hour, prefix, signal :: Text, environment :: Text, version :: Text, count :: Int)
+          where
+            prefix = "a" <> show @Text (floor hour :: Int)
+    Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user testPid "UTC" Issues.issueAutofixTemplate
+    dbExec tr "UPDATE apis.issues SET environment = 'production' WHERE id = ?" (Only issue)
+    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, investigation = '{}', created_at = ?, finished_at = ? WHERE run_id = ?" (Aeson $ AE.object ["head" AE..= headRevision], frozenTime, frozenTime, fid)
+    record (receipt & field' @"head" .~ base) `shouldReturn` False
+    record receipt `shouldReturn` True
+    record (receipt & field' @"number" .~ 8) `shouldReturn` False
+    status `shouldReturn` [Just Fixes.DraftPR]
+    refresh 1 ready "production"
+    status `shouldReturn` [Just Fixes.ReadyPR]
+    traffic 0 revision "production" "err:lifecycle" 1
+    traffic 1 sha "staging" "err:lifecycle" 1
+    traffic 2 revision "production" "err:lifecycle" 1
+    refresh 2 merged "staging"
+    status `shouldReturn` [Just $ Fixes.MergedPR merge Fixes.AwaitingDeployment]
+    traffic 3 "2026.12" "production" "other" 1
+    refresh 3 merged "production"
+    deployed $ Fixes.Unversioned 1 0
+    map (.changedHead) <$> published `shouldReturn` [Just edited]
+    traffic 4 revision' "production" "other" 1
+    refresh 4 merged "production"
+    deployed $ Fixes.Watching 1
+    traffic 5 revision' "production" "other" 99
+    refresh 5 merged "production"
+    deployed $ Fixes.Quiet 100
+    refresh 6 AE.Null "production"
+    map (.checkFailed) <$> published `shouldReturn` [True]
+    deployed $ Fixes.Quiet 100
+    candidates `shouldReturn` []
+    let duplicate = Fixes.runName issue merge (UUIDId UUID.nil)
+    runQueryEffect tr (Fixes.createRun testPid duplicate issue mapping.id merge (UUIDId UUID.nil)) `shouldReturn` Just duplicate
+    runQueryEffect tr (Fixes.queueJob testPid user duplicate) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, created_at = ?, finished_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "same root cause" "already fixed" (Just 7), at 5, at 6, duplicate)
+    traffic 6 (Fixes.revisionText subsequent) "production" "err:lifecycle" 1
+    refresh 7 AE.Null "production"
+    refresh 9 merged "production"
+    status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed subsequent (at 6) $ Fixes.Recurred 1]
+    candidates `shouldReturn` [(issue, mapping.id)]
+    dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
+    null <$> published `shouldReturn` True
+    candidates `shouldReturn` []
+
+  it "autofix_sanitizesFailureTraceToOperationAndTimingWithoutRequestOrSpanData" \tr -> do
+    (_, issue, _) <- fixFixture tr "trace-shape"
+    let seed n service kind operation = do
+          let stamp = addUTCTime (fromIntegral n) frozenTime
+              ident = UUID.toText $ UUID.fromWords 82 0 0 n
+          telemetryDbExec
+            tr
+            [sql| INSERT INTO otel_logs_and_spans
+            (id,project_id,timestamp,start_time,date,kind,resource___service___name,context___trace_id,context___span_id,parent_id,
+             hashes,summary,attributes___http___request___method,attributes___http___response___status_code,attributes___db___operation___name,duration)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'private-trace', ?, 'private-0', ARRAY[?], ARRAY['private request'], 'GET', 503, ?, 53000000) |]
+            (ident, testPid, stamp, stamp, stamp, kind :: Text, service :: Text, "private-" <> show @Text n, if n == 1 then "err:trace-shape" else "other" :: Text, operation :: Text)
+    seed 0 "test-service" "server" "private-statement"
+    seed 1 "test-service" "client" "insert"
+    seed 2 "other-service" "client" "select"
+    Just failure <- runQueryEffect tr $ Issues.selectIssueById testPid issue
+    timeline <- runQueryEffect tr $ Fixes.failureTrace failure
+    [AE.Object root, AE.Object child] <- pure timeline
+    KM.lookup "httpStatus" root `shouldBe` Just (AE.Number 503)
+    KM.lookup "dbOperation" child `shouldBe` Just "INSERT"
+    KM.lookup "parent" child `shouldBe` Just (AE.Number 1)
+    KM.lookup "startMs" child `shouldBe` Just (AE.Number 1000)
+    KM.lookup "elapsedMs" child `shouldBe` Just (AE.Number 53)
+    KM.lookup "failureSignal" child `shouldBe` Just (AE.Bool True)
+    decodeUtf8 @Text (AE.encode timeline) `shouldNotSatisfy` T.isInfixOf "private"
 
   it "autofix_queuesEachTriagedIssueOnceUntilItsRoutineIsPaused" \tr -> do
     (_, issue, _) <- fixFixture tr "autofix-runtime"
