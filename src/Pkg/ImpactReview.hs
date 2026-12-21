@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), evidenceTable, Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
+module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~))
@@ -1821,41 +1821,6 @@ chartWorthy o =
     && V.length o.dataset
     >= 8
     && any (any (\case AE.Number n -> n /= 0; _ -> False) . V.drop 1) o.dataset
-
-
--- | Query evidence as GitHub reads it: an HTML table laid out like the table widget (the column
--- names, readable UTC times, durations (nanoseconds) in units, grouped digits right-aligned), not a picture of raw cells.
---
--- >>> let o = QueryObservation Aggregated (V.fromList ["timestamp", "matching", "total", "p95_duration"]) (V.fromList [V.fromList [AE.Number 1794873600, AE.Number 0, AE.Number 1164948, AE.Number 120922860000]]) False False
--- >>> putTextLn $ evidenceTable (Just "api") o
--- <table>
--- <tr><th>timestamp</th><th align="right">matching</th><th align="right">total</th><th align="right">p95_duration</th></tr>
--- <tr><td>Nov 17 00:00</td><td align="right">0</td><td align="right">1,164,948</td><td align="right">2.0 min</td></tr>
--- </table>
--- <BLANKLINE>
--- <sub>api · 1 row · times in UTC</sub>
-evidenceTable :: Maybe Text -> QueryObservation -> Text
-evidenceTable service o =
-  let headers = V.toList o.headers
-      rows = V.toList $ V.take 8 o.dataset
-      isTime h = h == "timestamp"
-      numeric h = not (isTime h) && all (maybe True (\case AE.Number _ -> True; AE.Null -> True; _ -> False) . (V.!? i h)) o.dataset
-      i h = fromMaybe 0 $ V.elemIndex h o.headers
-      right h = bool "" " align=\"right\"" (numeric h)
-      esc = T.replace ">" "&gt;" . T.replace "<" "&lt;" . T.replace "&" "&amp;"
-      cell h = \case
-        AE.Number n | isTime h -> let secs = toRealFloat n :: Double in toText $ formatTime defaultTimeLocale "%b %-e %H:%M" $ posixSecondsToUTCTime $ realToFrac $ bool secs (secs / 1000) (secs > 1e11)
-        AE.Number n | "duration" `T.isInfixOf` T.toLower h -> getDurationNSMS (round (toRealFloat n :: Double))
-        AE.Number n -> formatWithCommas (toRealFloat n)
-        AE.String t -> esc $ T.take 120 t
-        AE.Null -> "—"
-        v -> esc $ T.take 120 $ decodeUtf8 $ AE.encode v
-      total = V.length o.dataset
-      counted = if total > length rows then "showing " <> fmtInt (length rows) <> " of " <> fmtInt total <> " rows" else countNoun total "row"
-   in T.intercalate "\n" (["<table>", "<tr>" <> foldMap (\h -> "<th" <> right h <> ">" <> esc h <> "</th>") headers <> "</tr>"] <> ["<tr>" <> mconcat (zipWith (\h v -> "<td" <> right h <> ">" <> cell h v <> "</td>") headers (V.toList r)) <> "</tr>" | r <- rows] <> ["</table>"])
-        <> "\n\n<sub>"
-        <> T.intercalate " · " (maybeToList (esc <$> service) <> [counted] <> ["times in UTC" | any isTime headers] <> ["result limit reached" | o.limitReached])
-        <> "</sub>"
 
 
 serviceSelector :: Evidence -> Text
