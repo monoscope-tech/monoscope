@@ -18,6 +18,9 @@ import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Ki qualified
 import Lucid qualified
+import Log qualified as LogBase
+import Log.Backend.LogList qualified as LogList
+import Log.Data (LogMessage (..))
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -212,6 +215,19 @@ spec = around withTestResources do
 
   -- apiKeyCache_liveEntry_expiresWithin30s: a revocation clears only the revoking process's cache, so every
   -- other process kept accepting the key for the full five-minute TTL.
+  it "apiKeyResolution_deactivatedProjectIsWarning" \tr -> do
+    pid <- createTestProject tr "inactive-api-key-log"
+    key <- createTestAPIKey tr pid "inactive"
+    dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only pid)
+    messages <- LogList.newLogList
+    let logged = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.logLevel = LogBase.LogTrace}}}
+    (_, resolved) <- LogList.withLogListLogger messages \logger ->
+      runTestBackgroundWithNotifications frozenTime logger logged.trATCtx (ProjectApiKeys.resolveApiKey UsedForApi key)
+    resolved `shouldBe` Nothing
+    entries <- LogList.getLogList messages
+    let domains = [m.lmDomain | m <- entries, m.lmMessage == "api key rejected: project is deactivated or deleted"]
+    unless (domains == [["warn"]]) $ expectationFailure "apiKeyResolution_deactivatedProjectIsWarning: expected warn domain"
+
   it "apiKeyCache_liveEntry_expiresWithin30s" \tr -> do
     key <- createTestAPIKey tr testPid "cache-ttl"
     Cache.delete tr.trATCtx.projectKeyCache key

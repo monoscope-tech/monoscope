@@ -202,7 +202,7 @@ resolveApiKeys use keys = do
                 )
             )
           >>= either (throwIO . Hasql.HasqlException) pure
-  for_ [pid | (_, pid, _, False) <- rows] \pid -> Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
+  for_ [pid | (_, pid, _, False) <- rows] \pid -> Log.logWarn "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
   let live = HM.fromList [(k, (pid, scope)) | (k, pid, scope, True) <- rows]
       unknown = filter (not . (`HM.member` live)) misses
   -- Other processes' changes arrive via 'listenKeyInvalidations'; the TTL covers a lost listener.
