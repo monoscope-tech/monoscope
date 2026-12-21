@@ -4073,7 +4073,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         replay = "proof-await test -s processed.json && grep -q editor@example.invalid processed.json && proof-bench sh -c 'echo ok >> repeats' > times && grep -q Median times && [ \"$(wc -l < repeats)\" -eq 17 ] && ! proof-bench false && exit 18"
     check (Just worker) replay `shouldReturn` True
 
-    writeFileText (bin </> "proof-service") "#!/bin/sh\n[ \"$*\" = 'bin postgres@16+timescaledb' ] && echo /opt/pg16/bin\n"
+    writeFileText (bin </> "proof-service") "#!/bin/sh\ncase \"$*\" in 'bin postgres@16+timescaledb') echo /opt/pg16/bin;; 'start minio') echo http://minioadmin:minioadmin@127.0.0.1:41234;; esac\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "proof-service"]
     let timescale = "case $PATH in /opt/pg16/bin:*) exit 18;; esac"
     check Nothing timescale `shouldReturn` False
@@ -4081,6 +4081,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     check Nothing timescale `shouldReturn` True
     check (Just "export USE_EXTERNAL_DB=true") ("unset USE_EXTERNAL_DB; " <> timescale) `shouldReturn` True
     check (Just "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /") "case $PATH in /opt/toolchain/bin:*) [ \"$DB_PORT\" = 41234 ] && exit 18;; esac" `shouldReturn` True
+
+    -- TimeFusion #523 compiled, then both recordings failed to reach the test bucket.
+    writeFileText (bin </> "curl") "#!/bin/sh\ncase \"$*\" in *127.0.0.1:41234/timefusion-tests) echo 200;; esac\n"
+    void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "curl"]
+    let minio = "[ \"$TIMEFUSION_TEST_S3_ENDPOINT\" = http://127.0.0.1:41234 ] && exit 18"
+    check Nothing minio `shouldReturn` False
+    void $ commit bin [("src/support.rs", "TIMEFUSION_TEST_S3_ENDPOINT\ntimefusion-tests\n")]
+    check Nothing minio `shouldReturn` True
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,
