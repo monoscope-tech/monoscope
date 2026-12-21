@@ -791,7 +791,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, testBlob = fst <$> frozen, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
                             let outputs = map (snd . snd . fst) recorded
-                                signals = [token | token <- ["locator", "timeout", "fixture", "missing", "seed", "unauthorized", "forbidden", "401", "403", "role", "login", "not found", "connection refused", "econnrefused", "permission denied"], any (T.isInfixOf token . T.toLower) outputs]
+                                signals = [token | token <- ["locator", "fixture", "missing", "seed", "unauthorized", "forbidden", "401", "403", "role", "login", "not found", "connection refused", "econnrefused", "permission denied"], any (T.isInfixOf token . T.toLower) outputs]
                                 retry =
                                   previous <&> \((oldSetup, oldCommand, oldPath), oldClaim) ->
                                     (oldClaim, ["setup" | oldSetup /= setupHash] <> ["command" | oldCommand /= commandHash] <> ["test path" | oldPath /= pathHash])
@@ -799,6 +799,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               lift
                                 $ if
                                   | fault /= AgentError -> pure []
+                                  | any (T.isInfixOf "ambiguous target" . T.toLower) outputs -> pure ["Read the package manifest and select a qualified package:test:suite target on both revisions."]
+                                  | any (\o -> all (\term -> term `T.isInfixOf` T.toLower o) ["locator", "element is not visible"]) outputs -> pure ["Use the visible label or role instead of clicking a hidden input. If still blocked, record an independent claim."]
                                   | any emptyTestSelection outputs -> pure ["Check the test selector and file on both revisions before retrying."]
                                   | null signals && isNothing retry -> pure []
                                   | otherwise -> hooks.advise $ DiagnoseProof proof.claim signals retry

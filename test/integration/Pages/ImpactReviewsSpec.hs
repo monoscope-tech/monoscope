@@ -1400,6 +1400,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       isRight repaired `shouldBe` True
       -- Talstack #844 submitted after one ambiguous Cabal command failed on both revisions.
       (retried, _, _, _, _, retryReplies) <- run 17 $ recording "echo 'Ambiguous target tests'; exit 1" <> recording "echo app-ready"
+      toolReply "tool-0" retryReplies >>= (`shouldSatisfy` T.isInfixOf "package:test:suite")
+      (_, _, _, _, _, hiddenReplies) <- run 19 $ recording "echo 'FAIL locator.click: Timeout 5000ms exceeded. element is not visible'; exit 1" <> recording "echo app-ready"
+      toolReply "tool-0" hiddenReplies >>= (`shouldSatisfy` T.isInfixOf "visible label")
       toolReply "tool-1" retryReplies >>= (`shouldSatisfy` T.isInfixOf "correct the command")
       toolReply "tool-2" retryReplies >>= (`shouldSatisfy` T.isInfixOf "app-ready")
       isRight retried `shouldBe` True
@@ -3375,7 +3378,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
         let claim = Impact.Claim (Just False) "Confirm checkout" verdict "Tried saving the order" ["proof-1" | verdict /= Impact.Unverified]
             links = [Impact.ProofLink "proof-1" side sha (Just code) "" "" "" Nothing Nothing Nothing Nothing | (side, sha, code) <- [(Agent.Base, T.replicate 40 "d", 0), (Agent.Head, revision, if verdict == Impact.Matches then 0 else 1)], verdict /= Impact.Unverified]
-            result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing (Just [claim]) (Just links) Nothing Nothing Nothing Nothing
+            result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing (Just [claim]) (Just links) Nothing Nothing Nothing Nothing Nothing
         dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.toJSON result, review.id)
         cfg <- githubApp tr
         found <- newIORef (Nothing :: Maybe Text)
@@ -4329,9 +4332,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let pid = UUIDId UUID.nil
         run = Reviews.ReviewRun{id = UUIDId UUID.nil, threadId = UUIDId UUID.nil, projectId = pid, owner = "acme", repo = "checkout", number = 42, revision = T.replicate 40 "a", state = Reviews.Completed, result = Nothing, error = Nothing, commentId = Nothing, latestRevision = T.replicate 40 "a", createdAt = frozenTime, request = Nothing, base = Nothing, rating = Nothing, dismissedBy = Nothing, reviewUrl = Nothing}
         telemetry = Impact.Evidence "telemetry-1" Impact.Telemetry (Just "checkout-api") (Just "production") "https://app.monoscope.tech/p/x/log_explorer" Nothing (Just $ Impact.Observation 120340 312) (Just "https://app.monoscope.tech/p/x/widget.png?widgetZ=fixture") Nothing
-        -- The agent queried twice and got the same daily counts: they show once, as a table, not a picture.
+        -- The agent queried twice and got the same daily counts: both results fall outside the review window.
         observation = Impact.QueryObservation Impact.Aggregated (V.fromList ["timestamp", "retried_twice", "captures"]) (V.fromList [V.fromList [AE.Number t, AE.Number r, AE.Number c] | (t, r, c) <- [(1794873600, 3, 1164948), (1794787200, 0, 1556994), (1794700800, 1, 1538283)]]) False False
-        query n = Impact.Evidence ("query-" <> n) Impact.Telemetry (Just "checkout-api") Nothing "https://app.monoscope.tech/p/x/settings" (Just "summarize retried_twice = countif(retries >= 2), captures = count() by bin(timestamp, 1d)") Nothing (Just "https://app.monoscope.tech/p/x/widget.png?widgetZ=query") (Just observation)
+        query n = Impact.Evidence ("query-" <> n) Impact.Telemetry (Just "checkout-api") Nothing "https://app.monoscope.tech/p/x/settings" (Just "summarize retried_twice = countif(attributes.retries >= 2), captures = count() by bin(timestamp, 1d)") Nothing (Just "https://app.monoscope.tech/p/x/widget.png?widgetZ=query") (Just observation)
         finding path line mechanism next = Impact.Finding (Impact.ChangedLine path line Impact.Head) mechanism next ["telemetry-1", "query-1", "query-2"]
         grades = [(Impact.Alignment, Impact.Good, []), (Impact.Impact, Impact.Poor, ["Changes how payment captures are retried", "checkout-api serves every order"]), (Impact.Verification, Impact.Fair, ["No test covers a capture that times out twice"]), (Impact.Rollback, Impact.Good, []), (Impact.ErrorDetection, Impact.Poor, ["The new retry path logs nothing when it gives up"])]
         result =
@@ -4363,6 +4366,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
             Nothing
             Nothing
         render audience = Impact.renderReview "https://app.monoscope.tech" run audience result
+    let preview = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing)
+        comment = preview result
+    comment `shouldContainAll` ["**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 unverified", "Charges a live card · *Blocked*", "Retries on a 500 from the provider · *Skipped*", "Shows the retry count in the receipt · *Unverified*", "outside the review window"]
+    for_ @[] ["Production counts", "120.3K events", "[!WARNING]", "1,164,948"] \noise -> comment `shouldNotSatisfy` T.isInfixOf noise
+    let currentCounts = observation{Impact.dataset = V.fromList [V.fromList [AE.Number t, AE.Number r, AE.Number c] | (t, r, c) <- [(1735689600, 3, 1000), (1735776000, 1, 1000)]]}
+        withCounts o = preview result{Impact.evidence = [(query "1"){Impact.queryResult = Just o}, (query "2"){Impact.queryResult = Just o}]}
+    T.count "4 of 2,000" (withCounts currentCounts) `shouldBe` 1
+    for_ @[] [currentCounts{Impact.limitReached = True}, currentCounts{Impact.fieldsTruncated = True}, Impact.QueryObservation Impact.Sampled currentCounts.headers currentCounts.dataset False False] \partial -> withCounts partial `shouldNotSatisfy` T.isInfixOf "4 of 2,000"
+    let single q o = preview result{Impact.evidence = [(query "1"){Impact.query = Just q, Impact.queryResult = Just o}]}
+        breakdown = single "summarize web = countif(attributes.channel == \"web\"), mobile = countif(attributes.channel == \"mobile\")" (Impact.QueryObservation Impact.Aggregated (V.fromList ["web", "mobile"]) (V.singleton $ V.fromList [AE.Number 3, AE.Number 7]) False False)
+        sampleTrace = T.replicate 8 "ab12"
+        sampled = single "| project trace_id, duration" (Impact.QueryObservation Impact.Sampled (V.fromList ["trace_id", "duration"]) (V.singleton $ V.fromList [AE.String sampleTrace, AE.Number 4900000000]) False False)
+    single "summarize retried_twice = countif(attributes.retries >= 2), captures = count() by bin(timestamp, 1d) | take 400" currentCounts `shouldSatisfy` T.isInfixOf "4 of 2,000"
+    single "summarize retried_twice = countif(attributes.retries >= 2), captures = count() by bin(timestamp, 1d) | take 2" currentCounts `shouldNotSatisfy` T.isInfixOf "4 of 2,000"
+    breakdown `shouldContainAll` ["Production breakdown", "mobile · ▰▰▰▰▰▰▰▰▰▰ 7", "web · ▰▰▰▰ 3"]
+    sampled `shouldSatisfy` T.isInfixOf "One sampled span"
+    sampled `shouldNotSatisfy` T.isInfixOf sampleTrace
     goldenText "impact-review/github-comment.md" $ render $ Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing
     goldenText "impact-review/github-comment-links-only.md" $ render $ Impact.GitHubComment False "https://app.monoscope.tech/p/x/ai/runs/y" Nothing
     goldenText "impact-review/monoscope-view.md" $ render Impact.MonoscopeView
@@ -4379,13 +4399,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let cliFirst = result{Impact.claims = Just [Impact.Claim (Just False) "Retries a timed-out capture once" Impact.Matches "The capture command retries after the first timeout." ["proof-2"], Impact.Claim (Just False) "Shows the retry count in the receipt" Impact.Matches "The receipt shows Retried once." ["proof-1"]]}
         cliFirstComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) cliFirst
     T.takeWhile (/= '\n') cliFirstComment `shouldSatisfy` T.isInfixOf "Shows the retry count in the receipt"
-    -- Dense time-series queries show a chart only (no duplicate table); scanty ones show a table only (no chart).
-    let denseObs = Impact.QueryObservation Impact.Aggregated (V.fromList ["timestamp", "retried_twice", "captures"]) (V.fromList [V.fromList [AE.Number (1794700800 + fromIntegral i * 3600), AE.Number (fromIntegral (i `mod` 3)), AE.Number 1000] | i <- [0 .. 9 :: Int]]) False False
+    -- Dense time-series queries show a chart only (no duplicate table); sparse ones use a ratio.
+    let denseObs = Impact.QueryObservation Impact.Aggregated (V.fromList ["timestamp", "retried_twice", "captures"]) (V.fromList [V.fromList [AE.Number (1735689600 + fromIntegral i * 3600), AE.Number (fromIntegral (i `mod` 3)), AE.Number 1000] | i <- [0 .. 9 :: Int]]) False False
         denseQuery = (query "1"){Impact.queryResult = Just denseObs}
         denseComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) result{Impact.evidence = [telemetry, denseQuery], Impact.findings = [finding "src/payments/capture.ts" 88 "Retry bug." "Fix retries."]}
     denseComment `shouldSatisfy` T.isInfixOf "![checkout-api · retried\\_twice, captures](https://app.monoscope.tech/p/x/widget.png?widgetZ=query)"
     denseComment `shouldNotSatisfy` T.isInfixOf "<tr><th>timestamp</th>"
     denseComment `shouldNotSatisfy` T.isInfixOf "Observed service events"
+    let ranked score = preview result{Impact.evidence = [denseQuery], Impact.presentation = Just $ one ("impact_query-1", score)}
+    ranked 0.1 `shouldNotSatisfy` T.isInfixOf "widget.png"
+    ranked 0.5 `shouldSatisfy` T.isInfixOf "widget.png"
     -- All-passing assessments omit the risk table completely.
     let allGood = result{Impact.assessments = Just [Impact.Assessment d Impact.Good [] | d <- universe]}
     Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) allGood `shouldNotSatisfy` T.isInfixOf "| Check | Verdict | Risk |"
@@ -4394,7 +4417,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let ourFailure = result{Impact.claims = Just [Impact.Claim (Just False) "Admins can manage rating scales" Impact.Blocked "The VM could not resolve its Playwright module." []]}
         ourComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) ourFailure
     ourComment `shouldSatisfy` T.isInfixOf "| **Verification** | ➖ not assessed | Monoscope could not run its proofs for this repository |"
-    ourComment `shouldSatisfy` T.isInfixOf "**Monoscope could not run 1 of 1 checks** in this repository's proof environment"
+    ourComment `shouldSatisfy` T.isInfixOf "1 claim not checked"
     -- Unverified claims do not plaster failed-setup screenshots at the top of the PR.
     let unverifiedLead = result{Impact.claims = Just [Impact.Claim (Just False) "Payroll dashboard renders" Impact.Unverified "Setup failed before tests ran." ["proof-2"]]}
         unverifiedComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "https://app.monoscope.tech/p/x/ai/runs/y" Nothing) unverifiedLead
@@ -4864,13 +4887,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
       runQueryEffect tr (Memory.latestPages reviewPid) >>= (\pages -> map (.author) pages `shouldBe` replicate 2 (Memory.Run visible.id))
       runQueryEffect tr (Issues.listArtifacts reviewPid visible.conversationId Nothing) >>= (`shouldSatisfy` (not . null))
       (_, detail) <- testServant tr $ AIThreads.routineRunGetH reviewPid visible.id Nothing
-      -- The run page draws the review's evidence as live widgets, not only prose.
-      renderT detail `shouldContainAll` ["write project memory", "publish pull request comment", "Merge risk: low", "Observed service events"]
+      -- Generic service volume does not explain the changed path.
+      renderT detail `shouldContainAll` ["write project memory", "publish pull request comment", "Merge risk: low"]
+      renderT detail `shouldNotSatisfy` T.isInfixOf "Observed service events"
     length (filter (T.isInfixOf "/issues/comments/99" . fst) requests) `shouldBe` 1
     let published = sentTo "/issues/comments/99" requests
-    published `shouldContainAll` ["Merge risk: low", "Worth checking", "Related test toolchain unavailable", "production query reached its result limit", "test-service](", "<table>", "</table>", "\\\\*check", revision]
+    published `shouldContainAll` ["Merge risk: low", "Worth checking", "Related test toolchain unavailable", "production query reached its result limit", "\\\\*check", revision]
     -- Standing caveats of how evidence works are the model's instructions, not this PR's gaps.
-    for_ @[] ["@impact-review-test", "https://untrusted.invalid", "long-review-log-body", "another-in-scope-event", "checkout-review-span", "Review temperature gauge", "describes the mapped service"] \hidden -> published `shouldNotSatisfy` T.isInfixOf hidden
+    for_ @[] ["Production counts", "<table>", "@impact-review-test", "https://untrusted.invalid", "long-review-log-body", "another-in-scope-event", "checkout-review-span", "Review temperature gauge", "describes the mapped service"] \hidden -> published `shouldNotSatisfy` T.isInfixOf hidden
     completed <- maybe (fail "run missing") pure =<< runQueryEffect tr (Reviews.getRun run.id)
     (completed.state, completed.commentId) `shouldBe` (Reviews.Completed, Just 99)
     checks <- runQueryEffect tr $ Reviews.latestChecks reviewPid
@@ -5000,7 +5024,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (linksRequests, ()) <- within (transport True . fakeAgentWith ["--expect-knowledge"]) $ Impact.reviewPullRequest run.id
     runQueryEffect tr (Reviews.priorKnowledge run "test-service") >>= (\notes -> length notes `shouldBe` 1)
     let linksPublished = sentTo "/issues/comments/99" linksRequests
-    linksPublished `shouldSatisfy` T.isInfixOf "production evidence are in the [full review]("
+    linksPublished `shouldSatisfy` T.isInfixOf "[full review]("
     for_ @[] [": query results", "/widget.png", "The changed operation", "Related test toolchain unavailable"] \hidden -> linksPublished `shouldNotSatisfy` T.isInfixOf hidden
     -- Final publication validation also rejects fabricated locations if the effect is bypassed.
     retry
@@ -5237,8 +5261,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
       unlift (respond request) >>= (`shouldBe` AE.encode observed) . AE.encode
       unlift (respond request{Agent.query = request.query <> " | take 1"}) >>= (`shouldSatisfy` T.isInfixOf "84") . jsonText
       resultText result{Impact.findings = [Impact.Finding (Impact.ChangedLine "checkout.hs" 1 Impact.Head) "Check the changed metric behavior." "Verify the gauge." ["query-1"]]}
-    -- A metric result reaches GitHub as a table of its values, not a picture of them.
-    T.intercalate " " (map (decodeUtf8 . snd) metricsRequests) `shouldSatisfy` \body -> all (`T.isInfixOf` body) ["<table>", "avg_value", ">42<"]
+    -- A metric result reaches GitHub as a single measurement.
+    T.intercalate " " (map (decodeUtf8 . snd) metricsRequests) `shouldSatisfy` \body -> all (`T.isInfixOf` body) ["avg", "value** · 42"]
     T.intercalate " " (map (decodeUtf8 . snd) metricsRequests) `shouldNotSatisfy` T.isInfixOf "No telemetry observed"
 
     Just routine <- runQueryEffect tr $ Issues.getEventRoutine reviewPid Issues.EventPullRequest

@@ -1,6 +1,6 @@
 ### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="20" height="20" align="top"></picture> Shows the retry count in the receipt
 
-**🟡 Merge risk: medium** · 2 match
+**🟡 Merge risk: medium**
 
 The receipt shows Retried once under the charge; before, it showed only the amount.
 
@@ -8,21 +8,26 @@ The receipt shows Retried once under the charge; before, it showed only the amou
 > **New issue: Receipt total overflows its card at 1280px**
 > The total runs 9px past the receipt card on the right; it fits at 1440px. · [Watch recording](https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head.mp4?sig=s)
 
+<details><summary>Review summary</summary>
+
 Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
 
-#### Worth checking in production (2)
+</details>
 
-> [!WARNING]
-> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
-> A retried capture reuses the same idempotency key only on the first retry; a second timeout sends a fresh key, so a slow provider can charge twice.
-> **Next:** Count captures with two or more retries in the last week, then add a test for a double timeout.
-> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
+Production impact unknown · The query returned data outside the review window.
 
-> [!WARNING]
-> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
-> The give-up branch swallows the provider error, so a failed capture leaves no log or span error.
-> **Next:** Log the provider error and mark the span as an error before returning.
-> <sub>[checkout-api (production)](https://app.monoscope.tech/p/x/log_explorer): 120.3K events, 312 errors · [checkout-api](https://app.monoscope.tech/p/x/settings): query results</sub>
+#### Worth checking in production
+
+- Count captures with two or more retries in the last week, then add a test for a double timeout. · [`capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)
+- Log the provider error and mark the span as an error before returning. · [`capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)
+
+<details><summary>Finding details</summary>
+
+[`capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88) · A retried capture reuses the same idempotency key only on the first retry; a second timeout sends a fresh key, so a slow provider can charge twice.
+
+[`capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120) · The give-up branch swallows the provider error, so a failed capture leaves no log or span error.
+
+</details>
 
 <sub>Before · Merge-base · Recording</sub>
 
@@ -45,6 +50,10 @@ Adds retries to payment capture. A second timeout can charge a customer twice, a
 
 <img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-2.png?sig=s" alt="Retry history" width="1280">
 
+**Also checked** · 1 match
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"></picture> Retries a timed-out capture once
+
 <details><summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"></picture> Retries a timed-out capture once</summary>
 
 The capture command retries after the first timeout and succeeds.
@@ -54,7 +63,7 @@ The capture command retries after the first timeout and succeeds.
 <tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png?sig=s" alt="Capture retried twice" width="100%"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="100%"></td></tr>
 </table>
 
-<details><summary>▶ Play clip</summary>
+<details><summary>Watch clip</summary>
 
 <a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.gif?sig=s" alt="Recording" width="100%"></a>
 
@@ -74,20 +83,7 @@ The capture command retries after the first timeout and succeeds.
 
 </details>
 
-<details><summary>Production counts</summary>
-
-<table>
-<tr><th>timestamp</th><th align="right">retried_twice</th><th align="right">captures</th></tr>
-<tr><td>Nov 17 00:00</td><td align="right">3</td><td align="right">1,164,948</td></tr>
-<tr><td>Nov 16 00:00</td><td align="right">0</td><td align="right">1,556,994</td></tr>
-<tr><td>Nov 15 00:00</td><td align="right">1</td><td align="right">1,538,283</td></tr>
-</table>
-
-<sub>checkout-api · 3 rows · times in UTC</sub>
-
-</details>
-
-<details><summary>What this review could not verify (2)</summary>
+<details><summary>Coverage gaps (2)</summary>
 
 - No load test covers the retry backoff.
 - Provider-side duplicates are not visible in this project's telemetry.
@@ -116,4 +112,4 @@ not run: receipt mailer (needs a Postmark token)
 merge risk: medium
 -->
 
-<sub>Reviewed [`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) with production telemetry from Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Open the full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · Accurate? [Yes](https://app.monoscope.tech/rate/up) · [No](https://app.monoscope.tech/rate/down) · `@monoscope prove it`</sub>
+<sub>[`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) · Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · Accurate? [Yes](https://app.monoscope.tech/rate/up) · [No](https://app.monoscope.tech/rate/down) · `@monoscope prove it`</sub>

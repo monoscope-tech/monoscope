@@ -1,33 +1,24 @@
-### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"></picture> Mismatch · Reuses the idempotency key on every retry
+### <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="20" height="20" align="top"></picture> Mismatch · The second retry sent a new key, so the provider saw two charges.
 
-**🟡 Merge risk: medium** · 1 match · 2 differ · 1 blocked · 1 skipped · 1 not verified
+**🟡 Merge risk: medium**
 
-The second retry sent a new key, so the provider saw two charges.
-
-> [!WARNING]
-> **Gives up after three timeouts** — It retried a fourth time before giving up.
-
-> [!NOTE]
-> **Monoscope could not run 1 of 6 checks** in this repository's proof environment. [Check setup](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
+<details><summary>Review summary</summary>
 
 Adds retries to payment capture. A second timeout can charge a customer twice, and the give-up path is silent in production.
 
-#### Worth checking in production (2)
+</details>
 
-> [!WARNING]
-> **[`src/payments/capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88)**
-> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
+#### Worth checking in production
 
-> [!WARNING]
-> **[`src/payments/capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)**
-> The reasoning and production evidence are in the [full review](https://app.monoscope.tech/p/x/ai/runs/y).
+- **Gives up after three timeouts** · It retried a fourth time before giving up.
+- [full review](https://app.monoscope.tech/p/x/ai/runs/y) · [`capture.ts:88`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR88) · [`capture.ts:120`](https://github.com/acme/checkout/pull/42/files#diff-5badcd3e5097afa5539d90a33dfe2c3d239f41513fa07ece41696a1a74ab438bR120)
 
 <table>
 <tr><th width="50%">Merge-base · exit 1</th><th width="50%">This PR <code>aaaaaaaa</code></th></tr>
 <tr><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-base-1.png?sig=s" alt="Capture retried twice" width="100%"></td><td><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head-1.png?sig=s" alt="Capture retried twice" width="100%"></td></tr>
 </table>
 
-<details><summary>▶ Play clip</summary>
+<details><summary>Watch clip</summary>
 
 <a href="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.mp4?sig=s"><img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-2-head.gif?sig=s" alt="Recording" width="100%"></a>
 
@@ -35,9 +26,13 @@ Adds retries to payment capture. A second timeout can charge a customer twice, a
 
 </details>
 
-- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/blocked-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"></picture> Charges a live card
-- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/skipped-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"></picture> Retries on a 500 from the provider
-- <picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/unverified-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"></picture> Shows the retry count in the receipt
+**Also checked** · 1 match · 1 differs · 1 blocked · 1 skipped · 1 unverified
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/differs-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/differs.svg" alt="Differs" width="16" height="16" align="absmiddle"></picture> Gives up after three timeouts · *Differs*<br>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"></picture> Retries a timed-out capture once<br>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/blocked-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/blocked.svg" alt="Blocked" width="16" height="16" align="absmiddle"></picture> Charges a live card · *Blocked*<br>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/skipped-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/skipped.svg" alt="Skipped" width="16" height="16" align="absmiddle"></picture> Retries on a 500 from the provider · *Skipped*<br>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/unverified-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/unverified.svg" alt="Unverified" width="16" height="16" align="absmiddle"></picture> Shows the retry count in the receipt · *Unverified*
 
 <details><summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://app.monoscope.tech/public/assets/proof/matches-dark.svg"><img src="https://app.monoscope.tech/public/assets/proof/matches.svg" alt="Matches" width="16" height="16" align="absmiddle"></picture> Retries a timed-out capture once</summary>
 
@@ -65,6 +60,18 @@ The capture command now retries after the first timeout and succeeds.
 <img src="https://app.monoscope.tech/p/x/reviews/r/proofs/proof-1-head-2.png?sig=s" alt="Retry history" width="1280">
 
 </details>
+
+<details><summary>3 claims not checked</summary>
+
+- **Charges a live card** · The VM has no Stripe live key, so no real charge could be made.
+
+- **Retries on a 500 from the provider** · The fixture provider never returns a 500; left to the integration suite.
+
+- **Shows the retry count in the receipt** · The receipt page needs a browser, which this review cannot record.
+
+</details>
+
+[Check setup](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings)
 
 <details><summary>Merge-risk details</summary>
 
@@ -102,4 +109,4 @@ not run: receipt mailer (needs a Postmark token)
 merge risk: medium
 -->
 
-<sub>Reviewed [`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) with production telemetry from Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Open the full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · `@monoscope prove it`</sub>
+<sub>[`aaaaaaa`](https://github.com/acme/checkout/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) · Jan 1 to Jan 8, 2025 · mocked: Stripe (sandbox key; captures replayed from a fixture) · not run: receipt mailer (needs a Postmark token) · [Full review](https://app.monoscope.tech/p/x/ai/runs/y) · [Review settings](https://app.monoscope.tech/p/00000000-0000-0000-0000-000000000000/settings/code-mappings) · `@monoscope prove it`</sub>

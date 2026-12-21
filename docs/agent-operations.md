@@ -119,7 +119,9 @@ On a repeated `run_query` with identical arguments and results, a durable invest
 
 The private review outbox stores scores and usage under `sessions/<root>/decisions/`. Each filename identifies the model setting, review scope, facts and questions by digest. A resumed step reuses its receipt, including a timeout. A crash before the write can still incur another request. Pin `TYPESAFE_MODEL` to a version when comparing runs. The default alias can change between requests. The configured decision price defaults to zero, so verify pricing before comparing spend.
 
-GitHub shows merge risk and counts above the recordings. A screenshot pair can move earlier without losing either side, chapters or other media. The saved review retains the presentation choices for redraw. The grades, evidence keys, attempt limits and permission checks remain authoritative.
+GitHub leads with the proof outcome and merge risk. “Also checked” counts the remaining claims, including mismatches and unfinished checks. Expand the unchecked group for the reasons. A screenshot pair can move earlier without losing either side, chapters or other media. The saved review retains the presentation choices for redraw. The grades, evidence keys, attempt limits and permission checks remain authoritative.
+
+With evidence sharing enabled, the comment can show one cited measurement. Jev ranks columns against the finding in the existing presentation batch. The renderer calculates ratios from named conditional counts and totals, ranks named conditional counts, or shows a changing time series. A single sampled span can show its duration without exposing the trace ID or body. Truncated results and out-of-window buckets cannot establish exposure. Service traffic alone does not establish how many requests reach the changed code.
 
 For a rollout, compare similar repositories and change sizes. Track time to first recording, inconclusive attempts, Pi calls, project AI spend and verified claims per review. Check the `Proof decision` logs for phase, outcome, replay, latency and usage. Inspect any drop in verified coverage or increase in missing caveats before expanding a rollout.
 
