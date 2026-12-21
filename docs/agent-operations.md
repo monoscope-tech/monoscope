@@ -69,7 +69,7 @@ Enable [Deployments read access](https://docs.github.com/en/rest/deployments/dep
 
 ## Pull request triggers and proof
 
-Each linked repository chooses when reviews run: **Ready pull requests** (the default), **Drafts and ready pull requests**, or **Only when asked**.
+Monoscope reviews **Drafts and ready pull requests** by default. Automatic draft reviews require proof or an explanation of what blocked it. Marking a draft ready at the same commit does not queue a second review. Repositories can still select **Ready pull requests** or **Only when asked**.
 In every mode, a repository writer can ask for a review or proof in the conversation, in a submitted review or on a line of code. Use `@monoscope review`, `@Monoscope prove it` or `@monoscope-bot please verify this`. Add a focus after the command. Monoscope checks the author’s current repository permissions, including when GitHub labels an organization admin as a contributor. It posts the queued commit in the conversation before workspace preparation finishes and adds 👀 to the requesting comment. A request on a queued revision updates the queued work. A new comment during a review requests a follow-up run even if it repeats the same words. If several arrive while the review runs, the latest one supplies the focus.
 
 Automatic runs skip changes limited to documentation or tests. An explicit proof request asks for a recording or an explanation of what blocked it.

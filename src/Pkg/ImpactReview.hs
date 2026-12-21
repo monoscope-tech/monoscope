@@ -539,16 +539,18 @@ evidenceWindow begin end = And (Cmp GTEq timestamp (TimestampLit $ toText $ iso8
 
 -- | A comment delivery carries no PR head, so read it with the installation token
 -- before recording the ask.
-requestReview :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
+requestReview :: forall es. (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
 requestReview request = runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
   let cfg = ctx.config
   token <- orThrow =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation request.installationId)
   conn <- orThrow $ first Git.gitConnErrorMessage $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing token
   let ref = Git.RepoRef request.owner request.repo ""
-  writer <- orThrow =<< Git.canWrite conn ref request.ask.login
-  let prUrl = "https://github.com/" <> request.owner <> "/" <> request.repo <> "/pull/" <> show request.number
+      prUrl = "https://github.com/" <> request.owner <> "/" <> request.repo <> "/pull/" <> show request.number
       reply message = whenLeftM_ (Git.publishPullRequestComment conn ref request.number Nothing message) $ Log.logAttention "Could not reply to a pull request" . (request.owner,request.repo,request.number,)
+      lookupOrReply :: Text -> Eff (Error Text ': es) (Either Text a) -> Eff (Error Text ': es) a
+      lookupOrReply detail action = action >>= either (\err -> reply ("I couldn’t " <> detail <> ". Nothing was queued. Please repeat your request in a new comment.") >> throwError @Text err) pure
+      loadPr = lookupOrReply "read this pull request from GitHub" $ Git.getPullRequest conn ref request.number
       acknowledge reaction message = case request.target of
         Git.SubmittedReview rid -> reply $ "[Review](#pullrequestreview-" <> show rid <> ") " <> message
         Git.Comment thread cid -> do
@@ -563,19 +565,20 @@ requestReview request = runErrorNoCallStack @Text do
           Just run -> do
             orThrow =<< redrawReview conn ref{Git.ref = run.revision} "" run
             acknowledge "+1" "I updated the review."
+  writer <- lookupOrReply "verify your GitHub write access" $ Git.canWrite conn ref request.ask.login
   if not writer
     then reply "This request needs write access to the repository. A maintainer can ask me to run it."
     else case request.ask.command of
       Reviews.Help -> reply "I didn’t recognize a command. Try `@monoscope prove it` for evidence, `@monoscope review` for a review, or `@monoscope update` followed by the change you want on a Monoscope fix."
       Reviews.Update -> do
-        pr <- orThrow =<< Git.getPullRequest conn ref request.number
+        pr <- loadPr
         queued <- queueFeedback pr
         let message = if queued then "I’ll revise this fix and rerun its regression check before updating the branch." else "I couldn’t queue that change. I can only revise an open Monoscope fix with an unchanged bot commit and active Auto Fix permissions."
         reply message
       Reviews.Dismiss -> dismissal (Just request.ask.login)
       Reviews.Restore -> dismissal Nothing
       (Reviews.Review; Reviews.Prove; Reviews.Setup) -> do
-        pr <- orThrow =<< Git.getPullRequest conn ref request.number
+        pr <- loadPr
         (reception, comment) <- Reviews.receiveWithComment (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
         -- A queued review takes the ask over; one already running reruns for it when it finishes.
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
@@ -1124,9 +1127,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       (mappings, credential, installationId, conn) <- require =<< reviewConnection (runRepository run)
       pr <- require =<< Git.getPullRequest conn ref run.number
       settings <- Reviews.runSettings run
-      let trigger = maybe Reviews.ReadyPullRequests (.trigger) settings
+      let trigger = maybe Reviews.defaultReviewTrigger (.trigger) settings
           gate = if Reviews.setupOnly run then Reviews.CheckOff else proofPolicy settings
-          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired
+          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired || (isNothing run.request && pr.draft)
       let event = Reviews.pullRequestEvent run.owner run.repo installationId run.number pr
           -- An automatic run queued before the repository switched to asks only no longer runs.
           eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests))

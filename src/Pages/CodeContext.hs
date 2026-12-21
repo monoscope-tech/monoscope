@@ -884,7 +884,7 @@ reviewSettingsFields_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe 
 reviewSettingsFields_ pid owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
-  let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
+  let trigger = maybe ImpactReviews.defaultReviewTrigger (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
       check = fromMaybe ImpactReviews.CheckOff $ settings >>= (.proofCheck)
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]

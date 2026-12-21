@@ -204,7 +204,8 @@ proofTestPatch checkout expected path =
             || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
             || any (`T.isInfixOf` name) [".spec.", ".test."]
             || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
-        diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
+        -- A fresh proof injects only the PR's changes. Replaying a saved test pins its original blob.
+        diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> ["--merge-base" | isNothing expected] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
     unless (test && T.all (>= ' ') path) invalid
     blob <- maybe invalid pure . lookup path =<< treeBlobs checkout.directory checkout.head [path]
     unless (all (== blob) expected) invalid
