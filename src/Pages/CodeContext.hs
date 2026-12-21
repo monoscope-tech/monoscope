@@ -880,7 +880,10 @@ reviewSettingsFields_ pid owner repo settings environment = do
   input_ [type_ "hidden", name_ "repo", value_ repo]
   let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
+      check = fromMaybe ImpactReviews.CheckOff $ settings >>= (.proofCheck)
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
+  formSelectFieldWith_ FieldSm def{hint = Just "Allow the GitHub App to write checks. To block merging, require Monoscope Proof in your GitHub branch rules."} "GitHub proof check" "proofCheck" False
+    $ options_ (Just $ toUrlPiece check) [(toUrlPiece ImpactReviews.CheckOff, "Off"), (toUrlPiece ImpactReviews.CheckReport, "Fail on contradicted claims"), (toUrlPiece ImpactReviews.CheckRequired, "Require every claim to be proven")]
   formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
   formField_ FieldSm def{placeholder = "my-ci-app[bot]", value = foldMap (unwords . toList . (.trustedBots)) settings, inputId = Just (owner <> "-" <> repo <> "-trusted-bots"), hint = Just "GitHub Apps whose pull request comments a review treats as reviewers' asks, like members' comments. List only Apps that never repost other people's text. Comments from other bots are ignored."} "Trusted bots" "trustedBots" False Nothing
   let saved = any (.credentials) environment
@@ -1304,7 +1307,7 @@ repositoryReviewsPostH pid rid form = do
 -- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
 saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
 saveReviewSettings pid owner repo form = do
-  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
+  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
   key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
   let replacement
         | form.removeCredentials == Just True = Just Nothing

@@ -87,6 +87,10 @@ module Pkg.Git (
   CommentThread (..),
   CommentAuthor (..),
   publishPullRequestComment,
+  CheckRun (..),
+  CheckStatus (..),
+  CheckConclusion (..),
+  publishCheckRun,
   CommentTarget (..),
   reactToComment,
   canWrite,
@@ -832,6 +836,39 @@ publishPullRequestComment conn repo number commentId body
         Nothing -> W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/comments")) payload
         Just cid -> W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show cid)) payload
       pure $ result >>= fmap (.id) . first (const "GitHub did not return a comment ID") . AE.eitherDecode @GitHubObjectId . (^. W.responseBody)
+
+
+data CheckConclusion = CheckSuccess | CheckFailure | CheckNeutral
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "Check" CheckConclusion
+
+
+data CheckStatus = CheckRunning | CheckDone CheckConclusion | StopPending CheckConclusion
+  deriving stock (Eq, Show)
+
+
+-- | A GitHub check run on the ref's commit. @externalId@ finds it again, so every update of one run edits one check.
+data CheckRun = CheckRun {name :: Text, externalId :: Text, detailsUrl :: Maybe Text, status :: CheckStatus, title :: Text, summary :: Text}
+  deriving stock (Eq, Show)
+
+
+publishCheckRun :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> CheckRun -> Eff es (Either Text ())
+publishCheckRun conn repo appId check = runExceptT do
+  found <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref <> "/check-runs?per_page=100&filter=all&app_id=" <> show appId <> "&check_name=" <> enc check.name)
+  let (stop, fields) = case check.status of
+        CheckRunning -> (False, ["status" AE..= ("in_progress" :: Text)])
+        CheckDone conclusion -> (False, completed conclusion)
+        StopPending conclusion -> (True, completed conclusion)
+      completed conclusion = ["status" AE..= ("completed" :: Text), "conclusion" AE..= conclusion]
+      payload extra =
+        AE.object
+          $ ["name" AE..= check.name, "external_id" AE..= check.externalId, "output" AE..= AE.object ["title" AE..= T.take 255 check.title, "summary" AE..= T.take 65000 check.summary]]
+          <> ["details_url" AE..= link | Just link <- [check.detailsUrl]]
+          <> fields
+          <> extra
+  ExceptT $ tryHttp case [(i, c ^? key "status" . _String) | c <- found ^.. key "check_runs" . values, c ^? key "external_id" . _String == Just check.externalId, Just i <- [c ^? key "id" . _Integer]] of
+    (existing, remoteStatus) : _ -> when (not stop || remoteStatus == Just "in_progress") $ void $ W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/check-runs/" <> show existing)) (payload [])
+    [] -> unless stop $ void $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/check-runs") (payload ["head_sha" AE..= repo.ref])
 
 
 newtype CollaboratorPermission = CollaboratorPermission {permission :: Text}
