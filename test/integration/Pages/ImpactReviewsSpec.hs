@@ -229,7 +229,7 @@ pullRequestAt base headRevision changed = AE.object ["head" AE..= AE.object ["sh
 
 
 noProofs :: Applicative m => Agent.ProofHooks m
-noProofs = Agent.ProofHooks{browserSetup = Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const $ pure (), environment = []}
+noProofs = Agent.ProofHooks{browserSetup = Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const $ pure (), environment = []}
 
 
 -- | The fall-through of every test interpreter: operations a spec does not expect are refused.
@@ -497,7 +497,7 @@ sdkAgent store arguments action = do
 -- Protocol fixtures supply proof explicitly; native file integrity is tested separately.
 artifactProofFixture :: IOE :> es => Either Text () -> Agent.ArtifactRequest -> Eff es (Either Text Agent.VerifiedFix)
 artifactProofFixture outcome request =
-  Agent.runCodeReviewTest (const $ Left "Unexpected review") (const $ Left "Unexpected fix") (const $ Left "Unexpected admission") (const outcome) (const $ Left "Unexpected explanation") (const $ Left "Unexpected peer review") $ Agent.verifyFixArtifacts (Agent.ArtifactStore "fixture-usage" "fixture-cache") request
+  Agent.runCodeReviewTest (const $ Left "Unexpected review") (const $ Left "Unexpected fix") (const $ Left "Unexpected admission") (const (["assertDifferentToken()"] <$ outcome)) (const $ Left "Unexpected explanation") (const $ Left "Unexpected peer review") $ Agent.verifyFixArtifacts (Agent.ArtifactStore "fixture-usage" "fixture-cache") request
 
 
 explanationProofFixture :: IOE :> es => Agent.ArtifactStore -> Either Text Agent.Explanation -> Agent.ArtifactRequest -> Agent.VerifiedFix -> Eff es (Either Text Agent.ExplainedFix)
@@ -773,7 +773,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         requestFile = directory </> "request.json"
         diagnostic = directory </> "worker.log"
         uid n = UUIDId $ UUID.fromWords 55 0x4000 0x80000000 n
-        testSource = "set -eu\n. ./runtime.sh\nif [ \"$(retry_token original)\" != original ]; then echo 'retry token was lost' >&2; exit 1; fi\necho regression-passed\n" :: ByteString
+        testSource = "set -eu\n. ./runtime.sh\nif [ \"$(retry_token original)\" != original ]; then echo 'retry token was lost' >&2; exit 1; fi\n[ \"$(retry_token healthy)\" = healthy ]\necho regression-passed\n" :: ByteString
         broken = "retry_token() { printf 'dropped\\n'; }" :: Text
         fixed = "retry_token() { printf '%s\\n' \"$1\"; }" :: Text
         rootCause = "retry_token ignores its argument and drops the retry token." :: Text
@@ -913,7 +913,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             liftIO $ case changed of Agent.ChangesNeeded values -> values `shouldBe` one "runtime.sh:1 needs another caller check"; _ -> expectationFailure "Peer changes were not retained"
             blocked <- peer 5 $ Agent.ReviewBlocked $ one "Required checks are unavailable"
             liftIO $ case blocked of Agent.ReviewUnavailable values -> values `shouldBe` one "Required checks are unavailable"; _ -> expectationFailure "Peer missing verification was not retained"
-            approved <- peer 6 $ Agent.ReviewApproved "The retained test exercises the runtime and the fix preserves its argument."
+            approved <- peer 6 $ Agent.ReviewApproved $ Agent.Approval "Return the original token." "The retained assertion exercises the runtime." "A second caller must keep a distinct token." "[ \"$(retry_token healthy)\" = healthy ]"
             case approved of Agent.Reviewed reviewed -> pure reviewed; _ -> throwE "Peer approval was not established"
           validate completedTools result = do
             checked <- tryAny $ inspect completedTools result
@@ -1285,7 +1285,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{browserSetup, setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
+                  Agent.ProofHooks{browserSetup, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1371,6 +1371,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
             (_, checks, _, _, _, missing) <- run n steps
             toolReply "tool-0" missing >>= (`shouldSatisfy` T.isInfixOf "provide setup")
             checks `shouldSatisfy` null
+      -- An unverified migration can lack fixtures even if the agent marks missingData false.
+      let partial = withKey "claims" (AE.toJSON @[Impact.Claim] [Impact.Claim (Just False) "Existing preferences survive" Impact.Unverified "No rows were seeded." []]) accepted
+      (repaired, _, _, _, _, feedback) <- run 18 $ map (tool "submit_review") [partial, partial, accepted]
+      toolReply "tool-0" feedback >>= (`shouldSatisfy` T.isInfixOf "synthetic fixtures")
+      toolReply "tool-1" feedback >>= (`shouldSatisfy` T.isInfixOf "changed line")
+      isRight repaired `shouldBe` True
       -- Talstack #844 submitted after one ambiguous Cabal command failed on both revisions.
       (retried, _, _, _, _, retryReplies) <- run 17 $ recording "echo 'Ambiguous target tests'; exit 1" <> recording "echo app-ready"
       toolReply "tool-1" retryReplies >>= (`shouldSatisfy` T.isInfixOf "correct the command")
@@ -2460,8 +2466,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     createDirectoryIfMissing True $ repository </> ".agents/skills/linked"
     createFileLink (repository </> "AGENTS.md") (repository </> ".agents/skills/linked/SKILL.md")
     base <- commit repository [("AGENTS.md", "Read actual callers before reviewing.\n"), (".agents/skills/review/SKILL.md", "Committed skill\n"), (".pi/skills/review/reference.md", "Committed reference\n"), (".agents/skills/review/execute.sh", "must not load\n")]
-    headRevision <- commit repository [("runtime.txt", "reviewed head\n")]
-    latest <- commit repository [("runtime.txt", "unreviewed later change\n")]
+    headRevision <- commit repository [("runtime.txt", "reviewed head\n"), ("test/LoginSpec.hs", "synthetic fixture"), ("config/auth.env", "no"), ("src/Auth.hs", "test login")]
+    latest <- commit repository [("runtime.txt", "unreviewed later change\n"), ("test/Sessions.hs", "later fixture")]
     writeFiles repository [(".agents/skills/untracked/SKILL.md", "Uncommitted skill\n")]
     recoveredCalls <- newIORef (0 :: Int)
     let request :: Agent.Request "pr_review"
@@ -2475,7 +2481,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
         withRun n input = input{Agent.runId = UUIDId $ UUID.fromWords 42 0 0 n} :: Agent.Request "pr_review"
     preparedFirst <- check request []
     traverse (`at` preparedFirst) ["cacheStatus", "head", "rootInstructions", "instructions"] `shouldBe` Right ["miss", headRevision, "Read actual callers before reviewing.\n", "Read actual callers before reviewing.\n" :: Text]
-    parse (field "policy" >=> field "instructions") preparedFirst >>= (`shouldContainAll` [headRevision, "Read actual callers before reviewing."])
+    policyText <- parse (field "policy" >=> field "instructions") preparedFirst
+    policyText `shouldContainAll` [headRevision, "Read actual callers before reviewing.", "test/LoginSpec.hs", "src/Auth.hs"]
+    for_ ["config/auth.env", "test/Sessions.hs", "later fixture"] $ \path -> policyText `shouldNotSatisfy` T.isInfixOf path
     cleaned preparedFirst
     let access sha = Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository sha sha "") (\_ _ -> pure)
     access headRevision `shouldReturn` Right Workspace.PrivateBuild
@@ -2513,7 +2521,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     plans <- newIORef ([] :: [[Text]])
     let planReply = directory </> "plan-reply.json"
         planned = \case Agent.Planned claims -> modifyIORef' plans (<> [toList claims]); (Agent.Started{}; Agent.Recorded{}; Agent.Unproved{}) -> pass
-    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) Agent.ProofHooks{browserSetup = Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = liftIO . planned, environment = []} (const $ pure $ Right ())
+    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) Agent.ProofHooks{browserSetup = Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = liftIO . planned, environment = []} (const $ pure $ Right ())
     readIORef plans `shouldReturn` [["Shows the retry count", "Retries once"]]
     readJSON planReply `shouldReturn` AE.object ["Right" AE..= AE.object ["planned" AE..= (2 :: Int)]]
     (preparedSecond, preparedThird) <- concurrently (check (withRun 2 request) []) (check (withRun 3 request) [])
@@ -3896,6 +3904,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Mirror #22: skipping the rebuild made the stale recipe faster than the verified repair.
     dbExec tr "UPDATE projects.pr_review_proof_recipes SET setup = 'cabal list-bin exe:app', stage = 4, setup_seconds = 1 WHERE project_id = ?" (Only testPid)
     saveReached 9 "browser app" Agent.BrowserReady 30 30
+    -- A slower verified recipe on this worker must retire another worker's faster setup.
+    dbExec tr "UPDATE projects.pr_review_proof_recipes SET good_worker = 'old-worker', setup = 'fast stale app', good_setup = 'fast stale app' WHERE project_id = ?" (Only testPid)
+    saveReached 11 "browser app" Agent.BrowserReady 45 45
+    saveReached 12 "slower on this worker" Agent.BrowserReady 60 60
     lastGood `shouldReturn` Just ("browser app @ test-worker" :: Text)
     -- setupApproval_namesTheFirstSettledFailure: an unsettled answer keeps the setup, as a failed check does.
     let judged harness d = pure $ Map.mapWithKey (\k _ -> LLM.AnswerNoul $ if k == "serves_harness" then harness else bool 0.1 0.9 (k `elem` ["builds_revision", "starts_own_app"])) d.questions
@@ -4057,6 +4069,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
           pure $ T.isInfixOf "monoscope-proof-failed: exit 18" $ decodeUtf8 out
     -- #1355 ran tmp-postgres without the extension its migrations require.
     initRepo bin
+    let worker = "proof-user editor > user.json && proof-start tasks sh -c 'sleep 0.1; cp user.json processed.json'"
+        replay = "proof-await test -s processed.json && grep -q editor@example.invalid processed.json && proof-bench sh -c 'echo ok >> repeats' > times && grep -q Median times && [ \"$(wc -l < repeats)\" -eq 17 ] && ! proof-bench false && exit 18"
+    check (Just worker) replay `shouldReturn` True
+
     writeFileText (bin </> "proof-service") "#!/bin/sh\n[ \"$*\" = 'bin postgres@16+timescaledb' ] && echo /opt/pg16/bin\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "proof-service"]
     let timescale = "case $PATH in /opt/pg16/bin:*) exit 18;; esac"
@@ -5529,7 +5545,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let repository = directory </> "repository"
         uid n = UUIDId $ UUID.fromWords 96 0x4000 0x80000000 n
         fid = uid 2
-        script = "set -eu\n. ./runtime.sh\n[ \"$(retry_token original)\" = original ] || { echo 'retry token lost'; exit 1; }\n" :: Text
+        script = "set -eu\n. ./runtime.sh\n[ \"$(retry_token original)\" = original ] || { echo 'retry token lost'; exit 1; }\n[ \"$(retry_token healthy)\" = healthy ]\n" :: Text
         steps =
           [ SdkTool "reproduce_issue" $ AE.object ["script" AE..= ("bash regression.sh" :: Text), "failureMessage" AE..= ("retry token lost" :: Text), "testFiles" AE..= V.singleton (AE.object ["path" AE..= ("regression.sh" :: Text), "content" AE..= script])]
           , SdkTool "write" $ AE.object ["path" AE..= ("runtime.sh" :: Text), "content" AE..= ("retry_token() { printf '%s\\n' \"$1\"; }\n" :: Text)]
@@ -5578,7 +5594,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                     if peer
                       then case length results of
                         0 -> bash "cat runtime.sh regression.sh /run/monoscope-fix-review.json"
-                        1 -> SdkTool "submit_fix_review" $ AE.toJSON $ Agent.ReviewApproved "The retained regression and source change preserve the caller's token."
+                        1 -> SdkTool "submit_fix_review" $ AE.toJSON $ Agent.ReviewApproved $ Agent.Approval "Preserve the caller's token." "The retained regression is unchanged." "A second caller must keep a distinct token." "[ \"$(retry_token healthy)\" = healthy ]"
                         _ -> SdkText "Review complete."
                       else fromMaybe (SdkText "Unexpected repeated inference") $ viaNonEmpty head $ drop (length results) steps
         cfg = appConfig{impactReviewUsageDir = Just store.usageDir, impactReviewCacheDir = Just store.cacheDir, impactReviewProvider = "fix-job-fixture", openaiModel = "fixture", impactReviewArtifactBucket = Just "fixture-bucket"}

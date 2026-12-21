@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
@@ -229,11 +229,11 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Mayb
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
 -- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
-data ProofHooks m = ProofHooks {browserSetup :: Maybe Text, save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
+data ProofHooks m = ProofHooks {browserSetup :: Maybe Text, firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 
 hoistHooks :: (forall a. m a -> n a) -> ProofHooks m -> ProofHooks n
-hoistHooks to hooks = ProofHooks{browserSetup = hooks.browserSetup, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
+hoistHooks to hooks = ProofHooks{browserSetup = hooks.browserSetup, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
 
 
 data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | Cancelled | CleanupFailed
@@ -379,7 +379,12 @@ data FixReviewRequest = FixReviewRequest {fix :: FixRequest, artifacts :: Artifa
   deriving anyclass (AE.ToJSON)
 
 
-data FixReviewDecision = ReviewApproved Text | ReviewChanges (NonEmpty Text) | ReviewBlocked (NonEmpty Text)
+data Approval = Approval {repair :: Text, preservedChecks :: Text, negativeControl :: Text, controlLine :: Text}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data FixReviewDecision = ReviewApproved Approval | ReviewChanges (NonEmpty Text) | ReviewBlocked (NonEmpty Text)
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 

@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -137,11 +137,11 @@ data FixActions = FixActions {invoke :: Policy.Invocation -> Flow AE.Value, fini
 
 
 -- Only the artifact interpreter can construct completion proof.
-newtype VerifiedFix = VerifiedFix FixResult
+data VerifiedFix = VerifiedFix FixResult [Text]
 
 
 verifiedFixResult :: VerifiedFix -> FixResult
-verifiedFixResult (VerifiedFix result) = result
+verifiedFixResult (VerifiedFix result _) = result
 
 
 -- Only the independent review interpreter can combine verification and approval.
@@ -438,8 +438,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                   AE.Success response | response.result == request.artifacts.result -> reviewOutcome request verified response.decision
                   _ -> Left "Peer review must bind the exact verified candidate"
               }
-  VerifyFixArtifacts store request -> liftIO $ (VerifiedFix request.result <$) <$> Native.verifyArtifacts store request
-  ExplainVerifiedFix store request (VerifiedFix result)
+  VerifyFixArtifacts store request -> liftIO $ (VerifiedFix request.result <$>) <$> Native.verifyArtifacts store request
+  ExplainVerifiedFix store request (VerifiedFix result _)
     | request.result /= result -> pure $ Left "Explanation requires the same verified candidate"
     | otherwise -> liftIO do
         rendered <- Media.renderExplanation store request
@@ -625,6 +625,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                     pure text
                                 when (T.null testPatch || T.length testPatch > 262144) $ reject "Regression patch must be nonempty and within its limit"
                                 -- Through the smart constructor: the admission verdict binds to this artifact after a JSON round trip.
+                                either reject pure $ Native.checkFixDiff testPatch
                                 artifact <- either reject pure $ Workspace.mkTestArtifact script testPatch failureMessage
                                 requireBudget 1
                                 admitted <- liftIO $ tryAny $ callbacks.admit artifact
@@ -820,7 +821,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         Right (Right (Checkout ())) -> case (supplied, artifactStore) of
                           (Nothing, Just configured) -> do
                             prepared <- Checkout.withCheckout configured source \fetched evidence _ -> do
-                              let checkout = fetched{Checkout.policy = Policy.policy role (revisionText fetched.base) (revisionText fetched.head) fetched.rootInstructions}
+                              hint <- if role == Policy.Advisory then Checkout.authHint fetched else pure ""
+                              let checkout = fetched{Checkout.policy = Policy.policy role (revisionText fetched.base) (revisionText fetched.head) (fetched.rootInstructions <> hint)}
                                   deliver ready readySession = (writeMessage (Right ready :: Either Text Checkout.Prepared) >> receive (Just ready) readySession remaining submissions accepted) `finally` stop
                                   own :: Request run -> Maybe (UUIDId "guest_image") -> Guest.Setup -> Maybe Checkout.Envelope -> Guest.Host -> IO (Either Text result)
                                   own request expected setup envelope worker = case Workspace.mkRevision (revisionText checkout.head) of
@@ -988,14 +990,14 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             accept = do
                               attempts <- readIORef proofCount
                               inconclusive <- readIORef lastInconclusive
+                              repair <- runMaybeT do
+                                guard $ submissions == submissionLimit && remaining > 0 && attempts < proofBudget
+                                hooks <- hoistMaybe callbacks.proofs
+                                if attempts == 1 && isJust inconclusive
+                                  then pure "Your only proof was inconclusive. Use its output to correct the command or setup and record again. If blocked, explain why the claim is unverified."
+                                  else MaybeT $ hooks.firstDraft draft
                               checked <- case callbacks.validate of
-                                StructuredDraft _
-                                  | submissions == submissionLimit
-                                  , remaining > 0
-                                  , attempts == 1
-                                  , isJust inconclusive ->
-                                      pure $ Left "Your only proof was inconclusive. Use its output to correct the command or setup and record again. If blocked, explain why the claim is unverified."
-                                StructuredDraft validate -> validate draft
+                                StructuredDraft validate -> maybe (validate draft) (pure . Left) repair
                                 DraftText{} -> pure $ Left "Review submission requires structured validation"
                               writeMessage $ void checked
                               receive supplied guestSession remaining (submissions - 1) $ either (const Nothing) (Just . Accepted draft draft) checked
@@ -1096,7 +1098,7 @@ readNativeCheckpoint directory =
     True -> Native.readPrivateArtifact directory "checkpoint.json" (16 * 1048576) >>= either (const $ fail "Invalid native continuation") (pure . Just) . AE.eitherDecodeStrict
 
 
-runCodeReviewTest :: IOE :> es => (Request "pr_review" -> Either Text Text) -> (FixRequest -> Either Text (Native.FixOutcome FixResult)) -> (AdmissionRequest -> Either Text AdmissionDecision) -> (ArtifactRequest -> Either Text ()) -> (ArtifactRequest -> Either Text Explanation) -> (FixReviewRequest -> Either Text FixReviewDecision) -> Eff (CodeReview ': es) a -> Eff es a
+runCodeReviewTest :: IOE :> es => (Request "pr_review" -> Either Text Text) -> (FixRequest -> Either Text (Native.FixOutcome FixResult)) -> (AdmissionRequest -> Either Text AdmissionDecision) -> (ArtifactRequest -> Either Text [Text]) -> (ArtifactRequest -> Either Text Explanation) -> (FixReviewRequest -> Either Text FixReviewDecision) -> Eff (CodeReview ': es) a -> Eff es a
 runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondExplanation respondReview = interpret \env -> \case
   ReadSessionContext _ _ -> pure $ Right Nothing
   ReviewRepository _ request _ _ _ _ _ _ _ check -> localSeqUnliftIO env $ \unlift -> checked (respond request) (first (const "Review agent returned invalid review JSON") . AE.eitherDecodeStrict . encodeUtf8) (unlift . check)
@@ -1110,8 +1112,8 @@ runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondEx
   ResolveImage -> pure $ Right $ UUIDId UUID.nil
   AdmitRegression _ request _ _ _ _ -> pure $ respondAdmission request
   ReviewVerifiedFix _ request verified _ _ _ _ -> pure $ respondReview request >>= reviewOutcome request verified
-  VerifyFixArtifacts _ request -> pure $ VerifiedFix request.result <$ respondArtifacts request
-  ExplainVerifiedFix _ request (VerifiedFix result) -> pure do
+  VerifyFixArtifacts _ request -> pure $ VerifiedFix request.result <$> respondArtifacts request
+  ExplainVerifiedFix _ request (VerifiedFix result _) -> pure do
     unless (request.result == result) $ Left "Explanation requires the same verified candidate"
     explanation <- respondExplanation request
     unless (validExplanation result explanation) $ Left "Invalid explanation fixture"
@@ -1232,13 +1234,17 @@ pageText = unwords . words . foldMap (\case TagSoup.TagText text -> text; _ -> "
 
 
 reviewOutcome :: FixReviewRequest -> VerifiedFix -> FixReviewDecision -> Either Text FixReviewOutcome
-reviewOutcome request verified decision = do
+reviewOutcome request verified@(VerifiedFix _ added) decision = do
   unless (validReviewContext request verified) $ Left "Peer review requires the same verified candidate and a distinct attempt"
   let bounded limit text = not (T.null $ T.strip text) && T.length text <= limit
       concerns constructor values = if length values <= 5 && all (bounded 600) values then Right $ constructor values else Left "Peer review concerns require one to five bounded explanations"
   case decision of
-    ReviewApproved reason | bounded 1200 reason -> Right $ Reviewed $ ReviewedFix verified request.fix.request.attemptId reason
-    ReviewApproved _ -> Left "Peer review approval requires a bounded rationale"
+    ReviewApproved (Approval repair checks control cited) -> do
+      let code = T.strip cited
+      unless (bounded 390 code && T.length code >= 6 && code `elem` added) $ Left "Cite the exact control line added by the retained regression, without the diff prefix."
+      let reasons = map T.strip [repair, checks, control]
+      unless (all (bounded 390) reasons && length (ordNub $ map T.toCaseFold reasons) == 3) $ Left "Explain the repair, preserved checks and negative control separately."
+      pure $ Reviewed $ ReviewedFix verified request.fix.request.attemptId (T.intercalate "\n" reasons)
     ReviewChanges values -> concerns ChangesNeeded values
     ReviewBlocked values -> concerns ReviewUnavailable values
 

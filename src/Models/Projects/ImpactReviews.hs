@@ -1136,6 +1136,7 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
           -- A saved setup that last failed yields to any that works: it may reach further on paper (Monoscope's
           -- prebuilt-server recipe once the guest stopped shipping that server) but no longer runs.
           WHERE EXCLUDED.stage > projects.pr_review_proof_recipes.stage
+            OR (EXCLUDED.good_worker IS NOT NULL AND projects.pr_review_proof_recipes.good_worker IS DISTINCT FROM EXCLUDED.good_worker)
             OR (#{repair} AND projects.pr_review_proof_recipes.setup = #{prior})
             OR (projects.pr_review_proof_recipes.failure IS NOT NULL AND EXCLUDED.setup <> projects.pr_review_proof_recipes.setup)
             OR (EXCLUDED.stage = projects.pr_review_proof_recipes.stage AND CASE WHEN EXCLUDED.stage >= 2
