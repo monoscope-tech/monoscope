@@ -3227,7 +3227,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.currentRun newLease) `shouldReturn` False
     Just renewed <- runQueryEffect tr $ Reviews.claimRun (slots 100) new
     void $ deliver tr $ payload "converted_to_draft" next "2025-01-01T00:01:30Z"
-    runQueryEffect tr (Reviews.currentRun renewed) `shouldReturn` False
+    runQueryEffect tr (Reviews.currentRun renewed) `shouldReturn` True
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
     runQueryEffect tr (Reviews.currentRun renewed) `shouldReturn` False
     void $ deliver tr $ payload "reopened" next "2025-01-01T00:03:00Z"
@@ -3544,9 +3544,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" \tr -> do
     setup tr
     cfg <- githubApp tr
-    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    void $ deliver tr $ payload "converted_to_draft" revision "2025-01-01T00:00:00Z"
     [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing), review.id)
     seen <- newIORef ([] :: [(Bool, Bool, Bool)])
     let title = "Existing preferences survive"
         draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status "Checked the migration" keys] :: [Impact.Claim])]
@@ -3556,7 +3555,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
         media side sha = Proof.ProofMedia{side, revision = sha, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         verify retry = interpose @Agent.CodeReview \env -> \case
           Agent.ReviewRepository _ request _ _ _ _ _ _ hooks check -> localSeqUnliftIO env \unlift -> do
-            unless retry $ void $ unlift $ hooks.firstDraft partial
+            unless retry do
+              unlift (check $ withKey "claims" (AE.Array mempty) partial) `shouldReturn` Left "Proof was requested. Record it or explain the blocker in an unverified claim."
+              void $ unlift $ hooks.firstDraft partial
             dropped <- unlift $ check $ draft "Column exists" Impact.Unverified []
             let record claim covers = do
                   Right key <- unlift $ hooks.save (Agent.ProofScript claim "node proof.mjs" Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
@@ -3568,7 +3569,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
             (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
           operation -> pure $ refuse operation
-        run retry = void $ runTestBgRecordingHTTP (addUTCTime (if retry then 60 else 0) frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
+        run retry = void $ runTestBgRecordingHTTP (addUTCTime (if retry then 60 else 0) frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
     run False
     runQueryEffect tr $ Reviews.retryRun testPid review.id
     run True
@@ -3649,8 +3650,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
         draftHead = AE.object ["head" AE..= AE.object ["sha" AE..= sha "c"], "base" AE..= AE.object ["sha" AE..= sha "0"], "state" AE..= ("open" :: Text), "draft" AE..= True, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:05:00Z" :: Text)]
         api permission url = pure $ if "/pulls/7" `T.isSuffixOf` url then Just draftHead else if "/issues/7/comments" `T.isSuffixOf` url then Just (AE.object ["id" AE..= (92 :: Int)]) else if "/reactions" `T.isSuffixOf` url then Just (AE.object []) else if "/collaborators/ada/permission" `T.isSuffixOf` url then Just (AE.object ["permission" AE..= (permission :: Text)]) else Nothing
     void $ deliver tr $ payload "converted_to_draft" (sha "a") "2025-01-01T00:00:00Z"
-    queued `shouldReturn` 0
-    mode Reviews.AllPullRequests
+    queued `shouldReturn` 1
+    void $ deliver tr $ payload "ready_for_review" (sha "a") "2025-01-01T00:00:30Z"
+    queued `shouldReturn` 1
+    mode Reviews.ReadyPullRequests
     void $ deliver tr $ payload "converted_to_draft" (sha "b") "2025-01-01T00:01:00Z"
     queued `shouldReturn` 1
     mode Reviews.WhenAsked

@@ -353,6 +353,7 @@ extra-source-files:
     static/migrations/0345_issue_fix_publications.sql
     static/migrations/0346_proof_check.sql
     static/migrations/0347_maintain_fixes.sql
+    static/migrations/0348_review_drafts_by_default.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

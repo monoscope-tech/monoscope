@@ -945,7 +945,7 @@ spec = do
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
         _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing)
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
-        map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
+        map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.AllPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.
         repository.private `shouldBe` Just True
         let evidence = map (\s -> (s.repo, s.includeEvidence)) <$> runQueryEffect tr (ImpactReviews.repositorySettings testPid)

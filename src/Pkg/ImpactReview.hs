@@ -1115,9 +1115,9 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       (mappings, credential, installationId, conn) <- require =<< reviewConnection (runRepository run)
       pr <- require =<< Git.getPullRequest conn ref run.number
       settings <- Reviews.runSettings run
-      let trigger = maybe Reviews.ReadyPullRequests (.trigger) settings
+      let trigger = maybe Reviews.defaultReviewTrigger (.trigger) settings
           gate = if Reviews.setupOnly run then Reviews.CheckOff else proofPolicy settings
-          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired
+          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired || (isNothing run.request && pr.draft)
       let event = Reviews.pullRequestEvent run.owner run.repo installationId run.number pr
           -- An automatic run queued before the repository switched to asks only no longer runs.
           eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests))

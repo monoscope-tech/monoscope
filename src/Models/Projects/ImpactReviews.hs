@@ -6,6 +6,7 @@ module Models.Projects.ImpactReviews (
   ProofCheck (..),
   ReviewSettingsForm (..),
   ReviewTrigger (..),
+  defaultReviewTrigger,
   PullRequestState (..),
   pullRequestEvent,
   askedFor,
@@ -189,6 +190,10 @@ data ReviewRun = ReviewRun
 data ReviewTrigger = ReadyPullRequests | AllPullRequests | WhenAsked
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData) via WrappedEnumSC 'Nothing "" ReviewTrigger
+
+
+defaultReviewTrigger :: ReviewTrigger
+defaultReviewTrigger = AllPullRequests
 
 
 data ProofCheck = CheckOff | CheckReport | CheckRequired
@@ -445,7 +450,7 @@ receiveWithComment request event =
   fromMaybe (NotReviewable, Nothing)
     <$> Hasql.interpOne
       ( [HI.sql|WITH eligible AS (
-    SELECT DISTINCT m.project_id, CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{ReadyPullRequests}) END AS trigger FROM projects.code_mappings m
+    SELECT DISTINCT m.project_id, CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{defaultReviewTrigger}) END AS trigger FROM projects.code_mappings m
     JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
     WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId}
@@ -759,7 +764,7 @@ repositorySettings pid =
     -- Unsaved evidence follows visibility: a private repository's readers already have access,
     -- so its comments carry production aggregates. A public one gets links only, whatever was
     -- saved while it was private: its comments are readable by anyone.
-    [HI.sql|SELECT DISTINCT lower(m.owner), lower(m.repo), CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{ReadyPullRequests}) END,
+    [HI.sql|SELECT DISTINCT lower(m.owner), lower(m.repo), CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{defaultReviewTrigger}) END,
       coalesce(s.include_evidence, bool_or(r.private) OVER w, false) AND bool_or(r.private) OVER w IS NOT FALSE, coalesce(s.trusted_bots, '{}'), s.proof_check, s.maintain_fixes
     FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
