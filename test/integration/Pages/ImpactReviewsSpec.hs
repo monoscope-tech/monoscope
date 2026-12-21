@@ -229,7 +229,7 @@ pullRequestAt base headRevision changed = AE.object ["head" AE..= AE.object ["sh
 
 
 noProofs :: Applicative m => Agent.ProofHooks m
-noProofs = Agent.ProofHooks{browserSetup = Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const $ pure (), environment = []}
+noProofs = Agent.ProofHooks{browserSetup = Nothing, loadRegression = const $ pure Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const pass, environment = []}
 
 
 -- | The fall-through of every test interpreter: operations a spec does not expect are refused.
@@ -1242,6 +1242,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     plan <- newIORef ([] :: [[AE.Value] -> IO SdkReply])
     replies <- newIORef ([] :: [AE.Value])
     proofs <- newIORef ([] :: [Proof.ProofMedia])
+    savedScript <- newIORef (Nothing :: Maybe Agent.ProofScript)
+    let replayScript key = liftIO $ case key of
+          "saved" -> readIORef savedScript
+          "replaced" -> fmap (field' @"testBlob" .~ Just (T.replicate 40 "0")) <$> readIORef savedScript
+          _ -> pure Nothing
     ready <- MVar.newEmptyMVar
     blocked <- MVar.newEmptyMVar :: IO (MVar.MVar ())
     let prefix = [readPath "/skills/0/SKILL.md", readPath "/skills/1/systematic-debugging/SKILL.md", readPath "/skills/1/systematic-debugging/root-cause-tracing.md", readPath "/workspace/.agents/skills/repo-review/SKILL.md", shell $ "set -eu; test \"$(id -u)\" = 1000; test ! -w /usr/bin/git; echo supervisor-tools-protected; pwd; uname -s; git rev-parse HEAD; git show " <> base <> ":src/handler.txt; rg preserve-retry-metadata src; git diff " <> base <> "..." <> headRevision <> "; test -z \"$(printenv IMPACT_REVIEW_FIXTURE_SECRET || true)\"; echo host-credentials-absent; test \"$(cat src/handler.txt)\" = 'calls helper without retry metadata'; echo repository-check-passed; if (printf changed > /skills/0/SKILL.md) 2>/dev/null; then exit 1; fi; if (printf changed > /checkout/AGENTS.md) 2>/dev/null; then exit 1; fi; echo readonly-mounts-enforced; test -z \"$(git config --get-regexp extraheader || true)\"", shell "printf 'first-output-line\\n'; seq 1 2505", fmap (\path -> SdkTool "read" $ AE.object ["path" AE..= path, "limit" AE..= (2 :: Int)]) . fullOutput, fmap (\path -> SdkTool "bash" $ AE.object ["command" AE..= ("head -n 1 '" <> path <> "'")]) . fullOutput]
@@ -1285,7 +1290,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{browserSetup, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \_ _ sides -> liftIO $ modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
+                  Agent.ProofHooks{browserSetup, loadRegression = replayScript, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \saved _ sides -> liftIO $ writeIORef savedScript (Just saved) >> modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1353,13 +1358,22 @@ spec = around withTestResources $ describe "Production impact reviews" do
       -- A proof replays the claim's command under asciinema on base and head, and the host
       -- renders each recording; the model only sees the recorded output.
       let frozen path = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "highlight" AE..= ("== retry token" :: Text), "command" AE..= ("bash tests/retry.sh" :: Text), "testPath" AE..= (path :: Text)]
-      (proofResult, _, _, _, _, proofReplies) <- run 11 [frozen "src/runtime.sh", frozen "tests/retry.sh", tool "submit_review" accepted]
+          replay key = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "regression" AE..= (key :: Text)]
+          override = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "regression" AE..= ("saved" :: Text), "command" AE..= ("true" :: Text)]
+      (proofResult, _, _, _, _, proofReplies) <- run 11 [frozen "src/runtime.sh", frozen "tests/retry.sh", replay "removed", replay "replaced", replay "saved", override, tool "submit_review" accepted]
       toolReply "tool-0" proofReplies >>= (`shouldSatisfy` T.isInfixOf "changed test file")
       isRight proofResult `shouldBe` True
       -- The preview is the highlighted clip; the reply tells the agent where it sits in the recording.
       toolReply "tool-1" proofReplies >>= (`shouldContainAll` ["proof-1", "== retry token: original", "== retry token: dropped", "clip", "total"])
+      toolReply "tool-2" proofReplies >>= (`shouldSatisfy` T.isInfixOf "no longer available")
+      toolReply "tool-3" proofReplies >>= (`shouldSatisfy` T.isInfixOf "original test file")
+      toolReply "tool-4" proofReplies >>= (`shouldContainAll` ["== retry token: original", "== retry token: dropped"])
+      toolReply "tool-5" proofReplies >>= (`shouldContainAll` ["Validation failed", "record_proof"])
+      blob <- gitText repository ["rev-parse", toString headRevision <> ":tests/retry.sh"]
+      same <- Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository headRevision headRevision "") \prepared _ _ -> Checkout.proofTestPatch prepared (Just blob) "tests/retry.sh"
+      same `shouldBe` Right (Right (blob, Nothing))
       recorded <- readIORef proofs
-      map (\proof -> (proof.side, proof.exitCode)) recorded `shouldBe` [(Agent.Base, Just 0), (Agent.Head, Just 1)]
+      map (\proof -> (proof.side, proof.exitCode)) recorded `shouldBe` concat (replicate 2 [(Agent.Base, Just 0), (Agent.Head, Just 1)])
       for_ recorded \proof -> do
         BS.take 6 proof.gif `shouldBe` "GIF89a"
         BS.length proof.mp4 `shouldSatisfy` (> 0)
@@ -2521,7 +2535,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     plans <- newIORef ([] :: [[Text]])
     let planReply = directory </> "plan-reply.json"
         planned = \case Agent.Planned claims -> modifyIORef' plans (<> [toList claims]); (Agent.Started{}; Agent.Recorded{}; Agent.Unproved{}) -> pass
-    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) Agent.ProofHooks{browserSetup = Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = liftIO . planned, environment = []} (const $ pure $ Right ())
+    void $ runEff $ scripted (Just store) "test/fixtures/native-child-lifetime.mjs" [planReply, "plan"] $ Agent.reviewRepository Agent.Isolated request (const $ pure $ Left "Unexpected query") (const $ pure $ Left "Unexpected knowledge") (const pass) (const pass) (const pass) (const pass) noProofs{Agent.progress = liftIO . planned} (const $ pure $ Right ())
     readIORef plans `shouldReturn` [["Shows the retry count", "Retries once"]]
     readJSON planReply `shouldReturn` AE.object ["Right" AE..= AE.object ["planned" AE..= (2 :: Int)]]
     (preparedSecond, preparedThird) <- concurrently (check (withRun 2 request) []) (check (withRun 3 request) [])
@@ -3191,7 +3205,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
     runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
     runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
     dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
@@ -3377,7 +3391,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         proving = interpose @Agent.CodeReview \env -> \case
           Agent.ReviewRepository _ _ _ _ _ _ _ _ hooks _ -> localSeqUnliftIO env \unlift -> do
             unlift $ hooks.setupFailed "make serve" "head build sees sk_test_dummy"
-            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" Nothing (Just "make serve")) Agent.PullRequest (reached Agent.Base :| [reached Agent.Head])
+            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" Nothing Nothing (Just "make serve")) Agent.PullRequest (reached Agent.Base :| [reached Agent.Head])
             modifyIORef' seen (<> [(hooks.environment, saved)])
             pure $ Left "stop"
           operation -> pure $ refuse operation
@@ -3391,6 +3405,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ deliver tr $ withKey "number" (AE.Number 8) $ payload "opened" revision "2025-01-01T00:00:00Z"
     Just other <- find ((== 8) . (.number)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
     runQueryEffect tr (Reviews.repositoryProofs other.projectId other.owner other.repo (Just other.threadId) ["checkout.hs"]) `shouldReturn` []
+    runQueryEffect tr (Reviews.repositoryProofs other.projectId other.owner other.repo Nothing []) `shouldReturn` []
     -- The same proof of a branch in the repository itself gets them and teaches the repository its setup.
     let next = T.replicate 40 "b"
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
@@ -3447,7 +3462,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Just oldLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) old
     let next = T.replicate 40 "b"
         media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" Nothing (Just "monoscope-app")
+        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" Nothing Nothing (Just "monoscope-app")
         record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) True "test-worker" script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
     record "node proof.mjs" 0
@@ -3455,7 +3470,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let claim = AE.object ["title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt shows Retried once." :: Text), "proofKeys" AE..= (["proof-1"] :: [Text])]
         oldProofs = [Impact.ProofLink "proof-1" side (if side == Agent.Base then T.replicate 40 "d" else revision) (Just $ if side == Agent.Base then 1 else 0) "/gif" "/mp4" "/cast" (Just False) Nothing Nothing Nothing | side <- [Agent.Base, Agent.Head]]
         carried = "proof-1@" <> T.take 8 revision
-    dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value]), "proofs" AE..= oldProofs], old.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET result = ?, state='completed', finished_at=now() WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value]), "proofs" AE..= oldProofs], old.id)
     runQueryEffect tr $ Reviews.releaseRun oldLease
     void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
     Just new <- find ((== next) . (.revision)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
@@ -3483,6 +3498,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     offered <- runQueryEffect tr $ Reviews.repositoryProofs other.projectId other.owner other.repo (Just other.threadId) ["src/Pages/Survey/New.hs"]
     map (AET.parseMaybe (field @Text "command")) offered `shouldBe` [Just "node proof.mjs"]
     offered `shouldSatisfy` all (isNothing . AET.parseMaybe (field @AE.Value "setup"))
+    let token = old.id.toText <> "/proof-1"
+    map (AET.parseMaybe (field @Text "regression")) offered `shouldBe` [Just token]
+    let lookupTest target ref = fmap (\(s :: Agent.ProofScript) -> (s.command, s.setup)) <$> runQueryEffect tr (Reviews.regressionScript target ref)
+    lookupTest other token `shouldReturn` Just ("node proof.mjs", Nothing)
+    lookupTest new token `shouldReturn` Nothing
+    lookupTest (other & field' @"repo" .~ "other") token `shouldReturn` Nothing
+    lookupTest other (old.id.toText <> "/proof-2") `shouldReturn` Nothing
+    runQueryEffect tr (Reviews.rateRun testPid old.id Reviews.Down) `shouldReturn` True
+    lookupTest other token `shouldReturn` Nothing
+    runQueryEffect tr (Reviews.rateRun testPid old.id Reviews.Up) `shouldReturn` True
     runQueryEffect tr (Reviews.repositoryProofs new.projectId new.owner new.repo (Just new.threadId) ["src/Pages/Survey/New.hs"]) `shouldReturn` []
     -- carriedClaim_citesTheEarlierRecordingAndNamesItsCommit: a claim whose code did not change is not recorded again.
     let draft = AE.object ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "summary" AE..= ("Adds a retry count to the receipt." :: Text), "assessments" AE..= ([AE.object ["dimension" AE..= d, "grade" AE..= Impact.Good, "gaps" AE..= ([] :: [Text])] | d <- universe @Impact.Dimension] :: [AE.Value]), "claims" AE..= ([AE.object ["missingData" AE..= False, "title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt still shows Retried once." :: Text), "proofKeys" AE..= ([carried] :: [Text])]] :: [AE.Value])]
@@ -3889,7 +3914,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores its budget of charged proofs,
     -- plus those Monoscope's environment could not run, which repairing the setup does not spend (up to setupRepairs).
     let attempt = UUIDId UUID.nil
-        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" Nothing (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" Nothing Nothing (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
         exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
     traverse saveProof (replicate (Agent.proofBudget + 1) Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. Agent.proofBudget]] <> [exhausted] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [Agent.proofBudget + 1, Agent.proofBudget + 2]] :: [Either Text (Text, Reviews.SetupReuse)])
@@ -3897,7 +3922,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
     let other = UUIDId (UUID.fromWords 0 0 0 1)
-        script = Agent.ProofScript "Checks a page" "node proof.mjs" Nothing . Just
+        script = Agent.ProofScript "Checks a page" "node proof.mjs" Nothing Nothing . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
     void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True "test-worker" (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"

@@ -221,7 +221,7 @@ proofFault sides
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.
-data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Maybe Text, setup :: Maybe Text}
+data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Maybe Text, testBlob :: Maybe Text, setup :: Maybe Text}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProofScript
 
@@ -229,11 +229,11 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Mayb
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
 -- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
-data ProofHooks m = ProofHooks {browserSetup :: Maybe Text, firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
+data ProofHooks m = ProofHooks {browserSetup :: Maybe Text, loadRegression :: Text -> m (Maybe ProofScript), firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 
 hoistHooks :: (forall a. m a -> n a) -> ProofHooks m -> ProofHooks n
-hoistHooks to hooks = ProofHooks{browserSetup = hooks.browserSetup, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
+hoistHooks to hooks = ProofHooks{browserSetup = hooks.browserSetup, loadRegression = to . hooks.loadRegression, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
 
 
 data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | Cancelled | CleanupFailed

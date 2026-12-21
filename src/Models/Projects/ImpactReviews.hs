@@ -105,6 +105,7 @@ module Models.Projects.ImpactReviews (
   lastPublished,
   setChangedPaths,
   repositoryProofs,
+  regressionScript,
   proofSpeed,
   setProgressComment,
 ) where
@@ -1327,22 +1328,51 @@ setChangedPaths :: DB es => ReviewRun -> [Text] -> Eff es ()
 setChangedPaths run paths = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET changed_paths = #{V.fromList paths} WHERE id = #{run.id}|]
 
 
--- | Proof scripts (claim and command, no setup) whose head recording passed on other pull requests of this repository,
--- those that touched the most of @paths@'s directories first, then the newest: a review or fix starts from what already worked.
+-- Only same-repository reviews have changed paths. Autofix has no path filter
+-- but must never learn commands from a fork.
+passingScripts :: ProjectId -> Text -> Text -> Maybe (UUIDId "pr_review_thread") -> HI.Sql
+passingScripts pid owner repo excludeThread =
+  [HI.sql|FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    WHERE t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
+      AND (#{excludeThread}::uuid IS NULL OR r.thread_id <> #{excludeThread})
+      AND cardinality(r.changed_paths) > 0 AND r.dismissed_by IS NULL AND r.rating IS DISTINCT FROM #{Down}
+      AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL|]
+
+
+-- A passing command is a hint. Replaying a regression also requires a paired
+-- recording cited by a matching claim and a pinned blob for injected tests.
+regressionKey :: HI.Sql
+regressionKey =
+  [HI.sql|CASE WHEN r.state IN (#{Completed}, #{Superseded}) AND r.revision = p.revision
+    AND (p.script->>'testPath' IS NULL OR p.script->>'testBlob' IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM projects.pr_review_proofs b WHERE b.run_id = p.run_id AND b.key = p.key
+      AND b.side = 'base' AND b.exit_code IS NOT NULL AND b.fault = 'pull_request' AND b.script = p.script)
+    AND r.result->'claims' @> jsonb_build_array(jsonb_build_object('status', 'matches', 'proofKeys', jsonb_build_array(p.key)))
+    THEN r.id::text || '/' || p.key END|]
+
+
+regressionScript :: DB es => ReviewRun -> Text -> Eff es (Maybe Agent.ProofScript)
+regressionScript run token = do
+  row <-
+    Hasql.interpOne @(HI.OneColumn (Aeson Agent.ProofScript))
+      [HI.sql|SELECT p.script - 'setup' ^{passingScripts run.projectId run.owner run.repo (Just run.threadId)}
+      AND ^{regressionKey} = #{token}|]
+  pure $ (\(HI.OneColumn (Aeson script)) -> script) <$> row
+
+
+-- | Other pull requests' passing commands, closest directories first.
 repositoryProofs :: DB es => ProjectId -> Text -> Text -> Maybe (UUIDId "pr_review_thread") -> [Text] -> Eff es [AE.Value]
 repositoryProofs pid owner repo excludeThread paths =
   map HI.getOneColumn
     <$> Hasql.interp
       [HI.sql|WITH dirs AS (SELECT DISTINCT regexp_replace(f, '/[^/]*$', '') d FROM unnest(#{V.fromList paths}::text[]) f),
-        passed AS (SELECT DISTINCT ON (p.script->>'command') p.script - 'setup' AS script, p.created_at,
+        candidates AS (SELECT p.script - 'setup' - 'testBlob' AS script, ^{regressionKey} AS regression, p.created_at,
             (SELECT count(DISTINCT regexp_replace(f, '/[^/]*$', '')) FROM unnest(r.changed_paths) f WHERE regexp_replace(f, '/[^/]*$', '') IN (SELECT d FROM dirs)) AS overlap
-          FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
-          WHERE t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
-            AND (#{excludeThread}::uuid IS NULL OR r.thread_id <> #{excludeThread})
-            AND (cardinality(#{V.fromList paths}::text[]) = 0 OR cardinality(r.changed_paths) > 0)
-            AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL
-          ORDER BY p.script->>'command', overlap DESC, p.created_at DESC)
-      SELECT script FROM passed ORDER BY overlap DESC, created_at DESC LIMIT 6|]
+          ^{passingScripts pid owner repo excludeThread}
+        ), passed AS (SELECT DISTINCT ON (script->>'command') * FROM candidates
+          ORDER BY script->>'command', regression IS NULL, overlap DESC, created_at DESC)
+      SELECT script || jsonb_strip_nulls(jsonb_build_object('regression', regression))
+      FROM passed ORDER BY overlap DESC, regression IS NULL, created_at DESC LIMIT 6|]
 
 
 -- | Seconds from the run's start to its first recorded proof, and how many of its head proofs ran a command that
