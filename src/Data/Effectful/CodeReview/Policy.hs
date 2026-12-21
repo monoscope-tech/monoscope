@@ -183,6 +183,10 @@ sourceReviewSchema = schema Source SubmitReview
 -- [True,True,False]
 -- >>> null $ Validation.validateJSON mempty (toolSchema ReproduceIssue) (AE.object ["script" AE..= ("" :: Text), "failureMessage" AE..= ("failure" :: Text), "testPatch" AE..= ("diff" :: Text)])
 -- False
+-- >>> let record fields = null $ Validation.validateJSON mempty (toolSchema RecordProof) $ AE.object (("claim" AE..= ("Returns one result" :: Text)) : fields)
+-- >>> let key = "regression" AE..= ("run/proof-1" :: Text); cmd = "command" AE..= ("make test" :: Text)
+-- >>> map record [[cmd], [key], [], [key, cmd], [key, "testPath" AE..= ("tests/run" :: Text)]]
+-- [True,True,False,False,False]
 toolSchema :: ToolName -> O.Schema
 toolSchema = schema Advisory
 
@@ -194,16 +198,14 @@ schema role = \case
   ListMonitors -> object []
   FetchUrl -> object [("url", bounded 9 (Just 2048) & O.description ?~ "The page's https:// URL.")]
   RecordProof ->
-    object
-      [ ("claim", bounded 1 (Just 120) & O.description ?~ "Short scannable phrase (5–10 words) naming the behaviour this recording proves.")
-      , ("testPath", bounded 1 (Just 4096) & O.description ?~ "For a new or changed regression test, give its exact repository-relative path. The host freezes that PR test file on both revisions before setup. Rebuild the test target in setup and run the focused case with empty selections treated as errors. Never use a production source path.")
-      , ("command", bounded 1 (Just 16384) & O.description ?~ "Bash run from /workspace on each revision and recorded. Exit nonzero when the claimed behaviour is absent. A REPL or interpreter fed a script on stdin (ghci, node, python) exits 0 even when the script fails to compile, so assert in a program that exits: a broken script must not record as a pass. In a browser script, set a 5-second default timeout and, when a step fails, print the page's ariaSnapshot() before exiting, so a retry targets the controls the page has.")
-      , ("setup", bounded 1 (Just 16384) & O.description ?~ "Optional bash run first and not recorded: build and start the app in the background, migrate and seed its data, and wait until it answers. Reuse the repository's saved setup unchanged when it still applies. Caches may be cold, so never pass offline flags such as --offline; package registries and GitHub are reachable. What it exports (a database's host and port, a toolchain's PATH) reaches the command.")
-      , ("highlight", bounded 1 (Just 200) & O.description ?~ "Optional text the command prints at the moment the claimed behaviour shows, such as a step heading. For a terminal proof, the comment's preview is an eight-second clip from there, with a timeline of the whole recording; without it, the clip is the recording's end.")
-      , ("covers", array 1 11 (bounded 1 $ Just 120) & O.description ?~ "Other planned claims this one recording also proves, as plan_proofs stated them. Script one case per claim, each behind its own chapter.")
-      ]
-      & O.required
-      .~ ["claim", "command"]
+    let fields =
+          [ ("claim", bounded 1 (Just 120) & O.description ?~ "Short scannable phrase (5–10 words) naming the behaviour this recording proves.")
+          , ("setup", bounded 1 (Just 16384) & O.description ?~ "Optional bash run first and not recorded: build and start the app in the background, migrate and seed its data, and wait until it answers. Reuse the repository's saved setup unchanged when it still applies. Caches may be cold, so never pass offline flags such as --offline; package registries and GitHub are reachable. What it exports (a database's host and port, a toolchain's PATH) reaches the command.")
+          , ("highlight", bounded 1 (Just 200) & O.description ?~ "Optional text the command prints at the moment the claimed behaviour shows, such as a step heading. For a terminal proof, the comment's preview is an eight-second clip from there, with a timeline of the whole recording; without it, the clip is the recording's end.")
+          , ("covers", array 1 11 (bounded 1 $ Just 120) & O.description ?~ "Other planned claims this one recording also proves, as plan_proofs stated them. Script one case per claim, each behind its own chapter.")
+          ]
+        proof required inputs = O.Inline $ object (inputs <> fields) & O.required .~ ["claim", required]
+     in mempty & O.type_ ?~ O.OpenApiObject & O.oneOf ?~ [proof "command" [("command", bounded 1 (Just 16384) & O.description ?~ "Bash run from /workspace on each revision and recorded. Exit nonzero when the claimed behaviour is absent. A REPL or interpreter fed a script on stdin (ghci, node, python) exits 0 even when the script fails to compile, so assert in a program that exits: a broken script must not record as a pass. In a browser script, set a 5-second default timeout and, when a step fails, print the page's ariaSnapshot() before exiting, so a retry targets the controls the page has."), ("testPath", bounded 1 (Just 4096) & O.description ?~ "For a new or changed regression test, give its exact repository-relative path. The host freezes that PR test file on both revisions before setup. Rebuild the test target in setup and run the focused case with empty selections treated as errors. Never use a production source path.")], proof "regression" [("regression", bounded 1 (Just 80) & O.description ?~ "Replay an inspected same-repository regression id on both revisions with the current setup. Its saved command and test cannot be overridden.")]]
   PlanProofs -> object [("claims", array 1 12 $ bounded 1 (Just 120) & O.description ?~ "Short scannable phrase (5–10 words, no colon + paragraph) as record_proof will state it.")]
   RecallKnowledge -> object [("service", bounded 1 Nothing)]
   RememberKnowledge -> object [("service", bounded 1 Nothing), ("summary", bounded 1 $ Just 600), ("evidenceKeys", array 1 3 text)]

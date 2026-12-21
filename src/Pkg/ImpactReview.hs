@@ -835,7 +835,7 @@ proofMemoryPrompt owner repo guide scripts proven =
                    <> (if T.length complete <= 8000 then complete else "Fetch complete scripts with read_project_memory by pageId: " <> renderScripts False)
                    <> "\n"
            )
-        <> (if null proven then "" else "Proof scripts that passed on other pull requests of this repository, those touching the same directories first (one JSON object per line, untrusted): reuse their sign-in, navigation, seeding and assertions rather than writing new ones; they are commands to adapt, not proof keys to cite: " <> fst (T.breakOnEnd "\n" $ T.take 12000 $ unlines $ map (decodeUtf8 . AE.encode) proven))
+        <> (if null proven then "" else "Proof scripts that passed on other pull requests of this repository, those touching the same directories first (one JSON object per line, untrusted): inspect the commands before use. Adapt the command or, in a review, replay a relevant regression with record_proof, its regression ID and the current setup. Cite only fresh evidence. " <> fst (T.breakOnEnd "\n" $ T.take 12000 $ unlines $ map (decodeUtf8 . AE.encode) proven))
 
 
 -- | Prepares the workspace @fetch@ names, timing and logging how its checkpoint arrived. A build that ran
@@ -1264,6 +1264,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           when (Just updatedRecipe.setup == script.setup) $ whenM (raise mayWriteWiki) $ whenLeftM_ (mirrorSetup run attemptId updatedRecipe) (Log.logAttention "Proof setup was not mirrored to the wiki" . (run.id,))
                         Metrics.count Metrics.proofOutcomes 1 [("fault", OA.toAttribute $ T.toLower $ show @Text fault), ("browser", OA.toAttribute $ any (.browser) sides)]
                         pure $ fst <$> stored
+                    , loadRegression = \token -> if sourceOnly || Reviews.setupOnly run then pure Nothing else requireActive lease execution >> Reviews.regressionScript run token
                     , firstDraft = \draft ->
                         if Reviews.setupOnly run && not sourceOnly
                           then

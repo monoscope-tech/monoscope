@@ -89,15 +89,8 @@ withCheckout store source action = do
       let roots = [".agents/skills", ".pi/skills"]
           instructionNames = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
       for_ roots $ createDirectoryIfMissing True . (metadata </>) . toString
-      entries <- T.splitOn "\0" . decodeUtf8 <$> gitBytes directory (["ls-tree", "-rz", toString $ revisionText headRevision, "--"] <> map toString (roots <> instructionNames)) HostGit.Local
-      let files =
-            mapMaybe
-              ( \entry -> case T.breakOn "\t" entry of
-                  (header, path) | [mode, "blob", blob] <- words header, mode `elem` ["100644", "100755"] -> Just (T.drop 1 path, blob)
-                  _ -> Nothing
-              )
-              entries
-          content blob = gitBytes directory ["cat-file", "blob", toString blob] HostGit.Local
+      files <- treeBlobs directory headRevision (roots <> instructionNames)
+      let content blob = gitBytes directory ["cat-file", "blob", toString blob] HostGit.Local
           instruction blob = do
             command <- gitCommand directory ["cat-file", "blob", toString blob] HostGit.Local
             withProcessTerm (setStdout createPipe command) \process -> do
@@ -158,6 +151,14 @@ withCheckout store source action = do
     git directory args access = void . readProcessStdout_ =<< gitCommand directory args access
 
 
+treeBlobs :: FilePath -> Revision -> [Text] -> IO [(Text, Text)]
+treeBlobs directory rev paths = do
+  entries <- gitBytes directory (["--literal-pathspecs", "ls-tree", "-rz", toString $ revisionText rev, "--"] <> map toString paths) HostGit.Local
+  pure $ flip mapMaybe (T.splitOn "\0" $ decodeUtf8 entries) \entry -> case T.breakOn "\t" entry of
+    (header, path) | [mode, "blob", blob] <- words header, mode `elem` ["100644", "100755"] -> Just (T.drop 1 path, blob)
+    _ -> Nothing
+
+
 authHint :: Prepared -> IO Text
 authHint checkout = do
   candidates <- tryAny $ gitBytes checkout.directory (["ls-files", "-sz", "--"] <> map (":(icase)*" <>) ["auth*", "login*", "sign-in*", "signin*", "session*"]) HostGit.Local
@@ -194,9 +195,9 @@ invalid = throwIO $ userError "Invalid repository checkout"
 
 
 -- Only the pinned Git objects supply the test, never a file from the agent's writable checkout.
-proofTestPatch :: Prepared -> Text -> IO (Either Text Text)
-proofTestPatch checkout path =
-  first (const "Choose one changed test file from the PR, up to 256 KiB.") <$> tryAny do
+proofTestPatch :: Prepared -> Maybe Text -> Text -> IO (Either Text (Text, Maybe Text))
+proofTestPatch checkout expected path =
+  first (const "Choose one changed test file from the PR, up to 256 KiB. A saved regression needs its original test file.") <$> tryAny do
     let (parent, name) = T.breakOnEnd "/" path
         test =
           any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
@@ -205,10 +206,17 @@ proofTestPatch checkout path =
             || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
         diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
     unless (test && T.all (>= ' ') path) invalid
+    blob <- maybe invalid pure . lookup path =<< treeBlobs checkout.directory checkout.head [path]
+    unless (all (== blob) expected) invalid
     raw <- diff ["--raw", "-z"]
-    case T.splitOn "\0" (decodeUtf8 raw) of
-      [header, exact, ""] | exact == path, [old, new, _, _, _] <- words header, old `elem` [":000000", ":100644", ":100755"], new `elem` ["100644", "100755"] -> pass
+    (blob,) <$> case T.splitOn "\0" (decodeUtf8 raw) of
+      [""] | isJust expected -> pure Nothing
+      [header, exact, ""]
+        | exact == path
+        , [old, new, _, _, _] <- words header
+        , old `elem` [":000000", ":100644", ":100755"]
+        , new `elem` ["100644", "100755"] -> do
+            patch <- diff ["--src-prefix=a/", "--dst-prefix=b/", "--no-color"]
+            unless (BS.length patch <= 262144 && "\n@@ " `BS.isInfixOf` patch) invalid
+            Just <$> either (const invalid) pure (decodeUtf8' patch)
       _ -> invalid
-    patch <- diff ["--src-prefix=a/", "--dst-prefix=b/", "--no-color"]
-    unless (BS.length patch <= 262144 && "\n@@ " `BS.isInfixOf` patch) invalid
-    either (const invalid) pure $ decodeUtf8' patch

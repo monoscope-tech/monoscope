@@ -79,6 +79,7 @@ For a Monoscope fix, describe the change and include `@monoscope update`. Direct
 Subscribe the GitHub App to `pull_request`, `issue_comment`, `pull_request_review` and `pull_request_review_comment`. Keep `pull_requests: write` for replies and `contents: write` for fix publication. A review can have an empty summary and still contain inline requests. Check both event types in the App’s recent deliveries when investigating a missed mention.
 
 `record_proof {claim, command}` replays one bash command under asciinema in fresh verifier VMs, on the base and the head.
+A passing, paired recording cited by a matching claim on another PR in this repository can have a regression ID. Inspect the suggested command and use `record_proof {claim, regression, setup}` with that ID and the current fixture. The host checks eligibility again, requires the original Git blob for a frozen test, and runs both revisions afresh. The stored setup and verdict are excluded. A changed or missing test requires a new recording with an explicit command.
 
 **Project reach.** Besides `query_telemetry` (logs, spans and metrics), review agents have `list_issues` and `list_monitors`, read-only and scoped to the review's mapped services, and `fetch_url` for public documentation. The host fetches the page (public `https://` only, the scrape-target SSRF guard, no redirects, 512 KB), so the guest never reaches the web for it.
 

@@ -66,6 +66,19 @@ data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, testPath :: May
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "shellCommand" "command"]] ProofArgs
 
 
+proofArgs :: ProofHooks IO -> AE.Value -> IO (Either Text (ProofArgs, Maybe Text))
+proofArgs hooks raw = case raw of
+  AE.Object fields | Just (AE.String key) <- KM.lookup "regression" fields -> do
+    saved <- hooks.loadRegression key
+    pure do
+      script <- maybeToRight "This regression is no longer available for this review." saved
+      args <- parse $ AE.Object $ KM.insert "command" (AE.String script.command) fields
+      pure (args{testPath = script.testPath} :: ProofArgs, script.testBlob)
+  _ -> pure $ (,Nothing) <$> parse raw
+  where
+    parse = first (const "Tool arguments do not match the host contract") . AET.parseEither (AE.parseJSON @ProofArgs)
+
+
 -- | Proof attempts a review may make. Failed attempts count too: each one costs two VM runs.
 type ProofBudget = 8
 
@@ -698,38 +711,39 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
 
                     -- The model's command is never trusted to report its own result: the host
                     -- replays it on both revisions and keeps only what asciinema recorded.
-                    recordProof checkout request outbox invocation hooks = case AET.parseEither (AE.parseJSON @ProofArgs) invocation.arguments of
-                      Left _ -> pure $ Left "Tool arguments do not match the host contract"
-                      Right supplied -> do
-                        let commandWords = words supplied.shellCommand
-                            browser = "proof-browser " `T.isInfixOf` unwords commandWords
-                            setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
-                            proof = supplied{setup} :: ProofArgs
-                            attempt = (setup, proof.shellCommand, proof.testPath)
-                        repeated <- (== Just attempt) <$> readIORef lastInconclusive
-                        if
-                          | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
-                          | isNothing setup
-                          , op : file : _ <- commandWords
-                          , op `elem` [".", "source"]
-                          , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
-                              pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
-                          | repeated -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
-                          | otherwise -> do
-                              taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
-                              if taken >= proofBudget
-                                then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
-                                else do
-                                  let covered = proof.claim :| fold proof.covers
-                                  hooks.progress $ Started covered
-                                  recorded <- recordSides checkout request outbox proof hooks
-                                  writeIORef lastInconclusive $ case recorded of
-                                    Right (AgentError, _) -> Just attempt
-                                    _ -> Nothing
-                                  -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
-                                  when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
-                                  snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
-                    recordSides checkout request outbox proof hooks =
+                    recordProof checkout request outbox invocation hooks =
+                      proofArgs hooks invocation.arguments >>= \case
+                        Left err -> pure $ Left err
+                        Right (supplied, expectedBlob) -> do
+                          let commandWords = words supplied.shellCommand
+                              browser = "proof-browser " `T.isInfixOf` unwords commandWords
+                              setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
+                              proof = supplied{setup} :: ProofArgs
+                              attempt = (setup, proof.shellCommand, proof.testPath)
+                          repeated <- (== Just attempt) <$> readIORef lastInconclusive
+                          if
+                            | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
+                            | isNothing setup
+                            , op : file : _ <- commandWords
+                            , op `elem` [".", "source"]
+                            , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
+                                pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
+                            | repeated -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
+                            | otherwise -> do
+                                taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
+                                if taken >= proofBudget
+                                  then pure $ Left "Proof budget exhausted; cite the proofs already recorded"
+                                  else do
+                                    let covered = proof.claim :| fold proof.covers
+                                    hooks.progress $ Started covered
+                                    recorded <- recordSides checkout request outbox proof expectedBlob hooks
+                                    writeIORef lastInconclusive $ case recorded of
+                                      Right (AgentError, _) -> Just attempt
+                                      _ -> Nothing
+                                    -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
+                                    when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
+                                    snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
+                    recordSides checkout request outbox proof expectedBlob hooks =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
@@ -738,8 +752,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             -- With credentials exported, the agent gets only the redacted summary: a raw log can carry a
                             -- value inside the base64 recording, where no literal redaction reaches.
                             -- Each proof is its own comparison session, so proofs never spend the checks' verdict budget.
-                            patch <- traverse (ExceptT . Checkout.proofTestPatch checkout) proof.testPath
-                            let recordedCommand = foldMap (\path -> "echo " <> shellQuote ("PR test on both revisions: " <> path) <> "\n") proof.testPath <> proof.shellCommand
+                            frozen <- traverse (ExceptT . Checkout.proofTestPatch checkout expectedBlob) proof.testPath
+                            let patch = frozen >>= snd
+                                recordedCommand = foldMap (\path -> "echo " <> shellQuote ("PR test on both revisions: " <> path) <> "\n") proof.testPath <> proof.shellCommand
                             proofSession <- lift UUID4.nextRandom
                             (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline proofSession (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) recordedCommand, "testPatch" AE..= patch, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
@@ -771,7 +786,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
                                 fault = proofFault [(receipt.status, environmentFailed, output) | (receipt, ((_, (environmentFailed, output)), _)) <- zip result.receipts recorded]
                             sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
-                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, setup = proof.setup} fault sides
+                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, testBlob = fst <$> frozen, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
                             pure
                               ( fault
