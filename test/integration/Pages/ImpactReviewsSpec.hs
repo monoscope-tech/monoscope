@@ -2483,6 +2483,26 @@ spec = around withTestResources $ describe "Production impact reviews" do
       writeFileBS checkpoint "broken checkpoint"
       isLeft <$> lookupPrepared original options `shouldReturn` True
 
+  it "proofTestPatch_preservesNewerBaseTestsWhenThePRFallsBehind" \_ -> withTemp "proof-base" \directory -> do
+    let repository = directory </> "repository"
+        store = Agent.ArtifactStore directory (directory </> "cache")
+        suite firstTest lastTest = [("tests/suite.sh", firstTest <> "\n1\n2\n3\n4\n" <> lastTest <> "\n")]
+    createDirectoryIfMissing True store.cacheDir
+    initRepo repository
+    fork <- commit repository $ suite "old" "original"
+    base <- commit repository $ suite "updated" "original"
+    void $ gitIn repository ["checkout", "--quiet", "--detach", toString fork]
+    headRevision <- commit repository $ suite "old" "regression"
+    result <- Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid (toText repository) base headRevision "") \prepared _ _ -> do
+      Right (_, Just patch) <- Checkout.proofTestPatch prepared Nothing "tests/suite.sh"
+      let file = directory </> "test.patch"
+      writeFileBS file $ encodeUtf8 patch
+      void $ gitIn repository ["apply", "--index", "--reverse", "--check", file]
+      void $ gitIn repository ["checkout", "--quiet", "--detach", toString base]
+      void $ gitIn repository ["apply", "--index", file]
+      readFileBS (repository </> "tests/suite.sh")
+    result `shouldBe` Right "updated\n1\n2\n3\n4\nregression\n"
+
   it "checkout_cleanupWaitsForChildExit_withPinnedSourceAccess_andRebuildsInterruptedCache" \_ -> withTemp "native-checkout" \directory -> do
     let repository = directory </> "repository"
         store = Agent.ArtifactStore directory (directory </> "cache")
