@@ -20,7 +20,7 @@ import Data.List (partition)
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (UTCTime (..), addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi (uuid)
@@ -618,17 +618,16 @@ spec = describe "Monitoring" do
       pid <- createTestProject tr "busy-cron"
       apiKey <- createTestAPIKey tr pid "cron-key"
       void $ call tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "daily-job" "Daily job" 86400 3600))
-      checkinAt <- (\t -> t{utctDayTime = fromIntegral @Int (floor $ utctDayTime t) - 120}) <$> getCurrentTime
       ids <- replicateM 10002 UUIDV4.nextRandom
-      let noiseAt n = addUTCTime (if n <= 5001 then fromIntegral n / 2 - 3600 else fromIntegral (n - 5001) / 100) checkinAt
+      let checkinAt = addUTCTime (-120) frozenTime
+          noiseAt n = addUTCTime (if n <= 5001 then fromIntegral n / 2 - 3600 else fromIntegral (n - 5001) / 100) checkinAt
           noise = [(i, pid, noiseAt n, noiseAt n, noiseAt n, "cron.checkin" :: Text, "{\"monitor\":{\"slug\":\"error-decay\"}}" :: Text, PGArray ([] :: [Text])) | (n, i) <- zip [1 :: Int ..] ids]
       withResource tr.trATCtx.timefusionPgPool \conn ->
         void $ PGS.executeMany conn [sql|INSERT INTO otel_logs_and_spans (id, project_id, timestamp, start_time, date, name, attributes, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)|] noise
       ingestSessionEvent tr apiKey "cron.checkin" [("monitor.slug", "daily-job"), ("monitor.status", "ok")] Nothing checkinAt
       let dailyCheckin = do
-            now <- getCurrentTime
             [daily] <- filter ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
-            runTestBg now tr (Jobs.evaluateCronMonitor now daily{Monitors.lastCheckinAt = Just (addUTCTime (-7200) checkinAt)})
+            runTestBg frozenTime tr (Jobs.evaluateCronMonitor frozenTime daily{Monitors.lastCheckinAt = Just (addUTCTime (-7200) checkinAt)})
             fmap (.lastCheckinAt) . find ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
       eventually dailyCheckin (== Just (Just checkinAt)) `shouldReturn` Just (Just checkinAt)
 

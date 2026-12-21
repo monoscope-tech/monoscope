@@ -11,7 +11,8 @@ const fixture = readFileSync(new URL('./benchmark.sh', import.meta.url), 'utf8')
 const rounds = Number(process.argv[2] ?? 5);
 assert(Number.isInteger(rounds) && rounds > 0 && rounds <= 10);
 
-const preboot = process.argv[3] === '--preboot';
+const standby = process.argv[3] === '--standby';
+const preboot = standby || process.argv[3] === '--preboot';
 
 async function measure(dir, side, {rotate, request} = {}) {
   const env = rotate ? {...process.env, XDG_CACHE_HOME: dir + '/new-ca'} : process.env;
@@ -33,14 +34,30 @@ async function measure(dir, side, {rotate, request} = {}) {
     const start = performance.now();
     const cold = side === 'cold';
     if (cold) await rpc('AttachCache', [dir + '/sticky.ext4', null]);
+    const suspend = standby && request;
+    if (suspend) assert.equal(await rpc('Preboot'), true);
     const resume = await rpc(...{
       cold: ['Create', config], change: ['BuildHead', [config, base, head]],
       head: ['ResumeHead', [config, head, base]], base: ['Resume', [config, base]],
     }[side]);
     const startMs = performance.now() - start;
-    const requested = await request;
+    let boot, parkMs;
+    if (suspend) {
+      boot = await run(['/bin/cat', '/proc/sys/kernel/random/boot_id']);
+      const startPark = performance.now();
+      await rpc('Park');
+      parkMs = performance.now() - startPark;
+      await delay(8000);
+    }
+    const requested = suspend ? performance.now() : await request;
+    if (suspend) await rpc('Wake');
     await run(['/bin/bash', '-c', 'mountpoint -q /cache && mountpoint -q /shared-cache']);
     const waitMs = request && performance.now() - requested;
+    if (suspend) {
+      assert.equal(await run(['/bin/cat', '/proc/sys/kernel/random/boot_id']), boot);
+      const age = Date.now() / 1000 - Number(await run(['/bin/date', '+%s']));
+      assert(Math.abs(age) < 2, 'guest clock stale after wake');
+    }
     if (process.arch === 'x64') {
       const rtc = Number(await run(['/bin/cat', '/sys/class/rtc/rtc0/since_epoch']));
       assert(Math.abs(Date.now() / 1000 - rtc) < 5, 'microvm clock unavailable or stale');
@@ -59,7 +76,7 @@ async function measure(dir, side, {rotate, request} = {}) {
       assert(resume.profile.cacheAttached);
     }
     const result = JSON.parse(output);
-    if (!rotate) console.log(JSON.stringify({side, ...result, startMs, waitMs, profile: resume.profile, diskBytes: statSync(dir + '/cache.ext4').blocks * 512}));
+    if (!rotate) console.log(JSON.stringify({side, ...result, startMs, parkMs, waitMs, profile: resume.profile, diskBytes: statSync(dir + '/cache.ext4').blocks * 512}));
     await rpc('Close');
     return [result.revision, result.binary, bundleTime];
   } finally { bridge.stdin.end(); }

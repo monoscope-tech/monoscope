@@ -21,6 +21,7 @@ import Data.Effectful.CodeReview.Explanation qualified as Media
 import Data.Effectful.CodeReview.Outbox qualified as Outbox
 import Data.Effectful.CodeReview.Policy qualified as Policy
 import Data.Effectful.CodeReview.Types
+import Data.List qualified as List
 import Data.OpenApi.Schema.Validation qualified as Schema
 import Data.Text qualified as T
 import Data.UUID qualified as UUID
@@ -66,14 +67,14 @@ data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, testPath :: May
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "shellCommand" "command"]] ProofArgs
 
 
-proofArgs :: ProofHooks IO -> AE.Value -> IO (Either Text (ProofArgs, Maybe Text))
+proofArgs :: ProofHooks IO -> AE.Value -> IO (Either Text (ProofArgs, Maybe ProofScript))
 proofArgs hooks raw = case raw of
   AE.Object fields | Just (AE.String key) <- KM.lookup "regression" fields -> do
     saved <- hooks.loadRegression key
     pure do
       script <- maybeToRight "This regression is no longer available for this review." saved
       args <- parse $ AE.Object $ KM.insert "command" (AE.String script.command) fields
-      pure (args{testPath = script.testPath} :: ProofArgs, script.testBlob)
+      pure (args{testPath = script.testPath} :: ProofArgs, Just script)
   _ -> pure $ (,Nothing) <$> parse raw
   where
     parse = first (const "Tool arguments do not match the host contract") . AET.parseEither (AE.parseJSON @ProofArgs)
@@ -466,6 +467,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
         verifierSession <- UUID4.nextRandom
         proofCount <- newIORef (0 :: Int)
         repairs <- newIORef setupRepairs
+        proofAttempts <- newIORef []
         lastInconclusive <- newIORef Nothing
         started <- getMonotonicTime
         -- A review's or fix's agent stops a minute before its job; both run on the long queue. At eight
@@ -580,7 +582,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                       case Workspace.mkRegressionRequest pinned.projectId pinned.runId pinned.attemptId sessionId pinned.base session.imageBuildId baseline headBaseline artifact revisions of
                         Left _ -> pure $ Left "Regression arguments do not match the host contract"
                         Right request -> do
-                          checked <- tryAny $ Workspace.verifyRegression options request
+                          checked <- tryAny $ Workspace.verifyPlanned session.standby options request
                           case checked of
                             Left failure -> pure $ Left $ maybe "Local check could not run" Workspace.regressionErrorText $ fromException failure
                             Right result -> do
@@ -716,14 +718,18 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     recordProof checkout request outbox invocation hooks =
                       proofArgs hooks invocation.arguments >>= \case
                         Left err -> pure $ Left err
-                        Right (supplied, expectedBlob) -> do
+                        Right (supplied, regressionScript) -> do
                           let commandWords = words supplied.shellCommand
                               normalized = unwords commandWords
                               browser = "proof-browser " `T.isInfixOf` normalized
                               setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
                               proof = supplied{setup} :: ProofArgs
-                              attempt = (toText $ nativeKey setup, toText $ nativeKey proof.shellCommand, toText $ nativeKey proof.testPath)
+                              -- A requested replay still needs its own pinned source check.
+                              commandHash = nativeKey proof.shellCommand
+                              pathHash = maybe (nativeKey proof.testPath) (\script -> nativeKey (proof.testPath, script.testBlob)) regressionScript
+                              attempt = (toText $ nativeKey setup, toText commandHash, toText pathHash)
                           previous <- readIORef lastInconclusive
+                          known <- List.lookup attempt <$> readIORef proofAttempts
                           if
                             | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
                             | isNothing setup
@@ -736,7 +742,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             , op `elem` [".", "source"]
                             , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
                                 pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
-                            | Just (prior, _) <- previous, prior == attempt -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
+                            | Just (PullRequest, key) <- known -> pure $ Left $ "These inputs were already recorded as " <> key <> ". Cite it for the behavior it demonstrates. Add a fixture or assertion to test a different claim."
+                            | maybe False ((== AgentError) . fst) known || fmap fst previous == Just attempt -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
                             | otherwise -> do
                                 taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
                                 if taken >= proofBudget
@@ -744,13 +751,16 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   else do
                                     let covered = proof.claim :| fold proof.covers
                                     hooks.progress $ Started covered
-                                    recorded <- recordSides checkout request outbox proof expectedBlob hooks previous attempt
+                                    recorded <- recordSides checkout request outbox proof (regressionScript >>= (.testBlob)) hooks previous attempt
+                                    case recorded of
+                                      Right (fault, key, _) | fault /= Ours -> modifyIORef' proofAttempts ((attempt, (fault, key)) :)
+                                      -- Refund setup and infrastructure failures up to setupRepairs.
+                                      _ -> whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
                                     writeIORef lastInconclusive $ case recorded of
-                                      Right (AgentError, _) -> Just (attempt, proof.claim)
+                                      Right (AgentError, _, _) -> Just (attempt, proof.claim)
                                       _ -> Nothing
-                                    -- A setup that failed or an environment that could not run the proof is refunded, up to setupRepairs.
-                                    when (either (const True) ((== Ours) . fst) recorded) $ whenM (atomicModifyIORef' repairs \n -> (n - 1, n > 0)) $ atomicModifyIORef' proofCount \n -> (n - 1, ())
-                                    snd <$> recorded <$ whenLeft_ recorded (const $ hooks.progress $ Unproved covered)
+                                    whenLeft_ recorded $ const $ hooks.progress $ Unproved covered
+                                    pure $ (\(_, _, response) -> response) <$> recorded
                     recordSides checkout request outbox proof expectedBlob hooks previous (setupHash, commandHash, pathHash) =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
@@ -812,6 +822,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   | otherwise -> hooks.advise $ DiagnoseProof proof.claim signals retry
                             pure
                               ( fault
+                              , key
                               , AE.object
                                   $ ["recoveryHints" AE..= hints | not (null hints)]
                                   <> [ "key" AE..= key
@@ -920,6 +931,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               response <- case (task, callbacks.proofs, AET.parseEither (AE.withObject "Plan" (\o -> (,) <$> o AE..: "claims" <*> (o AE..:? "scriptKeys" AE..!= []))) invocation.arguments) of
                                 (AdvisoryTask{}, Just hooks, Right (claims, scripts)) -> do
                                   hooks.progress (Planned claims)
+                                  readIORef guest >>= traverse_ (Workspace.preboot . (.standby))
                                   hints <- hooks.advise (CombineClaims claims scripts)
                                   pure $ Right $ AE.object $ ("planned" AE..= length claims) : ["suggestions" AE..= hints | not (null hints)]
                                 (_, _, Left _) -> pure $ Left "Tool arguments do not match the host contract"
@@ -1036,7 +1048,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 hooks <- hoistMaybe callbacks.proofs
                                 requested <- lift $ hooks.firstDraft draft
                                 if attempts == 1 && isJust inconclusive
-                                  then pure "Your only proof was inconclusive. Use its output to correct the command or setup and record again. If blocked, explain why the claim is unverified."
+                                  then pure $ "Your only proof was inconclusive. Use its output to correct the command or setup and record again. " <> fromMaybe "If blocked, explain why the claim is unverified." requested
                                   else hoistMaybe requested
                               checked <- case callbacks.validate of
                                 StructuredDraft validate -> maybe (validate draft) (pure . Left) repair

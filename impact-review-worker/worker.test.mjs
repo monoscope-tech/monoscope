@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
+import { wake } from './standby.mjs';
 import { documentCache } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
@@ -232,6 +233,30 @@ test('sandbox bridge loads its real SDK imports and answers without creating a V
   bridge.child.stdin.end(JSON.stringify({ tag: 'Resolve', contents: '/nonexistent-monoscope-guest' }) + '\n');
   const { stdout } = await bridge;
   assert.equal(typeof JSON.parse(stdout).Left, 'string');
+});
+
+
+test('standby waits for QEMU to listen on its socket and honors cancellation', async () => {
+  const dir = await mkdtemp('/tmp/standby-');
+  try {
+    const path = join(dir, 'binding'), server = createServer();
+    await new Promise(resolve => server.listen(path, resolve));
+    try { await rename(path, join(dir, 'qmp')); }
+    finally { await new Promise(resolve => server.close(resolve)); }
+    await assert.rejects(wake(dir, null, AbortSignal.timeout(100)), { name: 'AbortError' });
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('sandbox refuses standby operations out of order and never arms a disabled host', async () => {
+  for (const tag of ['Wake', 'Park', 'Preboot']) {
+    const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], {
+      timeout: 10000, env: { ...process.env, PROOF_CACHE_DRIVES: '0' }
+    });
+    bridge.child.stdin.end(['Preboot', tag].map(tag => JSON.stringify({ tag, contents: [] }) + '\n').join(''));
+    const replies = (await bridge).stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(replies[0].Right, false);
+    assert.equal(typeof replies[1].Left, 'string');
+  }
 });
 
 
