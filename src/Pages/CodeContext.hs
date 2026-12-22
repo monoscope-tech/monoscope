@@ -7,7 +7,7 @@
 -- which reaches @Pkg.Components.Widget@, which imports @LogItem@ — a cycle. The renderer in
 -- "Pages.Components" only ever builds the URL, so nothing on the rendering side has to know
 -- this module exists.
-module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixesGetH, issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
+module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, installationGapsGetH, InstallationGaps (..), codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixesGetH, issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
 
 import BackgroundJobs (enqueueAIRoutine)
 import BackgroundJobs.Types qualified as Jobs
@@ -61,7 +61,7 @@ import Network.HTTP.Types.Header qualified as Header
 import Network.Wai qualified as Wai
 import Numeric (showFFloat)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx, stepUrl)
-import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, externalLink_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
@@ -622,6 +622,7 @@ repositoriesPageH pid selection = do
       let applicable = filter (\m -> maybe True (\service -> isNothing m.service || m.service == Just service) serviceM) mappings
           visible = filter (\repository -> isNothing serviceM || any (mappingInRepository credentials repository) applicable) repositories
       pure do
+        unless (null $ GitSync.appInstallations credentials) $ div_ [hxGet_ (urls.codeMappingsInstallations pid), hxTrigger_ "load", hxSwap_ "outerHTML"] mempty
         let linked = [((c.host, c.apiBase, m.owner, m.repo), m) | m <- applicable, c <- credentials, c.id == m.credentialId]
             repositoryKey repository = (repository.host, repository.apiBase, repository.owner, repository.repo)
             servicesFor repository = sort . ordNub $ mapMaybe (\(key, m) -> guard (key == repositoryKey repository) *> m.service) linked
@@ -1952,6 +1953,30 @@ impactReviewRatingH pid rid rating = do
   void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid
   unlessM (ImpactReviews.rateRun pid rid rating) $ throwError err404
   done $ Rated $ ReviewRating pid rid (Just rating)
+
+
+-- | GitHub App installations that cannot deliver review comments or let Monoscope answer them: each one's settings link and what it lacks.
+newtype InstallationGaps = InstallationGaps [(Text, NonEmpty Text)]
+
+
+instance ToHtml InstallationGaps where
+  toHtmlRaw = toHtml
+  toHtml (InstallationGaps gaps) = unless (null gaps) $ div_ [class_ "mb-4 space-y-2"] $ for_ gaps \(url, missing) ->
+    callout_ WarningBadge (Just "Accept Monoscope's GitHub permissions") do
+      p_ $ toHtml $ "This installation lacks " <> T.intercalate ", " (toList missing) <> ", so Monoscope misses review comments and cannot answer @monoscope in them."
+      externalLink_ [href_ url, target_ "_blank", rel_ "noopener"] "Review the installation on GitHub"
+
+
+installationGapsGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders InstallationGaps)
+installationGapsGetH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid
+  cfg <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
+  credentials <- GitSync.getGitHubCredentials pid
+  gaps <- forM (GitSync.appInstallations credentials) \i ->
+    GitSync.getInstallation cfg.githubAppId cfg.githubAppPrivateKey i >>= \case
+      Left err -> Nothing <$ Log.logWarn "GitHub App installation could not be read" (i, err)
+      Right installation -> pure $ viaNonEmpty (GitSync.installationSettingsUrl i,) (GitSync.installationGaps installation)
+  addRespHeaders $ InstallationGaps $ catMaybes gaps
 
 
 requireReviewWrite :: Projects.ProjectId -> ATAuthCtx ()

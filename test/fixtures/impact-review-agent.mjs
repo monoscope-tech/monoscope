@@ -120,6 +120,11 @@ if (request.prompt.includes('@monoscope prove it:')) {
   process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
   assert.match(JSON.parse((await input.next()).value).Left, /Proof was requested/);
   draft.claims = [{ missingData: false, title: 'Checkout retries', status: 'unverified', summary: 'The test toolchain is unavailable.', proofKeys: [] }];
+} else if (!draft.claims?.length && !draft.noProofNeeded && !request.prompt.includes('This is a setup-only run')) {
+  // An automatic review answers with neither a recording nor a reason.
+  process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
+  assert.match(JSON.parse((await input.next()).value).Left, /noProofNeeded/);
+  draft.noProofNeeded = 'The diff shows the whole retry change.';
 }
 for (const contents of [
   { ...draft, findings: draft.findings.map((finding) => ({ ...finding, location: { path: 'unrelated.hs', line: 1, side: 'head' } })) },
