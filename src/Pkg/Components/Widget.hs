@@ -1438,9 +1438,8 @@ withCardFrame flexCol widget extraAction body = do
 
 
 -- | What a widget shows while a picker its query needs is empty: a dashed slot with a faint outline
--- of the widget's shape, and a chip per missing picker that focuses it. Pickers change the URL and
--- fire @update-query@ without re-rendering the page, so the panel asks the widget endpoint again
--- then and swaps in what it returns: the chart once all are set.
+-- of the widget's shape, and a chip per missing picker that focuses it. Its canvas re-renders once
+-- a picker changes (@widgetCanvas_@).
 --
 -- >>> let says w t = T.isInfixOf t . toStrict . renderText . awaitingInput_ (def :: Widget){wType = w} . fromList
 -- >>> says WTFunnel "aria-label=\"Choose Step 3\"" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
@@ -1450,15 +1449,7 @@ withCardFrame flexCol widget extraAction body = do
 awaitingInput_ :: Widget -> NonEmpty (Text, Text) -> Html ()
 awaitingInput_ widget missing =
   div_
-    [ class_ "h-full p-2"
-    , data_ "widget-state" "awaiting-input"
-    , hxGet_ $ widgetFetchUrl widget
-    , hxTrigger_ "update-query from:window"
-    , hxTarget_ $ idSelector bordered
-    , hxSelect_ $ idSelector bordered
-    , hxSwap_ "outerHTML"
-    , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
-    ]
+    [class_ "h-full p-2", data_ "widget-state" "awaiting-input"]
     $ div_ [class_ "relative h-full flex items-center-safe justify-center-safe overflow-hidden rounded-xl border border-dashed border-strokeWeak [container-type:size]"] do
       ghost
       p_ [class_ "relative flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 px-3 py-1 text-sm text-textWeak"] do
@@ -1475,7 +1466,6 @@ awaitingInput_ widget missing =
             $ toHtml title
         toHtml $ "to " <> outcome
   where
-    bordered = maybeToMonoid widget.id <> "_bordered"
     -- Static, not 'chartSkeleton_': nothing is loading yet.
     outline layout mark prop = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> layout, Aria.hidden_ "true"] . mapM_ @[] @_ @Int \n -> div_ [class_ $ mark <> " bg-fillWeak", style_ $ prop <> ":" <> show n <> "%"] ""
     ghost = case widget.wType of

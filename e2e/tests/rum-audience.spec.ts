@@ -154,3 +154,36 @@ test("overview template scopes filters by tab and shares saved views", async ({ 
     sql(`DELETE FROM projects.dashboards WHERE id='${id}';`);
   }
 });
+
+// pickerChange_rendersAsReload: widgets waiting on an empty picker asked /widget once it was set,
+// which drew them unlike a reload (the waiting card's frame, server-built series) until a refresh.
+test("widgets waiting on a picker render as a reload once it is set", async ({ page }) => {
+  const id = crypto.randomUUID();
+  const query = `resource.service.name == "{{var-app}}"`;
+  const schema = {
+    title: "Picker reload parity",
+    variables: [{ key: "app", title: "Application", type: "values", options: [["frontend"], ["api"]] }],
+    tabs: [{ name: "Overview", widgets: [{ type: "group", title: "Experience", layout: { x: 0, y: 0, w: 12, h: 3 }, children: [
+      { type: "stat", title: "Sessions", query, layout: { x: 0, y: 0, w: 6, h: 2 } },
+      { type: "timeseries_stat", title: "Page views", query, layout: { x: 6, y: 0, w: 6, h: 2 } },
+    ] }] }],
+  };
+  sql(`INSERT INTO projects.dashboards (id,project_id,created_by,title,schema) VALUES ('${id}','${DEMO_PROJECT}','00000000-0000-0000-0000-000000000000','Picker reload parity','${JSON.stringify(schema)}');`);
+  try {
+    const frames = () => page.locator(".nested-grid [id$='_bordered']").evaluateAll(els => els.map(el => `${el.id} ${el.parentElement?.className}`));
+    await page.goto(`/p/${DEMO_PROJECT}/dashboards/${id}/tab/overview?since=1H`);
+    await expect(page.getByRole("button", { name: "Choose Application" })).toHaveCount(2);
+    await page.evaluate(() => { const u = new URL(location.href); u.searchParams.set("var-app", "frontend"); history.pushState({}, "", u); window.dispatchEvent(new Event("update-query")); });
+    await expect(page.getByRole("button", { name: "Choose Application" })).toHaveCount(0);
+    await expect(page.locator("#page-views canvas")).not.toHaveCount(0);
+    const picked = await frames();
+    await page.reload();
+    await expect(page.locator("#page-views canvas")).not.toHaveCount(0);
+    expect(picked).toEqual(await frames());
+    // Clearing it asks again rather than charting "".
+    await page.evaluate(() => { const u = new URL(location.href); u.searchParams.set("var-app", ""); history.pushState({}, "", u); window.dispatchEvent(new Event("update-query")); });
+    await expect(page.getByRole("button", { name: "Choose Application" })).toHaveCount(2);
+  } finally {
+    sql(`DELETE FROM projects.dashboards WHERE id='${id}';`);
+  }
+});
