@@ -161,7 +161,7 @@ test("widgets waiting on a picker render as a reload once it is set", async ({ p
   const id = crypto.randomUUID();
   const query = `resource.service.name == "{{var-app}}"`;
   const schema = {
-    title: "Picker reload parity",
+    title: "Picker reload parity", widgets: [],
     variables: [{ key: "app", title: "Application", type: "values", options: [["frontend"], ["api"]] }],
     tabs: [{ name: "Overview", widgets: [{ type: "group", title: "Experience", layout: { x: 0, y: 0, w: 12, h: 3 }, children: [
       { type: "stat", title: "Sessions", query, layout: { x: 0, y: 0, w: 6, h: 2 } },
