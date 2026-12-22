@@ -40,6 +40,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultRequest)
 import Network.HTTP.Client.Internal (Response (..))
@@ -50,6 +51,7 @@ import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Dashboards qualified as Dashboards
+import Pages.Home qualified as Home
 import Pages.LogExplorer.Log qualified as Log
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
@@ -243,7 +245,7 @@ spec = around withTestResources do
     call configured (interpose @HTTP (\_ _ -> throwIO $ userError "conversion service unavailable") $ CreateProject.pricingUpdateH pid def{CreateProject.isOnboarding = Just True})
       `shouldReturn` Right (CreateProject.PricingOnboarded pid)
     project <- projectOf tr pid
-    (project.paymentPlan, sort (V.toList project.onboardingStepsCompleted)) `shouldBe` ("Free", ["Info", "Integration", "NotifChannel", "Pricing", "Survey", "created_monitor", "explored_logs"])
+    (project.paymentPlan, sort (V.toList project.onboardingStepsCompleted)) `shouldBe` ("Free", ["Info", "Integration", "NotifChannel", "Pricing", "QuickStart", "Survey", "created_monitor", "explored_logs"])
     landing <- toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Dashboards.entrypointRedirectGetH "_overview.yaml" pid []
 
     -- The form's order id was spliced into the provider URL, and its subscription could already
@@ -281,7 +283,7 @@ spec = around withTestResources do
   it "onboardingAlerts_savesEmailAndPhoneTogetherAndKeepsInvalidInputOnTheForm" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let submit phone = call tr (Onboarding.onboardingAlertsPostH pid (Onboarding.NotifChannelForm phone ["alerts@example.com"]))
-    submit "+1 202 555 0145" `shouldReturn` Right (Onboarding.OnboardingStepPost pid Onboarding.Pricing)
+    submit "+1 202 555 0145" `shouldReturn` Right (Onboarding.OnboardingRedirect $ urls.homeGet pid)
     Onboarding.OnboardingGet (PageCtx _ (Onboarding.AlertsStep{alertsPhone, alertsEmails})) <- call tr (Onboarding.onboardingGetH pid (Just Onboarding.Alerts))
     (alertsPhone, V.toList alertsEmails) `shouldBe` ("+12025550145", ["alerts@example.com"])
     submit "invalid" `shouldReturn` Left Onboarding.InvalidAlertPhone
@@ -290,27 +292,30 @@ spec = around withTestResources do
     (tr, pid) <- onboarded tr0
     let screen = renderT <$> call tr (Onboarding.onboardingGetH pid (Just Onboarding.AutoInstrument))
     Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "northwind" (Just 987654) Nothing
-    screen >>= (`shouldContainAll` ["Step 2 of 4", "Which repository runs your app?", "Choose a repository to continue", "Once you select a repository", "Auto Fix", "Auto Improve", "Continue without a repository", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
+    screen >>= (`shouldContainAll` ["Step 2 of 3", "Which repository runs your app?", "Choose a repository to continue", "Once you select a repository", "Auto Fix", "Auto Improve", "Continue without a repository", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
     void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "northwind/checkout" "checkout" True "main")
-    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Copy setup prompt", "Let Monoscope set it up", "Request setup PR", "Waiting for your first event"])
+    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Copy setup prompt", "Let Monoscope set it up", "Request setup PR", "Waiting for your first event", "Connect your coding agent with MCP", "id=\"mcp-server-url\""])
+    runQueryEffect tr (Activation.reachedMilestone pid Activation.SetupReached) `shouldReturn` True
 
   it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let screen target = renderT <$> call tr (Onboarding.onboardingGetH pid target)
     screen Nothing >>= (`shouldNotSatisfy` T.isInfixOf "monitorErrors")
     void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories")
-    screen Nothing >>= (`shouldContainAll` ["Step 2 of 4", "Connect GitHub"])
-    screen (Just Onboarding.QuickStart) >>= (`shouldContainAll` ["Step 1 of 4", "Acme"])
-    void $ testServant tr $ Onboarding.onboardingFinishPostH pid
-    screen Nothing >>= (`shouldContainAll` ["Step 4 of 4", "Please pick a plan"])
+    screen Nothing >>= (`shouldContainAll` ["Step 2 of 3", "Connect GitHub"])
+    screen (Just Onboarding.QuickStart) >>= (`shouldContainAll` ["Step 1 of 3", "Acme"])
+    -- Projects that finished alerts while the plan picker still blocked Home resume there, one click from Home.
+    void $ runQueryEffect tr $ Projects.completeOnboardingStep pid "Alerts"
+    screen Nothing >>= (`shouldContainAll` ["Step 3 of 3", "How should we notify you"])
 
   it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step m = call tr (Onboarding.onboardingGetH pid m) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d
-    -- Default landing is QuickStart
+    -- The project starts named from the email, so setup opens on connecting code
     step Nothing >>= \case
-      Onboarding.QuickStartStep{} -> pass
-      other -> expectationFailure $ "expected QuickStartStep, got " <> show other
+      Onboarding.InstrumentHubStep{} -> pass
+      other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
+    projectOf tr pid >>= (`shouldNotBe` "Onboarding Project") . (.title)
     -- Submitting QuickStart saves project name + region and routes to MonitorUrl
     (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{projectName = "Acme Cloud", location = "eu", next = "url"}
     lookupResponseHeader @"HX-Redirect" qsHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=MonitorUrl")
@@ -321,9 +326,19 @@ spec = around withTestResources do
     project <- projectOf tr pid
     project.title `shouldBe` "Acme Cloud"
     project.paymentPlan `shouldBe` "ONBOARDING"
-    -- Finishing Alerts routes an ONBOARDING project to the plan picker (never auto-Free)
-    (finishHeaders, _) <- testServant tr $ Onboarding.onboardingFinishPostH pid
-    lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=Pricing")
+    -- onboardingFinish_landsOnHomeOnFreeWithDefaultAlerting: finishing used to stop on the plan picker,
+    -- and Home refused every project still on ONBOARDING, so most new projects never saw their data.
+    let defaults = dbQuery tr [sql|SELECT alert_config->>'title', ? = ANY(teams) FROM monitors.query_monitors WHERE project_id = ? ORDER BY 1|]
+    Just everyone <- runQueryEffect tr $ ProjectMembers.getEveryoneTeam pid
+    replicateM_ 2 do
+      (finishHeaders, _) <- testServant tr $ Onboarding.onboardingFinishPostH pid
+      lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header (urls.homeGet pid)
+    (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    defaults (everyone.id, pid) `shouldReturn` [("Error rate above 5%" :: Text, True), ("p95 latency above 2s", True)]
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.status_pages WHERE project_id = ? AND visibility = 'internal'|] (Only pid) `shouldReturn` 1
+    -- Defaults are not the member's own monitor.
+    runQueryEffect tr (Activation.reachedMilestone pid Activation.MonitorCreated) `shouldReturn` False
+    void $ call tr $ Home.homeGetH pid
     -- Starting durable auto-instrumentation creates a persisted run visible via status endpoint
     started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Just "main", targetKind = Just "backend", rootPath = Nothing}
     run <- maybe (fail "expected instrumentation run") pure started.statusRun

@@ -55,6 +55,7 @@ import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
+import Data.Effectful.UUID qualified as UUID
 import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W (defaults, getWith, responseBody)
 import Data.Text qualified as T
@@ -75,6 +76,8 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
 import Models.Apis.Integrations (getDiscordDataByProjectId, getProjectSlackData)
+import Models.Apis.MonitorDefinitions qualified as MD
+import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Apis.Uptime qualified as Uptime
 import Models.Projects.Activation qualified as Activation
@@ -87,13 +90,16 @@ import NeatInterpolation (text)
 import Network.Wreq qualified as Wreq
 import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), loadDeps, mkAIPageCtx, stepUrl)
 import Pages.Components
+import Pages.Projects (UnpaidPlan (..), startUnpaidPlan)
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (UUIDId (..), assetUrl)
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.OnboardingInstrument qualified as Instrument
+import Pkg.Parser (requestKql)
 import Relude hiding (ask)
 import Servant (NoContent (..), ServerError, err404, err502)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done, redirectCS)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
 import Utils (LoadingSize (..), LoadingType (..), encodeText, faSprite_, getDurationNSMS, loadingIndicator_, lookupValueText, safeScrapeUrl, toUriStr)
@@ -143,21 +149,22 @@ onboardingWithAccountH pid stepM preferred = do
             }
       quickStart = do
         let email = CI.original sess.user.email
-            suggestedName = suggestProjectName project.title email
+            suggestedName = if project.title `elem` ["", "Onboarding Project"] then Discovery.suggestProjectName email else project.title
             loc = let l = q "location" in if T.null l then "usa" else l
             suggestedUrl = ("https://" <>) <$> Discovery.inferWorkDomain email
         existingUptimes <- PromCfg.configsByProjectId pid PromCfg.CKUptime
         pure $ QuickStartStep pid suggestedName loc (length existingUptimes) suggestedUrl
       resume
         | not (Projects.isOnboarding project.paymentPlan) = QuickStart
-        | show Alerts `elem` project.onboardingStepsCompleted = Pricing
+        -- Finished before finishing settled a plan: Proceed or Skip there now lands on Home.
+        | show Alerts `elem` project.onboardingStepsCompleted = Alerts
         | show QuickStart `elem` project.onboardingStepsCompleted = AutoInstrument
         | otherwise = QuickStart
   stepData <- case fromMaybe resume stepM of
     QuickStart -> quickStart
     MonitorUrl -> quickStart
     Instrument -> loadInstrumentData TabAI
-    AutoInstrument -> loadInstrumentData TabGitHub
+    AutoInstrument -> when (Projects.isOnboarding project.paymentPlan) (Activation.recordActivationMilestone pid Activation.SetupReached) >> loadInstrumentData TabGitHub
     Alerts -> do
       ((hasSlack, hasDiscord), (everyoneTeamM, pendingSetup)) <-
         concurrently
@@ -199,17 +206,6 @@ onboardingWithAccountH pid stepM preferred = do
   addRespHeaders $ OnboardingGet $ PageCtx bw{currProject = Nothing, hideNavbar = True} stepData
 
 
-suggestProjectName :: Text -> Text -> Text
-suggestProjectName currentTitle email
-  | not (T.null currentTitle) && currentTitle /= "Onboarding Project" = currentTitle
-  | otherwise = case T.splitOn "@" email of
-      [_, domain] ->
-        let base = fromMaybe domain $ viaNonEmpty head $ T.splitOn "." domain
-            genericDomains = ["gmail", "googlemail", "yahoo", "outlook", "hotmail", "icloud", "proton", "protonmail", "me"]
-         in if T.toLower base `elem` genericDomains then "My Project" else T.toTitle base
-      _ -> "My Project"
-
-
 onboardingQuickStartPostH :: Projects.ProjectId -> QuickStartForm -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
 onboardingQuickStartPostH pid form = do
   (_, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
@@ -226,7 +222,6 @@ onboardingQuickStartPostH pid form = do
     "repositories" -> pure $ stepUrl pid AutoInstrument
     "url" -> pure $ stepUrl pid MonitorUrl
     "alerts" -> pure $ stepUrl pid Alerts
-    "skip" -> pure $ stepUrl pid Pricing
     other
       | "instrument:" `T.isPrefixOf` other ->
           let target = T.drop 11 other
@@ -242,7 +237,6 @@ onboardingDiscoverUrlsPostH pid form = do
   void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   appCtx <- ask @AuthContext
   let raw = T.strip form.url
-      isAuto = form.auto == Just "1"
   case Discovery.normalizeTargetUrl raw of
     Nothing ->
       addRespHeaders
@@ -251,7 +245,6 @@ onboardingDiscoverUrlsPostH pid form = do
           (Left "Enter a public http:// or https:// URL or domain (for example, acme.com or https://api.acme.com/health).")
           raw
           []
-          isAuto
     Just normalized -> do
       (probes, suggestions) <- Discovery.discoverEndpoints appCtx.config pid appCtx.scrapeManager normalized
       if null suggestions
@@ -263,8 +256,7 @@ onboardingDiscoverUrlsPostH pid form = do
                   (Left $ "Couldn't reach " <> normalized <> " (" <> reason <> "). Check that it's publicly accessible and try again.")
                   normalized
                   []
-                  isAuto
-        else addRespHeaders $ DiscoveredEndpointsHtml pid (Right normalized) normalized suggestions isAuto
+        else addRespHeaders $ DiscoveredEndpointsHtml pid (Right normalized) normalized suggestions
 
 
 onboardingCreateUptimesPostH :: Projects.ProjectId -> CreateUptimesForm -> ATAuthCtx (RespHeaders CreatedUptimesHtml)
@@ -333,30 +325,51 @@ onboardingServiceRootsGetH pid repoFullNameM = do
 
 
 onboardingFinishPostH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done OnboardingRedirect))
-onboardingFinishPostH pid = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+onboardingFinishPostH pid = ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid >>= uncurry completeOnboarding >>= done
+
+
+-- | Onboarding ends on Home. The first time, the project starts on its unpaid plan (upgrades live
+-- in billing settings) with an internal status page and error-rate and p95 monitors that notify
+-- the everyone team; monitors are matched by title, so neither a retry nor a rename duplicates them.
+completeOnboarding :: Projects.Session -> Projects.Project -> ATAuthCtx OnboardingRedirect
+completeOnboarding sess project = do
+  let pid = project.id
   markStepCompleted pid (show Alerts)
-  done $ OnboardingRedirect (stepUrl pid Pricing)
+  when (Projects.isOnboarding project.paymentPlan) do
+    openSource <- (.config.basicAuthEnabled) <$> ask @AuthContext
+    startUnpaidPlan (bool Free OpenSource openSource) sess project
+    now <- Time.currentTime
+    teams <- maybeToList . fmap (.id) <$> ProjectMembers.getEveryoneTeam pid
+    let interval = (Projects.planLimits $ bool "Free" "Open Source" openSource).minCheckIntervalMins
+        monitor title query unit alert warning = (def :: MD.MonitorInput){MD.title = title, MD.query = requestKql <> query, MD.unit = Just unit, MD.alertThreshold = alert, MD.warningThreshold = Just warning, MD.checkIntervalMins = interval, MD.timeWindowMins = interval, MD.teams = teams}
+    forM_
+      [ monitor "Error rate above 5%" " | summarize countif(status_code == \"ERROR\" or coalesce(attributes.http.response.status_code, 0) >= 500) * 100.0 / count()" "%" 5 2
+      , monitor "p95 latency above 2s" " and duration != null | summarize p95(duration) / 1000000" "ms" 2000 1000
+      ]
+      \inp -> whenNothingM_ (Monitors.queryMonitorByTitle pid inp.title) do
+        mid <- Monitors.QueryMonitorId <$> UUID.genUUID
+        -- Written directly: 'Monitors.queryMonitorUpsert' would record the member's MonitorCreated milestone.
+        either (Log.logAttention "Default monitor did not compile" . (inp.title,)) (Hasql.interpExecute_ . Monitors.queryMonitorUpsertSql) $ MD.monitorFromInput pid now mid Nothing inp
+    void $ Uptime.ensureDefaultStatusPage pid project.title []
+  pure $ OnboardingRedirect $ urls.homeGet pid
 
 
-onboardingAlertsPostH :: Projects.ProjectId -> NotifChannelForm -> ATAuthCtx (ActionResult InvalidAlertPhone OnboardingStepPost)
+onboardingAlertsPostH :: Projects.ProjectId -> NotifChannelForm -> ATAuthCtx (ActionResult InvalidAlertPhone OnboardingRedirect)
 onboardingAlertsPostH pid form = act do
   -- ...AtLeastMember: writes @everyone phone/email sent via operator Twilio/mail; keep the demo guest out.
-  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  (sess, project) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let cleanEmails = V.fromList $ ordNub $ filter (not . T.null) $ map T.strip form.emails
       cleanPhone = mfilter (not . T.null) (Just $ T.strip form.phoneNumber)
   case traverse Notify.parsePhoneE164 cleanPhone of
     Nothing -> pure $ Left InvalidAlertPhone
     Just phone -> do
       let numbers = V.fromList (maybeToList phone)
-      Hasql.transaction TxS.ReadCommitted TxS.Write do
-        Hasql.executeTx
-          [HI.sql|UPDATE projects.teams
-                  SET notify_emails = COALESCE(NULLIF(#{cleanEmails}::text[], '{}'), notify_emails),
-                      phone_numbers = COALESCE(NULLIF(#{numbers}::text[], '{}'), phone_numbers)
-                  WHERE project_id = #{pid} AND is_everyone AND deleted_at IS NULL|]
-        Hasql.executeTx (Projects.completeOnboardingStepSql pid (show Alerts))
-      pure $ Right $ OnboardingStepPost pid Pricing
+      Hasql.interpExecute_
+        [HI.sql|UPDATE projects.teams
+                SET notify_emails = COALESCE(NULLIF(#{cleanEmails}::text[], '{}'), notify_emails),
+                    phone_numbers = COALESCE(NULLIF(#{numbers}::text[], '{}'), phone_numbers)
+                WHERE project_id = #{pid} AND is_everyone AND deleted_at IS NULL|]
+      Right <$> completeOnboarding sess project
 
 
 -- Forms & Outcomes ---------------------------------------------------------------------
@@ -378,10 +391,7 @@ data QuickStartForm = QuickStartForm
   deriving anyclass (FromForm)
 
 
-data DiscoverUrlForm = DiscoverUrlForm
-  { url :: Text
-  , auto :: Maybe Text
-  }
+newtype DiscoverUrlForm = DiscoverUrlForm {url :: Text}
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
@@ -422,7 +432,6 @@ data DiscoveredEndpointsHtml = DiscoveredEndpointsHtml
   , discResult :: Either Text Text
   , discUrl :: Text
   , discSuggestions :: [OI.SuggestedUrl]
-  , discAuto :: Bool
   }
   deriving stock (Show)
 
@@ -461,7 +470,7 @@ instance ToHtml InstrumentStatusHtml where
       OI.UnpaidDailyLimit -> callout_ BrandBadge (Just "Daily setup limit reached") $ upgrade "Free projects can start 3 setup runs a day. Try again tomorrow, or upgrade."
     renderAgentProgress_ pid runM
     where
-      upgrade msg = toHtml @Text msg >> " " >> a_ [href_ $ stepUrl pid Pricing, class_ "text-textBrand hover:underline"] "See plans"
+      upgrade msg = toHtml @Text msg >> " " >> a_ [href_ $ urls.manageBillingGet pid, class_ "text-textBrand hover:underline"] "See plans"
   toHtmlRaw = toHtml
 
 
@@ -809,10 +818,10 @@ onboardingStepWrapperOf_ total step title prevUrl content =
     $ div_ [class_ "flex-col gap-4 flex w-full"] (stepIndicatorOf total step title prevUrl >> content)
 
 
--- | Step 1 of 4: Project settings + optional 10-second AI Uptime Discovery
+-- | Step 1 of 3: Project settings + optional uptime discovery, run only when asked
 step1ProjectUptimePage :: Projects.ProjectId -> Text -> Text -> Int -> Maybe Text -> Html ()
 step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount suggestedUrlM =
-  onboardingStepWrapperOf_ 4 1 "Set up your project" "" do
+  onboardingStepWrapperOf_ 3 1 "Set up your project" "" do
     div_ [class_ "flex flex-col gap-8 mt-4"] do
       form_
         [ id_ "step1-project-form"
@@ -855,24 +864,12 @@ step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount suggestedUrlM =
           ]
           do
             label_ [Lucid.for_ "monitor-url", class_ "sr-only"] "URL or domain to monitor"
-            monitorUrlInput_ False (fromMaybe "" suggestedUrlM)
+            input_ [type_ "text", term "inputmode" "url", id_ "monitor-url", name_ "url", value_ (fromMaybe "" suggestedUrlM), required_ "required", placeholder_ "https://api.acme.com or acme.com", class_ "input input-sm h-10 w-full min-w-0 flex-1 bg-bgBase border-strokeWeak text-sm"]
             button_ [type_ "submit", class_ "btn btn-sm h-10 shrink-0 rounded-lg border border-strokeWeak bg-bgBase text-sm font-medium text-textStrong hover:bg-bgRaised gap-2 cursor-pointer active:scale-[0.96] transition-transform"] do
               span_ [id_ "url-discover-spinner", class_ "htmx-indicator"] $ faSprite_ "spinner" "regular" "size-3.5 animate-spin"
               span_ "Discover endpoints"
 
-        div_
-          ( [id_ "url-discovery-results", class_ "space-y-3"]
-              <> case (uptimeCount, suggestedUrlM) of
-                (0, Just u) ->
-                  [ hxPost_ $ urls.projects.onboardingDiscoverUrlsPost pid
-                  , hxVals_ $ decodeUtf8 $ AE.encode $ AE.object ["url" AE..= u, "auto" AE..= ("1" :: Text)]
-                  , hxTrigger_ "load"
-                  , hxSwap_ "innerHTML"
-                  , hxIndicator_ "#url-discover-spinner"
-                  ]
-                _ -> []
-          )
-          pass
+        div_ [id_ "url-discovery-results", class_ "space-y-3"] pass
 
       div_ [class_ "flex flex-wrap items-center gap-3"] do
         button_
@@ -887,50 +884,18 @@ step1ProjectUptimePage pid suggestedName selectedLoc uptimeCount suggestedUrlM =
             span_ "Proceed"
             span_ [id_ "step1-proceed-spin", class_ "htmx-indicator"] $ faSprite_ "spinner" "regular" "size-3.5 animate-spin"
             faSprite_ "arrow-right" "regular" "size-3.5"
-        button_
-          [ type_ "submit"
-          , term "form" "step1-project-form"
-          , name_ "next"
-          , value_ "skip"
-          , class_ "px-3 py-2.5 inline-flex items-center underline text-textBrand text-base cursor-pointer disabled:opacity-60"
-          ]
-          "Save and go to plans"
-
-
-monitorUrlInput_ :: Bool -> Text -> Html ()
-monitorUrlInput_ isOob val =
-  input_
-    $ [ type_ "text"
-      , term "inputmode" "url"
-      , id_ "monitor-url"
-      , name_ "url"
-      , value_ val
-      , required_ "required"
-      , placeholder_ "https://api.acme.com or acme.com"
-      , class_ "input input-sm h-10 w-full min-w-0 flex-1 bg-bgBase border-strokeWeak text-sm"
-      ]
-    <> [hxSwapOob_ "outerHTML" | isOob]
 
 
 renderDiscoveredEndpoints :: DiscoveredEndpointsHtml -> Html ()
 renderDiscoveredEndpoints DiscoveredEndpointsHtml{..} = case discResult of
-  Left _
-    | discAuto ->
-        -- Silent fallback on auto-detect: clear input so user can type any URL without a scary error banner
-        monitorUrlInput_ True ""
   Left errMsg ->
     div_ [role_ "alert", class_ "rounded-xl border border-strokeError-weak bg-fillError-weak px-4 py-3 flex items-start gap-3 text-sm"] do
       faSprite_ "circle-exclamation" "solid" "mt-0.5 size-4 shrink-0 text-textError"
       p_ [class_ "text-textError"] $ toHtml errMsg
-  Right _ -> do
-    -- When auto-detected, update #monitor-url to the top valid endpoint (e.g. app.x.com or api.x.com)
-    when discAuto
-      $ whenJust (find (.recommended) discSuggestions <|> listToMaybe discSuggestions) \best ->
-        monitorUrlInput_ True best.url
+  Right _ ->
     div_ [class_ "rounded-xl bg-bgRaised ring-1 ring-strokeWeak/70 p-4 space-y-3", role_ "status", Aria.live_ "polite"] do
       div_ [class_ "flex items-center justify-between gap-2"] do
-        span_ [class_ "text-sm font-medium text-textStrong"]
-          $ if discAuto then "Detected live endpoints" else "Recommended endpoints"
+        span_ [class_ "text-sm font-medium text-textStrong"] "Recommended endpoints"
         tonePill_ SuccessBadge $ show (length discSuggestions) <> " reachable"
       renderQuickUptimeForm_ discPid discSuggestions
 
@@ -989,7 +954,7 @@ renderCreatedUptimes CreatedUptimesHtml{..} = do
       Nothing -> p_ [class_ "text-sm text-textWeak"] "Your checks are saved. You can create a status page after setup."
 
 
--- | Step 2 of 4: Connect code and send data
+-- | Step 2 of 3: Connect code and send data
 -- AI Agent Prompt, GitHub Auto-PR, Manual SDK & Infra docs, and CLI Quick Test live seamlessly
 -- in the same split-screen layout with pure-CSS Tier-1 switching.
 step2InstrumentPage
@@ -1023,7 +988,7 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
               | null repos = "Connect your application"
               | otherwise = "Start sending data"
         if inOnboarding
-          then stepIndicatorOf 4 2 title (stepUrl pid QuickStart)
+          then stepIndicatorOf 3 2 title (stepUrl pid QuickStart)
           else h1_ [class_ "text-textStrong text-xl md:text-4xl"] $ toHtml @Text title
         when (repositoryCount > 0) $ div_ [class_ "flex flex-wrap items-center gap-2 text-sm"] do
           faSprite_ "circle-check" "solid" "size-4 text-textSuccess"
@@ -1089,8 +1054,9 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
                         span_ [class_ "truncate text-textStrong"] $ toHtml l.label
 
         div_ [class_ "border-t border-strokeWeak pt-2 divide-y divide-strokeWeak"] do
-          tool_ "link" "MCP and integrations" do
-            p_ "Add this server to your coding assistant and sign in to Monoscope."
+          section_ [class_ "space-y-3 py-3 text-sm text-textWeak", Aria.labelledby_ "mcp-heading"] do
+            h2_ [id_ "mcp-heading", class_ "flex items-center gap-3 font-medium text-textStrong"] $ faSprite_ "link" "regular" "size-4 text-iconNeutral" >> "Connect your coding agent with MCP"
+            p_ "Add this server to Claude Code, Cursor or Codex and sign in to Monoscope. Your agent can then query traces, logs and issues while it works."
             copyField_ "mcp-server-url" (host <> mcpPath)
             a_ [href_ $ urls.projects.integrationGet pid, target_ "_blank", rel_ "noopener", class_ "inline-block text-textBrand hover:underline"] "Open all integrations"
           tool_ "key" "API key and test event" do
@@ -1104,7 +1070,7 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
             div_ [class_ "hidden group-has-[#app-activity]/pg:block"] continueButton
           else do
             continueButton
-            when inOnboarding $ a_ [href_ $ stepUrl pid Pricing, class_ "text-sm text-textBrand underline"] "Skip alerts"
+            when inOnboarding $ button_ [type_ "button", hxPost_ $ urls.projects.onboardingFinishPost pid, hxSwap_ "none", term "hx-disabled-elt" "this", class_ "text-sm text-textBrand underline cursor-pointer"] "Skip alerts"
 
     -- Right half: Monoscope native bg-bgBase full-height panel
     div_ [class_ "w-full md:w-1/2 md:h-full overflow-hidden md:border-l border-weak", id_ "docs-panel"] do
@@ -1353,10 +1319,10 @@ setupNotice_ homePid (OI.PendingSetup repo status prUrl) = div_ [class_ "rounded
     Nothing -> a_ [href_ $ stepUrl pid AutoInstrument, class_ "text-textBrand hover:underline"] "View setup progress"
 
 
--- | Step 3 of 4: Alerts & Continue to Plan Picker (native style + better-layout fixes)
+-- | Step 3 of 3: Alerts, then Home
 step3AlertsPage :: Projects.ProjectId -> Maybe OI.PendingSetup -> Text -> V.Vector Text -> Bool -> Text -> Text -> Bool -> Bool -> Html ()
 step3AlertsPage pid pendingSetup phone notifyEmails enableFreetier slackUrl discordUrl hasSlack hasDiscord =
-  onboardingStepWrapperOf_ 4 3 "How should we notify you about issues?" (stepUrl pid AutoInstrument) do
+  onboardingStepWrapperOf_ 3 3 "How should we notify you about issues?" (stepUrl pid AutoInstrument) do
     div_ [class_ "flex flex-col w-full gap-8 mt-4"] do
       forM_ pendingSetup $ setupNotice_ Nothing
       -- Group 1: Real-time chat channels (12px intra-group gap, aligned px-4 py-3 edges)
@@ -1684,7 +1650,8 @@ pricingPage :: Projects.ProjectId -> Text -> Text -> Text -> Bool -> Bool -> Boo
 pricingPage pid lemon critical paymentPlan freeTierEnabled basicAuthEnabled trialEligible =
   div_ [class_ "w-full max-w-[1100px] mx-auto mt-[70px] mb-10 px-4 md:px-0"] $ do
     div_ [class_ "flex-col gap-4 flex w-full"] $ do
-      div_ [class_ "w-full md:w-1/2"] $ stepIndicatorOf 4 4 "Please pick a plan" $ stepUrl pid Alerts
+      a_ [href_ "/", class_ "absolute top-4 left-4 md:top-10 md:left-10 py-2 pr-2 rounded-xs"] $ brandLogo_ "h-7"
+      h1_ [class_ "text-textStrong text-xl md:text-4xl"] "Choose a plan"
       paymentPlanPicker pid lemon critical paymentPlan freeTierEnabled basicAuthEnabled trialEligible True Projects.NoBillingProvider
       div_ [class_ "flex flex-col gap-2 w-full pb-20"] do
         span_ [class_ "text-textStrong text-2xl mt-20"] "FAQ"

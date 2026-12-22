@@ -5,6 +5,7 @@
 module Pkg.OnboardingDiscovery (
   ProbeResult (..),
   inferWorkDomain,
+  suggestProjectName,
   normalizeTargetUrl,
   candidateUrls,
   probeCandidateUrls,
@@ -58,6 +59,14 @@ data ProbeResult = ProbeResult
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | A new project's name: the company in a work email, else a generic one.
+--
+-- >>> map suggestProjectName ["jane@acme.io", "dev@app.acme.com", "tony@gmail.com"]
+-- ["Acme","App","My Project"]
+suggestProjectName :: Text -> Text
+suggestProjectName = maybe "My Project" (T.toTitle . T.takeWhile (/= '.')) . inferWorkDomain
 
 
 -- | Extract a work/company domain from a user's email address, ignoring consumer providers.

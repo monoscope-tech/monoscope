@@ -90,7 +90,7 @@ spec = around withTestResources $ describe "Onboarding" do
     Right guest <-
       runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider
         $ Auth.sessionByID Nothing "requestID" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
-    let form = Onboarding.DiscoverUrlForm "http://127.0.0.1.nip.io:9999/" Nothing
+    let form = Onboarding.DiscoverUrlForm "http://127.0.0.1.nip.io:9999/"
         asGuest = tr{trSessAndHeader = guest}
     httpStatus asGuest (void $ Onboarding.onboardingDiscoverUrlsPostH Projects.demoProjectId form) `shouldReturn` 403
 

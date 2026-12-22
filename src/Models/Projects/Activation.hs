@@ -31,6 +31,8 @@ data ActivationMilestone
   | DashboardCreated
   | MonitorCreated
   | NotificationTestSent
+  | SetupReached
+  | McpConnected
   deriving stock (Bounded, Enum, Eq, Show)
   deriving (HI.EncodeValue) via WrappedEnumSC 'Nothing "" ActivationMilestone
 

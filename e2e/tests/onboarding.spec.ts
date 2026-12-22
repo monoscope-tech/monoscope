@@ -35,16 +35,16 @@ test.describe("Onboarding flow", () => {
     await expect(article.getByRole("heading", { level: 1 })).toContainText(/Fastify/i);
   });
 
-  test("4-step onboarding sequence flows smoothly from project & uptime through instrumentation and alerts to plan picker", async ({ page, baseURL }) => {
+  test("3-step onboarding flows from project settings through instrumentation and alerts to Home without picking a plan", async ({ page, baseURL }) => {
     await asDemoAdmin(page, baseURL!);
     await page.goto(ONBOARDING_URL);
-    await expect(page.getByText("Step 1 of 4")).toBeVisible();
+    await expect(page.getByText("Step 1 of 3")).toBeVisible();
     await expect(page.getByText("Set up your project")).toBeVisible();
     await page.locator("#projectName").fill("TestCorp");
     await page.locator('input[name="location"][value="eu"]').check({ force: true });
     await page.getByRole("button", { name: /Proceed/i }).click();
 
-    await expect(page.getByText("Step 2 of 4")).toBeVisible();
+    await expect(page.getByText("Step 2 of 3")).toBeVisible();
     await expect(page.getByText("Connect your application")).toBeVisible();
     await expect(page.locator("#panel-github")).toBeVisible();
     await expect(page.getByRole("heading", { name: "What happens next" })).toBeVisible();
@@ -53,9 +53,10 @@ test.describe("Onboarding flow", () => {
     await otherHost.click();
     await expect(page.locator("#repository-token-content")).toBeVisible();
     await expect(page).toHaveURL(setupUrl);
-    await expect(page.getByText("Step 2 of 4")).toBeVisible();
+    await expect(page.getByText("Step 2 of 3")).toBeVisible();
     await otherHost.click();
-    await page.getByText("MCP and integrations").click();
+    await expect(page.locator("#mcp-server-url")).toBeVisible();
+    await expect(page.locator("#mcp-server-url")).toContainText("/mcp");
     await expect(page.getByRole("link", { name: "Open all integrations" })).toHaveAttribute("href", /settings\/integrations/);
     await expect(page.locator("#api-key-display")).toBeHidden();
     await page.getByText("API key and test event").click();
@@ -76,12 +77,12 @@ test.describe("Onboarding flow", () => {
     await expect(page.locator("#panel-github")).toBeVisible();
 
     await page.getByRole("link", { name: "Continue to alerts" }).click();
-    await expect(page.getByText("Step 3 of 4")).toBeVisible();
+    await expect(page.getByText("Step 3 of 3")).toBeVisible();
     await expect(page.getByText("How should we notify you about issues?")).toBeVisible();
 
     await page.getByRole("button", { name: /Proceed/i }).click();
-    await expect(page.getByText("Step 4 of 4")).toBeVisible();
-    await expect(page.locator("#freePricing")).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/p/${DEMO_PROJECT}/$`));
+    await expect(page.locator("#home-ask-form")).toBeVisible();
   });
 
   test("the first SDK guide loads on selection and cannot replace a later framework", async ({ page, baseURL }) => {
@@ -154,7 +155,7 @@ test.describe("Onboarding flow", () => {
 
   test("shows every plan and starts paid checkout", async ({ page }) => {
     await page.goto(`${ONBOARDING_URL}?step=Pricing`);
-    await expect(page.getByText("Step 4 of 4")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Choose a plan" })).toBeVisible();
     await expect(page.locator("#freePricing")).toBeVisible();
     await expect(page.locator("#GraduatedPricing")).toBeVisible();
     await expect(page.locator("#SystemsPricing")).toBeVisible();

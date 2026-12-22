@@ -26,6 +26,8 @@ module Pages.Projects (
   createProjectPostH,
   CreateProjectFormError (..),
   pricingUpdateH,
+  startUnpaidPlan,
+  UnpaidPlan (..),
   PricingUpdateForm (..),
   projectSettingsGetH,
   projectOnboardingH,
@@ -98,7 +100,7 @@ import Models.Apis.Integrations qualified as Integrations
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamMemberVM (..), TeamVM (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (OnboardingStep (Integration, Pricing))
+import Models.Projects.Projects (OnboardingStep (Integration, Pricing, QuickStart))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsContentTarget, stepUrl)
@@ -112,6 +114,7 @@ import Pkg.Components.Table qualified as Table
 import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
+import Pkg.OnboardingDiscovery qualified as Discovery
 import Relude hiding (ask, asks)
 import Servant (addHeader)
 import Servant.API (Header)
@@ -1426,13 +1429,15 @@ projectOnboardingH = do
     Just p -> pure p.id
     Nothing -> do
       pid <- UUIDId <$> UUID.genUUID
-      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = "Onboarding Project", description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
+      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = Discovery.suggestProjectName (CI.original sess.user.email), description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
       projectKeyUUID <- UUID.genUUID
       encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
       pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeIngest encryptedKeyB64
       _ <- ProjectApiKeys.insertProjectApiKey pApiKey
       _ <- ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers pid sess.user.id ProjectMembers.PAdmin]
       Projects.logAuditS pid Projects.AEProjectCreated sess Nothing
+      -- Name and region start inferred, so setup opens on connecting code; both stay editable a step back.
+      void $ Projects.completeOnboardingStep pid (show QuickStart)
       pure pid
   pure $ addHeader (Links.urls.projects.onboading pid Nothing) $ PageCtx bwconf ""
 
@@ -1594,24 +1599,8 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
       apiKey = envCfg.lemonSqueezyApiKey
-      updatePricing name sid fid oid = do
-        n <- Projects.updateProjectPricing pid (Projects.PlanName name) (Projects.SubId sid) (Projects.SubItemId fid) (Projects.OrderId oid)
-        n <$ Projects.completeOnboardingStep pid (show Pricing)
-      handleOnboarding = when (Projects.isOnboarding project.paymentPlan) do
-        let fullName = sess.user.firstName <> " " <> sess.user.lastName
-            foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
-        BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.AnnounceNewProject sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
-
-  let auditPlan name =
-        Projects.logAuditS pid Projects.AEPlanChanged sess
-          $ Just
-          $ AE.object ["plan" AE..= name]
   written <- case plan of
-    Just "Open Source" | envCfg.basicAuthEnabled -> do
-      _ <- updatePricing "Open Source" "" "" ""
-      auditPlan ("Open Source" :: Text)
-      handleOnboarding
-      Right () <$ ProjectMembers.activateAllMembers pid
+    Just "Open Source" | envCfg.basicAuthEnabled -> Right () <$ startUnpaidPlan OpenSource sess project
     _ -> case orderIdM of
       -- The order id comes from the form: it must be a number (it is spliced into the provider
       -- URL), its subscription must still be live (a cancelled, expired or refunded order kept its
@@ -1626,9 +1615,7 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
                 firstSubId = show target.attributes.firstSubscriptionItem.id
                 productName = target.attributes.productName
                 attach = do
-                  _ <- updatePricing productName subId firstSubId orderId
-                  auditPlan productName
-                  handleOnboarding
+                  setPlan sess project productName subId firstSubId orderId
                   void $ ProjectMembers.activateAllMembers pid
                   Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
             if target.attributes.status `notElem` [LSActive, LSOnTrial, LSPastDue]
@@ -1639,20 +1626,44 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
                   Projects.BoundHere -> attach
                   Projects.Unclaimed -> if target.attributes.userEmail == Just sess.user.email then attach else pure $ Left SubscriptionNotBound
           _ -> pure $ Left SubscriptionLookupFailed
-      Nothing -> do
-        -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
-        whenJustM (Projects.projectById pid) (Settings.cancelProjectSubscription envCfg)
-        _ <- updatePricing "Free" "" "" ""
-        auditPlan ("Free" :: Text)
-        handleOnboarding
-        void $ ProjectMembers.deactivateNonOwnerMembers pid
-        unless (Projects.isOnboarding project.paymentPlan || Projects.isFreeTier project.paymentPlan)
-          $ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
-        pure $ Right ()
+      Nothing -> Right () <$ startUnpaidPlan Free sess project
   forM written \() ->
     if Projects.isOnboarding project.paymentPlan || isOnboarding == Just True
       then pure $ PricingOnboarded pid
       else PricingSaved <$ addTriggerEvent "closeModal" ""
+
+
+-- | The plans a project has without paying: Open Source (self-hosted only) keeps every member;
+-- Free cancels any subscription and keeps only the owner.
+data UnpaidPlan = OpenSource | Free
+
+
+startUnpaidPlan :: UnpaidPlan -> Projects.Session -> Projects.Project -> ATAuthCtx ()
+startUnpaidPlan plan sess project = do
+  envCfg <- (.config) <$> ask @AuthContext
+  case plan of
+    OpenSource -> setPlan sess project "Open Source" "" "" "" >> void (ProjectMembers.activateAllMembers project.id)
+    Free -> do
+      -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
+      whenJustM (Projects.projectById project.id) (Settings.cancelProjectSubscription envCfg)
+      setPlan sess project "Free" "" "" ""
+      void $ ProjectMembers.deactivateNonOwnerMembers project.id
+      unless (Projects.isOnboarding project.paymentPlan || Projects.isFreeTier project.paymentPlan)
+        $ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+
+
+-- | Record the plan change; a project leaving onboarding is announced and synced.
+setPlan :: Projects.Session -> Projects.Project -> Text -> Text -> Text -> Text -> ATAuthCtx ()
+setPlan sess project name sid fid oid = do
+  let pid = project.id
+  appCtx <- ask @AuthContext
+  void $ Projects.updateProjectPricing pid (Projects.PlanName name) (Projects.SubId sid) (Projects.SubItemId fid) (Projects.OrderId oid)
+  void $ Projects.completeOnboardingStep pid (show Pricing)
+  Projects.logAuditS pid Projects.AEPlanChanged sess $ Just $ AE.object ["plan" AE..= name]
+  when (Projects.isOnboarding project.paymentPlan) do
+    let fullName = sess.user.firstName <> " " <> sess.user.lastName
+        foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
+    BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.AnnounceNewProject sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
 
 
 processProjectPostForm :: Bool -> Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)

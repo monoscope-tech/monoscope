@@ -48,6 +48,7 @@ import Effectful.Reader.Static (asks)
 import Effectful.Time (currentTime)
 import Hasql.Interpolate qualified as HI
 import Lucid
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
@@ -467,11 +468,12 @@ tokenH req = do
     _ -> throwError $ refuse UnsupportedGrantType
   access <- newToken oauthTokenPrefix
   refresh <- newToken "msr_"
+  -- A relay grant has no project.
   rotated <-
-    EHasql.interpOne @UUID.UUID
+    EHasql.interpOne @(Maybe Projects.ProjectId)
       [HI.sql| UPDATE users.oauth_grants SET code_hash = NULL, access_hash = #{tokenDigest access}, access_expires_at = now() + make_interval(secs => #{accessTtlSeconds}::int), refresh_hash = #{tokenDigest refresh}
-               WHERE client_id = #{cid} AND ^{redeemable} RETURNING id |]
-  when (isNothing rotated) $ throwError $ refuse InvalidGrant
+               WHERE client_id = #{cid} AND ^{redeemable} RETURNING project_id |]
+  maybe (throwError $ refuse InvalidGrant) (traverse_ (`Activation.recordActivationMilestone` Activation.McpConnected)) rotated
   pure $ addHeader "no-store" TokenResponse{accessToken = access, tokenType = "Bearer", expiresIn = accessTtlSeconds, refreshToken = refresh, scope = mcpScope}
 
 

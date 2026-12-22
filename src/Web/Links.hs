@@ -645,7 +645,7 @@ data ProjectsRoutes' mode = ProjectsRoutes'
   , onboardingInstrumentStatusGet :: mode :- "p" :> ProjectId :> "onboarding" :> "auto-instrument" :> "status" :> QueryParam "runId" (UUIDId "onboarding_instrument_run") :> Get '[HTML] (RespHeaders (Opaque "Onboarding.InstrumentStatusHtml"))
   , onboardingServiceRootsGet :: mode :- "p" :> ProjectId :> "onboarding" :> "auto-instrument" :> "services" :> QueryParam "repoFullName" Text :> Get '[HTML] (RespHeaders (Opaque "Onboarding.ServiceRootsHtml"))
   , onboardingFinishPost :: mode :- "p" :> ProjectId :> "onboarding" :> "finish" :> Unrefusable 'POST (Opaque "Onboarding.OnboardingRedirect")
-  , onboardingAlertsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "alerts" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Action 'POST (Opaque "Onboarding.InvalidAlertPhone") (Opaque "Onboarding.OnboardingStepPost")
+  , onboardingAlertsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "alerts" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Action 'POST (Opaque "Onboarding.InvalidAlertPhone") (Opaque "Onboarding.OnboardingRedirect")
   , onboardingInfoPost :: mode :- "p" :> ProjectId :> "onboarding" :> "info" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingInfoForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingConfPost :: mode :- "p" :> ProjectId :> "onboarding" :> "survey" :> ReqBody '[FormUrlEncoded] (Opaque "Onboarding.OnboardingConfForm") :> Unrefusable 'POST (Opaque "Onboarding.OnboardingStepPost")
   , onboardingPhoneEmailsPost :: mode :- "p" :> ProjectId :> "onboarding" :> "phone-emails" :> ReqBody '[JSON] (Opaque "Onboarding.NotifChannelForm") :> Post '[HTML] (RespHeaders (Opaque "Onboarding.OnboardingPhoneEmailsPost"))
