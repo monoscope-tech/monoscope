@@ -1299,7 +1299,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                         Metrics.recordMs Metrics.checkRestoreHist (fromIntegral ms) [("side", OA.toAttribute $ T.toLower $ show @Text receipt.side)]
                   )
                   Agent.ProofHooks
-                    { advise = \advice -> raise do
+                    { files = initial.files
+                    , advise = \advice -> raise do
                         requireActive lease execution
                         hints <- proofAdvice cfg advice
                         case advice of
