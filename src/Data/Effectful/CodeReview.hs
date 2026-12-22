@@ -75,7 +75,11 @@ proofArgs hooks raw = case raw of
       script <- maybeToRight "This regression is no longer available for this review." saved
       args <- parse $ AE.Object $ KM.insert "command" (AE.String script.command) fields
       pure (args{testPath = script.testPath} :: ProofArgs, Just script)
-  _ -> pure $ (,Nothing) <$> parse raw
+  _ -> pure do
+    args <- parse raw
+    when (isNothing args.testPath) $ for_ (Checkout.selectedTest args.shellCommand hooks.files) \path ->
+      Left $ "The selected test appears in the PR. Retry with testPath set to " <> decodeUtf8 (AE.encode path) <> " and rebuild in setup so both revisions run the same test."
+    pure (args, Nothing)
   where
     parse = first (const "Tool arguments do not match the host contract") . AET.parseEither (AE.parseJSON @ProofArgs)
 

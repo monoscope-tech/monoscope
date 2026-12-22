@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, authHint, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
+module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, authHint, selectedTest, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
 
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
@@ -14,6 +14,7 @@ import Data.Text qualified as T
 import Deriving.Aeson qualified as DAE
 import GHC.Clock (getMonotonicTimeNSec)
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..))
+import Pkg.Git qualified as Git
 import Pkg.GitCommand qualified as HostGit
 import Relude
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesPathExist, removePathForcibly)
@@ -194,19 +195,49 @@ invalid :: IO a
 invalid = throwIO $ userError "Invalid repository checkout"
 
 
+testFile :: Text -> Bool
+testFile path =
+  let (parent, name) = T.breakOnEnd "/" path
+   in T.all (>= ' ') path
+        && ( any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
+               || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
+               || any (`T.isInfixOf` name) [".spec.", ".test."]
+               || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
+           )
+
+
+-- Only suggest a unique new test name. The agent still has to request the pinned file explicitly.
+-- >>> let file path = Git.PullRequestFile path "modified" (Just "+def test_saves_peer():")
+-- >>> map (selectedTest "pytest -k test_saves_peer") [[file "test_peer.py"], [file "app.py"], [file "test_peer.py", file "test_other.py"]]
+-- [Just "test_peer.py",Nothing,Nothing]
+-- >>> map (flip selectedTest [Git.PullRequestFile "peer.test.ts" "modified" (Just "+test('saves peer on deadline', fn)")]) ["jest -t 'saves peer on deadline'", "jest -t 'saves peer'"]
+-- [Just "peer.test.ts",Nothing]
+-- >>> selectedTest "go test -run TestSavePeer" [Git.PullRequestFile "peer_test.go" "modified" (Just "-func TestSavePeer(t *testing.T) {\n+func TestSavePeer(t *testing.T) {")]
+-- Nothing
+selectedTest :: Text -> [Git.PullRequestFile] -> Maybe Text
+selectedTest command files = do
+  [rest] <- pure [suffix | flag <- [" --match ", " -k ", " -run ", " --grep ", " --testNamePattern ", " -t "], suffix <- drop 1 $ T.splitOn flag command]
+  name <- case T.uncons rest of
+    Just (quote, suffix) | quote == '\'' || quote == '"' -> guarded (not . T.null . snd) (T.break (== quote) suffix) <&> fst
+    _ -> listToMaybe (words rest) >>= guarded (T.all (\c -> isAlphaNum c || c == '_'))
+  guard $ not $ T.null name
+  let declarations = ["def " <> name <> "(", "func " <> name <> "("] <> [prefix <> q <> name <> q | prefix <- ["it ", "itT ", "it(", "test("], q <- ["'", "\""]]
+      matches line = any (`T.isPrefixOf` T.stripStart (T.drop 1 line)) declarations
+      added patch = case filter matches (lines patch) of
+        [line] -> "+" `T.isPrefixOf` line
+        _ -> False
+  [path] <- pure [file.filename | file <- files, testFile file.filename, any added file.patch]
+  pure path
+
+
 -- Only the pinned Git objects supply the test, never a file from the agent's writable checkout.
 proofTestPatch :: Prepared -> Maybe Text -> Text -> IO (Either Text (Text, Maybe Text))
 proofTestPatch checkout expected path =
   first (const "Choose one changed test file from the PR, up to 256 KiB. A saved regression needs its original test file.") <$> tryAny do
-    let (parent, name) = T.breakOnEnd "/" path
-        test =
-          any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
-            || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
-            || any (`T.isInfixOf` name) [".spec.", ".test."]
-            || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
-        -- A fresh proof injects only the PR's changes. Replaying a saved test pins its original blob.
-        diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> ["--merge-base" | isNothing expected] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
-    unless (test && T.all (>= ' ') path) invalid
+    let
+      -- A fresh proof injects only the PR's changes. Replaying a saved test pins its original blob.
+      diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> ["--merge-base" | isNothing expected] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
+    unless (testFile path) invalid
     blob <- maybe invalid pure . lookup path =<< treeBlobs checkout.directory checkout.head [path]
     unless (all (== blob) expected) invalid
     raw <- diff ["--raw", "-z"]

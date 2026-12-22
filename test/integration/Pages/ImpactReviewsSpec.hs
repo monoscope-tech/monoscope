@@ -230,7 +230,7 @@ pullRequestAt base headRevision changed = AE.object ["head" AE..= AE.object ["sh
 
 
 noProofs :: Applicative m => Agent.ProofHooks m
-noProofs = Agent.ProofHooks{advise = const $ pure [], browserSetup = Nothing, loadRegression = const $ pure Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const pass, environment = []}
+noProofs = Agent.ProofHooks{files = [], advise = const $ pure [], browserSetup = Nothing, loadRegression = const $ pure Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const pass, environment = []}
 
 
 -- | The fall-through of every test interpreter: operations a spec does not expect are refused.
@@ -1302,7 +1302,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{advise = const $ pure [], browserSetup, loadRegression = replayScript, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \saved _ sides -> liftIO $ writeIORef savedScript (Just saved) >> modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
+                  Agent.ProofHooks{files = [Git.PullRequestFile "tests/retry.sh" "added" (Just "+itT \"keeps the original retry token\" do")], advise = const $ pure [], browserSetup, loadRegression = replayScript, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \saved _ sides -> liftIO $ writeIORef savedScript (Just saved) >> modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1425,6 +1425,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
       map (isJust . (.prebootMs)) timings `shouldBe` [True, True, False, False]
       map (.wakeMs) (drop 2 timings) `shouldBe` [Nothing, Nothing]
       isRight retried `shouldBe` True
+      -- Draft #24 selected a new example absent on base, even after rebuilding.
+      (_, skipped, _, _, _, selector) <- run 21 $ recording "run \"$bin --match 'keeps the original retry token'\""
+      toolReply "tool-0" selector >>= (`shouldSatisfy` T.isInfixOf "tests/retry.sh")
+      skipped `shouldSatisfy` null
       needsSetup 15 browser
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
       -- Talstack mirror #23 ran the old binary on base, which silently omitted the injected test.
