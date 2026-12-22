@@ -2745,16 +2745,26 @@ withOwner supplied action = do
   withAsync (catchAny (forever $ threadDelay 250000 >> present) $ throwTo thread) $ const action
 
 
--- A query error caused by the absent local S3 fixture can include the expected failure literal.
+-- | Build and fixture diagnostics can quote the expected failure literal before a test runs.
 --
 -- >>> let connection = "S3 error: error sending request for url (http://" :: ByteString
 -- >>> map (isJust . localStoreError . (connection <>)) ["127.0.0.1:9000/logs)", "localhost:4010/x)", "store.example:9000/x)", "elsewhere)\nhttp://localhost:9000/x"]
 -- [True,True,False,False]
+-- >>> localStoreError ("ld.lld: error: failed to write output: No space left on device\n" <> BS.replicate 6000 32)
+-- Just "The build disk ran out of space. Reuse prepared dependencies and build only the affected test target before retrying."
+-- >>> map (isJust . localStoreError) ["retry token was lost: No space left on device", "ld.lld: error: x\nNo space left on device"]
+-- [False,False]
 localStoreError :: ByteString -> Maybe Text
-localStoreError output =
-  "Local object storage was unreachable. Start MinIO with proof-service and point the test client at its URL before retrying." <$ guard ("S3 error" `BS.isInfixOf` output && any failed (BS.split 10 output))
+localStoreError output
+  | reported "No space left on device" compiler =
+      Just "The build disk ran out of space. Reuse prepared dependencies and build only the affected test target before retrying."
+  | reported "S3 error" loopback =
+      Just "Local object storage was unreachable. Start MinIO with proof-service and point the test client at its URL before retrying."
+  | otherwise = Nothing
   where
-    failed line = all (`BS.isInfixOf` line) ["S3 error", "error sending request"] && any (`BS.isInfixOf` line) ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+    reported message matches = any (\line -> message `BS.isInfixOf` line && matches line) (B8.lines output)
+    compiler line = any (`BS.isInfixOf` line) ["rustc-LLVM ERROR:", "error: failed to write", "final link failed:", "ld.lld: error:"]
+    loopback line = "error sending request" `BS.isInfixOf` line && any (`BS.isInfixOf` line) ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
 
 
 -- | Whether a check's log shows its build failing, for each stack the guest builds: a failure

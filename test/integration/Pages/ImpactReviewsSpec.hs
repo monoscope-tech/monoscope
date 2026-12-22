@@ -1993,6 +1993,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     statuses rows `shouldReturn` ["failed", "passed"]
     (_, unavailable, _) <- run 30 "echo 'retry token was lost: S3 error: error sending request for url (http://127.0.0.1:9000/fixture)'; exit 1" testPatch
     statuses unavailable `shouldReturn` ["blocked", "blocked"]
+    -- The compiler's disk error was buried outside the final 4 KiB of a real check.
+    (_, full, _) <- run 31 "if grep -q dropped runtime.sh; then echo 'rustc-LLVM ERROR: IO failure on output stream: No space left on device'; printf '%6000s\\n' ''; fi; echo 'retry token was lost: No space left on device'; exit 1" testPatch
+    statuses full `shouldReturn` ["blocked", "failed"]
+    for_ (take 1 full) $ parse (field "reason") >=> (`shouldSatisfy` T.isInfixOf "build disk")
     let benchmark script command = withKey "benchmark" (AE.toJSON (["bash", "-c", command] :: [Text])) $ fixtureArtifact script testPatch
         measure session command = runWith session (benchmark "bash regression.sh" command) (Just testPatch)
     (_, hidden, _) <- runOn (take 1) 23 (benchmark "cp runtime.sh .original; echo 'retry_token() { echo changed; }' > runtime.sh; bash regression.sh" "cp .original runtime.sh; echo ok") (Just testPatch)
@@ -4461,7 +4465,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
   it "verifySnapshot_rejectsChangesAfterFirstUse" \_ -> withTemp "snapshot" \directory -> do
     let source = directory </> "baseline.qcow2"
-    let body = BS.replicate (16 * 1024 * 1024) 0x7f
+        body = BS.replicate (16 * 1024 * 1024) 0x7f
     writeFileBS source body
     digest <- maybe (fail "digest") pure $ Workspace.mkFingerprint (sha256 body)
     let verify = Workspace.verifySnapshot (Workspace.Snapshot source digest)
