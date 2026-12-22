@@ -144,7 +144,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, pickedVar, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -572,9 +572,8 @@ processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text
 processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
-      paramsMap = Map.fromList allParams
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
-      variable = variable'{Dashboards.value = maybe variable'.value nonEmptyT $ Map.lookup ("var-" <> variable'.key) paramsMap}
+      variable = variable'{Dashboards.value = maybe variable'.value (const $ pickedVar allParams variable'.key) $ lookup ("var-" <> variable'.key) allParams}
       template = (.statement) <$> variableBase.sql
       withTemplateStatement v = v & #sql .~ variableBase.sql & #query .~ variableBase.query & #sqlSig .~ (Widget.sqlSignature secret pid allParams def{Widget.sql = template, Widget.dbSource = (.source) <$> variableBase.sql} <$ template)
 
@@ -2750,7 +2749,7 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
 markAwaiting :: [Dashboards.Variable] -> [(Text, Maybe Text)] -> Widget.Widget -> Widget.Widget
 markAwaiting vars params w =
   w
-    & #awaitingInput .~ viaNonEmpty Widget.Awaiting [(v.key, fromMaybe v.key v.title) | v <- pickersOf vars w, isNothing (nonEmptyT . fmap T.strip =<< lookup ("var-" <> v.key) params)]
+    & #awaitingInput .~ viaNonEmpty Widget.Awaiting [(v.key, fromMaybe v.key v.title) | v <- pickersOf vars w, isNothing (pickedVar params v.key)]
     & #children . _Just . traverse %~ markAwaiting vars params
 
 
@@ -2893,7 +2892,7 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
             span_ [class_ "max-w-64 truncate", title_ title] $ toHtml title
   where
     tabParams = filter (\(k, _) -> k `notElem` [activeTabSlugKey, "expand"]) params
-    picked k = nonEmptyT $ join $ lookup ("var-" <> k) params
+    picked = pickedVar params
     -- The picked value's option label (a person's name, not their id), else the value itself.
     labelOf k = picked k <&> \v -> fromMaybe v $ find ((== k) . (.key)) vars >>= (.options) >>= find ((== Just v) . (!!? 0)) >>= (!!? 1)
 
@@ -2902,7 +2901,8 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
 -- The widget editor removes @#add_a_widget_label@ once the first widget lands. Each tab needs
 -- its own canvas id: a tab switch morphs by id, and a reused grid keeps its stale gridstack.
 -- A picker sets its variable without a request, so once the pickers its widgets wait on
--- ('markAwaiting') differ from the URL's empty ones, the canvas re-renders as a reload would;
+-- ('markAwaiting') differ from the URL's unpicked ones (the trigger's JS mirrors 'pickedVar'),
+-- the canvas re-renders as a reload would;
 -- any other change is the widgets' own refetch.
 widgetCanvas_ :: Projects.ProjectId -> Dashboards.DashboardId -> [Dashboards.Variable] -> Maybe (Int, Text) -> [Widget.Widget] -> Html ()
 widgetCanvas_ pid dashId vars tabM widgets = div_ ([class_ "grid-stack grid-stack-preloaded -m-2", id_ canvasId] <> Widget.gridStackAttrs ws <> rerender) do

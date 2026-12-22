@@ -116,6 +116,8 @@ spec = around withTestResources $ describe "Product analytics" do
     overview `shouldSatisfy` T.isInfixOf ("data-href=\"" <> funnelUrl <> "\"")
     -- Like a person's profile, the funnel joins the tab strip once its first step is picked.
     tab "overview" [("var-step1", Just "/")] >>= (`shouldContainAll` ["role=\"tab\" href=\"" <> funnelUrl, "Funnel · /"])
+    -- blankPicker_isUnpicked: the tab strip took a blank step as picked while the funnel asked for it.
+    tab "overview" [("var-step1", Just " ")] >>= (`shouldNotSatisfy` T.isInfixOf ("role=\"tab\" href=\"" <> funnelUrl))
     tab "funnel" [] >>= (`shouldContainAll` prompt)
     tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
     tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf "aria-label=\"Choose Step ")
