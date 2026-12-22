@@ -355,6 +355,7 @@ extra-source-files:
     static/migrations/0347_maintain_fixes.sql
     static/migrations/0348_review_drafts_by_default.sql
     static/migrations/0349_pr_review_merges.sql
+    static/migrations/0350_onboarding_activation_milestones.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
