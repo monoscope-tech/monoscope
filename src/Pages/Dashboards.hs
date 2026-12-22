@@ -2918,11 +2918,11 @@ widgetCanvas_ pid dashId vars tabM widgets = div_ ([class_ "grid-stack grid-stac
     awaited = filter (`elem` [k | Widget.Awaiting ks <- mapMaybe (.awaitingInput) tree, (k, _) <- toList ks]) pickers
     rerender =
       guard (not $ null pickers)
-        *> [ data_ "pickers" $ unwords pickers
-           , data_ "awaited" $ unwords awaited
+        *> [ data_ "pickers" $ encodeText pickers
+           , data_ "awaited" $ encodeText awaited
            , hxGet_ $ dashboardUrl pid dashId (snd <$> tabM) []
            , hxVals_ "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...window.getTimeRange?.()}"
-           , hxTrigger_ "update-query[!event.detail?.source && this.dataset.awaited !== this.dataset.pickers.split(' ').filter(k => !new URLSearchParams(location.search).get('var-' + k)?.trim()).join(' ')] from:window"
+           , hxTrigger_ "update-query[!event.detail?.source && JSON.stringify(JSON.parse(this.dataset.awaited)) !== JSON.stringify(JSON.parse(this.dataset.pickers).filter(k => !new URLSearchParams(location.search).get('var-' + k)?.trim()))] from:window"
            , hxSwap_ "outerMorph"
            ]
         <> dashboardSwapTarget (maybe WholePage (const TabPanel) tabM)

@@ -929,12 +929,7 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
   -- the explorer's top list has no query but the page's.
   let pageQuery = Utils.nonEmptyT $ join $ L.lookup "query" allParams
       widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query])
-      isEager = widgetWithPid.eager == Just True || widgetWithPid.wType `elem` [Widget.WTTable, Widget.WTTopList, Widget.WTStat, Widget.WTAnomalies]
-  processedWidget <-
-    if isEager
-      then Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
-      else Dashboards.widgetMetrics pid (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid <&> \m -> widgetWithPid & #dataset ?~ Widget.toWidgetDataset m
-  addRespHeaders processedWidget
+  addRespHeaders =<< Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
 
 
 -- | Verify both the HMAC signature and that the project is still active: a signed link carries no

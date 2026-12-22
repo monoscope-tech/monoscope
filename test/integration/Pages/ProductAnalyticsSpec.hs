@@ -126,9 +126,9 @@ spec = around withTestResources $ describe "Product analytics" do
     -- dataset). The canvas now re-renders through the tab route whenever the URL's empty pickers
     -- differ from those it waits on: set (prompt to chart) and cleared (chart to prompt) alike.
     let canvas = T.takeWhile (/= '>') . snd . T.breakOn "id=\"tab-panel-"
-        rerender html = (T.isInfixOf ("\"" <> funnelUrl <> "\"") (canvas html), maybe "" (T.takeWhile (/= '"')) $ T.stripPrefix "=\"" $ snd $ T.breakOnEnd "data-awaited" $ canvas html)
-    rerender <$> tab "funnel" [("var-step1", Just "/")] `shouldReturn` (True, "step2 step3")
-    rerender <$> tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] `shouldReturn` (True, "")
+        rerender html = (T.isInfixOf ("\"" <> funnelUrl <> "\"") (canvas html), T.takeWhile (/= '"') $ snd $ T.breakOnEnd "data-awaited=\"" $ canvas html)
+    rerender <$> tab "funnel" [("var-step1", Just "/")] `shouldReturn` (True, "[&quot;step2&quot;,&quot;step3&quot;]")
+    rerender <$> tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] `shouldReturn` (True, "[]")
     -- Awaiting is the server's verdict: a client that claims it still gets the chart.
     let claimed = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"/\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
     call tr (Routes.widgetGetH pid (Just claimed) Nothing (Just "7D") Nothing Nothing []) >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1") . renderT
