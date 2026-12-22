@@ -173,7 +173,7 @@ After adding/removing `.hs` files, always run `hpack` to regenerate `monoscope.c
 
 Run `weeder` regularly to find unused functions and remove them. A `weeder.toml` config is in the repo root. Ignore results from these files (they contain intentionally unused/future-use code):
 
-- `src/Data/Effectful/Wreq.hs` — HTTP method effect wrappers (used as needed)
+- `shared/src/Data/Effectful/Wreq.hs` — HTTP method effect wrappers (used as needed)
 - `src/System/Logging.hs` — logging helpers
 - `src/System/Tracing.hs` — tracing helpers
 - `src/Devel.hs` — dev-mode REPL helpers
