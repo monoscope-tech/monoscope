@@ -1412,6 +1412,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
       isRight retried `shouldBe` True
       needsSetup 15 browser
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
+      -- Talstack mirror #23 ran the old binary on base, which silently omitted the injected test.
+      needsSetup 20 [tool "record_proof" $ AE.object ["claim" AE..= ("Due date" :: Text), "testPath" AE..= ("tests/retry.sh" :: Text), "command" AE..= ("bin=$(cabal list-bin app:test:tests)\nrun \"$bin --match due-date\"" :: Text)], tool "submit_review" accepted]
       (_, _, _, _, _, browserReplies) <- runWith (Just "export PROOF_READY=started") [] 14 browser
       toolReply "tool-0" browserReplies >>= (`shouldSatisfy` T.isInfixOf "app-started")
       -- The unrecorded setup may seed and start services, never change the source being proved.
