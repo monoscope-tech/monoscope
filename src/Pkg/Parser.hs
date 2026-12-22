@@ -1,5 +1,5 @@
 -- Parser implemented with help and code from: https://markkarpov.com/tutorial/megaparsec.html
-module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape, analysisShapes) where
+module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, pickedVar, audienceKql, ResultShape (..), resultShape, analysisShapes) where
 
 import Control.Error (hush)
 import Data.Aeson qualified as AE
@@ -1489,7 +1489,16 @@ data AudienceFilters = AudienceFilters
 audienceFilters :: [(Text, Maybe Text)] -> AudienceFilters
 audienceFilters params = AudienceFilters (param "app") (param "browser") (param "os") (param "device") (param "errors" == Just "true")
   where
-    param key = nonEmptyT $ join $ lookup ("var-" <> key) params
+    param = pickedVar params
+
+
+-- | The value picked for dashboard variable @key@: none when its param is absent, empty or blank.
+-- The canvas re-render trigger in 'Pages.Dashboards.widgetCanvas_' repeats this test in JS.
+--
+-- >>> map (pickedVar [("var-a", Just "x"), ("var-b", Just " "), ("var-c", Just ""), ("var-d", Nothing)]) ["a", "b", "c", "d", "e"]
+-- [Just "x",Nothing,Nothing,Nothing,Nothing]
+pickedVar :: [(Text, Maybe Text)] -> Text -> Maybe Text
+pickedVar params key = mfilter (not . T.null . T.strip) $ join $ lookup ("var-" <> key) params
 
 
 -- Ordered rules: embedded browser/OS names must not win over their host family.

@@ -116,16 +116,24 @@ spec = around withTestResources $ describe "Product analytics" do
     overview `shouldSatisfy` T.isInfixOf ("data-href=\"" <> funnelUrl <> "\"")
     -- Like a person's profile, the funnel joins the tab strip once its first step is picked.
     tab "overview" [("var-step1", Just "/")] >>= (`shouldContainAll` ["role=\"tab\" href=\"" <> funnelUrl, "Funnel · /"])
+    -- blankPicker_isUnpicked: the tab strip took a blank step as picked while the funnel asked for it.
+    tab "overview" [("var-step1", Just " ")] >>= (`shouldNotSatisfy` T.isInfixOf ("role=\"tab\" href=\"" <> funnelUrl))
     tab "funnel" [] >>= (`shouldContainAll` prompt)
     tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing")] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 3")
     tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] >>= (`shouldNotSatisfy` T.isInfixOf "aria-label=\"Choose Step ")
     tab "overview" [] >>= (`shouldNotSatisfy` T.isInfixOf "/tab/profile")
     tab "overview" [("var-person", Just "u1")] >>= (`shouldSatisfy` T.isInfixOf "/tab/profile")
-    -- Pickers don't re-render the page: the panel asks /widget again, which runs it once all are set.
-    let waiting = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"{{var-step1}}\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
-        widgetFor ps = renderT <$> call tr (Routes.widgetGetH pid (Just waiting) Nothing (Just "7D") Nothing Nothing ps)
-    widgetFor [] >>= (`shouldSatisfy` T.isInfixOf "Choose Step 1")
-    widgetFor [("var-step1", Just "/")] >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1")
+    -- pickerChange_rendersAsReload: a picker sets its variable without a request, and the waiting
+    -- widgets asked /widget, which rendered them unlike a reload (another frame, a server-built
+    -- dataset). The canvas now re-renders through the tab route whenever the URL's empty pickers
+    -- differ from those it waits on: set (prompt to chart) and cleared (chart to prompt) alike.
+    let canvas = T.takeWhile (/= '>') . snd . T.breakOn "id=\"tab-panel-"
+        rerender html = (T.isInfixOf ("\"" <> funnelUrl <> "\"") (canvas html), T.takeWhile (/= '"') $ snd $ T.breakOnEnd "data-awaited=\"" $ canvas html)
+    rerender <$> tab "funnel" [("var-step1", Just "/")] `shouldReturn` (True, "[&quot;step2&quot;,&quot;step3&quot;]")
+    rerender <$> tab "funnel" [("var-step1", Just "/"), ("var-step2", Just "/pricing"), ("var-step3", Just "/signup")] `shouldReturn` (True, "[]")
+    -- Awaiting is the server's verdict: a client that claims it still gets the chart.
+    let claimed = decodeUtf8 $ AE.encode (def :: Widget.Widget){Widget.wType = Widget.WTFunnel, Widget.id = Just "funnel", Widget.query = Just "funnel steps (attributes.url.path == \"/\")", Widget.awaitingInput = Just $ Widget.Awaiting (("step1", "Step 1") :| [])}
+    call tr (Routes.widgetGetH pid (Just claimed) Nothing (Just "7D") Nothing Nothing []) >>= (`shouldNotSatisfy` T.isInfixOf "Choose Step 1") . renderT
     -- Page views name their page in page.url only; ingest derives url.path and the route. A person is user.id (else
     -- user.email), else session.id, and an empty user.id (a signed-out visitor) is no one's: sc and sd are two people.
     now <- getTestTime tr.trTestClock

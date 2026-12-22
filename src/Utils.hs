@@ -81,6 +81,7 @@ module Utils (
   formatOffset,
   navTabAttrs,
   dashboardContentNavAttrs,
+  dashboardSwapTarget,
   DashboardSwap (..),
   navTabStrip_,
   TabStrip (..),
@@ -1617,12 +1618,16 @@ dashboardContentNavAttrs target url =
   , data_ "preserve-page-context" ""
   , [__|on click set my.preloadState to 'DONE'|]
   ]
-    <> case target of
-      TabPanel -> [hxTarget_ "#dashboard-tabs-content"]
-      WholePage -> [hxTarget_ "#main-content", hxSelect_ "#main-content", term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"]
+    <> dashboardSwapTarget target
   where
     (path, qs) = T.breakOn "?" url
     kept = filter (not . (`elem` ["", "since", "from", "to"]) . T.takeWhile (/= '=')) $ T.splitOn "&" $ T.drop 1 qs
+
+
+dashboardSwapTarget :: DashboardSwap -> [Attribute]
+dashboardSwapTarget = \case
+  TabPanel -> [hxTarget_ "#dashboard-tabs-content"]
+  WholePage -> [hxTarget_ "#main-content", hxSelect_ "#main-content", term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"]
 
 
 -- | Section navigation is a @nav@ whose current link carries @aria-current@; view tabs

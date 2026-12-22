@@ -46,7 +46,6 @@ module Pages.Dashboards (
   dashboardWidgetExpandGetH,
   WidgetEditor (..),
   processEagerWidget,
-  stillAwaiting,
   ownWindow,
   lazyWidget,
   widgetMetrics,
@@ -145,7 +144,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, pickedVar, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -518,8 +517,8 @@ dashboardPage_ pid dashId dash dashVM allParams = do
               -- the variable interpolated to '' and reported "no data in the selected
               -- time range" — a lie about the data rather than a prompt — and dismissing
               -- the modal left that as the whole page.
-              maybe (widgetCanvas_ pid ("tab-panel-" <> dashIdText <> "-" <> show activeTabIdx) activeTab.widgets) (variablePickerModal_ pid dashId renderTabSlug allParams) $ findVarToPrompt renderTab (fold dash.variables)
-        Nothing -> maybe (widgetCanvas_ pid "dashboard-canvas" (dash :: Dashboards.Dashboard).widgets) (variablePickerModal_ pid dashId activeTabSlug allParams) $ findVarToPrompt Nothing (fold dash.variables)
+              maybe (widgetCanvas_ pid dashId (fold dash.variables) (Just (activeTabIdx, activeTab.slug)) activeTab.widgets) (variablePickerModal_ pid dashId renderTabSlug allParams) $ findVarToPrompt renderTab (fold dash.variables)
+        Nothing -> maybe (widgetCanvas_ pid dashId (fold dash.variables) Nothing (dash :: Dashboards.Dashboard).widgets) (variablePickerModal_ pid dashId activeTabSlug allParams) $ findVarToPrompt Nothing (fold dash.variables)
 
     -- Hidden form for widget order PATCH via HTMX (tab slug hardcoded in URL)
     unless readOnly $ widgetOrderTriggerForm_ widgetOrderUrl
@@ -573,9 +572,8 @@ processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text
 processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
-      paramsMap = Map.fromList allParams
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
-      variable = variable'{Dashboards.value = maybe variable'.value nonEmptyT $ Map.lookup ("var-" <> variable'.key) paramsMap}
+      variable = variable'{Dashboards.value = maybe variable'.value (const $ pickedVar allParams variable'.key) $ lookup ("var-" <> variable'.key) allParams}
       template = (.statement) <$> variableBase.sql
       withTemplateStatement v = v & #sql .~ variableBase.sql & #query .~ variableBase.query & #sqlSig .~ (Widget.sqlSignature secret pid allParams def{Widget.sql = template, Widget.dbSource = (.source) <$> variableBase.sql} <$ template)
 
@@ -769,13 +767,14 @@ authorizeClientSql pid params w = when (isJust $ nonEmptyT w.sql <|> nonEmptyT w
 
 
 -- | A client-sent widget, once 'authorizeClientSql' passes it and every widget nested in it.
--- @html@ and @dataset@ are only ever the server's own (a render, a query result): html is
--- emitted raw, and a signed dataset reached widget.png's renderer as trusted options. Both
--- are dropped at every depth.
+-- @html@, @dataset@ and @awaitingInput@ are only ever the server's own (a render, a query result,
+-- 'markAwaiting'): html is emitted raw, a signed dataset reached widget.png's renderer as trusted
+-- options, and a client's awaiting flag would render a picker prompt nothing resolves. All are
+-- dropped at every depth.
 authorizeClientWidget :: Projects.ProjectId -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
 authorizeClientWidget pid params w = do
   traverse_ (authorizeClientSql pid params) $ universeOf (#children . _Just . folded) w
-  pure $ transformOf (#children . _Just . traverse) ((#html .~ Nothing) . (#dataset .~ Nothing)) w
+  pure $ transformOf (#children . _Just . traverse) ((#html .~ Nothing) . (#dataset .~ Nothing) . (#awaitingInput .~ Nothing)) w
 
 
 -- | Stored SQL is signed for every reader on render ('processWidget', 'processVariable'), so a
@@ -2741,7 +2740,7 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
 -- >>> let vars = [var "step1" "Step 1", var "step2" "Step 2"]
 -- >>> let funnel = (def :: Widget.Widget){Widget.query = Just "funnel steps (url.path == \"{{var-step1}}\", url.path == \"{{var-step2}}\")"}
 -- >>> let group = (def :: Widget.Widget){Widget.wType = Widget.WTGroup, Widget.children = Just [funnel, def{Widget.query = Just "summarize count()"}]}
--- >>> map (.awaitingInput) . fold . (.children) $ markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "")] group
+-- >>> map (.awaitingInput) . fold . (.children) $ markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just " ")] group
 -- [Just (Awaiting (("step2","Step 2") :| [])),Nothing]
 -- >>> (markAwaiting vars [] funnel).awaitingInput
 -- Just (Awaiting (("step1","Step 1") :| [("step2","Step 2")]))
@@ -2750,19 +2749,15 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
 markAwaiting :: [Dashboards.Variable] -> [(Text, Maybe Text)] -> Widget.Widget -> Widget.Widget
 markAwaiting vars params w =
   w
-    & #awaitingInput .~ (stillAwaiting params . Widget.Awaiting =<< nonEmpty [(v.key, fromMaybe v.key v.title) | v <- vars, ("{{var-" <> v.key <> "}}") `T.isInfixOf` queryText])
+    & #awaitingInput .~ viaNonEmpty Widget.Awaiting [(v.key, fromMaybe v.key v.title) | v <- pickersOf vars w, isNothing (pickedVar params v.key)]
     & #children . _Just . traverse %~ markAwaiting vars params
+
+
+-- | The dashboard variables a widget's own queries (not its children's) substitute.
+pickersOf :: [Dashboards.Variable] -> Widget.Widget -> [Dashboards.Variable]
+pickersOf vars w = [v | v <- vars, ("{{var-" <> v.key <> "}}") `T.isInfixOf` queryText]
   where
     queryText = T.concat $ catMaybes $ [w.query, w.sql] <> concatMap (\q -> [q ^. #query, q ^. #sql]) (fold w.queries)
-
-
--- | The pickers among these that are still empty in @params@.
---
--- >>> import Data.List.NonEmpty (NonEmpty (..))
--- >>> stillAwaiting [("var-step1", Just "/"), ("var-step2", Just " ")] (Widget.Awaiting (("step1", "Step 1") :| [("step2", "Step 2")]))
--- Just (Awaiting (("step2","Step 2") :| []))
-stillAwaiting :: [(Text, Maybe Text)] -> Widget.Awaiting -> Maybe Widget.Awaiting
-stillAwaiting params (Widget.Awaiting ks) = viaNonEmpty Widget.Awaiting [kt | kt@(k, _) <- toList ks, isNothing (nonEmptyT . fmap T.strip =<< lookup ("var-" <> k) params)]
 
 
 -- | Full render pipeline for a set of widgets: concurrent processing (tagged with
@@ -2848,7 +2843,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
               $ case promptM of
                 Just v -> variablePickerModal_ pid dashId (Just tabSlug) paramsWithTab v
                 Nothing -> whenJust (dash''.tabs >>= (!!? activeTabIdx)) \activeTab ->
-                  widgetCanvas_ pid ("tab-panel-" <> dashId.toText <> "-" <> show activeTabIdx) activeTab.widgets
+                  widgetCanvas_ pid dashId (fold dash''.variables) (Just (activeTabIdx, tabSlug)) activeTab.widgets
       addRespHeaders $ navigationResponse tabTarget page fragment
   where
     tabTarget = mfilter ("#dashboard-tabs-content" `T.isSuffixOf`) hxTarget -- htmx 4 sends `tag#id`
@@ -2897,22 +2892,40 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
             span_ [class_ "max-w-64 truncate", title_ title] $ toHtml title
   where
     tabParams = filter (\(k, _) -> k `notElem` [activeTabSlugKey, "expand"]) params
-    picked k = nonEmptyT $ join $ lookup ("var-" <> k) params
+    picked = pickedVar params
     -- The picked value's option label (a person's name, not their id), else the value itself.
     labelOf k = picked k <&> \v -> fromMaybe v $ find ((== k) . (.key)) vars >>= (.options) >>= find ((== Just v) . (!!? 0)) >>= (!!? 1)
 
 
 -- | A dashboard (or tab) canvas: its widgets on a grid, or an "Add a widget" tile when empty.
 -- The widget editor removes @#add_a_widget_label@ once the first widget lands. Each tab needs
--- its own @canvasId@: a tab switch morphs by id, and a reused grid keeps its stale gridstack.
-widgetCanvas_ :: Projects.ProjectId -> Text -> [Widget.Widget] -> Html ()
-widgetCanvas_ pid canvasId widgets = div_ ([class_ "grid-stack grid-stack-preloaded -m-2", id_ canvasId] <> Widget.gridStackAttrs ws) do
+-- its own canvas id: a tab switch morphs by id, and a reused grid keeps its stale gridstack.
+-- A picker sets its variable without a request, so once the pickers its widgets wait on
+-- ('markAwaiting') differ from the URL's unpicked ones (the trigger's JS mirrors 'pickedVar'),
+-- the canvas re-renders as a reload would;
+-- any other change is the widgets' own refetch.
+widgetCanvas_ :: Projects.ProjectId -> Dashboards.DashboardId -> [Dashboards.Variable] -> Maybe (Int, Text) -> [Widget.Widget] -> Html ()
+widgetCanvas_ pid dashId vars tabM widgets = div_ ([class_ "grid-stack grid-stack-preloaded -m-2", id_ canvasId] <> Widget.gridStackAttrs ws <> rerender) do
   forM_ ws \w -> toHtml w{Widget._projectId = Just pid}
   when (null ws) $ label_ [id_ "add_a_widget_label", class_ "grid-stack-item pb-8 cursor-pointer bg-fillBrand-weak border-2 border-strokeBrand-strong border-dashed text-strokeSelected rounded-sm rounded-lg flex flex-col gap-3 items-center justify-center *:right-0! *:bottom-0!", term "gs-w" "3", term "gs-h" "2", style_ "--grid-preload-left:0%;--grid-preload-top:0rem;--grid-preload-width:25%;--grid-preload-height:10rem", Lucid.for_ "page-data-drawer"] do
     faSprite_ "plus" "regular" "h-8 w-8"
     span_ "Add a widget"
   where
     ws = Widget.normalizeWidgetLayouts widgets
+    canvasId = maybe "dashboard-canvas" (\(i, _) -> "tab-panel-" <> dashId.toText <> "-" <> show i) tabM
+    tree = universeOf (#children . _Just . folded) =<< ws
+    pickers = ordNub $ map (.key) $ pickersOf vars =<< tree
+    awaited = filter (`elem` [k | Widget.Awaiting ks <- mapMaybe (.awaitingInput) tree, (k, _) <- toList ks]) pickers
+    rerender =
+      guard (not $ null pickers)
+        *> [ data_ "pickers" $ encodeText pickers
+           , data_ "awaited" $ encodeText awaited
+           , hxGet_ $ dashboardUrl pid dashId (snd <$> tabM) []
+           , hxVals_ "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...window.getTimeRange?.()}"
+           , hxTrigger_ "update-query[!event.detail?.source && JSON.stringify(JSON.parse(this.dataset.awaited)) !== JSON.stringify(JSON.parse(this.dataset.pickers).filter(k => !new URLSearchParams(location.search).get('var-' + k)?.trim()))] from:window"
+           , hxSwap_ "outerMorph"
+           ]
+        <> dashboardSwapTarget (maybe WholePage (const TabPanel) tabM)
 
 
 -- | Form for renaming a tab
