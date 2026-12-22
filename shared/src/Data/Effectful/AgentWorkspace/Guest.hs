@@ -122,7 +122,7 @@ data CacheReport = CacheReport {state :: CacheState, durationMs :: Word64}
 -- | A running agent VM: Pi's file and shell calls, root copies into the guest, and verifier settings for fresh VMs.
 -- @output@ runs a command in /workspace and returns its exit status, retained bytes and whether the limit truncated them;
 -- @root@ and @place@ change the workspace or /run as root and throw on failure.
-data Session = Session {suspend :: FilePath -> IO Suspended, cache :: CacheReport, prepared :: Maybe AgentWorkspace.Leased, skills :: FilePath, imageBuildId :: ImageId, baseline :: AgentWorkspace.Baseline, operate :: Operation -> IO (Either Text AE.Value), copyIn :: FilePath -> Text -> IO (), verifier :: FilePath -> RegressionOptions, headBaseline :: IO (Maybe AgentWorkspace.Baseline), output :: NonEmpty Text -> Word32 -> IO (LogExit, ByteString, Bool), root :: NonEmpty Text -> IO (), place :: Text -> ByteString -> IO ()}
+data Session = Session {suspend :: FilePath -> IO Suspended, cache :: CacheReport, prepared :: Maybe AgentWorkspace.Leased, skills :: FilePath, imageBuildId :: ImageId, baseline :: AgentWorkspace.Baseline, operate :: Operation -> IO (Either Text AE.Value), copyIn :: FilePath -> Text -> IO (), verifier :: FilePath -> RegressionOptions, headBaseline :: IO (Maybe AgentWorkspace.Baseline), standby :: AgentWorkspace.Standby, output :: NonEmpty Text -> Word32 -> IO (LogExit, ByteString, Bool), root :: NonEmpty Text -> IO (), place :: Text -> ByteString -> IO ()}
 
 
 -- | Owns the agent VM for the action's lifetime and records its allocation however it ends: @allocate@ after a
@@ -260,7 +260,9 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
               >>= traverse_ (writeIORef headReady . Just)
               . join
               . rightToMaybe
-      withAsync buildHead \_ -> Right <$> action (Session suspend cache leased skills imageBuildId (AgentWorkspace.leasedBaseline leased) operate copyIn verifierAt (readIORef headReady) output (void . workspace . toList) upload)
+      let baseline = AgentWorkspace.leasedBaseline leased
+      withAsync buildHead \_ -> AgentWorkspace.withStandby (verifierAt temporary) ((.request) <$> lease) imageBuildId baseline (readIORef headReady) revision \standby ->
+        Right <$> action (Session suspend cache leased skills imageBuildId baseline operate copyIn verifierAt (readIORef headReady) standby output (void . workspace . toList) upload)
   receipt <- measured
   case outcome of
     Left failed -> void (tryAny $ traverse_ allocate receipt) >> throwIO failed

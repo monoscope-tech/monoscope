@@ -6,6 +6,7 @@ import BackgroundJobs qualified
 import BackgroundJobs.Types qualified as Jobs
 import CLI.Harness qualified as CLI
 import Codec.Compression.Zlib qualified as Zlib
+import Conduit (runConduit, (.|))
 import Control.Lens ((.~))
 import Control.Monad.Trans.Except (throwE)
 import Data.Aeson qualified as AE
@@ -99,7 +100,7 @@ import System.Environment qualified as Environment
 import System.Exit (ExitCode (..))
 import System.FileLock qualified as FileLock
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO (hClose)
+import System.IO (SeekMode (AbsoluteSeek), hClose, hSeek, withBinaryFile)
 import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files qualified as Posix
@@ -1368,10 +1369,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
       doesFileExist (repository </> "timeout-retained.txt") `shouldReturn` False
       -- A proof replays the claim's command under asciinema on base and head, and the host
       -- renders each recording; the model only sees the recorded output.
-      let frozen path = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "highlight" AE..= ("== retry token" :: Text), "command" AE..= ("bash tests/retry.sh" :: Text), "testPath" AE..= (path :: Text)]
+      let frozen = recordTest "Keeps the retry token"
+          recordTest label path = tool "record_proof" $ AE.object ["claim" AE..= (label :: Text), "highlight" AE..= ("== retry token" :: Text), "command" AE..= ("bash tests/retry.sh" :: Text), "testPath" AE..= (path :: Text)]
           replay key = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "regression" AE..= (key :: Text)]
           override = tool "record_proof" $ AE.object ["claim" AE..= ("Keeps the retry token" :: Text), "regression" AE..= ("saved" :: Text), "command" AE..= ("true" :: Text)]
-      (proofResult, _, _, _, _, proofReplies) <- run 11 [frozen "src/runtime.sh", frozen "tests/retry.sh", replay "removed", replay "replaced", replay "saved", override, tool "submit_review" accepted]
+      (proofResult, _, _, _, _, proofReplies) <- run 11 [frozen "src/runtime.sh", frozen "tests/retry.sh", replay "removed", replay "replaced", replay "saved", override, recordTest "Migrates existing preferences" "tests/retry.sh", tool "submit_review" accepted]
       toolReply "tool-0" proofReplies >>= (`shouldSatisfy` T.isInfixOf "changed test file")
       isRight proofResult `shouldBe` True
       -- The preview is the highlighted clip; the reply tells the agent where it sits in the recording.
@@ -1380,6 +1382,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       toolReply "tool-3" proofReplies >>= (`shouldSatisfy` T.isInfixOf "original test file")
       toolReply "tool-4" proofReplies >>= (`shouldContainAll` ["== retry token: original", "== retry token: dropped"])
       toolReply "tool-5" proofReplies >>= (`shouldContainAll` ["Validation failed", "record_proof"])
+      toolReply "tool-6" proofReplies >>= (`shouldContainAll` ["already recorded", "proof-1", "fixture"])
       blob <- gitText repository ["rev-parse", toString headRevision <> ":tests/retry.sh"]
       same <- Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository headRevision headRevision "") \prepared _ _ -> Checkout.proofTestPatch prepared (Just blob) "tests/retry.sh"
       same `shouldBe` Right (Right (blob, Nothing))
@@ -1390,7 +1393,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
         BS.length proof.mp4 `shouldSatisfy` (> 0)
         decodeUtf8 proof.cast `shouldSatisfy` T.isInfixOf "== retry token"
       -- #1355 and Talstack #838: a fresh VM inherits neither files nor running apps.
-      let recording cmd = [tool "record_proof" $ AE.object ["claim" AE..= ("App starts" :: Text), "command" AE..= (cmd :: Text)], tool "submit_review" accepted]
+      let appProof cmd = tool "record_proof" $ AE.object ["claim" AE..= ("App starts" :: Text), "command" AE..= (cmd :: Text)]
+          recording cmd = [appProof cmd, tool "submit_review" accepted]
           browser = recording "proof-browser() { echo app-$PROOF_READY; }; proof-browser run scenario.mjs"
           needsSetup n steps = do
             (_, checks, _, _, _, missing) <- run n steps
@@ -1403,12 +1407,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
       toolReply "tool-1" feedback >>= (`shouldSatisfy` T.isInfixOf "changed line")
       isRight repaired `shouldBe` True
       -- Talstack #844 submitted after one ambiguous Cabal command failed on both revisions.
-      (retried, _, _, _, _, retryReplies) <- run 17 $ recording "echo 'Ambiguous target tests'; exit 1" <> recording "echo app-ready"
-      toolReply "tool-0" retryReplies >>= (`shouldSatisfy` T.isInfixOf "package:test:suite")
+      let planned = tool "plan_proofs" $ AE.object ["claims" AE..= (["App starts"] :: [Text])]
+          plannedReview n steps = withVariable "IMPACT_REVIEW_VM_SLOT_DIR" (directory </> "planned") $ withVariable "IMPACT_REVIEW_VM_SLOTS" "1,4,1" $ run n steps
+      (retried, attempts, _, _, _, retryReplies) <-
+        plannedReview 17
+          $ [planned, shell "touch /tmp/agent-work"]
+          <> [appProof "test ! -e /tmp/agent-work && echo 'Ambiguous target tests'; exit 1", tool "submit_review" partial]
+          <> recording "echo app-ready"
+      toolReply "tool-0" retryReplies >>= (`shouldSatisfy` T.isInfixOf "planned")
+      toolReply "tool-2" retryReplies >>= (`shouldSatisfy` T.isInfixOf "package:test:suite")
       (_, _, _, _, _, hiddenReplies) <- run 19 $ recording "echo 'FAIL locator.click: Timeout 5000ms exceeded. element is not visible'; exit 1" <> recording "echo app-ready"
       toolReply "tool-0" hiddenReplies >>= (`shouldSatisfy` T.isInfixOf "visible label")
-      toolReply "tool-1" retryReplies >>= (`shouldSatisfy` T.isInfixOf "correct the command")
-      toolReply "tool-2" retryReplies >>= (`shouldSatisfy` T.isInfixOf "app-ready")
+      toolReply "tool-3" retryReplies >>= (`shouldContainAll` ["correct the command", "No rows were seeded."])
+      toolReply "tool-4" retryReplies >>= (`shouldSatisfy` T.isInfixOf "app-ready")
+      -- Only the first pair can use the guests started for this plan.
+      let timings = mapMaybe (.runtime) attempts
+      map (isJust . (.prebootMs)) timings `shouldBe` [True, True, False, False]
+      map (.wakeMs) (drop 2 timings) `shouldBe` [Nothing, Nothing]
       isRight retried `shouldBe` True
       needsSetup 15 browser
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
@@ -1441,19 +1456,24 @@ spec = around withTestResources $ describe "Production impact reviews" do
         let systemMessages = filter (\message -> AET.parseMaybe (field "role") message == Just ("system" :: Text)) messages
         jsonText systemMessages `shouldContainAll` ["Use read to examine files", "Use edit for targeted changes", "Use write only for new files or complete rewrites."]
         for_ ["host-only-skill", "private-host-skill-body", "fixture-git-token"] \text -> jsonText body `shouldNotSatisfy` T.isInfixOf text
-      let cancelPlan = prefix <> [tool "query_telemetry" $ AE.object ["service" AE..= ("test-service" :: Text), "query" AE..= ("| summarize count()" :: Text)]]
       baselineSessions <- map (.id) <$> sandboxSessions
-      withAsync (run 5 cancelPlan) \worker -> do
+      agent <- MVar.newEmptyMVar
+      let pendingGuests = filter (\session -> session.id `notElem` baselineSessions) <$> sandboxSessions
+          capture results = pendingGuests >>= MVar.putMVar agent >> planned results
+          threeGuests = pendingGuests >>= \active -> if length active == 3 then pure active else threadDelay 100000 >> threeGuests
+          cancelPlan = prefix <> [capture, tool "query_telemetry" $ AE.object ["service" AE..= ("test-service" :: Text), "query" AE..= ("| summarize count()" :: Text)]]
+      withAsync (plannedReview 5 cancelPlan) \worker -> do
         Timeout.timeout (30 * 1000000) (MVar.takeMVar ready) `shouldReturn` Just ()
-        active <- filter (\session -> session.id `notElem` baselineSessions) <$> sandboxSessions
-        length active `shouldBe` 1
+        original <- MVar.takeMVar agent
+        length original `shouldBe` 1
+        active <- Timeout.timeout 20000000 threeGuests >>= maybe (fail "The plan never reserved both verifiers") pure
         listDirectory sdkTemp >>= (`shouldSatisfy` (not . null))
         cancel worker
         cancelled <- waitCatch worker
         isLeft cancelled `shouldBe` True
         sandboxSessions >>= (\sessions -> map (.id) sessions `shouldSatisfy` all (`notElem` map (.id) active))
         listDirectory sdkTemp `shouldReturn` []
-        for_ active \session -> do
+        for_ original \session -> do
           retained <- readJSON $ store.usageDir </> toString (uid 5 :: UUIDId "pr_review").toText </> toString session.id <> ".json"
           parse (field "tag") retained `shouldReturn` ("Allocation" :: Text)
           allocation <- parse (field "contents") retained :: IO Agent.AllocationReceipt
@@ -1926,14 +1946,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
         runAs sides session script patch = runOn sides session (fixtureArtifact script patch) (Just patch)
         run = runAs \sides -> sides
         statuses rows = traverse (parse $ field "status") rows :: IO [Text]
+        withTwoSlots :: IO a -> IO a
+        withTwoSlots action = withVariable "IMPACT_REVIEW_VM_SLOT_DIR" (directory </> "slots") $ withVariable "IMPACT_REVIEW_VM_SLOTS" "1,2,1" action
     -- A second review held three of four slots for five minutes on #1423. The last slot sat idle.
-    withVariable "IMPACT_REVIEW_VM_SLOT_DIR" (directory </> "slots")
-      $ withVariable "IMPACT_REVIEW_VM_SLOTS" "1,2,1"
-      $ Workspace.withSlot (Workspace.VerifierPool Workspace.Standard) do
-        let single = AE.object ["script" AE..= ("test -f regression.sh || { echo missing; exit 1; }" :: Text), "failureMessage" AE..= ("missing" :: Text)]
-        Timeout.timeout 60000000 (runWith 24 single Nothing >>= \(_, results, _) -> statuses results) `shouldReturn` Just ["failed", "passed"]
+    withTwoSlots $ Workspace.withSlot (Workspace.VerifierPool Workspace.Standard) do
+      let single = AE.object ["script" AE..= ("test -f regression.sh || { echo missing; exit 1; }" :: Text), "failureMessage" AE..= ("missing" :: Text)]
+      Timeout.timeout 60000000 (runWith 24 single Nothing >>= \(_, results, _) -> statuses results) `shouldReturn` Just ["failed", "passed"]
     (report, rows, receipts) <- run 3 "bash regression.sh" testPatch
     statuses rows `shouldReturn` ["failed", "passed"]
+    (_, unavailable, _) <- run 30 "echo 'retry token was lost: S3 error: error sending request for url (http://127.0.0.1:9000/fixture)'; exit 1" testPatch
+    statuses unavailable `shouldReturn` ["blocked", "blocked"]
     let benchmark script command = withKey "benchmark" (AE.toJSON (["bash", "-c", command] :: [Text])) $ fixtureArtifact script testPatch
         measure session command = runWith session (benchmark "bash regression.sh" command) (Just testPatch)
     (_, hidden, _) <- runOn (take 1) 23 (benchmark "cp runtime.sh .original; echo 'retry_token() { echo changed; }' > runtime.sh; bash regression.sh" "cp .original runtime.sh; echo ok") (Just testPatch)
@@ -1945,7 +1967,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     length . ordNub <$> traverse (parse $ field @Text "regressionSha256") [report, changed, unstable] `shouldReturn` 3
     -- proofSides_runConcurrently: without a frozen test patch the base and head VMs run at once, on two verifier slots.
     started <- getMonotonicTime
-    (_, proofRows, proofReceipts) <- runWith 20 (AE.object ["script" AE..= ("sleep 5; echo proved" :: Text), "failureMessage" AE..= ("never" :: Text)]) Nothing
+    (_, proofRows, proofReceipts) <- withTwoSlots $ runWith 20 (AE.object ["script" AE..= ("sleep 5; echo proved" :: Text), "failureMessage" AE..= ("never" :: Text)]) Nothing
     elapsed <- subtract started <$> getMonotonicTime
     statuses proofRows `shouldReturn` ["passed", "passed"]
     map (.side) proofReceipts `shouldBe` [Agent.Base, Agent.Head]
@@ -3556,6 +3578,27 @@ spec = around withTestResources $ describe "Production impact reviews" do
     recipes `shouldReturn` (1 :: Int)
     length <$> runQueryEffect tr (Reviews.repositoryProofs other.projectId other.owner other.repo (Just other.threadId) ["checkout.hs"]) `shouldReturn` 1
 
+  it "supersededReview_releasesTheLeaseDuringAnActiveProof" \tr -> do
+    setup tr
+    appConfig <- githubApp tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [old] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    finished <- newIORef False
+    let cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
+        files = [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")]
+        next = T.replicate 40 "b"
+        proving = interpose @Agent.CodeReview \_ -> \case
+          Agent.ReviewRepository{} -> liftIO do
+            void $ deliver tr $ payload "synchronize" next "2025-01-01T00:01:00Z"
+            threadDelay 10_000_000
+            writeIORef finished True
+            pure $ Left "finished obsolete proof"
+          operation -> pure $ refuse operation
+    void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi files [] pass (pullRequestAt (T.replicate 40 "d") revision 1) $ proving $ Impact.reviewPullRequest old.id
+    dbOne tr "SELECT lease_owner IS NULL AND latest_revision = ? FROM projects.pr_review_threads WHERE id = ?" (next, old.threadId) `shouldReturn` True
+    fmap (.status) <$> runQueryEffect tr (Issues.getEventRun testPid $ Issues.PullRequestReview old.id) `shouldReturn` Just Issues.RunCancelled
+    readIORef finished `shouldReturn` False
+
   -- Three review routine runs sat "running" from 2026-11-24: their worker died mid-review, a push superseded the
   -- review, and the retried job only retired the review, never the routine run.
   it "supersededReview_cancelsItsDanglingRoutineRun" \tr -> do
@@ -3591,23 +3634,25 @@ spec = around withTestResources $ describe "Production impact reviews" do
       `shouldBe` map Just ["fixture-delivery", "pull_request", "opened", "impact-org/checkout", "RunQueued"]
 
   -- Blacksmith's "still holds on the new head": a push re-proves the last review's claims with its scripts.
-  it "unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" \tr -> do
+  for_ [False, True] \requested -> it ("unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" <> if requested then " requested" else " draft") \tr -> do
     setup tr
+    dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only testPid)
     cfg <- githubApp tr
     void $ deliver tr $ payload "converted_to_draft" revision "2025-01-01T00:00:00Z"
     [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
-    seen <- newIORef ([] :: [(Bool, Bool, Bool)])
+    when requested $ dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing), review.id)
+    seen <- newIORef ([] :: [(Bool, Bool, Bool, Bool)])
     let title = "Existing preferences survive"
-        draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status "Checked the migration" keys] :: [Impact.Claim])]
+        gap = "The existing preference row was never seeded"
+        draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status (if status == Impact.Unverified then gap else "Checked the migration") keys] :: [Impact.Claim])]
         partial = draft title Impact.Unverified []
         matched key = draft title Impact.Matches [key]
         base = T.replicate 40 "d"
         media side sha = Proof.ProofMedia{side, revision = sha, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         verify retry = interpose @Agent.CodeReview \env -> \case
           Agent.ReviewRepository _ request _ _ _ _ _ _ hooks check -> localSeqUnliftIO env \unlift -> do
-            unless retry do
-              unlift (check $ withKey "claims" (AE.Array mempty) partial) `shouldReturn` Left "Proof was requested. Record it or explain the blocker in an unverified claim."
-              void $ unlift $ hooks.firstDraft partial
+            unless retry $ unlift (check $ withKey "claims" (AE.Array mempty) partial) `shouldReturn` Left "Proof was requested. Record it or explain the blocker in an unverified claim."
+            repair <- if retry then pure Nothing else unlift $ hooks.firstDraft partial
             dropped <- unlift $ check $ draft "Column exists" Impact.Unverified []
             let record claim covers = do
                   Right key <- unlift $ hooks.save (Agent.ProofScript claim "node proof.mjs" Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
@@ -3615,15 +3660,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   pure key
             when retry $ void $ record "Column exists" []
             unrelated <- unlift $ check $ matched "proof-1"
-            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, isLeft dropped, isLeft unrelated)])
+            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, gap `T.isInfixOf` fromMaybe request.prompt repair, isLeft dropped, isLeft unrelated)])
             answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
             (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
           operation -> pure $ refuse operation
         run retry = void $ runTestBgRecordingHTTP (addUTCTime (if retry then 60 else 0) frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
     run False
+    let retained = dbOne tr "SELECT state = 'completed' AND CASE WHEN ? THEN request->>'command' = 'prove' ELSE request IS NULL END FROM projects.pr_review_runs WHERE id = ?" (requested, review.id)
+    retained `shouldReturn` True
     runQueryEffect tr $ Reviews.retryRun testPid review.id
     run True
-    readIORef seen `shouldReturn` [(False, True, True), (True, True, True)]
+    retained `shouldReturn` True
+    readIORef seen `shouldReturn` [(False, True, True, True), (True, True, True, True)]
     runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` []
     dbOne tr "SELECT result #>> '{claims,0,status}' FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` ("matches" :: Text)
 
@@ -3926,40 +3974,79 @@ spec = around withTestResources $ describe "Production impact reviews" do
         let sticky = store.cacheDir </> toString testPid.toText </> "sticky"
             disk = sticky </> toString (sha256 $ toStrict $ AE.encode repository) <> ".ext4"
             key = sha256 ""
-            prefix = T.intercalate "/" ["agent-workspaces", "v1", testPid.toText, "sticky", toText $ takeFileName disk, key]
+            scope = T.intercalate "/" ["agent-workspaces", "v1", testPid.toText, "sticky", toText $ takeFileName disk] <> "/"
+            prefix = scope <> key
             maintenance = directory </> "maintenance.json"
-            maintain :: Word64 -> IO Word64
-            maintain limit = do
+            report :: Word64 -> IO AE.Value
+            report limit = do
               writeFileLBS maintenance $ AE.encode $ AE.object ["cacheDir" AE..= store.cacheDir, "remote" AE..= remote, "maxBytes" AE..= (limit :: Word64), "minFreePercent" AE..= (0 :: Int)]
-              runEff (Workspace.runWorkspaceReal $ Workspace.maintainWorkspaces maintenance) >>= either (fail . toString) (parse (field "afterBytes") . AE.toJSON)
+              runEff (Workspace.runWorkspaceReal $ Workspace.maintainWorkspaces maintenance) >>= either (fail . toString) (pure . AE.toJSON)
+            maintain limit = report limit >>= parse (field @Word64 "afterBytes")
+            backup = do
+              writeFileLBS (disk <> ".pending") $ AE.encode key
+              saved <- report (64 * 1024 * 1024 * 1024)
+              doesFileExist (disk <> ".pending") `shouldReturn` False
+              pure saved
+            uploaded = parse (field @Word64 "cacheUploadedBytes")
+            storage :: Minio.Minio value -> IO (Either Minio.MinioErr value)
             storage action = Storage.runMinio tr.trATCtx.httpManager (minioFor config) action
-            cleanup = void $ storage $ traverse_ (Minio.removeObject config.s3Bucket) [prefix <> ".zst", prefix <> ".json"]
+            objects = storage (runConduit $ Minio.listObjects config.s3Bucket (Just scope) True .| CC.sinkList) >>= either (fail . show) (\items -> pure [info | Minio.ListItemObject info <- items])
+            cleanup = objects >>= \items -> void $ storage $ traverse_ (Minio.removeObject config.s3Bucket . Minio.oiObject) items
             restore version = do
               revision' <- commit repository [("app.sh", version)]
               writeFileLBS requestFile $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= revision']
               void $ run $ preparePrivate repository
         flip finally cleanup $ withVariable "PROOF_CACHE_DRIVES" "1" do
-          writeFileBS disk "cache"
-          Posix.setFileSize disk (16 * 1024 * 1024 * 1024)
-          Posix.setFileMode disk 0o400
-          writeFileLBS (disk <> ".pending") $ AE.encode key
-          void $ maintain (64 * 1024 * 1024 * 1024)
+          let offset = 256 * 1024 * 1024
+              seed bytes = do
+                writeFileBS disk bytes
+                Posix.setFileSize disk offset
+                appendFileBS disk "unchanged"
+                Posix.setFileSize disk (16 * 1024 * 1024 * 1024)
+                Posix.setFileMode disk 0o400
+              chunks = filter (T.isSuffixOf ".zst" . Minio.oiObject) <$> objects
+          seed "cache"
+          firstBackup <- backup
+          length <$> chunks `shouldReturn` 3
+          initial <- uploaded firstBackup
+          initial `shouldSatisfy` (> 0)
+          repeated <- backup
+          uploaded repeated `shouldReturn` 0
+          parse (field @Word64 "cacheReusedBytes") repeated >>= (`shouldSatisfy` (>= initial))
+          removeFile disk
+          seed "other"
+          changed <- backup >>= uploaded
+          changed `shouldSatisfy` (\bytes -> bytes > 0 && bytes < initial)
+          length <$> chunks `shouldReturn` 4
           doesFileExist (disk <> ".archived") `shouldReturn` True
           removeFile disk
           restore "v5"
           Posix.fileSize <$> Posix.getFileStatus disk `shouldReturn` (16 * 1024 * 1024 * 1024)
+          withBinaryFile disk ReadMode \handle -> do
+            BS.hGet handle 5 `shouldReturn` "other"
+            hSeek handle AbsoluteSeek $ fromIntegral offset
+            BS.hGet handle 9 `shouldReturn` "unchanged"
           -- A new checkpoint can put the host over budget. Retire a rebuildable root before its warm package disk.
           used <- maintain (64 * 1024 * 1024 * 1024)
           after <- maintain (used - 4096)
           doesFileExist disk `shouldReturn` True
           after `shouldSatisfy` (< used)
+          legacy <- readProcessStdout_ $ proc "zstd" ["-q", "-1", "-c", disk]
           removeFile disk
-          storage (Minio.putObject config.s3Bucket (prefix <> ".zst") (CC.sourceLazy "corrupt") (Just 7) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
+          -- Same-size replacements still have to match the digest in the published index.
+          chunks >>= mapM_ \part -> do
+            let bytes = Minio.oiSize part
+            storage (Minio.putObject config.s3Bucket (Minio.oiObject part) (CC.sourceLazy $ LBS.replicate bytes 0) (Just bytes) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
           restore "v6"
           doesFileExist disk `shouldReturn` False
           storage (Minio.removeObject config.s3Bucket (prefix <> ".json")) >>= (`shouldSatisfy` isRight)
           restore "v7"
           doesFileExist disk `shouldReturn` False
+          let putLegacy suffix bytes = storage (Minio.putObject config.s3Bucket (prefix <> suffix) (CC.sourceLazy bytes) (Just $ LBS.length bytes) Minio.defaultPutObjectOptions) >>= (`shouldSatisfy` isRight)
+          putLegacy ".zst" legacy
+          putLegacy ".json" $ AE.encode $ AE.object ["sha256" AE..= sha256 (toStrict legacy), "bytes" AE..= LBS.length legacy]
+          restore "v8"
+          withBinaryFile disk ReadMode (`BS.hGet` 5) `shouldReturn` "other"
 
   it "workspacePrepare_privateBuildDoesNotDisplaceTheTrustedAncestor" \_ -> withTemp "trusted-ancestor" \directory -> do
     image <- guestImage
@@ -4317,19 +4404,26 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
   -- PR #1300's review, 2026-12-13: the setup started Postgres on a free port, but the command ran in a new shell
   -- without the setup's exports, so its integration test dialled 5432.
-  it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> do
+  it "proofCommand_seesWhatTheSetupExported" \_ -> withTemp "proof-setup-env" \bin -> withTemp "proof-fixture" \fixture -> do
     writeFileText (bin </> "asciinema") "#!/bin/sh\nwhile [ \"$1\" != --command ]; do shift; done\nsh -c \"$2\"\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
-    let check setupScript command = do
-          (_, out) <- readProcessStdout $ setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript setupScript command]
-          pure $ T.isInfixOf "monoscope-proof-failed: exit 18" $ decodeUtf8 out
+    let run args = decodeUtf8 @Text . snd <$> readProcessStdout (setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "env" $ map toString args)
+        check setupScript command = do
+          prefix <- Workspace.testPrefix \script -> run ["bash", "-c", script]
+          out <- run $ prefix <> ["bash", "-c", T.replace "/tmp/proof" (toText fixture) $ Media.proofScript setupScript command]
+          pure $ T.isInfixOf "monoscope-proof-failed: exit 18" out
     -- #1355 ran tmp-postgres without the extension its migrations require.
     initRepo bin
+    writeFiles bin [("node_modules/example/index.js", "module.exports = 18")]
+    check Nothing ("cmp node_modules/example/index.js " <> show (fixture </> "node_modules/example/index.js") <> " && exit 18") `shouldReturn` True
+    whenJustM (findExecutable "node") \node -> do
+      writeFileText (fixture </> "main.mjs") "import code from 'example'; process.exit(code)"
+      check Nothing (show node <> " " <> show (fixture </> "main.mjs")) `shouldReturn` True
     let worker = "proof-user editor > user.json && proof-start tasks sh -c 'sleep 0.1; cp user.json processed.json'"
         replay = "proof-await test -s processed.json && grep -q editor@example.invalid processed.json && proof-bench sh -c 'echo ok >> repeats' > times && grep -q Median times && [ \"$(wc -l < repeats)\" -eq 17 ] && ! proof-bench false && exit 18"
     check (Just worker) replay `shouldReturn` True
 
-    writeFileText (bin </> "proof-service") "#!/bin/sh\ncase \"$*\" in 'bin postgres@16+timescaledb') echo /opt/pg16/bin;; 'start minio') echo http://minioadmin:minioadmin@127.0.0.1:41234;; esac\n"
+    writeFileText (bin </> "proof-service") "#!/bin/sh\ncase \"$*\" in 'bin postgres@16+timescaledb') echo /opt/pg16/bin;; 'start minio') echo http://minioadmin:minioadmin@127.0.0.1:41234;; *) exit 2;; esac\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "proof-service"]
     let timescale = "case $PATH in /opt/pg16/bin:*) exit 18;; esac"
     check Nothing timescale `shouldReturn` False
@@ -4345,6 +4439,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     check Nothing minio `shouldReturn` False
     void $ commit bin [("src/support.rs", "TIMEFUSION_TEST_S3_ENDPOINT\ntimefusion-tests\n")]
     check Nothing minio `shouldReturn` True
+    writeFileText (bin </> "proof-service") "#!/bin/sh\n[ \"$*\" = 'bucket timefusion-tests' ] && echo http://127.0.0.1:41235\n"
+    check Nothing (T.replace "41234" "41235" minio) `shouldReturn` True
 
   -- Guest code can forge a shot section; the host decodes paired shots in the shared server's heap, where a PNG
   -- declaring 40000x40000 pixels (or dimensions whose product wraps Int), or a small one whose data inflates to 50 MB,
@@ -6457,6 +6553,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           listed `shouldSatisfy` isRight
           send (Memory.Write edit) `shouldReturn` created
           isLeft <$> send (Memory.Read $ uid 997) `shouldReturn` True
+        cancelledId = uid 33
         fakeAgent :: Text -> ATBackgroundCtx a -> ATBackgroundCtx a
         fakeAgent mode =
           interpose @Artifacts.AgentArtifacts
@@ -6469,6 +6566,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
             . interpose @Agent.CodeReview
               ( \env -> \case
                   Agent.ReadSessionContext (Agent.FixSubject fixId) _ -> Right . Map.lookup fixId <$> liftIO (readIORef savedFixContexts)
+                  Agent.FixRepository{} | mode == "--app-job-cancelled" -> liftIO do
+                    dbExec tr "UPDATE apis.ai_routine_runs SET status='cancelled', finished_at=now() WHERE id=(SELECT agent_run_id FROM projects.issue_fix_jobs WHERE run_id=?)" (Only cancelledId)
+                    threadDelay 10_000_000
+                    pure $ Left "finished cancelled fix"
                   Agent.FixRepository scope request queryTelemetry knowledge admit calls usage allocations checks phase validate -> localSeqUnliftIO env \unlift -> liftIO $ withSystemTempDirectory "job-fix-agent" \directory -> do
                     -- A session is saved when the agent pauses; one that ran out of time never did.
                     unless (mode == "--app-job-time-budget") $ for_ (case scope of Agent.Isolated -> Nothing; Agent.Retained _ capture -> Just capture) $ \capture -> unlift capture >>= \context -> modifyIORef' savedFixContexts (Map.insert request.request.runId context)
@@ -6679,6 +6780,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
       grantEvidence.requestedBy `shouldBe` Just user
       runQueryEffect tr (isJust <$> Fixes.claimJob testPid revokedId) `shouldReturn` False
     readIORef revokedReplies `shouldReturn` replicate 2 (True, True, True, True, True)
+    queue cancelledId
+    void $ run cancelledId "--app-job-cancelled"
+    dbOne tr "SELECT a.status='cancelled' AND j.finished_at IS NOT NULL AND j.lease_owner IS NULL AND j.result IS NULL FROM projects.issue_fix_jobs j JOIN apis.ai_routine_runs a ON a.id=j.agent_run_id WHERE j.run_id=?" (Only cancelledId) `shouldReturn` True
     let interrupted = uid 40
         retainedPage = uid 41
     queue interrupted

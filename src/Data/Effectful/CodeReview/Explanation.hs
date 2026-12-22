@@ -311,6 +311,8 @@ clipCast highlight cast = case BS8.lines cast of
 -- True
 -- >>> proofAdvice [] Nothing "console errors (1):\n  waitIdle is not defined"
 -- []
+-- >>> map (length . proofAdvice [] Nothing) ["Top-level await is currently not supported with the CommonJS output format", "Error: Cannot find module 'x'\\nRequire stack: /tmp/proof/check.ts", "Cannot find module 'x'"]
+-- [1,1,0]
 proofAdvice :: [(Text, ByteString)] -> Maybe ByteString -> Text -> [Text]
 proofAdvice shots card output =
   ["Screenshot \"" <> label <> "\" is too tight to place the change; retake it framing the row, card or panel around it, with the same locator on both sides." | (label, png) <- shots, maybe False ((< 480) . fst) (pngSize png)]
@@ -319,6 +321,8 @@ proofAdvice shots card output =
     <> ["The locator matched a hidden element, which sits in a closed dialog, menu, tab or drawer: click the control that opens it first, then wait for it; retrying the same locator fails the same way." | "resolved to hidden" `T.isInfixOf` output]
     <> ["The locator matched several elements (a hidden modal often repeats the text): use the scoped locator Playwright printed for the one you mean, such as locator('#form').getByText(...)." | "strict mode violation" `T.isInfixOf` output]
     <> ["No tests ran. Check the filter. For a test added or changed in this PR, pass testPath to record_proof and rebuild the test target in setup on both revisions." | emptyTestSelection output]
+    <> ["Use an .mts or .mjs fixture for top-level await, or call an async function from CommonJS." | "Top-level await is currently not supported" `T.isInfixOf` output]
+    <> ["Fixtures in /tmp/proof use the checkout's node_modules. For a nested package, link its node_modules there during setup and use absolute paths for repository files." | "/tmp/proof/" `T.isInfixOf` output, any (`T.isInfixOf` output) ["Cannot find module", "Cannot find package"]]
     <> ["Cabal found several targets by that name; name the component, such as cabal test pkg:test:tests." | "Ambiguous target" `T.isInfixOf` output]
     <> ["The test runner got the match text as separate words; pass it as one argument with --test-option=--match --test-option='the full text'." | "unexpected argument" `T.isInfixOf` output, "Test suite" `T.isInfixOf` output]
 

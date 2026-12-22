@@ -3,6 +3,7 @@
 // image resolution preserves builds used by pending creation and retained checkpoints.
 import { cloneDisk, publishDisk } from './cache-disk.mjs';
 import { jsonLines } from './jsonl.mjs';
+import { park, wake } from './standby.mjs';
 import { documentCache } from './egress.mjs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -65,7 +66,9 @@ function backing(path, image, parent) {
   return { data, relocated: true };
 }
 
-let vm, delta, temporary, resolved, cache, clean, preparing;
+let vm, delta, temporary, resolved, cache, clean, preparing, standby;
+delete process.env.PROOF_STANDBY_DIR;
+delete process.env.PROOF_STANDBY_MB;
 delete process.env.PROOF_CACHE_DISK;
 async function attach(base, source) {
   if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
@@ -90,7 +93,24 @@ try {
     const { tag, contents } = JSON.parse(line);
     let result = [];
     try {
+      if (standby === 'parked' && tag !== 'Wake' && tag !== 'Close') throw new Error('Guest parked');
       switch (tag) {
+        case 'Preboot':
+          if (standby || vm || preparing) throw new Error('Invalid standby');
+          result = process.platform === 'linux' && process.arch === 'x64' && process.env.PROOF_CACHE_DRIVES === '1' &&
+            existsSync('/dev/kvm') && existsSync('/usr/local/libexec/qemu-seccomp/wrapper');
+          standby = result ? 'armed' : 'disabled';
+          break;
+        case 'Park':
+          if (standby !== 'armed' || !vm) throw new Error('Invalid park');
+          await park(temporary, controller.signal);
+          standby = 'parked';
+          break;
+        case 'Wake':
+          if (standby !== 'parked') throw new Error('Invalid wake');
+          await wake(temporary, vm, controller.signal);
+          standby = 'used';
+          break;
         case 'Resolve': {
           const selected = resolveImageSelector(contents);
           const image = selected.source === 'path' ? importImageFromDirectory(selected.assetDir) : selected;
@@ -98,7 +118,7 @@ try {
           result = { assetDir: image.assetDir, buildId: image.buildId }; break;
         }
         case 'AttachCache':
-          if (vm) throw new Error('Already running');
+          if (vm || standby) throw new Error('Already running');
           preparing = true;
           await attach(...contents);
           break;
@@ -114,6 +134,11 @@ try {
           const snapshot = tag === 'Create' ? undefined : contents[1];
           const config = snapshot ? contents[0] : contents;
           if (vm || config.isolation !== 'registry_cow') throw new Error('Invalid sandbox transition');
+          if (standby === 'armed') {
+            if (tag === 'BuildHead' || config.memoryMiB !== 6144) throw new Error('Invalid standby shape');
+            process.env.PROOF_STANDBY_DIR = dirname(scratch());
+            process.env.PROOF_STANDBY_MB = String(config.memoryMiB);
+          }
           const options = { sessionLabel: 'monoscope-native-workspace', cpus: config.cpus, memory: `${config.memoryMiB}M`,
             sandbox: { imagePath: config.imagePath, netEnabled: true,
               ...(process.arch === 'x64' && { append: 'console=ttyS0 initramfs_async=1 quiet' }) }, httpHooks, rootfs: { mode: 'cow', size: '64G' },

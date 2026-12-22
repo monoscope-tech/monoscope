@@ -803,6 +803,14 @@ retryRun pid rid =
     <> requeueJobs
 
 
+-- Repository-wide proofs run without service access and cannot save a shared setup.
+setupRepositories :: HI.Sql
+setupRepositories =
+  [HI.sql|SELECT m.project_id, lower(m.owner), lower(m.repo)
+    FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
+    WHERE m.service IS NOT NULL AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL|]
+
+
 latestSetupSource :: DB es => ProjectId -> Text -> Text -> Eff es (Maybe ReviewRun)
 latestSetupSource pid owner repo =
   listToMaybe
@@ -811,9 +819,7 @@ latestSetupSource pid owner repo =
   t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
   AND r.revision = t.latest_revision AND r.state = #{Completed}
   AND (t.lease_until IS NULL OR t.lease_until < now())
-  AND EXISTS (SELECT 1 FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
-    WHERE m.project_id = t.project_id AND lower(m.owner) = t.owner AND lower(m.repo) = t.repo
-      AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL)|]
+  AND (t.project_id, t.owner, t.repo) IN (^{setupRepositories})|]
 
 
 data SetupTrigger = AfterReview | AfterMerge | WorkerUpgrade Text
@@ -828,7 +834,8 @@ queueSetupRun trigger run = do
         WorkerUpgrade version -> (True, Just version)
   Hasql.interpExecute_
     $ [HI.sql|WITH needed AS (
-      SELECT 1 WHERE (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
+      SELECT 1 WHERE (#{run.projectId}, #{run.owner}, #{run.repo}) IN (^{setupRepositories})
+        AND (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
             AND (failure IS NOT NULL OR stage < 4 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
         OR (EXISTS (SELECT 1 FROM projects.pr_review_proofs WHERE run_id = #{run.id})
@@ -1224,19 +1231,18 @@ carriedKey revision key = if "@" `T.isInfixOf` key then key else key <> "@" <> T
 
 -- A retry clears the published result. A later review that omitted a claim
 -- does not resolve it, so use the latest verdict per title on this exact run.
-unverifiedClaims :: DB es => ReviewRun -> Eff es [Text]
+unverifiedClaims :: DB es => ReviewRun -> Eff es [(Text, Text)]
 unverifiedClaims run =
-  map HI.getOneColumn
-    <$> Hasql.interp
-      [HI.sql|WITH latest AS (
-        SELECT DISTINCT ON (claim->>'title') claim->>'title' AS title, claim->>'status' AS status, r.started_at
+  Hasql.interp
+    [HI.sql|WITH latest AS (
+        SELECT DISTINCT ON (claim->>'title') claim->>'title' AS title, claim->>'status' AS status, claim->>'summary' AS gap, r.started_at
         FROM apis.ai_routine_runs r
         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.findings->'claims') = 'array' THEN r.findings->'claims' ELSE '[]' END) claim
         WHERE r.project_id = #{run.projectId} AND r.source = #{Issues.TriggeredRun $ Issues.PullRequestReview run.id}
           AND r.status IN (#{Issues.RunSucceeded}, #{Issues.RunNoFindings}) AND claim->>'status' <> 'skipped'
         ORDER BY claim->>'title', r.started_at DESC, r.id DESC
       )
-      SELECT title FROM latest WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120
+      SELECT title, left(coalesce(gap, ''), 400) FROM latest WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120
       ORDER BY started_at DESC, title LIMIT 12|]
 
 
@@ -1259,7 +1265,8 @@ setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
 setupsToRecheck worker =
   Hasql.interp
     [HI.sql|SELECT project_id, owner, repo FROM projects.pr_review_proof_recipes
-      WHERE (stage >= 3 OR good_setup IS NOT NULL) AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}|]
+      WHERE (stage >= 3 OR good_setup IS NOT NULL) AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}
+        AND (project_id, owner, repo) IN (^{setupRepositories})|]
 
 
 -- | (proven, blocked) claims in this repository's two latest earlier finished reviews that made claims, newest

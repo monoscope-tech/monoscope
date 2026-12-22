@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.AgentWorkspace (Workspace, CheckRuntime (..), Workload, Trial (..), Speedup (..), measuredSpeedup, testArtifactHash, RestoreStages (..), checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
+module Data.Effectful.AgentWorkspace (Workspace, CheckRuntime (..), Workload, Trial (..), Speedup (..), measuredSpeedup, testArtifactHash, RestoreStages (..), checkLogLimit, Options (..), PruneOptions (..), PruneReport, pruneBudgetMet, pruneWorkspaces, MaintenanceReport, maintenanceBudgetMet, maintainWorkspaces, CacheAccess (..), Operation (..), Prepared, CacheReport (..), preparedCache, Outcome (..), Start (..), preparedOutcome, CheckpointSummary, checkpointSummary, Leased (..), Request, mkRequest, leaseWorkspace, Baseline, leasedBaseline, Snapshot (..), verifySnapshot, mkFingerprint, captureSnapshot, prepareHead, Revision, mkRevision, revisionText, TestArtifact (..), mkTestArtifact, AllocationReceipt, AllocationOutcome (..), allocationId, allocationAttempt, agentResources, hostAllocation, RPC, resolvePinned, Pool (..), Seat (..), Slots (..), hostSlots, buildSeconds, withSlot, withSandboxRelease, Command (..), Sandbox (..), Isolation (..), GuestCommand (..), Copy (..), LoggedCommand (..), Overflow (..), Execution (..), LogExit (..), Image (..), ImageId (..), agentCommand, testPrefix, checkoutGuest, withOwner, RegressionRequest, mkRegressionRequest, verifyRegression, Standby, withStandby, preboot, verifyPlanned, compileFailed, regressionLogs, Side (..), TestFiles, TestPatchError (..), testPatchErrorText, renderTestPatch, RegressionOptions (..), VmShape (..), RegressionResult, RegressionError (..), regressionErrorText, runWorkspace, withWorkspace, runRegression, runWorkspaceReal, runWorkspaceTest) where
 
 import Conduit (runConduit, (.|))
 import Control.Exception qualified as Exception
@@ -15,6 +15,7 @@ import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum, isAscii, isControl)
 import Data.Conduit.Combinators qualified as CC
+import Data.IntMap.Strict qualified as IntMap
 import Data.Sequence qualified as Seq
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, getCurrentTime, nominalDay)
@@ -40,7 +41,7 @@ import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMis
 import System.Environment (getEnvironment)
 import System.FileLock (SharedExclusive (..), lockFile, tryLockFile, unlockFile, withFileLock, withTryFileLock)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
-import System.IO (hClose, withBinaryFile)
+import System.IO (SeekMode (AbsoluteSeek), hClose, hSeek, withBinaryFile)
 import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError, userError)
 import System.IO.Temp (createTempDirectory, withSystemTempDirectory, withTempDirectory, withTempFile)
 import System.Posix.Files qualified as Posix
@@ -49,10 +50,11 @@ import System.Posix.Process (getParentProcessID)
 import System.Posix.Signals qualified as Signal
 import System.Posix.Unistd (SystemID (..), fileSynchronise, getSystemID)
 import System.Process.Typed (ExitCode (..), byteStringInput, createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout_, setCreateGroup, setEnv, setStderr, setStdin, setStdout, startProcess, stopProcess, waitExitCode, withProcessTerm)
-import UnliftIO.Async (forConcurrently_, withAsync)
+import UnliftIO.Async (cancel, concurrently, forConcurrently_, pooledForConcurrentlyN, wait, withAsync)
 import UnliftIO.Concurrent (myThreadId, threadDelay)
 import UnliftIO.Exception (bracket, bracketOnError, catchAny, evaluate, handleAny, onException, throwIO, throwTo, tryAny)
 import UnliftIO.MVar (withMVar)
+import UnliftIO.MVar qualified as MVar
 import UnliftIO.Timeout qualified as Timeout
 import "cryptonite" Crypto.Hash (Context, Digest, SHA256, hash, hashFinalize, hashInit, hashUpdate, hashlazy)
 
@@ -305,7 +307,7 @@ data MaintenanceOptions = MaintenanceOptions {cacheDir :: FilePath, remote :: Fi
   deriving anyclass (AE.FromJSON)
 
 
-data MaintenanceReport = MaintenanceReport {diskUsedPercent :: Maybe Double, beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], removedImages :: [FilePath], recoveries :: [StageRecovery]}
+data MaintenanceReport = MaintenanceReport {diskUsedPercent :: Maybe Double, beforeBytes :: Word64, afterBytes :: Word64, targetBytes :: Word64, projects :: [PruneReport], failures :: [ProjectId], unrecognized :: [FilePath], removedImages :: [FilePath], recoveries :: [StageRecovery], cacheUploadedBytes :: Maybe Word64, cacheReusedBytes :: Maybe Word64}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
@@ -589,6 +591,9 @@ data Command result where
   PublishCache :: () -> Command Bool
   BuildHead :: (Sandbox, FilePath, FilePath) -> Command ()
   ResumeHead :: (Sandbox, FilePath, FilePath) -> Command ResumeResult
+  Preboot :: () -> Command Bool
+  Park :: () -> Command ()
+  Wake :: () -> Command ()
   GetIdentity :: () -> Command (UUIDId "agent_allocation")
   ExecuteLogged :: LoggedCommand -> Command LogExit
   Close :: () -> Command ()
@@ -608,7 +613,7 @@ instance AE.FromJSON ResumeResult where
     _ -> flip ResumeResult Nothing <$> AE.parseJSON value
 
 
-data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Word64, setupMs :: Maybe Word64, pgHit :: Maybe Bool, pgReadyMs :: Maybe Word64, listenerSha256 :: Maybe Fingerprint, benchmark :: Maybe Trial}
+data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Word64, prebootMs :: Maybe Word64, wakeMs :: Maybe Word64, setupMs :: Maybe Word64, pgHit :: Maybe Bool, pgReadyMs :: Maybe Word64, listenerSha256 :: Maybe Fingerprint, benchmark :: Maybe Trial}
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON)
 
@@ -616,7 +621,7 @@ data CheckRuntime = CheckRuntime {restore :: Maybe RestoreStages, readyMs :: Wor
 -- Replaying an older receipt must produce the identical JSON object.
 instance AE.ToJSON CheckRuntime where
   toJSON timing = case AE.genericToJSON AE.defaultOptions timing of
-    AE.Object fields | isNothing timing.benchmark -> AE.Object $ KM.delete "benchmark" fields
+    AE.Object fields -> AE.Object $ foldr KM.delete fields (["benchmark" | isNothing timing.benchmark] <> ["prebootMs" | isNothing timing.prebootMs] <> ["wakeMs" | isNothing timing.wakeMs])
     value -> value
 
 
@@ -716,12 +721,12 @@ instance AE.FromJSON ArtifactInput where
 
 
 data Snapshot = Snapshot {path :: FilePath, sha256 :: Fingerprint}
-  deriving stock (Generic)
+  deriving stock (Eq, Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data Baseline = Pristine | PreparedCheckpoint Snapshot
-  deriving stock (Generic)
+  deriving stock (Eq, Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
@@ -1000,9 +1005,11 @@ maintain options = do
     let oldest = sortWith (\(used, _, _) -> used) disks
         expiry = addUTCTime (negate $ 14 * nominalDay) now
     pending <- filterM (\(_, _, path) -> doesFileExist (path <> ".pending")) oldest
-    backupFailures <- forM (take 2 pending) \(_, pid, path) -> do
-      outcome <- tryAny $ Timeout.timeout (90 * 1000000) $ backupCache options.remote pid path
-      pure [pid | isNothing $ join $ rightToMaybe outcome]
+    (backupFailures, backups) <-
+      partitionEithers <$> forM (take 2 pending) \(_, pid, path) -> do
+        outcome <- tryAny $ Timeout.timeout (90 * 1000000) $ backupCache options.remote pid path
+        pure $ maybeToRight pid $ join $ rightToMaybe outcome
+    let transferred measure = viaNonEmpty (sum . fmap measure) backups
     space <- rightToMaybe <$> tryAny (diskSpace root)
     let pressure = options.minFreePercent /= Just 0 && maybe False (\(size, free) -> free < size `div` 5) space
     usedAfterRecovery <- allocated root
@@ -1044,7 +1051,7 @@ maintain options = do
           (size, free) <- space
           guard (size > 0)
           pure $ 100 * (1 - fromIntegral free / fromIntegral size)
-    pure $ MaintenanceReport utilization before after budget (reverse reports) (concat backupFailures <> reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] removedImages (concat [actions | (_, Right actions) <- recovery])
+    pure $ MaintenanceReport utilization before after budget (reverse reports) (backupFailures <> reverse failed) [name | name <- names, name /= ".maintenance.lock", maybe True (`notElem` recognized) $ project name] removedImages (concat [actions | (_, Right actions) <- recovery]) (transferred fst) (transferred snd)
   where
     allocated path = measureAllocation $ one path
     diskSpace :: FilePath -> IO (Word64, Word64)
@@ -1427,11 +1434,41 @@ testArtifactHash :: TestArtifact -> Text
 testArtifactHash artifact = digestText $ artifactHash $ Artifact artifact.script (Just artifact.testPatch) artifact.failureMessage artifact.benchmark
 
 
-runWorkload :: RPC -> Workload -> IO (Maybe Trial)
-runWorkload rpc (Workload argv) = runMaybeT do
+verifierCommand :: [Text] -> GuestCommand
+verifierCommand args = GuestCommand (agentCommand args) (Just "/workspace") False
+
+
+verifierPrefix :: RPC -> IO [Text]
+verifierPrefix rpc = testPrefix \command -> (.stdout) <$> rpc @Execution (Execute $ verifierCommand ["/bin/bash", "--noprofile", "--norc", "-c", command])
+
+
+-- TimeFusion assumes its test bucket exists. Set it up once, outside the timed runs.
+-- Keep the curl fallback for guests with the earlier proof kit.
+testPrefix :: (Text -> IO Text) -> IO [Text]
+testPrefix run = do
+  endpoint <-
+    run
+      """
+      if [ -d src ] && command -v proof-service >/dev/null && git -c safe.directory='*' grep -q TIMEFUSION_TEST_S3_ENDPOINT -- 'src/*.rs'; then
+        if url=$(proof-service bucket timefusion-tests 2>/dev/null); then
+          echo "$url"
+        elif s3=$(proof-service start minio) && [[ $s3 =~ ^http://minioadmin:minioadmin@127[.]0[.]0[.]1:[0-9]+$ ]]; then
+          case $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -X PUT "$s3/timefusion-tests") in
+            200|409) echo "http://${s3#*@}" ;;
+          esac
+        fi
+      fi
+      """
+  pure case T.stripPrefix "http://127.0.0.1:" (T.strip endpoint) >>= readMaybe @Int . toString of
+    Just port | port > 0 && port <= 65535 -> ["/usr/bin/env", "TIMEFUSION_TEST_S3_ENDPOINT=http://127.0.0.1:" <> show port]
+    _ -> []
+
+
+runWorkload :: ([Text] -> IO Execution) -> Workload -> IO (Maybe Trial)
+runWorkload run (Workload argv) = runMaybeT do
   let execute = do
         start <- liftIO getMonotonicTimeNSec
-        result <- liftIO $ rpc @Execution $ Execute $ GuestCommand (agentCommand $ toList argv) (Just "/workspace") False
+        result <- liftIO $ run (toList argv)
         end <- liftIO getMonotonicTimeNSec
         let output = encodeUtf8 result.stdout
         guard $ result.exitCode == 0 && end > start && BS.length output <= 4096 && not (T.null $ T.strip result.stdout) && not (T.any (== '\xfffd') result.stdout)
@@ -1444,19 +1481,174 @@ runWorkload rpc (Workload argv) = runMaybeT do
   Trial <$> replicateM 15 sample <*> pure expected
 
 
+data Verifier = Verifier {rpc :: RPC, vmId :: Text, stages :: Maybe RestoreStages, restoreMs :: Maybe Double, restoreBytesCopied :: Maybe Word64}
+
+
+data Preloaded = Preloaded {digest :: Fingerprint, prefix :: [Text], prebootMs :: Word64, wakeMs :: Maybe Word64}
+
+
+data Admission = Allocate Pool | Parked ((Verifier -> Preloaded -> IO ()) -> IO ())
+
+
+data Standby = Standby {preboot :: IO (), claim :: RegressionOptions -> RegressionRequest Artifact -> (Maybe (Side -> Admission) -> IO ()) -> IO ()}
+
+
+noStandby :: Standby
+noStandby = Standby pass $ \_ _ use -> use Nothing
+
+
+-- A plan may get one pair for this exact lease. The guests never run user commands before handoff.
+-- Keep the slot locks, bridge and snapshot lease until both closers have returned.
+withStandby :: RegressionOptions -> Maybe Request -> ImageId -> Baseline -> IO (Maybe Baseline) -> Revision -> (Standby -> IO a) -> IO a
+withStandby options (Just lease) image baseline readHead revision action | options.shape == Standard = do
+  plan <- newEmptyMVar
+  demand <- newEmptyMVar
+  offer <- newEmptyMVar
+  let park checkout target ref use = do
+        ready <- newEmptyMVar
+        done <- newEmptyMVar
+        let build = withSandbox Held options.bridge \rpc -> do
+              start <- getMonotonicTimeNSec
+              capable <- rpc $ Preboot ()
+              verifier <- startVerifier options checkout image baseline target rpc
+              checkoutVerifier verifier target ref invalid
+              digest <- sealVerifier options.artifactDir verifier invalid
+              prefix <- verifierPrefix rpc
+              suspend <- if capable then isNothing <$> MVar.tryReadMVar demand else pure False
+              when suspend $ rpc $ Park ()
+              end <- getMonotonicTimeNSec
+              let resume = do
+                    before <- getMonotonicTimeNSec
+                    rpc $ Wake ()
+                    after <- getMonotonicTimeNSec
+                    pure $ (after - before) `div` 1000000
+              putMVar ready $ Just (verifier, Preloaded digest prefix ((end - start) `div` 1000000) <$> if suspend then Just <$> resume else pure Nothing)
+              takeMVar done
+        withAsync (build `Exception.finally` void (MVar.tryPutMVar ready Nothing)) \task -> do
+          let takeGuest = do
+                (verifier, resume) <- takeMVar ready >>= maybe invalid pure
+                pure do
+                  loaded <- resume
+                  pure $ Parked \run -> run verifier loaded `Exception.finally` (putMVar done () >> wait task)
+          use takeGuest (wait task)
+      reserve = do
+        readMVar plan
+        withSlot SparePair do
+          checkout <- canonicalizePath options.checkout
+          headSnapshot <- readHead
+          writeFileBS (options.artifactDir </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
+          park checkout baseline lease.base \base closeBase ->
+            park checkout (fromMaybe baseline headSnapshot) revision \candidate closeHead -> do
+              pair <- Timeout.timeout 25000000 $ (,) <$> base <*> candidate
+              for_ pair \(wakeBase, wakeHead) -> do
+                wanted <- Timeout.timeout 45000000 $ readMVar demand
+                for_ wanted \() -> do
+                  (left, right) <- maybe invalid pure =<< Timeout.timeout 5000000 (concurrently wakeBase wakeHead)
+                  putMVar offer $ Just (headSnapshot, \case Base -> left; Head -> right)
+                  closeBase >> closeHead
+      matches :: RegressionOptions -> RegressionRequest Artifact -> Maybe Baseline -> Bool
+      matches current request cached =
+        current.shape
+          == Standard
+          && current.checkout
+          == options.checkout
+          && current.image
+          == options.image
+          && current.bridge
+          == options.bridge
+          && request.projectId
+          == lease.projectId
+          && request.base
+          == lease.base
+          && request.imageBuildId
+          == image
+          && request.workspace
+          == baseline
+          && request.headWorkspace
+          == cached
+          && case request.revisions of Compare base candidate -> base == lease.base && candidate == revision; _ -> False
+  withAsync (reserve `Exception.finally` void (MVar.tryPutMVar offer Nothing)) \worker -> do
+    let claim :: RegressionOptions -> RegressionRequest Artifact -> (Maybe (Side -> Admission) -> IO ()) -> IO ()
+        claim current request use = do
+          planned <- isJust <$> MVar.tryReadMVar plan
+          firstCheck <- if planned then MVar.tryPutMVar demand () else pure False
+          if not firstCheck
+            then use Nothing
+            else flip Exception.finally (cancel worker) do
+              pair <- if isNothing request.artifact.testPatch then takeMVar offer else pure Nothing
+              case pair of
+                Just (cached, guests) | matches current request cached -> use $ Just guests
+                _ -> cancel worker >> use Nothing
+    action $ Standby (void $ MVar.tryPutMVar plan ()) claim
+withStandby _ _ _ _ _ _ action = action noStandby
+
+
+startVerifier :: RegressionOptions -> FilePath -> ImageId -> Baseline -> Baseline -> RPC -> IO Verifier
+startVerifier options checkout imageId baseline target rpc = do
+  image <- resolvePinned rpc options.image $ Just imageId
+  ensure $ image.buildId == imageId
+  let Resources{cpus, memoryMiB} = shapeResources options.shape
+      sandbox = Sandbox image.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", checkout)
+  (stages, restoreMs, restoreBytesCopied) <- case target of
+    Pristine -> rpc (Create sandbox) $> (Nothing, Nothing, Nothing)
+    PreparedCheckpoint snapshot -> do
+      start <- getMonotonicTimeNSec
+      verifySnapshot snapshot
+      resume <- case baseline of
+        PreparedCheckpoint base | base.path /= snapshot.path -> do
+          verifySnapshot base
+          pure $ ResumeHead (sandbox, snapshot.path, base.path)
+        _ -> pure $ Resume (sandbox, snapshot.path)
+      ResumeResult copied profile <- rpc resume
+      ready <- getMonotonicTimeNSec
+      pure (profile, Just $ fromIntegral (ready - start) / 1000000, Just copied)
+  UUIDId allocation <- rpc $ GetIdentity ()
+  pure $ Verifier rpc (UUID.toText allocation) stages restoreMs restoreBytesCopied
+
+
+checkedRoot :: RPC -> IO () -> NonEmpty Text -> IO Text
+checkedRoot rpc failed argv = do
+  result <- rpc @Execution $ Execute $ GuestCommand argv (Just "/") False
+  unless (result.exitCode == 0) $ failed >> invalid
+  pure result.stdout
+
+
+checkoutVerifier :: Verifier -> Baseline -> Revision -> IO () -> IO ()
+checkoutVerifier Verifier{rpc} target revision failed =
+  checkoutGuest (checkedRoot rpc failed) (case target of Pristine -> False; PreparedCheckpoint{} -> True) (revisionText revision)
+
+
+sealVerifier :: FilePath -> Verifier -> IO () -> IO Fingerprint
+sealVerifier directory Verifier{rpc} failed = do
+  void $ checkedRoot rpc failed $ "/bin/bash" :| ["--noprofile", "--norc", "-c", "git -c safe.directory=/workspace -C /workspace ls-files -z > /run/monoscope-baseline-paths"]
+  rpc @() $ CopyFile $ Copy (directory </> "fingerprint.sh") "/run/monoscope-fingerprint.sh"
+  verifierHash rpc "/run/monoscope-baseline-paths"
+
+
+verifierHash :: RPC -> Text -> IO Fingerprint
+verifierHash rpc paths = do
+  result <- rpc @Execution $ Execute $ GuestCommand ("/bin/bash" :| ["--noprofile", "--norc", "/run/monoscope-fingerprint.sh", paths]) (Just "/workspace") False
+  ensure $ result.exitCode == 0
+  maybe invalid pure $ viaNonEmpty head (words result.stdout) >>= mkFingerprint
+
+
 verifyRegression :: RegressionOptions -> RegressionRequest ArtifactInput -> IO RegressionResult
-verifyRegression options request = do
+verifyRegression = verifyPlanned noStandby
+
+
+verifyPlanned :: Standby -> RegressionOptions -> RegressionRequest ArtifactInput -> IO RegressionResult
+verifyPlanned standby options request = do
   artifact <- case request.artifact of
     ExistingArtifact value -> pure value
     FileArtifact script files failure benchmark -> do
       let Revision base = request.base
       patch <- renderTestPatch options.checkout base files >>= either (throwIO . TestFilesRejected) pure
       pure $ Artifact script (Just patch) failure benchmark
-  verifyArtifactRegression options request{artifact}
+  verifyArtifactRegression standby options request{artifact}
 
 
-verifyArtifactRegression :: RegressionOptions -> RegressionRequest Artifact -> IO RegressionResult
-verifyArtifactRegression options request = do
+verifyArtifactRegression :: Standby -> RegressionOptions -> RegressionRequest Artifact -> IO RegressionResult
+verifyArtifactRegression standby options request = do
   let artifact = request.artifact
       revisions = case request.revisions of BaseOnly baseline -> (Base, baseline) :| []; HeadOnly candidate -> (Head, candidate) :| []; Compare baseline candidate -> (Base, baseline) :| [(Head, candidate)]
       identifierText (Identifier value) = toString $ UUID.toText value
@@ -1497,6 +1689,7 @@ verifyArtifactRegression options request = do
     Posix.setFileMode directory 0o700
     sync root
     privateWrite (directory </> "script.sh") $ encodeUtf8 artifact.script
+    privateWrite (directory </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
     for_ artifact.testPatch $ privateWrite (directory </> "test.patch") . encodeUtf8
     traverse_ sync $ [directory </> "script.sh"] <> [directory </> "test.patch" | isJust artifact.testPatch]
     executions <- newIORef []
@@ -1509,62 +1702,47 @@ verifyArtifactRegression options request = do
           persist Running
         -- A patch must be frozen on base before checking head. Independent sides can
         -- share the last free slot in turn instead of waiting for two and timing out.
-        eachSide prove
-          | isNothing artifact.testPatch
-          , Compare{} <- request.revisions
-          , options.shape == Standard =
-              withSlots VerifierPair \available ->
-                if available == 2 then forConcurrently_ revisions (prove Held) else for_ revisions (prove Held)
-          | otherwise = for_ revisions (prove $ VerifierPool options.shape)
+        eachSide prove = standby.claim options request $ \case
+          Just guests -> forConcurrently_ revisions $ \pair -> prove (guests $ fst pair) pair
+          Nothing
+            | isNothing artifact.testPatch
+            , Compare{} <- request.revisions
+            , options.shape == Standard ->
+                withSlots VerifierPair \available ->
+                  if available == 2 then forConcurrently_ revisions (prove $ Allocate Held) else for_ revisions (prove $ Allocate Held)
+            | otherwise -> for_ revisions (prove $ Allocate $ VerifierPool options.shape)
     persist Running
     flip onException (persist Incomplete) do
-      eachSide \pool (side, revision) -> do
+      requested <- getMonotonicTimeNSec
+      eachSide \admission (side, revision) -> do
         released <- all ((/= CleanupFailed) . (.status)) <$> readIORef receipts
         when released do
           key <- (\identifier -> ExecutionKey (Identifier identifier) side revision) <$> UUID4.nextRandom
           atomicModifyIORef'_ executions (<> [Pending key])
           persist Running
-          started <- getMonotonicTimeNSec
+          started <- case admission of Allocate{} -> getMonotonicTimeNSec; Parked{} -> pure requested
           observation <- newIORef $ Measurement Blocked Nothing (shapeResources options.shape) Unpriced 0 0 (sha "") "" Nothing Nothing (Just "Check did not complete with usable execution evidence") Nothing Nothing Nothing Nothing Nothing Nothing Nothing
           let logPath = directory </> (if side == Base then "base.log" else "head.log")
               change f = modifyIORef' observation f >> readIORef observation >>= update key
+              failed message = change $ \measured -> measured{reason = Just message}
+              preparationFailed = failed "Verifier preparation failed"
               checked :: RPC -> NonEmpty Text -> IO Text
-              checked = checkedWith "Verifier preparation failed"
+              checked rpc = checkedRoot rpc preparationFailed
               checkedWith :: Text -> RPC -> NonEmpty Text -> IO Text
-              checkedWith message rpc argv = do
-                result <- rpc @Execution $ Execute $ GuestCommand argv (Just "/") False
-                unless (result.exitCode == 0) do
-                  change $ \measured -> measured{reason = Just message}
-                  invalid
-                pure result.stdout
+              checkedWith message rpc = checkedRoot rpc $ failed message
+              withVerifier run = case admission of
+                Allocate pool -> withSandbox pool options.bridge \rpc -> do
+                  verifier <- startVerifier options checkout request.imageBuildId request.workspace (baselineFor side) rpc
+                  run verifier Nothing
+                Parked use -> use $ \verifier loaded -> run verifier $ Just loaded
               copy :: RPC -> FilePath -> Text -> IO ()
               copy rpc path destination = rpc @() $ CopyFile $ Copy path destination
           privateWrite logPath ""
           -- A side's setup can build the head before it runs; a change to a widely imported Haskell module
           -- rebuilds much of the project even from a warm workspace.
-          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withSandbox pool options.bridge \rpc -> do
-            image <- resolvePinned rpc options.image $ Just request.imageBuildId
-            ensure $ image.buildId == request.imageBuildId
-            let Resources{cpus, memoryMiB} = shapeResources options.shape
-                sandbox = Sandbox image.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", checkout)
-            stages <- case baselineFor side of
-              Pristine -> rpc (Create sandbox) $> Nothing
-              PreparedCheckpoint snapshot -> do
-                startedRestore <- getMonotonicTimeNSec
-                verifySnapshot snapshot
-                resume <- case request.workspace of
-                  PreparedCheckpoint base | base.path /= snapshot.path -> do
-                    verifySnapshot base
-                    pure $ ResumeHead (sandbox, snapshot.path, base.path)
-                  _ -> pure $ Resume (sandbox, snapshot.path)
-                ResumeResult copied profile <- rpc resume
-                ready <- getMonotonicTimeNSec
-                change $ \measured -> measured{restoreMs = Just $ fromIntegral (ready - startedRestore) / 1000000, restoreBytesCopied = Just copied}
-                pure profile
-            UUIDId allocation <- rpc $ GetIdentity ()
-            let vm = UUID.toText allocation
-            change $ \measured -> measured{vmId = Just vm}
-            checkoutGuest (checked rpc) (case baselineFor side of Pristine -> False; PreparedCheckpoint{} -> True) (revisionText revision)
+          outcome <- tryAny $ Timeout.timeout (options.sideSeconds * 1000000) $ withVerifier \verifier@Verifier{rpc, vmId, stages, restoreMs, restoreBytesCopied} preloaded -> do
+            change $ \measured -> measured{vmId = Just vmId, restoreMs, restoreBytesCopied}
+            when (isNothing preloaded) $ checkoutVerifier verifier (baselineFor side) revision preparationFailed
             for_ artifact.testPatch \_ -> do
               copy rpc (directory </> "test.patch") "/run/monoscope-test.patch"
               void $ checked rpc $ "/bin/chmod" :| ["0444", "/run/monoscope-test.patch"]
@@ -1584,37 +1762,32 @@ verifyArtifactRegression options request = do
                       invalid
                     pure Retained
               change $ \measured -> measured{testPatchDisposition = Just placement}
-            void $ checked rpc $ "/bin/bash" :| ["--noprofile", "--norc", "-c", "git -c safe.directory=/workspace -C /workspace ls-files -z > /run/monoscope-baseline-paths"]
+            before <- maybe (sealVerifier directory verifier preparationFailed) (pure . (.digest)) preloaded
             copy rpc (directory </> "script.sh") "/run/monoscope-regression.sh"
-            privateWrite (directory </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
-            copy rpc (directory </> "fingerprint.sh") "/run/monoscope-fingerprint.sh"
-            let sourceHash paths = do
-                  result <- rpc @Execution $ Execute $ GuestCommand ("/bin/bash" :| ["--noprofile", "--norc", "/run/monoscope-fingerprint.sh", paths]) (Just "/workspace") False
-                  ensure $ result.exitCode == 0
-                  maybe invalid pure $ viaNonEmpty head (words result.stdout) >>= mkFingerprint
-            before <- sourceHash "/run/monoscope-baseline-paths"
             change $ \measured -> measured{sourceBefore = Just before}
             for_ artifact.testPatch \_ -> do
-              frozen <- sourceHash "/run/monoscope-test-paths"
+              frozen <- verifierHash rpc "/run/monoscope-test-paths"
               change $ \measured -> measured{testFilesSha256 = Just frozen}
               prior <- readIORef executions
               let firstFrozen = viaNonEmpty head prior >>= \case Measured _ measured -> measured.testFilesSha256; _ -> Nothing
               when (side == Head && firstFrozen /= Just frozen) do
                 change $ \measured -> measured{reason = Just "Candidate changed the frozen regression files"}
                 invalid
+            prefix <- maybe (verifierPrefix rpc) (pure . (.prefix)) preloaded
+            let check = verifierCommand . (prefix <>)
             preparedAt <- getMonotonicTimeNSec
-            let timing = CheckRuntime stages ((preparedAt - started) `div` 1000000) Nothing Nothing Nothing Nothing
+            let timing = CheckRuntime stages ((preparedAt - started) `div` 1000000) ((.prebootMs) <$> preloaded) (preloaded >>= (.wakeMs)) Nothing Nothing Nothing Nothing
             change $ \measured -> measured{runtime = Just $ timing Nothing}
-            result <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (GuestCommand (agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-regression.sh"]) (Just "/workspace") False) logPath checkLogLimit CloseSandbox
+            result <- rpc @LogExit $ ExecuteLogged $ LoggedCommand (check ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-regression.sh"]) logPath checkLogLimit CloseSandbox
             case result of
               LogLimit -> change $ \measured -> measured{status = OutputLimit, reason = Just "Check output limit"}
               Exited exit -> do
                 change $ \measured -> measured{exitCode = Just exit}
-                afterTest <- sourceHash "/run/monoscope-baseline-paths"
+                afterTest <- verifierHash rpc "/run/monoscope-baseline-paths"
                 (after, trial) <- case artifact.benchmark of
                   Just workload | afterTest == before -> do
-                    samples <- runWorkload rpc workload
-                    (,samples) <$> sourceHash "/run/monoscope-baseline-paths"
+                    samples <- runWorkload (rpc . Execute . check) workload
+                    (,samples) <$> verifierHash rpc "/run/monoscope-baseline-paths"
                   _ -> pure (afterTest, Nothing)
                 let runtime = Just $ timing trial
                 change $ \measured -> measured{runtime}
@@ -1632,6 +1805,7 @@ verifyArtifactRegression options request = do
                       | isJust artifact.benchmark && isNothing trial = (Blocked, Just "The benchmark must always exit successfully with the same nonempty output of at most 4 KiB")
                       | exit == 0 && side == Head && isJust artifact.benchmark && isNothing (measuredSpeedup baseline runtime) = (Invalidated, Just "Benchmark outputs differ or the timing intervals overlap")
                       | exit == 0 = (Passed, Nothing)
+                      | Just storeError <- localStoreError logBytes = (Blocked, Just storeError)
                       -- A compiler quotes the source line, so a test that never ran still "emits" its literal.
                       | compileFailed logBytes = (Blocked, Just "The check did not compile. Fix the build error in the log; a compile failure is not a reproduced bug.")
                       | encodeUtf8 artifact.failureMessage `BS.isInfixOf` logBytes = (Failed, Nothing)
@@ -2013,54 +2187,110 @@ mkRegressionRequest :: UUIDId "project" -> UUIDId run -> UUIDId "agent_attempt" 
 mkRegressionRequest project run attempt session base image baseline headBaseline artifact revisions = first toText $ AET.parseEither AE.parseJSON $ AE.object ["projectId" AE..= project, "runId" AE..= run, "attemptId" AE..= attempt, "sessionId" AE..= session, "base" AE..= base, "imageBuildId" AE..= image, "headWorkspace" AE..= headBaseline, "workspace" AE..= baseline, "artifact" AE..= artifact, "revisions" AE..= revisions]
 
 
--- Maintenance packs the immutable sparse disk. Never mount a guest filesystem or extract its paths on the host.
-backupCache :: FilePath -> ProjectId -> FilePath -> IO ()
+-- Each 16 GiB drive is an ordered list of independent 64 MiB Zstandard frames.
+-- A chunk is shared only within its project's repository. Publish the index last.
+cacheBlocks :: Int
+cacheBlocks = 256
+
+
+cacheSize :: Word64
+cacheSize = 16 * 1024 ^ (3 :: Int)
+
+
+cacheScope :: ProjectId -> FilePath -> Text
+cacheScope project disk = projectPrefix project <> "sticky/" <> toText (takeFileName disk) <> "/"
+
+
+frameObject :: Text -> FileFingerprint -> Text
+frameObject scope frame = scope <> "frames/" <> digestText frame.sha256 <> ".zst"
+
+
+backupCache :: FilePath -> ProjectId -> FilePath -> IO (Word64, Word64)
 backupCache config project disk = withTempDirectory (takeDirectory disk) ".pack-" \stage -> do
   let source = stage </> "cache.ext4"
-      packed = source <> ".zst"
+      scope = cacheScope project disk
+      blockSize = fromIntegral cacheSize `div` cacheBlocks
   key <- withFileLock (disk <> ".lock") Exclusive \_ -> do
     key <- decode @Fingerprint =<< readBounded (disk <> ".pending") 256
     Posix.createLink disk source
     pure key
   remote <- readRemote config
   connection <- connectStorage remote
-  let prefix = cachePrefix project disk key
-  void $ readProcessStdout_ $ proc "zstd" ["-q", "-1", "-T1", source, "-o", packed]
-  measured <- fingerprint packed
-  ensure $ measured.bytes <= remote.maxBytes
-  withFile packed \handle bytes -> void $ storage connection $ Minio.putObject remote.bucket (prefix <> ".zst") (CC.sourceHandle handle) (Just $ fromIntegral bytes) Minio.defaultPutObjectOptions
-  let encoded = AE.encode measured
-  void $ storage connection $ Minio.putObject remote.bucket (prefix <> ".json") (CC.sourceLazy encoded) (Just $ LBS.length encoded) Minio.defaultPutObjectOptions
+  -- Sparse cache drives can be almost entirely holes. Encode their shared zero frame once.
+  withFile source \_ bytes -> ensure $ bytes == cacheSize
+  regions <- readProcessStdout_ $ proc "qemu-img" ["map", "-f", "raw", "--output=json", source]
+  let hole = AE.withObject "Extent" \extent -> do
+        guardM $ extent AE..: "zero"
+        start <- extent AE..: "start"
+        (start,) . (+ start) <$> extent AE..: "length"
+      holes = mapMaybe (AET.parseMaybe hole) $ fromRight [] $ AE.eitherDecode @[AE.Value] regions
+      emptyAt i = any (\(start, end) -> start <= i * blockSize && end >= (i + 1) * blockSize) holes
+      blocks = [0 .. cacheBlocks - 1]
+      indices = case find emptyAt blocks of
+        Nothing -> blocks
+        Just zero -> [if emptyAt i then zero else i | i <- blocks]
+  packed <-
+    IntMap.fromList <$> pooledForConcurrentlyN 2 (ordNub indices) \i -> do
+      block <- withFile source \handle _ -> do
+        hSeek handle AbsoluteSeek $ toInteger i * toInteger blockSize
+        BS.hGet handle blockSize
+      ensure $ BS.length block == blockSize
+      let path = stage </> show i
+      void $ readProcessStdout_ $ setStdin (byteStringInput $ fromStrict block) $ proc "zstd" ["-q", "-1", "-T1", "-o", path]
+      (i,) . (,path) <$> fingerprint path
+  frames <- traverse (\i -> maybe invalid pure $ IntMap.lookup i packed) indices
+  let total = sum $ map ((.bytes) . fst) frames
+  ensure $ total <= remote.maxBytes
+  -- Refresh old chunks before the bucket's 30-day expiry can strand a new index.
+  recent <- addUTCTime (negate $ 14 * nominalDay) <$> getCurrentTime
+  uploaded <-
+    sum <$> pooledForConcurrentlyN 4 (ordNubOn (digestText . (.sha256) . fst) frames) \(frame, path) -> do
+      let object = frameObject scope frame
+      present <- tryAny $ storage connection $ Minio.statObject remote.bucket object Minio.defaultGetObjectOptions
+      case present of
+        Right info | info.oiSize == fromIntegral frame.bytes && info.oiModTime > recent -> pure 0
+        _ -> withFile path $ \handle bytes -> do
+          void $ storage connection $ Minio.putObject remote.bucket object (CC.sourceHandle handle) (Just $ fromIntegral bytes) Minio.defaultPutObjectOptions
+          pure bytes
+  let encoded = AE.encode $ map fst frames
+  void $ storage connection $ Minio.putObject remote.bucket (scope <> digestText key <> ".json") (CC.sourceLazy encoded) (Just $ LBS.length encoded) Minio.defaultPutObjectOptions
   withFileLock (disk <> ".lock") Exclusive \_ -> do
     publish (disk <> ".archived") key
     pending <- decode @Fingerprint =<< readBounded (disk <> ".pending") 256
     when (pending == key) $ Posix.removeLink (disk <> ".pending")
-
-
-cachePrefix :: ProjectId -> FilePath -> Fingerprint -> Text
-cachePrefix project disk key = projectPrefix project <> "sticky/" <> toText (takeFileName disk) <> "/" <> digestText key
+  pure (uploaded, total - uploaded)
 
 
 hydrateCache :: FilePath -> ProjectId -> FilePath -> Fingerprint -> IO Bool
 hydrateCache config project disk key = withTempDirectory (takeDirectory disk) ".hydrate-" \stage -> do
   remote <- readRemote config
   connection <- connectStorage remote
-  let prefix = cachePrefix project disk key
-      packed = stage </> "cache.zst"
+  let scope = cacheScope project disk
+      prefix = scope <> digestText key
+      path (frame :: FileFingerprint) = stage </> toString (digestText frame.sha256)
       raw = stage </> "cache.ext4"
   encoded <- storage connection do
     response <- Minio.getObject remote.bucket (prefix <> ".json") Minio.defaultGetObjectOptions
-    runConduit $ response.gorObjectStream .| CC.takeE 1025 .| CC.sinkLazy
-  expected <- decode @FileFingerprint $ toStrict encoded
-  ensure $ expected.bytes <= remote.maxBytes
-  withBinaryFile packed WriteMode \handle -> storage connection do
-    response <- Minio.getObject remote.bucket (prefix <> ".zst") Minio.defaultGetObjectOptions
-    liftIO $ ensure $ response.gorObjectInfo.oiSize == fromIntegral expected.bytes
-    runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral expected.bytes + 1) .| CC.sinkHandle handle
-  fingerprint packed >>= ensure . (== expected)
+    liftIO $ ensure $ response.gorObjectInfo.oiSize <= 65536
+    runConduit $ response.gorObjectStream .| CC.takeE 65537 .| CC.sinkLazy
+  ensure $ LBS.length encoded <= 65536
+  (objectFor, frames) <- case AE.eitherDecode @[FileFingerprint] encoded of
+    Right frames -> do
+      ensure $ length frames == cacheBlocks && all (\frame -> frame.bytes > 0 && frame.bytes <= 2 * cacheSize `div` fromIntegral cacheBlocks) frames
+      pure (frameObject scope, frames)
+    Left _ -> do
+      legacy <- decode @FileFingerprint $ toStrict encoded
+      pure (const $ prefix <> ".zst", [legacy])
+  ensure $ sum (map (.bytes) frames) <= remote.maxBytes
+  void $ pooledForConcurrentlyN 4 (ordNubOn (digestText . (.sha256)) frames) \frame -> do
+    withBinaryFile (path frame) WriteMode \handle -> storage connection do
+      response <- Minio.getObject remote.bucket (objectFor frame) Minio.defaultGetObjectOptions
+      liftIO $ ensure $ response.gorObjectInfo.oiSize == fromIntegral frame.bytes
+      runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral frame.bytes + 1) .| CC.sinkHandle handle
+    fingerprint (path frame) >>= ensure . (== frame)
   -- Bash counts file size in KiB. Bound decompression even for a corrupt frame.
-  void $ readProcessStdout_ $ proc "bash" ["-c", "ulimit -f 16777216 && exec zstd -qd --sparse \"$1\" -o \"$2\"", "hydrate", packed, raw]
-  withFile raw \_ bytes -> ensure $ bytes == 16 * 1024 ^ (3 :: Int)
+  void $ readProcessStdout_ $ proc "bash" $ ["-c", "ulimit -f 16777216 && exec zstd -qdc --sparse -- \"$@\" >\"$0\"", raw] <> map path frames
+  withFile raw \_ bytes -> ensure $ bytes == cacheSize
   Posix.setFileMode raw 0o400
   withFileLock (disk <> ".lock") Exclusive \_ -> do
     Posix.createLink raw disk
@@ -2345,7 +2575,7 @@ buildSeconds = 3600
 -- start while their parent agent VM holds its slot, so they have their own pools and agents can
 -- never starve them; long workspace builds have their own slots so they cannot starve proofs.
 -- A 'Large' VM needs two slots. 'VerifierPair' runs two standard VMs on one or two slots.
-data Pool = AgentPool Seat | VerifierPool VmShape | VerifierPair | Held | PreparePool VmShape | NoVm
+data Pool = AgentPool Seat | VerifierPool VmShape | VerifierPair | SparePair | Held | PreparePool VmShape | NoVm
   deriving stock (Eq, Show)
 
 
@@ -2394,13 +2624,16 @@ withSlots pool action = do
           | waited >= patience -> traverse_ unlockFile locks >> throwIO (userError "Every sandbox slot on this host is busy; retry later")
           | otherwise -> traverse_ unlockFile locks >> threadDelay 1000000 >> acquire weight patience candidates (waited + 1)
       weightOf = \case Standard -> 1; Large -> 2
-      held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (paths name count) (0 :: Int)) (traverse_ unlockFile) (action . length)
+      -- Only the last two slots on a host with at least four can run speculative work.
+      candidatesFor name count = if pool == SparePair then take 2 $ reverse $ drop 2 $ paths name count else paths name count
+      held name count patience weight = createDirectoryIfMissing True directory >> bracket (acquire (min (max 1 count) weight) patience (candidatesFor name count) (0 :: Int)) (traverse_ unlockFile) (action . length)
   case pool of
     (NoVm; Held) -> action 0
     AgentPool Parent -> held "agent" slots.agents 45 1
     AgentPool Child -> held "child" slots.agents 45 1
     VerifierPool shape -> held "verifier" slots.verifiers 300 $ weightOf shape
     VerifierPair -> held "verifier" slots.verifiers 300 2
+    SparePair -> held "verifier" slots.verifiers 0 2
     PreparePool shape -> held "prepare" slots.builds buildSeconds $ weightOf shape
 
 
@@ -2470,6 +2703,18 @@ withOwner supplied action = do
   present
   thread <- myThreadId
   withAsync (catchAny (forever $ threadDelay 250000 >> present) $ throwTo thread) $ const action
+
+
+-- A query error caused by the absent local S3 fixture can include the expected failure literal.
+--
+-- >>> let connection = "S3 error: error sending request for url (http://" :: ByteString
+-- >>> map (isJust . localStoreError . (connection <>)) ["127.0.0.1:9000/logs)", "localhost:4010/x)", "store.example:9000/x)", "elsewhere)\nhttp://localhost:9000/x"]
+-- [True,True,False,False]
+localStoreError :: ByteString -> Maybe Text
+localStoreError output =
+  "Local object storage was unreachable. Start MinIO with proof-service and point the test client at its URL before retrying." <$ guard ("S3 error" `BS.isInfixOf` output && any failed (BS.split 10 output))
+  where
+    failed line = all (`BS.isInfixOf` line) ["S3 error", "error sending request"] && any (`BS.isInfixOf` line) ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
 
 
 -- | Whether a check's log shows its build failing, for each stack the guest builds: a failure
