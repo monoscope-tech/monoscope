@@ -106,7 +106,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files qualified as Posix
 import System.Posix.Signals qualified as Signal
 import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, stopProcess, waitExitCode, withProcessTerm)
-import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..))
+import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..), atAuthToBase)
 import UnliftIO.Async (cancel, concurrently, waitCatch, withAsync)
 import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (IOException, bracket, bracket_, finally, throwIO, tryAny)
@@ -3081,7 +3081,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         remoteRef name sha = AE.object ["sha" AE..= sha, "ref" AE..= (name :: Text), "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]]
         feedbackPr sha = withKey "body" (AE.String $ Artifacts.fixMarker result manifest) $ withKey "head" (remoteRef (Artifacts.fixBranch result) sha) $ withKey "base" (remoteRef mapping.ref $ Fixes.revisionText base) $ pullRequestAt (Fixes.revisionText base) sha 1
         respond sha url = pure $ Just $ if "/pulls/7" `T.isSuffixOf` url then feedbackPr sha else AE.object ["permission" AE..= ("write" :: Text), "id" AE..= (67 :: Int)]
-        requestUpdate sha = deliverEvent tr "pull_request_review_comment" (respond sha) $ feedback 63 "Use SQL instead.\n@monoscope update at call site"
+        requestUpdate status sha = deliverEvent tr "pull_request_review_comment" (\url -> if "/compare/" `T.isInfixOf` url then pure (Just $ AE.object ["status" AE..= (status :: Text)]) else respond sha url) $ feedback 63 "Use SQL instead.\n@monoscope update at call site"
         revisions patternText = dbOne tr "SELECT count(*)::int FROM projects.issue_fix_runs r JOIN projects.issue_fix_jobs j ON j.run_id = r.id WHERE r.issue_id = ? AND r.setup->'feedback'->>'body' LIKE ?" (result.issueId, patternText :: Text)
         callSite = revisions "%runtime.sh%Use SQL instead.%update at call site%"
     let draft = withKey "draft" (AE.Bool True) $ feedbackPr $ Fixes.revisionText result.head
@@ -3136,10 +3136,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
     runTestBg frozenTime tr $ Impact.fixIssue testPid repairId
     dbOne tr "SELECT failure FROM projects.issue_fix_jobs WHERE run_id=?" (Only repairId) `shouldReturn` Just ("Draft maintenance is disabled" :: Text)
-    void $ requestUpdate $ T.replicate 40 "a"
+    void $ requestUpdate "diverged" $ T.replicate 40 "a"
     callSite `shouldReturn` 0
-    replicateM_ 2 $ void $ requestUpdate $ Fixes.revisionText result.head
+    -- Talstack #818: the reviewer pushed onto the bot's fix; the revision replaces their head and keeps their changes.
+    let human = T.replicate 40 "f"
+    replicateM_ 2 $ void $ requestUpdate "ahead" human
     callSite `shouldReturn` 1
+    dbOne tr "SELECT setup #>> '{feedback,head}' FROM projects.issue_fix_runs WHERE issue_id = ? AND setup->'feedback'->>'body' LIKE '%Use SQL instead%'" (Only result.issueId) `shouldReturn` human
     -- #1355 was addressed directly, without an imperative verb.
     void $ deliverEvent tr "pull_request_review_comment" (respond $ Fixes.revisionText result.head) $ feedback 64 "@monoscope this can be more concise, eg using def::AuthContext {}"
     revisions "%runtime.sh:4%more concise%" `shouldReturn` (1 :: Int)
@@ -3432,6 +3435,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
     finished.status `shouldBe` Issues.RunCancelled
     runQueryEffect tr $ Reviews.releaseRun replacementLease
 
+  -- Asked-for proofs were dropped when the pull request merged before they ran: an ask outlives a merge, not a plain closure.
+  it "requestedProof_outlivesAMerge" \tr -> do
+    setup tr
+    appConfig <- githubApp tr
+    void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
+    [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "ada" Reviews.Prove Nothing Nothing), run.id)
+    let merged = withKey "state" "closed" $ withKey "merged" (AE.Bool True) $ withKey "merge_commit_sha" (AE.String $ T.replicate 40 "e") $ pullRequestAt (T.replicate 40 "d") revision 1
+        askState = fmap (.state) <$> runQueryEffect tr (Reviews.getRun run.id)
+    void $ deliver tr $ withKey "action" "closed" $ withKey "pull_request" merged $ payload "opened" revision "2025-01-01T00:00:00Z"
+    askState `shouldReturn` Just Reviews.Queued
+    reached <- newIORef False
+    void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass merged $ repositoryReview (\_ _ _ _ -> writeIORef reached True $> Left "stop") $ tryAny $ Impact.reviewPullRequest run.id
+    readIORef reached `shouldReturn` True
+    void $ deliver tr $ payload "closed" revision "2025-01-01T00:01:00Z"
+    askState `shouldReturn` Just Reviews.Superseded
+
   -- Merged PRs kept "Proving this PR · 0 of 4 recorded … still running" forever (monoscope #975–#1014).
   it "supersededReview_finalizesItsProgressCommentInsteadOfFailing" \tr -> do
     setup tr
@@ -3688,6 +3708,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (_, spans) <- withCapturedSpans \_ -> deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [textAttr hook k | (_, hook) <- spans, hotName hook == "github.webhook", k <- ["github.delivery_id", "github.event", "github.action", "vcs.repository.name", "monoscope.webhook.outcome"]]
       `shouldBe` map Just ["fixture-delivery", "pull_request", "opened", "impact-org/checkout", "RunQueued"]
+    -- A mention that is not an ask (here an edited comment) is dropped visibly, naming why.
+    (_, edited) <- withCapturedSpans \_ -> deliverEvent tr "issue_comment" (const $ pure Nothing) $ withKey "action" (AE.String "edited") $ commentPayload "MEMBER" "@monoscope prove it"
+    [textAttr hook "monoscope.webhook.outcome" | (_, hook) <- edited, hotName hook == "github.webhook"] `shouldBe` [Just "ignored:UnsupportedAction"]
+
+  -- Shipbubble's installation never accepted the review events, so tagging Monoscope in a review did nothing.
+  it "installationGaps_warnWhenReviewEventsOrPullRequestWriteAreMissing" \tr -> do
+    setup tr
+    app <- githubApp tr
+    let installation granted = AE.object ["events" AE..= (["pull_request", "issue_comment"] <> granted :: [Text]), "permissions" AE..= AE.object ["pull_requests" AE..= ("read" :: Text)]]
+        gaps granted = fmap (getResponse . snd) $ runAsBaseRecordingHTTP tr{trATCtx = tr.trATCtx{config = app}} $ atAuthToBase tr.trSessAndHeader $ githubResponses (\url -> pure $ installation granted <$ guard ("/app/installations/987654" `T.isSuffixOf` url)) $ CodeContextPage.installationGapsGetH testPid
+    goldenHtml "installation-gaps" =<< gaps []
+    renderT <$> gaps ["pull_request_review", "pull_request_review_comment"] >>= (`shouldNotSatisfy` T.isInfixOf "pull_request_review")
 
   -- Blacksmith's "still holds on the new head": a push re-proves the last review's claims with its scripts.
   for_ [False, True] \requested -> it ("unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" <> if requested then " requested" else " draft") \tr -> do
@@ -4769,7 +4801,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           abrupt = recovery `elem` [WorkerWake, RuntimeWake]
           extraCall = recovery `elem` [ProviderWake, WorkerWake, RuntimeWake]
           pageId = UUIDId $ UUID.fromWords 62 0x4000 0x80000000 1
-          draft = AE.object (graded <> ["findings" AE..= V.singleton (AE.object ["location" AE..= AE.object ["path" AE..= ("completed.txt" :: Text), "line" AE..= (1 :: Int), "side" AE..= ("head" :: Text)], "mechanism" AE..= ("The changed behavior needs a retry check against the recorded count." :: Text), "nextStep" AE..= ("Check retry behavior." :: Text), "evidenceKeys" AE..= (["query-1"] :: [Text])]), "coverage" AE..= ([] :: [Text])])
+          draft = AE.object (graded <> ["findings" AE..= V.singleton (AE.object ["location" AE..= AE.object ["path" AE..= ("completed.txt" :: Text), "line" AE..= (1 :: Int), "side" AE..= ("head" :: Text)], "mechanism" AE..= ("The changed behavior needs a retry check against the recorded count." :: Text), "nextStep" AE..= ("Check retry behavior." :: Text), "evidenceKeys" AE..= (["query-1"] :: [Text])]), "coverage" AE..= ([] :: [Text]), "noProofNeeded" AE..= ("The diff shows the one-line change." :: Text)])
           plan =
             [ SdkTool "query_telemetry" $ AE.object ["service" AE..= ("test-service" :: Text), "query" AE..= ("| summarize count()" :: Text)]
             , SdkTool "remember_knowledge" $ AE.object ["service" AE..= ("test-service" :: Text), "summary" AE..= ("Recheck the recorded retry observation." :: Text), "evidenceKeys" AE..= (["query-1"] :: [Text])]

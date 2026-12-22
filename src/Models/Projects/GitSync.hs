@@ -70,6 +70,11 @@ module Models.Projects.GitSync (
   githubToken,
   generateAppJWT,
   getInstallationToken,
+  Installation (..),
+  getInstallation,
+  installationGaps,
+  reviewEvents,
+  appInstallations,
   installationSettingsUrl,
   InstallationToken (..),
   InstallDest (..),
@@ -901,11 +906,45 @@ generateAppJWT appId privateKey = do
 
 
 getInstallationToken :: (IOE :> es, W.HTTP :> es) => Text -> Text -> Int64 -> Eff es (Either Text InstallationToken)
-getInstallationToken appId privateKey installationId =
+getInstallationToken appId privateKey installationId = appRequest appId privateKey installationId "/access_tokens" \opts url -> W.postWith opts url ("" :: ByteString)
+
+
+-- | The events an App installation delivers and the permissions it granted.
+data Installation = Installation {events :: [Text], permissions :: Map Text Text}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON)
+
+
+getInstallation :: (IOE :> es, W.HTTP :> es) => Text -> Text -> Int64 -> Eff es (Either Text Installation)
+getInstallation appId privateKey installationId = appRequest appId privateKey installationId "" W.getWith
+
+
+-- | What an installation lacks for pull request reviews and @\@monoscope@ asks: events it does not deliver, and write access to pull requests.
+--
+-- >>> installationGaps $ Installation ["pull_request", "issue_comment"] (fromList [("pull_requests", "read")])
+-- ["pull_request_review","pull_request_review_comment","pull_requests: write"]
+-- >>> installationGaps $ Installation ["pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"] (fromList [("pull_requests", "write")])
+-- []
+installationGaps :: Installation -> [Text]
+installationGaps i = filter (`notElem` i.events) reviewEvents <> ["pull_requests: write" | M.lookup "pull_requests" i.permissions /= Just "write"]
+
+
+-- | The GitHub webhook events pull request reviews and asks arrive by.
+reviewEvents :: [Text]
+reviewEvents = ["pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"]
+
+
+-- | The github.com App installations a project's credentials use.
+appInstallations :: [GitHubCredential] -> [Int64]
+appInstallations credentials = ordNub [i | c <- credentials, c.host == Git.GitHub, isNothing c.apiBase, Just i <- [c.installationId]]
+
+
+-- | A call as the App to @suffix@ under one installation.
+appRequest :: (AE.FromJSON a, IOE :> es) => Text -> Text -> Int64 -> Text -> (W.Options -> String -> Eff es (W.Response LByteString)) -> Eff es (Either Text a)
+appRequest appId privateKey installationId suffix call =
   liftIO (generateAppJWT appId privateKey) >>= either (pure . Left) \jwt -> do
-    let url = "https://api.github.com/app/installations/" <> show @Text installationId <> "/access_tokens"
-    Git.tryHttp (W.postWith (githubAppOpts jwt) (toString url) ("" :: ByteString))
-      <&> (>>= first (\err -> "Failed to parse token response: " <> toText err) . AE.eitherDecode . (^. W.responseBody))
+    Git.tryHttp (call (githubAppOpts jwt) $ toString $ "https://api.github.com/app/installations/" <> show @Text installationId <> suffix)
+      <&> (>>= first (\err -> "Failed to parse GitHub App response: " <> toText err) . AE.eitherDecode . (^. W.responseBody))
 
 
 data InstallDest = InstallCode | InstallSync | InstallOnboarding

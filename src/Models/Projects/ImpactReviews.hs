@@ -21,6 +21,7 @@ module Models.Projects.ImpactReviews (
   decodeEvent,
   decodeComment,
   parseAsk,
+  mentions,
   EventDecodeError (..),
   recordFailure,
   getRun,
@@ -363,6 +364,9 @@ data CommentEvent = CommentEvent {action :: Text, repository :: Repository, inst
 -- >>> let reject before after = either (show @Text) (const "accepted") $ decodeComment $ encodeUtf8 $ T.replace before after body
 -- >>> map (uncurry reject) [("\"User\"", "\"Bot\""), ("@monoscope prove it", "hello"), ("\"pull_request\":{}", "\"pull_request\":null"), ("created", "edited")]
 -- ["UntrustedAuthor","NotAnAsk","NotAnAsk","UnsupportedAction"]
+-- >>> let inline = T.replace "\"issue\":{\"number\":4,\"pull_request\":{}}" "\"pull_request\":{\"number\":4}" $ T.replace "\"id\":9," "\"id\":9,\"path\":\"src/Goals.hs\",\"line\":null," body
+-- >>> map (\t -> fmap (\r -> (r.target, r.ask.command, r.ask.focus)) $ decodeComment $ encodeUtf8 $ T.replace "@monoscope prove it" t inline) ["solve this via sql instead\\r\\n@monoscope update at call site", "Thanks @monoscope, looks good"]
+-- [Right (Comment Inline 9,Update,Just "src/Goals.hs\nsolve this via sql instead\r\n@monoscope update at call site"),Left NotAnAsk]
 decodeComment :: ByteString -> Either EventDecodeError CommentRequest
 decodeComment body = do
   event <- first (const InvalidPayload) $ AE.eitherDecodeStrict @CommentEvent body
@@ -410,19 +414,9 @@ afterMention text = do
 -- >>> map parseAsk ["@monoscope dismiss: the base was broken", "@monoscope restore", "@monoscope restore this proof"]
 -- [Just (Dismiss,Just "the base was broken"),Just (Restore,Nothing),Just (Restore,Just "this proof")]
 parseAsk :: Text -> Maybe (Command, Maybe Text)
-parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ prose Nothing $ lines body
+parseAsk = listToMaybe . mapMaybe command . mentions
   where
-    prose _ [] = []
-    prose fence (row : rest)
-      | Just close <- fence = prose (if close `T.isPrefixOf` trimmed then Nothing else fence) rest
-      | Just start <- find (`T.isPrefixOf` trimmed) ["```", "~~~"] = prose (Just start) rest
-      | ">" `T.isPrefixOf` trimmed = prose Nothing rest
-      | otherwise = row : prose Nothing rest
-      where
-        trimmed = T.stripStart row
-    command (before, after) = do
-      guard $ T.null before || T.last before `elem` [' ', '\n', '\t', '(']
-      suffix <- afterMention after
+    command (before, suffix) = do
       let next = T.dropWhile (`elem` (" ,:.!?\t\r\n" :: String))
           word = T.break (`elem` (" ,:.!?\t\r\n" :: String)) . next
           (firstWord, following) = word suffix
@@ -444,9 +438,26 @@ parseAsk body = listToMaybe $ mapMaybe command $ T.breakOnAll "@" $ unlines $ pr
       pure (c, guarded (not . T.null) $ T.take 500 $ T.strip $ next note)
 
 
+-- | Each @\@monoscope@ mention in a comment's prose (not quotes or fences): the text before it and after it.
+--
+-- >>> map (length . mentions) ["Thanks @monoscope, looks good", "email me@monoscope.dev", "> @monoscope prove it", "```\n@monoscope prove it\n```", "@monoscope-botany prove"]
+-- [1,0,0,0,0]
+mentions :: Text -> [(Text, Text)]
+mentions body = [(before, suffix) | (before, after) <- T.breakOnAll "@" $ unlines $ prose Nothing $ lines body, T.null before || T.last before `elem` [' ', '\n', '\t', '('], Just suffix <- [afterMention after]]
+  where
+    prose _ [] = []
+    prose fence (row : rest)
+      | Just close <- fence = prose (if close `T.isPrefixOf` trimmed then Nothing else fence) rest
+      | Just start <- find (`T.isPrefixOf` trimmed) ["```", "~~~"] = prose (Just start) rest
+      | ">" `T.isPrefixOf` trimmed = prose Nothing rest
+      | otherwise = row : prose Nothing rest
+      where
+        trimmed = T.stripStart row
+
+
 -- | Grant resolution, receipt, and odd-job insertion are one statement. An
 -- out-of-order delivery cannot replace a newer head, and duplicates queue once.
--- A closure supersedes the revision's run; a draft in a mode that skips drafts supersedes it unless it was asked for;
+-- A closure supersedes the revision's run unless a merge closed it under an ask; a draft in a mode that skips drafts supersedes it unless it was asked for;
 -- an ask queues in every mode, replaces a finished run of the same revision and joins a queued one.
 -- A queued review queues its workspace build unless one for the same project, repository and base waits;
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
@@ -486,7 +497,7 @@ receiveWithComment request event =
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
-    WHERE (EXCLUDED.state = #{Superseded} AND (#{event.state} = #{Closed} OR projects.pr_review_runs.request IS NULL)) OR projects.pr_review_runs.state = #{Superseded}
+    WHERE (EXCLUDED.state = #{Superseded} AND (projects.pr_review_runs.request IS NULL OR (#{event.state} = #{Closed} AND #{event.mergeCommit}::text IS NULL))) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id, base, progress_comment_id
   ), prior AS (
