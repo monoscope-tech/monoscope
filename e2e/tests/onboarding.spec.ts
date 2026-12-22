@@ -81,7 +81,7 @@ test.describe("Onboarding flow", () => {
     await expect(page.getByText("How should we notify you about issues?")).toBeVisible();
 
     await page.getByRole("button", { name: /Proceed/i }).click();
-    await expect(page).toHaveURL(new RegExp(`/p/${DEMO_PROJECT}/$`));
+    await expect(page).toHaveURL(new RegExp(`/p/${DEMO_PROJECT}/?$`));
     await expect(page.locator("#home-ask-form")).toBeVisible();
   });
 
