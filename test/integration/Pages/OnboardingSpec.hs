@@ -1,7 +1,10 @@
 module Pages.OnboardingSpec (spec) where
 
+import BackgroundJobs (checkTriggeredQueryMonitors)
 import Data.Effectful.LLM qualified as ELLM
 import Data.Text qualified as T
+import Data.Time (getCurrentTime)
+import Models.Apis.Monitors qualified as Monitors
 import Effectful.Dispatch.Dynamic (interpose, send)
 import Models.Apis.Uptime qualified as Health
 import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..))
@@ -49,6 +52,22 @@ spec = around withTestResources $ describe "Onboarding" do
     Right _ <- call tr $ Uptime.statusPagePostH pid (Uptime.StatusPageForm "Public" "shop" Nothing Health.VPublic [])
     created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid (Onboarding.CreateUptimesForm ["{\"url\":\"https://example.com\",\"name\":\"Shop\",\"expectedStatus\":204}"] (Just "Store"))
     (.visibility) <$> created.createdStatusPage `shouldBe` Just Health.VInternal
+
+  -- onboardingMonitors_lowTrafficDoesNotPage: the default error-rate monitor read 1 failure in 3 requests
+  -- as 33% and paged a brand-new project; it now needs 20 requests in its window.
+  it "onboardingMonitors_lowTrafficDoesNotPage" \tr -> do
+    now <- getCurrentTime
+    pids <- forM [3, 25] \n -> do
+      pid <- createTestProject tr ("Traffic " <> show n)
+      dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
+      void $ testServant tr $ Onboarding.onboardingFinishPostH pid
+      key <- createTestAPIKey tr pid "traffic"
+      replicateM_ n $ ingestTraceWithException tr key "GET /checkout" "CheckoutError" "boom" "" now
+      pure pid
+    advanceMinutes tr 1
+    void $ captureNotifs tr checkTriggeredQueryMonitors
+    forM pids (\pid -> runQueryEffect tr (fmap (.currentStatus) <$> Monitors.queryMonitorByTitle pid "Error rate above 5%"))
+      `shouldReturn` [Just Monitors.MSNormal, Just Monitors.MSAlerting]
 
   -- 2026-11 audit: quick-start and finish were gated at membership, so a read-only viewer
   -- renamed the project and marked onboarding steps complete.

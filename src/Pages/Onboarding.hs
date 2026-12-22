@@ -341,10 +341,23 @@ completeOnboarding sess project = do
     now <- Time.currentTime
     teams <- maybeToList . fmap (.id) <$> ProjectMembers.getEveryoneTeam pid
     let interval = (Projects.planLimits $ bool "Free" "Open Source" openSource).minCheckIntervalMins
-        monitor title query unit alert warning = (def :: MD.MonitorInput){MD.title = title, MD.query = requestKql <> query, MD.unit = Just unit, MD.alertThreshold = alert, MD.warningThreshold = Just warning, MD.checkIntervalMins = interval, MD.timeWindowMins = interval, MD.teams = teams}
+        -- The share of requests matching @hit@, measured only over 20+ requests: below that the query returns
+        -- no row, which the evaluator skips, so a new project's first few failures don't page anyone.
+        -- p95 above 2s is exactly "over 5% of requests slower than 2s", which keeps that guard expressible.
+        monitor title hit warning =
+          (def :: MD.MonitorInput)
+            { MD.title = title
+            , MD.query = requestKql <> " | summarize hits = countif(" <> hit <> "), requests = count() | extend share = hits * 100.0 / requests | where requests >= 20"
+            , MD.unit = Just "%"
+            , MD.alertThreshold = 5
+            , MD.warningThreshold = warning
+            , MD.checkIntervalMins = interval
+            , MD.timeWindowMins = max 15 interval
+            , MD.teams = teams
+            }
     forM_
-      [ monitor "Error rate above 5%" " | summarize countif(status_code == \"ERROR\" or coalesce(attributes.http.response.status_code, 0) >= 500) * 100.0 / count()" "%" 5 2
-      , monitor "p95 latency above 2s" " and duration != null | summarize p95(duration) / 1000000" "ms" 2000 1000
+      [ monitor "Error rate above 5%" "status_code == \"ERROR\" or coalesce(attributes.http.response.status_code, 0) >= 500" (Just 2)
+      , monitor "p95 latency above 2s" "duration > 2000000000" Nothing
       ]
       \inp -> whenNothingM_ (Monitors.queryMonitorByTitle pid inp.title) do
         mid <- Monitors.QueryMonitorId <$> UUID.genUUID
