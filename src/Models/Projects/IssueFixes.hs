@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, RelatedFix (..), relatedFixes, deferRelated, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), MissingSignal (..), QuietWindow (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, previousAttempts, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Exception.Annotated (try)
@@ -18,7 +18,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, diffUTCTime, nominalDay, zonedTimeToUTC)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, nominalDay, zonedTimeToUTC)
 import Data.UUID.V5 qualified as UUID5
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
@@ -38,7 +38,7 @@ import Models.Projects.ImpactReviews (liveFixes, pendingBuilds)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (ProjectId)
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.Telemetry (normalizedQuery, queryExecutionNs, traceEnvironment)
+import Models.Telemetry.Telemetry (failedResend, normalizedQuery, productionRevision, queryExecutionNs, repeatedOperation, traceEnvironment, traceServices)
 import Pkg.DeriveUtils (SqlEnum (..), UUIDId (..))
 import Relude
 import System.Logging qualified as Log
@@ -229,15 +229,18 @@ data Signal = Signal {id :: IssueId, mapping :: CodeMappingId, service :: Text, 
   deriving anyclass (HI.DecodeRow)
 
 
-data SignalEvent = SignalEvent {key :: Text, trace :: Text, id :: Text, spanId :: Maybe Text, parent :: Maybe Text, method :: Maybe Text, status :: Maybe Int32}
+data SignalEvent = SignalEvent {keys :: V.Vector Text, trace :: Text, id :: Text, spanId :: Maybe Text, parent :: Maybe Text, method :: Maybe Text, status :: Maybe Int32, failed :: Bool}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 
 
--- Different bugs can recur on every request. Match the same event, or nested
--- server spans reporting the same HTTP failure, never a shared trace alone.
-sameFailure :: SignalEvent -> SignalEvent -> Bool
-sameFailure a b
+validSpan :: Maybe Text -> Maybe Text
+validSpan = (>>= guarded (`notElem` ["", "0000000000000000"]))
+
+
+-- Siblings can be independent failures. Follow only a single chain of failed spans.
+sameFailure :: Map (Text, Text) (Maybe Text) -> SignalEvent -> SignalEvent -> Bool
+sameFailure children a b
   | not (T.null a.id) && a.id == b.id = True
   | Just status <- a.status
   , status >= 400
@@ -247,9 +250,78 @@ sameFailure a b
   , not (T.null method)
   , a.method == b.method =
       childOf a b || childOf b a
+  | a.failed && b.failed && a.spanId /= b.spanId && (isNothing a.method || isNothing b.method) = propagated a b || propagated b a
   | otherwise = False
   where
-    childOf x y = maybe False (\sid -> not (T.null sid) && sid /= "0000000000000000" && x.parent == Just sid) y.spanId
+    childOf x y = maybe False (\sid -> x.parent == Just sid) $ validSpan y.spanId
+    propagated x y = maybe False (walk 4) $ validSpan x.spanId
+      where
+        walk :: Int -> Text -> Bool
+        walk 0 _ = False
+        walk n sid = case join $ Map.lookup (x.trace, sid) children of
+          Just next -> Just next == y.spanId || walk (n - 1) next
+          _ -> False
+
+
+data RelatedFix = RelatedFix {id :: FixId, number :: Int64, original :: Text, head :: Text, issue :: Text, title :: Text, cause :: Text}
+  deriving stock (Generic)
+  deriving anyclass (HI.DecodeRow)
+
+
+-- Bind a possible match to the same signal, repository and authorized actor. Recheck
+-- this scope at selection, after the remote checks, and while honoring the deferral.
+matchableFixes :: ProjectId -> HI.Sql
+matchableFixes pid =
+  [HI.sql|SELECT i.id AS issue_id, i.updated_at, f.setup->>'mappingId' AS mapping, j.requested_by, p.run_id, p.number::bigint,
+      j.result->>'head' AS original, coalesce(p.changed_head, j.result->>'head') AS head,
+      left(i.title, 240) AS issue, left(s.title, 240) AS title, left(j.result->>'rootCause', 300) AS cause
+    FROM projects.issue_fix_publications p JOIN projects.issue_fix_runs f ON f.id = p.run_id
+    JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+    JOIN apis.issues s ON s.id = f.issue_id AND s.project_id = f.project_id
+    JOIN apis.issues i ON i.project_id = s.project_id AND i.service = s.service AND i.issue_type = s.issue_type
+      AND i.environment IS NOT DISTINCT FROM s.environment AND i.issue_data->>'source_field' IS NOT DISTINCT FROM s.issue_data->>'source_field'
+    WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND s.spam_at IS NULL
+      AND i.issue_type IN (^{enumLit Issues.RuntimeException}, ^{enumLit Issues.LogPattern}, ^{enumLit Issues.LogPatternRateChange})
+      AND EXISTS (SELECT 1 FROM projects.issue_fix_run_access a WHERE a.run_id = f.id AND a.project_id = f.project_id AND a.user_id = j.requested_by)
+      AND NOT p.check_failed AND p.outcome->>'tag' IN ('DraftPR', 'ReadyPR') AND nullif(j.result->>'rootCause', '') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_runs r LEFT JOIN projects.issue_fix_jobs work ON work.run_id = r.id
+        WHERE r.issue_id = i.id AND (work.finished_at IS NULL OR work.blocked IS NULL OR work.blocked->>'duplicateOf' IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM apis.issue_activity_log l WHERE l.issue_id IN (s.id, i.id) AND l.event = #{Issues.IEUnmerged})
+      AND NOT EXISTS (SELECT 1 FROM apis.error_patterns WHERE project_id = #{pid} AND hash IN (s.target_hash, i.target_hash) AND merge_override)
+      AND NOT EXISTS (SELECT 1 FROM apis.log_patterns WHERE project_id = #{pid} AND pattern_hash IN (s.target_hash, i.target_hash) AND merge_override)|]
+
+
+relatedFixes :: DB es => ProjectId -> Projects.UserId -> IssueId -> CodeMappingId -> Eff es [RelatedFix]
+relatedFixes pid uid iid mid =
+  Hasql.interp
+    [HI.sql|SELECT DISTINCT ON (number) run_id, number, original, head, issue, title, cause FROM (^{matchableFixes pid}) fixes
+      WHERE issue_id = #{iid} AND requested_by = #{uid} AND mapping = #{mid.toText}
+        AND NOT EXISTS (SELECT 1 FROM projects.issue_fix_matches WHERE issue_id = #{iid})
+      ORDER BY number, (original = head) DESC, run_id LIMIT 25|]
+
+
+activeMatch :: ProjectId -> UTCTime -> HI.Sql -> HI.Sql -> HI.Sql
+activeMatch pid now issue mapping =
+  [HI.sql|SELECT p.number::bigint FROM projects.issue_fix_matches d JOIN projects.issue_fix_publications p USING (run_id)
+    WHERE d.issue_id = ^{issue} AND d.matched_at > #{addUTCTime (-23 * 3600) now} AND EXISTS (
+      SELECT 1 FROM (^{matchableFixes pid}) c WHERE c.updated_at <= d.matched_at
+        AND (c.issue_id, c.run_id, c.head, c.mapping) = (d.issue_id, d.run_id, d.head, ^{mapping}))|]
+
+
+-- A soft match can defer an issue once. Read after the insert so concurrent
+-- sweeps honor the same decision without extending its deadline.
+deferRelated :: (DB es, Time :> es) => ProjectId -> Projects.UserId -> IssueId -> CodeMappingId -> Maybe RelatedFix -> Eff es (Maybe Int64)
+deferRelated pid uid iid mid related = do
+  for_ related \candidate ->
+    Hasql.interpExecute_
+      [HI.sql|INSERT INTO projects.issue_fix_matches (issue_id, run_id, head)
+      SELECT issue_id, run_id, head FROM (^{matchableFixes pid}) fixes
+      WHERE issue_id = #{iid} AND requested_by = #{uid} AND mapping = #{mid.toText}
+        AND run_id = #{candidate.id} AND number = #{candidate.number} AND head = #{candidate.head}
+        AND (issue, title, cause) = (#{candidate.issue}, #{candidate.title}, #{candidate.cause})
+      ON CONFLICT (issue_id) DO NOTHING|]
+  now <- Time.currentTime
+  Hasql.interpOne $ activeMatch pid now [HI.sql|#{iid}|] [HI.sql|#{mid.toText}|]
 
 
 -- | Prefer untried issues with a usable mapping. Leave an hour for triage and
@@ -259,6 +331,8 @@ autofixCandidates pid n = do
   now <- Time.currentTime
   let severities = [minBound .. maxBound] :: [Issues.IssueSeverity]
       since = addUTCTime (-nominalDay) now
+      candidateIssue = [HI.sql|i.id|]
+      candidateMapping = [HI.sql|mapping.id::text|]
   ranked <-
     Hasql.interp @[Signal]
       [HI.sql|WITH ranked AS (
@@ -296,6 +370,7 @@ autofixCandidates pid n = do
     WHERE i.project_id = #{pid} AND i.archived_at IS NULL AND i.spam_at IS NULL AND i.issue_type <> 'api_change'
       AND greatest(i.created_at, tried.recurred) >= #{addUTCTime (-7 * nominalDay) now} AND i.created_at <= #{addUTCTime (-3600) now}
       AND (tried.recurred IS NULL OR i.acknowledged_at IS NULL)
+      AND NOT EXISTS (^{activeMatch pid now candidateIssue candidateMapping})
       AND (tried.covered OR tried.n = 0 OR tried.recurred > tried.last OR tried.last < #{now}::timestamptz - make_interval(hours => (23 * 2 ^ (least(tried.n, 3) - 1))::int))
     ) SELECT * FROM ranked WHERE priority <= CASE WHEN covered THEN 64 ELSE #{4 * n} END |]
   let scope s = (s.mapping, s.service, s.environment)
@@ -321,22 +396,28 @@ autofixCandidates pid n = do
               try @Hasql.HasqlException
                 $ Hasql.boundTimefusion 10000
                 $ Hasql.interpTimefusion @[SignalEvent]
-                  [HI.sql|SELECT DISTINCT h, context___trace_id, id, context___span_id, parent_id, method, status FROM (
-            SELECT unnest(hashes) AS h, context___trace_id, id, context___span_id, parent_id,
+                  [HI.sql|WITH events AS (
+            SELECT array_intersect(hashes, #{V.fromList keys}::text[]) AS signals, context___trace_id, id, context___span_id, parent_id,
               CASE WHEN kind = 'server' THEN attributes___http___request___method END AS method,
-              attributes___http___response___status_code AS status FROM otel_logs_and_spans
+              attributes___http___response___status_code AS status,
+              coalesce(status_code = 'ERROR' AND kind IN ('server','client','internal'), false) AS failed
+            FROM otel_logs_and_spans
             WHERE project_id = #{pid.toText} AND resource___service___name = #{anchor.service}
               AND coalesce(resource___deployment___environment___name, '') = #{fromMaybe "" anchor.environment}
               AND timestamp BETWEEN #{addUTCTime (-600) anchor.at} AND #{addUTCTime 1200 anchor.at}
               AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
-          ) evidence WHERE h = ANY(#{V.fromList keys}::text[]) LIMIT 1025|]
+          ), evidence AS (
+            SELECT *, bool_or(array_length(signals) > 0) OVER (PARTITION BY context___trace_id) AS relevant
+            FROM events WHERE failed OR array_length(signals) > 0
+          ) SELECT signals, context___trace_id, id, context___span_id, parent_id, method, status, failed FROM evidence WHERE relevant LIMIT 1025|]
             case result of
               Left _ -> [] <$ Log.logWarn "Autofix trace comparison unavailable" (pid, anchor.id)
               Right pairs | length pairs > 1024 -> [] <$ Log.logInfo "Autofix trace comparison exceeded its sample limit" (pid, anchor.id)
               Right pairs -> pure pairs
-      let traces = Map.fromListWith (Map.unionWith (<>)) [(e.key, one (e.trace, [e])) | e <- rows]
+      let traces = Map.fromListWith (Map.unionWith (<>)) [(h, one (e.trace, [e])) | e <- rows, h <- toList e.keys]
+          children = Map.fromListWith (\_ _ -> Nothing) [((e.trace, parent), validSpan e.spanId) | e <- rows, e.failed, Just parent <- [validSpan e.parent]]
           sample s = maybeToMonoid $ key s >>= (`Map.lookup` traces)
-          coveredBy events others = all (\e -> any (sameFailure e) others) events
+          coveredBy events others = all (\e -> any (sameFailure children e) others) events
           related x y = Map.size x >= 2 && Map.size y <= 4 * Map.size x && Map.isSubmapOfBy coveredBy x y
           admit kept s = case find (related (sample s) . sample) kept of
             Just prior | not s.covered -> kept <$ Log.logInfo "Autofix deferred a related issue" (pid, s.id, prior.id)
@@ -622,22 +703,33 @@ data PullOutcome = DraftPR | ReadyPR | ClosedPR | MergedPR Revision Deployment
   deriving (HI.DecodeValue) via Aeson PullOutcome
 
 
-data Deployment = AwaitingDeployment | DeploymentUnavailable | Deployed Revision UTCTime Recovery
+data Deployment = AwaitingDeployment | DeploymentUnavailable | AwaitingSignal MissingSignal | Deployed Revision UTCTime Recovery
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data Recovery = SampleUnavailable | NoSample | Unversioned Int64 Int64 | Watching Int64 | Quiet Int64 | Recurred Int64 | Measured MetricWindow MetricWindow
+data MissingSignal = NoProductionActivity | NoGitRevision
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-data MetricWindow = MetricWindow {traces :: Int64, p95Ms :: Double, callsPerTrace :: Double}
+data Recovery = SampleUnavailable | NoSample | Insufficient MissingSignal | Unversioned Int64 Int64 | UnconfirmedResponses Int64 Int64 | Watching Int64 | Quiet Int64 | Recurred Int64 | Measured MetricWindow MetricWindow
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+data MetricWindow = MetricWindow {traces :: Int64, p95Ms :: Double, callsPerTrace :: Double, affectedTraces :: Maybe Int64}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON, HI.DecodeRow)
 
 
-data Published = Published {id :: FixId, owner :: Text, repo :: Text, number :: Int, changedHead :: Maybe Text, checkedAt :: Maybe UTCTime, checkFailed :: Bool, outcome :: Maybe PullOutcome}
+data QuietWindow = QuietWindow {observedAt :: UTCTime, revision :: Revision, traces :: Int64}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (HI.DecodeValue) via Aeson QuietWindow
+
+
+data Published = Published {id :: FixId, owner :: Text, repo :: Text, number :: Int, changedHead :: Maybe Text, checkedAt :: Maybe UTCTime, checkFailed :: Bool, firstDeployedAt :: Maybe UTCTime, firstQuiet :: Maybe QuietWindow, outcome :: Maybe PullOutcome}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -646,7 +738,7 @@ publications :: DB es => ProjectId -> Projects.UserId -> [FixId] -> Eff es [Publ
 publications _ _ [] = pure []
 publications pid user ids =
   Hasql.interp
-    [HI.sql|SELECT p.run_id, f.setup->>'owner', f.setup->>'repo', p.number::bigint, p.changed_head, p.checked_at, p.check_failed, p.outcome
+    [HI.sql|SELECT p.run_id, f.setup->>'owner', f.setup->>'repo', p.number::bigint, p.changed_head, p.checked_at, p.check_failed, p.first_deployed_at, p.first_quiet, p.outcome
       FROM projects.issue_fix_publications p JOIN projects.issue_fix_runs f ON f.id = p.run_id
       JOIN projects.issue_fix_run_access a ON a.run_id = p.run_id
       WHERE a.project_id = #{pid} AND a.user_id = #{user} AND p.run_id = ANY(#{V.fromList ids})|]
@@ -669,7 +761,7 @@ recordPublication pid fid receipt =
           SELECT EXISTS (SELECT 1 FROM saved)|]
 
 
-data TrackedFix = TrackedFix {id :: FixId, setup :: Setup, revision :: Aeson Revision, number :: Int, kind :: Issues.IssueType, target :: Text, environment :: Maybe Text, createdAt :: UTCTime, checkedAt :: Maybe UTCTime, sampledAt :: Maybe UTCTime, previous :: Maybe PullOutcome, performance :: Maybe (Aeson AE.Value)}
+data TrackedFix = TrackedFix {id :: FixId, setup :: Setup, revision :: Aeson Revision, number :: Int, kind :: Issues.IssueType, target :: Text, environment :: Maybe Text, createdAt :: UTCTime, updatedAt :: UTCTime, checkedAt :: Maybe UTCTime, sampledAt :: Maybe UTCTime, firstDeployedAt :: Maybe UTCTime, previous :: Maybe PullOutcome, performance :: Maybe (Aeson AE.Value)}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 
@@ -681,6 +773,34 @@ draftAvailable pid issue next =
     [HI.sql|SELECT NOT EXISTS (
       SELECT 1 FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id
       WHERE f.project_id = #{pid} AND f.issue_id = #{issue} AND (f.id = #{next} OR j.finished_at IS NULL))|]
+
+
+-- Only host receipts and allowlisted words leave the previous investigation.
+previousAttempts :: DB es => Lease -> Eff es [AE.Value]
+previousAttempts (Lease pid fid owner) =
+  map HI.getOneColumn
+    <$> Hasql.interp
+      [HI.sql|SELECT jsonb_build_object(
+        'revision', f.setup->'base', 'sameImage', f.setup->'imageBuildId' = current_run.setup->'imageBuildId',
+        'signals', ARRAY(SELECT DISTINCT word FROM regexp_split_to_table(lower(j.blocked->>'blocker'), '[^a-z0-9]+') word
+          WHERE word IN ('minio','s3','redis','postgres','postgresql','mysql','mongodb','timescaledb','timefusion','docker','playwright','chromium',
+                         'cabal','cargo','compile','build','disk','memory','oom','timeout','setup','fixtures','migrations','authentication')
+          ORDER BY word),
+        'checks', coalesce((SELECT jsonb_agg(summary) FROM (
+          SELECT receipt->>'side' AS side, receipt->>'status' AS status, count(*) AS attempts FROM projects.pr_review_checks
+          WHERE project_id = f.project_id AND fix_run_id = f.id GROUP BY 1,2 ORDER BY 1,2) summary), '[]'::jsonb))
+      FROM projects.issue_fix_runs current_run
+      JOIN projects.issue_fix_jobs work ON work.run_id = current_run.id
+      JOIN projects.issue_fix_runs f USING (project_id, issue_id)
+      JOIN projects.issue_fix_jobs j ON j.run_id = f.id AND j.requested_by = work.requested_by
+      JOIN projects.issue_fix_run_access a ON a.run_id = f.id AND a.user_id = j.requested_by
+      JOIN apis.ai_routine_runs r ON r.id = j.agent_run_id AND r.project_id = f.project_id
+      JOIN apis.ai_conversations c ON c.project_id = r.project_id AND c.conversation_id = r.conversation_id
+      WHERE current_run.project_id = #{pid} AND current_run.id = #{fid} AND work.lease_owner = #{owner} AND work.lease_until > now() AND work.finished_at IS NULL
+        AND f.setup->>'mappingId' = current_run.setup->>'mappingId' AND r.status = #{Issues.RunNoFindings}
+        AND j.blocked IS NOT NULL AND j.blocked->>'duplicateOf' IS NULL
+        AND j.finished_at < work.created_at AND j.finished_at >= work.created_at - interval '30 days'
+      ORDER BY j.finished_at DESC, f.id LIMIT 2|]
 
 
 acceptedRevisions :: DB es => ProjectId -> CodeMappingId -> Eff es [(Aeson Revision, Aeson Revision)]
@@ -699,16 +819,16 @@ duePublications :: (DB es, Time :> es) => ProjectId -> Eff es [TrackedFix]
 duePublications pid = do
   now <- Time.currentTime
   Hasql.interp
-    [HI.sql|SELECT f.id, f.setup, j.result->'head', p.number::bigint, i.issue_type, i.target_hash, i.environment, i.created_at, p.checked_at, p.sampled_at, p.outcome,
+    [HI.sql|SELECT f.id, f.setup, j.result->'head', p.number::bigint, i.issue_type, i.target_hash, i.environment, i.created_at, i.updated_at, p.checked_at, p.sampled_at, p.first_deployed_at, p.outcome,
         CASE WHEN i.issue_type = ^{enumLit Issues.Performance} THEN i.issue_data END
       FROM projects.issue_fix_publications p JOIN projects.issue_fix_jobs j ON j.run_id = p.run_id
       JOIN projects.issue_fix_runs f ON f.id = p.run_id JOIN apis.issues i ON i.id = f.issue_id
       JOIN projects.issue_fix_run_access a ON a.run_id = j.run_id AND a.user_id = j.requested_by
       WHERE a.project_id = #{pid} AND p.check_after <= #{now}
-      ORDER BY p.check_after, p.recorded_at DESC, p.run_id LIMIT 12|]
+      ORDER BY p.check_after, p.recorded_at DESC, p.run_id LIMIT 100|]
 
 
-observePublication :: (DB es, Time :> es) => ProjectId -> TrackedFix -> Maybe (Revision, PullOutcome) -> Eff es ()
+observePublication :: (DB es, Time :> es) => ProjectId -> TrackedFix -> Maybe (Revision, PullOutcome) -> Eff es (Maybe IssueId)
 observePublication pid tracked sample = do
   now <- Time.currentTime
   let observed = snd <$> sample
@@ -717,6 +837,12 @@ observePublication pid tracked sample = do
         let Aeson verified = tracked.revision
         guard $ headRevision /= verified
         pure $ revisionText headRevision
+      deployedAt = case observed of
+        Just (MergedPR _ (Deployed _ at _)) -> Just at
+        _ -> Nothing
+      quiet = case observed of
+        Just (MergedPR _ (Deployed rev _ (Quiet n))) -> Just $ Aeson $ QuietWindow now rev n
+        _ -> Nothing
       recurred = case observed of
         Just (MergedPR _ (Deployed _ _ Recurred{})) -> Just now
         _ -> Nothing
@@ -727,31 +853,39 @@ observePublication pid tracked sample = do
       next = case observed of
         Just ClosedPR -> Just $ addUTCTime nominalDay now
         Just (MergedPR _ (Deployed _ _ Measured{})) -> Nothing
-        Just (MergedPR _ (Deployed _ at _)) | isJust recurred || sampled && diffUTCTime now at > 7 * nominalDay -> Nothing
+        Just (MergedPR _ (Deployed _ at _)) | isJust recurred || sampled && diffUTCTime now (fromMaybe at tracked.firstDeployedAt) > 7 * nominalDay -> Nothing
         _ -> Just $ addUTCTime 3300 now
-  Hasql.interpExecute_
-    [HI.sql|UPDATE projects.issue_fix_publications p SET checked_at = #{now}, check_failed = #{isNothing observed},
+  updated <-
+    Hasql.interpOne
+      [HI.sql|UPDATE projects.issue_fix_publications p SET checked_at = #{now}, check_failed = #{isNothing observed},
       changed_head = CASE WHEN #{isNothing observed} THEN p.changed_head ELSE #{changed} END,
+      first_deployed_at = coalesce(p.first_deployed_at, #{deployedAt}::timestamptz),
+      first_quiet = coalesce(p.first_quiet, #{quiet}::jsonb),
       sampled_at = CASE WHEN #{sampled} THEN #{now} ELSE p.sampled_at END,
       recurred_at = coalesce(p.recurred_at, #{recurred}::timestamptz), outcome = coalesce(#{Aeson <$> observed}::jsonb, p.outcome), check_after = #{next}
-      FROM projects.issue_fix_jobs j JOIN projects.issue_fix_run_access a ON a.run_id = j.run_id AND a.user_id = j.requested_by
+      FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+      JOIN projects.issue_fix_run_access a ON a.run_id = j.run_id AND a.user_id = j.requested_by
       WHERE p.run_id = #{tracked.id} AND j.run_id = p.run_id AND a.project_id = #{pid}
-        AND p.checked_at IS NOT DISTINCT FROM #{tracked.checkedAt}::timestamptz|]
+        AND p.checked_at IS NOT DISTINCT FROM #{tracked.checkedAt}::timestamptz
+      RETURNING f.issue_id|]
+  pure $ recurred *> updated
+
+
+incidentRadius :: NominalDiffTime
+incidentRadius = 600
 
 
 -- CapRover labels stdout by its Swarm service. Only pair app spans with a
 -- log in the mapped service, project and trace.
-traceServices :: Text -> HI.Sql
-traceServices service = case T.stripPrefix "srv-captain--" service of
-  Just app | not (T.null app) -> [HI.sql|resource___service___name IN (#{service}, #{app})|]
-  _ -> [HI.sql|resource___service___name = #{service}|]
-
-
 incidentWindow :: ProjectId -> Text -> Maybe Text -> UTCTime -> HI.Sql
-incidentWindow pid service environment at =
+incidentWindow pid service environment at = traceWindow pid service environment (addUTCTime (-incidentRadius) at) (addUTCTime incidentRadius at)
+
+
+traceWindow :: ProjectId -> Text -> Maybe Text -> UTCTime -> UTCTime -> HI.Sql
+traceWindow pid service environment start end =
   [HI.sql| project_id = #{pid.toText} AND ^{traceServices service}
     AND ^{scope}
-    AND timestamp BETWEEN #{addUTCTime (-600) at} AND #{addUTCTime 600 at}
+    AND timestamp BETWEEN #{start} AND #{end}
     AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000' |]
   where
     scope = case T.toLower $ fromMaybe "" environment of
@@ -765,19 +899,20 @@ data TraceStep = TraceStep {spanId :: Maybe Text, parent :: Maybe Text, at :: UT
   deriving anyclass (HI.DecodeRow)
 
 
-data PerformanceOperation = PerformanceOperation {predicate :: HI.Sql, duration :: HI.Sql}
+data PerformanceOperation = PerformanceOperation {predicate :: HI.Sql, duration :: HI.Sql, affected :: HI.Sql}
 
 
 performanceOperation :: Issues.PerformanceData -> Maybe PerformanceOperation
 performanceOperation metric = case metric.kind of
-  Issues.PKSlowEndpoint -> spanTime [HI.sql|kind = 'server' AND concat(attributes___http___request___method, ' ', attributes___http___route) = #{metric.query}|]
-  Issues.PKExcessiveRetries -> spanTime [HI.sql|kind = 'client' AND md5(name) = #{metric.query}|]
-  Issues.PKRepeatedWork -> spanTime [HI.sql|kind = 'internal' AND md5(name) = #{metric.query}|]
+  Issues.PKSlowEndpoint -> spanTime [HI.sql|sum(ns) >= 500000000|] [HI.sql|kind = 'server' AND concat(attributes___http___request___method, ' ', attributes___http___route) = #{metric.query}|]
+  Issues.PKExcessiveRetries -> spanTime [HI.sql|bool_or(retried)|] [HI.sql|kind = 'client' AND md5(name) = #{metric.query}|]
+  Issues.PKRepeatedWork -> spanTime repeatedOperation [HI.sql|kind = 'internal' AND md5(name) = #{metric.query}|]
   (Issues.PKNPlusOne; Issues.PKSlowQuery) -> do
     key <- metric.operationKey
-    pure $ PerformanceOperation [HI.sql|attributes___db___query___text <> '' AND md5(^{normalizedQuery}) = #{key}|] queryExecutionNs
+    let condition = if metric.kind == Issues.PKNPlusOne then repeatedOperation else [HI.sql|max(ns) >= 1000000000|]
+    pure $ PerformanceOperation [HI.sql|attributes___db___query___text <> '' AND md5(^{normalizedQuery}) = #{key}|] queryExecutionNs condition
   where
-    spanTime predicate = Just $ PerformanceOperation predicate [HI.sql|duration|]
+    spanTime condition predicate = Just $ PerformanceOperation predicate [HI.sql|duration|] condition
 
 
 incidentSignal :: Issues.Issue -> Maybe (UTCTime, HI.Sql)
@@ -794,58 +929,77 @@ incidentSignal issue
 
 -- The model gets a synthetic timeline. Keep span identifiers local to the join
 -- and never read paths, headers, statements, log bodies or attribute maps.
-failureTrace :: (Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es) => Issues.Issue -> Eff es [AE.Value]
+failureTrace :: (DB es, Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es) => Issues.Issue -> Eff es [AE.Value]
 failureTrace issue
   | Just service <- issue.service
   , Just (at, signal) <- incidentSignal issue = do
-      let scope = incidentWindow issue.projectId service issue.environment at
-          match = [HI.sql|resource___service___name = #{service} AND coalesce(^{signal},false)|]
-      sampled <-
-        try @Hasql.HasqlException
-          $ Hasql.boundTimefusion 10000
-          $ Hasql.interpTimefusion @[TraceStep]
-            [HI.sql| SELECT context___span_id, parent_id, timestamp,
+      let match = [HI.sql|resource___service___name = #{service} AND coalesce(^{signal},false)|]
+          steps scope target =
+            Hasql.interpTimefusion @[TraceStep]
+              [HI.sql| SELECT context___span_id, parent_id, timestamp,
         CASE WHEN kind IN ('server','client','internal','producer','consumer') THEN kind ELSE 'event' END,
         CASE WHEN attributes___http___request___method IN ('GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS') THEN attributes___http___request___method END,
         CASE WHEN attributes___http___response___status_code BETWEEN 100 AND 599 THEN attributes___http___response___status_code END,
         CASE WHEN upper(attributes___db___operation___name) IN ('DELETE','INSERT','UPDATE','SELECT','BEGIN','COMMIT','ROLLBACK') THEN upper(attributes___db___operation___name) END,
         CASE WHEN duration >= 0 THEN cast(duration / 1000000 AS bigint) END, ^{match} AS matched
-      FROM otel_logs_and_spans WHERE ^{scope} AND context___trace_id IN (
-        SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{scope} AND ^{match} ORDER BY timestamp LIMIT 1)
+      FROM otel_logs_and_spans WHERE ^{scope} AND context___trace_id IN (^{target})
       ORDER BY matched DESC, timestamp LIMIT 32|]
+      sampled <- try @Hasql.HasqlException $ Hasql.boundTimefusion 10000 do
+        latest <-
+          Hasql.interpOne @(UTCTime, PullOutcome)
+            [HI.sql|SELECT p.recurred_at, p.outcome FROM projects.issue_fix_publications p
+          JOIN projects.issue_fix_runs f ON f.id = p.run_id JOIN projects.issue_fix_jobs j ON j.run_id = f.id
+          JOIN projects.issue_fix_run_access a ON a.run_id = f.id AND a.project_id = f.project_id AND a.user_id = j.requested_by
+          WHERE f.project_id = #{issue.projectId} AND f.issue_id = #{issue.id} AND f.setup->>'service' = #{service}
+            AND p.recurred_at IS NOT NULL AND p.outcome IS NOT NULL ORDER BY p.recurred_at DESC LIMIT 1|]
+        let recurrence = latest >>= \case (detected, MergedPR _ (Deployed version released Recurred{})) -> Just (detected, version, released); _ -> Nothing
+        (isJust recurrence,) <$> case recurrence of
+          Nothing -> do
+            let scope = incidentWindow issue.projectId service issue.environment at
+            steps scope [HI.sql|SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{scope} AND ^{match} ORDER BY timestamp LIMIT 1|]
+          Just (detected, version, released) -> do
+            -- An unversioned log can close a long request. Confirm the release on its trace before sharing any steps.
+            let production = traceWindow issue.projectId service (Just "production")
+                recent = production (max released $ addUTCTime (negate nominalDay) detected) detected
+            Hasql.interpTimefusion @[HI.OneColumn UTCTime]
+              [HI.sql|SELECT timestamp FROM otel_logs_and_spans WHERE ^{recent} AND ^{match} ORDER BY timestamp DESC LIMIT 1|]
+              >>= \case
+                HI.OneColumn observed : _ -> do
+                  let scope = production (max released $ addUTCTime (-1800) observed) (min detected $ addUTCTime 600 observed)
+                  steps
+                    scope
+                    [HI.sql|SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{scope} GROUP BY context___trace_id
+                  HAVING bool_or(^{match}) AND min(^{productionRevision}) = #{revisionText version} AND max(^{productionRevision}) = #{revisionText version}
+                  ORDER BY max(timestamp) FILTER (WHERE ^{match}) DESC LIMIT 1|]
+                [] -> pure []
       case sampled of
         Left _ -> [] <$ Log.logWarn "No trace sample available for fix" issue.id
-        Right rows -> case sortOn (.at) rows of
+        Right (recurring, rows) -> case sortOn (.at) rows of
           [] -> pure []
           ordered@(start : _) -> do
             let numbered = zip [1 :: Int ..] ordered
                 ids = Map.fromList [(sid, n) | (n, step) <- numbered, step.kind /= "event", Just sid <- [step.spanId], not (T.null sid)]
             pure
               [ AE.object
-                  [ "step" AE..= n
-                  , "parent" AE..= (step.parent >>= (`Map.lookup` ids) >>= guarded (< n))
-                  , "startMs" AE..= (floor (1000 * diffUTCTime step.at start.at) :: Int)
-                  , "elapsedMs" AE..= step.elapsed
-                  , "kind" AE..= step.kind
-                  , "httpMethod" AE..= step.method
-                  , "httpStatus" AE..= step.status
-                  , "dbOperation" AE..= step.operation
-                  , "failureSignal" AE..= step.matched
-                  ]
+                  $ [ "step" AE..= n
+                    , "parent" AE..= (step.parent >>= (`Map.lookup` ids) >>= guarded (< n))
+                    , "startMs" AE..= (floor (1000 * diffUTCTime step.at start.at) :: Int)
+                    , "elapsedMs" AE..= step.elapsed
+                    , "kind" AE..= step.kind
+                    , "httpMethod" AE..= step.method
+                    , "httpStatus" AE..= step.status
+                    , "dbOperation" AE..= step.operation
+                    , "failureSignal" AE..= step.matched
+                    ]
+                  <> ["recurrence" AE..= True | recurring && step.matched]
               | (n, step) <- numbered
               ]
 failureTrace _ = pure []
 
 
-data Sample = Sample {version :: Maybe Text, at :: UTCTime, hits :: Int64, requests :: Int64, firstRequest :: Maybe UTCTime, lastRequest :: Maybe UTCTime}
+data Sample = Sample {version :: Maybe Text, at :: UTCTime, hits :: Int64, requests :: Int64, firstRequest :: Maybe UTCTime, lastRequest :: Maybe UTCTime, unconfirmed :: Int64}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
-
-
-productionRevision :: HI.Sql
-productionRevision =
-  [HI.sql|lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
-                        nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,'')))|]
 
 
 -- Two hours on the exact base before release versus the latest two hours
@@ -859,20 +1013,25 @@ measureDeployment pid tracked operation released now revision
           $ Hasql.boundTimefusion 10000
           $ Hasql.interpTimefusion @[MetricWindow]
             [HI.sql|WITH events AS (
-              SELECT timestamp < #{released} AS prior, timestamp, context___trace_id AS tid, ^{productionRevision} AS version, ^{operation.duration} AS ns
+              SELECT timestamp < #{released} AS prior, timestamp, context___trace_id AS tid, parent_id, ^{productionRevision} AS version,
+                ^{operation.duration} AS ns, ^{failedResend} AS retried
               FROM otel_logs_and_spans
               WHERE project_id = #{pid.toText} AND resource___service___name = #{tracked.setup.service}
                 AND ^{traceEnvironment} IN ('prod','production') AND ^{operation.predicate}
                 AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
                 AND ((timestamp >= #{addUTCTime (-7200) released} AND timestamp < #{released})
                   OR (timestamp >= #{addUTCTime (-7200) now} AND timestamp <= #{now}))
+            ), per_parent AS (
+              SELECT prior, tid, min(timestamp) AS started, count(*) AS calls, sum(ns) AS work, ^{operation.affected} AS affected,
+                count(version) = count(*) AND min(ns) > 0 AND count(ns) = count(*)
+                  AND bool_and(version = CASE WHEN prior THEN #{revisionText tracked.setup.base} ELSE #{revisionText revision} END) AS valid
+              FROM events GROUP BY prior, tid, parent_id
             ), per_trace AS (
-              SELECT prior, tid, min(timestamp) AS started, count(*) AS calls, sum(ns) / 1e6 AS ms
-              FROM events GROUP BY prior, tid
-              HAVING count(version) = count(*) AND min(ns) > 0 AND count(ns) = count(*)
-                AND min(version) = max(version) AND min(version) = CASE WHEN prior THEN #{revisionText tracked.setup.base} ELSE #{revisionText revision} END
+              SELECT prior, tid, min(started) AS started, sum(calls) AS calls, sum(work) / 1e6 AS ms, bool_or(affected) AS affected
+              FROM per_parent GROUP BY prior, tid HAVING bool_and(valid)
             )
-            SELECT count(*)::bigint, approx_percentile_cont(ms,0.95)::double precision, avg(calls)::double precision
+            SELECT count(*)::bigint, approx_percentile_cont(ms,0.95)::double precision, avg(calls)::double precision,
+              count(*) FILTER (WHERE affected)::bigint
             FROM per_trace GROUP BY prior
             HAVING count(*) >= 100 AND max(started) >= min(started) + interval '1 hour' ORDER BY prior DESC|]
       case result of
@@ -884,64 +1043,108 @@ measureDeployment pid tracked operation released now revision
 -- Only a production revision confirms recovery. Keep unversioned activity
 -- distinct even when GitHub recorded a successful deployment.
 productionSample :: (Labeled "timefusion" Hasql.Hasql :> es, Log.Log :> es, Time :> es) => ProjectId -> TrackedFix -> UTCTime -> (Revision -> Eff es (Either Text Bool)) -> Eff es (Maybe (Revision, UTCTime), Recovery)
-productionSample pid tracked released contains = do
+productionSample pid tracked observedAt contains = do
   now <- Time.currentTime
-  let production = guard $ maybe True ((`elem` ["prod", "production"]) . T.toLower) tracked.environment
+  let released = fromMaybe observedAt tracked.firstDeployedAt
+      production = guard $ maybe True ((`elem` ["prod", "production"]) . T.toLower) tracked.environment
       fingerprint = do
         production
         (<> tracked.target) <$> Issues.hashPrefix tracked.kind
       service = tracked.setup.service
-      incident = incidentWindow pid tracked.setup.service tracked.environment tracked.createdAt
+      jobKey =
+        [HI.sql|CASE WHEN attributes->'job'->>'type' ~ '^[A-Za-z][A-Za-z0-9._:-]{0,80}$'
+          THEN concat('job:', attributes->'job'->>'type') END|]
+      httpKey =
+        [HI.sql|CASE
+          WHEN kind IN ('server','internal') AND attributes___http___request___method <> '' AND attributes___http___route <> ''
+            THEN concat('http:', attributes___http___request___method, ' ', attributes___http___route)
+          WHEN kind = 'client' AND attributes___http___request___method ~ '^[A-Z]{3,15}$'
+            AND attributes___server___address ~ '^[A-Za-z0-9.:-]{1,253}$'
+            AND attributes___http___route ~ '^/[a-zA-Z0-9/._:{}*-]{0,160}$'
+            THEN concat('client:', lower(attributes___url___scheme), '://', lower(attributes___server___address), ':', attributes___server___port,
+                        ' ', attributes___http___request___method, ' ', attributes___http___route)
+        END|]
+      -- A mapped production log identifies the trace even when the app span had no environment label.
+      originsAt at =
+        let incident env = incidentWindow pid service env at
+         in [HI.sql|SELECT DISTINCT resource___service___name AS source, kind = 'client' AS outbound,
+              CASE WHEN kind = 'consumer' THEN ^{jobKey} ELSE ^{httpKey} END AS operation
+            FROM otel_logs_and_spans WHERE ^{incident Nothing} AND (kind <> 'client' OR status_code = 'ERROR')
+              AND context___trace_id IN (
+                SELECT DISTINCT context___trace_id FROM otel_logs_and_spans WHERE ^{incident tracked.environment} AND resource___service___name = #{service}
+                  AND #{fingerprint}::text = ANY(hashes) LIMIT 64)|]
+      -- A later update only locates a possible incident. Require the same fingerprint before deployment.
+      original = originsAt tracked.createdAt
+      origins
+        | diffUTCTime tracked.updatedAt tracked.createdAt > 2 * incidentRadius && addUTCTime incidentRadius tracked.updatedAt < released =
+            [HI.sql|WITH original AS (^{original})
+              SELECT * FROM original UNION ALL SELECT * FROM (^{originsAt tracked.updatedAt}) WHERE NOT EXISTS (SELECT 1 FROM original)|]
+        | otherwise = original
       -- A day of traffic timed out on every backfill. Overlap hourly checks
       -- by an hour, expanding only for gaps after the first successful sample.
       since = max released $ max (addUTCTime (-nominalDay) now) $ min (addUTCTime (-7200) now) $ fromMaybe now tracked.sampledAt
-  result <-
-    try @Hasql.HasqlException
-      $ Hasql.boundTimefusion 10000
-      $ Hasql.interpTimefusion @[Sample]
-        [HI.sql|WITH traffic AS (
-        SELECT timestamp, nullif(nullif(context___trace_id, ''), '00000000000000000000000000000000') AS tid,
-          resource___service___name = #{service} AS mapped, kind, attributes___http___request___method AS method, attributes___http___route AS route,
+      -- Only the consumer scan needs the full attributes column.
+      traffic key scope =
+        [HI.sql|SELECT timestamp, nullif(nullif(context___trace_id, ''), '00000000000000000000000000000000') AS tid,
+          resource___service___name = #{service} AS mapped, resource___service___name AS source, ^{key} AS operation,
           #{fingerprint}::text = ANY(hashes) AS matched,
+          status_code = 'ERROR' OR coalesce(attributes___http___response___status_code,0) NOT BETWEEN 200 AND 299 AS unsuccessful,
           ^{productionRevision} AS version
         FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND ^{traceServices service}
           AND ^{traceEnvironment} IN ('prod','production')
-          AND timestamp BETWEEN #{since} AND #{now}
-      ), affected AS (
-        SELECT DISTINCT attributes___http___request___method AS method, attributes___http___route AS route
-        FROM otel_logs_and_spans WHERE ^{incident} AND kind IN ('server','internal') AND attributes___http___route <> ''
-          AND context___trace_id IN (
-          SELECT context___trace_id FROM otel_logs_and_spans WHERE ^{incident} AND resource___service___name = #{service}
-            AND #{fingerprint}::text = ANY(hashes) LIMIT 64)
+          AND timestamp BETWEEN #{since} AND #{now} AND ^{scope}|]
+      jobs = traffic jobKey [HI.sql|kind = 'consumer'|]
+      otherSpans = traffic httpKey [HI.sql|kind IS DISTINCT FROM 'consumer'|]
+      -- Rank recurrences first. The extra row detects unchecked hits without spending another GitHub comparison.
+      comparisonLimit = 6
+  result <-
+    try @Hasql.HasqlException
+      $ Hasql.boundTimefusion 15000
+      $ Hasql.interpTimefusion @[Sample]
+        [HI.sql|WITH traffic AS (^{otherSpans} UNION ALL ^{jobs}), origins AS (^{origins}), affected AS (
+        -- Only fall back to a failed outbound call if the incident lacks an inbound request or job.
+        SELECT source, operation FROM (
+          SELECT source, operation, count(*) OVER () AS choices FROM (
+            SELECT source, operation, outbound, bool_or(NOT outbound) OVER () AS has_parent
+            FROM origins WHERE operation IS NOT NULL OR outbound
+          ) WHERE NOT has_parent OR NOT outbound
+        ) WHERE operation IS NOT NULL AND (operation LIKE 'http:%' OR choices = 1)
       ), traces AS (
         SELECT CASE WHEN min(version) = max(version) AND length(min(version)) IN (40,64) THEN min(version) END AS revision,
           min(s.timestamp) AS first_seen, max(s.timestamp) AS last_seen, count(*) FILTER (WHERE mapped AND matched) AS hits,
-          min(s.timestamp) FILTER (WHERE a.route IS NOT NULL) AS first_request, max(s.timestamp) FILTER (WHERE a.route IS NOT NULL) AS last_request
-        FROM traffic s LEFT JOIN affected a ON s.method = a.method AND s.route = a.route AND s.kind IN ('server','internal') AND s.tid IS NOT NULL
+          bool_or(unsuccessful AND a.operation LIKE 'client:%') AS unconfirmed,
+          min(s.timestamp) FILTER (WHERE a.operation IS NOT NULL) AS first_request, max(s.timestamp) FILTER (WHERE a.operation IS NOT NULL) AS last_request
+        FROM traffic s LEFT JOIN affected a ON s.source = a.source AND s.operation = a.operation AND s.tid IS NOT NULL
         WHERE mapped OR tid IS NOT NULL
-        GROUP BY s.tid, CASE WHEN s.tid IS NULL THEN version END HAVING bool_or(mapped)
+        GROUP BY s.tid, CASE WHEN s.tid IS NULL THEN version END HAVING bool_or(mapped OR a.operation LIKE 'job:%' OR a.operation LIKE 'client:%')
       )
-      SELECT revision, min(first_seen), cast(sum(hits) AS bigint), count(first_request), min(first_request), max(last_request)
-      FROM traces GROUP BY revision ORDER BY max(last_seen) DESC LIMIT 6|]
+      SELECT revision, min(first_seen), cast(sum(hits) AS bigint), count(first_request), min(first_request), max(last_request), count(*) FILTER (WHERE unconfirmed)
+      FROM traces GROUP BY revision
+      ORDER BY (sum(hits) > 0) DESC, (count(first_request) > 0) DESC, max(last_seen) DESC
+      LIMIT #{fromIntegral @Int @Int64 comparisonLimit + 1}|]
   case result of
     Right rows -> do
       let tagged s = s.version >>= rightToMaybe . mkRevision
+          (inspect, extra) = splitAt comparisonLimit rows
           untagged = filter (isNothing . tagged) rows
           other = sum $ map (.requests) untagged
           unknown = sum $ map (.hits) untagged
-      checks <- forM [(rev, s) | s <- rows, Just rev <- [tagged s]] \(rev, s) -> (,rev,s) <$> contains rev
+      checks <- forM [(rev, s) | s <- inspect, Just rev <- [tagged s]] \(rev, s) -> (,rev,s) <$> contains rev
       let verified = [(rev, s) | (Right True, rev, s) <- checks]
-          incomplete = length rows == 6 || any (\(ok, _, _) -> isLeft ok) checks
+          incomplete = any ((> 0) . (.hits)) extra || any (\(ok, _, _) -> isLeft ok) checks
           activity
             | incomplete = SampleUnavailable
+            | null rows = Insufficient NoProductionActivity
             | unknown > 0 || other > 0 = Unversioned other unknown
+            | null checks = Insufficient NoGitRevision
             | otherwise = NoSample
           comparison = do
             production
             Aeson payload <- tracked.performance
             Issues.PerformanceP metric <- Issues.parsePayload tracked.kind payload
             performanceOperation metric
-      case find ((> 0) . (.hits) . snd) verified <|> listToMaybe verified of
+          affected = guard (isNothing comparison) >> find ((> 0) . (.requests) . snd) verified
+      case find ((> 0) . (.hits) . snd) verified <|> affected <|> listToMaybe verified of
         Nothing -> pure (Nothing, activity)
         Just (rev, s)
           | Just operation <- comparison ->
@@ -953,6 +1156,7 @@ productionSample pid tracked released contains = do
                 _
                   | s.hits > 0 -> Recurred s.hits
                   | unknown > 0 || incomplete || s.requests == 0 -> activity
+                  | s.unconfirmed > 0 -> UnconfirmedResponses s.requests s.unconfirmed
                 (Just start, Just end) | s.requests >= 100 && diffUTCTime end start >= 3600 -> Quiet s.requests
                 _ -> Watching s.requests
             )

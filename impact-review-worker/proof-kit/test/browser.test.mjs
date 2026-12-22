@@ -95,10 +95,46 @@ test('a storageState session signs in, and an unreadable one exits 12', async ()
   const ok = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: state }, script: `export default async ({ page, check }) => { check('signed in', await page.title() === 'Board'); };` });
   assert.equal(ok.code, 0, ok.stdout);
   ok.cleanup();
-  const bad = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: '{"origins": []}' }, script: 'export default async () => {};' });
-  assert.equal(bad.code, 12, bad.stdout);
-  assert.match(bad.stdout, /^monoscope-environment-failed: 12 .*admin/m);
-  bad.cleanup();
+  for (const admin of [state.replace('127.0.0.1', 'other.invalid'), '{"origins":[]}', '{"origins":[{"origin":"https://other.invalid","localStorage":[{"name":"id","value":"private"}]}]}']) {
+    const bad = await proof(['run', 'SCRIPT', '--as', 'admin'], { appUrl: `${url}account`, sessions: { admin }, script: 'export default async () => {};' });
+    assert.equal(bad.code, 12, bad.stdout);
+    assert.match(bad.stdout, /^monoscope-environment-failed: 12 .*admin/m);
+    assert.doesNotMatch(bad.stdout, /private/);
+    bad.cleanup();
+  }
+});
+
+test('a localStorage login survives a fresh page and cannot carry over to another role', async () => {
+  const local = JSON.stringify({ cookies: [{ name: 'id', value: 'private', domain: 'other.invalid', path: '/' }], origins: [
+    { origin: new URL(url).origin, localStorage: [{ name: 'member', value: 'Ada' }] },
+    { origin: 'https://other.invalid', localStorage: [{ name: 'member', value: 'Eve' }] },
+  ] });
+  const result = await proof(['run', 'SCRIPT', '--as', 'member'], {
+    appUrl: `${url}account`, sessions: { member: local, admin: 'sid=good' },
+    script: `export default async ({ page, as, check }) => {
+      await page.reload();
+      const state = await page.context().storageState();
+      check('app only', state.origins.length === 1 && state.cookies.length === 0);
+      check('member', await page.evaluate(() => localStorage.member === 'Ada'));
+      await page.evaluate(() => {
+        sessionStorage.name = 'old';
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open('member');
+          req.onsuccess = () => { req.result.close(); resolve(); };
+          req.onerror = () => reject(req.error);
+        });
+      });
+      await page.goto('about:blank');
+      await as('admin');
+      check('admin only', await page.evaluate(async () =>
+        !localStorage.member && !sessionStorage.name && !(await indexedDB.databases()).length && document.cookie === 'sid=good'));
+      await page.evaluate(() => { sessionStorage.name = 'new'; });
+      await page.reload();
+      check('keeps new session', await page.evaluate(() => sessionStorage.name === 'new'));
+    };`
+  });
+  assert.equal(result.code, 0, result.stdout);
+  result.cleanup();
 });
 
 // Talstack's app answers a signed-out visitor with a 404 page, not a redirect: a session it does not accept

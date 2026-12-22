@@ -92,7 +92,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, values, _Bool, _Number, _Object, _String)
 import Data.Aeson.Types (parseEither, parseMaybe)
 import Data.ByteString.Lazy qualified as BSL
-import Data.Char (isAlphaNum, isHexDigit)
+import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrdOn)
 import Data.Default (def)
 import Data.Effectful.CodeReview.Types (AgentAwaitingReview (..))
@@ -1310,6 +1310,7 @@ buildSystemPrompt config now =
                   [ "This is a scheduled run. Keep ONE document per day: key \"" <> localNow "%Y-%m-%d" <> "\", a title naming the routine's subject and the date, mode append."
                   , "Append one \"## " <> localNow "%H:%M" <> "\" section with what this run observed. When nothing changed, append a single line saying so rather than repeating earlier sections."
                   ]
+                    <> ["Use highlight_on_home for findings the team should see today. Choose issue for a regression, improvement for a measured gain and insight otherwise." | HighlightOnHome `elem` initialLocalOperations config]
             InteractiveReadOnly -> []
             DurableRun{} -> []
       copilotSection = flip foldMap (pageContext config) \page ->
@@ -1351,7 +1352,9 @@ agenticSetup config userQuery model =
     )
   where
     initialToolDefs =
-      [modelToolDef tool | name <- map (toText . encodeEnumSC @"") (initialLocalOperations config) <> ["get_schema", "list_metrics", "query_metrics"], Just tool <- [Map.lookup name $ discoverableCatalog config]]
+      let names = map (toText . encodeEnumSC @"") (initialLocalOperations config) <> ["get_schema", "list_metrics", "query_metrics"]
+          issues = ["list_issues" | DurableRun run <- [config.invocationMode], run.source == Issues.ScheduledRun, run.instructions == Just Issues.autoImproveTemplate.prompt]
+       in [modelToolDef tool | name <- names <> issues, Just tool <- [Map.lookup name $ discoverableCatalog config]]
 
 
 -- | Convert a DB chat message to an LLM message
@@ -1957,7 +1960,10 @@ executeToolAt cursor config tc = do
       GetInvestigationHistory -> EffectfulOperation $ noRaw <$> slackThread "Investigation history requires an authorized Slack investigation." \run -> encodeText <$> Investigations.recentEvents config.projectId run.teamId run.channelId run.threadTs
       GetIncidentContext -> EffectfulOperation $ noRaw <$> slackThread "Incident context requires an authorized Slack investigation." \run -> maybe "No incident is bound to this Slack thread." encodeText <$> Incidents.slackInvestigationContext config.projectId run.teamId run.channelId run.threadTs
       GetRelatedIncidents -> EffectfulOperation $ noRaw <$> slackThread "Related incidents require an authorized Slack investigation." \run -> maybe "No incident is bound to this Slack thread." encodeText <$> Incidents.slackRelatedIncidents config.projectId run.teamId run.channelId run.threadTs
-      GetLinkedRepositories -> EffectfulOperation $ noRaw . encodeText <$> CodeContext.getLinkedRepositories config.projectId (getTextArg "service" args)
+      GetLinkedRepositories -> EffectfulOperation case (config.sourceConfig, getTextArg "paths_containing" args) of
+        (Just cfg, Just query) -> required "service" \service ->
+          noRaw . either CodeContext.snippetErrorMessage encodeText <$> CodeContext.sourcePaths cfg config.projectId service query
+        _ -> noRaw . encodeText <$> CodeContext.getLinkedRepositories config.projectId (getTextArg "service" args)
       GetDeployments -> EffectfulOperation case config.sourceConfig of
         Just cfg -> required "mapping_id" $ maybe (pure $ noRaw "Invalid repository mapping ID.") (\mappingId -> noRaw . encodeText <$> CodeContext.fetchDeployments cfg config.projectId mappingId (getTextArg "environment" args)) . idFromText
         _ -> pure $ noRaw "Deployment evidence is unavailable for this conversation."
@@ -1976,7 +1982,7 @@ executeToolAt cursor config tc = do
       -- Source reads use only project-linked credentials; no caller-supplied repository URL or token is accepted.
       GetCodeContext -> EffectfulOperation case config.sourceConfig of
         Just cfg -> required "path" \path -> required "revision" \revision ->
-          if T.length revision `notElem` [40, 64] || not (T.all isHexDigit revision)
+          if not (CodeContext.validRevision revision)
             then pure $ noRaw "Source evidence requires a full commit hash. Find the deployed revision in telemetry or ask the engineer."
             else case traverse (parseMaybe AE.parseJSON) (Map.lookup "line" args) of
               Just lineM

@@ -42,7 +42,7 @@ import Data.List (isSuffixOf, lookup, partition)
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime, addUTCTime, nominalDay)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, nominalDay)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -148,10 +148,14 @@ setupProject tr pid = do
 
 -- | The fixture project, its mapped repository and one runtime issue to fix.
 fixFixture :: TestResources -> Text -> IO (CodeContext.CodeMapping, Issues.IssueId, Fixes.Revision)
-fixFixture tr target = do
-  setup tr
-  [mapping] <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
-  issue <- seedIssue tr (issueSeed Issues.RuntimeException target){title = "Retain retry tokens", service = Just "test-service"}
+fixFixture tr = fixFixtureFor tr testPid
+
+
+fixFixtureFor :: TestResources -> Projects.ProjectId -> Text -> IO (CodeContext.CodeMapping, Issues.IssueId, Fixes.Revision)
+fixFixtureFor tr pid target = do
+  setupProject tr pid
+  [mapping] <- runQueryEffect tr $ CodeContext.getCodeMappings pid
+  issue <- seedIssue tr (issueSeed Issues.RuntimeException target){pid, title = "Retain retry tokens", service = Just "test-service"}
   (mapping,issue,) <$> fixRevision revision
 
 
@@ -159,10 +163,34 @@ fixRevision :: Text -> IO Fixes.Revision
 fixRevision = either (fail . show) pure . Fixes.mkRevision
 
 
+setupMerge :: TestResources -> Reviews.ReviewRun -> IO Agent.Revision
+setupMerge tr run = do
+  let merged = T.replicate 40 "e"
+  dbExec tr "INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at, merge_commit, merge_branch, merged_at) VALUES (?, ?, ?, 6, ?, now(), ?, 'main', now())" (run.projectId, run.owner, run.repo, revision, merged)
+  fixRevision merged
+
+
 mergeEvent :: Int -> Text -> Maybe Text -> NominalDiffTime -> Reviews.PullRequestEvent
 mergeEvent n branch sha offset =
   Reviews.pullRequestEvent "impact-org" "checkout" 987654 n
     $ Git.PullRequest (Git.CommitRef revision Nothing Nothing) (Git.CommitRef revision (Just branch) Nothing) "closed" False 1 frozenTime Nothing Nothing (Just $ isJust sha) sha (addUTCTime offset frozenTime <$ sha)
+
+
+squashComparison :: Text -> Text -> Text -> AE.Value
+squashComparison merged built tree =
+  let gitCommit rev treeId =
+        AE.object
+          [ "sha" AE..= (rev :: Text)
+          , "commit" AE..= AE.object ["tree" AE..= AE.object ["sha" AE..= (treeId :: Text)]]
+          , "parents" AE..= V.singleton (AE.object ["sha" AE..= T.replicate 40 "8"])
+          ]
+   in AE.object
+        [ "status" AE..= ("diverged" :: Text)
+        , "ahead_by" AE..= (1 :: Int)
+        , "behind_by" AE..= (1 :: Int)
+        , "base_commit" AE..= gitCommit merged (T.replicate 40 "9")
+        , "commits" AE..= V.singleton (gitCommit built tree)
+        ]
 
 
 payload :: Text -> Text -> Text -> AE.Value
@@ -235,8 +263,15 @@ pullRequestAt :: Text -> Text -> Int -> AE.Value
 pullRequestAt base headRevision changed = AE.object ["head" AE..= AE.object ["sha" AE..= headRevision], "base" AE..= AE.object ["sha" AE..= base], "state" AE..= ("open" :: Text), "draft" AE..= False, "changed_files" AE..= changed, "updated_at" AE..= ("2025-01-01T00:00:00Z" :: Text)]
 
 
+pullRequestFrom :: Text -> Text -> Text -> Int -> AE.Value
+pullRequestFrom repository base headRevision changed =
+  withKey "head" (side repository headRevision) $ withKey "base" (side "impact-org/checkout" base) $ pullRequestAt base headRevision changed
+  where
+    side (name :: Text) sha = AE.object ["sha" AE..= sha, "repo" AE..= AE.object ["full_name" AE..= name]]
+
+
 noProofs :: Applicative m => Agent.ProofHooks m
-noProofs = Agent.ProofHooks{files = [], advise = const $ pure [], browserSetup = Nothing, loadRegression = const $ pure Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const pass, environment = []}
+noProofs = Agent.ProofHooks{files = [], advise = const $ pure [], scope = Agent.ReviewPair Nothing, loadRegression = const $ pure Nothing, firstDraft = const $ pure Nothing, setupFailed = \_ _ -> pass, save = \_ _ _ -> pure $ Left "Unexpected proof", progress = const pass, environment = []}
 
 
 -- | The fall-through of every test interpreter: operations a spec does not expect are refused.
@@ -246,6 +281,7 @@ refuse = \case
   Agent.ReviewRepository{} -> Left "Unexpected advisory review"
   Agent.ReviewSource{} -> Left "Unexpected source review"
   Agent.PrepareRepository{} -> Left "Unexpected workspace preparation"
+  Agent.RecheckProof{} -> Left "Unexpected deployment check"
   Agent.ResolveImage -> Left "Unexpected image resolution"
   Agent.ReviewPatch{} -> Left "Unexpected patch comparison"
   Agent.FixRepository{} -> Left "Unexpected issue-fix task"
@@ -401,6 +437,15 @@ preparePrivate :: FilePath -> Workspace.Operation
 preparePrivate repository = Workspace.Prepare Workspace.Standard Workspace.PrivateBuild repository Workspace.buildSeconds
 
 
+checkHead :: Workspace.Leased -> Workspace.Baseline -> IO Integer
+checkHead held baseline = do
+  snapshot <- parse (field "contents") (AE.toJSON baseline)
+  Workspace.verifySnapshot snapshot
+  info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", snapshot.path]
+  either fail pure (AE.eitherDecode info) >>= parse (field "full-backing-filename") >>= canonicalizePath >>= (`shouldBe` held.resumePath)
+  toInteger . Posix.fileID <$> Posix.getFileStatus snapshot.path
+
+
 nativeTestImage :: IO FilePath
 nativeTestImage = profileImage "impact-review-worker/.guest"
 
@@ -434,6 +479,13 @@ toolReply identifier results = maybe (fail $ "Missing tool reply " <> toString i
 -- | The function names a model request offers.
 toolNames :: AE.Value -> IO [Text]
 toolNames = parse (field "tools") >=> traverse (parse $ field "function" >=> field "name")
+
+
+systemInstructions :: AE.Value -> IO Text
+systemInstructions body = do
+  messages <- parse (field "messages") body :: IO [AE.Value]
+  system <- maybe (fail "Missing SDK system instructions") pure $ find (\message -> AET.parseMaybe (field "role") message == Just ("system" :: Text)) messages
+  parse (field "content") system
 
 
 withSdkModel :: FilePath -> Text -> ([AE.Value] -> IO SdkReply) -> (FilePath -> IO [AE.Value] -> IO a) -> IO a
@@ -534,6 +586,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let request = Agent.Request{projectId = testPid, runId = UUIDId UUID.nil, attemptId = UUIDId UUID.nil, repository = "fixture", base = revision, head = revision, gitToken = "", prompt = "Review.", provider = "fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
     result <- runEff $ Agent.runCodeReviewWith Nothing (Right Nothing) (Just \_ -> proc "sh" ["-c", "read request"]) $ Agent.reviewPatch request (const pass) (const pass) (const $ pure $ Right ())
     leftToMaybe result `shouldBe` Just "Review agent exited without submitting a result"
+  it "workspacePrepare_largeBuildLeavesTheThirdSlotFreeForAnotherRepository" \_ -> withSystemTempDirectory "vm-slots" \directory ->
+    withVariable "IMPACT_REVIEW_VM_SLOT_DIR" directory $ withVariable "IMPACT_REVIEW_VM_SLOTS" "6,4,3" do
+      let build = Workspace.withSlot . Workspace.PreparePool
+      build Workspace.Large do
+        Timeout.timeout 100000 (build Workspace.Large pass) `shouldReturn` Nothing
+        Timeout.timeout 1000000 (build Workspace.Standard pass) `shouldReturn` Just ()
+
   -- 2026-11-19: reproduce_issue's admission agent waited 45 s for the slot its own parent fix held, then failed the fix.
   it "childAgent_getsASlotWhileItsParentHoldsTheLastAgentSlot" \_ -> withSystemTempDirectory "vm-slots" \directory ->
     bracket_ (Environment.setEnv "IMPACT_REVIEW_VM_SLOT_DIR" directory >> Environment.setEnv "IMPACT_REVIEW_VM_SLOTS" "1,1,1") (traverse_ Environment.unsetEnv ["IMPACT_REVIEW_VM_SLOT_DIR", "IMPACT_REVIEW_VM_SLOTS"]) do
@@ -1057,6 +1116,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
       length peers `shouldBe` 10
       length (filter (elem "submit_admission") toolsets) `shouldBe` 4
       length (filter (elem "submit_fix") toolsets) `shouldBe` 26
+      -- A reviewer demanded timing output that the host would reject as unstable.
+      for_ (zip toolsets contexts) \(tools, body) ->
+        when (any (`elem` tools) ["reproduce_issue", "submit_admission"]) do
+          instructions <- systemInstructions body
+          for_ ["The host runs benchmark separately", "never timings or query counts"] \rule ->
+            instructions `shouldSatisfy` T.isInfixOf rule
       for_ peers \tools -> do
         tools `shouldSatisfy` all (`notElem` ["edit", "write", "remember_knowledge", "recall_knowledge", "reproduce_issue", "verify_fix", "run_regression"])
         tools `shouldSatisfy` (\availableTools -> all (`elem` availableTools) ["list_project_memory", "read_project_memory", "write_project_memory"])
@@ -1114,7 +1179,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         finding file start end = ["file" AE..= (file :: Text), "start_line" AE..= (start :: Int), "end_line" AE..= (end :: Int), "message" AE..= ("retry_token drops its argument, so retries lose the caller token." :: Text)]
         draft file = ranged file 1
         ranged file start end = AE.object ["findings" AE..= V.singleton (AE.object $ finding file start end)]
-        regression = "set -eu\ntest \"$(cat .prepared-proof)\" = dependencies-ready\n. ./runtime.sh\nif [ \"$(retry_token original)\" != original ]; then echo 'retry token lost' >&2; exit 1; fi\n" :: Text
+        regression = "set -eu\ntest \"$(cat .prepared-proof)\" = dependencies-ready\n. ./runtime.sh\nif [ \"$(retry_token original)\" != original ]; then echo 'Starting 2 tests across 1 binary'; echo 'retry token lost' >&2; exit 1; fi\necho 'Starting 1 test across 1 binary'\n" :: Text
         check message = SdkTool "run_regression" $ AE.object ["script" AE..= regression, "failureMessage" AE..= (message :: Text)]
     traverse_ (createDirectoryIfMissing True) [outputDir, sdkTemp]
     initRepo repository
@@ -1230,6 +1295,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       mismatched <- reply "tool-4" >>= either fail pure . AE.eitherDecodeStrict @AE.Value . encodeUtf8
       reason <- parse (field "results") mismatched >>= maybe (fail "Missing counterfactual result") pure . find (\value -> AET.parseEither (field "side") value == Right ("head" :: Text)) >>= parse (field "reason")
       reason `shouldContainAll` ["case-sensitive literal", "The runtime loses its caller token", "full log"]
+      reply "tool-5" >>= (`shouldSatisfy` T.isInfixOf "different tests")
       readFileBS (repository </> "runtime.sh") `shouldReturn` "retry_token() { printf 'dropped\\n'; }\n"
       let reserved = outputDir </> "reserved.json"
       writeFileBS reserved "prior metadata\n"
@@ -1309,14 +1375,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     withSdkModel directory "exploration-fixture" next \models requests -> do
       let request = Agent.Request{projectId = testPid, runId = uid 1, attemptId = uid 2, repository = toText repository, base, head = headRevision, gitToken = "fixture-git-token", prompt = "Review telemetry-1.", provider = "exploration-fixture", model = "fixture", thinkingLevel = Agent.Off, shape = Workspace.Standard}
           run = runWith Nothing []
-          runWith browserSetup environment n steps = do
+          runWith readySetup = runAt base (Agent.ReviewPair readySetup)
+          runAt baseline scope environment n steps = do
             writeIORef plan steps
             writeIORef replies []
             checks <- newIORef ([] :: [Agent.CheckReceipt])
             allocations <- newIORef ([] :: [Agent.AllocationReceipt])
             submissions <- newIORef ([] :: [AE.Value])
             memories <- newIORef ([] :: [AE.Value])
-            let configured = request{Agent.runId = uid n} :: Agent.Request "pr_review"
+            let configured = request{Agent.runId = uid n, Agent.base = baseline} :: Agent.Request "pr_review"
             result <-
               runEff
                 $ sdkAgent store [models, image, diagnostic, "--cli", cli, "--temp", sdkTemp, "--skill", skill]
@@ -1334,7 +1401,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   (const pass)
                   (\receipt -> liftIO $ modifyIORef' allocations (<> [receipt]))
                   (\receipt -> liftIO $ modifyIORef' checks (<> [receipt]))
-                  Agent.ProofHooks{files = [Git.PullRequestFile "tests/retry.sh" "added" (Just "+itT \"keeps the original retry token\" do")], advise = const $ pure [], browserSetup, loadRegression = replayScript, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \saved _ sides -> liftIO $ writeIORef savedScript (Just saved) >> modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
+                  Agent.ProofHooks{files = [Git.PullRequestFile "tests/retry.sh" "added" (Just "+itT \"keeps the original retry token\" do")], advise = const $ pure [], scope, loadRegression = replayScript, firstDraft = pure . Impact.proofRepair, setupFailed = \_ _ -> pass, save = \saved _ sides -> liftIO $ writeIORef savedScript (Just saved) >> modifyIORef' proofs (<> toList sides) $> Right "proof-1", progress = const pass, environment}
                   ( \draftValue -> liftIO do
                       modifyIORef' submissions (<> [draftValue])
                       pure $ if draftValue == accepted then Right () else Left "Finding does not reference a changed line"
@@ -1444,23 +1511,50 @@ spec = around withTestResources $ describe "Production impact reviews" do
       (retried, attempts, _, _, _, retryReplies) <-
         plannedReview 17
           $ [planned, shell "touch /tmp/agent-work"]
-          <> [appProof "test ! -e /tmp/agent-work && echo 'Ambiguous target tests'; exit 1", tool "submit_review" partial]
-          <> recording "echo app-ready"
+          <> [appProof "test ! -e /tmp/agent-work && touch /tmp/first-attempt && echo 'Ambiguous target tests'; exit 1", tool "submit_review" partial]
+          <> [appProof "test ! -e /tmp/first-attempt && echo app-ready", check "echo ready"]
+          <> recording "echo after-check"
       toolReply "tool-0" retryReplies >>= (`shouldSatisfy` T.isInfixOf "planned")
       toolReply "tool-2" retryReplies >>= (`shouldSatisfy` T.isInfixOf "package:test:suite")
       (_, _, _, _, _, hiddenReplies) <- run 19 $ recording "echo 'FAIL locator.click: Timeout 5000ms exceeded. element is not visible'; exit 1" <> recording "echo app-ready"
       toolReply "tool-0" hiddenReplies >>= (`shouldSatisfy` T.isInfixOf "visible label")
       toolReply "tool-3" retryReplies >>= (`shouldContainAll` ["correct the command", "No rows were seeded."])
       toolReply "tool-4" retryReplies >>= (`shouldSatisfy` T.isInfixOf "app-ready")
-      -- Only the first pair can use the guests started for this plan.
+      -- The retry and the recording after a check each get a fresh pair. A completed proof arms nothing.
       let timings = mapMaybe (.runtime) attempts
-      map (isJust . (.prebootMs)) timings `shouldBe` [True, True, False, False]
-      map (.wakeMs) (drop 2 timings) `shouldBe` [Nothing, Nothing]
+      map (isJust . (.prebootMs)) timings `shouldBe` [True, True, True, True, False, False, True, True]
+      map (.wakeMs) timings `shouldBe` replicate 8 Nothing
       isRight retried `shouldBe` True
       -- Draft #24 selected a new example absent on base, even after rebuilding.
       (_, skipped, _, _, _, selector) <- run 21 $ recording "run \"$bin --match 'keeps the original retry token'\""
       toolReply "tool-0" selector >>= (`shouldSatisfy` T.isInfixOf "tests/retry.sh")
       skipped `shouldSatisfy` null
+      -- TimeFusion #527 passed on both revisions, but only the head selected the two new cases.
+      let mismatched n baseCase headCase = do
+            (_, _, _, _, _, selections) <- run n $ recording $ "if grep -q dropped src/runtime.sh; then " <> headCase <> "; else " <> baseCase <> "; fi"
+            toolReply "tool-0" selections >>= (`shouldContainAll` ["agent_error", "different tests", "testPath"])
+      mismatched 31 "echo 'Starting 1 test across 1 binary'" "echo 'Starting 3 tests across 1 binary'"
+      mismatched 32 "echo 'Spec.hs:1:1: error: not in scope'; exit 1" "echo '1 example, 0 failures'"
+      (_, _, _, _, _, unavailable) <- run 22 $ recording "if grep -q dropped src/runtime.sh; then echo 'S3 error: error sending request for url (http://127.0.0.1:9000/fixture)'; exit 1; else echo app-ready; fi"
+      toolReply "tool-0" unavailable >>= (`shouldSatisfy` \observed -> all (`T.isInfixOf` observed) ["agent_error", "proof-service"])
+      -- #1436 and the Talstack mirror #23 both failed on the same step, despite different surrounding output.
+      let missingCli = "echo './chart-cli: startProcess: posix_spawnp: does not exist (No such file or directory)'; exit 1"
+      (_, _, _, _, _, sharedFailures) <-
+        run
+          24
+          [ appProof $ "cat src/runtime.sh; " <> missingCli
+          , appProof "echo 'FAIL locator.click: Error: strict mode violation: button resolved to 2 elements'; cat src/runtime.sh; exit 1"
+          , appProof $ "if grep -q dropped src/runtime.sh; then " <> missingCli <> "; else echo ready; fi"
+          , tool "submit_review" accepted
+          ]
+      toolReply "tool-0" sharedFailures >>= (`shouldContainAll` ["agent_error", "executable"])
+      toolReply "tool-1" sharedFailures >>= (`shouldContainAll` ["agent_error", "matched several"])
+      toolReply "tool-2" sharedFailures >>= (`shouldSatisfy` T.isInfixOf "pull_request")
+      let benchmark workload = tool "record_proof" $ AE.object ["claim" AE..= ("App starts" :: Text), "command" AE..= ("echo app-ready" :: Text), "benchmark" AE..= (["bash", "-c", workload] :: [Text])]
+      (_, measured, _, _, _, performance) <- run 33 [benchmark "if grep -q dropped src/runtime.sh; then sleep 0.06; fi; echo stable", replay "saved", benchmark "cat src/runtime.sh", tool "submit_review" accepted]
+      for_ @[] ["tool-0", "tool-1"] \key -> toolReply key performance >>= (`shouldContainAll` ["pull_request", "baseMedianNs", "headMedianNs", "slower"])
+      toolReply "tool-2" performance >>= (`shouldContainAll` ["agent_error", "identical output"])
+      map (\receipt -> length . (.runsNs) <$> (receipt.runtime >>= (.benchmark))) measured `shouldBe` replicate 6 (Just 15)
       needsSetup 15 browser
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
       -- Talstack mirror #23 ran the old binary on base, which silently omitted the injected test.
@@ -1476,6 +1570,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
       (_, _, _, _, _, credentialReplies) <- runWith Nothing [("STRIPE_KEY", "sk_test_CANARY123")] 13 [tool "record_proof" $ AE.object ["claim" AE..= ("Reads the key" :: Text), "setup" AE..= ("echo \"key=$STRIPE_KEY\"; exit 1" :: Text), "command" AE..= ("true" :: Text)], shell "cat /run/monoscope-review-output/check-*.log; echo logs-read", tool "submit_review" accepted]
       toolReply "tool-1" credentialReplies >>= (`shouldSatisfy` T.isInfixOf "logs-read")
       traverse (`toolReply` credentialReplies) ["tool-0", "tool-1"] >>= (`shouldSatisfy` all (not . T.isInfixOf "sk_test_CANARY123"))
+      -- A merged setup checks just one pinned commit, even if the agent plans the proof.
+      let smoke = tool "record_proof" $ AE.object ["claim" AE..= ("App starts" :: Text), "setup" AE..= ("export APP=ready" :: Text), "command" AE..= ("echo app-$APP" :: Text)]
+      (setupRun, setupChecks, _, _, _, setupReplies) <- runAt headRevision Agent.SetupHead [] 26 [planned, check "echo ready", smoke, tool "submit_review" accepted]
+      map (\c -> (c.side, c.revision)) setupChecks `shouldBe` replicate 2 (Agent.Head, headRevision)
+      toolReply "tool-2" setupReplies >>= (`shouldContainAll` ["app-ready", "Summarize this setup check"])
+      isRight setupRun `shouldBe` True
       beforeImage <- length <$> requests
       (imageResult, _, _, _, _, _) <- run 9 [readPath "/workspace/review image.txt", tool "submit_review" accepted]
       isRight imageResult `shouldBe` True
@@ -1517,6 +1617,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
           (Agent.allocationId allocation).toText `shouldBe` session.id
           Agent.allocationAttempt allocation `shouldBe` request.attemptId
           parse (field "outcome") (AE.toJSON allocation) `shouldReturn` ("released" :: Text)
+      -- A live comparison must not wait for an unrelated plan to expire.
+      withAsync (plannedReview 27 cancelPlan) \_ -> do
+        Timeout.timeout 30000000 (MVar.takeMVar ready) `shouldReturn` Just ()
+        void $ Timeout.timeout 20000000 threeGuests >>= maybe (fail "The second plan never started") pure
+        let live shape = Workspace.withSlot (Workspace.VerifierPool shape)
+        Timeout.timeout 10000000 (live Workspace.Large $ live Workspace.Standard pass) `shouldReturn` Just ()
 
   it "evaluates actual SDK reviews with compaction receipts and explicit schema, citation and provider failures" \_ -> CLI.withCliBin \cli -> withTemp "native-sdk-evaluation" \directory -> do
     image <- guestImage
@@ -1611,10 +1717,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       recorded <- requests
       length (filter summarizing recorded) `shouldBe` 1
       case recorded of
-        firstRequest : _ -> do
-          messages <- parse (field "messages") firstRequest :: IO [AE.Value]
-          system <- maybe (fail "Patch review has no system instructions") pure $ find (\message -> AET.parseMaybe (field "role") message == Just ("system" :: Text)) messages
-          parse (field "content") system >>= (`shouldSatisfy` T.isInfixOf (decodeUtf8 @Text $ AE.encode $ Policy.toolSchema Policy.SubmitReview))
+        firstRequest : _ -> systemInstructions firstRequest >>= (`shouldSatisfy` T.isInfixOf (jsonText $ Policy.toolSchema Policy.SubmitReview))
         [] -> expectationFailure "Patch review made no provider request"
       for_ recorded \body -> do
         jsonText body `shouldSatisfy` T.isInfixOf "synthetic-evaluation-evidence"
@@ -2004,6 +2107,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     statuses hidden `shouldReturn` ["invalidated"]
     (changed, changedRows, _) <- measure 21 ". ./runtime.sh; retry_token original"
     statuses changedRows `shouldReturn` ["failed", "invalidated"]
+    (_, slower, _) <- measure 29 "if ! grep -q dropped runtime.sh; then sleep 0.06; fi; echo stable"
+    statuses slower `shouldReturn` ["failed", "invalidated"]
     (unstable, unstableRows, _) <- measure 22 "if test -f .seen; then echo cached; else echo fresh; touch .seen; fi"
     statuses unstableRows `shouldReturn` ["blocked", "blocked"]
     length . ordNub <$> traverse (parse $ field @Text "regressionSha256") [report, changed, unstable] `shouldReturn` 3
@@ -2609,9 +2714,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     createFileLink (directory </> "host-instructions.md") (repository </> "AGENTS.override.md")
     createDirectoryIfMissing True $ repository </> ".agents/skills/linked"
     createFileLink (repository </> "AGENTS.md") (repository </> ".agents/skills/linked/SKILL.md")
-    base <- commit repository [("AGENTS.md", "Read actual callers before reviewing.\n"), (".agents/skills/review/SKILL.md", "Committed skill\n"), (".pi/skills/review/reference.md", "Committed reference\n"), (".agents/skills/review/execute.sh", "must not load\n")]
-    headRevision <- commit repository [("runtime.txt", "reviewed head\n"), ("test/LoginSpec.hs", "synthetic fixture"), ("config/auth.env", "no"), ("src/Auth.hs", "test login")]
-    latest <- commit repository [("runtime.txt", "unreviewed later change\n"), ("test/Sessions.hs", "later fixture")]
+    let testModule = "#[cfg(test)]\nmod tests;\n"
+    base <- commit repository [("Cargo.toml", "[workspace]\n"), ("src/database/mod.rs", testModule), ("src/runtime.rs", "mod tests;\n"), ("src/lib.rs", testModule), ("AGENTS.md", "Read actual callers before reviewing.\n"), (".agents/skills/review/SKILL.md", "Committed skill\n"), (".pi/skills/review/reference.md", "Committed reference\n"), (".agents/skills/review/execute.sh", "must not load\n")]
+    headRevision <- commit repository [("Cargo.lock", "version = 4\n"), ("src/database/tests.rs", "#[test]\nfn replay() {}\n"), ("src/runtime.rs", testModule), ("src/runtime/tests.rs", "#[test]\nfn retry() {}\n"), ("src/lib.rs", "mod tests;\n"), ("src/tests.rs", "#[test]\nfn real() {}\n"), ("runtime.txt", "reviewed head\n"), ("test/LoginSpec.hs", "synthetic fixture"), ("config/auth.env", "no"), ("src/Auth.hs", "test login"), ("test/factory.ts", "client.signInWithPassword(privateToken)"), ("vendor/sdk.ts", "auth.createUser()")]
+    latest <- commit repository [("runtime.txt", "unreviewed later change\n"), ("test/Sessions.hs", "later fixture"), ("test/unreviewed.ts", "client.signInWithPassword(x)")]
     writeFiles repository [(".agents/skills/untracked/SKILL.md", "Uncommitted skill\n")]
     recoveredCalls <- newIORef (0 :: Int)
     let request :: Agent.Request "pr_review"
@@ -2626,12 +2732,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     preparedFirst <- check request []
     traverse (`at` preparedFirst) ["cacheStatus", "head", "rootInstructions", "instructions"] `shouldBe` Right ["miss", headRevision, "Read actual callers before reviewing.\n", "Read actual callers before reviewing.\n" :: Text]
     policyText <- parse (field "policy" >=> field "instructions") preparedFirst
-    policyText `shouldContainAll` [headRevision, "Read actual callers before reviewing.", "test/LoginSpec.hs", "src/Auth.hs"]
-    for_ ["config/auth.env", "test/Sessions.hs", "later fixture"] $ \path -> policyText `shouldNotSatisfy` T.isInfixOf path
+    policyText `shouldContainAll` [headRevision, "Read actual callers before reviewing.", "test/LoginSpec.hs", "src/Auth.hs", "test/factory.ts", "cargo nextest list --locked FILTER", "--lib", "--test NAME", "cargo build --locked --tests --bin"]
+    for_ ["config/auth.env", "test/Sessions.hs", "test/unreviewed.ts", "later fixture", "privateToken", "vendor/sdk.ts"] $ \path -> policyText `shouldNotSatisfy` T.isInfixOf path
     cleaned preparedFirst
     let access sha = Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository sha sha "") (\_ _ -> pure)
     access headRevision `shouldReturn` Right Workspace.PrivateBuild
     access latest `shouldReturn` Right Workspace.DefaultBranch
+    let fixHint sha = Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository sha sha "") (\prepared _ _ -> T.isInfixOf "cargo build --locked --tests --bin" <$> Checkout.hints Policy.Fix prepared)
+    traverse fixHint [base, headRevision] `shouldReturn` [Right False, Right True]
+    -- A Rust test module can be frozen only if it is test-only on both revisions.
+    frozen <- Checkout.withCheckout store (Checkout.Repository $ Checkout.Fetch testPid request.repository base headRevision "") \prepared _ _ ->
+      forM ["src/database/tests.rs", "src/runtime/tests.rs", "src/tests.rs", "src/lib.rs"] $ fmap isRight . Checkout.proofTestPatch prepared Nothing
+    frozen `shouldBe` Right [True, False, False, False]
     for_ ["protocol", "callback", "cancel"] \mode -> do
       ready <- MVar.newEmptyMVar
       blocked <- MVar.newEmptyMVar :: IO (MVar.MVar ())
@@ -2901,8 +3013,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Literal wire ordering matches JSON.stringify used by the existing worker.
     let frozen = "{\"script\":" <> toStrict (AE.encode $ decodeUtf8 @Text script) <> ",\"testPatch\":" <> toStrict (AE.encode $ decodeUtf8 @Text testPatch) <> ",\"failureMessage\":\"retry token lost\"}"
         result = Agent.FixResult{projectId = testPid, runId = uid 1, issueId = uid 2, attemptId = uid 3, candidateId, base, head = candidateRevision, patchSha256 = sha256 patch, bundleSha256 = sha256 bundle, rootCause = "Runtime drops retry token <code> --> & test", checkId = uid 5, regressionSha256 = sha256 frozen, summary = "Preserve retry tokens"}
-        baselineLog = "retry token lost\n\nliteral <code> --> & test\n" <> BS.pack [0, 255] :: ByteString
-        candidateLog = "regression-passed\n" :: ByteString
+        baselineLog = "Starting 2 tests across 1 binary\nretry token lost\n\nliteral <code> --> & test\n" <> BS.pack [0, 255] :: ByteString
+        candidateLog = "Starting 2 tests across 1 binary\nregression-passed\n" :: ByteString
         baseline = Agent.CheckReceipt{id = uid 6, attemptId = result.attemptId, checkId = result.checkId, side = Agent.Base, revision = Fixes.revisionText base, imageBuildId = (uid 8 :: UUIDId "image").toText, scriptSha256 = sha256 script, regression = Just $ Agent.InjectedTest result.regressionSha256, status = Agent.Failed, exitCode = Just 1, durationMs = 10, cpus = 2, memoryMiB = 1024, logBytes = fromIntegral $ BS.length baselineLog, logSha256 = sha256 baselineLog, workspace = Nothing, restoreMs = Nothing, restoreBytesCopied = Nothing, runtime = Nothing}
         candidate = baseline{Agent.id = uid 7, Agent.side = Agent.Head, Agent.revision = Fixes.revisionText candidateRevision, Agent.regression = Just $ Agent.RetainedTest result.regressionSha256, Agent.status = Agent.Passed, Agent.exitCode = Just 0, Agent.logBytes = fromIntegral $ BS.length candidateLog, Agent.logSha256 = sha256 candidateLog}
         request = Agent.ArtifactRequest remoteRepository result baseline candidate
@@ -2925,6 +3037,21 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let reviewInput = AE.object ["result" AE..= result, "regression" AE..= Agent.TestArtifact (decodeUtf8 script) (decodeUtf8 testPatch) "retry token lost" Nothing, "baseline" AE..= request.baseline, "candidate" AE..= request.candidate]
         peerFiles = Map.fromList [("/run/monoscope-fix-review.json", toStrict $ AE.encode reviewInput), ("/run/monoscope-fix-review-base.log", baselineLog), ("/run/monoscope-fix-review-head.log", candidateLog)] :: Map Text ByteString
     preparedFiles `shouldBe` peerFiles
+    -- An old receipt can have the expected literal and an unrelated infrastructure error in its log.
+    for_ @[] ["S3 error: error sending request for url (http://127.0.0.1:9000/fixture)", "ld.lld: error: failed to write output: No space left on device"] \diagnostic -> do
+      let unavailable = "Starting 2 tests across 1 binary\nretry token lost\n" <> diagnostic <> "\n"
+          missing = baseline{Agent.logBytes = fromIntegral $ BS.length unavailable, Agent.logSha256 = sha256 unavailable}
+      writeFileBS (execution </> "base.log") unavailable
+      writeFileLBS (execution </> "report.json") $ AE.encode $ withKey "results" (AE.toJSON @[AE.Value] [row missing "injected", row candidate "retained"]) report
+      isLeft <$> verify request{Agent.baseline = missing} `shouldReturn` True
+      restore
+    -- Authentic logs and a passing exit code still cannot establish a fix if the regression disappeared.
+    for_ @[] ["Starting 1 test across 1 binary\n", "0 examples, 0 failures\n", "regression-passed\n"] \output -> do
+      let smaller = candidate{Agent.logBytes = fromIntegral $ BS.length output, Agent.logSha256 = sha256 output}
+      writeFileBS (execution </> "head.log") output
+      writeFileLBS (execution </> "report.json") $ AE.encode $ withKey "results" (AE.toJSON @[AE.Value] [row baseline "injected", row smaller "retained"]) report
+      isLeft <$> verify request{Agent.candidate = smaller} `shouldReturn` True
+      restore
     for_ files \(path, bytes) -> do
       writeFileBS path (bytes <> "corruption")
       isLeft <$> verify request `shouldReturn` True
@@ -3103,7 +3230,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                       | otherwise -> Nothing
               )
             $ Impact.autofixIssues testPid
-        updateSetting enabled = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing (Just enabled))
+        updateSetting enabled = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing (Just enabled) Nothing)
     refreshDraft advanced [failed]
     revisions "%" `shouldReturn` 0
     updateSetting True
@@ -3349,7 +3476,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Switching to asks only keeps a running review; unlinking the repository revokes it,
     -- and the released run stays rerunnable.
     Just otherLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) otherRun
-    runQueryEffect tr $ Reviews.updateSettings otherPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked True mempty Nothing Nothing)
+    runQueryEffect tr $ Reviews.updateSettings otherPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked True mempty Nothing Nothing Nothing)
     runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` True
     dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ?" (Only otherPid)
     runQueryEffect tr (Reviews.currentRun otherLease) `shouldReturn` False
@@ -3366,7 +3493,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     for_ @[] [("a", AE.object ["claims" AE..= AE.Null], "00"), ("b", AE.object ["claims" AE..= ([AE.object ["status" AE..= ("matches" :: Text)]] :: [AE.Value])], "01")] \(rev, result, minute) ->
       dbExec tr "UPDATE projects.pr_review_runs SET state = ?, result = ?, finished_at = ?::timestamptz WHERE revision = ?" (Reviews.Completed, Aeson result, "2025-01-01T00:" <> minute <> ":30Z" :: Text, T.replicate 40 rev)
     current <- maybe (fail "current run missing") pure . find ((== T.replicate 40 "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
+    let previous = T.replicate 40 "b"
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ?, review_url = 'https://app.example/full' WHERE revision = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing Nothing, previous)
     runQueryEffect tr (Reviews.claimOutcomesBefore current) `shouldReturn` [(1, 0)]
+    fmap (.revision) <$> runQueryEffect tr (Reviews.lastPublished current) `shouldReturn` Just previous
+    dbExec tr "UPDATE projects.pr_review_runs SET review_request=? WHERE state='completed'" (Only $ Aeson $ Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing Nothing)
+    dbExec tr [sql|UPDATE projects.pr_review_runs SET result='{"claims":[{"status":"differs"},{"status":"blocked"}]}' WHERE revision=?|] (Only previous)
+    dbQuery tr "SELECT proofs, conclusive, complete, claims, verified, blocked FROM projects.agent_coverage WHERE project_id=?" (Only testPid)
+      `shouldReturn` [(2 :: Int, 1 :: Int, 0 :: Int, 2 :: Int, 1 :: Int, 1 :: Int)]
 
   it "review lease: expired worker cleanup cannot release a replacement claim of the same review" \tr -> do
     setup tr
@@ -3390,7 +3524,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
     runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
+    runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing Nothing Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
     runQueryEffect tr (Reviews.currentRun replacement) `shouldReturn` True
     dbQuery tr "SELECT state, result, error, progress_comment_id, proof_progress FROM projects.pr_review_runs WHERE id = ?" (Only review.id)
@@ -3441,7 +3575,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     appConfig <- githubApp tr
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "ada" Reviews.Prove Nothing Nothing), run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "ada" Reviews.Prove Nothing Nothing Nothing), run.id)
     let merged = withKey "state" "closed" $ withKey "merged" (AE.Bool True) $ withKey "merge_commit_sha" (AE.String $ T.replicate 40 "e") $ pullRequestAt (T.replicate 40 "d") revision 1
         askState = fmap (.state) <$> runQueryEffect tr (Reviews.getRun run.id)
     void $ deliver tr $ withKey "action" "closed" $ withKey "pull_request" merged $ payload "opened" revision "2025-01-01T00:00:00Z"
@@ -3479,14 +3613,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- stoppedReview_keepsTheLastFinishedReview: the one comment keeps the earlier review under the stop notice.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now(), result = ? WHERE id = ?" (Aeson $ AE.toJSON $ Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing (Just "Adds retries to payment capture.") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, old.id)
     -- A setup run publishes nothing, so finishing one (sharing the comment) does not take the comment over.
-    dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, progress_comment_id, finished_at) SELECT thread_id, ?, 'completed', ?, 99, now() FROM projects.pr_review_runs WHERE id = ?" (T.replicate 40 "c", Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, new.id)
+    dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, progress_comment_id, finished_at) SELECT thread_id, ?, 'completed', ?, 99, now() FROM projects.pr_review_runs WHERE id = ?" (T.replicate 40 "c", Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing Nothing, new.id)
     void $ deliver tr $ payload "closed" next "2025-01-01T00:02:00Z"
     fst <$> runReview next new Test.id >>= (`shouldSatisfy` any (\body -> all (`T.isInfixOf` body) ["closed", "Adds retries to payment capture."])) . progressEdits
 
   -- Most repositories never write a .monoscope/PROOF.md: the one reviews keep is a click away, to read or copy into the repository.
   it "proofGuide_isLinkedFromTheRepositorysProofEnvironment" \tr -> do
     setup tr
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_SECRET_KEY=sk_test_1") Nothing Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_SECRET_KEY=sk_test_1") Nothing Nothing Nothing Nothing Nothing)
     rendered <- renderT <$> Test.call tr (CodeContextPage.codeMappingsEditorGetH testPid Nothing Nothing)
     rendered `shouldSatisfy` T.isInfixOf ("href=\"/p/" <> testPid.toText <> "/wiki/proof-guides/impact-org/checkout\"")
 
@@ -3503,13 +3637,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
         setup tr
         Just routine <- runQueryEffect tr $ Issues.getEventRoutine testPid Issues.EventPullRequest
         runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy testPid routine.conversationId policy
-        let configure gate = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing gate Nothing)
+        let configure gate = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing gate Nothing Nothing)
         when (mode /= Reviews.CheckOff) $ configure (Just mode)
         configure Nothing
         void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
         [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
         let claim = Impact.Claim (Just False) "Confirm checkout" verdict "Tried saving the order" ["proof-1" | verdict /= Impact.Unverified]
-            links = [Impact.ProofLink "proof-1" side sha (Just code) "" "" "" Nothing Nothing Nothing Nothing | (side, sha, code) <- [(Agent.Base, T.replicate 40 "d", 0), (Agent.Head, revision, if verdict == Impact.Matches then 0 else 1)], verdict /= Impact.Unverified]
+            links = [Impact.ProofLink "proof-1" side sha (Just code) "" "" "" Nothing Nothing Nothing Nothing Nothing | (side, sha, code) <- [(Agent.Base, T.replicate 40 "d", 0), (Agent.Head, revision, if verdict == Impact.Matches then 0 else 1)], verdict /= Impact.Unverified]
             result = Impact.ReviewResult Impact.NoFinding [] [] [] frozenTime frozenTime Nothing Nothing Nothing (Just [claim]) (Just links) Nothing Nothing Nothing Nothing Nothing
         dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.toJSON result, review.id)
         cfg <- githubApp tr
@@ -3534,7 +3668,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "testCredentials_areEncryptedWriteOnlyAndRemovable" \tr -> do
     setup tr
     let key = encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey
-        save credentials remove = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "Acme" "Shop" Reviews.ReadyPullRequests False credentials remove Nothing Nothing Nothing)
+        save credentials remove = void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "Acme" "Shop" Reviews.ReadyPullRequests False credentials remove Nothing Nothing Nothing Nothing)
         saved = runQueryEffect tr $ Reviews.testCredentials key testPid "acme" "shop"
         flagged = any (\e -> (e.owner, e.repo, e.credentials) == ("acme", "shop", True)) <$> runQueryEffect tr (Reviews.proofEnvironments testPid)
     save (Just "STRIPE_SECRET_KEY=sk_test_1\nAUTH0_DOMAIN=dev.example.com") Nothing
@@ -3614,7 +3748,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "forkPullRequestReview_withholdsCredentialsAndLearnsNoSetup" \tr -> do
     setup tr
     appConfig <- githubApp tr
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_KEY=sk_test_dummy") Nothing Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH testPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False (Just "STRIPE_KEY=sk_test_dummy") Nothing Nothing Nothing Nothing Nothing)
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [forkRun] <- runQueryEffect tr $ Reviews.latestRuns testPid
     pages <- length <$> runQueryEffect tr (Memory.latestPages testPid)
@@ -3622,18 +3756,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let base = T.replicate 40 "d"
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
         files = [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")]
-        reached side = Proof.ProofMedia{side, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Just $ Agent.SetupReach Agent.SessionsReady 5 ["admin"] Nothing}
+        reached side sha = Proof.ProofMedia{side, revision = sha, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Just $ Agent.SetupReach Agent.SessionsReady 5 ["admin"] Nothing}
         proving = interpose @Agent.CodeReview \env -> \case
-          Agent.ReviewRepository _ _ _ _ _ _ _ _ hooks _ -> localSeqUnliftIO env \unlift -> do
+          Agent.ReviewRepository _ request _ _ _ _ _ _ hooks _ -> localSeqUnliftIO env \unlift -> do
             unlift $ hooks.setupFailed "make serve" "head build sees sk_test_dummy"
-            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" Nothing Nothing (Just "make serve")) Agent.PullRequest (reached Agent.Base :| [reached Agent.Head])
+            saved <- unlift $ hooks.save (Agent.ProofScript "Serves the app" "true" Nothing Nothing Nothing Nothing (Just "make serve")) Agent.PullRequest (reached Agent.Base request.base :| [reached Agent.Head request.head])
             modifyIORef' seen (<> [(hooks.environment, saved)])
             pure $ Left "stop"
           operation -> pure $ refuse operation
         review run pr = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi files [] pass pr $ proving $ tryAny $ Impact.reviewPullRequest run.id
         recipes = dbOne tr "SELECT count(*)::int FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
-        repoAt repository sha = AE.object ["sha" AE..= sha, "repo" AE..= AE.object ["full_name" AE..= (repository :: Text)]]
-    void $ review forkRun $ withKey "head" (repoAt "outsider/checkout" revision) $ withKey "base" (repoAt "impact-org/checkout" base) $ pullRequestAt base revision 1
+    void $ review forkRun $ pullRequestFrom "outsider/checkout" base revision 1
     readIORef seen `shouldReturn` [([], Right "proof-1")]
     recipes `shouldReturn` (0 :: Int)
     length <$> runQueryEffect tr (Memory.latestPages testPid) `shouldReturn` pages
@@ -3722,13 +3855,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     renderT <$> gaps ["pull_request_review", "pull_request_review_comment"] >>= (`shouldNotSatisfy` T.isInfixOf "pull_request_review")
 
   -- Blacksmith's "still holds on the new head": a push re-proves the last review's claims with its scripts.
-  for_ [False, True] \requested -> it ("unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" <> if requested then " requested" else " draft") \tr -> do
+  for_ @[] [(False, False), (True, False), (True, True)] \(requested, mapped) -> it ("unverifiedProof_cannotDisappearOnRepairOrSameRevisionRetry" <> (if requested then " requested" else " draft") <> if mapped then " service" else " repository") \tr -> do
     setup tr
-    dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only testPid)
+    unless mapped $ dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only testPid)
     cfg <- githubApp tr
     void $ deliver tr $ payload "converted_to_draft" revision "2025-01-01T00:00:00Z"
     [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
-    when requested $ dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing), review.id)
+    when requested $ dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing Nothing), review.id)
     seen <- newIORef ([] :: [(Bool, Bool, Bool, Bool)])
     let title = "Existing preferences survive"
         gap = "The existing preference row was never seeded"
@@ -3743,7 +3876,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             repair <- if retry then pure Nothing else unlift $ hooks.firstDraft partial
             dropped <- unlift $ check $ draft "Column exists" Impact.Unverified []
             let record claim covers = do
-                  Right key <- unlift $ hooks.save (Agent.ProofScript claim "node proof.mjs" Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
+                  Right key <- unlift $ hooks.save (Agent.ProofScript claim "node proof.mjs" Nothing Nothing Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
                   unlift $ hooks.progress $ Agent.Recorded (claim :| covers) key
                   pure key
             when retry $ void $ record "Column exists" []
@@ -3752,16 +3885,128 @@ spec = around withTestResources $ describe "Production impact reviews" do
             answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
             (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
           operation -> pure $ refuse operation
-        run retry = void $ runTestBgRecordingHTTP (addUTCTime (if retry then 60 else 0) frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
-    run False
+        run offset retry = void $ runTestBgRecordingHTTP (addUTCTime offset frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
+    run 0 False
     let retained = dbOne tr "SELECT state = 'completed' AND CASE WHEN ? THEN request->>'command' = 'prove' ELSE request IS NULL END FROM projects.pr_review_runs WHERE id = ?" (requested, review.id)
+    let coverage = dbQuery tr "SELECT proofs, conclusive, complete, claims, verified, unverified FROM projects.agent_coverage WHERE project_id = ?" (Only testPid)
     retained `shouldReturn` True
+    -- Coverage counts explicit proof requests only.
+    when requested $ coverage `shouldReturn` [(1 :: Int, 0 :: Int, 0 :: Int, 1 :: Int, 0 :: Int, 1 :: Int)]
     runQueryEffect tr $ Reviews.retryRun testPid review.id
-    run True
+    when mapped $ dbExec tr "UPDATE projects.pr_review_runs SET setup_finished_at = now() WHERE id = ?" (Only review.id)
+    run 60 True
     retained `shouldReturn` True
+    when requested $ coverage `shouldReturn` [(1, 1, 1, 1, 1, 0)]
     readIORef seen `shouldReturn` [(False, True, True, True), (True, True, True, True)]
     runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` []
     dbOne tr "SELECT result #>> '{claims,0,status}' FROM projects.pr_review_runs WHERE id = ?" (Only review.id) `shouldReturn` ("matches" :: Text)
+    -- A later focused review can omit a verified claim, as on mirror #23.
+    void $ deliver tr $ withKey "number" (AE.Number 8) $ payload "opened" revision "2025-01-01T00:02:00Z"
+    Just other <- find ((== 8) . (.number)) <$> runQueryEffect tr (Reviews.latestRuns testPid)
+    let token = review.id.toText <> "/proof-2"
+        expected = "node proof.mjs" <$ guard mapped
+        replay = (.command) <<$>> runQueryEffect tr (Reviews.regressionScript other token)
+        offered = mapMaybe (AET.parseMaybe (field @Text "regression")) <$> runQueryEffect tr (Reviews.repositoryProofs testPid other.owner other.repo (Just other.threadId) ["checkout.hs"])
+    replay `shouldReturn` expected
+    dbExec tr "UPDATE projects.pr_review_runs SET result = jsonb_set(result, '{claims}', '[]') WHERE id = ?" (Only review.id)
+    offered `shouldReturn` [token | mapped]
+    replay `shouldReturn` expected
+    runQueryEffect tr (Reviews.rateRun testPid review.id Reviews.Down) `shouldReturn` True
+    replay `shouldReturn` Nothing
+    runQueryEffect tr $ Reviews.retryRun testPid review.id
+    run 120 False
+    runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [(title, gap)]
+    replay `shouldReturn` Nothing
+
+  for_ [("descendant", T.replicate 40 "c"), ("squash", revision)] \(label, deployed) -> it ("mergedProof_replaysOnlyAfterMappedProductionTrafficOnAVerifiedRevision " <> label) \tr -> do
+    pid <- createTestProject tr "Recheck"
+    setupProject tr pid
+    cfg <- githubApp tr
+    let sha = T.replicate 40
+        merge = sha "b"
+        next = sha "c"
+        opened = (mergeEvent 7 "main" Nothing 0){Reviews.state = Reviews.Open} :: Reviews.PullRequestEvent
+        at hour = addUTCTime (hour * 3600) frozenTime
+        opt setting = runQueryEffect tr $ Reviews.updateSettings pid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing Nothing setting)
+        uid n = UUIDId $ UUID.fromWords 71 0x4000 0x80000000 n
+    void $ runQueryEffect tr $ Reviews.receiveEvent Nothing opened
+    [run] <- runQueryEffect tr $ Reviews.latestRuns pid
+    Just lease <- runQueryEffect tr $ Reviews.claimRun (slots 100) run
+    let media side code = Proof.ProofMedia side revision (Just code) "cast" "gif" "mp4" False [] [] Nothing
+        saved = Agent.ProofScript "Retry count" "node proof.mjs" Nothing Nothing Nothing Nothing Nothing
+    Just workload <- pure $ AE.decode @Workspace.Workload "[\"node\",\"measure.mjs\"]"
+    let timing = Workspace.Medians 3500000 1200000
+        timed = saved{Agent.command = "node functional.mjs", Agent.benchmark = Just workload, Agent.timing = Just timing} :: Agent.ProofScript
+    Right _ <- runQueryEffect tr $ Reviews.saveProofs lease (uid 1) True "worker" timed Agent.PullRequest (media Agent.Base 0 :| [media Agent.Head 0])
+    sides <- runQueryEffect tr $ Reviews.proofSides run (uid 1)
+    map (fmap getAeson . (.timing)) sides `shouldBe` [Just timing, Just timing]
+    result <- runQueryEffect tr $ Reviews.saveProofs lease (uid 1) True "worker" saved Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head 0])
+    result `shouldSatisfy` isRight
+    dbExec
+      tr
+      [sql|UPDATE projects.pr_review_runs SET result = '{"claims":[{"title":"Retry count","status":"matches","proofKeys":["proof-1","proof-2"]}]}',
+      state = 'completed', changed_paths = ARRAY['src/app.js'] WHERE id = ?|]
+      (Only run.id)
+    runQueryEffect tr $ Reviews.releaseRun lease
+    void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ mergeEvent 7 "main" (Just merge) 0
+    calls <- newIORef []
+    let traffic hour n service env version =
+          telemetryDbExec
+            tr
+            [sql|INSERT INTO otel_logs_and_spans
+            (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, summary,
+             resource___deployment___environment___name, resource___service___version)
+            VALUES (?, ?, ?, ?, ?, 'server', ?, ?, ARRAY['test'], ?, ?)|]
+            (T.replicate 32 n, pid, at hour, at hour, at hour, service :: Text, T.replicate 32 n, env :: Text, version)
+        sweep hour revoke =
+          void
+            $ runTestBgRecordingHTTP (at hour) tr
+            $ Reader.local (\ctx -> ctx{config = cfg})
+            $ githubResponses
+              ( \url ->
+                  pure
+                    $ Just
+                      if
+                        | "/commits/main" `T.isSuffixOf` url -> AE.object ["sha" AE..= if hour == 4 then sha "7" else next]
+                        | (merge <> "..." <> next) `T.isInfixOf` url -> AE.object ["status" AE..= ("ahead" :: Text)]
+                        | (merge <> "..." <> revision) `T.isInfixOf` url -> squashComparison merge revision (sha "9")
+                        | ("..." <> sha "7") `T.isInfixOf` url -> squashComparison (if deployed == next then next else merge) (sha "7") (sha "9")
+                        | otherwise -> squashComparison merge (sha "f") (sha "9")
+              )
+            $ interpose @Agent.CodeReview
+              ( \_ -> \case
+                  Agent.ResolveImage -> liftIO revoke $> Right (uid 2)
+                  Agent.RecheckProof _ image target rid attempt script -> do
+                    liftIO $ modifyIORef' calls ((rid, target.base, target.head, script.command) :)
+                    pure $ Right (Agent.CheckReceipt (uid 3) attempt (uid 4) Agent.Head target.head image.toText (sha "d") Nothing Agent.Passed (Just 0) 10 2 1024 0 (sha "e") Nothing Nothing Nothing Nothing, Agent.PullRequest)
+                  op -> pure $ refuse op
+              )
+            $ Impact.recheckDeployment pid
+    traffic (-0.5) "a" "test-service" "prod" merge
+    traffic 0.1 "b" "test-service" "staging" merge
+    traffic 0.2 "c" "unmapped" "production" merge
+    traffic 0.3 "d" "test-service" "production" (sha "f")
+    traffic 0.4 "1" "test-service" "production" "main"
+    opt $ Just True
+    sweep 1 pass
+    readIORef calls `shouldReturn` []
+    traffic 1.5 "e" "test-service" "prod" next
+    sweep 2 $ opt $ Just False
+    fmap (map (.recheckProofs)) (runQueryEffect tr $ Reviews.repositorySettings pid) `shouldReturn` [Just False]
+    sweep 3 pass
+    readIORef calls `shouldReturn` []
+    opt $ Just True
+    opt Nothing
+    traffic 3.5 "f" "test-service" "production" deployed
+    sweep 4 pass
+    readIORef calls `shouldReturn` []
+    sweep 5 pass
+    sweep 6 pass
+    readIORef calls `shouldReturn` [(run.id, deployed, deployed, "node proof.mjs")]
+    [Reviews.RecordedCheck _ _ (Just replay)] <- runQueryEffect tr $ Reviews.latestChecks pid
+    (replay.claim, replay.traces, replay.fault) `shouldBe` ("Retry count", 1, Agent.PullRequest)
+    history <- renderT <$> Test.call tr (CodeContextPage.repositoriesGetH pid (Just CodeContextPage.PullRequests) Nothing)
+    history `shouldContainAll` ["Deployed revision observed in 1 production trace", "Sandbox replay passed", T.take 8 deployed]
 
   it "pushedReview_reprovesThePriorClaimsWithTheirPassingScripts" \tr -> do
     setup tr
@@ -3770,14 +4015,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [old] <- runQueryEffect tr $ Reviews.latestRuns testPid
     Just oldLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) old
     let next = T.replicate 40 "b"
-        media side code = Proof.ProofMedia{side, revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
-        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" Nothing Nothing (Just "monoscope-app")
+        media side code = Proof.ProofMedia{side, revision = if side == Agent.Base then T.replicate 40 "d" else revision, exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
+        script = Agent.ProofScript "Shows the retry count" "node proof.mjs" Nothing Nothing Nothing Nothing (Just "monoscope-app")
         record command headExit = runQueryEffect tr (Reviews.saveProofs oldLease (UUIDId UUID.nil) True "test-worker" script{Agent.command} Agent.PullRequest (media Agent.Base 1 :| [media Agent.Head headExit])) >>= (`shouldSatisfy` isRight)
         cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
     record "node proof.mjs" 0
     record "node broken-proof.mjs" 1
     let claim = AE.object ["title" AE..= ("Shows the retry count" :: Text), "status" AE..= ("matches" :: Text), "summary" AE..= ("The receipt shows Retried once." :: Text), "proofKeys" AE..= (["proof-1"] :: [Text])]
-        oldProofs = [Impact.ProofLink "proof-1" side (if side == Agent.Base then T.replicate 40 "d" else revision) (Just $ if side == Agent.Base then 1 else 0) "/gif" "/mp4" "/cast" (Just False) Nothing Nothing Nothing | side <- [Agent.Base, Agent.Head]]
+        oldProofs = [Impact.ProofLink "proof-1" side (if side == Agent.Base then T.replicate 40 "d" else revision) (Just $ if side == Agent.Base then 1 else 0) "/gif" "/mp4" "/cast" (Just False) Nothing Nothing Nothing Nothing | side <- [Agent.Base, Agent.Head]]
         carried = "proof-1@" <> T.take 8 revision
     dbExec tr "UPDATE projects.pr_review_runs SET result = ?, state='completed', finished_at=now() WHERE id = ?" (Aeson $ AE.object ["claims" AE..= ([claim] :: [AE.Value]), "proofs" AE..= oldProofs], old.id)
     runQueryEffect tr $ Reviews.releaseRun oldLease
@@ -3814,6 +4059,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     lookupTest new token `shouldReturn` Nothing
     lookupTest (other & field' @"repo" .~ "other") token `shouldReturn` Nothing
     lookupTest other (old.id.toText <> "/proof-2") `shouldReturn` Nothing
+    let recordedBase sha = dbExec tr "UPDATE projects.pr_review_proofs SET revision = ? WHERE run_id = ? AND side = 'base'" (sha :: Text, old.id)
+    recordedBase revision
+    lookupTest other token `shouldReturn` Nothing
+    recordedBase $ T.replicate 40 "d"
     runQueryEffect tr (Reviews.rateRun testPid old.id Reviews.Down) `shouldReturn` True
     lookupTest other token `shouldReturn` Nothing
     runQueryEffect tr (Reviews.rateRun testPid old.id Reviews.Up) `shouldReturn` True
@@ -3831,7 +4080,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "reviewTriggers_draftsFollowTheModeAndMembersCanAskInEveryMode" \tr -> do
     setup tr
     let queued = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest' AND status = 'queued'" ()
-        mode trigger = runQueryEffect tr $ Reviews.updateSettings testPid (Reviews.ReviewSettings "impact-org" "checkout" trigger False mempty Nothing Nothing)
+        mode trigger = runQueryEffect tr $ Reviews.updateSettings testPid (Reviews.ReviewSettings "impact-org" "checkout" trigger False mempty Nothing Nothing Nothing)
         sha = T.replicate 40
         draftHead = AE.object ["head" AE..= AE.object ["sha" AE..= sha "c"], "base" AE..= AE.object ["sha" AE..= sha "0"], "state" AE..= ("open" :: Text), "draft" AE..= True, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:05:00Z" :: Text)]
         api permission url = pure $ if "/pulls/7" `T.isSuffixOf` url then Just draftHead else if "/issues/7/comments" `T.isSuffixOf` url then Just (AE.object ["id" AE..= (92 :: Int)]) else if "/reactions" `T.isSuffixOf` url then Just (AE.object []) else if "/collaborators/ada/permission" `T.isSuffixOf` url then Just (AE.object ["permission" AE..= (permission :: Text)]) else Nothing
@@ -3870,7 +4119,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     map snd calls `shouldSatisfy` any (T.isInfixOf "Request received for `cccccccc`" . decodeUtf8)
     queued `shouldReturn` 2
     asked <- maybe (fail "asked run missing") pure . find ((== sha "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
-    asked.request `shouldBe` Just Reviews.Ask{login = "ada", source = Just (Git.Comment Git.Conversation 55), command = Reviews.Prove, focus = Just "and check the empty state"}
+    asked.request `shouldBe` Just Reviews.Ask{login = "ada", setupRevision = Nothing, source = Just (Git.Comment Git.Conversation 55), command = Reviews.Prove, focus = Just "and check the empty state"}
     let sample = "```bash\npytest -k signed_sender # @monoscope update\n```"
     void $ deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" $ "@monoscope prove it\n" <> sample
     focused <- runQueryEffect tr $ Reviews.getRun asked.id
@@ -3902,7 +4151,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     joined <- maybe (fail "joined run missing") pure =<< runQueryEffect tr (Reviews.getRun asked.id)
     (joined.state, (.command) <$> joined.request) `shouldBe` (Reviews.Reviewing, Just Reviews.Prove)
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 99 WHERE id = ?" (Only asked.id)
-    runQueryEffect tr $ Reviews.queueSetupRun Reviews.AfterMerge running
+    mergeSha <- setupMerge tr running
+    runQueryEffect tr $ Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) running
     replicateM_ 2 $ runQueryEffect tr $ Reviews.releaseRun activeLease
     queued `shouldReturn` 3
     -- The requeued ask keeps writing to the review's one comment.
@@ -4032,11 +4282,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
         let prepareHead script = Workspace.prepareHead (Workspace.RegressionOptions directory repository (toText image) bridge 120 Workspace.Standard) script buildId held headRevision
             generated = directory </> "generate.sh"
         writeFileBS generated "echo generated > app.sh"
-        withTemp "changed-source" \scratch ->
-          prepareHead generated scratch `shouldThrow` (\(err :: IOException) -> "Head preparation changed tracked source" `T.isInfixOf` toText (displayException err))
-        void $ prepareHead scriptFile directory
-        info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", directory </> "head.qcow2"]
-        either fail pure (AE.eitherDecode info) >>= parse (field "backing-filename") >>= (`shouldBe` held.resumePath)
+        prepareHead generated store.cacheDir `shouldThrow` (\(err :: IOException) -> "Head preparation changed tracked source" `T.isInfixOf` toText (displayException err))
+        void . checkHead held =<< prepareHead scriptFile store.cacheDir
     prepareAt "warm" next `shouldReturn` (next, built Workspace.Warm)
     -- A damaged ancestor triggers one cold retry.
     void $ readProcessStdout_ $ proc "sh" ["-c", "find \"$0\" -name baseline.qcow2 -exec sh -c 'chmod u+w \"$1\" && printf corrupt > \"$1\"' _ {} \\;", store.cacheDir]
@@ -4171,15 +4418,59 @@ spec = around withTestResources $ describe "Production impact reviews" do
           writeFileLBS request $ AE.encode $ AE.object ["projectId" AE..= testPid, "repository" AE..= repository, "base" AE..= base]
           result <- runEff $ Workspace.runWorkspaceReal $ Workspace.runWorkspace options (Workspace.Prepare Workspace.Standard access repository 150) request
           prepared <- either (fail . toString) (maybe (fail "Missing checkpoint") pure) result
-          for_ (Workspace.preparedCache prepared) \timing ->
-            ([timing.restoreMs, timing.scriptMs, timing.checkpointMs] :: [Double]) `shouldSatisfy` all (> 0)
+          whenJustM (findExecutable "mkfs.ext4") \_ -> do
+            timing <- maybe (fail "Missing cache timings") pure $ Workspace.preparedCache prepared
+            ([timing.slotWaitMs, timing.checkoutMs, timing.restoreMs, timing.scriptMs, timing.checkpointMs] :: [Double]) `shouldSatisfy` all (> 0)
           Workspace.preparedOutcome prepared `shouldBe` Workspace.Built start Nothing
           takeDirectory <$> parse (field "path") (AE.toJSON prepared)
     initRepo repository
     writeFileBS script "set -eu\ncase $(cat version) in next|after-eviction) test \"$(cat .state/version)\" = trusted;; esac\nmkdir -p .state; cp version .state/version\n"
     void $ commit repository [(".gitignore", ".state/\n")]
     withVariable "PROOF_CACHE_DRIVES" "1" do
-      void $ build Workspace.DefaultBranch "trusted" Workspace.Cold
+      parent <- build Workspace.DefaultBranch "trusted" Workspace.Cold
+      whenJustM (findExecutable "mkfs.ext4") \_ -> do
+        preparedManifest <- either fail pure . AE.eitherDecodeStrict =<< readFileBS (parent </> "manifest.json")
+        base <- parse (field "identity" >=> field "base") preparedManifest
+        buildId <- parse (field "identity" >=> field "imageBuildId") preparedManifest
+        pinned <- either (fail . toString) pure $ Workspace.mkRequest testPid (toText repository) base Nothing
+        let verifier = Workspace.RegressionOptions (directory </> "checks") repository (toText image) bridge 120 Workspace.Standard
+            withHead :: Workspace.Revision -> (Workspace.Leased -> Workspace.Baseline -> IO a) -> IO a
+            withHead revision' action = Workspace.leaseWorkspace options pinned \case
+              Nothing -> fail "No lease"
+              Just held -> do
+                baseline <- Workspace.prepareHead verifier script buildId held revision' store.cacheDir
+                action held baseline
+            headBuild revision' = withHead revision' checkHead
+            change version = commit repository [("version", version)] >>= either (fail . show) pure . Workspace.mkRevision
+        reviewed <- change "reviewed"
+        original <- headBuild reviewed
+        withHead reviewed \held baseline -> do
+          checkHead held baseline `shouldReturn` original
+          let artifact = AE.object ["script" AE..= ("test \"$(cat .state/version)\" = reviewed" :: Text), "failureMessage" AE..= ("wrong revision" :: Text)]
+          check <- either (fail . toString) pure $ Workspace.mkRegressionRequest testPid (UUIDId UUID.nil) (UUIDId UUID.nil) UUID.nil base buildId (Workspace.leasedBaseline $ Just held) (Just baseline) artifact [("head", Workspace.revisionText reviewed)]
+          -- A pending head build must neither reserve verifiers nor delay a check that arrives first.
+          pending <- MVar.newEmptyMVar
+          completed <- MVar.newEmptyMVar
+          let building = MVar.putMVar pending () >> MVar.readMVar completed
+              live = Workspace.withSlot (Workspace.VerifierPool Workspace.Large)
+          result <- withVariable "IMPACT_REVIEW_VM_SLOT_DIR" (directory </> "slots")
+            $ withVariable "IMPACT_REVIEW_VM_SLOTS" "1,4,1"
+            $ Workspace.withStandby verifier (Just pinned) buildId (Workspace.leasedBaseline $ Just held) building reviewed \standby -> do
+              Workspace.preboot standby
+              Timeout.timeout 3000000 (MVar.readMVar pending) `shouldReturn` Just ()
+              Timeout.timeout 2000000 (live $ live pass) `shouldReturn` Just ()
+              Timeout.timeout 20000000 (Workspace.verifyPlanned standby Workspace.Verify verifier check) >>= maybe (fail "The check waited for a future head") pure
+          rows <- parse (field "report" >=> field "results") (AE.toJSON result) :: IO [AE.Value]
+          traverse (parse $ field "status") rows `shouldReturn` ["passed" :: Text]
+        newer <- change "newer"
+        withVariable "IMPACT_REVIEW_VM_SLOT_DIR" (directory </> "slots")
+          $ withVariable "IMPACT_REVIEW_VM_SLOTS" "1,1,1"
+          $ Workspace.withSlot (Workspace.VerifierPool Workspace.Standard) do
+            let hit = Timeout.timeout 2_000_000 . headBuild
+            hit reviewed `shouldReturn` Just original
+            hit newer `shouldReturn` Nothing
+            Posix.removeLink (parent </> "head.ext4")
+            hit reviewed `shouldReturn` Nothing
       void $ build Workspace.PrivateBuild "private" Workspace.Warm
       latest <- build Workspace.DefaultBranch "next" Workspace.Warm
       removePathForcibly latest
@@ -4279,7 +4570,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
   it "admission_explicitProofCanUseSpareCapacityWhileTwoReviewsRun" \tr -> do
     setup tr
-    let queue n source = void $ runQueryEffect tr $ Reviews.receiveEvent (Just $ Reviews.Ask "ada" Reviews.Prove Nothing source) $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision (T.replicate 40 "b") frozenTime Reviews.Open Nothing
+    let queue n source = void $ runQueryEffect tr $ Reviews.receiveEvent (Just $ Reviews.Ask "ada" Reviews.Prove Nothing source Nothing) $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision (T.replicate 40 "b") frozenTime Reviews.Open Nothing
         claim capacity run = isJust <$> runQueryEffect tr (Reviews.claimRun (slots capacity) run)
     for_ [1 .. 4] \n -> queue n Nothing
     [a, b, c, d] <- sortOn (\(run :: Reviews.ReviewRun) -> run.number) <$> runQueryEffect tr (Reviews.latestRuns testPid)
@@ -4295,7 +4586,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     setup tr
     let eventAt base n = Reviews.PullRequestEvent "impact-org" "checkout" 987654 n (T.replicate 40 (show n)) base frozenTime Reviews.Open Nothing
         event = eventAt (T.replicate 40 "b")
-        sideProof side code = Proof.ProofMedia{side, revision = T.replicate 40 "7", exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
+        sideProof side code = Proof.ProofMedia{side, revision = T.replicate 40 (if side == Agent.Head then "8" else "b"), exitCode = Just code, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
         deferred rid = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload = ? AND run_at > now()" (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest rid)
     for_ [7, 8, 9] \n -> void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ event n
     -- Reviews of one base share a single workspace build; another base queues its own.
@@ -4337,7 +4628,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A setup whose head recording succeeded becomes the repository's recipe; an attempt stores its budget of charged proofs,
     -- plus those Monoscope's environment could not run, which repairing the setup does not spend (up to setupRepairs).
     let attempt = UUIDId UUID.nil
-        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" Nothing Nothing (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
+        saveProof fault = runQueryEffect tr $ Reviews.saveProofs middleLease attempt True "test-worker" (Agent.ProofScript "Serves the receipt" "curl -s localhost:8080" Nothing Nothing Nothing Nothing (Just "make serve &")) fault (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
         exhausted = Left "Proof budget exhausted; cite the proofs already recorded"
     -- The first replays no saved recipe; later ones replay the one it saved.
     traverse saveProof (replicate (Agent.proofBudget + 1) Agent.PullRequest <> replicate 2 Agent.Ours) `shouldReturn` ([Right ("proof-1", Reviews.Changed)] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [2 .. Agent.proofBudget]] <> [exhausted] <> [Right ("proof-" <> show n, Reviews.Reused) | n <- [Agent.proofBudget + 1, Agent.proofBudget + 2]] :: [Either Text (Text, Reviews.SetupReuse)])
@@ -4345,7 +4636,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- A shorter terminal setup does not replace the saved recipe (Talstack's app recipe was lost to a
     -- 120-character one); a browser proof's setup, which carries the app's environment, does.
     let other = UUIDId (UUID.fromWords 0 0 0 1)
-        script = Agent.ProofScript "Checks a page" "node proof.mjs" Nothing Nothing . Just
+        script = Agent.ProofScript "Checks a page" "node proof.mjs" Nothing Nothing Nothing Nothing . Just
         browserSide side code = (sideProof side code){Proof.browser = True}
     void $ runQueryEffect tr $ Reviews.saveProofs middleLease other True "test-worker" (script "true") Agent.PullRequest (sideProof Agent.Base 1 :| [sideProof Agent.Head 0])
     fmap (.setup) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just "make serve &"
@@ -4416,7 +4707,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (fmap (\r -> (r.setup, r.stage, r.failure)) <$> runQueryEffect tr (Reviews.proofRecipe middle)) `shouldReturn` Just ("browser app", 3, Nothing)
     runQueryEffect tr (Reviews.setupsToRecheck "test-worker") `shouldReturn` []
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
-    let recheck = runTestBg frozenTime tr $ Impact.revalidateProofSetups "next-worker"
+    upgradeCfg <- githubApp tr
+    let branchHead = T.replicate 40 "a"
+        branchApi url
+          | "/pulls/7" `T.isSuffixOf` url = pure $ Just $ pullRequestFrom "fork/checkout" branchHead early.revision 1
+          | "/pulls/8" `T.isSuffixOf` url = pure $ Just $ pullRequestFrom "impact-org/checkout" branchHead middle.revision 1
+          | "/commits/main" `T.isSuffixOf` url = pure $ Just $ AE.object ["sha" AE..= branchHead]
+          | "/repos/impact-org/checkout" `T.isSuffixOf` url = pure $ Just $ AE.object ["default_branch" AE..= ("main" :: Text)]
+          | otherwise = fail "Unexpected setup revision lookup"
+        recheck = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = upgradeCfg}) $ githubResponses branchApi $ Impact.revalidateProofSetups "next-worker"
     recheck
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
     -- setupSession_queuedWhenProofsHaveNoSetup: a finished review that recorded proofs on a repository with no setup,
@@ -4441,39 +4740,60 @@ spec = around withTestResources $ describe "Production impact reviews" do
     setupJobs `shouldReturn` before + 1
     -- A completed setup is itself a valid source for the next worker.
     recipeAt 4
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, middle.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing Nothing, middle.id)
     dbExec tr "INSERT INTO projects.pr_review_runs (thread_id, revision, state, created_at) SELECT ?, lpad(to_hex(n),40,'0'), 'superseded', now() + interval '1 minute' FROM generate_series(1,21) n" (Only middle.threadId)
+    -- A newer fork (Monoscope #1286) cannot update shared recipes. Keep looking for a review in the repository.
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', created_at = now() + interval '2 minutes' WHERE id = ?" (Only early.id)
     replicateM_ 2 recheck
     setupJobs `shouldReturn` before + 2
+    Just upgraded <- runQueryEffect tr $ Reviews.getRun middle.id
+    dbExec tr "UPDATE projects.pr_review_proof_recipes SET setup_tried_at = now() - interval '25 hours' WHERE project_id = ?" (Only testPid)
+    runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` [(testPid, middle.owner, middle.repo)]
+    dbExec tr "UPDATE projects.pr_review_proof_recipes SET setup_tried_at = now() WHERE project_id = ?" (Only testPid)
+    Reviews.workspaceBase upgraded `shouldBe` Just branchHead
     runQueryEffect tr (Reviews.setupsToRecheck "next-worker") `shouldReturn` []
     recipeAt 1 >> queue
+    setupJobs `shouldReturn` before + 2
+    dbExec tr "UPDATE projects.pr_review_runs SET setup_finished_at = now() - interval '1 day' WHERE id = ?" (Only middle.id)
+    queue
     setupJobs `shouldReturn` before + 3
     dbExec tr "DELETE FROM projects.pr_review_proof_recipes WHERE project_id = ?" (Only testPid)
     queue
     setupJobs `shouldReturn` before + 4
     command `shouldReturn` Just "setup"
     -- The setup run finished minutes ago, so the next review does not queue another.
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() WHERE id = ?" (Only middle.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', setup_finished_at = now() WHERE id = ?" (Only middle.id)
     Just current <- runQueryEffect tr $ Reviews.getRun middle.id
     runQueryEffect tr (Reviews.queueSetupRun Reviews.AfterReview current)
     setupJobs `shouldReturn` before + 4
     -- setupSession_revalidatedAfterSetupInputMerge: a merge that changed what the setup builds on reruns it at once.
-    runQueryEffect tr (Reviews.queueSetupRun Reviews.AfterMerge current)
+    stale <- fixRevision $ T.replicate 40 "b"
+    runQueryEffect tr (Reviews.queueSetupRun (Reviews.AfterMerge stale) current)
+    setupJobs `shouldReturn` before + 4
+    mergeSha <- fixRevision $ T.replicate 40 "d"
+    runQueryEffect tr (Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) current)
     setupJobs `shouldReturn` before + 5
-    -- A worker upgrade can invalidate the original base. Rechecks share one pending build.
+    -- A queued build for this run follows its new target. The original base stays attached to the review.
     builds `shouldReturn` 1
+    Just queuedSetup <- runQueryEffect tr $ Reviews.getRun middle.id
+    (queuedSetup.base, Reviews.workspaceBase queuedSetup) `shouldBe` (middle.base, Just $ Agent.revisionText mergeSha)
     (isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} current)) `shouldReturn` False
+    Just maintenance <- runQueryEffect tr $ Reviews.claimRun (slots 100) current
+    let recording = (reached Agent.BrowserReady 5 Agent.Head){Proof.revision = Agent.revisionText mergeSha, Proof.exitCode = Just 0}
+    void $ runQueryEffect tr $ Reviews.saveProofs maintenance (UUIDId $ UUID.fromWords 0 0 1 11) True "next-worker" (script "post-merge setup") Agent.PullRequest (recording :| [])
+    fmap (.revision) <$> runQueryEffect tr (Reviews.proofRecipe middle) `shouldReturn` Just (Agent.revisionText mergeSha)
+    runQueryEffect tr $ Reviews.finishRun maintenance Nothing >> Reviews.releaseRun maintenance
     finished
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ eventAt (T.replicate 40 "c") 4
     builds `shouldReturn` 2 -- a different base queues its own build
     -- askOnReviewedHead_keepsItsComment (Talstack #721: twelve comments): an ask on a reviewed head reruns in the same comment.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', progress_comment_id = 55 WHERE revision = ?" (Only $ T.replicate 40 "7")
-    void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}) (event 7)
+    void $ runQueryEffect tr $ Reviews.receiveEvent (Just Reviews.Ask{login = "ada", setupRevision = Nothing, source = Nothing, command = Reviews.Prove, focus = Nothing}) (event 7)
     dbQuery tr "SELECT state, progress_comment_id FROM projects.pr_review_runs WHERE revision = ?" (Only $ T.replicate 40 "7") `shouldReturn` [("queued" :: Text, Just 55 :: Maybe Int64)]
     -- dismissal_setsTheLatestFinishedReviewAside: @monoscope dismiss names who set the latest finished review aside
     -- and rates its proof down; restore takes both back; a pull request with no finished review has nothing to dismiss.
     dbExec tr "UPDATE projects.pr_review_runs SET state = 'completed', finished_at = now() + interval '1 hour', result = '{}' WHERE id = ?" (Only middle.id)
-    let asked number installationId = Reviews.CommentRequest{owner = middle.owner, repo = middle.repo, installationId, number, target = Git.Comment Git.Conversation 1, ask = Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Dismiss, focus = Nothing}}
+    let asked number installationId = Reviews.CommentRequest{owner = middle.owner, repo = middle.repo, installationId, number, target = Git.Comment Git.Conversation 1, ask = Reviews.Ask{login = "ada", setupRevision = Nothing, source = Nothing, command = Reviews.Dismiss, focus = Nothing}}
         dismissal who = runQueryEffect tr $ Reviews.setDismissal (asked middle.number 987654) who
         rating = dbOne tr "SELECT rating FROM projects.pr_review_runs WHERE id = ?" (Only middle.id)
     -- A restore with nothing dismissed leaves a member's own rating alone.
@@ -4487,6 +4807,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     ((.dismissedBy) =<< restored, (.rating) =<< restored) `shouldBe` (Nothing, Nothing)
     -- Another installation, or a pull request with no finished review, has nothing to dismiss.
     for_ [asked middle.number 1, asked 999 987654] \request -> runQueryEffect tr (Reviews.setDismissal request (Just "ada")) >>= (`shouldSatisfy` isNothing)
+    -- Setup ran against the merge. Its script is not evidence from this PR's previous head.
+    let pushed = (event middle.number){Reviews.revision = T.replicate 40 "f"} :: Reviews.PullRequestEvent
+    void $ runQueryEffect tr $ Reviews.receiveEvent Nothing pushed
+    pushedId <- dbOne tr "SELECT id FROM projects.pr_review_runs WHERE thread_id = ? AND revision = ?" (middle.threadId, pushed.revision)
+    Just nextHead <- runQueryEffect tr $ Reviews.getRun pushedId
+    Just prior <- runQueryEffect tr $ Reviews.priorReview nextHead
+    jsonText prior.scripts `shouldSatisfy` T.isInfixOf "Serves the receipt"
+    jsonText prior.scripts `shouldNotSatisfy` T.isInfixOf "post-merge setup"
 
   -- Like a reviewer's terminal screenshot: plain output is one still of everything printed, at 2x.
   it "proofMedia_plainTerminalOutputBecomesAStillCard" \_ -> do
@@ -4558,18 +4886,25 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let run args = decodeUtf8 @Text . snd <$> readProcessStdout (setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "env" $ map toString args)
         check setupScript command = do
           prefix <- Workspace.testPrefix \script -> run ["bash", "-c", script]
-          out <- run $ prefix <> ["bash", "-c", T.replace "/tmp/proof" (toText fixture) $ Media.proofScript setupScript command]
+          let script = T.replace "/tmp/" (toText fixture <> "/") $ Media.proofScript setupScript command
+          out <- run $ prefix <> ["bash", "-c", script, "/run/monoscope-regression.sh"]
           pure $ T.isInfixOf "monoscope-proof-failed: exit 18" out
     -- #1355 ran tmp-postgres without the extension its migrations require.
     initRepo bin
     writeFiles bin [("node_modules/example/index.js", "module.exports = 18")]
-    check Nothing ("cmp node_modules/example/index.js " <> show (fixture </> "node_modules/example/index.js") <> " && exit 18") `shouldReturn` True
-    whenJustM (findExecutable "node") \node -> do
-      writeFileText (fixture </> "main.mjs") "import code from 'example'; process.exit(code)"
-      check Nothing (show node <> " " <> show (fixture </> "main.mjs")) `shouldReturn` True
+    let installed path = "cmp node_modules/example/index.js " <> show (fixture </> path </> "node_modules/example/index.js")
+    check (Just $ installed ".") (installed "proof" <> " && exit 18") `shouldReturn` True
+    whenJustM (findExecutable "node") \node -> for_ ["main.mjs", "proof/main.mjs"] \path -> do
+      writeFileText (fixture </> path) "import code from 'example'; process.exit(code)"
+      check Nothing (show node <> " " <> show (fixture </> path)) `shouldReturn` True
+    let nested = show (fixture </> "proof/node_modules")
+    check (Just $ "unlink " <> nested <> " && ln -s ./nested " <> nested) ("test \"$(readlink " <> nested <> ")\" = ./nested && exit 18") `shouldReturn` True
     let worker = "proof-user editor > user.json && proof-start tasks sh -c 'sleep 0.1; cp user.json processed.json'"
-        replay = "proof-await test -s processed.json && grep -q editor@example.invalid processed.json && proof-bench sh -c 'echo ok >> repeats' > times && grep -q Median times && [ \"$(wc -l < repeats)\" -eq 17 ] && ! proof-bench false && exit 18"
+        replay = "proof-await test -s processed.json && grep -q editor@example.invalid processed.json && exit 18"
     check (Just worker) replay `shouldReturn` True
+    check (Just "proof-user editor 2 > second.json") "proof-user editor 2 | cmp - second.json && grep -q editor+2@example.invalid second.json && ! proof-user editor 0 && exit 18" `shouldReturn` True
+    let jobs = "proof-start --job success sh -c 'sleep 0.1; cp user.json sent.json' && proof-start --job failed sh -c 'touch partial; exit 9'"
+    check (Just jobs) "proof-await --job unknown; test $? = 2 && proof-await --job success && cmp sent.json user.json && { proof-await --job failed; test $? = 9; } && test -f partial && exit 18" `shouldReturn` True
 
     writeFileText (bin </> "proof-service") "#!/bin/sh\ncase \"$*\" in 'bin postgres@16+timescaledb') echo /opt/pg16/bin;; 'start minio') echo http://minioadmin:minioadmin@127.0.0.1:41234;; *) exit 2;; esac\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "proof-service"]
@@ -4656,7 +4991,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
                 , Impact.Claim (Just False) "Retries on a 500 from the provider" Impact.Skipped "The fixture provider never returns a 500; left to the integration suite." []
                 ]
             )
-            (Just [Impact.ProofLink key side (T.replicate 40 (if side == Agent.Base then "d" else "a")) (Just $ if side == Agent.Base then 1 else 0) (media "gif") (media "mp4") (media "cast") (Just browser) (Just [Impact.Shot label (media (show n <> ".png")) (Just width) | (n, (label, width)) <- zip [1 :: Int ..] (if browser then take (if side == Agent.Base then 1 else 2) [("Receipt card", 720), ("Retry history", 2560)] else [("Capture retried twice", 1904)])]) (Just [(t, step) | browser, (t, step) <- [(0, "Open the receipt"), (6.4, "Retry the charge"), (14.2, "Read the retry count")]]) Nothing | (key, browser) <- [("proof-1", True), ("proof-2", False)], side <- [Agent.Base, Agent.Head], let media ext = "https://app.monoscope.tech/p/x/reviews/r/proofs/" <> key <> "-" <> T.toLower (show side) <> (if "png" `T.isSuffixOf` ext then "-" else ".") <> ext <> "?sig=s"])
+            (Just [Impact.ProofLink key side (T.replicate 40 (if side == Agent.Base then "d" else "a")) (Just $ if side == Agent.Base then 1 else 0) (media "gif") (media "mp4") (media "cast") (Just browser) (Just [Impact.Shot label (media (show n <> ".png")) (Just width) | (n, (label, width)) <- zip [1 :: Int ..] (if browser then take (if side == Agent.Base then 1 else 2) [("Receipt card", 720), ("Retry history", 2560)] else [("Capture retried twice", 1904)])]) (Just [(t, step) | browser, (t, step) <- [(0, "Open the receipt"), (6.4, "Retry the charge"), (14.2, "Read the retry count")]]) Nothing Nothing | (key, browser) <- [("proof-1", True), ("proof-2", False)], side <- [Agent.Base, Agent.Head], let media ext = "https://app.monoscope.tech/p/x/reviews/r/proofs/" <> key <> "-" <> T.toLower (show side) <> (if "png" `T.isSuffixOf` ext then "-" else ".") <> ext <> "?sig=s"])
             Nothing
             Nothing
             (Just [Impact.Substitution Impact.Mocked "Stripe" "sandbox key; captures replayed from a fixture", Impact.Substitution Impact.NotRun "receipt mailer" "needs a Postmark token"])
@@ -4725,7 +5060,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let blockedLead = result{Impact.claims = Just [Impact.Claim (Just False) "Payroll dashboard renders" Impact.Blocked "Postgres would not start in the VM." ["proof-2"]]}
     Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) blockedLead `shouldNotSatisfy` T.isInfixOf "[Watch recording]("
     -- Talstack #823 stacked nine full-width stills: two pairs show side by side, the rest fold away.
-    let manyShots = [Impact.ProofLink "proof-1" side "r" (Just 0) "" "" "" (Just True) (Just [Impact.Shot ("Step " <> show n) ("/s" <> show n) (Just 2160) | n <- [1 .. 4 :: Int]]) Nothing Nothing | side <- [Agent.Base, Agent.Head]]
+    let slower = uiProof{Impact.proofs = fmap (map $ field' @"timing" .~ Just (Workspace.Medians 1200000 4500000)) uiProof.proofs}
+    Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) slower `shouldSatisfy` T.isInfixOf "Median sandbox time rose from 1.20 ms to 4.50 ms across 15 timed runs per revision with identical output."
+    let manyShots = [Impact.ProofLink "proof-1" side "r" (Just 0) "" "" "" (Just True) (Just [Impact.Shot ("Step " <> show n) ("/s" <> show n) (Just 2160) | n <- [1 .. 4 :: Int]]) Nothing Nothing Nothing | side <- [Agent.Base, Agent.Head]]
         manyComment = Impact.renderReview "https://app.monoscope.tech" run (Impact.GitHubComment True "/run" Nothing) uiProof{Impact.findings = [], Impact.proofs = Just manyShots}
     (T.count "<table>" manyComment, T.count "<table>" (snd $ T.breakOn "More screenshots (2)" manyComment)) `shouldBe` (4, 2)
     let preferredShot = Native.sha256 $ toStrict $ AE.encode ("proof-1" :: Text, "Step 4" :: Text)
@@ -5090,7 +5427,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     reviewPid <- createTestProject tr "Impact review isolation"
     setupProject tr reviewPid
     dbExec tr "UPDATE projects.projects SET customer_id = 'cus_impact_usage', billing_provider = ? WHERE id = ?" (Projects.StripeProvider, reviewPid)
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing Nothing)
     void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
     [run] <- runQueryEffect tr $ Reviews.latestRuns reviewPid
     apiKey <- createTestAPIKey tr reviewPid "Impact review telemetry"
@@ -5106,7 +5443,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     appConfig <- githubApp tr
     let cfg = appConfig{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "gpt-5.6-luna#high"}
         files = [Git.PullRequestFile ("unrelated-" <> show n <> ".hs") "modified" (Just "@@ -1 +1 @@\n-old\n+new") | n <- [1 :: Int .. 100]] <> [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")]
-        prAt reviewedHead = pullRequestAt (T.replicate 40 "d") reviewedHead (length files)
+        fromRepo slug reviewedHead = pullRequestFrom slug (T.replicate 40 "d") reviewedHead (length files)
+        prAt = fromRepo "impact-org/checkout"
         marker = "<!-- monoscope-impact:" <> reviewPid.toText <> " -->"
         appComment (n :: Int) (app :: Int) body = AE.object ["id" AE..= n, "body" AE..= (body :: Text), "performed_via_github_app" AE..= AE.object ["id" AE..= app]]
         transport :: Bool -> ATBackgroundCtx a -> ATBackgroundCtx a
@@ -5127,6 +5465,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   when ("--expect-setup-mode" `elem` arguments) $ map (`T.isInfixOf` request.prompt) ["This is a setup-only run", "Prove what the pull request says", "Decide first whether the change needs proof"] `shouldBe` [True, False, False]
                   for_ [("--expect-setup-nudge", True), ("--expect-no-setup-nudge", False)] \(flag, expected) -> when (flag `elem` arguments) $ ("no saved setup does yet" `T.isInfixOf` request.prompt) `shouldBe` expected
                   when ("--expect-discussion" `elem` arguments) $ (map (`T.isInfixOf` request.prompt) ["Keep payroll admin-only", "src/Routes.hs", "Reports count shows when private", "our own review body", "blacksmith proof report", "please prove the empty state", "approve outsider PRs", "ECHO-BOT-RELAY"] `shouldBe` [True, True, True, False, False, False, False, False])
+                  when ("--expect-setup-mode" `elem` arguments) do
+                    request.prompt `shouldContainAll` ["leave findings and claims empty", "Each check runs once"]
+                    case hooks.scope of
+                      Agent.SetupHead -> unlift $ hooks.progress $ Agent.Planned ("Repair the setup" :| [])
+                      Agent.ReviewPair{} -> expectationFailure "Duplicate checks for the same setup commit"
+                  for_ [("--repair-browser", Agent.BrowserReady), ("--record-cli", Agent.SetupRan)] \(flag, stage) -> when (flag `elem` arguments) do
+                    unlift (hooks.firstDraft AE.Null) >>= (`shouldSatisfy` maybe False (T.isInfixOf "proof-browser smoke"))
+                    let media = Proof.ProofMedia Agent.Head request.head (Just 0) "cast" "gif" "mp4" (stage == Agent.BrowserReady) [] [] (Just $ Agent.SetupReach stage 5 ["admin"] Nothing)
+                    unlift (hooks.save (Agent.ProofScript "Login" "node proof.mjs" Nothing Nothing Nothing Nothing (Just "make serve &")) Agent.PullRequest (media :| [])) >>= (`shouldSatisfy` isRight)
                   when ("--prove-live" `elem` arguments) $ traverse_ (unlift . hooks.progress) [Agent.Planned ("Shows the retry count" :| ["Retries once"]), Agent.Started ("Shows the retry count" :| []), Agent.Recorded ("Shows the retry count" :| []) "proof-1"]
                   when ("--billing-change-before-usage" `elem` arguments) $ dbExec tr "UPDATE projects.projects SET customer_id = 'cus_after_attempt', billing_provider = ? WHERE id = ?" (Projects.LemonSqueezyProvider, reviewPid)
                   when (null arguments) do
@@ -5197,7 +5544,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (completed.state, completed.commentId) `shouldBe` (Reviews.Completed, Just 99)
     checks <- runQueryEffect tr $ Reviews.latestChecks reviewPid
     length checks `shouldBe` 2
-    Reviews.RecordedCheck checkRun (Aeson execution) <- maybe (fail "Base execution missing") pure $ find (\item -> case item.receipt of Aeson receipt -> receipt.revision == T.replicate 40 "d") checks
+    Reviews.RecordedCheck checkRun (Aeson execution) Nothing <- maybe (fail "Base execution missing") pure $ find (\item -> case item.receipt of Aeson receipt -> receipt.revision == T.replicate 40 "d") checks
     checkRun `shouldBe` run.id
     retained <- runQueryEffect tr $ Reviews.priorKnowledge run "test-service"
     map (\note -> (note.revision, note.evidenceKeys, note.windowEnd)) retained `shouldBe` [(revision, V.singleton "query-6", frozenTime)]
@@ -5315,7 +5662,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fst <$> runTestBgRecordingHTTP frozenTime tr (Impact.reviewPullRequest run.id) `shouldReturn` []
     map (.status) <$> runQueryEffect tr (Issues.listRoutineRuns reviewPid 12) `shouldReturn` [Issues.RunFailed]
     -- Reruns recover the app-owned comment and keep production prose out of links-only output.
-    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing Nothing)
+    void $ Test.call tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.ReadyPullRequests False Nothing Nothing Nothing Nothing Nothing Nothing)
     void $ Test.call tr $ CodeContextPage.impactReviewRetryH reviewPid run.id
     retryPayloads <- dbQuery tr "SELECT payload FROM background_jobs_long WHERE payload->>'tag' = 'ReviewPullRequest' AND payload->>'contents' = ?" (Only run.id.toText) :: IO [Only (Aeson AE.Value)]
     retryPayloads `shouldBe` replicate 2 (Only $ Aeson $ AE.toJSON $ Jobs.ReviewPullRequest run.id)
@@ -5383,6 +5730,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     retry
     stopped <- snd <$> within (transport True . fakeAgentWith ["--record-call", "--fail-after-usage"]) (tryAny $ Impact.reviewPullRequest run.id)
     stopped `shouldSatisfy` isRight
+    dbOne tr "SELECT EXISTS(SELECT 1 FROM projects.pr_review_usage WHERE run_id=? AND model_call_id IS NOT NULL)" (Only run.id) `shouldReturn` True
     fmap (.error) <$> runQueryEffect tr (Reviews.getRun run.id) `shouldReturn` Just (Just "Review failed; retry to collect current evidence")
     void $ review fakeAgent
     -- reviewStopped_permanentFailure_doesNotRetry: a misconfigured GITHUB_APP_ID cannot heal, so the first failure
@@ -5393,7 +5741,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     fmap (.error) <$> runQueryEffect tr (Reviews.getRun run.id) `shouldReturn` Just (Just "GITHUB_APP_ID must be numeric")
     void $ review fakeAgent
     -- askedProof_updatesTheReviewComment (Talstack #721 got twelve comments): an ask reruns in the pull request's one comment.
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", source = Nothing, command = Reviews.Prove, focus = Nothing}, run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON Reviews.Ask{login = "ada", setupRevision = Nothing, source = Nothing, command = Reviews.Prove, focus = Nothing}, run.id)
     askRequests <- review fakeAgent
     askRequests `shouldNotSatisfy` posts "/issues/7/comments"
     sentTo "/issues/comments/99" askRequests `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
@@ -5404,16 +5752,58 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ review $ comparedFiles ["src/app.hs"] . fakeAgentWith ["--expect-recipe", "--expect-setup-nudge"]
     -- setupNudge_untilLoginsWork: a saved setup below a running app with logins asks for one; one that reaches it does not.
     dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = 3 WHERE project_id = ?" (Only reviewPid)
-    void $ review $ comparedFiles ["src/app.hs"] . fakeAgentWith ["--expect-recipe", "--expect-no-setup-nudge"]
+    void $ review $ comparedFiles ["src/app.hs"] . fakeAgentWith ["--expect-recipe", "--expect-no-setup-nudge", "--prove-live"]
     -- setupRun_leavesTheReviewAlone: a setup-only run gets the setup task, keeps the pull request's review result,
     -- and writes nothing to the pull request.
-    [(reviewed, asked)] <- dbQuery tr "SELECT result, request FROM projects.pr_review_runs WHERE id = ?" (Only run.id) :: IO [(Maybe AE.Value, Maybe AE.Value)]
-    dbExec tr "UPDATE projects.pr_review_runs SET state = 'queued', request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "monoscope" Reviews.Setup Nothing Nothing, run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET finished_at = finished_at - interval '1 minute' WHERE id = ?" (Only run.id)
+    let savedReview = dbQuery tr "SELECT jsonb_build_array(result, proof_progress, changed_paths, revision, base), request, review_url, finished_at FROM projects.pr_review_runs WHERE id = ?" (Only run.id) :: IO [(Maybe AE.Value, Maybe AE.Value, Maybe Text, UTCTime)]
+    [(reviewed, asked, linkBefore, finished)] <- savedReview
+    linkBefore `shouldSatisfy` isJust
+    Just current <- runQueryEffect tr $ Reviews.getRun run.id
+    mergeSha <- setupMerge tr current
+    runQueryEffect tr $ Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) current
     setupRequests <- fst <$> within (transport True . fakeAgentWith ["--expect-setup-mode"]) (Impact.reviewPullRequest run.id)
     reviewState `shouldReturn` Just Reviews.Completed
-    dbOne tr "SELECT result FROM projects.pr_review_runs WHERE id = ?" (Only run.id) `shouldReturn` reviewed
+    [(resultAfter, requestAfter, linkAfter, timeAfter)] <- savedReview
+    (resultAfter == reviewed, requestAfter == asked, linkAfter == linkBefore, timeAfter == finished) `shouldBe` (True, True, True, True)
     setupRequests `shouldNotSatisfy` posts "/issues/"
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (asked, run.id)
+    setupRequests `shouldNotSatisfy` reaches "/pulls/7/files"
+    dbQuery tr "SELECT receipt->>'revision' FROM projects.pr_review_checks WHERE run_id = ? ORDER BY created_at DESC LIMIT 2" (Only run.id) `shouldReturn` replicate 2 (Only $ Agent.revisionText mergeSha)
+    Just setupReport <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview run.id
+    dbOne tr "SELECT findings IS NULL FROM apis.ai_routine_runs WHERE id = ?" (Only setupReport.id) `shouldReturn` True
+    -- A saved recipe and a passing shell check do not prove this attempt recorded the setup.
+    setupReport.status `shouldBe` Issues.RunFailed
+    let attemptCount = dbOne tr "SELECT count(*)::int FROM projects.pr_review_attempts WHERE run_id = ?" (Only run.id)
+    beforeFork <- attemptCount
+    runQueryEffect tr $ Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) current
+    (_, forkSetup) <- within (pullRequestApi files [] pass (fromRepo "outsider/checkout" revision) . fakeAgentWith ["--expect-setup-mode"]) (tryAny $ Impact.reviewPullRequest run.id)
+    attemptCount `shouldReturn` (beforeFork :: Int)
+    forkSetup `shouldSatisfy` isRight
+    let revalidate flags = do
+          runQueryEffect tr $ Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) current
+          void $ within (transport True . fakeAgentWith ("--expect-setup-mode" : flags)) (Impact.reviewPullRequest run.id)
+          Just outcome <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview run.id
+          pure outcome.status
+    dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = 1 WHERE project_id = ?" (Only reviewPid)
+    revalidate ["--record-cli"] `shouldReturn` Issues.RunNoFindings
+    -- A terminal-only recording cannot revalidate a previously working browser setup on a new worker.
+    dbExec tr "UPDATE projects.pr_review_proof_recipes SET stage = 4, good_setup = setup, good_at = now(), good_worker = 'old-worker' WHERE project_id = ?" (Only reviewPid)
+    revalidate ["--record-cli"] `shouldReturn` Issues.RunFailed
+    revalidate ["--repair-browser"] `shouldReturn` Issues.RunNoFindings
+    -- A second recheck on the same worker and revision needs its own evidence.
+    revalidate ["--record-cli"] `shouldReturn` Issues.RunFailed
+    savedReview `shouldReturn` [(reviewed, asked, linkBefore, finished)]
+    -- The Talstack mirror lost its published review state when setup failed.
+    for_ [([], [True, True, False]), (["--record-call"], [False])] \(extra, expected) -> do
+      runQueryEffect tr $ Reviews.queueSetupRun (Reviews.AfterMerge mergeSha) current
+      attempts <- replicateM (length expected) $ within (transport True . fakeAgentWith ("--expect-setup-mode" : "--fail-after-usage" : extra)) (tryAny $ Impact.reviewPullRequest run.id)
+      map (isLeft . snd) attempts `shouldBe` expected
+      mapM_ (\(received, _) -> received `shouldNotSatisfy` posts "/issues/") attempts
+      reviewState `shouldReturn` Just Reviews.Completed
+      savedReview `shouldReturn` [(reviewed, asked, linkBefore, finished)]
+      fmap (.error) <$> runQueryEffect tr (Reviews.getRun run.id) `shouldReturn` Just (Just "Setup recheck failed. The saved review is unchanged.")
+      Just failed <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview run.id
+      failed.status `shouldBe` Issues.RunFailed
     void $ review $ comparedFiles ["src/app.hs", ".monoscope/PROOF.md"] . fakeAgentWith ["--expect-no-recipe"]
     -- reviewerAsks_reachTheAgent: Blacksmith's "differs" findings test what reviewers asked for, so the agent
     -- sees the conversation and inline review comments, but not our own app's, nor those of commenters
@@ -5478,10 +5868,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
               else dbExec tr "UPDATE projects.project_members SET permission = ? WHERE project_id = ?" (if revoke then ProjectMembers.PView else ProjectMembers.PAdmin, reviewPid)
           revokeDuringLookup = withHTTPResponses \_ endpoint -> Nothing <$ when ("/issues/7/comments?" `T.isInfixOf` toText endpoint) (changeAccess True)
           revisions = dbOne tr "SELECT count(*) FROM projects.memory_revisions WHERE project_id = ?" (Only reviewPid) :: IO Int64
+          attempts = dbOne tr "SELECT count(*) FROM projects.pr_review_attempts WHERE run_id = ?" (Only run.id) :: IO Int64
       priorRevisions <- revisions
+      priorAttempts <- attempts
       (revokedWrites, revoked) <- attempt (observedComment 123 lostBody . revokeDuringLookup . fakeAgent)
       changeAccess False
-      -- The run already called models and left no checkpoint, so it stops instead of retrying into a lost session.
+      -- Losing permission or the mapped service during reconciliation must stop retries even before a model call.
+      attempts `shouldReturn` priorAttempts
       revoked `shouldSatisfy` isRight
       revokedWrites `shouldNotSatisfy` reaches "/issues/comments/99"
       revisions >>= (\stored -> (revokeMapping, stored) `shouldBe` (revokeMapping, priorRevisions))
@@ -5513,7 +5906,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     revokedRequests <- settle $ repositoryReview \_ respond knowledge unlift -> do
       let request = Agent.TelemetryQuery "test-service" "| summarize count()"
       unlift (respond request) >>= (`shouldSatisfy` isRight)
-      runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing)
+      runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing Nothing)
       unlift (respond request) >>= (`shouldSatisfy` isRight)
       dbExec tr "UPDATE projects.code_mappings SET repo = 'unlinked' WHERE project_id = ?" (Only reviewPid)
       unlift (respond request) >>= (`shouldSatisfy` isLeft)
@@ -5522,11 +5915,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     revokedRequests `shouldNotSatisfy` posts "/issues/"
     dbExec tr "UPDATE projects.code_mappings SET repo = 'checkout' WHERE project_id = ?" (Only reviewPid)
     -- whenAsked_supersedesAQueuedAutomaticReview: switching to asks only stops an automatic run that has not started.
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing Nothing)
     quiet <- settle (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "An automatic review ran after the repository switched to asks only")
     quiet `shouldNotSatisfy` reaches "/issues/comments/99"
     reviewState `shouldReturn` Just Reviews.Superseded
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing Nothing Nothing)
     -- A repository-wide mapping used to skip automatic proofs without a telemetry service.
     dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only reviewPid)
     let sourceReview :: ATBackgroundCtx a -> ATBackgroundCtx a
@@ -5540,7 +5933,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       sentTo "/issues/comments/99" proofOnly `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
       sentTo "/issues/comments/99" proofOnly `shouldNotSatisfy` T.isInfixOf "test-service]("
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL WHERE id = ?" (Only run.id)
-    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing)
+    void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing Nothing)
     void $ deliver tr $ payload "synchronize" (T.replicate 40 "b") "2025-01-01T00:01:00Z"
     -- Asks-only mode queues nothing, but the push still supersedes the older head.
     runQueryEffect tr (Reviews.latestRuns reviewPid) >>= \runs -> map (\r -> (r.revision, r.latestRevision)) runs `shouldBe` [(revision, T.replicate 40 "b")]
@@ -5550,7 +5943,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [credential] <- runQueryEffect tr $ GitSync.getGitHubCredentials reviewPid
     runQueryEffect tr $ CodeContext.insertCodeMapping reviewPid credential.id (Git.RepoRef "impact-org" "checkout" "main") (Just "test-service") "" ""
     telemetryDbExec tr "DELETE FROM otel_logs_and_spans WHERE project_id = ?" (Only reviewPid.toText)
-    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing)
+    runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests True mempty Nothing Nothing Nothing)
     metricsRequests <- review $ repositoryReview \_ respond _ unlift -> do
       let request = Agent.TelemetryQuery "test-service" "metrics | metric_name == \"review.temperature\" | summarize avg(value)"
       observed <- unlift $ respond request
@@ -5640,8 +6033,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     forkNote <- newIORef Nothing
     forkReads <- newIORef Nothing
     dbExec tr "INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage) VALUES (?, 'impact-org', 'checkout', 'RECIPE-CANARY make serve', ?, ?, 4) ON CONFLICT (project_id, owner, repo) DO UPDATE SET setup = EXCLUDED.setup, revision = EXCLUDED.revision, stage = 4, failure = NULL" (reviewPid, T.replicate 40 "d", run.id)
-    let side repository sha = AE.object ["sha" AE..= sha, "repo" AE..= AE.object ["full_name" AE..= (repository :: Text)]]
-        forked = withKey "head" (side "outsider/checkout" revision) $ withKey "base" (side "impact-org/checkout" $ T.replicate 40 "d") $ prAt revision
+    let forked = fromRepo "outsider/checkout" revision
     void
       $ retry
       >> within
@@ -5672,7 +6064,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
     -- A telemetry review without a service still reports the gap without recording proofs.
     runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy reviewPid routine.conversationId Issues.Autonomous
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "ada" Reviews.Review Nothing Nothing, run.id)
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "ada" Reviews.Review Nothing Nothing Nothing, run.id)
     unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Telemetry review ran without a mapped service")
     unmapped `shouldSatisfy` T.isInfixOf "Coverage unknown"
     for_ (["policy", "revision", "evidence"] :: [Text]) $ \restriction -> do
@@ -6026,6 +6418,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [a, b] `shouldMatchList` [Right Nothing, Right $ Just (Workspace.Built Workspace.Cold Nothing, Nothing)]
     prepare `shouldReturn` Right (Just (Workspace.Cached, Nothing))
     Workspace.leaseWorkspace (Workspace.Options store.cacheDir host.image bridge script Nothing Nothing) request (pure . isJust) `shouldReturn` True
+    let replay proof =
+          runEff
+            $ Agent.runCodeReviewReal (Just store) (Right $ Just host) Nothing []
+            $ Agent.recheckProof host.shape (UUIDId pinned) (Checkout.Fetch testPid (toText repository) base base "") (UUIDId UUID.nil) (UUIDId UUID.nil) proof
+        saved = Agent.ProofScript "Application starts" "bash app.sh && echo started" Nothing Nothing Nothing Nothing Nothing
+    Right (receipt, fault) <- replay saved
+    (receipt.side, receipt.revision, receipt.status, fault) `shouldBe` (Agent.Head, base, Agent.Passed, Agent.PullRequest)
+    Right (emptyRun, emptyFault) <- replay saved{Agent.command = "echo '0 examples, 0 failures'"}
+    (emptyRun.status, emptyFault) `shouldBe` (Agent.Passed, Agent.AgentError)
+    Right (failed, failedFault) <- replay saved{Agent.command = "echo 'counter changed' && exit 1"}
+    (failed.status, failedFault) `shouldBe` (Agent.Failed, Agent.PullRequest)
+    replay saved{Agent.testPath = Just "test/app.sh", Agent.testBlob = Just (T.replicate 40 "a")} >>= (`shouldSatisfy` isLeft)
 
   -- 2026-11-19: every fix run whose regression could not be admitted ended "Saved progress was lost", discarding its root cause.
   -- 2026-11-27: a verified candidate the peer review blocked could not submit Unfixed either, so it ended without a submission.
@@ -6059,7 +6463,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     baseRevision <- fixRevision base
     let revisionRequest = Fixes.Feedback 7 "monoscope/fix/old" baseRevision "old marker" (Fixes.Reviewer "ada") "Change the call site"
         respond url
-          | "/pulls/7" `T.isSuffixOf` url = Just $ withKey "head" (AE.object ["sha" AE..= base, "ref" AE..= revisionRequest.branch]) $ pullRequestAt base base 1
+          | "/pulls/7" `T.isSuffixOf` url = Just $ withKey "body" (AE.String revisionRequest.marker) $ withKey "head" (AE.object ["sha" AE..= base, "ref" AE..= revisionRequest.branch]) $ pullRequestAt base base 1
           | "/pulls/7/files?" `T.isInfixOf` url = Just $ AE.toJSON $ V.singleton $ Git.PullRequestFile "runtime.sh" "modified" (Just "prior fix")
           | "/issues/7/comments" `T.isSuffixOf` url = Just $ AE.object ["id" AE..= (91 :: Int)]
           | otherwise = Nothing
@@ -6067,6 +6471,17 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Fixes.queueJob testPid (getResponse tr.trSessAndHeader).user.id fid) `shouldReturn` True
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
     [run] <- runQueryEffect tr $ Issues.listRoutineRuns testPid 12
+    unless verified do
+      let previous k reason duplicate age = do
+            let previousId = UUIDId $ UUID.fromWords 96 0x4000 0x80000000 k
+            runQueryEffect tr (Fixes.createRun testPid previousId issue mapping.id baseRevision imageId) `shouldReturn` Just previousId
+            runQueryEffect tr (Fixes.queueJob testPid (getResponse tr.trSessAndHeader).user.id previousId) `shouldReturn` True
+            Just lease <- runQueryEffect tr $ Fixes.claimJob testPid previousId
+            runQueryEffect tr (Fixes.blockJob lease $ Agent.FixBlocker "sensitive-trace-payload" reason duplicate) `shouldReturn` True
+            dbExec tr "UPDATE projects.issue_fix_jobs SET created_at=now()-make_interval(days=>?)-interval '1 minute', finished_at=now()-make_interval(days=>?) WHERE run_id=?" (age :: Int, age, previousId)
+      previous 11 "MinIO unavailable before connecting to Postgres. Never print customer-data." Nothing 1
+      previous 12 "Redis" (Just 7) 2
+      previous 13 "Docker" Nothing 31
     appConfig <- githubApp tr
     let cfg = appConfig{impactReviewUsageDir = Just store.usageDir, impactReviewCacheDir = Just store.cacheDir, impactReviewProvider = "fix-blocked-fixture", openaiModel = "fixture", impactReviewArtifactBucket = Just "fixture-bucket"}
     (requests, _) <- withSdkProvider directory "fix-blocked-fixture" provider \models _ ->
@@ -6078,7 +6493,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
           ( \env -> \case
               Agent.ReadSessionContext (Agent.PeerSubject fixId artifacts) root -> passthrough env $ Agent.ReadSessionContext (Agent.PeerSubject fixId $ localArtifacts artifacts) root
               Agent.ReadSessionContext subject root -> passthrough env $ Agent.ReadSessionContext subject root
-              Agent.FixRepository selected request queryTelemetry knowledge admit calls usage allocations checks phase validate ->
+              Agent.FixRepository selected request queryTelemetry knowledge admit calls usage allocations checks phase validate -> do
+                unless verified $ liftIO do
+                  request.request.prompt `shouldContainAll` ["\"previousAttempts\":[{", "\"signals\":[\"minio\",\"postgres\"]", "\"sameImage\":true"]
+                  request.request.prompt `shouldNotSatisfy` \prompt -> any (`T.isInfixOf` prompt) ["sensitive-trace-payload", "customer-data", "\"signals\":[\"redis\"]", "\"signals\":[\"docker\"]"]
                 passthrough env $ Agent.FixRepository selected (localFix request) queryTelemetry knowledge admit calls usage allocations checks phase validate
               Agent.AdmitRegression selected request knowledge calls usage allocations -> passthrough env $ Agent.AdmitRegression selected request{Agent.fix = localFix request.fix} knowledge calls usage allocations
               Agent.VerifyFixArtifacts artifacts request -> passthrough env $ Agent.VerifyFixArtifacts artifacts $ localArtifacts request
@@ -6216,8 +6634,118 @@ spec = around withTestResources $ describe "Production impact reviews" do
       runQueryEffect tr (Fixes.completedResult testPid fid) >>= (`shouldSatisfy` isJust)
       map (toText . (.key)) <$> runQueryEffect tr (Issues.listRunArtifacts testPid original.id) `shouldReturn` map (toText . (.key)) artifacts
 
-  for_ ["test-service", "srv-captain--test-service"] \service -> it ("autofix_tracksConfirmedPublicationThroughMergeDeploymentAndRecurrence " <> toString @Text service) \tr -> do
-    (mapping, issue, base) <- fixFixture tr "lifecycle"
+  for_ [False, True] \retrying -> it ("autofix_defersOneCorroboratedOpenFixBeforePreparingAnyVM" <> if retrying then "_afterABlockedAttempt" else "") \tr -> do
+    pid <- createTestProject tr "Related fixes"
+    (mapping, prior, base) <- fixFixtureFor tr pid "queue-identity"
+    cfg <- githubApp tr
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        fid = Fixes.runName prior base (UUIDId UUID.nil)
+        edited = T.replicate 40 "e"
+        receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" base "source" "media" True Publication.Open
+        start = addUTCTime (if retrying then 36 * 3600 else 7200) frozenTime
+        draft = AE.object ["number" AE..= (7 :: Int), "title" AE..= ("fix" :: Text), "html_url" AE..= receipt.url, "body" AE..= ("untrusted-body" :: Text), "head" AE..= AE.object ["sha" AE..= edited]]
+        respond url
+          | "/pulls?" `T.isInfixOf` url = Just $ AE.Array $ V.singleton draft
+          | "/compare/" `T.isInfixOf` url = Just $ AE.object ["status" AE..= ("ahead" :: Text)]
+          | "/commits/" `T.isInfixOf` url = Just $ AE.object ["sha" AE..= revision]
+          | otherwise = Nothing
+        candidates = map fst <$> runQueryEffect tr (Fixes.autofixCandidates pid 3)
+    Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user pid "UTC" Issues.issueAutofixTemplate
+    runQueryEffect tr (Fixes.createRun pid fid prior mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob pid user fid) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_jobs SET result=?, investigation='{}', finished_at=app_now() WHERE run_id=?" (Aeson $ AE.object ["head" AE..= base, "rootCause" AE..= ("Retry tokens are lost on queue shutdown" :: Text)], fid)
+    runQueryEffect tr (Fixes.recordPublication pid fid receipt) `shouldReturn` True
+    dbExec tr "UPDATE projects.issue_fix_publications SET changed_head=?, check_after='infinity' WHERE run_id=?" (edited, fid)
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->'contents'->>1=?" (Only fid.toText)
+    related <- seedIssue tr (issueSeed Issues.RuntimeException "retry-without-token"){pid, title = "Lost retry token on worker shutdown", service = Just "test-service", payload = AE.object ["raw" AE..= ("private-event" :: Text)]}
+    priorBase <- fixRevision $ T.replicate 40 "9"
+    let blocked = Fixes.runName related priorBase (UUIDId UUID.nil)
+        newRuns = dbQuery tr "SELECT issue_id FROM projects.issue_fix_runs WHERE project_id=? AND id NOT IN (?,?)" (pid, fid, blocked)
+    when retrying do
+      runQueryEffect tr (Fixes.createRun pid blocked related mapping.id priorBase (UUIDId UUID.nil)) `shouldReturn` Just blocked
+      runQueryEffect tr (Fixes.queueJob pid user blocked) `shouldReturn` True
+      dbExec tr "UPDATE projects.issue_fix_jobs SET blocked=?, created_at=?, finished_at=? WHERE run_id=?" (Aeson $ Agent.FixBlocker "dependency" "missing setup" Nothing, frozenTime, addUTCTime 300 frozenTime, blocked)
+      dbExec tr "DELETE FROM background_jobs_long WHERE payload->'contents'->>1=?" (Only blocked.toText)
+    (record, decisions) <- recorder
+    let sweepDuring onDecision = void $ runTestBgRecordingHTTP start tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (pure . respond) $ deciding (\d -> record (decodeUtf8 $ AE.encode d.state) >> onDecision $> answeringAll 0.99 d) $ Impact.autofixIssues pid
+        sweep = sweepDuring pass
+    -- A second scheduler finishes checking the same issue before the first gets its answer.
+    sweepDuring sweep
+    newRuns `shouldReturn` ([] :: [Only Issues.IssueId])
+    let deferrals = dbQuery tr "SELECT deferred FROM projects.agent_coverage WHERE project_id = ?" (Only pid)
+    deferrals `shouldReturn` [Only (1 :: Int)]
+    setTestTime tr.trTestClock (addUTCTime (8 * nominalDay) start)
+    deferrals `shouldReturn` [Only 0]
+    setTestTime tr.trTestClock start
+    dbOne @_ @Int tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->'contents'->>0=? AND payload->>'tag' IN ('FixIssue','PrepareFixWorkspace')" (Only pid.toText) `shouldReturn` 0
+    sweep
+    [facts, concurrent] <- decisions
+    concurrent `shouldBe` facts
+    facts `shouldSatisfy` T.isInfixOf "Retry tokens are lost"
+    facts `shouldSatisfy` T.isInfixOf "Lost retry token"
+    facts `shouldSatisfy` not . T.isInfixOf "private-event"
+    facts `shouldSatisfy` not . T.isInfixOf "untrusted-body"
+    candidates `shouldReturn` []
+    setTestTime tr.trTestClock (addUTCTime nominalDay start)
+    candidates `shouldReturn` [related]
+    setTestTime tr.trTestClock start
+    dbExec tr "UPDATE projects.issue_fix_publications SET changed_head=NULL WHERE run_id=?" (Only fid)
+    candidates `shouldReturn` [related]
+    dbExec tr "UPDATE projects.issue_fix_publications SET changed_head=? WHERE run_id=?" (edited, fid)
+    candidates `shouldReturn` []
+    dbExec tr "UPDATE projects.issue_fix_publications SET outcome=? WHERE run_id=?" (Aeson Fixes.ClosedPR, fid)
+    candidates `shouldReturn` [related]
+    dbExec tr "UPDATE projects.issue_fix_publications SET outcome=? WHERE run_id=?" (Aeson Fixes.DraftPR, fid)
+    runQueryEffect tr $ Issues.logIssueActivity pid related Issues.IEUnmerged (Just user) Nothing
+    other <- seedIssue tr (issueSeed Issues.RuntimeException "staging"){pid, service = Just "test-service", environment = Just "staging"}
+    changed <- seedIssue tr (issueSeed Issues.RuntimeException "edited"){pid, title = "Lost retry token", service = Just "test-service"}
+    sweepDuring $ dbExec tr "UPDATE apis.issues SET title='Payment API declined' WHERE id=?" (Only changed)
+    newRuns >>= (`shouldMatchList` [Only related, Only other, Only changed])
+    length <$> decisions `shouldReturn` 3
+
+  it "autofix_checksOpenDraftsInBulkWithoutStarvingMissingOrMergedPRs" \tr -> do
+    pid <- createTestProject tr "Generated PRs"
+    (mapping, issue, base) <- fixFixtureFor tr pid "outcomes"
+    cfg <- githubApp tr
+    let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
+        edited = T.replicate 40 "c"
+        open n = AE.object ["number" AE..= n, "title" AE..= ("fix" :: Text), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/" <> show @Text n), "draft" AE..= even n, "head" AE..= AE.object ["sha" AE..= if n == 13 then edited else revision]]
+        closed = withKey "state" "closed" $ withKey "merged" (AE.Bool False) $ pullRequestAt revision revision 1
+        respond url
+          | "/pulls?state=open" `T.isInfixOf` url = Just $ AE.toJSON $ map open [2 .. 13 :: Int]
+          | "/pulls/1" `T.isSuffixOf` url = Just closed
+          | otherwise = Nothing
+    Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user pid "UTC" Issues.issueAutofixTemplate
+    for_ [1 .. 14] \k -> do
+      let fid = UUIDId $ UUID.fromWords 96 0x4000 0x80000000 k
+          receipt = Publication.Receipt (min 13 $ fromIntegral k) "https://github.com/impact-org/checkout/pull/1" base "source" "media" True Publication.Open
+      runQueryEffect tr (Fixes.createRun pid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+      runQueryEffect tr (Fixes.queueJob pid user fid) `shouldReturn` True
+      dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, investigation = '{}', finished_at = now() WHERE run_id = ?" (Aeson $ AE.object ["head" AE..= base], fid)
+      runQueryEffect tr (Fixes.recordPublication pid fid receipt) `shouldReturn` True
+    (record, requests) <- recorder
+    void $ runTestBgRecordingHTTP (addUTCTime 3600 frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (\url -> record url $> respond url) $ Impact.autofixIssues pid
+    dbQuery
+      tr
+      [sql|SELECT count(*) FILTER (WHERE p.checked_at IS NOT NULL AND NOT p.check_failed)::int,
+      count(*) FILTER (WHERE p.outcome->>'tag' = 'ClosedPR')::int, count(*) FILTER (WHERE p.outcome->>'tag' = 'ReadyPR')::int, count(p.changed_head)::int
+      FROM projects.issue_fix_publications p JOIN projects.issue_fix_runs f ON f.id=p.run_id WHERE f.project_id=?|]
+      (Only pid)
+      `shouldReturn` [(14 :: Int, 1 :: Int, 7 :: Int, 2 :: Int)]
+    length . filter (T.isInfixOf "/pulls") <$> requests `shouldReturn` 2
+    let counts = dbQuery tr "SELECT total, checked, inaccessible, revised, archived, unmapped, prior_outcome FROM projects.generated_pr_outcomes WHERE project_id = ?" (Only pid)
+    counts `shouldReturn` [(13 :: Int, 13 :: Int, 0 :: Int, 1 :: Int, 0 :: Int, 0 :: Int, 0 :: Int)]
+    dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
+    counts `shouldReturn` [(13, 0, 13, 0, 13, 0, 13)]
+    runQueryEffect tr $ CodeContext.deleteCodeMapping pid mapping.id
+    counts `shouldReturn` [(13, 0, 13, 0, 13, 0, 13)]
+    dbExec tr "UPDATE apis.issues SET archived_at = NULL WHERE id = ?" (Only issue)
+    counts `shouldReturn` [(13, 0, 13, 0, 0, 13, 13)]
+
+  for_ ([("test-service", "server"), ("srv-captain--test-service", "server"), ("srv-captain--test-service", "consumer"), ("srv-captain--test-service", "client")] :: [(Text, Text)]) \(service, operation) -> it ("autofix_tracksConfirmedPublicationThroughMergeDeploymentAndRecurrence " <> toString (service <> " " <> operation)) \tr -> do
+    let background = operation /= "server"
+    pid <- createTestProject tr "Published fix"
+    (mapping, issue, base) <- fixFixtureFor tr pid "lifecycle"
     dbExec tr "UPDATE projects.code_mappings SET service=? WHERE id=?" (service, mapping.id)
     dbExec tr "UPDATE apis.issues SET service=? WHERE id=?" (service, issue)
     cfg <- githubApp tr
@@ -6227,17 +6755,19 @@ spec = around withTestResources $ describe "Production impact reviews" do
     subsequent <- fixRevision $ T.replicate 40 "7"
     let user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
         fid = Fixes.runName issue base (UUIDId UUID.nil)
-        published = runQueryEffect tr $ Fixes.publications testPid user [fid]
+        published = runQueryEffect tr $ Fixes.publications pid user [fid]
         status = map (.outcome) <$> published
-        candidates = runQueryEffect tr $ Fixes.autofixCandidates testPid 3
-        accepted = runQueryEffect tr $ Fixes.acceptedRevisions testPid mapping.id
+        firstQuiet = map (.firstQuiet) <$> published
+        quietWindow = [Just $ Fixes.QuietWindow (at 5) release 100]
+        candidates = runQueryEffect tr $ Fixes.autofixCandidates pid 3
+        accepted = runQueryEffect tr $ Fixes.acceptedRevisions pid mapping.id
         receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" headRevision "source" "media" True Publication.Open
-        record r = runQueryEffect tr $ Fixes.recordPublication testPid fid r
+        record r = runQueryEffect tr $ Fixes.recordPublication pid fid r
         at n = addUTCTime (n * 3600) frozenTime
         revision' = Fixes.revisionText release
         sha = Fixes.revisionText merge
         ready = pullRequestAt revision (Fixes.revisionText headRevision) 1
-        edited = T.replicate 40 "c"
+        edited = if service == "test-service" then revision' else T.replicate 40 "c"
         merged = withKey "state" "closed" $ withKey "merged" (AE.Bool True) $ withKey "merged_at" (AE.toJSON $ at 1) $ withKey "merge_commit_sha" (AE.String sha) $ pullRequestAt revision edited 1
         refresh hour pr env =
           void
@@ -6248,50 +6778,70 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   pure
                     $ if
                       | "/pulls/7" `T.isSuffixOf` url -> Just pr
+                      | "/pulls?" `T.isInfixOf` url -> Just $ AE.Array mempty
+                      | "/commits/" `T.isInfixOf` url -> Just $ AE.object ["sha" AE..= subsequent]
                       | ("/deployments?per_page=5&sha=" <> sha) `T.isSuffixOf` url -> Just $ AE.Array mempty
+                      | (sha <> "..." <> Fixes.revisionText headRevision) `T.isInfixOf` url -> Just $ squashComparison sha (Fixes.revisionText headRevision) (T.replicate 40 "0")
+                      | (sha <> "..." <> edited) `T.isInfixOf` url -> Just $ squashComparison sha edited (T.replicate 40 "9")
                       | any (\v -> ("/compare/" <> sha <> "..." <> v <> "?per_page=1") `T.isSuffixOf` url) [revision', Fixes.revisionText subsequent] -> Just $ AE.object ["status" AE..= ("ahead" :: Text)]
                       | ("/compare/" <> sha <> "..." <> revision <> "?per_page=1") `T.isSuffixOf` url -> Just $ AE.object ["status" AE..= ("behind" :: Text)]
                       | "/deployments?per_page=5" `T.isSuffixOf` url -> Just $ AE.Array $ V.singleton $ AE.object ["id" AE..= (9 :: Int), "sha" AE..= revision', "ref" AE..= ("main" :: Text), "environment" AE..= (env :: Text), "created_at" AE..= at 1]
                       | "/deployments/9/statuses?per_page=10" `T.isSuffixOf` url -> Just $ AE.Array $ V.singleton $ AE.object ["state" AE..= ("success" :: Text), "created_at" AE..= at 2]
                       | otherwise -> Nothing
               )
-            $ Impact.autofixIssues testPid
+            $ Impact.autofixIssues pid
+        reset = dbExec tr "UPDATE projects.issue_fix_publications SET check_after=recorded_at, checked_at=NULL, sampled_at=NULL, first_deployed_at=NULL, outcome=NULL WHERE run_id=?" (Only fid)
         deployed recovery = status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed release (at 2) recovery]
         traffic hour version environment signal count = do
-          let row ident tid name kind fingerprint ver =
+          let stamp kind = if hour == 9 && kind == "log" then addUTCTime 949 (at hour) else at hour
+              row ident tid name kind fingerprint ver =
                 telemetryDbExec
                   tr
                   [sql| INSERT INTO otel_logs_and_spans
                   (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, hashes, summary,
-                   attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version)
+                   attributes___http___request___method, attributes___http___route, resource___deployment___environment___name, resource___service___version, attributes,
+                   status_code, attributes___http___response___status_code, attributes___server___address)
                   SELECT concat(?,lpad(cast(i AS text),29,'0')) AS id, ?, ? AS ts, ? AS started, ? AS stamp, ?, ?, concat(?,lpad(cast(i AS text),29,'0')),
-                    ARRAY[?] AS hashes, ARRAY['request'] AS summary, 'GET', ? AS route, ? AS env, ? AS version FROM generate_series(1,?) AS series(i) |]
+                    ARRAY[?] AS hashes, ARRAY['request'] AS summary, 'GET', ? AS route, ? AS env, ? AS version,
+                    ? AS attrs, ? AS status_code, CASE WHEN ? AND i=2 THEN 302 ELSE ? END AS code, ? AS address FROM generate_series(1,?) AS series(i) |]
                   ( prefix ident
-                  , testPid
-                  , at hour
-                  , at hour
-                  , at hour
+                  , pid
+                  , stamp kind
+                  , stamp kind
+                  , stamp kind
                   , kind :: Text
                   , name :: Text
                   , prefix tid
                   , fingerprint :: Text
-                  , guarded (const $ kind == "server") "/items/:id" :: Maybe Text
-                  , environment :: Text
+                  , guarded (const $ kind `elem` ["client", "server"] && ident /= "m") "/items/:id" :: Maybe Text
+                  , if background && (hour == 0 || ident == "e") && kind == operation then Nothing else Just (environment :: Text)
                   , ver :: Maybe Text
+                  , case kind of
+                      "consumer" -> if ident `elem` ["c", "g"] then "{\"job\":{\"type\":\"Other\"}}" else "{\"job\":{\"type\":\"Deliver\"}}"
+                      _ -> "{}" :: Text
+                  , if hour == 0 then "ERROR" else "OK" :: Text
+                  , ident == "h"
+                  , if hour == 0 || ident == "h" then 503 else if hour == 9 && kind == operation then 403 else 204 :: Int
+                  , if ident `elem` ["c", "g"] then "other.internal" else "objects.internal" :: Text
                   , count :: Int
                   )
               prefix layer = layer <> show @Text (floor hour :: Int)
-          if service == "test-service"
-            then row "a" "a" service "server" signal (Just version)
-            else do
-              row "a" "a" service "log" signal Nothing
-              row "b" "a" "test-service" "server" "other" (Just version)
-              row "c" "c" "test-service" "server" "other" (Just revision')
-              when (hour == 3) $ row "d" "a" "test-service" "server" "other" (Just sha)
-    Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user testPid "UTC" Issues.issueAutofixTemplate
+          if
+            | signal == "failed" -> row "h" "h" "test-service" operation "other" (Just version)
+            | signal == "missing" -> row "m" "a" "test-service" operation "other" (Just version)
+            | signal == "ambiguous" -> row "g" "a" "test-service" operation "other" (Just version)
+            | signal == "unrelated" -> row "f" "f" service "log" signal (Just version)
+            | service == "test-service" -> row "a" "a" service "server" signal (Just version)
+            | otherwise -> do
+                unless (background && signal == "other") $ row "a" "a" service "log" signal Nothing
+                row "b" "a" "test-service" operation "other" (Just version)
+                row "c" "c" "test-service" operation "other" (Just revision')
+                when (hour == 3) $ row "d" "a" "test-service" operation "other" (Just sha)
+                when background $ row "e" "e" "test-service" operation "other" (Just version)
+    Right _ <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate user pid "UTC" Issues.issueAutofixTemplate
     dbExec tr "UPDATE apis.issues SET environment = 'production' WHERE id = ?" (Only issue)
-    runQueryEffect tr (Fixes.createRun testPid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
-    runQueryEffect tr (Fixes.queueJob testPid user fid) `shouldReturn` True
+    runQueryEffect tr (Fixes.createRun pid fid issue mapping.id base (UUIDId UUID.nil)) `shouldReturn` Just fid
+    runQueryEffect tr (Fixes.queueJob pid user fid) `shouldReturn` True
     dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, investigation = '{}', created_at = ?, finished_at = ? WHERE run_id = ?" (Aeson $ AE.object ["head" AE..= headRevision], frozenTime, frozenTime, fid)
     record (receipt & field' @"head" .~ base) `shouldReturn` False
     record receipt `shouldReturn` True
@@ -6301,7 +6851,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     status `shouldReturn` [Just Fixes.ReadyPR]
     traffic 0 revision "production" "err:lifecycle" 1
     traffic 1 sha "staging" "err:lifecycle" 1
-    traffic 2 revision "production" "err:lifecycle" 1
+    traffic 2 (if service == "test-service" then Fixes.revisionText headRevision else revision) "production" "err:lifecycle" 1
     accepted `shouldReturn` []
     refresh 2 (withKey "head" (AE.object ["sha" AE..= headRevision]) merged) "staging"
     status `shouldReturn` [Just $ Fixes.MergedPR merge Fixes.AwaitingDeployment]
@@ -6314,27 +6864,109 @@ spec = around withTestResources $ describe "Production impact reviews" do
     traffic 4 revision' "production" "other" 1
     refresh 4 merged "production"
     deployed $ Fixes.Watching 1
+    firstQuiet `shouldReturn` [Nothing]
     traffic 5 revision' "production" "other" 99
     refresh 5 merged "production"
     deployed $ Fixes.Quiet 100
-    refresh 6 AE.Null "production"
+    firstQuiet `shouldReturn` quietWindow
+    when (service == "test-service") do
+      [tracked] <- runTestBg (at 6) tr $ Fixes.duePublications pid
+      let burst hour lo hi marker =
+            telemetryDbExec
+              tr
+              [sql| INSERT INTO otel_logs_and_spans
+              (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, hashes, summary,
+               resource___deployment___environment___name, resource___service___version)
+              SELECT lpad(cast(i AS text),32,'0') AS id, ? AS project, ? AS ts, ? AS started, ? AS stamp, 'log', ? AS service, lpad(cast(i AS text),32,'0') AS tid,
+                ARRAY[?] AS hashes, ARRAY['release'] AS summary, 'production', lpad(cast(i AS text),40,'0') AS version FROM generate_series(?,?) AS series(i) |]
+              (pid, at hour, at hour, at hour, service, marker :: Text, lo :: Int, hi :: Int)
+          sample included = snd <$> runTestBg (at 6) tr (Fixes.productionSample pid tracked (at 2) (const $ pure $ Right included))
+      burst 5.5 10 16 "other"
+      sample True `shouldReturn` Fixes.Quiet 100
+      burst 4.5 17 17 "err:lifecycle"
+      sample True `shouldReturn` Fixes.Recurred 1
+      burst 5.75 18 24 "err:lifecycle"
+      sample False `shouldReturn` Fixes.SampleUnavailable
+    when (operation == "consumer") do
+      -- #1136 lost the original incident but still had a later occurrence in telemetry.
+      let afterUpdate hour = do
+            dbExec tr "UPDATE apis.issues SET created_at=?, updated_at=? WHERE id=?" (at (-720), at hour, issue)
+            [tracked] <- runTestBg (at 6) tr $ Fixes.duePublications pid
+            snd <$> runTestBg (at 6) tr (Fixes.productionSample pid tracked (at 2) (const $ pure $ Right True))
+      afterUpdate 2 `shouldReturn` Fixes.Insufficient Fixes.NoProductionActivity
+      afterUpdate 1 `shouldReturn` Fixes.Insufficient Fixes.NoProductionActivity
+      afterUpdate 0 `shouldReturn` Fixes.Quiet 100
+    unless (service == "test-service") do
+      refresh 6 merged "production"
+      deployed $ Fixes.Quiet 100
+      firstQuiet `shouldReturn` quietWindow
+    refresh 7 AE.Null "production"
     map (.checkFailed) <$> published `shouldReturn` [True]
     deployed $ Fixes.Quiet 100
+    when (service == "test-service") do
+      -- A later deployment cannot reset the original seven-day observation window.
+      traffic 170.5 (Fixes.revisionText subsequent) "production" "other" 1
+      refresh 171 merged "production"
+      map (.firstDeployedAt) <$> published `shouldReturn` [Just $ at 2]
+      status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed subsequent (at 170.5) $ Fixes.Watching 1]
+      firstQuiet `shouldReturn` quietWindow
+      null <$> runTestBg (at 173) tr (Fixes.duePublications pid) `shouldReturn` True
     -- First observation of a backfilled merge must not count stale traffic.
-    dbExec tr "UPDATE projects.issue_fix_publications SET sampled_at=NULL, outcome=NULL WHERE run_id=?" (Only fid)
+    reset
+    when (service == "test-service") do
+      refresh 13 merged "staging"
+      status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.AwaitingSignal Fixes.NoProductionActivity]
+      traffic 14 "2026.12" "production" "other" 1
+      refresh 14 merged "staging"
+      status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.AwaitingSignal Fixes.NoGitRevision]
+      reset
     traffic 8 revision' "production" "other" 1
     refresh 8 merged "production"
     deployed $ Fixes.Watching 1
+    traffic 9 (Fixes.revisionText subsequent) "production" "unrelated" 1
+    refresh 9 merged "production"
+    deployed $ Fixes.Watching 1
+    when background do
+      [tracked] <- runTestBg (at 10) tr $ Fixes.duePublications pid
+      let sample = snd <$> runTestBg (at 10) tr (Fixes.productionSample pid tracked (at 2) (const $ pure $ Right True))
+      when (operation == "client") do
+        traffic 9 revision' "production" "failed" 2
+        sample `shouldReturn` Fixes.UnconfirmedResponses 3 2
+        traffic 0 revision "production" "missing" 1
+        sample `shouldReturn` Fixes.NoSample
+      traffic 0 revision "production" "ambiguous" 1
+      sample `shouldReturn` Fixes.NoSample
     candidates `shouldReturn` []
     let duplicate = Fixes.runName issue merge (UUIDId UUID.nil)
-    runQueryEffect tr (Fixes.createRun testPid duplicate issue mapping.id merge (UUIDId UUID.nil)) `shouldReturn` Just duplicate
-    runQueryEffect tr (Fixes.queueJob testPid user duplicate) `shouldReturn` True
+    runQueryEffect tr (Fixes.createRun pid duplicate issue mapping.id merge (UUIDId UUID.nil)) `shouldReturn` Just duplicate
+    runQueryEffect tr (Fixes.queueJob pid user duplicate) `shouldReturn` True
     dbExec tr "UPDATE projects.issue_fix_jobs SET blocked = ?, created_at = ?, finished_at = ? WHERE run_id = ?" (Aeson $ Agent.FixBlocker "same root cause" "already fixed" (Just 7), at 5, at 6, duplicate)
     traffic 9 (Fixes.revisionText subsequent) "production" "err:lifecycle" 1
     refresh 10 AE.Null "production"
+    let full = service == "test-service"
+    when full $ for_ ["first", "second", "third"] \target ->
+      void $ seedIssue tr (issueSeed Issues.RuntimeException target){pid, service = Just service, at = at 10}
     refresh 12 merged "production"
     status `shouldReturn` [Just $ Fixes.MergedPR merge $ Fixes.Deployed subsequent (at 9) $ Fixes.Recurred 1]
-    candidates `shouldReturn` [(issue, mapping.id)]
+    firstQuiet `shouldReturn` quietWindow
+    -- A 949-second upload ended outside the original ten-minute trace window (#1277).
+    Just failure <- runQueryEffect tr $ Issues.selectIssueById pid issue
+    let sample = runQueryEffect tr $ Fixes.failureTrace failure
+    AE.Object opening : rest <- sample
+    KM.lookup "httpStatus" opening `shouldBe` Just (AE.Number 403)
+    KM.lookup "kind" opening `shouldBe` Just (AE.String operation)
+    when (service /= "test-service") do
+      [AE.Object signal] <- pure rest
+      KM.lookup "startMs" signal `shouldBe` Just (AE.Number 949000)
+      KM.lookup "failureSignal" signal `shouldBe` Just (AE.Bool True)
+      KM.lookup "recurrence" signal `shouldBe` Just (AE.Bool True)
+    let reopened = dbQuery tr "SELECT f.setup->>'base' FROM projects.issue_fix_runs f JOIN projects.issue_fix_jobs j ON j.run_id=f.id WHERE f.issue_id=? AND j.finished_at IS NULL" (Only issue)
+    reopened `shouldReturn` [Only (Fixes.revisionText subsequent) | not full]
+    candidates `shouldReturn` [(issue, mapping.id) | full]
+    refresh 13 merged "production"
+    reopened `shouldReturn` [Only $ Fixes.revisionText subsequent]
+    dbExec tr "UPDATE projects.issue_fix_publications SET outcome=? WHERE run_id=?" (Aeson $ Fixes.MergedPR merge $ Fixes.Deployed release (at 9) $ Fixes.Recurred 1, fid)
+    sample `shouldReturn` []
     dbExec tr "UPDATE apis.issues SET archived_at = now() WHERE id = ?" (Only issue)
     null <$> published `shouldReturn` True
     candidates `shouldReturn` []
@@ -6366,6 +6998,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let observe publication = snd <$> runTestBg (at 2) tr (Fixes.productionSample testPid publication (at 0) $ pure . Right . (== release))
         sample = observe tracked
         deployed = Just $ Fixes.revisionText release
+    traffic 0.04 deployed "staging" "/items/:id" 500000000 1
+    noProduction <- sample
+    traffic 0.06 Nothing "production" "/other" 500000000 1
+    noRevision <- sample
+    (noProduction, noRevision) `shouldBe` (Fixes.Insufficient Fixes.NoProductionActivity, Fixes.Insufficient Fixes.NoGitRevision)
     traffic (-1.9) (Just revision) "production" "/items/:id" 800000000 50
     traffic (-0.5) (Just revision) "production" "/items/:id" 800000000 50
     traffic 0.1 deployed "production" "/items/:id" 300000000 50
@@ -6377,10 +7014,31 @@ spec = around withTestResources $ describe "Production impact reviews" do
     sample `shouldReturn` Fixes.NoSample
     traffic 1.5 deployed "production" "/items/:id" 300000000 50
     observe tracked{Fixes.environment = Just "staging"} `shouldReturn` Fixes.NoSample
-    let measured = Fixes.Measured (Fixes.MetricWindow 100 800 1) (Fixes.MetricWindow 100 300 1)
+    let comparison spans prior current = Fixes.Measured (Fixes.MetricWindow 100 prior spans (Just 100)) (Fixes.MetricWindow 100 current spans (Just 0))
+        measured = comparison 1 800 300
         outcome = Fixes.MergedPR release $ Fixes.Deployed release (at 0) measured
     sample `shouldReturn` measured
-    runTestBg (at 2) tr $ Fixes.observePublication testPid tracked (Just (release, outcome))
+    op <- dbOne tr "SELECT md5('upstream')" ()
+    let compareCalls kind = observe tracked{Fixes.performance = Just $ Aeson $ AE.toJSON $ Issues.PerformanceData kind Nothing Nothing op Nothing 4 120 "retry" (at (-1)) Nothing}
+        -- Same span counts and time. The failed retries become redirects and the sibling calls move to distinct parents.
+        calls hour ver response =
+          telemetryDbExec
+            tr
+            [sql| INSERT INTO otel_logs_and_spans
+            (id, project_id, timestamp, start_time, date, kind, name, resource___service___name, context___trace_id, parent_id, summary, duration,
+             attributes___http___request___resend_count, attributes___http___response___status_code, resource___deployment___environment___name, resource___service___version)
+            SELECT concat('call',?,i,'-',j) AS id, ?, ? AS ts, ? AS started, ? AS stamp, CASE WHEN j=1 THEN 'client' ELSE 'internal' END,
+                   'upstream', 'test-service', concat('call',?,i) AS tid, CASE WHEN ? THEN concat('p',j) ELSE 'p' END AS parent,
+                   ARRAY['call'], 120000000, 3, ? AS status_code, 'production', ? AS version
+            FROM generate_series(1,50) AS traces(i) CROSS JOIN generate_series(1,6) AS calls(j)|]
+            (show @Text hour, testPid, at hour, at hour, at hour, show @Text hour, hour > 0, response :: Int, ver :: Text)
+    for_ [-1.9, -0.5] \h -> calls h revision 503
+    for_ [0.1, 1.5] \h -> calls h (Fixes.revisionText release) 302
+    compareCalls Issues.PKExcessiveRetries `shouldReturn` comparison 1 120 120
+    compareCalls Issues.PKRepeatedWork `shouldReturn` comparison 5 600 600
+    let rotated = tracked & field' @"firstDeployedAt" .~ Just (at 0)
+    (snd <$> runTestBg (at 2) tr (Fixes.productionSample testPid rotated (at 1.5) $ pure . Right . (== release))) `shouldReturn` measured
+    runTestBg (at 2) tr (Fixes.observePublication testPid tracked (Just (release, outcome))) `shouldReturn` Nothing
     map (.outcome) <$> runQueryEffect tr (Fixes.publications testPid user [fid]) `shouldReturn` [Just outcome]
     null <$> runTestBg (at 4) tr (Fixes.duePublications testPid) `shouldReturn` True
 
@@ -6562,6 +7220,40 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE apis.issues SET environment = NULL WHERE id = ?" (Only related)
     runQueryEffect tr $ Issues.logIssueActivity testPid related Issues.IEUnmerged (Just user) Nothing
     candidates >>= (`shouldMatchList` [independent, related, separate])
+
+  it "autofix_propagatedFailuresShareAnAttemptWithoutHidingSiblingFailures" \tr -> do
+    pid <- createTestProject tr "Propagated errors"
+    (_, issue, _) <- fixFixtureFor tr pid "write"
+    let seed h = seedIssue tr (issueSeed Issues.LogPattern h){pid, service = Just "test-service"}
+        candidates = map fst <$> runQueryEffect tr (Fixes.autofixCandidates pid 6)
+    void $ seed "request"
+    handler <- seed "handler"
+    separate <- seed "unrelated"
+    split <- seed "split"
+    branch <- seed "branch"
+    dbExec tr "UPDATE apis.issues SET severity = 'critical' WHERE id = ?" (Only issue)
+    let spanRow sid parent kind signal =
+          telemetryDbExec
+            tr
+            [sql| INSERT INTO otel_logs_and_spans
+              (id, project_id, timestamp, start_time, date, kind, resource___service___name, context___trace_id, context___span_id, parent_id, hashes, summary, status_code)
+              SELECT concat(?,cast(i AS text)), ?, ? AS ts, ? AS started, ? AS stamp, ? AS kind, 'test-service',
+                lpad(cast(i AS text),32,'0'), ? AS sid, ? AS parent, ARRAY[?], ARRAY['error'], ? AS status_code
+              FROM generate_series(1,3) AS series(i) |]
+            (sid, pid, frozenTime, frozenTime, frozenTime, kind :: Text, sid :: Text, parent :: Text, signal :: Text, if sid == "healthy" then "UNSET" else "ERROR" :: Text)
+    spanRow "top" "" "server" "pat:request"
+    spanRow "inner" "top" "server" "other"
+    spanRow "handler" "inner" "internal" "pat:handler"
+    spanRow "db" "handler" "client" "err:write"
+    spanRow "healthy" "top" "internal" "other"
+    spanRow "separate" "healthy" "client" "pat:unrelated"
+    spanRow "split" "" "internal" "pat:split"
+    spanRow "branch" "split" "client" "pat:branch"
+    spanRow "0000000000000000" "split" "client" "other"
+    setTestTime tr.trTestClock $ addUTCTime 7200 frozenTime
+    candidates >>= (`shouldMatchList` [issue, separate, split, branch])
+    runQueryEffect tr $ Issues.logIssueActivity pid handler Issues.IEUnmerged (Just (getResponse tr.trSessAndHeader :: Projects.Session).user.id) Nothing
+    candidates >>= (`shouldMatchList` [issue, handler, separate, split, branch])
 
   it "autofix_ranksSeverityThenReachThenRecentFrequencyBeforeRecency" \tr -> do
     (_, newest, _) <- fixFixture tr "recent"

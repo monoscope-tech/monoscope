@@ -15,18 +15,45 @@ emit() { printf '\n::monoscope-%s::%s\n' "$1" "$2"; base64 < "$3" | tr -d '\n'; 
 cat > /tmp/monoscope-proof-lib.sh <<'SH'
 proof-user() {
   [[ ${1:-} =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || return 2
+  if (( $# > 1 )); then
+    [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,5}$ ]] || return 2
+    python3 -IS - "$@" <<'PY'
+import json, sys, uuid
+role, index = sys.argv[1:]
+email = f'{role}+{index}@example.invalid'
+print(json.dumps(dict(id=str(uuid.uuid5(uuid.NAMESPACE_URL, 'mailto:' + email)), name=f'Test {role} {index}', username=f'{role}_{index}', role=role, email=email)))
+PY
+    return
+  fi
   printf '{"name":"Test %s","role":"%s","email":"%s@example.invalid"}\n' "$1" "$1" "$1"
 }
 proof-start() {
+  local job=
+  if [ "${1:-}" = --job ]; then job=1; shift; fi
   [[ ${1:-} =~ ^[a-z][a-z0-9_-]{0,30}$ && $# -ge 2 ]] || return 2
   local name=$1
   shift
   mkdir -p /tmp/proof
-  "$@" </dev/null >"/tmp/proof/$name.log" 2>&1 &
+  if [ -n "$job" ]; then
+    local status=/tmp/proof/$name.exit
+    mkdir "$status.running" || return 2
+    rm -f "$status"
+    ( rc=0; "$@" || rc=$?; echo "$rc" > "$status"; rmdir "$status.running" ) </dev/null >"/tmp/proof/$name.log" 2>&1 &
+  else
+    "$@" </dev/null >"/tmp/proof/$name.log" 2>&1 &
+  fi
   printf '%s\n' "$!" >"/tmp/proof/$name.pid"
 }
 proof-await() {
   (( $# > 0 )) || return 2
+  if [ "$1" = --job ]; then
+    [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || return 2
+    local status=/tmp/proof/$2.exit rc
+    [[ -d "$status.running" || -f "$status" ]] || return 2
+    proof-await test ! -d "$status.running" || return 1
+    read -r rc < "$status" && [[ $rc =~ ^[0-9]{1,3}$ && $rc -le 255 ]] || return 1
+    return "$rc"
+  fi
   python3 - "$@" <<'PY'
 import subprocess, sys, time
 deadline = time.monotonic() + 60
@@ -39,38 +66,20 @@ except subprocess.TimeoutExpired:
     sys.exit('FAIL condition did not pass within 60 seconds')
 PY
 }
-proof-bench() {
-  (( $# > 0 )) || return 2
-  python3 - "$@" <<'PY'
-import signal, subprocess, sys, time
-# Waiting with a subprocess timeout polls on POSIX and rounds short measurements up.
-def expired(*_):
-    sys.exit('FAIL benchmark iteration exceeded 30 seconds')
-signal.signal(signal.SIGALRM, expired)
-samples = []
-for i in range(17):
-    signal.alarm(30)
-    start = time.perf_counter_ns()
-    run = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elapsed = time.perf_counter_ns() - start
-    signal.alarm(0)
-    if run.returncode:
-        sys.exit(f'FAIL benchmark iteration {i+1} exited {run.returncode}')
-    if i >= 2:
-        samples.append(elapsed / 1e6)
-# Two-sided sign interval, coverage 1 - 2*P(Binomial(15, 0.5) <= 3).
-x = sorted(samples)
-print('Samples (ms)', ' '.join(f'{v:.2f}' for v in samples))
-print(f'Median {x[7]:.2f} ms, 96.48% interval [{x[3]:.2f}, {x[11]:.2f}] ms')
-PY
-}
 SH
 command -v asciinema >/dev/null || exit 127
 # In-process test harnesses such as tmp-postgres launch initdb and postgres from PATH.
 if command -v proof-service >/dev/null && git -c safe.directory='*' grep -qiE '^[[:space:]]*create[[:space:]]+extension[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?"?timescaledb(_toolkit)?([^a-z_]|$)' -- '*.sql'; then
   if bin=$(proof-service bin postgres@16+timescaledb); then export PATH="$bin:$PATH"; fi
 fi
+# Node searches up from the fixture. Only the disposable verifier owns /tmp.
+link_modules() {
+  if [ "$0" = /run/monoscope-regression.sh ] && [ -d node_modules ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    mkdir -p "${1%/*}" && ln -s "$PWD/node_modules" "$1"
+  fi
+}
 if [ -n "${2:-}" ]; then
+  link_modules /tmp/node_modules
   printf %s "$2" | base64 -d > /tmp/monoscope-setup.sh
   source_state() { git -c safe.directory='*' rev-parse HEAD 2>&1; git -c safe.directory='*' status --porcelain --untracked-files=no 2>&1; }
   before=$(source_state)
@@ -127,10 +136,9 @@ SH
     exit 1
   fi
 fi
-# Node resolves imports from the fixture's directory, outside the checkout.
-if [ -d node_modules ] && [ ! -e /tmp/proof/node_modules ] && [ ! -L /tmp/proof/node_modules ]; then
-  mkdir -p /tmp/proof && ln -s "$PWD/node_modules" /tmp/proof/node_modules
-fi
+# Setup can install dependencies or supply a closer package's own link.
+link_modules /tmp/node_modules
+link_modules /tmp/proof/node_modules
 printf %s "$1" | base64 -d > /tmp/monoscope-proof.sh
 # `run 'curl -si …'` shows a step like a reviewer's terminal screenshot: the command, its output, its exit status.
 cat >> /tmp/monoscope-proof-lib.sh <<'SH'

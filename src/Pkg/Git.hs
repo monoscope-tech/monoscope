@@ -77,10 +77,12 @@ module Pkg.Git (
   getRepositoryAccess,
   getPublicationPullRequest,
   listOpenPullRequests,
+  openPullRequestsPage,
   getPullRequest,
   getPullRequestFiles,
   filesBetween,
   descends,
+  deploymentAnchor,
   BranchComparison,
   advanced,
   listPullRequestComments,
@@ -120,6 +122,7 @@ import Data.Aeson.Lens (AsValue, key, values, _Bool, _Integer, _String)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
+import Data.Effectful.AgentWorkspace qualified as Workspace (revisionText)
 import Data.Effectful.Wreq qualified as W
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -768,7 +771,7 @@ data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl 
   deriving (AE.FromJSON) via DAE.Snake PublicationPullRequest
 
 
-data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor}
+data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor, draft :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake OpenPullRequest
 
@@ -782,7 +785,11 @@ getPublicationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> 
 
 
 listOpenPullRequests :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [OpenPullRequest])
-listOpenPullRequests conn repo = paginate 100 \page -> githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
+listOpenPullRequests conn repo = paginate 100 $ openPullRequestsPage conn repo
+
+
+openPullRequestsPage :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [OpenPullRequest])
+openPullRequestsPage conn repo page = githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
 
 
 getPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text PullRequest)
@@ -806,16 +813,59 @@ newtype CommitComparison = CommitComparison {files :: [PullRequestFile]}
 
 -- | Whether @to@ still contains @from@, i.e. the branch only moved forward from it.
 descends :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text Bool)
-descends conn repo from to = fmap advanced <$> githubJson @BranchComparison conn repo ("/compare/" <> from <> "..." <> to <> "?per_page=1")
+descends conn repo from to = fmap advanced <$> compareRevisions conn repo from to
 
 
-newtype BranchComparison = BranchComparison {status :: Text}
-  deriving stock (Generic)
-  deriving anyclass (AE.FromJSON)
+-- A prebuilt PR head may be a sibling of its squash. Check branch ancestry
+-- from the merge in that case, and run any replay on the observed revision.
+deploymentAnchor :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Text -> Eff es (Either Text (Maybe Text))
+deploymentAnchor conn repo merged reviewed observed
+  | merged == observed = pure $ Right $ Just merged
+  | otherwise = fmap anchor <$> compareRevisions conn repo merged observed
+  where
+    anchor c
+      | advanced c = Just observed
+      | reviewed == observed && c == SameBuild merged observed = Just merged
+      | otherwise = Nothing
+
+
+compareRevisions :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text BranchComparison)
+compareRevisions conn repo from to = githubJson conn repo ("/compare/" <> from <> "..." <> to <> "?per_page=1")
+
+
+data BranchComparison = Forward | SameBuild Text Text | OtherHistory
+  deriving stock (Eq)
+
+
+instance AE.FromJSON BranchComparison where
+  parseJSON = AE.withObject "Branch comparison" \o -> do
+    status <- o AE..: "status"
+    case status :: Text of
+      "ahead" -> pure Forward
+      "identical" -> pure Forward
+      "diverged" -> siblings o <|> pure OtherHistory
+      _ -> pure OtherHistory
+    where
+      single obj field = do
+        [item] :: [AE.Object] <- obj AE..: field
+        pure item
+      objectId obj = Workspace.revisionText <$> obj AE..: "sha"
+      build obj = do
+        revision <- objectId obj
+        parent <- single obj "parents" >>= objectId
+        tree <- obj AE..: "commit" >>= (AE..: "tree") >>= objectId
+        pure (revision, (parent, tree))
+      siblings obj = do
+        1 :: Int <- obj AE..: "ahead_by"
+        1 :: Int <- obj AE..: "behind_by"
+        (base, a) <- obj AE..: "base_commit" >>= build
+        (tip, b) <- single obj "commits" >>= build
+        guard $ a == b
+        pure $ SameBuild base tip
 
 
 advanced :: BranchComparison -> Bool
-advanced c = c.status `elem` ["ahead", "identical"]
+advanced = (== Forward)
 
 
 listPullRequestComments :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int -> Eff es (Either Text [PullRequestComment])

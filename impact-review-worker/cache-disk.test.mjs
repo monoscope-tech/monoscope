@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { cloneCheckpoint, cloneDisk, publishDisk } from './cache-disk.mjs';
 
-async function privateClone(t, base, path) {
-  try { return await cloneDisk(base, path); }
+async function privateClone(t, base, path, options) {
+  try { return await cloneDisk(base, path, options); }
   catch (error) {
     if (process.env.PROOF_CACHE_TEST_DIR || !['ENOSYS', 'ENOTSUP', 'EXDEV'].includes(error.code)) throw error;
     t.skip('requires reflinks');
@@ -28,7 +28,7 @@ test('overlapping cache users see private generations and a stale writer cannot 
   // A private checkpoint can resume its own output before any trusted generation is promoted.
   const saved = join(root, 'checkpoint');
   assert.equal(await publishDisk({ path: a.path, base: saved, retain: true }), true);
-  const resumed = await cloneDisk(file, join(root, 'resumed'), saved);
+  const resumed = await cloneDisk(file, join(root, 'resumed'), { source: saved });
   assert.equal(await readFile(resumed.path, 'utf8'), 'new');
   assert.equal(await readFile(file, 'utf8'), 'original');
   assert.equal(await readFile(b.path, 'utf8'), 'original');
@@ -60,21 +60,30 @@ test('a writable preparation clone keeps guest data and drops the old checkpoint
   assert.equal((await stat(base)).mode & 0o777, 0o444);
 });
 
-test('a new sparse disk has a hard virtual limit and an ext4 filesystem', async t => {
+for (const size of [16, 32]) test(`a new ${size} GiB cache disk is sparse and formatted as ext4`, async t => {
   const root = await mkdtemp(join(tmpdir(), 'disk-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const disk = await cloneDisk(join(root, 'cache.ext4'), join(root, 'run')).catch(error => {
+  const disk = await cloneDisk(join(root, 'cache.ext4'), join(root, 'run'), { large: size === 32 }).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   });
   if (!disk) return t.skip('requires mkfs.ext4');
   const fd = await open(disk.path);
   try {
     const info = await fd.stat();
-    assert.equal(info.size, 16 * 1024 ** 3);
+    assert.equal(info.size, size * 1024 ** 3);
+    assert.equal(disk.grow, false);
     assert.ok(info.blocks * 512 < 256 * 1024 ** 2);
     const { buffer } = await fd.read(Buffer.alloc(2), 0, 2, 1080);
     assert.equal(buffer.readUInt16LE(), 0xef53);
   } finally { await fd.close(); }
+  if (size === 16) {
+    await chmod(disk.path, 0o400);
+    const copy = await privateClone(t, disk.path, join(root, 'large'), { large: true });
+    if (!copy) return;
+    assert.equal(copy.grow, true);
+    assert.equal((await stat(copy.path)).size, 32 * 1024 ** 3);
+    assert.equal((await stat(disk.path)).size, 16 * 1024 ** 3);
+  }
 });
 
 test('a grown checkpoint can be cloned again without exceeding its limit', async t => {

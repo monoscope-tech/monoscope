@@ -44,14 +44,17 @@ startAttempt pid target provider modelSpec = do
   |]
 
 
-hasModelCalls :: DB es => ProjectId -> Run kind -> Eff es Bool
-hasModelCalls pid target = do
+-- A review row survives new asks and setup checks. Only this chain needs its checkpoint.
+hasModelCalls :: DB es => ProjectId -> Run kind -> Maybe (UUIDId "ai_routine_run") -> Eff es Bool
+hasModelCalls pid target root = do
   let (rid, fid) = targetIds target
   fromMaybe False
     <$> Hasql.interpOne
       [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.agent_model_calls c
       JOIN projects.pr_review_attempts a ON a.id = c.attempt_id
-      WHERE a.project_id = #{pid} AND a.run_id IS NOT DISTINCT FROM #{rid} AND a.fix_run_id IS NOT DISTINCT FROM #{fid}) |]
+      WHERE a.project_id = #{pid} AND a.run_id IS NOT DISTINCT FROM #{rid} AND a.fix_run_id IS NOT DISTINCT FROM #{fid}
+        AND a.started_at >= coalesce((SELECT started_at FROM apis.ai_routine_runs
+          WHERE id = #{root} AND project_id = #{pid}), '-infinity')) |]
 
 
 recordCall :: DB es => ProjectId -> Run kind -> Agent.ModelCall -> Eff es Bool

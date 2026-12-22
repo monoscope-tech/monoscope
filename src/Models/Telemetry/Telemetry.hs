@@ -17,8 +17,13 @@ module Models.Telemetry.Telemetry (
   Opportunity (..),
   improvementOpportunities,
   traceEnvironment,
+  traceServices,
+  productionRevision,
+  observedRevisions,
   normalizedQuery,
   queryExecutionNs,
+  failedResend,
+  repeatedOperation,
   spanAndRootNames,
   selectClickSpans,
   selectNamedRecords,
@@ -964,6 +969,46 @@ traceEnvironment :: HI.Sql
 traceEnvironment = [HI.sql|lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment'))|]
 
 
+traceServices :: Text -> HI.Sql
+traceServices service = case T.stripPrefix "srv-captain--" service of
+  Just app | not (T.null app) -> [HI.sql|resource___service___name IN (#{service}, #{app})|]
+  _ -> [HI.sql|resource___service___name = #{service}|]
+
+
+productionRevision :: HI.Sql
+productionRevision =
+  [HI.sql|lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
+                        nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,'')))|]
+
+
+-- A trace counts once, and only if all its mapped revision labels agree.
+observedRevisions :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> NonEmpty (Maybe Text) -> UTCTime -> UTCTime -> Eff es [(Text, Int64)]
+observedRevisions pid services from to =
+  Hasql.boundTimefusion 10000
+    $ Hasql.interpTimefusion
+      [HI.sql|SELECT version, count(*)::bigint FROM (
+        SELECT min(^{productionRevision}) AS version, max(timestamp) AS seen
+        FROM otel_logs_and_spans
+        WHERE project_id = #{pid.toText} AND timestamp BETWEEN #{from} AND #{to}
+          AND ^{traceEnvironment} IN ('prod','production') AND (^{scope})
+          AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
+        GROUP BY context___trace_id HAVING min(^{productionRevision}) = max(^{productionRevision})
+      ) WHERE length(version) IN (40,64) GROUP BY version ORDER BY max(seen) DESC LIMIT 5|]
+  where
+    scope = foldl' (\a b -> [HI.sql|^{a} OR ^{b}|]) [HI.sql|FALSE|] $ maybe [HI.sql|TRUE|] traceServices <$> services
+
+
+failedResend :: HI.Sql
+failedResend =
+  [HI.sql|kind = 'client' AND attributes___http___request___resend_count >= 2
+    AND (attributes___http___response___status_code BETWEEN 500 AND 599 OR attributes___http___response___status_code = 429
+      OR (attributes___http___response___status_code IS NULL AND status_code = 'ERROR'))|]
+
+
+repeatedOperation :: HI.Sql
+repeatedOperation = [HI.sql|parent_id <> '' AND count(*) >= 5 AND sum(ns) >= 50000000|]
+
+
 data Opportunity = Opportunity
   { signal :: Text
   , service :: Text
@@ -971,9 +1016,15 @@ data Opportunity = Opportunity
   , route :: Maybe Text
   , traces :: Int64
   , users :: Maybe Int64
+  , userTraces :: Int64
+  , spans :: Int64
+  , pricedCalls :: Int64
+  , costUsd :: Maybe Double
   , maxCalls :: Int64
   , p95Ms :: Double
   , totalMs :: Double
+  , elapsedP95Ms :: Maybe Double
+  , overlapTraces :: Int64
   , exampleTrace :: Maybe Text
   , observedAt :: UTCTime
   , production :: Bool
@@ -988,42 +1039,60 @@ improvementOpportunities :: DB es => Projects.ProjectId -> UTCTime -> UTCTime ->
 improvementOpportunities pid from to =
   Hasql.interp
     [HI.sql|WITH spans AS (
-       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, timestamp,
+       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, timestamp, start_time, end_time, duration,
          coalesce(^{traceEnvironment} IN ('prod','production'),false) AS prod, nullif(attributes___user___id,'') AS uid,
          CASE WHEN attributes___db___query___text <> '' THEN 'db'
               WHEN kind = 'server' AND attributes___http___route <> '' THEN 'route'
-              WHEN kind = 'client' AND attributes___http___request___resend_count >= 2 AND (attributes___http___response___status_code >= 500 OR attributes___http___response___status_code = 429
-                    OR (attributes___http___response___status_code IS NULL AND status_code = 'ERROR')) THEN 'retry'
-              WHEN kind = 'internal' AND parent_id <> '' AND name <> '' THEN 'work' END AS source,
+              WHEN ^{failedResend} THEN 'retry'
+              WHEN kind = 'internal' AND parent_id <> '' AND name <> '' THEN 'work' END AS category,
          CASE WHEN attributes___db___query___text <> '' THEN ^{normalizedQuery}
               WHEN kind = 'server' THEN concat(coalesce(attributes___http___request___method, ''), ' ', attributes___http___route)
-              ELSE name END AS operation,
+              ELSE name END AS op,
+         CASE WHEN attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}::text[])
+           THEN concat('model:',attributes___gen_ai___operation___name,':',attributes___gen_ai___request___model) END AS model,
+         attributes___gen_ai___usage___cost AS cost,
          CASE WHEN attributes___db___query___text <> '' THEN ^{queryExecutionNs} ELSE duration END AS ns,
          attributes___http___request___resend_count AS resend
        FROM otel_logs_and_spans
        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND duration > 0
          AND resource___service___name <> '' AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
          AND coalesce(^{traceEnvironment}, 'production') IN ('prod','production')
+     ), attributed AS (
+       SELECT *, CASE WHEN min(uid) OVER per_trace = max(uid) OVER per_trace THEN min(uid) OVER per_trace END AS actor,
+         unnest(CASE WHEN model IS NULL THEN ARRAY[category] ELSE ARRAY[category,'inference'] END) AS source
+       FROM spans WINDOW per_trace AS (PARTITION BY service, tid)
+     ), classified AS (
+       SELECT *, CASE WHEN source='inference' THEN model ELSE op END AS operation,
+         CASE WHEN source='inference' AND cost >= 0 THEN cost END AS usd FROM attributed
      ), observations AS (
-       SELECT service, tid, max(uid) AS uid, operation, max(timestamp) AS observed, bool_and(prod) AS prod,
-         CASE WHEN source='db' AND parent_id <> '' AND count(*) >= 5 AND sum(ns) >= 50000000 THEN 'n_plus_one'
+       SELECT service, tid, max(actor) AS uid, operation, max(timestamp) AS observed, bool_and(prod) AS prod,
+         CASE WHEN source='db' AND ^{repeatedOperation} THEN 'n_plus_one'
               WHEN source='db' AND max(ns) >= 1000000000 THEN 'slow_query'
               WHEN source='route' THEN 'slow_endpoint'
               WHEN source='retry' THEN 'excessive_retries'
-              WHEN source='work' AND count(*) >= 5 AND sum(ns) >= 50000000 THEN 'repeated_work' END AS signal,
+              WHEN source='inference' THEN 'inference_cost'
+              WHEN source='work' AND ^{repeatedOperation} THEN 'repeated_work' END AS signal,
          CASE WHEN source='retry' THEN max(resend)+1 ELSE count(*) END AS calls,
-         sum(ns) / 1e6 AS ms
-       FROM spans WHERE source IS NOT NULL AND operation <> '' AND ns > 0
+         count(*) AS spans, count(usd) AS priced, sum(usd) AS spend,
+         sum(ns) / 1e6 AS ms, sum(duration) / 1e6 AS span_ms,
+         CASE WHEN count(start_time) = count(*) AND count(end_time) = count(*) AND bool_and(end_time > start_time)
+           THEN round((date_part('epoch', max(end_time)) - date_part('epoch', min(start_time))) * 1000, 3) END AS elapsed_ms
+       FROM classified WHERE source IS NOT NULL AND operation <> '' AND ns > 0
        GROUP BY service, tid, parent_id, operation, source
      ) SELECT signal, CASE WHEN regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$') THEN service ELSE md5(service) END,
               md5(operation), CASE WHEN signal='slow_endpoint' AND regexp_like(operation,'^[A-Z]+ /[a-zA-Z0-9/._:{}*-]{0,160}$') THEN operation END,
-              count(DISTINCT tid)::bigint, nullif(count(DISTINCT uid),0)::bigint, max(calls)::bigint,
-              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision, first_value(CASE WHEN regexp_like(tid,'^[a-f0-9]{32}$') THEN tid END ORDER BY observed DESC, tid DESC),
+              count(DISTINCT tid)::bigint, nullif(count(DISTINCT uid),0)::bigint, count(DISTINCT tid) FILTER (WHERE uid IS NOT NULL)::bigint,
+              sum(spans)::bigint, sum(priced)::bigint, sum(spend)::double precision, max(calls)::bigint,
+              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision,
+              approx_percentile_cont(elapsed_ms,0.95)::double precision, count(DISTINCT tid) FILTER (WHERE span_ms > elapsed_ms + 1)::bigint,
+              first_value(CASE WHEN regexp_like(tid,'^[a-f0-9]{32}$') THEN tid END ORDER BY observed DESC, tid DESC),
               max(observed), bool_and(prod) AND regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$')
        FROM observations WHERE signal IS NOT NULL GROUP BY signal, service, operation
        HAVING count(DISTINCT tid) >= 3 AND (signal <> 'slow_endpoint' OR
           (count(DISTINCT tid) FILTER (WHERE ms >= 500) >= 3 AND approx_percentile_cont(ms,0.95) >= 500))
-       ORDER BY sum(ms) DESC LIMIT 12|]
+          AND (signal <> 'inference_cost' OR (count(DISTINCT tid) FILTER (WHERE priced > 0) >= 3 AND sum(spend) > 0))
+       ORDER BY (row_number() OVER (PARTITION BY signal ORDER BY CASE WHEN signal='inference_cost' THEN sum(spend) ELSE sum(ms) END DESC, service, operation) = 1) DESC,
+         sum(ms) DESC, service, operation LIMIT 12|]
 
 
 -- | Name of a span in a trace, and the trace's root span name, near @at@.

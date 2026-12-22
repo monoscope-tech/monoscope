@@ -55,9 +55,12 @@ it. A proof that edits one module recompiles that module and relinks.
 
 ### Rust
 
-`target/` stays in the checkpoint (`cargo test --no-run`). Build only the binary the claim needs
-(`cargo build --bin <name>`). A crate that is cheap to run in tests is usually better proved with
-`cargo test <name> -- --nocapture` than by starting a service.
+The checkpoint warms `cargo test --no-run --locked` or the equivalent nextest build. Use the repository's
+runner in `/workspace`, for example `cargo nextest run --locked --lib <name>` for a library case or
+`--test <suite> <name>` for an integration case. Keep the existing target directory and flags.
+To run a local service with the test features, use `cargo build --locked --tests --bin <name>` and
+launch the resulting binary. Building a binary alone can change Cargo's feature selection and
+recompile dependencies. For claims about a production build, use its exact features and profile.
 
 ### Go
 

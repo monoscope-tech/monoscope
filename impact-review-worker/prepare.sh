@@ -196,5 +196,9 @@ while IFS= read -r dir; do
 done < <(find . -maxdepth 3 \( -name vendor -o -name node_modules -o -name .venv -o -name target -o -name .git \) -prune -o \
   \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name pom.xml -o -name Gemfile \) \
   -exec dirname {} \; | sort -u | grep -v '^\.$')
-if [ -d "$runtime/proof-cache" ] && [ ! -e "$runtime/proof-cache/failed" ]; then touch "$runtime/proof-cache/clean"; fi
+if [ -d "$runtime/proof-cache" ] && [ ! -e "$runtime/proof-cache/failed" ]; then
+  touch "$runtime/proof-cache/clean" && exit 0
+fi
+# A partial build can still serve this session.
+[ "${1:-}" = --head ] && exit 75
 exit 0

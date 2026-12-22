@@ -484,7 +484,13 @@ test('a fresh checkout restores only unchanged source times and portable ignored
     await writeFile(changed, `pub const REV: i32 = ${rev};\n`);
     for (const path of [file, changed]) await utimes(path, rev, rev);
     await exec('git', ['add', '.'], { cwd });
-    await exec('bash', [script], { cwd, env: { HOME: root, PATH: '/usr/bin:/bin' } });
+    const prepareHere = (...args) => exec('bash', [script, ...args], { cwd, env: { HOME: root, PATH: '/usr/bin:/bin' } });
+    await prepareHere('--head');
+    if (rev === 2) {
+      await writeFile(join(root, 'proof-cache/failed'), '');
+      await prepareHere();
+      await assert.rejects(prepareHere('--head'), { code: 75 });
+    }
     assert.equal((await stat(file)).mtimeMs, 1000);
     assert.equal((await stat(changed)).mtimeMs, 1000 * rev);
     assert.equal(await readlink(join(cwd, 'target')), target);

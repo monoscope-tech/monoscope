@@ -7,7 +7,7 @@ import Data.Aeson qualified as AE
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isHexDigit, isLower, toLower)
 import Data.Conduit.Combinators qualified as CC
-import Data.Effectful.AgentWorkspace (Speedup (..))
+import Data.Effectful.AgentWorkspace (Medians (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Explanation qualified as Media
 import Data.Effectful.CodeReview.Types (revisionText)
@@ -150,11 +150,11 @@ runAgentArtifactsReal ctx = interpret_ \case
         ]
 
 
--- >>> benchmarkSummary (Speedup 60200000 10500000)
+-- >>> benchmarkSummary (Medians 60200000 10500000)
 -- "Median sandbox time fell from 60.20 ms to 10.50 ms across 15 timed runs per revision with identical output."
-benchmarkSummary :: Speedup -> Text
+benchmarkSummary :: Medians -> Text
 benchmarkSummary result =
-  "Median sandbox time fell from " <> ms result.baseMedianNs <> " to " <> ms result.headMedianNs <> " across 15 timed runs per revision with identical output."
+  "Median sandbox time " <> (if result.headMedianNs < result.baseMedianNs then "fell" else "rose") <> " from " <> ms result.baseMedianNs <> " to " <> ms result.headMedianNs <> " across 15 timed runs per revision with identical output."
   where
     ms ns = toText (showFFloat (Just 2) (fromIntegral ns / 1e6 :: Double) "") <> " ms"
 

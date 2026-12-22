@@ -248,6 +248,98 @@ tabs:
           GROUP BY 1, 2
           ORDER BY repos_unmapped DESC, repos_without_account DESC, fix_runs_failed_7d DESC, project
 
+      - type: table
+        title: Proof and Autofix results by customer over seven days
+        description: Proofs are completed explicit requests created in the last seven days. Conclusive means at least one verified claim. Fully verified means every claim. Blocked and unverified count individual claims. Deferred counts issues matched to an open fix before starting another run. Fix and duplicate rates use all Autofix attempts.
+        layout: { w: 12, h: 4 }
+        columns:
+          - { field: project, title: Project }
+          - { field: proofs, title: Proofs, column_type: number }
+          - { field: conclusive, title: Conclusive, column_type: number }
+          - { field: conclusive_pct, title: Conclusive %, column_type: number }
+          - { field: complete, title: Fully verified, column_type: number }
+          - { field: claims, title: Claims, column_type: number }
+          - { field: verified, title: Verified, column_type: number }
+          - { field: blocked, title: Blocked, column_type: number }
+          - { field: unverified, title: Unverified, column_type: number }
+          - { field: skipped, title: Skipped, column_type: number }
+          - { field: deferred, title: Deferred, column_type: number }
+          - { field: attempts, title: Fix attempts, column_type: number }
+          - { field: fixed, title: Verified fixes, column_type: number }
+          - { field: fixed_pct, title: Fix %, column_type: number }
+          - { field: duplicates, title: Duplicates, column_type: number }
+          - { field: duplicate_pct, title: Duplicate %, column_type: number }
+          - { field: project_id, title: Project ID }
+        sql: |
+          WITH counts AS (
+            SELECT LAST_VALUE(attributes->>'project' ORDER BY timestamp) AS project, attributes->>'project_id' AS project_id,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_requests_7d') AS proofs,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_conclusive_7d') AS conclusive,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_complete_7d') AS complete,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_claims_7d') AS claims,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_verified_7d') AS verified,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_blocked_7d') AS blocked,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'proof_unverified_7d') AS unverified,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'fix_deferred_7d') AS deferred,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'fix_runs_7d') AS attempts,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'fix_runs_fixed_7d') AS fixed,
+              LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'fix_runs_duplicate_7d') AS duplicates
+            FROM otel_metrics
+            WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.code_agents.project'
+              AND timestamp > now() - interval '5 minutes'
+            GROUP BY 2
+          )
+          SELECT *, claims - verified - blocked - unverified AS skipped,
+            round(100.0 * conclusive / nullif(proofs, 0), 1) AS conclusive_pct,
+            round(100.0 * fixed / nullif(attempts, 0), 1) AS fixed_pct,
+            round(100.0 * duplicates / nullif(attempts, 0), 1) AS duplicate_pct
+          FROM counts
+          ORDER BY duplicates DESC NULLS LAST, blocked DESC NULLS LAST, project
+
+      - type: table
+        title: Generated PR outcomes by customer
+        description: Each generated pull request counts once per project. Checked means the last GitHub lookup succeeded. Overdue includes failed checks and checks more than 90 minutes late. No access includes archived issues, removed mappings and other permission changes. Archived takes precedence. Last known counts PRs outside access with a previous outcome. Revised means the head changed. Quiet requires production traffic without the original failure. Measured counts comparable performance samples.
+        layout: { w: 12, h: 4 }
+        columns:
+          - { field: project, title: Project }
+          - { field: total, title: PRs, column_type: number }
+          - { field: checked, title: Checked, column_type: number }
+          - { field: overdue, title: Overdue, column_type: number, progress: column_percent, progress_variant: error }
+          - { field: inaccessible, title: No access, column_type: number }
+          - { field: archived, title: Issue archived, column_type: number }
+          - { field: unmapped, title: Mapping removed, column_type: number }
+          - { field: prior_outcome, title: Last known, column_type: number }
+          - { field: opened, title: Open, column_type: number }
+          - { field: revised, title: Revised, column_type: number }
+          - { field: closed, title: Closed, column_type: number }
+          - { field: merged, title: Merged, column_type: number }
+          - { field: deployed, title: Deployed, column_type: number }
+          - { field: quiet, title: Quiet, column_type: number }
+          - { field: recurred, title: Recurred, column_type: number, progress: column_percent, progress_variant: error }
+          - { field: measured, title: Measured, column_type: number }
+          - { field: project_id, title: Project ID }
+        sql: |
+          SELECT LAST_VALUE(attributes->>'project' ORDER BY timestamp) AS project, attributes->>'project_id' AS project_id,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'total') AS total,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'checked') AS checked,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'overdue') AS overdue,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'inaccessible') AS inaccessible,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'archived') AS archived,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'unmapped') AS unmapped,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'prior_outcome') AS prior_outcome,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'opened') AS opened,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'revised') AS revised,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'closed') AS closed,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'merged') AS merged,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'deployed') AS deployed,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'quiet') AS quiet,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'recurred') AS recurred,
+            LAST_VALUE(value ORDER BY timestamp) FILTER (WHERE attributes->>'signal' = 'measured') AS measured
+          FROM otel_metrics
+          WHERE project_id='{{project_id}}' AND metric_name = 'monoscope.code_agents.outcomes' AND timestamp > now() - interval '5 minutes'
+          GROUP BY 2
+          ORDER BY overdue DESC, recurred DESC, project
+
       - type: timeseries
         title: Fix runs by customer
         description: Fix runs started in the trailing 7 days, per project.

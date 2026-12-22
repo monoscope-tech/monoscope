@@ -23,6 +23,8 @@ module Models.Projects.CodeContext (
   fetchSourceEvidence,
   LinkedRepository (..),
   getLinkedRepositories,
+  sourcePaths,
+  validRevision,
   fetchDeployments,
   DeploymentError (..),
   RunbookQuery (..),
@@ -181,6 +183,49 @@ getLinkedRepositories pid service = do
   pure $ Git.EvidencePage rows (length rows == 50)
 
 
+validRevision :: Text -> Bool
+validRevision revision = T.length revision `elem` [40, 64] && T.all isHexDigit revision
+
+
+sourceMappings :: DB es => ProjectId -> Eff es [CodeMapping]
+sourceMappings pid = do
+  mappings <- getCodeMappings pid
+  repositories <- GitSync.getRepositories pid
+  credentials <- GitSync.getGitHubCredentials pid
+  let disabled = [(r.host, r.apiBase, r.owner, r.repo) | r <- repositories, not r.sourceEnabled]
+  pure $ filter (\m -> not $ any (\c -> c.id == m.credentialId && (c.host, c.apiBase, m.owner, m.repo) `elem` disabled) credentials) mappings
+
+
+data SourcePaths = SourcePaths {repository :: Text, revision :: Text, paths :: [Text], limitReached :: Bool}
+  deriving stock (Generic)
+  deriving anyclass (AE.ToJSON)
+
+
+-- Return only paths that a subsequent source read resolves to the same file.
+sourcePaths :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> Text -> Text -> Eff es (Either SnippetError SourcePaths)
+sourcePaths cfg pid service query = runExceptT do
+  mappings <- lift $ sourceMappings pid
+  mapping <- case filter (maybe True (== service) . (.service)) mappings of
+    [m] -> pure m
+    _ -> throwE $ NoMapping service
+  let repository = mapping.owner <> "/" <> mapping.repo
+      needle = T.toCaseFold $ T.strip query
+      root = T.dropWhileEnd (== '/') mapping.sourceRoot
+  when (T.null needle || T.length needle > 100) $ throwE $ ReadFailed repository "Use a path fragment of 1 to 100 characters."
+  (_, conn) <- ExceptT $ mappingConnection cfg pid mapping
+  (revision, entries) <- ExceptT $ first (ReadFailed repository) <$> Git.fetchTree conn (Git.RepoRef mapping.owner mapping.repo mapping.ref) ""
+  unless (validRevision revision) $ throwE $ ReadFailed repository "Missing commit hash."
+  let match (entry :: Git.TreeEntry) = do
+        guard $ entry.isBlob && not (T.any (\c -> c == '\\' || isControl c) entry.path)
+        relative <- T.stripPrefix (if T.null root then "" else root <> "/") entry.path
+        guard $ needle `T.isInfixOf` T.toCaseFold relative && all (\s -> not $ T.null s || "." `T.isPrefixOf` s) (T.splitOn "/" relative)
+        let path = mapping.pathPrefix <> relative
+        (target, file) <- resolveRepoPath mappings (Just service) path
+        path <$ guard (target.id == mapping.id && file == entry.path && T.length path <= 240)
+      matches = take 21 $ mapMaybe match entries
+  pure $ SourcePaths repository revision (take 20 matches) (length matches > 20)
+
+
 data DeploymentError
   = DeploymentMappingMissing CodeMappingId
   | DeploymentConnectionFailed SnippetError
@@ -245,7 +290,7 @@ data RunbookPage = RunbookPage
 
 runbookRepository :: (DB es, IOE :> es, Log :> es, Reader.Reader Config.AuthContext :> es, W.HTTP :> es) => Config.EnvConfig -> ProjectId -> CodeMappingId -> Text -> ExceptT RunbookError (Eff es) (CodeMapping, GitSync.GitHubCredential, Git.GitConn)
 runbookRepository cfg pid mappingId revision = do
-  unless (T.length revision `elem` [40, 64] && T.all isHexDigit revision) $ throwE RunbookRevisionInvalid
+  unless (validRevision revision) $ throwE RunbookRevisionInvalid
   mapping <- ExceptT $ maybeToRight (RunbookMappingMissing mappingId) . find ((== mappingId) . (.id)) <$> getCodeMappings pid
   (credential, connection) <- ExceptT $ first RunbookConnectionFailed <$> mappingConnection cfg pid mapping
   pure (mapping, credential, connection)
@@ -514,11 +559,7 @@ fetchSourceEvidence
   -> Int
   -> Eff es (Either SnippetError SourceEvidence)
 fetchSourceEvidence blobCache cfg pid svc revM path lineNo = runExceptT do
-  allMappings <- lift $ getCodeMappings pid
-  repositories <- lift $ GitSync.getRepositories pid
-  credentials <- lift $ GitSync.getGitHubCredentials pid
-  let disabled = [(r.host, r.apiBase, r.owner, r.repo) | r <- repositories, not r.sourceEnabled]
-      mappings = filter (\m -> not $ any (\c -> c.id == m.credentialId && (c.host, c.apiBase, m.owner, m.repo) `elem` disabled) credentials) allMappings
+  mappings <- lift $ sourceMappings pid
   (cm, repoPath) <- hoistEither $ maybeToRight (NoMapping path) $ resolveRepoPath mappings svc path
   let repoRef = GitSync.RepoRef cm.owner cm.repo (fromMaybe cm.ref revM)
       located = cm.owner <> "/" <> cm.repo <> "/" <> repoPath <> " at " <> repoRef.ref

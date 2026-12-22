@@ -49,16 +49,21 @@ async function signIn(page, url, role) {
   let text;
   try { text = readFileSync(join(proofDir, 'sessions', role), 'utf8').trim(); } catch {}
   if (!text) throw new Fatal(12, `no session for ${role} in ${proofDir}/sessions`);
-  const unreadable = () => new Fatal(12, `${role}'s session file is not a Cookie or Authorization line, name=value cookies, or a storageState with cookies`);
-  const context = page.context(), origin = new URL(url).origin;
-  await context.clearCookies();
+  const unreadable = () => new Fatal(12, `${role}'s session file is not a Cookie or Authorization line, name=value cookies, or a storageState with local login data`);
+  const context = page.context(), { origin, hostname } = new URL(url);
   await context.unrouteAll();
+  if (page.url() !== 'about:blank') await page.goto('about:blank');
   if (text.startsWith('{')) {
-    let state;
-    try { state = JSON.parse(text); } catch { throw unreadable(); }
-    if (!state.cookies?.length) throw unreadable();
-    await context.addCookies(state.cookies);
+    try {
+      const { cookies: saved = [], origins = [] } = JSON.parse(text);
+      const cookies = saved.filter(cookie => cookie.url ? new URL(cookie.url).origin === origin
+        : cookie.domain === hostname || (cookie.domain?.startsWith('.') && ('.' + hostname).endsWith(cookie.domain)));
+      const local = origins.filter(entry => entry.origin === origin);
+      if (!cookies.length && !local.some(entry => entry.localStorage?.length || entry.indexedDB?.length)) throw unreadable();
+      await context.setStorageState({ cookies, origins: local });
+    } catch { throw unreadable(); }
   } else {
+    await context.setStorageState({ cookies: [], origins: [] });
     const [, name, value] = /^(cookie|authorization):\s*(.*)$/i.exec(text.split('\n')[0]) ?? [, 'cookie', text.split('\n')[0]];
     if (name.toLowerCase() === 'cookie') {
       const pairs = value.split(';').map(pair => pair.trim()).filter(Boolean);
@@ -66,7 +71,9 @@ async function signIn(page, url, role) {
       await context.addCookies(pairs.map(pair => ({ name: pair.slice(0, pair.indexOf('=')), value: pair.slice(pair.indexOf('=') + 1), url: origin })));
     } else await context.route(target => target.origin === origin, route => route.continue({ headers: { ...route.request().headers(), authorization: value } }));
   }
-  const response = await page.goto(url);
+  // Playwright restores localStorage and IndexedDB, but sessionStorage belongs to this tab.
+  const reset = await page.addInitScript(app => { if (location.origin === app) sessionStorage.clear(); }, origin);
+  const response = await page.goto(url).finally(() => reset.dispose());
   // An app that answers a signed-out visitor with an error page instead of a login redirect (Talstack's 404) shows the
   // same thing: the session was not accepted.
   if ((response?.status() ?? 0) >= 400 || loginPath.test(new URL(page.url()).pathname)) throw new Fatal(12, `${role}'s session was rejected: landed on ${page.url()} (${response?.status()})`);
