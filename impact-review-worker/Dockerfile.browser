@@ -25,6 +25,8 @@ RUN mkdir -p /etc/postgresql-common && echo 'create_main_cluster = false' > /etc
 # are keyed by package, version and flags, so any repository on this compiler reuses each one its plan
 # picks and builds the rest from Hackage; nothing in the guest refers to the project it came from.
 COPY --from=cabal-store /root/.cabal /root/.cabal
+# Monoscope's chart tests shell out to chart-cli; the dependency image already compiles it.
+COPY --from=cabal-store /usr/local/bin/chart-cli /usr/local/bin/chart-cli
 COPY --from=go /usr/local/go /usr/local/go
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 # Commands run with a reset environment (PATH=/usr/local/bin:/bin:/usr/bin), so toolchains link there.

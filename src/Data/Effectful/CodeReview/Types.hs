@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofAdvice (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, SideHistory (..), sideSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofAdvice (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isHexDigit)
@@ -125,6 +125,31 @@ data RevisionSide = Base | Head
 -- review lease and the agent's own limit derive from it.
 reviewSeconds :: Int
 reviewSeconds = 45 * 60
+
+
+-- | Within one agent run: the longest check side that finished and the largest per-side limit that timed out.
+data SideHistory = SideHistory {took :: Int, timedOut :: Int}
+
+
+-- | Each side's limit from the agent's remaining seconds: half of what two minutes for submitting leaves, at most
+-- fifteen minutes. A limit no longer than a side that already ran, or one that already timed out, is refused rather
+-- than started; on 7 days to 2026-12-22, 6% of checks timed out and spent 25% of check time.
+--
+-- >>> map (sideSeconds 2640) [SideHistory 0 0, SideHistory 899 0]
+-- [Right 900,Right 900]
+-- >>> map (sideSeconds 400) [SideHistory 139 0, SideHistory 140 0, SideHistory 0 140]
+-- [Right 140,Left "Only 140 s remain for each side of a check, and earlier sides took up to 140 s. It cannot finish; conclude with the evidence already recorded.",Left "Only 140 s remain for each side of a check, and earlier sides took up to 0 s; a 140 s limit timed out. It cannot finish; conclude with the evidence already recorded."]
+-- >>> map (sideSeconds 200) [SideHistory 30 0, SideHistory 0 0]
+-- [Right 60,Right 60]
+-- >>> sideSeconds 100 (SideHistory 0 0)
+-- Left "Only 0 s remain for each side of a check, and earlier sides took up to 0 s. It cannot finish; conclude with the evidence already recorded."
+sideSeconds :: Int -> SideHistory -> Either Text Int
+sideSeconds remaining history
+  | available <= max history.took history.timedOut =
+      Left $ "Only " <> show (max 0 available) <> " s remain for each side of a check, and earlier sides took up to " <> show history.took <> " s" <> (if history.timedOut > 0 then "; a " <> show history.timedOut <> " s limit timed out" else "") <> ". It cannot finish; conclude with the evidence already recorded."
+  | otherwise = Right $ max 60 available
+  where
+    available = min (15 * 60) $ (remaining - 120) `div` 2
 
 
 -- | A fix builds and tests the repository on both revisions, so it gets longer than a review.

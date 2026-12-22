@@ -7,6 +7,7 @@
 set -u
 export HOME="${HOME:-/tmp}" TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 PROOF_MEDIA=/tmp/monoscope-proof-media
 mkdir -p "$PROOF_MEDIA"
+if [ -x /usr/local/bin/chart-cli ]; then export CHART_CLI_PATH="${CHART_CLI_PATH:-/usr/local/bin/chart-cli}"; fi
 rm -f /tmp/monoscope-setup.env /tmp/monoscope-proof.cast /tmp/monoscope-proof.status
 # Setups send app and database output to /tmp/proof/*.log; the VM is discarded, so their tails are the only error left.
 app_logs() { for f in $(ls -tr /tmp/proof/*.log 2>/dev/null); do printf '\n--- %s\n' "$f"; tail -c 1200 "$f"; done; }
@@ -82,7 +83,17 @@ trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-
 . /tmp/monoscope-proof-lib.sh
 . /tmp/monoscope-setup.sh
 SH
-  if ! bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
+  # A side that times out is cut off mid-setup with nothing printed, so setup reports progress while it runs.
+  bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1 &
+  setup=$!
+  (while sleep 60 </dev/null >/dev/null 2>&1; do echo "monoscope-setup-heartbeat: $SECONDS $(tail -n 1 /tmp/monoscope-setup.log | cut -c 1-200)"; done) &
+  heartbeat=$!
+  trap 'kill "$heartbeat" "$setup" 2>/dev/null; tail -c 1500 /tmp/monoscope-setup.log; app_logs; exit 143' TERM INT HUP
+  wait "$setup"
+  setup_status=$?
+  kill "$heartbeat" 2>/dev/null
+  trap - TERM INT HUP
+  if [ "$setup_status" != 0 ]; then
     tail -c 1500 /tmp/monoscope-setup.log
     app_logs
     echo "monoscope-setup-reached: 0 $SECONDS"
