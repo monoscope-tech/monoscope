@@ -497,7 +497,7 @@ receiveWithComment request event =
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
       -- A setup-only run leaves the pull request's review and its comment as they were.
       result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
-    WHERE (EXCLUDED.state = #{Superseded} AND (projects.pr_review_runs.request IS NULL OR (#{event.state} = #{Closed} AND #{event.mergeCommit}::text IS NULL))) OR projects.pr_review_runs.state = #{Superseded}
+    WHERE (EXCLUDED.state = #{Superseded} AND (projects.pr_review_runs.request IS NULL OR (#{event.state} = #{Closed} AND #{commit}::text IS NULL))) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
     RETURNING id, state, thread_id, base, progress_comment_id
   ), prior AS (

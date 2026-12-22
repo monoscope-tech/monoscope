@@ -1148,7 +1148,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired || (isNothing run.request && (pr.draft || all (isNothing . (.service)) mapped))
       let event = Reviews.pullRequestEvent run.owner run.repo installationId run.number pr
           -- An automatic run queued before the repository switched to asks only no longer runs; an ask outlives a merge.
-          eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests) || isJust run.request && isJust event.mergeCommit)
+          eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests) || isJust run.request && isJust event.merge)
       if event.revision /= run.revision || not eligible
         then do
           void $ Reviews.receiveEvent Nothing event
