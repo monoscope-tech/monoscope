@@ -755,9 +755,12 @@ spec = describe "API v1" do
       code <- maybe (fail $ "no code in " <> toString allowed) pure $ param "code" allowed
       (param "iss" allowed, callback `T.isPrefixOf` allowed) `shouldBe` (Just issuer, True)
       let exchange v = formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 code), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", v), ("resource", encodeUtf8 $ Auth.mcpResource host Nothing)]
+          mcpConnected = dbOne @_ @Bool tr [sql|SELECT EXISTS (SELECT 1 FROM projects.activation_milestones WHERE project_id = ? AND milestone = 'mcp_connected')|] (Only testPid)
       fst <$> exchange "a-wrong-verifier-a-wrong-verifier-a-wrong-verifier" `shouldReturn` 400
+      mcpConnected `shouldReturn` False
       (exchanged, tokens) <- exchange verifier
       exchanged `shouldBe` 200
+      mcpConnected `shouldReturn` True
       fst <$> exchange verifier `shouldReturn` 400
       let tokenField k r = fromMaybe "" $ r ^? key k . _String
           access = tokenField "access_token" tokens

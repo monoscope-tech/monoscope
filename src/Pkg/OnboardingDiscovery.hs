@@ -5,6 +5,7 @@
 module Pkg.OnboardingDiscovery (
   ProbeResult (..),
   inferWorkDomain,
+  suggestProjectName,
   normalizeTargetUrl,
   candidateUrls,
   probeCandidateUrls,
@@ -28,6 +29,7 @@ import Effectful.Time (Time)
 import GHC.Clock (getMonotonicTime)
 import Models.Projects.OnboardingInstrument (SuggestedUrl (..))
 import Models.Projects.Projects qualified as Projects
+import Models.Telemetry.ServiceGraph (registrableDomain)
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Types.Header (hContentType)
 import Network.URI (URI (..), URIAuth (..), parseURI)
@@ -58,6 +60,14 @@ data ProbeResult = ProbeResult
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+-- | A new project's name: the company in a work email, else a generic one.
+--
+-- >>> map suggestProjectName ["jane@acme.io", "dev@app.acme.com", "ops@shop.example.co.uk", "tony@gmail.com"]
+-- ["Acme","Acme","Example","My Project"]
+suggestProjectName :: Text -> Text
+suggestProjectName = maybe "My Project" (T.toTitle . T.takeWhile (/= '.')) . (registrableDomain <=< inferWorkDomain)
 
 
 -- | Extract a work/company domain from a user's email address, ignoring consumer providers.
